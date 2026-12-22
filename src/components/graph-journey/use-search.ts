@@ -12,9 +12,15 @@
  *   behind what is shown, and only once what is being read has landed.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { GraphCypherProblemVm, GraphSearchIndexVm } from "@/lib/core/gen/operations";
+import type {
+  DomainVm,
+  GraphCypherCellVm,
+  GraphCypherProblemVm,
+  GraphPlacedNodeVm,
+  GraphSearchIndexVm,
+} from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import { type Atlas, type CypherPart, driveKey, type SearchHit } from "./atlas";
+import { type Atlas, type CypherApart, type CypherPart, driveKey, type SearchHit } from "./atlas";
 import type { CypherTitle, CypherVocabulary } from "./cypher/contract";
 import { keepRecent, type RecentSearch, readRecent, withRecent } from "./recent-searches";
 import { NO_QUESTION, type SearchQuestion } from "./search-question";
@@ -46,25 +52,53 @@ const AGAIN_MS = { words: 2_500, meaning: 30_000, away: 30_000 };
 /** Names offered where a query names a thing. */
 const MOST_TITLES = 10;
 
+const logTable = logFailure("journey.answerTable");
+
 export type SearchOrder = "best" | "newest" | "name";
 
 /** Text that begins as a query does. */
 const CLAUSE = /^\s*(?:optional\s+match|match|call|unwind|with|return)[\s([{]/i;
 
+/** A cell of a query's answer. */
+export interface AnswerCell extends GraphCypherCellVm {
+  /** What each of its nodes is as a result; `null` for a tag, which stands nowhere on the map. */
+  hits: readonly (SearchHit | null)[];
+}
+
+/** One drive's rows of a query's answer. */
+export interface AnswerPart {
+  drive: DomainVm;
+  columns: readonly string[];
+  rows: readonly (readonly AnswerCell[])[];
+  elapsedMs: number;
+}
+
+/** The drives with more rows than were read of them, each with how many were. */
+export interface AnswerCut {
+  rows: readonly { domain: string; rows: number }[];
+  /** Every drive that ran the query is among them. */
+  all: boolean;
+}
+
 export interface SearchAnswer {
   /** What this answers: not always what is in the bar by now. */
   question: SearchQuestion;
   status: "ready" | "failed";
+  /** What was found, or every node in a table's cells: what can be opened, picked and inspected. */
   hits: readonly SearchHit[];
+  /** What it was that was found, for where most of it is: of a table, the first thing of each row. */
+  about: readonly SearchHit[];
   /** How many there are: hits, or a query's rows. */
   count: number;
   /** The drives something was found in. */
   drives: readonly string[];
   /** A query's rows when they are more than a list of nodes. */
-  table: readonly CypherPart[] | null;
+  table: readonly AnswerPart[] | null;
   index: GraphSearchIndexVm | null;
-  /** A query found more rows than were asked. */
-  truncated: boolean;
+  /** A query found more rows than were read; `null` when these are all. */
+  cut: AnswerCut | null;
+  /** The drives that could not run a query others ran, and why. */
+  apart: readonly CypherApart[];
   problem: GraphCypherProblemVm | null;
   error: string | null;
   partial: string | null;
@@ -162,27 +196,39 @@ interface AnswerPage extends Page<SearchHit> {
   underGone: boolean;
   /** A query's rows; `null` for words. */
   rows: number | null;
-  table: readonly CypherPart[] | null;
-  truncated: boolean;
+  /** As {@link SearchAnswer.about}, where it is not the hits. */
+  about: readonly SearchHit[] | null;
+  table: readonly AnswerPart[] | null;
+  cut: AnswerCut | null;
+  apart: readonly CypherApart[];
   problem: GraphCypherProblemVm | null;
 }
 
-/** Whether every column of `parts` holds nodes, and nothing where a row has none. */
-function nodesOnly(parts: readonly CypherPart[]): boolean {
+/** A tag is a node to a query, and stands nowhere on the map: it is a word there, never a row. */
+const isPlace = ({ node }: GraphPlacedNodeVm): boolean => node.kind !== "Tag";
+
+/** Whether the rows are one column of what stands on the map, and nothing where there is none. */
+function isList(parts: readonly CypherPart[]): boolean {
   const rows = parts.flatMap((part) => part.rows);
-  const width = Math.max(0, ...rows.map((row) => row.length));
-  return Array.from({ length: width }, (_, at) => rows.map((row) => row[at]?.kind ?? "null")).every(
-    (column) =>
-      column.includes("node") && column.every((kind) => kind === "node" || kind === "null"),
+  const isOne = ([cell]: readonly GraphCypherCellVm[]) =>
+    cell.kind === "node" && cell.nodes.every(isPlace);
+  return (
+    rows.some((row) => row.length === 1 && isOne(row)) &&
+    rows.every((row) => row.length === 1 && (row[0].kind === "null" || isOne(row)))
   );
 }
 
+/** What draws a table. Nobody waits for it but who asks a query. */
+export const loadAnswerTable = () => import("./answer-table");
+
 /**
- * A query's answer: a list when every column holds nodes only, else a table. Narrowed to a
- * collection, it is the rows that hold something under it: a query says for itself where it looks.
+ * A query's answer: a list when it is one column of nodes, else a table. Narrowed to a collection,
+ * it is the rows that hold something under it: a query says for itself where it looks.
  */
 async function askCypher(atlas: Atlas, { question, hidden }: Asked): Promise<AnswerPage> {
-  const { parts, isUnder, truncated, problem, failed, away, underGone } = await atlas.cypherAll({
+  // Read beside the query, so a table is drawn as soon as there is one.
+  void loadAnswerTable().catch(logTable);
+  const { parts, apart, isUnder, problem, failed, away, underGone } = await atlas.cypherAll({
     query: question.text,
     drives: question.drives,
     hidden,
@@ -199,17 +245,28 @@ async function askCypher(atlas: Atlas, { question, hidden }: Asked): Promise<Ans
       ),
     }))
     .filter(({ rows }) => rows.length > 0);
-  const list = nodesOnly(kept);
-  const hits = list
-    ? kept.flatMap(({ drive, rows }) =>
-        rows
-          .flat()
-          .flatMap(({ nodes }) => nodes.filter((node) => isUnder(drive, node)))
-          .map((node) => atlas.hitOf(drive, node)),
-      )
-    : [];
+  const list = isList(kept);
+  const cut = parts.filter(({ truncated }) => truncated);
+  const table = kept.map(
+    ({ drive, columns, rows, elapsedMs }): AnswerPart => ({
+      drive,
+      columns,
+      elapsedMs,
+      rows: rows.map((row) =>
+        row.map((cell) => ({
+          ...cell,
+          hits: cell.nodes.map((node) => (isPlace(node) ? atlas.hitOf(drive, node) : null)),
+        })),
+      ),
+    }),
+  );
+  const rows = table.flatMap(({ rows }) => rows);
+  const found = ({ hits }: AnswerCell) => hits.filter((hit) => hit !== null);
+  const hits = rows.flatMap((row) => row.flatMap(found));
+  const first = rows.flatMap((row) => row.map(found).find((one) => one.length > 0) ?? []);
   return {
     hits,
+    about: list ? null : [...new Map(first.map((hit) => [hit.id, hit])).values()],
     count: hits.length,
     next: null,
     failed,
@@ -218,9 +275,16 @@ async function askCypher(atlas: Atlas, { question, hidden }: Asked): Promise<Ans
     nowhere: away.length > 0 && parts.length === 0 && problem === null,
     index: null,
     underGone,
-    rows: kept.reduce((sum, { rows }) => sum + rows.length, 0),
-    table: list ? null : kept,
-    truncated,
+    rows: rows.length,
+    table: list ? null : table,
+    cut:
+      cut.length === 0
+        ? null
+        : {
+            rows: cut.map(({ drive, rows }) => ({ domain: drive.domain, rows: rows.length })),
+            all: cut.length === parts.length,
+          },
+    apart,
     problem,
   };
 }
@@ -240,7 +304,16 @@ async function askWords(atlas: Atlas, { question, hidden, after }: Asked): Promi
     after,
   });
   const nowhere = found.away.length > 0 && found.index === null;
-  return { ...found, nowhere, rows: null, table: null, truncated: false, problem: null };
+  return {
+    ...found,
+    nowhere,
+    rows: null,
+    about: null,
+    table: null,
+    cut: null,
+    apart: NONE,
+    problem: null,
+  };
 }
 
 /** What is kept under Recent now, `held` where nothing can be read. */
@@ -248,6 +321,8 @@ function recentNow(held: readonly RecentSearch[]): readonly RecentSearch[] {
   const kept = readRecent();
   return kept.length === 0 ? held : kept;
 }
+
+const NONE: readonly never[] = [];
 
 const titleOf = (hit: SearchHit) => hit.title.map((part) => part.text).join("");
 
@@ -317,16 +392,19 @@ export function useSearch(
   const landed = useMemo<SearchAnswer | null>(() => {
     if (asked === null || (results.status !== "ready" && results.status !== "failed")) return null;
     const { first } = results;
+    const hits = ordered(results.hits, order);
     return {
       // Everywhere was asked when what it was under is gone: that is what this answers.
       question: first?.underGone ? { ...asked, under: null } : asked,
       status: results.status,
-      hits: ordered(results.hits, order),
+      hits,
+      about: first?.about ?? hits,
       count: first?.rows ?? results.count,
       drives: first?.drives ?? [],
       table: first?.table ?? null,
       index: first?.index ?? null,
-      truncated: first?.truncated ?? false,
+      cut: first?.cut ?? null,
+      apart: first?.apart ?? NONE,
       problem: first?.problem ?? null,
       error: results.error,
       partial: results.partial,

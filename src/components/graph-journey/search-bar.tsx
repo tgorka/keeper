@@ -84,7 +84,7 @@ export function nothingFound({ question: { how } }: SearchAnswer): string {
 export function announced(answer: SearchAnswer | null): string {
   if (answer === null) return "";
   if (answer.status === "failed") return answer.error ?? "";
-  if (answer.problem !== null) return answer.problem.message;
+  if (answer.problem !== null) return answer.problem.message.replace(/`/g, "");
   if (answer.nowhere) return awaited(answer.away);
   if (answer.count === 0) return nothingFound(answer);
   if (answer.question.how === "cypher") return plural(answer.count, "row", "rows");
@@ -912,7 +912,9 @@ function Before({
                     >
                       {question.sentence ?? question.text.replace(/\s+/g, " ")}
                     </span>
-                    <small>{query ? "Cypher" : `${found.toLocaleString("en")} found`}</small>
+                    <small>
+                      {query ? plural(found, "row", "rows") : `${found.toLocaleString("en")} found`}
+                    </small>
                   </button>
                 </li>
               );

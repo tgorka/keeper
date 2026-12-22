@@ -1,0 +1,740 @@
+/**
+ * A query's answer on the search stone (epic-journey-search, story 8), from the bar to the table,
+ * through the real `createCoreClient` over the fixture's three drives: what a cell is, drive by
+ * drive (E05-REQ-16), what can be done with a node in one (E05-REQ-17), the panel's twelve questions
+ * end to end (E05-REQ-14), a name one drive has (E05-REQ-11), and Copy.
+ */
+
+import { EditorView } from "@codemirror/view";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import axe from "axe-core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
+import type {
+  Cypher,
+  GraphCypherCellVm,
+  GraphCypherOutput,
+  GraphPlacedNodeVm,
+} from "@/lib/core/gen/operations";
+import { HOME_DOMAIN, RIVER_DOMAIN, RIVER_DRIVES, TEAM_DOMAIN } from "../../../dev/river-fixture";
+import { growSearch, searchNodes } from "../../../dev/river-search-fixture";
+import { riverTransport } from "../../../dev/river-transport";
+import { withRangeRects } from "../../test/layout";
+import RiverView from "./river-view";
+import type { JourneyShell } from "./shell-port";
+
+const [TG, NEURA, HOME] = [RIVER_DOMAIN, TEAM_DOMAIN, HOME_DOMAIN].map(({ domain }) => domain);
+
+const openWindow = vi.fn();
+const writeText = vi.fn();
+const shell: JourneyShell = { openWindow, LeafViewer: () => null };
+
+let restore = () => {};
+beforeEach(() => {
+  restore = withRangeRects();
+  const held = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => held.get(key) ?? null,
+    setItem: (key: string, value: string) => void held.set(key, value),
+  });
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  openWindow.mockReset().mockResolvedValue("opened");
+  writeText.mockReset().mockResolvedValue(undefined);
+});
+afterEach(() => {
+  resetCoreClientForTest();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  restore();
+});
+
+// ── cells, as the engine draws them ──
+
+const cell = (part: Partial<GraphCypherCellVm>): GraphCypherCellVm => ({
+  kind: "null",
+  text: "",
+  value: null,
+  nodes: [],
+  relations: [],
+  ...part,
+});
+const none = cell({});
+const text = (value: string) => cell({ kind: "text", text: value, value });
+const number = (value: number) => cell({ kind: "number", text: String(value), value });
+const placedIn = (target: typeof RIVER_DOMAIN, title: string): GraphPlacedNodeVm => {
+  const { hits } = searchNodes({ target, text: title, mode: "words", limit: 100 });
+  const placed = hits.find((one) => one.placed?.node.title === title)?.placed;
+  if (placed == null) throw new Error(`no node ${title}`);
+  return placed;
+};
+const placed = (title: string) => placedIn(RIVER_DOMAIN, title);
+const nodeOf = (one: GraphPlacedNodeVm) =>
+  cell({ kind: "node", text: one.node.title, value: one.node.id, nodes: [one] });
+const node = (title: string) => nodeOf(placed(title));
+const listOf = (nodes: GraphPlacedNodeVm[], more = 0) =>
+  cell({
+    kind: "list",
+    text: nodes.map(({ node }) => node.title).join(", "),
+    value: [
+      ...nodes.map(({ node }) => node.id),
+      ...Array.from({ length: more }, (_, n) => `more-${n}`),
+    ],
+    nodes,
+  });
+/** `Boat` contains `Winter costs`, which `Harbor review` links to. */
+const path = () => {
+  const [boat, costs, review] = ["Boat", "Winter costs", "Harbor review"].map(placed);
+  const ids = [boat, costs, review].map(({ node }) => node.id);
+  return cell({
+    kind: "path",
+    text: "Boat → Winter costs ← Harbor review",
+    value: [ids[0], "e1", ids[1], "e2", ids[2]],
+    nodes: [boat, costs, review],
+    relations: [
+      { id: "e1", relation: "contains", from: ids[0], to: ids[1] },
+      { id: "e2", relation: "okf:links_to", from: ids[2], to: ids[1] },
+    ],
+  });
+};
+const tag: GraphPlacedNodeVm = {
+  node: {
+    id: "tag:work",
+    kind: "Tag",
+    title: "work",
+    link: "",
+    priority: "normal",
+    importance: null,
+    date: null,
+  },
+  incoming: 0,
+  file_extension: null,
+  collection: null,
+  path: [],
+};
+
+type Answers = Record<string, Partial<GraphCypherOutput> | Error>;
+
+/** The river over the fixture; with `answers`, every query that is run is answered by them. */
+async function opened(answers?: () => Answers) {
+  const transport = riverTransport({
+    domains: [...RIVER_DRIVES],
+    answer: (operation, input) => {
+      if (operation !== "graph.cypher" || answers === undefined) return undefined;
+      const { target, check } = input as Cypher;
+      const said = check === true ? {} : (answers()[target.domain] ?? {});
+      if (said instanceof Error) throw said;
+      return {
+        ok: true,
+        domain: target.domain,
+        revision: "0",
+        columns: [],
+        rows: [],
+        truncated: false,
+        elapsed_ms: 11,
+        problem: null,
+        ...said,
+      } satisfies GraphCypherOutput;
+    },
+  });
+  growSearch();
+  resetCoreClientForTest(createCoreClient(transport));
+  render(<RiverView shell={shell} />);
+  await waitFor(() => expect(document.querySelector(".journey-face [data-row]")).not.toBeNull());
+  return transport;
+}
+
+const bar = () => screen.getByRole("searchbox", { name: "Search every drive" });
+const stone = () => {
+  const el = document.querySelector<HTMLElement>('[data-stone="journey-search"]');
+  if (el === null) throw new Error("no search stone");
+  return el;
+};
+const river = () => document.querySelector<HTMLElement>('[data-place="river"]')?.dataset.stone;
+const table = () => screen.findByRole("table");
+const link = (name: string) => within(stone()).getByRole("link", { name });
+const key = (name: string, more: object = {}) =>
+  fireEvent.keyDown(document.activeElement as Element, { key: name, ...more });
+const lines = (el: HTMLElement) =>
+  [...el.querySelectorAll<HTMLElement>("[data-index]")].map((row) =>
+    [...row.querySelectorAll("th, td")].map((one) => one.textContent),
+  );
+
+const editor = async () => {
+  const el = await screen.findByRole("combobox", { name: "Cypher query" });
+  const view = EditorView.findFromDOM(el);
+  if (view === null) throw new Error("no editor");
+  return { el, view };
+};
+const write = (view: EditorView, insert: string) =>
+  act(() => {
+    const changes = { from: 0, to: view.state.doc.length, insert };
+    view.dispatch({ changes, selection: { anchor: insert.length }, userEvent: "input.type" });
+  });
+const run = (el: Element) => fireEvent.keyDown(el, { key: "Enter", ctrlKey: true, keyCode: 13 });
+/** Write a query and run it, up to its table. */
+async function asked(query = "MATCH (n) RETURN n, count(n)") {
+  fireEvent.click(bar());
+  fireEvent.click(screen.getByRole("tab", { name: "Cypher" }));
+  const { el, view } = await editor();
+  write(view, query);
+  run(el);
+  await waitFor(() => stone());
+}
+
+async function axeSerious(root: Element) {
+  const found = await axe.run(root, {
+    resultTypes: ["violations"],
+    rules: { "color-contrast": { enabled: false } },
+  });
+  return found.violations
+    .filter((one) => one.impact === "serious" || one.impact === "critical")
+    .map((one) => `${one.id}: ${one.nodes.map((node) => node.html.slice(0, 120)).join(" | ")}`);
+}
+
+describe("a query's answer as a table (E05-REQ-16)", () => {
+  it("has the columns' names, numbers in line, and says how many rows, where and how fast", async () => {
+    await opened(() => ({
+      [TG]: {
+        columns: ["folder", "files", "share"],
+        rows: [
+          [node("Session records"), number(212), number(0.8333333333333334)],
+          [node("Boat"), number(4), number(0.5)],
+        ],
+      },
+    }));
+    await asked();
+    const answer = await table();
+    expect(
+      within(answer)
+        .getAllByRole("columnheader")
+        .map((one) => one.textContent),
+    ).toEqual(["folder", "files", "share"]);
+    const files = within(answer).getByRole("cell", { name: "212" });
+    expect(files).toHaveAttribute("data-numbers");
+    expect(lines(answer)).toEqual([
+      ["Session records", "212", "0.8333"],
+      ["Boat", "4", "0.5000"],
+    ]);
+    expect(within(answer).getByTitle("0.8333333333333334")).toBeInTheDocument();
+    expect(within(stone()).getByText("2 rows")).toBeInTheDocument();
+    expect(within(stone()).getByText("2 of 2")).toBeInTheDocument();
+    // One drive answered with rows: it has no heading, the foot says which.
+    expect(within(stone()).getByText("tgdrive, 11 ms")).toBeInTheDocument();
+    expect(await axeSerious(stone())).toEqual([]);
+  });
+
+  it("shows three things of a list and how many more, counted from its value", async () => {
+    const seven = [
+      "Harbor review",
+      "Winter costs",
+      "Insurance",
+      "Crane booking",
+      "Antifouling",
+      "Crew rota",
+      "Fee table",
+    ];
+    // As many as a drive draws.
+    const twenty = Array.from({ length: 20 }, (_, n) => seven[n % seven.length]);
+    await opened(() => ({
+      [TG]: {
+        columns: ["folder", "files"],
+        rows: [
+          [node("Boat"), listOf(seven.map(placed))],
+          [node("Harbor"), listOf(seven.slice(0, 3).map(placed))],
+          [node("Session records"), listOf(twenty.map(placed), 192)],
+          [node("Notes"), listOf([])],
+        ],
+      },
+    }));
+    await asked();
+    expect(lines(await table()).map(([, files]) => files)).toEqual([
+      "Harbor reviewWinter costsInsurance+4",
+      "Harbor reviewWinter costsInsurance",
+      "Harbor reviewWinter costsInsurance+209",
+      "–nothing",
+    ]);
+    // A press shows those that came, in place.
+    const [four] = within(stone()).getAllByRole("button", { name: /^Show \d+ more$/ });
+    expect(four).toHaveAccessibleName("Show 4 more");
+    fireEvent.click(four);
+    expect(four).toHaveAttribute("aria-expanded", "true");
+    expect(link("Crane booking")).toBeInTheDocument();
+    fireEvent.click(within(stone()).getByRole("button", { name: "Show fewer" }));
+    expect(within(stone()).queryByRole("link", { name: "Crane booking" })).toBeNull();
+  });
+
+  it("says a path in its cell, each arrow as its relation goes", async () => {
+    await opened(() => ({
+      [TG]: {
+        columns: ["way", "steps"],
+        rows: [
+          [path(), number(2)],
+          [path(), number(2)],
+        ],
+      },
+    }));
+    await asked();
+    expect(lines(await table())[0]).toEqual([
+      "Boat→containsWinter costs←links to, the other wayHarbor review",
+      "2",
+    ]);
+  });
+
+  it("draws one path down the stone, with where each step is and what joins it", async () => {
+    await opened(() => ({ [TG]: { columns: ["way"], rows: [[path()]] } }));
+    await asked("MATCH way = (a)--(b)--(c) RETURN way");
+    await table();
+    const steps = within(within(stone()).getByRole("list")).getAllByRole("listitem");
+    expect(steps.map((one) => one.textContent)).toEqual([
+      "BoatNotes",
+      "containscontainsWinter costsNotes › Boat",
+      "links tolinks to, the other wayHarbor reviewSession records",
+    ]);
+    expect(within(stone()).getByRole("rowheader", { name: "way" })).toBeInTheDocument();
+    expect(within(stone()).getByText("tgdrive, 11 ms")).toBeInTheDocument();
+    // Up and down go along it; up from its first step leaves for the bar.
+    expect(link("Boat")).toHaveFocus();
+    key("ArrowDown");
+    key("ArrowDown");
+    expect(link("Harbor review")).toHaveFocus();
+    key("ArrowUp");
+    key("ArrowUp");
+    expect(link("Boat")).toHaveFocus();
+    key("ArrowUp");
+    expect(screen.getByRole("button", { name: /^Change the query/ })).toHaveFocus();
+    expect(await axeSerious(stone())).toEqual([]);
+  });
+
+  it("is a sheet when it is one row, each column's name over its value", async () => {
+    await opened(() => ({
+      [TG]: {
+        columns: ["file", "said", "gone"],
+        rows: [[node("Boat"), text("x".repeat(300)), none]],
+      },
+    }));
+    await asked();
+    expect(lines(await table())).toEqual([
+      ["file", "BoatNotes"],
+      ["said", "x".repeat(300)],
+      ["gone", "–nothing"],
+    ]);
+  });
+
+  it("shows a tag as its word, and one column of tags is no list of files", async () => {
+    await opened(() => ({
+      [TG]: {
+        columns: ["tag"],
+        rows: [
+          [nodeOf(tag)],
+          [nodeOf(tag)],
+          [cell({ kind: "map", text: "{a: 1}", value: { a: 1 } })],
+        ],
+      },
+    }));
+    await asked();
+    expect(lines(await table())).toEqual([["work"], ["work"], ["{a: 1}"]]);
+    expect(within(stone()).queryByRole("link")).toBeNull();
+    // Nothing to go to: the arrows scroll it, and up from its top leaves for the bar.
+    const rows = within(stone()).getByRole("region", { name: "Rows" });
+    expect(rows).toHaveFocus();
+    key("ArrowDown");
+    expect(rows).toHaveFocus();
+    key("ArrowUp");
+    expect(screen.getByRole("button", { name: /^Change the query/ })).toHaveFocus();
+    expect(await axeSerious(stone())).toEqual([]);
+  });
+
+  it("stands two columns of nodes as a table: which file is in which folder", async () => {
+    await opened(() => ({
+      [TG]: {
+        columns: ["file", "folder"],
+        rows: [
+          [node("Harbor review"), node("Session records")],
+          [node("Winter costs"), node("Boat")],
+        ],
+      },
+    }));
+    await asked();
+    expect(lines(await table())).toEqual([
+      ["Harbor review", "Session records"],
+      ["Winter costs", "Boat"],
+    ]);
+    // Where they were found is where each row's first thing is, not where its folder is.
+    const banked = [...document.querySelectorAll<HTMLElement>('[data-place="right"]')];
+    expect(banked.map((one) => one.textContent)).toEqual([
+      expect.stringMatching(/Session records.*1 found here/),
+      expect.stringMatching(/Boat.*1 found here/),
+    ]);
+  });
+
+  it("puts each drive's rows under its heading, and says what is not all there", async () => {
+    const many = Array.from({ length: 200 }, (_, n) => [text(`row ${n}`), number(n)]);
+    await opened(() => ({
+      [TG]: { columns: ["name", "n"], rows: many, truncated: true },
+      [NEURA]: { columns: ["name", "n"], rows: [[text("offer"), number(1)]], elapsed_ms: 19 },
+      [HOME]: new Error("no"),
+    }));
+    await asked();
+    const answer = await table();
+    expect(
+      within(answer)
+        .getAllByRole("rowheader")
+        .map((one) => one.textContent),
+    ).toEqual(["tg tgdrive200 rows"]);
+    expect(within(stone()).getByText("201 rows")).toBeInTheDocument();
+    expect(
+      within(stone()).getByText("The first 200 rows of tgdrive. Add LIMIT or narrow it."),
+    ).toBeInTheDocument();
+    expect(within(stone()).getByRole("alert")).toHaveTextContent(
+      "keeper could not read makidrive here.",
+    );
+    expect(within(stone()).getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(within(stone()).getByText("2 drives, 19 ms")).toBeInTheDocument();
+    // Only what is near is drawn, and all of it is told.
+    expect(lines(answer).length).toBeLessThan(120);
+    expect(answer).toHaveAttribute("aria-rowcount", "202");
+  });
+
+  it("says that it matched nothing, and offers nothing to copy", async () => {
+    await opened(() => ({}));
+    await asked();
+    expect(within(stone()).getByText("The query ran and matched nothing.")).toBeInTheDocument();
+    expect(within(stone()).queryByRole("button", { name: "Copy" })).toBeNull();
+  });
+});
+
+describe("a name one drive has (E05-REQ-11)", () => {
+  const problem = (message: string) => ({
+    problem: { message, start: 9, end: 14, unfinished: false, replacement: null },
+  });
+
+  it("shows the rows there are and one line that says which drives have it not", async () => {
+    await opened(() => ({
+      [TG]: problem("No kind is called `Berth` here: there are Collection and Resource."),
+      [NEURA]: {
+        columns: ["n", "m"],
+        rows: [
+          [text("a"), text("b")],
+          [text("c"), text("d")],
+        ],
+      },
+      [HOME]: problem("No kind is called `Berth` here: there is only Resource."),
+    }));
+    await asked("MATCH (b:Berth) RETURN b.n AS n, b.m AS m");
+    await table();
+    expect(within(stone()).getByText("tgdrive and makidrive have no “Berth”.")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("says in the drive's own words what else kept it from answering", async () => {
+    await opened(() => ({
+      [TG]: problem(
+        "`depth` could be `my:depth` or `yr:depth`: write the one you mean in backticks.",
+      ),
+      [NEURA]: { columns: ["n"], rows: [[text("a")]] },
+      [HOME]: problem("This device keeps no search index of makidrive."),
+    }));
+    await asked();
+    await table();
+    expect(within(stone()).getByText(/^tgdrive:/)).toHaveTextContent(
+      "tgdrive: depth could be my:depth or yr:depth: write the one you mean in backticks.",
+    );
+    expect(
+      within(stone()).getByText("This device keeps no search index of makidrive."),
+    ).toBeInTheDocument();
+  });
+
+  it("is what the fixture's drives answer too: only neuradrive has a `sprint`", async () => {
+    await opened();
+    await asked("MATCH (file:Resource) WHERE file.sprint IS NOT NULL RETURN file, file.sprint");
+    await table();
+    expect(
+      within(stone()).getByText("tgdrive and makidrive have no “sprint”."),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("acting on a node in a cell (E05-REQ-17)", () => {
+  const rows = () => ({
+    [TG]: {
+      columns: ["n", "file", "folder", "links"],
+      rows: [
+        [
+          number(1),
+          node("Harbor review"),
+          node("Session records"),
+          listOf(["Winter costs", "Insurance"].map(placed)),
+        ],
+        [number(2), none, none, none],
+        [number(3), node("Winter costs"), node("Boat"), none],
+        [number(4), node("Insurance"), none, listOf([placed("Winter costs")])],
+      ],
+    },
+  });
+
+  it("walks by the arrows, over a row with nothing in it, and leaves upward for the bar", async () => {
+    await opened(rows);
+    await asked();
+    await table();
+    expect(link("Harbor review")).toHaveFocus();
+    const at = () => (document.activeElement as HTMLElement).dataset.at;
+    // One thing is in the Tab order: where the person was last.
+    const tabs = () =>
+      [...stone().querySelectorAll<HTMLElement>("[data-row]")].filter((one) => one.tabIndex === 0);
+    expect(tabs()).toHaveLength(1);
+    key("ArrowRight");
+    expect(at()).toBe("0.2.0");
+    key("ArrowRight");
+    key("ArrowRight");
+    expect(at()).toBe("0.3.1");
+    key("ArrowRight");
+    expect(at()).toBe("0.3.1");
+    // The nearest column that has something.
+    key("ArrowDown");
+    expect(at()).toBe("2.2.0");
+    expect(tabs().map((one) => one.dataset.at)).toEqual(["2.2.0"]);
+    key("ArrowDown");
+    expect(at()).toBe("3.1.0");
+    key("ArrowDown");
+    expect(at()).toBe("3.1.0");
+    key("Home");
+    expect(at()).toBe("0.1.0");
+    key("End");
+    expect(at()).toBe("3.1.0");
+    key("PageUp");
+    expect(at()).toBe("0.1.0");
+    key("ArrowUp");
+    expect(screen.getByRole("button", { name: /^Change the query/ })).toHaveFocus();
+  });
+
+  it("picks a file by a click, and opens it by a double click, Enter, Ctrl Enter and its arrow", async () => {
+    await opened(rows);
+    await asked();
+    await table();
+    fireEvent.click(link("Harbor review"));
+    expect(link("Harbor review")).toHaveAttribute("aria-current", "true");
+    expect(river()).toBe("journey-search");
+    expect(openWindow).not.toHaveBeenCalled();
+    fireEvent.click(within(stone()).getByRole("button", { name: "Open Harbor review" }));
+    await waitFor(() => expect(openWindow).toHaveBeenCalledTimes(1));
+    fireEvent.doubleClick(link("Harbor review"));
+    await waitFor(() => expect(openWindow).toHaveBeenCalledTimes(2));
+    key("Enter");
+    await waitFor(() => expect(openWindow).toHaveBeenCalledTimes(3));
+    key("Enter", { ctrlKey: true });
+    await waitFor(() => expect(openWindow).toHaveBeenCalledTimes(4));
+    // The same file in two cells is picked in both.
+    const [first, second] = within(stone()).getAllByRole("link", { name: "Winter costs" });
+    fireEvent.click(first);
+    expect(second).toHaveAttribute("aria-current", "true");
+  });
+
+  it("travels to a folder by a click and by Enter, and the search ends", async () => {
+    await opened(rows);
+    await asked();
+    await table();
+    link("Boat").focus();
+    key("Enter");
+    await waitFor(() => expect(river()).toBe("n-search-boat"));
+    expect(document.querySelector('[data-stone="journey-search"]')).toBeNull();
+  });
+
+  it("inspects with I, and gives the cursor back", async () => {
+    await opened(rows);
+    await asked();
+    await table();
+    key("i");
+    expect(
+      await screen.findByRole("heading", { name: "Harbor review", level: 3 }),
+    ).toBeInTheDocument();
+    expect(link("Harbor review")).toHaveFocus();
+    key("Escape");
+    expect(screen.queryByRole("heading", { name: "Harbor review", level: 3 })).toBeNull();
+    expect(link("Harbor review")).toHaveFocus();
+  });
+
+  it("has a row's menu, by the key and beside it, and comes back from what stays here", async () => {
+    await opened(rows);
+    await asked();
+    await table();
+    link("Session records").focus();
+    key("F10", { shiftKey: true });
+    const menu = await screen.findByRole("menu", { name: "Session records actions" });
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((one) => one.textContent),
+    ).toEqual([
+      "Open↵",
+      "Open in a windowCtrl ↵",
+      "Show on the map",
+      "InspectI",
+      "Only under this folder",
+      "Copy link",
+      "Copy title",
+    ]);
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Copy title" }));
+    expect(writeText).toHaveBeenCalledWith("Session records");
+    expect(link("Session records")).toHaveFocus();
+    // Beside its things, a row's menu is its first one's.
+    fireEvent.contextMenu(within(stone()).getByRole("cell", { name: "3" }));
+    expect(await screen.findByRole("menu", { name: "Winter costs actions" })).toBeInTheDocument();
+  });
+
+  it("keeps the rows that hold something under a folder", async () => {
+    await opened(rows);
+    await asked();
+    await table();
+    fireEvent.contextMenu(link("Boat"), { clientX: 9, clientY: 9 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Only under this folder" }));
+    // Each of them has a file of the folder in some cell; the empty one has none.
+    await waitFor(() => expect(within(stone()).getByText("3 rows")).toBeInTheDocument());
+    expect(within(stone()).getByRole("button", { name: "Only under Boat" })).toBeInTheDocument();
+  });
+
+  it("goes to the last of many rows, which was not drawn", async () => {
+    const file = node("Harbor review");
+    await opened(() => ({
+      [TG]: {
+        columns: ["file", "n"],
+        rows: Array.from({ length: 200 }, (_, n) => [file, number(n)]),
+      },
+    }));
+    await asked();
+    await table();
+    key("End");
+    expect((document.activeElement as HTMLElement).dataset.at).toBe("199.0.0");
+    key("PageUp");
+    expect((document.activeElement as HTMLElement).dataset.at).toBe("189.0.0");
+  });
+});
+
+describe("Copy", () => {
+  const two = () => ({
+    [TG]: { columns: ["folder", "files"], rows: [[node("Boat"), number(4)]] },
+    [NEURA]: { columns: ["folder", "files"], rows: [[none, number(0)]] },
+  });
+
+  it("copies the whole answer in the format picked, says so, and keeps the cursor", async () => {
+    await opened(two);
+    await asked();
+    await table();
+    const copy = within(stone()).getByRole("button", { name: "Copy" });
+    copy.focus();
+    fireEvent.click(copy);
+    expect(copy).toHaveAttribute("aria-expanded", "true");
+    const menu = screen.getByRole("menu", { name: "Copy the answer" });
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((one) => one.textContent),
+    ).toEqual(["Copy as Markdown", "Copy as CSV", "Copy as JSON"]);
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Copy as CSV" }));
+    await waitFor(() => expect(copy).toHaveTextContent("Copied as CSV"));
+    expect(writeText).toHaveBeenCalledWith("drive,folder,files\ntgdrive,Boat,4\nneuradrive,,0\n");
+    expect(copy).toHaveFocus();
+  });
+
+  it("says when it could not", async () => {
+    writeText.mockRejectedValue(new Error("refused"));
+    await opened(two);
+    await asked();
+    await table();
+    const copy = within(stone()).getByRole("button", { name: "Copy" });
+    fireEvent.click(copy);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy as JSON" }));
+    await waitFor(() => expect(copy).toHaveTextContent("keeper could not copy it"));
+  });
+});
+
+describe("the panel's questions, end to end (E05-REQ-14)", () => {
+  /** Each question, what goes into its blanks, its title then, and how its answer stands. */
+  const QUESTIONS: [string, string[], string, "list" | "table"][] = [
+    ["Files linked from a note", ["Harbor walk"], "Files linked from Harbor walk", "list"],
+    ["What links to a note", ["Harbor walk"], "What links to Harbor walk", "list"],
+    ["Everything in a folder, at any depth", ["Boat"], "Everything in Boat, at any depth", "list"],
+    ["Folders holding the most files", [], "Folders holding the most files", "table"],
+    [
+      "Everything tagged #tag and what it links to",
+      ["harbor"],
+      "Everything tagged #harbor and what it links to",
+      "table",
+    ],
+    ["Notes with no links at all", [], "Notes with no links at all", "list"],
+    [
+      "How this and that are connected",
+      ["Harbor walk", "Winter costs"],
+      "How Harbor walk and Winter costs are connected",
+      "table",
+    ],
+    [
+      "What means the same as words, and its folder",
+      ["mooring fee"],
+      "What means the same as mooring fee, and its folder",
+      "table",
+    ],
+    ["Files whose property is value", ["status", "draft"], "Files whose status is draft", "list"],
+    [
+      "What changed most recently in a folder",
+      ["Notes"],
+      "What changed most recently in Notes",
+      "table",
+    ],
+    ["Tags used together with #tag", ["harbor"], "Tags used together with #harbor", "table"],
+    ["The most linked files", [], "The most linked files", "table"],
+  ];
+
+  it.each(QUESTIONS)("%s", async (name, blanks, title, stands) => {
+    await opened();
+    fireEvent.click(bar());
+    fireEvent.click(screen.getByRole("tab", { name: "Cypher" }));
+    const { el, view } = await editor();
+    const list = await screen.findByRole("region", { name: "Templates" });
+    fireEvent.click(await within(list).findByRole("button", { name }));
+    for (const [at, blank] of blanks.entries()) {
+      await waitFor(() => expect(view.state.selection.main.empty).toBe(false));
+      act(() => {
+        view.dispatch({ ...view.state.replaceSelection(blank), userEvent: "input.type" });
+      });
+      if (at === blanks.length - 1) break;
+      // The list of names may be open: it closes, and Tab goes on.
+      fireEvent.keyDown(el, { key: "Escape", keyCode: 27 });
+      fireEvent.keyDown(el, { key: "Tab", keyCode: 9 });
+    }
+    run(el);
+    expect(await screen.findByRole("heading", { name: title })).toBeInTheDocument();
+    if (stands === "table") expect(lines(await table()).length).toBeGreaterThan(0);
+    else {
+      const found = within(stone()).getByRole("list", { name: "Search results" });
+      expect(within(found).getAllByRole("link").length).toBeGreaterThan(0);
+    }
+  });
+
+  it("keeps a question under Recent with its sentence and its rows, and stands it up again", async () => {
+    const t = await opened();
+    fireEvent.click(bar());
+    fireEvent.click(
+      await within(screen.getByRole("region", { name: "Ask the graph" })).findByRole("button", {
+        name: "Folders holding the most files",
+      }),
+    );
+    const { el, view } = await editor();
+    const query = view.state.doc.toString();
+    run(el);
+    const before = lines(await table());
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    fireEvent.click(bar());
+    const recent = within(screen.getByRole("region", { name: "Recent" })).getByRole("button");
+    expect(recent).toHaveTextContent(/^Folders holding the most files\d+ rows$/);
+    const asked = t.calls.length;
+    fireEvent.click(recent);
+    expect(lines(await table())).toEqual(before);
+    expect(t.calls.length).toBeGreaterThan(asked);
+    expect(
+      screen.getByRole("heading", { name: "Folders holding the most files" }),
+    ).toBeInTheDocument();
+    // The query is in the bar, whole.
+    fireEvent.click(screen.getByRole("button", { name: /^Change the query/ }));
+    expect((await editor()).view.state.doc.toString()).toBe(query);
+  });
+});

@@ -5,8 +5,10 @@
  * property whose short name two namespaces share — so the names completion offers are the names a
  * query finds something with: the vocabulary is counted from the same graph the answers come from.
  *
- * It runs what the panel writes, the twelve questions and every sentence of the builder, and finds
- * the usual mistakes by simple rules. It is not Cypher: that is `keeper-cypher`.
+ * It runs what the panel writes, the twelve questions and every sentence of the builder, the
+ * columns of one pattern a hand may write ({@link runByHand}) and `CALL db.*`, and finds the usual
+ * mistakes by simple rules, in the engine's own words. It is not Cypher: that is `keeper-cypher`.
+ * Cells are as the engine draws them: the first 20 nodes, and the id of every one in `value`.
  */
 
 import { isKeyword, sameName, tokens, unquote } from "@/components/graph-journey/cypher/language";
@@ -29,19 +31,20 @@ import type {
   GraphVocabularyOutput,
   Vocabulary,
 } from "@/lib/core/gen/operations";
-import { findNodes, riverRevision, viewNode } from "./river-fixture";
+import { findNodes, riverRevision, TEAM_DOMAIN, viewNode } from "./river-fixture";
 
 type Value = string | number | boolean | string[];
 
 interface Thing {
   id: string;
   kind: string;
-  /** Its node on the map; a tag has none. */
-  placed: GraphPlacedNodeVm | null;
+  /** Its node; a tag's stands nowhere on the map. */
+  placed: GraphPlacedNodeVm;
   has: Record<string, Value>;
 }
 
 interface Edge {
+  id: string;
   type: string;
   from: Thing;
   to: Thing;
@@ -84,12 +87,36 @@ function everything(target: Vocabulary["target"]): GraphPlacedNodeVm[] {
   return found.sort((a, b) => a.node.id.localeCompare(b.node.id));
 }
 
+const tagged = (text: string): Thing => ({
+  id: `tag:${text}`,
+  kind: "Tag",
+  placed: {
+    node: {
+      id: `tag:${text}`,
+      kind: "Tag",
+      title: text,
+      link: "",
+      priority: "normal",
+      importance: null,
+      date: null,
+    },
+    incoming: 0,
+    file_extension: null,
+    collection: null,
+    path: [],
+  },
+  has: { text },
+});
+
 function build(target: Vocabulary["target"]): Graph {
   const placed = everything(target);
   const things = new Map<string, Thing>();
   const tags = new Map<string, Thing>();
   const edges: Edge[] = [];
   const files: Thing[] = [];
+  const join = (type: string, from: Thing, to: Thing) => {
+    edges.push({ id: `e${edges.length + 1}`, type, from, to });
+  };
   for (const at of placed) {
     const { node } = at;
     const seen = viewNode({ target, node: node.id });
@@ -113,26 +140,28 @@ function build(target: Vocabulary["target"]): Graph {
     if (n % 11 === 0) has.reviewed = n % 2 === 0;
     if (n % 13 === 0) has["`okf:source`"] = "scan";
     if (n % 17 === 0) has["`mail:source`"] = "inbox";
+    // A property one drive alone uses.
+    if (target.domain === TEAM_DOMAIN.domain && n % 2 === 0) has.sprint = `2026-${48 + (n % 5)}`;
     const own = new Set([
       ...seen.tags,
       ...(n % 3 === 1 ? [TAGS[n % TAGS.length], TAGS[(n * 5) % 8]] : []),
     ]);
     has.tags = [...own];
     for (const text of own) {
-      const tag = tags.get(text) ?? { id: `tag:${text}`, kind: "Tag", placed: null, has: { text } };
+      const tag = tags.get(text) ?? tagged(text);
       tags.set(text, tag);
-      edges.push({ type: HAS_TAG, from: thing, to: tag });
+      join(HAS_TAG, thing, tag);
     }
   }
   const linked = new Set<string>();
   const link = (from: Thing | undefined, to: Thing) => {
     if (from === undefined || from === to || linked.has(`${from.id} ${to.id}`)) return;
     linked.add(`${from.id} ${to.id}`);
-    edges.push({ type: LINKS, from, to });
+    join(LINKS, from, to);
   };
   for (const thing of things.values()) {
     const parent = thing.placed?.collection && things.get(thing.placed.collection.id);
-    if (parent) edges.push({ type: CONTAINS, from: parent, to: thing });
+    if (parent) join(CONTAINS, parent, thing);
     for (const { source } of viewNode({ target, node: thing.id }).incoming) {
       link(things.get(source.id), thing);
     }
@@ -258,12 +287,15 @@ export function readVocabulary(input: Vocabulary): GraphVocabularyOutput {
 
 const name = (thing: Thing) => String(thing.has.name ?? thing.has.text);
 
+/** The most nodes the engine draws in one cell. */
+const DRAWN = 20;
+
 const cell = {
   node: (thing: Thing): GraphCypherCellVm => ({
     kind: "node",
     text: name(thing),
     value: thing.id,
-    nodes: thing.placed ? [thing.placed] : [],
+    nodes: [thing.placed],
     relations: [],
   }),
   value: (value: Value | null): GraphCypherCellVm => ({
@@ -275,17 +307,33 @@ const cell = {
           : typeof value === "string"
             ? "text"
             : (typeof value as "number" | "boolean"),
-    text: value === null ? "" : String(value),
+    text: value === null ? "" : Array.isArray(value) ? value.join(", ") : String(value),
     value,
     nodes: [],
     relations: [],
   }),
-  many: (kind: "list" | "path", things: Thing[]): GraphCypherCellVm => ({
-    kind,
-    text: things.map(name).join(kind === "path" ? " → " : ", "),
+  list: (things: Thing[]): GraphCypherCellVm => ({
+    kind: "list",
+    text:
+      things.slice(0, DRAWN).map(name).join(", ") +
+      (things.length > DRAWN ? `, … (${things.length} files)` : ""),
     value: things.map(({ id }) => id),
-    nodes: things.flatMap(({ placed }) => (placed ? [placed] : [])),
+    nodes: things.slice(0, DRAWN).map(({ placed }) => placed),
     relations: [],
+  }),
+  /** A path: its things, and the edge each was reached by. */
+  path: (steps: { thing: Thing; by: Edge | null }[]): GraphCypherCellVm => ({
+    kind: "path",
+    text: steps
+      .map(({ thing, by }) => (by === null ? "" : by.to === thing ? " → " : " ← ") + name(thing))
+      .join(""),
+    value: steps.flatMap(({ thing, by }) => (by === null ? [thing.id] : [by.id, thing.id])),
+    nodes: steps.slice(0, DRAWN).map(({ thing }) => thing.placed),
+    relations: steps
+      .slice(0, DRAWN + 1)
+      .flatMap(({ by }) =>
+        by === null ? [] : [{ id: by.id, relation: by.type, from: by.from.id, to: by.to.id }],
+      ),
   }),
 };
 
@@ -382,19 +430,24 @@ function under(graph: Graph, folder: string): Thing[] {
   return [...found].filter((thing) => !start.includes(thing));
 }
 
-function connection(graph: Graph, from: string, to: string): Thing[] {
-  const before = new Map<Thing, Thing | null>(
+/** The shortest way from something called `from` to something called `to`, and by which edges. */
+function connection(graph: Graph, from: string, to: string) {
+  const before = new Map<Thing, { thing: Thing; by: Edge } | null>(
     graph.things.filter((thing) => name(thing) === from).map((thing) => [thing, null]),
   );
   for (const thing of before.keys()) {
     if (name(thing) === to) {
-      const path: Thing[] = [];
-      for (let at: Thing | null = thing; at !== null; at = before.get(at) ?? null) path.unshift(at);
+      const path: { thing: Thing; by: Edge | null }[] = [];
+      for (let at: Thing | null = thing; at !== null; ) {
+        const step: { thing: Thing; by: Edge } | null = before.get(at) ?? null;
+        path.unshift({ thing: at, by: step?.by ?? null });
+        at = step?.thing ?? null;
+      }
       return path;
     }
-    for (const edge of graph.edges) {
-      const next = edge.from === thing ? edge.to : edge.to === thing ? edge.from : null;
-      if (next !== null && !before.has(next)) before.set(next, thing);
+    for (const by of graph.edges) {
+      const next = by.from === thing ? by.to : by.to === thing ? by.from : null;
+      if (next !== null && !before.has(next)) before.set(next, { thing, by });
     }
   }
   return [];
@@ -423,10 +476,7 @@ function runQuestion(graph: Graph, id: string, blanks: Blank[]): Table {
     case "tagged":
       return {
         columns: ["thing", "links"],
-        rows: tagged.map((thing) => [
-          cell.node(thing),
-          cell.many("list", ends(graph, LINKS, thing)),
-        ]),
+        rows: tagged.map((thing) => [cell.node(thing), cell.list(ends(graph, LINKS, thing))]),
       };
     case "tags-together": {
       const others = tagged.flatMap((thing) => ends(graph, HAS_TAG, thing)).map(name);
@@ -451,7 +501,7 @@ function runQuestion(graph: Graph, id: string, blanks: Blank[]): Table {
     }
     case "connected": {
       const path = connection(graph, first, second);
-      return { columns: ["path"], rows: path.length > 0 ? [[cell.many("path", path)]] : [] };
+      return { columns: ["path"], rows: path.length > 0 ? [[cell.path(path)]] : [] };
     }
     case "same-meaning": {
       const files = graph.things.filter(({ kind }) => kind === "Resource").slice(0, 8);
@@ -471,6 +521,99 @@ function runQuestion(graph: Graph, id: string, blanks: Blank[]): Table {
     default:
       return { columns: [], rows: [] };
   }
+}
+
+/** What `CALL db.labels()` and its like answer: every name in use, whole. */
+function runDatabase(names: GraphVocabularyOutput, query: string): Table | null {
+  const [, asked] = /^CALL\s+db\.(\w+)\(\)/i.exec(query.trim()) ?? [];
+  const listed = {
+    labels: names.kinds.map(({ name }) => name),
+    relationshipTypes: names.relations.map(({ name }) => name),
+    propertyKeys: names.properties.map(({ key }) => key),
+  }[asked ?? ""];
+  if (listed === undefined) return null;
+  return {
+    columns: [asked],
+    rows: listed.map((name) => [cell.value(name.replace(/`/g, ""))]),
+  };
+}
+
+/**
+ * `MATCH (file:Resource) WHERE file.sprint IS NOT NULL RETURN file, file.path, file.pages AS length
+ * ORDER BY file.pages DESC LIMIT 5`, with `-[:contains]->(other)` or not: the columns a hand asks
+ * for, of one pattern.
+ */
+function runByHand(graph: Graph, query: string): Table | null {
+  const text = query.replace(/\s+/g, " ").trim();
+  const [, first, kind, relation, second, where, returned, order, down, most] =
+    /^MATCH \((\w+)(?::(\w+))?\)(?:-\[:(\w+)\]->\((\w+)[^)]*\))?(?: WHERE (.+?))? RETURN (.+?)(?: ORDER BY ([\w.]+)( DESC)?)?(?: LIMIT (\d+))?$/i.exec(
+      text,
+    ) ?? [];
+  if (first === undefined) return null;
+  const items = returned.split(",").map((item) => {
+    const [what, as] = item.trim().split(/ AS /i);
+    const [variable, key] = what.split(".");
+    return { variable, key, column: as ?? what };
+  });
+  if (items.some(({ variable }) => variable !== first && variable !== second)) return null;
+  const found = graph.things.filter((thing) => kind === undefined || sameKind(kind, thing.kind));
+  let rows: Record<string, Thing>[] = found.map((thing) => ({ [first]: thing }));
+  if (relation !== undefined) {
+    rows = rows.flatMap((row) =>
+      ends(graph, relation, row[first]).map((other) => ({ ...row, [second]: other })),
+    );
+  }
+  const [, of, wanted] = /^(\w+)\.(\w+) IS NOT NULL$/i.exec(where ?? "") ?? [];
+  if (of !== undefined) rows = rows.filter((row) => row[of]?.has[wanted] !== undefined);
+  if (order !== undefined) {
+    const [variable, key] = order.split(".");
+    const by = (row: Record<string, Thing>) => row[variable]?.has[key ?? "name"] ?? "";
+    rows.sort((a, b) => {
+      const [x, y] = [by(a), by(b)];
+      const less =
+        typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y));
+      return down === undefined ? less : -less;
+    });
+  }
+  return {
+    columns: items.map(({ column }) => column),
+    rows: rows
+      .slice(0, most === undefined ? undefined : Number(most))
+      .map((row) =>
+        items.map(({ variable, key }) =>
+          key === undefined ? cell.node(row[variable]) : cell.value(row[variable].has[key] ?? null),
+        ),
+      ),
+  };
+}
+
+/** `MATCH path = (:Collection {name: 'Notes'})-[:contains*]->(thing) RETURN path, …`: each way down. */
+function runWaysDown(graph: Graph, query: string): Table | null {
+  const [, path, from, more] =
+    /^MATCH\s+(\w+)\s*=\s*\([^)]*name: '([^']+)'\}\)-\[:contains\*\]->\(\w+\)\s+RETURN\s+\1(\s*,\s*length\()?/i.exec(
+      query,
+    ) ?? [];
+  if (path === undefined) return null;
+  type Step = { thing: Thing; by: Edge | null };
+  const ways: Step[][] = [];
+  const down = (way: Step[]) => {
+    const last = way[way.length - 1].thing;
+    for (const by of graph.edges) {
+      if (by.type !== CONTAINS || by.from !== last) continue;
+      ways.push([...way, { thing: by.to, by }]);
+      down([...way, { thing: by.to, by }]);
+    }
+  };
+  const start = graph.things.find((thing) => thing.kind === "Collection" && name(thing) === from);
+  if (start !== undefined) down([{ thing: start, by: null }]);
+  ways.sort((a, b) => b.length - a.length);
+  return {
+    columns: more === undefined ? [path] : [path, "steps"],
+    rows: ways.map((way) => [
+      cell.path(way),
+      ...(more === undefined ? [] : [cell.value(way.length - 1)]),
+    ]),
+  };
 }
 
 /** How many letters to change to make `a` into `b`. */
@@ -501,6 +644,40 @@ function nearest(
   return best !== undefined && best.far <= 3 ? best.name : null;
 }
 
+/** A name nothing has, in the engine's words, and what was probably meant. */
+function unknown(what: string, word: string, near: string | null): [string, string | null] {
+  const says = `No ${what} is called \`${word}\` here`;
+  return [
+    near === null ? `${says}.` : `${says}; did you mean \`${near.replace(/`/g, "")}\`?`,
+    near,
+  ];
+}
+
+/** Names a query may always use, whatever a drive's graph holds: the contract's own. */
+const ALWAYS = {
+  kinds: ["Collection", "Resource", "Tag", "Folder", "File"],
+  relations: [CONTAINS, LINKS, HAS_TAG],
+  properties: "id kind title name description path extension priority date tags status text".split(
+    " ",
+  ),
+};
+const known = (used: { name: string; label: string }[], always: readonly string[]) => [
+  ...used,
+  ...always
+    .filter((name) => !used.some((one) => sameName(name, one.name)))
+    .map((name) => ({ name, label: name })),
+];
+
+/** What a query calls its columns: each as it is written after `RETURN`, or as it says `AS`. */
+function columnsOf(query: string): string[] {
+  const [, returned = ""] =
+    /\bRETURN\s+(?:DISTINCT\s+)?([\s\S]+?)(?=\s+(?:ORDER\s+BY|SKIP|LIMIT)\b|$)/i.exec(query) ?? [];
+  return returned.split(/,(?![^(]*\))/).map((item) => {
+    const [what, as] = item.trim().split(/\s+AS\s+/i);
+    return as ?? what;
+  });
+}
+
 const WRITES = /^(CREATE|MERGE|SET|DELETE|DETACH|REMOVE|DROP|FOREACH|LOAD)$/;
 
 function problemWith(query: string, names: GraphVocabularyOutput): GraphCypherProblemVm | null {
@@ -528,24 +705,30 @@ function problemWith(query: string, names: GraphVocabularyOutput): GraphCypherPr
     if (typing || (token.type !== "word" && token.type !== "name")) continue;
     if (before === ":" && text(i + 1) !== ":") {
       const relation = text(i - 2) === "[" || text(i - 3) === "[";
-      const known = relation ? names.relations : names.kinds;
+      const named = relation
+        ? known(names.relations, ALWAYS.relations)
+        : known(names.kinds, ALWAYS.kinds);
       const same = relation ? sameName : sameKind;
       const isKey = !relation && text(i - 3) !== "(" && text(i - 2) !== "(";
-      if (!isKey && !known.some(({ name }) => same(token.text, name))) {
+      if (!isKey && !named.some(({ name }) => same(token.text, name))) {
         const what = relation ? "relation" : "kind";
-        return at(i, `There is no ${what} “${token.text}”.`, nearest(token.text, known));
+        return at(i, ...unknown(what, token.text, nearest(token.text, named)));
       }
     }
     const thing = text(i - 2);
     if (before === "." && bound.has(thing) && text(i + 1) !== "(") {
-      const known = names.properties.map(({ key, label }) => ({ name: key, label }));
-      const two = known.filter(({ name }) => sameName(token.text, name));
+      const keys = known(
+        names.properties.map(({ key, label }) => ({ name: key, label })),
+        ALWAYS.properties,
+      );
+      const two = keys.filter(({ name }) => sameName(token.text, name));
       if (two.length > 1 && two.every(({ name }) => name.startsWith("`"))) {
-        const both = two.map(({ name }) => name).join(" and ");
-        return at(i, `“${token.text}” is two properties: ${both}.`, two[0].name);
+        const both = two.map(({ name }) => name).join(" or ");
+        const says = `\`${token.text}\` could be ${both}: write the one you mean in backticks.`;
+        return at(i, says);
       }
       if (two.length === 0) {
-        return at(i, `Nothing has a property “${token.text}”.`, nearest(token.text, known));
+        return at(i, ...unknown("property of a node", token.text, nearest(token.text, keys)));
       }
     }
     const used =
@@ -553,14 +736,12 @@ function problemWith(query: string, names: GraphVocabularyOutput): GraphCypherPr
       text(i + 1) !== "(" &&
       !/^(true|false|null)$/i.test(token.text);
     if (used && token.type === "word" && !isKeyword(all, i) && !bound.has(token.text)) {
-      return at(
-        i,
-        `Nothing in this query is called “${token.text}”.`,
-        nearest(
-          token.text,
-          [...bound].map((name) => ({ name, label: name })),
-        ),
+      const near = nearest(
+        token.text,
+        [...bound].map((name) => ({ name, label: name })),
       );
+      const says = `Nothing is called \`${token.text}\` here`;
+      return at(i, near === null ? `${says}.` : `${says}; did you mean \`${near}\`?`, near);
     }
   }
   const open = all.reduce(
@@ -583,6 +764,21 @@ function problemWith(query: string, names: GraphVocabularyOutput): GraphCypherPr
   return null;
 }
 
+/** A query that is stopped at its time, as the engine says it. */
+export function stopped(input: Cypher): GraphCypherOutput {
+  return {
+    ...runCypher({ ...input, check: true }),
+    problem: {
+      message:
+        "This takes too long: the query was stopped after 5 seconds. Say more about what you look for.",
+      start: 0,
+      end: input.query.length,
+      unfinished: false,
+      replacement: null,
+    },
+  };
+}
+
 export function runCypher(input: Cypher): GraphCypherOutput {
   const { graph, names, revision } = graphOf(input);
   const problem = problemWith(input.query, names);
@@ -595,9 +791,15 @@ export function runCypher(input: Cypher): GraphCypherOutput {
     else {
       const kind = /\(\w*:(\w+)/.exec(input.query)?.[1] ?? "Resource";
       const of = graph.things.filter((thing) => sameKind(kind, thing.kind));
-      table = list(unquote(kind), of.sort(byName));
+      table =
+        runDatabase(names, input.query) ??
+        runWaysDown(graph, input.query) ??
+        runByHand(graph, input.query) ??
+        list(unquote(kind), of.sort(byName));
     }
   }
+  const said = columnsOf(input.query);
+  if (said.length === table.columns.length) table.columns = said;
   const limit = input.limit ?? 200;
   return {
     ok: true,
@@ -606,7 +808,7 @@ export function runCypher(input: Cypher): GraphCypherOutput {
     columns: table.columns,
     rows: table.rows.slice(0, limit),
     truncated: table.rows.length > limit,
-    elapsed_ms: 1,
+    elapsed_ms: 3 + (input.target.domain.length % 8),
     problem,
   };
 }

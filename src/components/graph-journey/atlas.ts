@@ -39,7 +39,6 @@ import type {
   GraphSearchMode,
   GraphSearchPartVm,
   GraphSearchReason,
-  GraphVocabularyOutput,
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import type { CypherVocabulary } from "./cypher/contract";
@@ -241,16 +240,27 @@ export interface CypherPart {
   drive: DomainVm;
   columns: readonly string[];
   rows: readonly (readonly GraphCypherCellVm[])[];
+  /** There are more rows than these. */
+  truncated: boolean;
   elapsedMs: number;
+}
+
+/** A drive that did not run a query another ran. */
+export interface CypherApart {
+  domain: string;
+  /** The name in the query that is not in this drive; `null` when it was something else. */
+  lacks: string | null;
+  /** Why, as the drive says it. */
+  why: string;
 }
 
 export interface CypherAnswer extends AskedOf {
   /** The drives that ran the query, in the map's order. */
   parts: CypherPart[];
+  /** Those that could not, when another could. */
+  apart: CypherApart[];
   /** Whether a node of `drive`'s rows is under the collection asked under, when there is one. */
   isUnder(drive: DomainVm, node: GraphPlacedNodeVm): boolean;
-  /** Some drive has more rows than were asked. */
-  truncated: boolean;
   /** What is wrong with the query, when no drive could run it. */
   problem: GraphCypherProblemVm | null;
 }
@@ -1682,15 +1692,23 @@ export class Atlas {
         drive,
         columns: output.columns,
         rows: output.rows,
+        truncated: output.truncated,
         elapsedMs: output.elapsed_ms,
       })),
+      apart: said.flatMap(({ drive, output: { problem } }) =>
+        problem == null || ran.length === 0
+          ? []
+          : [{ domain: drive.domain, lacks: lacked(ask.query, problem), why: problem.message }],
+      ),
       isUnder: (drive, node) =>
         !narrowed ||
         scope.places.some(
           (one) => one.drive === drive && node.path.some(({ id }) => id === one.collection),
         ),
-      truncated: ran.some(({ output }) => output.truncated),
-      problem: ran.length > 0 ? null : (said[0]?.output.problem ?? null),
+      problem: oneProblem(
+        ask.query,
+        said.map(({ output }) => output),
+      ),
       failed: [...failed],
       away: [...away],
       underGone: under === null,
@@ -1707,8 +1725,7 @@ export class Atlas {
       new Set(),
       ({ drive }) => this.cypher(drive, { query, check: true }),
     );
-    if (answers.some((answer) => answer.problem == null)) return null;
-    return answers[0]?.problem ?? null;
+    return oneProblem(query, answers);
   }
 
   /** The hit a node of a query's answer is. */
@@ -1728,16 +1745,29 @@ export class Atlas {
 
   /** The names a query can use in any drive on the map, most used first. */
   async vocabulary(hidden: readonly string[]): Promise<CypherVocabulary> {
-    return oneVocabulary(
-      await each(
+    // Only a query needs them, and the map is drawn without one.
+    const [{ oneVocabulary }, drives] = await Promise.all([
+      import("./cypher/vocabulary"),
+      each(
         this.readable(hidden).map((drive) => ({ drive })),
         new Set(),
-        ({ drive }) =>
-          this.client.call("graph.vocabulary", {
+        async ({ drive }) => ({
+          names: await this.client.call("graph.vocabulary", {
             target: { server: drive.server, domain: drive.domain },
           }),
+          read: async (query: string) => {
+            try {
+              const { rows } = await this.cypher(drive, { query, limit: MOST_NAMES });
+              return rows.flatMap(([cell]) => (cell?.kind === "text" ? cell.text : []));
+            } catch (error: unknown) {
+              logPart(error);
+              return [];
+            }
+          },
+        }),
       ),
-    );
+    ]);
+    return oneVocabulary(drives);
   }
 }
 
@@ -1758,58 +1788,40 @@ function oneIndex(all: readonly GraphSearchIndexVm[]): GraphSearchIndexVm | null
   };
 }
 
-/** `lists`' entries, those of one `key` as one, most used first. */
-function added<T extends { count: number }>(
-  lists: readonly (readonly T[])[],
-  key: (one: T) => string,
-  join: (a: T, b: T) => T = (a) => a,
-): T[] {
-  const out = new Map<string, T>();
-  for (const one of lists.flat()) {
-    const held = out.get(key(one));
-    out.set(
-      key(one),
-      held === undefined ? one : { ...join(held, one), count: held.count + one.count },
-    );
-  }
-  return [...out.values()].sort((a, b) => b.count - a.count);
+/** The most rows `graph.cypher` answers. */
+const MOST_NAMES = 1000;
+
+/**
+ * The name in `query` that a drive says it has not. Read from its sentence: any other sentence, and
+ * these ones in other words, is told as the drive says it.
+ */
+function lacked(query: string, { message, start, end }: GraphCypherProblemVm): string | null {
+  if (!/^(No .+ is called|There is no (kind|relation|property)) /.test(message)) return null;
+  return query.slice(start, end).replace(/^`|`$/g, "") || null;
 }
 
-/** The most frequent values kept of a property, as `graph.vocabulary` answers them. */
-const MOST_SAMPLES = 12;
-
-function oneVocabulary(all: readonly GraphVocabularyOutput[]): CypherVocabulary {
-  const union = (a: readonly string[], b: readonly string[]) => [...new Set([...a, ...b])];
-  const functions = new Map(all.flatMap((one) => one.functions).map((one) => [one.name, one]));
-  return {
-    kinds: added(
-      all.map((one) => one.kinds),
-      (one) => one.name,
-    ),
-    relations: added(
-      all.map((one) => one.relations),
-      (one) => one.name,
-    ),
-    joins: added(
-      all.map((one) => one.joins),
-      (one) => JSON.stringify([one.relation, one.from, one.to]),
-    ),
-    properties: added(
-      all.map((one) => one.properties),
-      (one) => one.key,
-      (a, b) => ({
-        ...a,
-        kinds: union(a.kinds, b.kinds),
-        relations: union(a.relations, b.relations),
-        samples: union(a.samples, b.samples).slice(0, MOST_SAMPLES),
-      }),
-    ),
-    tags: added(
-      all.map((one) => one.tags),
-      (one) => one.text,
-    ),
-    functions: [...functions.values()],
-  };
+/**
+ * What is wrong with `query` as several drives answered it: nothing when one can run it, for a name
+ * another has not is no mistake. Else what a drive that has every name says, or the one that read
+ * furthest, and of those one that knows what was meant.
+ */
+function oneProblem(
+  query: string,
+  answers: readonly Pick<GraphCypherOutput, "problem">[],
+): GraphCypherProblemVm | null {
+  const problems = answers.map(({ problem }) => problem ?? null);
+  if (problems.includes(null)) return null;
+  const rank = (one: GraphCypherProblemVm) => [
+    lacked(query, one) === null ? 1 : 0,
+    one.start,
+    one.replacement == null ? 0 : 1,
+  ];
+  return problems.reduce((best, one) => {
+    if (best === null || one === null) return best ?? one;
+    const [a, b] = [rank(best), rank(one)];
+    const at = a.findIndex((value, i) => value !== b[i]);
+    return at >= 0 && b[at] > a[at] ? one : best;
+  }, null);
 }
 
 const NOTHING: AtlasAnswer = { hits: [], count: 0, next: null, failed: [] };
