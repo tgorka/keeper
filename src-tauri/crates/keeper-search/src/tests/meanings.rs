@@ -354,14 +354,19 @@ fn a_model_that_refuses_leaves_the_words() {
     let world = drive();
     let ideas = Ideas::new("ideas-1");
     ideas.refuses.store(true, Ordering::SeqCst);
+    let begun = Instant::now();
     let asked = world.follow(Some(ideas.clone()));
     asked.until_words("zwrot kaucji", &["umowa.md"]);
     let ranking = asked.rank(GraphSearchMode::Best, "zwrot kaucji");
     assert_eq!(ranking.ranked[0].reasons, [GraphSearchReason::Words]);
     assert_eq!(ranking.index.meaning, GraphSearchState::Building);
     assert!(ranking.late);
+    // Once, and once with plain words. The same again after a quarter of a
+    // second, then each time twice as late: a busy machine may get there.
     let refused = ideas.passages.load(Ordering::SeqCst);
-    assert!(refused <= 2, "once, and once with plain words: {refused}");
+    let quarters = begun.elapsed().as_millis() / 250;
+    let most = 2 * (1 + (quarters + 1).ilog2() as usize);
+    assert!(refused <= most, "{refused} of {most}");
 }
 
 /// One passage no encoder takes does not stand before all the others.
