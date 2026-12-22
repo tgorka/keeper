@@ -1,14 +1,22 @@
 //! What things really take, beside what a query is charged for them: every
-//! limit on memory is only as good as the numbers it adds up. The allocator
-//! of this crate's own tests counts what a thread holds.
+//! limit on memory is only as good as the numbers it adds up.
+//!
+//! The allocator of this crate's own tests counts the bytes asked of it, by
+//! the whole process: nextest gives each test one, and elsewhere one lock
+//! lets one test measure at a time, and what comes out wrong is weighed again
+//! ([`always`]). The allocator's own share is no part of that count, nor of
+//! the charge here ([`heap`](crate::budget::heap)). A list that grows is
+//! counted at its new size alone, not with the old one it may be moved from;
+//! what is charged for that is not seen.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+use std::alloc::System;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use cap::Cap;
 use serde_json::json;
 
-use crate::budget::{heap, Budget, Meter};
+use crate::budget::{Budget, Meter};
 use crate::check::Against;
 use crate::eval::Run;
 use crate::graph::{Graph, Lookups};
@@ -17,41 +25,54 @@ use crate::procedures::NoProcedures;
 use crate::value::Value;
 use crate::{ready, run, Params};
 
-struct Counting;
-
-thread_local! {
-    static HELD: Cell<usize> = const { Cell::new(0) };
-    static MOST: Cell<usize> = const { Cell::new(0) };
-}
-
-fn add(bytes: usize) {
-    let _ = HELD.try_with(|held| {
-        held.set(held.get().wrapping_add(bytes));
-        let _ = MOST.try_with(|most| most.set(most.get().max(held.get())));
-    });
-}
-
-fn give(bytes: usize) {
-    let _ = HELD.try_with(|held| held.set(held.get().wrapping_sub(bytes)));
-}
-
-// SAFETY: every call goes to `System` as it came; the counters are the
-// thread's own, need no allocation and are left alone while it ends.
-#[allow(unsafe_code)] // The one way to count, and only in these tests.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        add(heap(layout.size()));
-        System.alloc(layout)
-    }
-
-    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
-        give(heap(layout.size()));
-        System.dealloc(at, layout);
-    }
-}
-
 #[global_allocator]
-static COUNTING: Counting = Counting;
+static MEMORY: Cap<System> = Cap::new(System, usize::MAX);
+
+/// Held by a test while it measures.
+fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What is taken from here on. The most there has ever been cannot be
+/// forgotten, so as much is asked for as is missing to it, and never touched:
+/// whatever is taken now is more than ever before.
+struct Since {
+    before: usize,
+    _filling: Vec<u8>,
+}
+
+impl Since {
+    fn now() -> Self {
+        let missing = MEMORY.max_allocated().saturating_sub(MEMORY.allocated());
+        let filling = Vec::with_capacity(missing);
+        Self {
+            before: MEMORY.allocated(),
+            _filling: filling,
+        }
+    }
+
+    /// What is held now, and the most there was.
+    fn taken(&self) -> (usize, usize) {
+        let now = MEMORY.allocated().saturating_sub(self.before);
+        (now, MEMORY.max_allocated().saturating_sub(self.before))
+    }
+}
+
+/// What `weigh` finds wrong each time of five: under `cargo test` the crate's
+/// other tests ask for memory and give it back meanwhile.
+fn always(weigh: impl Fn() -> Option<String>) -> Option<String> {
+    let mut wrong = weigh();
+    for _ in 1..5 {
+        wrong = wrong.and_then(|_| weigh());
+    }
+    wrong
+}
+
+/// Whether `counted` is `real`, but for one part in twenty.
+fn as_much(counted: usize, real: usize) -> bool {
+    counted.abs_diff(real) * 20 <= real
+}
 
 /// A folder with files that link to each other in a round.
 fn graph() -> Graph {
@@ -96,11 +117,10 @@ fn measure(graph: &Graph, query: &str, params: &Params) -> (Fallible<usize>, [(u
     let checked = ready(query, against, &mut meter, &mut lookups);
     let checked = checked.unwrap_or_else(|p| panic!("{query}: {p:?}"));
     let mut running = Run::new(graph, &NoProcedures, (meter, lookups));
-    let before = HELD.get();
-    MOST.set(before);
+    let since = Since::now();
     let table = run::answer(&mut running, &checked);
-    let (now, most) = running.meter.held();
-    let weighed = [(HELD.get() - before, now), (MOST.get() - before, most)];
+    let ((held, highest), (now, most)) = (since.taken(), running.meter.held());
+    let weighed = [(held, now), (highest, most)];
     (table.map(|table| table.rows.len()), weighed)
 }
 
@@ -110,10 +130,19 @@ fn weigh(graph: &Graph, query: &str) -> [(usize, usize); 2] {
     weighed
 }
 
-/// Whatever a query makes is charged for as what the allocator gives for
-/// it: not a quarter less, and not twice as much.
+/// What is wrong with the charge for `value`, many of which `query` keeps.
+fn kept(graph: &Graph, query: &str, value: &str) -> Option<String> {
+    always(|| {
+        let [(real, counted), _] = weigh(graph, query);
+        println!("{real:>9} {counted:>9}  {value}");
+        (!as_much(counted, real)).then(|| format!("{value}: {counted} for {real}"))
+    })
+}
+
+/// Whatever a query makes is charged for as what it asks of the allocator.
 #[test]
 fn a_value_is_charged_what_it_takes() {
+    let _alone = alone();
     let graph = graph();
     let mut wrong = Vec::new();
     for value in [
@@ -147,11 +176,7 @@ fn a_value_is_charged_what_it_takes() {
         "datetime()",
     ] {
         let query = format!("RETURN [x IN range(1, 2000) | {value}] AS all");
-        let [(real, counted), _] = weigh(&graph, &query);
-        println!("{real:>9} {counted:>9}  {value}");
-        if counted * 5 < real * 4 || counted > real * 2 {
-            wrong.push(format!("{value}: {counted} for {real}"));
-        }
+        wrong.extend(kept(&graph, &query, value));
     }
     for value in [
         "p",
@@ -168,11 +193,7 @@ fn a_value_is_charged_what_it_takes() {
     ] {
         let query =
             format!("MATCH p = (a:File)-[r:links*0..4]->(b) RETURN collect({value}) AS all");
-        let [(real, counted), _] = weigh(&graph, &query);
-        println!("{real:>9} {counted:>9}  {value}");
-        if counted * 5 < real * 4 || counted > real * 2 {
-            wrong.push(format!("{value}: {counted} for {real}"));
-        }
+        wrong.extend(kept(&graph, &query, value));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -180,6 +201,7 @@ fn a_value_is_charged_what_it_takes() {
 /// What a query is given counts too: the shortest JSON there is grows most.
 #[test]
 fn a_parameter_is_charged_what_it_takes() {
+    let _alone = alone();
     let mut wrong = Vec::new();
     for item in [
         "1",
@@ -192,25 +214,29 @@ fn a_parameter_is_charged_what_it_takes() {
     ] {
         let json = format!("[{}]", vec![item; 5_000].join(","));
         let json: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-        let before = HELD.get();
-        let value = Value::from_json(&json);
-        let (real, counted) = (HELD.get() - before, value.weight());
-        println!("{real:>9} {counted:>9}  {item}");
-        if counted * 5 < real * 4 || counted > real * 2 {
-            wrong.push(format!("{item}: {counted} for {real}"));
-        }
+        wrong.extend(always(|| {
+            let since = Since::now();
+            let value = Value::from_json(&json);
+            let (real, counted) = (since.taken().0, value.weight());
+            println!("{real:>9} {counted:>9}  {item}");
+            (!as_much(counted, real)).then(|| format!("{item}: {counted} for {real}"))
+        }));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The same for what the clauses keep, and at the moment there is most of
-/// it: a table is moved as it grows, and both are there meanwhile.
+/// it: a table is made anew as it grows, and both are there meanwhile. No
+/// less is charged, and often more: a table is never full.
 #[test]
 fn a_clause_is_charged_the_most_it_ever_takes() {
+    let _alone = alone();
     let graph = graph();
     let mut wrong = Vec::new();
     for query in [
         "UNWIND range(1, 20000) AS x WITH x ORDER BY -x RETURN count(x)",
+        // The list of rows has just grown, and is half empty.
+        "UNWIND range(1, 16400) AS x WITH x ORDER BY -x RETURN count(x)",
         "UNWIND range(1, 20000) AS x WITH x, {a: x} AS m ORDER BY m, x, -x RETURN count(x)",
         "UNWIND range(1, 20000) AS x WITH DISTINCT x RETURN count(x)",
         "UNWIND range(1, 20000) AS x WITH DISTINCT x, x + 1 AS y, 'a' + x AS z RETURN count(x)",
@@ -234,12 +260,12 @@ fn a_clause_is_charged_the_most_it_ever_takes() {
         "UNWIND range(1, 50) AS x MATCH (n) WHERE n.title =~ ('(?i).*g ' + x + '\\\\w?') RETURN count(n)",
         "WITH reduce(s = '', i IN range(1, 1000) | s + '()') AS p, reduce(s = 'é', i IN range(1, 6) | s + s) AS t UNWIND range(1, 16) AS k RETURN count(t =~ (p + '.*\\\\b.*' + k)) AS x",
     ] {
-        let [_, (real, counted)] = weigh(&graph, query);
-        println!("{real:>9} {counted:>9}  {query}");
-        // A few thousand bytes are the plan's and the row's.
-        if (counted + 16_000) * 5 < real * 4 {
-            wrong.push(format!("{query}: {counted} for {real}"));
-        }
+        wrong.extend(always(|| {
+            let [_, (real, counted)] = weigh(&graph, query);
+            println!("{real:>9} {counted:>9}  {query}");
+            // A few hundred bytes are the row's and the answer's.
+            (counted + 4_000 < real).then(|| format!("{query}: {counted} for {real}"))
+        }));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -249,6 +275,7 @@ fn a_clause_is_charged_the_most_it_ever_takes() {
 /// stop it meanwhile. How long that takes is printed.
 #[test]
 fn reading_a_pattern_takes_what_is_asked_for() {
+    let _alone = alone();
     let graph = graph();
     let mut wrong = Vec::new();
     for (first, piece) in [
@@ -290,14 +317,18 @@ fn reading_a_pattern_takes_what_is_asked_for() {
         for times in [most, 100, 25, 12, 8, 1] {
             let pattern = format!("{first}{}", piece.repeat(times.min(most)));
             let params: Params = [("p".to_owned(), Value::from(pattern))].into();
-            let begun = Instant::now();
-            let (answer, [_, (real, counted)]) = measure(&graph, "RETURN 'a' =~ $p AS x", &params);
-            let took = begun.elapsed();
-            let said = answer.map(|_| "read").unwrap_or_else(|p| p.message.leak());
-            println!("{real:>9} {counted:>9} {took:>9.1?}  {first}{piece:?} {times} times: {said}");
-            if counted * 5 < real * 4 {
-                wrong.push(format!("{piece} {times} times: {counted} for {real}"));
-            }
+            wrong.extend(always(|| {
+                let begun = Instant::now();
+                let (answer, [_, (real, counted)]) =
+                    measure(&graph, "RETURN 'a' =~ $p AS x", &params);
+                let took = begun.elapsed();
+                let said = answer.map(|_| "read").unwrap_or_else(|p| p.message.leak());
+                println!(
+                    "{real:>9} {counted:>9} {took:>9.1?}  {first}{piece:?} {times} times: {said}"
+                );
+                (counted + 4_000 < real)
+                    .then(|| format!("{piece} {times} times: {counted} for {real}"))
+            }));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
