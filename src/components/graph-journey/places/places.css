@@ -1349,9 +1349,11 @@
   gap: 0.8em;
 }
 
+/* `57 sec` is short and says all or nothing: the title gives way to it, never the other way round.
+ * What is too long for that stands under the title (`rowLines`). */
 .place-rows[data-lines="1"] .place-row-detail {
-  flex: 0 1 auto;
-  max-width: 55%;
+  flex: none;
+  max-width: 80%;
   margin-left: auto;
 }
 

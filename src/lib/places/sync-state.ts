@@ -14,6 +14,7 @@ import type { DomainSyncVm } from "@/lib/ipc/gen/DomainSyncVm";
 import type { DriveSyncVm } from "@/lib/ipc/gen/DriveSyncVm";
 import type { DrivesSyncVm } from "@/lib/ipc/gen/DrivesSyncVm";
 import type { WriteBackProblem } from "@/lib/ipc/gen/WriteBackProblem";
+import { type DriveHere, driveName } from "./drive-name";
 import type { Lead } from "./leads";
 
 /** Where the original of a conflict is, once it was looked up. */
@@ -274,20 +275,29 @@ export const STATE_LOOK: Record<DriveState["kind"], { icon: PlaceIcon; tone: Pla
 export interface ListedDrive {
   domain: DomainSyncVm;
   drive: DriveSyncVm | null;
+  /** What a person knows it by (`drive-name.ts`). */
   name: string;
   state: DriveState;
 }
 
+/** The drives of the last answer, by domain and name. */
+export const drivesHere = (vm: DrivesSyncVm | null): DriveHere[] =>
+  (vm?.domains ?? []).flatMap(({ domain, drives }) =>
+    drives.map(({ drive }) => ({ domain, drive })),
+  );
+
 /** Every drive of the last answer. After a read that failed, none of them was checked. */
 export function listedDrives({ vm, failed }: SyncRead): ListedDrive[] {
+  const here = drivesHere(vm);
   return (vm?.domains ?? []).flatMap((domain): ListedDrive[] => {
     const why = failed ?? domain.error;
     const unread: DriveState | null = why === null ? null : { kind: "unread", sentence: why };
     if (domain.error !== null && domain.drives.length === 0 && unread !== null) {
-      return [{ domain, drive: null, name: domain.displayName, state: unread }];
+      return [{ domain, drive: null, name: domain.domain, state: unread }];
     }
     return domain.drives.map((drive) => {
-      return { domain, drive, name: drive.drive, state: unread ?? driveState(domain, drive) };
+      const name = driveName({ domain: domain.domain, drive: drive.drive }, here);
+      return { domain, drive, name, state: unread ?? driveState(domain, drive) };
     });
   });
 }

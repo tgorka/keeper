@@ -11,12 +11,14 @@ import type { FailureNoticeVm } from "@/lib/ipc/gen/FailureNoticeVm";
 import type { FailureOperation } from "@/lib/ipc/gen/FailureOperation";
 import type { HomeFaultVm } from "@/lib/ipc/gen/HomeFaultVm";
 import type { UpdatePhase } from "@/lib/stores/update";
+import { driveName } from "./drive-name";
 import type { Lead } from "./leads";
 import type { Heard, RecordingMoment } from "./signals";
 import {
   conflictLead,
   conflictsOf,
   conflictTitle,
+  drivesHere,
   folderOf,
   type ListedDrive,
   listedDrives,
@@ -170,11 +172,11 @@ function offlineNotices({ vm, offline }: SyncRead, listed: ListedDrive[], lead: 
     return [notice];
   }
   return domains.map(
-    ({ domain, displayName, drives, linkSentence }): Notice => ({
+    ({ domain, linkSentence }): Notice => ({
       ...base,
       id: cover(domain),
       covers: [cover(domain)],
-      title: `${drives.length === 1 ? drives[0].drive : displayName} is offline`,
+      title: `${domain} is offline`,
       detail: linkSentence,
       atMs: offline[domain],
       domain,
@@ -188,6 +190,7 @@ const serverName = (server: string | null): string =>
 
 function syncNotices({ sync, hidden }: NoticeSignals): Notice[] {
   const place: Lead | null = hidden.includes("sync") ? null : { to: "place", id: "sync" };
+  const here = drivesHere(sync.vm);
   const files = (sync.vm?.domains ?? []).flatMap((domain): Notice[] => {
     const base = { tone: "warn" as const, domain: domain.domain, from: "sync" as const };
     return domain.drives.flatMap((drive): Notice[] => {
@@ -195,7 +198,7 @@ function syncNotices({ sync, hidden }: NoticeSignals): Notice[] {
         ...base,
         id: `sync:${kind}:${domain.domain}:${drive.drive}`,
         title,
-        detail: `In ${drive.drive}`,
+        detail: `In ${driveName({ domain: domain.domain, drive: drive.drive }, here)}`,
         icon,
         lead: place,
       });
