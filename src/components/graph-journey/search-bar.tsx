@@ -14,6 +14,7 @@ import {
   forwardRef,
   type KeyboardEvent,
   lazy,
+  type MouseEvent,
   type RefObject,
   Suspense,
   useCallback,
@@ -27,7 +28,7 @@ import {
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { cn } from "@/lib/utils";
-import { driveKey } from "./atlas";
+import { domainOf, driveKey } from "./atlas";
 import type { CypherPanelProps } from "./cypher/contract";
 import { DriveMark } from "./drive-marks";
 import { withProperty, withTag } from "./find-rules";
@@ -38,6 +39,11 @@ import { MAX_ASKED, type SearchAnswer, type SearchState, type useCypherHelp } fr
 
 /** Where a query is written, whichever panel holds it. */
 const QUERY_FIELD = ".journey-cypher :is(textarea, [contenteditable='true'])";
+
+/** What takes the cursor by itself when it is pressed. */
+const TYPED_IN = "input, textarea, select, [contenteditable]:not([contenteditable='false'])";
+/** What can have focus. */
+const CONTROL = `${TYPED_IN}, button, a[href], summary, [tabindex]`;
 
 /** How long the bar takes to unfold, and the stones to sink. */
 const UNFOLD_MS = 200;
@@ -101,6 +107,11 @@ export function whereFound(drives: readonly string[]): string {
   return drives.length === 1 ? `in ${drives[0]}` : `in ${drives.length} drives`;
 }
 
+/** Which drives are waited for. */
+export function awaited(away: readonly string[]): string {
+  return `${away.join(" and ")} ${away.length === 1 ? "is" : "are"} not on this device yet.`;
+}
+
 /** What an answer with nothing in it says. */
 export function nothingFound({ question: { how } }: SearchAnswer): string {
   if (how === "cypher") return "The query ran and matched nothing.";
@@ -112,6 +123,7 @@ export function announced(answer: SearchAnswer | null): string {
   if (answer === null) return "";
   if (answer.status === "failed") return answer.error ?? "";
   if (answer.problem !== null) return answer.problem.message;
+  if (answer.nowhere) return awaited(answer.away);
   if (answer.count === 0) return nothingFound(answer);
   if (answer.question.how === "cypher") return plural(answer.count, "row", "rows");
   return `${answer.count.toLocaleString("en")} found ${whereFound(answer.drives)}`;
@@ -127,15 +139,18 @@ export interface NamedFilter {
 /** Every filter on `question`, each with its name (E05-REQ-02). */
 export function namedFilters(question: SearchQuestion, drives: readonly DomainVm[]): NamedFilter[] {
   const { under, kind, priorities, tags, properties } = question;
-  const asked = drivesAsked(question, drives);
-  const named = asked.length === drives.length ? [] : asked;
+  const { drives: named } = question;
+  // Those of the map, all of them, narrow nothing.
+  const narrowing =
+    named !== null &&
+    (named.length !== drives.length || !drives.every((drive) => named.includes(driveKey(drive))));
   return [
-    ...(named.length === 0
+    ...(!narrowing
       ? []
       : [
           {
             key: "drives",
-            label: `Only in ${named.map((drive) => drive.domain).join(" and ")}`,
+            label: `Only in ${named.map(domainOf).join(" and ")}`,
             without: { ...question, drives: null },
           },
         ]),
@@ -175,13 +190,20 @@ export function namedFilters(question: SearchQuestion, drives: readonly DomainVm
   ];
 }
 
-/** Of the drives on the map, those `question` asks: all of them when it names none that is there. */
-function drivesAsked(
+/** The drives to choose from: those on the map, and those `question` names though they are not. */
+function drivesOffered(
   { drives: named }: SearchQuestion,
   drives: readonly DomainVm[],
 ): readonly DomainVm[] {
-  const asked = named === null ? [] : drives.filter((drive) => named.includes(driveKey(drive)));
-  return asked.length === 0 ? drives : asked;
+  const on = new Set(drives.map(driveKey));
+  const off = (named ?? []).filter((key) => !on.has(key));
+  return [
+    ...drives,
+    ...off.map((key) => {
+      const domain = domainOf(key);
+      return { domain, server: key.slice(0, -domain.length - 1) };
+    }),
+  ];
 }
 
 const logPanel = logFailure("journey.cypherPanel");
@@ -321,6 +343,16 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
   useGrowth(bar, `${state} ${cypher}`, motion);
   const veil = useVeil(bar, unfolded);
 
+  // A query that was run, or a search asked again, gives its place to the answer: the panel would
+  // stand over it. One with a mistake stays, with the cursor in it. `before` is what stood when it
+  // was asked: not its answer. `folded` is a bar that was folded for it.
+  const ran = useRef<{
+    before: SearchAnswer | null;
+    text: string;
+    how: SearchQuestion["how"];
+    folded: boolean;
+  } | null>(null);
+
   // ── Focus ──
   /** The field there is: the words', or the query's. */
   const fieldNow = useCallback(
@@ -341,14 +373,21 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     },
     [fieldNow],
   );
+  /** The field, or the button a query is in while the bar is folded. */
+  const focusPill = useCallback(() => {
+    if (fieldNow() !== null) focusField();
+    else bar.current?.querySelector<HTMLElement>(".journey-search-query")?.focus();
+  }, [fieldNow, focusField]);
   // What a press unmounts (a tab's field, a recent search) hands focus to the field that is there
-  // next: the words', or the query's.
-  const wanted = useRef<{ query: boolean; select?: boolean } | null>(null);
+  // next: the words', or the query's. `folded` waits for the bar to be.
+  const wanted = useRef<{ query: boolean; select?: boolean; folded?: boolean } | null>(null);
   useEffect(() => {
-    if (wanted.current === null || wanted.current.query !== cypher || fieldNow() === null) return;
-    const { select } = wanted.current;
+    const { current } = wanted;
+    if (current === null || current.query !== cypher) return;
+    if (current.folded === true ? unfolded : fieldNow() === null) return;
     wanted.current = null;
-    focusField(select);
+    if (current.folded === true) focusPill();
+    else focusField(current.select);
   });
   // What else goes with the cursor in it — a chip that took itself off, the field of words read as a
   // query while they are typed — leaves it to the field too.
@@ -370,33 +409,75 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
           focusField(true);
         }
       },
-      focus: () => {
-        // Folded over a query, the pill is a button that opens it.
-        if (fieldNow() !== null) focusField();
-        else bar.current?.querySelector<HTMLElement>(".journey-search-query")?.focus();
-      },
+      focus: focusPill,
     }),
-    [search.unfold, unfolded, cypher, focusField, fieldNow],
+    [search.unfold, unfolded, cypher, focusField, focusPill],
   );
   useEffect(() => {
     if (unfolded) void loadPanel().catch(logPanel);
     else setNotice(null);
   }, [unfolded]);
 
+  // What the pointer is down on, wherever it is: on a Mac a pressed button takes no focus, so a
+  // blur alone does not say where the person went.
+  const pressed = useRef<Element | null>(null);
+  useEffect(() => {
+    if (!unfolded) return;
+    const down = ({ target }: Event) => {
+      pressed.current = target instanceof Element ? target : null;
+    };
+    const up = () => {
+      pressed.current = null;
+    };
+    const events = { pointerdown: down, mousedown: down, pointercancel: up, mouseup: up };
+    for (const [name, then] of Object.entries(events)) document.addEventListener(name, then, true);
+    return () => {
+      up();
+      for (const [name, then] of Object.entries(events)) {
+        document.removeEventListener(name, then, true);
+      }
+    };
+  }, [unfolded]);
+
   const onBlur = (event: FocusEvent<HTMLElement>) => {
     const root = event.currentTarget;
     if (root.contains(event.relatedTarget)) return;
     if (event.relatedTarget !== null) {
+      // The person has gone on: an answer still on its way does not call them back.
+      ran.current = null;
       search.fold();
       return;
     }
     if (!unfolded) return;
+    const inside = root.contains(pressed.current);
+    const control = pressed.current?.closest<HTMLElement>(CONTROL) ?? null;
     // Nothing took focus: the window lost it, a control of the bar's own left, or the person
-    // pressed what takes none. Only the last folds the bar, and focus goes where Escape sends it.
+    // pressed what takes none. Pressed in the bar, the cursor stays in the field. Pressed on a
+    // control elsewhere, that has it, as it would on any other machine, or what it opened has. Else
+    // it goes where Escape sends it.
     requestAnimationFrame(() => {
-      const nowhere = document.activeElement === document.body;
-      if (document.hasFocus() && root.isConnected && nowhere) onLeave("bar");
+      if (!document.hasFocus() || !root.isConnected) return;
+      const active = document.activeElement;
+      const nowhere = active === null || active === document.body;
+      if (nowhere && inside) {
+        focusField();
+        return;
+      }
+      if (nowhere && control === null) {
+        onLeave("bar");
+        return;
+      }
+      if (!nowhere && root.contains(active)) return;
+      ran.current = null;
+      if (nowhere) control?.focus({ preventScroll: true });
+      search.fold();
     });
+  };
+  // A press in the bar leaves the cursor in the field: on a chip, a tab, a recent search, and on the
+  // words between them.
+  const onMouseDown = (event: MouseEvent<HTMLElement>) => {
+    if (event.target instanceof Element && event.target.closest(TYPED_IN) !== null) return;
+    event.preventDefault();
   };
 
   const run = () => {
@@ -426,19 +507,20 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     onLeave("bar");
   };
 
-  // A query that answered gives its place to the answer: the panel would stand over it. One with a
-  // mistake stays, with the cursor in it. `before` is what stood when it was run: not its answer.
-  const ran = useRef<{ before: SearchAnswer | null } | null>(null);
   useEffect(() => {
-    if (ran.current === null || waiting || answer === null || answer === ran.current.before) return;
+    const { current } = ran;
+    if (current === null || waiting || answer === null || answer === current.before) return;
     ran.current = null;
-    if (answer.question.how === "cypher" && answer.problem === null) onLeave("answer");
-  }, [waiting, answer, onLeave]);
+    // Whoever has written since, asks in another way, or opened the bar again, is not done here.
+    const same = question.text === current.text && question.how === current.how;
+    if (answer.problem === null && same && !(current.folded && unfolded)) onLeave("answer");
+  }, [waiting, answer, question.text, question.how, unfolded, onLeave]);
 
+  // One asked before is asked as anything else outside the bar asks it: the bar folds, and the
+  // answer has the cursor when it lands.
   const pick = (next: SearchQuestion) => {
-    const query = next.how === "cypher";
-    wanted.current = { query };
-    ran.current = query ? { before: answer } : null;
+    wanted.current = { query: next.how === "cypher", folded: true };
+    ran.current = { before: answer, text: next.text, how: next.how, folded: true };
     search.ask(next);
   };
 
@@ -452,7 +534,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     onChange: (text) => search.change({ text }),
     onRun: (text, sentence) => {
       const same = text === question.text;
-      ran.current = { before: answer };
+      ran.current = { before: answer, text, how: "cypher", folded: false };
       search.run({ text, sentence: sentence ?? (same ? question.sentence : null) });
     },
     running: waiting,
@@ -492,6 +574,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
         held.current = event.target;
       }}
       onBlur={onBlur}
+      onMouseDown={onMouseDown}
       onKeyDown={onBarKeyDown}
     >
       <div
@@ -699,21 +782,24 @@ function Where({
     onNotice(null);
     onChange(part);
   };
-  const asked = drivesAsked(question, drives);
-  const toggle = (drive: DomainVm) => {
-    const next = asked.includes(drive)
-      ? asked.filter((one) => one !== drive)
-      : drives.filter((one) => one === drive || asked.includes(one));
-    change({ drives: next.length === drives.length ? null : next.map(driveKey) });
+  const offered = drivesOffered(question, drives);
+  const asked = question.drives ?? drives.map(driveKey);
+  const toggle = (key: string) => {
+    const next = offered
+      .map(driveKey)
+      .filter((one) => (one === key ? !asked.includes(key) : asked.includes(one)));
+    const all =
+      next.length === drives.length && drives.every((one) => next.includes(driveKey(one)));
+    change({ drives: all ? null : next });
   };
   return (
     <>
       {/* biome-ignore lint/a11y/useSemanticElements: a group of filter toggles, not a form's fieldset. */}
       <div role="group" aria-label="Where to search" className="journey-search-where">
-        {drives.length > 1 && (
+        {offered.length > 1 && (
           <>
-            {drives.map((drive) => {
-              const on = asked.includes(drive);
+            {offered.map((drive) => {
+              const on = asked.includes(driveKey(drive));
               const last = on && asked.length === 1;
               return (
                 <Chip
@@ -728,7 +814,7 @@ function Where({
                         ? `Leave ${drive.domain} out`
                         : `Search ${drive.domain} too`
                   }
-                  onClick={() => toggle(drive)}
+                  onClick={() => toggle(driveKey(drive))}
                 >
                   <DriveMark drive={drive} />
                   {drive.domain}

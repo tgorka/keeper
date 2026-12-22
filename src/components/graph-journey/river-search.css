@@ -266,8 +266,8 @@
   line-height: 19px;
 }
 
-.journey-search-where .journey-chip-button:enabled:hover,
-.journey-found-filters .journey-chip-button:enabled:hover {
+.journey-search-where .journey-chip-button:not([aria-disabled="true"]):hover,
+.journey-found-filters .journey-chip-button:not([aria-disabled="true"]):hover {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--journey-ink) 52%, transparent);
 }
 

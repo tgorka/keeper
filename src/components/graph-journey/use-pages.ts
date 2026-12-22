@@ -3,7 +3,9 @@
  * bar's answer (`use-search.ts`): all the two share (JS/AD-7).
  *
  * Answers land in order: a first page asked later wins over one asked earlier, and a first page (a
- * new question, a tick, Retry) drops any next page still in flight.
+ * new question, a tick, Retry) drops any next page still in flight. One exception, so that an answer
+ * slower than its drives change still lands: with `quiet`, a tick lets a reading of the same question
+ * finish, and reads again once after it.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { sentenceOf } from "./use-inspector";
@@ -36,7 +38,10 @@ export interface PagesOptions<H> {
   refresh: number;
   /** How long to wait before a new question is asked, in milliseconds. */
   pause: number;
-  /** Read again behind the results on screen, as many as are loaded, and lay them in at once. */
+  /**
+   * Read again behind the results on screen, as many as are loaded, and lay them in at once; after
+   * a reading still in flight, never instead of it.
+   */
   quiet?: boolean;
   idOf(hit: H): string;
   /** What to say of a failure that carries no sentence of its own. */
@@ -70,6 +75,11 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
   const [results, setResults] = useState<Results<H, P>>(empty);
   const generation = useRef(0);
   const pending = useRef(false);
+  /** A refresh came while the same question was being read: read it once more after that. */
+  const behind = useRef(false);
+  /** What is read now: a refresh of anything else is a new reading. */
+  const reading = useRef<{ key: string; read: unknown } | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latest = useRef(results);
   latest.current = results;
   const given = useRef(options);
@@ -90,6 +100,7 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
           read.push(...output.hits);
         }
         if (generation.current !== page) return;
+        pending.current = false;
         setResults((previous) => {
           if (input.after != null && (previous.key !== key || previous.next !== input.after))
             return previous;
@@ -118,6 +129,7 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
         });
       } catch (error) {
         if (generation.current !== page) return;
+        pending.current = false;
         const sentence = sentenceOf(error, given.current.failure);
         setResults((previous) => {
           // What is on screen still answers the question: say what went wrong beside it.
@@ -130,19 +142,24 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
             key,
           };
         });
-      } finally {
-        if (generation.current === page) pending.current = false;
       }
     },
     [ask, key],
   );
 
+  const retire = useCallback(() => {
+    generation.current += 1;
+    pending.current = false;
+    behind.current = false;
+    if (timer.current !== null) clearTimeout(timer.current);
+    timer.current = null;
+  }, []);
+
   // A page of folders is legitimate. A cursor, including one after an empty page, is
   // authoritative about whether more results can be read.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: key contains every field of question. An entries refresh invalidates its cursor.
-  useEffect(() => {
-    const page = ++generation.current;
-    pending.current = false;
+  const begin = () => {
+    retire();
+    const page = generation.current;
     if (question === null) {
       setResults(empty);
       return;
@@ -160,13 +177,33 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
     }
     const { pause } = given.current;
     const start = () => void read(question, page, again ? shown.hits.length : 0);
-    const timer = pause > 0 && !again ? setTimeout(start, pause) : null;
-    if (timer === null) start();
-    return () => {
-      if (timer !== null) clearTimeout(timer);
-      generation.current++;
-    };
+    if (pause > 0 && !again) timer.current = setTimeout(start, pause);
+    else start();
+  };
+  const start = useRef(begin);
+  start.current = begin;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: key contains every field of question. An entries refresh invalidates its cursor.
+  useEffect(() => {
+    const same = reading.current?.key === key && reading.current.read === read;
+    reading.current = { key, read };
+    if (same && pending.current && given.current.quiet === true) {
+      behind.current = true;
+      return;
+    }
+    start.current();
   }, [key, options.refresh, read]);
+  useEffect(
+    () => () => {
+      reading.current = null;
+      retire();
+    },
+    [retire],
+  );
+  // Whatever landed, a page more or a failure too, is behind what changed meanwhile.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: every landing is a new `results`.
+  useEffect(() => {
+    if (behind.current && !pending.current) start.current();
+  }, [results]);
 
   const loadMore = useCallback(() => {
     if (
@@ -194,8 +231,7 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
   };
   const reloadFromStart = () => {
     if (question === null) return;
-    generation.current++;
-    pending.current = false;
+    retire();
     setResults({ ...empty<H, P>(), key, status: "loading" });
     void read(question, generation.current);
   };

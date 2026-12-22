@@ -3,17 +3,18 @@
  * the answer that stands on the search stone. It searches every drive on the map whatever the
  * current stone is, and never touches that stone's own filter (`use-finder.ts`).
  *
- * The whole question is one {@link SearchQuestion}, so anything outside the bar needs three things
- * alone: {@link Search.question}, {@link Search.ask} and {@link Search.end}.
+ * The whole question is one {@link SearchQuestion}, so anything outside the bar needs {@link Search}
+ * alone: what is in the bar, what the stone answers, and to ask and to end.
  *
  * - Words are asked {@link ASK_PAUSE_MS} after the last keystroke, a filter at once, a query when it
  *   is run. What stands stays until the next answer lands, so a title always belongs to its rows.
- * - A watch tick, and an index still being built, ask again behind what is shown.
+ * - A watch tick, an index still being built, and a drive that has come to this device, ask again
+ *   behind what is shown, and only once what is being read has landed.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { GraphCypherProblemVm, GraphSearchIndexVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import type { Atlas, CypherPart, SearchHit } from "./atlas";
+import { type Atlas, type CypherPart, driveKey, type SearchHit } from "./atlas";
 import type { CypherTitle, CypherVocabulary } from "./cypher/contract";
 import { keepRecent, type RecentSearch, readRecent, withRecent } from "./recent-searches";
 import { NO_QUESTION, type SearchQuestion } from "./search-question";
@@ -28,15 +29,20 @@ export const MAX_ASKED = 512;
 const SEARCH_PAGE = 100;
 /** Rows a query answers with, of each drive. */
 export const CYPHER_ROWS = 200;
+/** The same while it is narrowed to a collection: its rows are picked from these. */
+export const CYPHER_ROWS_UNDER = 1000;
 /** `graph.search` has its own order alone: another is made of at most so many of the best. */
 export const SORTED_MOST = 500;
 /** How soon ticks are followed: a burst of them is one more reading. */
 const TICK_PAUSE_MS = 500;
+/** The least time from one reading to the one a tick asks for. */
+const TICK_LEAST_MS = 1_000;
 /**
- * How often an index still being built is asked again, as nothing ticks for it: soon while the words
- * are read, seldom once only the meanings are, which takes hours.
+ * How often what nothing ticks for is asked again: an index still being built, soon while the words
+ * are read, seldom once only the meanings are, which takes hours; and a drive that is not here, when
+ * the map has not said first that it came.
  */
-const BUILDING_PAUSE_MS = { words: 2_500, meaning: 30_000 };
+const AGAIN_MS = { words: 2_500, meaning: 30_000, away: 30_000 };
 /** Names offered where a query names a thing. */
 const MOST_TITLES = 10;
 
@@ -62,6 +68,10 @@ export interface SearchAnswer {
   problem: GraphCypherProblemVm | null;
   error: string | null;
   partial: string | null;
+  /** The drives asked that are not on this device yet; they are asked when they come. */
+  away: readonly string[];
+  /** None of the drives asked is here: nothing was searched. */
+  nowhere: boolean;
   /** Another page can be read. */
   more: boolean;
   /** Not all of it is listed: what is counted in the list is counted so far. */
@@ -70,9 +80,17 @@ export interface SearchAnswer {
 
 /** What anything outside the bar needs of it. */
 export interface Search {
-  /** The bar's whole question, as it is now. */
+  /**
+   * What is in the bar now. While the person types, or a query waits to be run, it is ahead of the
+   * stone: it may be half a word. `NO_QUESTION` when the bar is empty.
+   */
   question: SearchQuestion;
-  /** Stand this question's answer up on the search stone, as if it had just been typed. */
+  /**
+   * What the answer that stands on the search stone answers, `null` when none stands: the one to
+   * keep, or to compare with. It changes when an answer lands, never as the person types.
+   */
+  answered: SearchQuestion | null;
+  /** Fold the bar and stand this question's answer up on the search stone. */
   ask(question: SearchQuestion): void;
   /** Put the lantern out: the river is as it was left. */
   end(): void;
@@ -138,6 +156,8 @@ interface Asked {
 
 interface AnswerPage extends Page<SearchHit> {
   drives: readonly string[];
+  away: readonly string[];
+  nowhere: boolean;
   index: GraphSearchIndexVm | null;
   underGone: boolean;
   /** A query's rows; `null` for words. */
@@ -162,32 +182,31 @@ function nodesOnly(parts: readonly CypherPart[]): boolean {
  * collection, it is the rows that hold something under it: a query says for itself where it looks.
  */
 async function askCypher(atlas: Atlas, { question, hidden }: Asked): Promise<AnswerPage> {
-  const { parts, truncated, problem, failed } = await atlas.cypherAll({
+  const { parts, isUnder, truncated, problem, failed, away, underGone } = await atlas.cypherAll({
     query: question.text,
     drives: question.drives,
     hidden,
+    under: question.under,
     limit: CYPHER_ROWS,
+    limitUnder: CYPHER_ROWS_UNDER,
   });
-  const { under } = question;
-  const isUnder = (hit: SearchHit) =>
-    under === null || hit.placed?.path.some(({ id }) => id === under.id) === true;
+  const all = question.under === null || underGone;
   const kept = parts
     .map((part) => ({
       ...part,
       rows: part.rows.filter(
-        (row) =>
-          under === null ||
-          row.some((cell) => cell.nodes.some((node) => isUnder(atlas.hitOf(part.drive, node)))),
+        (row) => all || row.some(({ nodes }) => nodes.some((node) => isUnder(part.drive, node))),
       ),
     }))
     .filter(({ rows }) => rows.length > 0);
   const list = nodesOnly(kept);
   const hits = list
-    ? kept
-        .flatMap(({ drive, rows }) =>
-          rows.flat().flatMap((cell) => cell.nodes.map((node) => atlas.hitOf(drive, node))),
-        )
-        .filter(isUnder)
+    ? kept.flatMap(({ drive, rows }) =>
+        rows
+          .flat()
+          .flatMap(({ nodes }) => nodes.filter((node) => isUnder(drive, node)))
+          .map((node) => atlas.hitOf(drive, node)),
+      )
     : [];
   return {
     hits,
@@ -195,8 +214,10 @@ async function askCypher(atlas: Atlas, { question, hidden }: Asked): Promise<Ans
     next: null,
     failed,
     drives: kept.map(({ drive }) => drive.domain),
+    away,
+    nowhere: away.length > 0 && parts.length === 0 && problem === null,
     index: null,
-    underGone: false,
+    underGone,
     rows: kept.reduce((sum, { rows }) => sum + rows.length, 0),
     table: list ? null : kept,
     truncated,
@@ -210,7 +231,7 @@ async function askWords(atlas: Atlas, { question, hidden, after }: Asked): Promi
     mode: question.how === "cypher" ? "best" : question.how,
     drives: question.drives,
     hidden,
-    under: question.under?.id ?? null,
+    under: question.under,
     kind: question.kind,
     priorities: question.priorities,
     tags: question.tags,
@@ -218,7 +239,8 @@ async function askWords(atlas: Atlas, { question, hidden, after }: Asked): Promi
     limit: SEARCH_PAGE,
     after,
   });
-  return { ...found, rows: null, table: null, truncated: false, problem: null };
+  const nowhere = found.away.length > 0 && found.index === null;
+  return { ...found, nowhere, rows: null, table: null, truncated: false, problem: null };
 }
 
 /** What is kept under Recent now, `held` where nothing can be read. */
@@ -252,10 +274,12 @@ const PAGES = {
   failure: "keeper could not search here.",
 };
 
+/** `here` says which drives' graphs were read for the map: another says one came, or went. */
 export function useSearch(
   atlas: Atlas | null,
   hidden: readonly string[],
   tick: RiverTick,
+  here = "",
 ): SearchState {
   const [question, setShown] = useState<SearchQuestion>(NO_QUESTION);
   const [asked, setAsked] = useState<SearchQuestion | null>(null);
@@ -272,11 +296,16 @@ export function useSearch(
   const read = useRef(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  /** When the drives were last asked anything. */
+  const askedAt = useRef(Number.NEGATIVE_INFINITY);
   const ask = useMemo(
     () =>
       atlas === null
         ? null
-        : (input: Asked) => (input.question.how === "cypher" ? askCypher : askWords)(atlas, input),
+        : (input: Asked) => {
+            askedAt.current = performance.now();
+            return (input.question.how === "cypher" ? askCypher : askWords)(atlas, input);
+          },
     [atlas],
   );
   const { results, loadMore, retry } = usePages(
@@ -289,7 +318,8 @@ export function useSearch(
     if (asked === null || (results.status !== "ready" && results.status !== "failed")) return null;
     const { first } = results;
     return {
-      question: asked,
+      // Everywhere was asked when what it was under is gone: that is what this answers.
+      question: first?.underGone ? { ...asked, under: null } : asked,
       status: results.status,
       hits: ordered(results.hits, order),
       count: first?.rows ?? results.count,
@@ -300,6 +330,8 @@ export function useSearch(
       problem: first?.problem ?? null,
       error: results.error,
       partial: results.partial,
+      away: first?.away ?? [],
+      nowhere: first?.nowhere ?? false,
       more: results.next !== null && (order === "best" || results.hits.length < SORTED_MOST),
       rest: results.next !== null,
     };
@@ -320,6 +352,17 @@ export function useSearch(
     latest.current = { ...latest.current, question: next };
     setShown(next);
   }, []);
+
+  /** `next` with the drives its collection is in, when this map knows them. */
+  const placed = useCallback(
+    (next: SearchQuestion): SearchQuestion => {
+      const { under } = next;
+      const drives = under === null ? [] : (atlas?.drivesOf(under.id) ?? []).map(driveKey);
+      if (under === null || drives.length !== under.id.split("+").length) return next;
+      return { ...next, under: { ...under, drives } };
+    },
+    [atlas],
+  );
 
   const settle = useCallback(() => {
     if (timer.current !== null) clearTimeout(timer.current);
@@ -372,7 +415,7 @@ export function useSearch(
   const change = useCallback(
     (part: Partial<SearchQuestion>) => {
       const now = latest.current.question;
-      const next: SearchQuestion = { ...now, ...part };
+      const next = placed({ ...now, ...part });
       const typed = part.text !== undefined && part.text !== now.text;
       // A sentence says the query it came with, no other.
       if (typed && part.sentence === undefined) next.sentence = null;
@@ -400,15 +443,16 @@ export function useSearch(
       settle();
       timer.current = setTimeout(() => put(next), ASK_PAUSE_MS);
     },
-    [put, settle, setQuestion],
+    [placed, put, settle, setQuestion],
   );
 
   const outside = useCallback(
     (given: SearchQuestion) => {
       remember();
-      const next = { ...NO_QUESTION, ...given };
+      const next = placed({ ...NO_QUESTION, ...given });
       left.current = {};
       read.current = next.how !== "cypher";
+      setUnfolded(false);
       setSwitched(false);
       setOrder("best");
       setQuestion(next);
@@ -416,7 +460,7 @@ export function useSearch(
       // The same question asked again is read again.
       setAgain((n) => n + 1);
     },
-    [put, remember, setQuestion],
+    [placed, put, remember, setQuestion],
   );
 
   const end = useCallback(() => {
@@ -431,11 +475,14 @@ export function useSearch(
 
   // The collection searched under is gone: the question says what was asked instead.
   const underGone = results.first?.underGone === true;
+  const gone = asked?.under?.id;
   useEffect(() => {
     if (!underGone) return;
-    setQuestion({ ...latest.current.question, under: null });
+    const { question } = latest.current;
+    // The person may have named another in the meantime.
+    if (question.under?.id === gone) setQuestion({ ...question, under: null });
     setAsked((now) => (now === null ? now : { ...now, under: null }));
-  }, [underGone, setQuestion]);
+  }, [underGone, gone, setQuestion]);
 
   const standing = asked !== null;
   const { seq } = tick;
@@ -446,11 +493,20 @@ export function useSearch(
     followed.current = seq;
     // The ticks that come while one waits are read with it, however many they are.
     if (!standing || following.current !== null) return;
-    following.current = setTimeout(() => {
-      following.current = null;
-      setAgain((n) => n + 1);
-    }, TICK_PAUSE_MS);
+    const follow = () => {
+      const wait = askedAt.current + TICK_LEAST_MS - performance.now();
+      following.current = wait > 0 ? setTimeout(follow, wait) : null;
+      if (wait <= 0) setAgain((n) => n + 1);
+    };
+    following.current = setTimeout(follow, TICK_PAUSE_MS);
   }, [seq, standing]);
+  // A drive that has come is asked what the others were.
+  const there = useRef(here);
+  useEffect(() => {
+    if (there.current === here) return;
+    there.current = here;
+    if (standing) setAgain((n) => n + 1);
+  }, [here, standing]);
   useEffect(
     () => () => {
       if (following.current !== null) clearTimeout(following.current);
@@ -458,18 +514,20 @@ export function useSearch(
     [],
   );
 
-  const building =
+  const unfinished =
     landed?.index?.words === "building"
       ? "words"
-      : landed?.index?.meaning === "building"
-        ? "meaning"
-        : null;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: every reading that still finds it building waits again.
+      : landed !== null && landed.away.length > 0
+        ? "away"
+        : landed?.index?.meaning === "building"
+          ? "meaning"
+          : null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: every reading that still finds it so waits again.
   useEffect(() => {
-    if (building === null) return;
-    const wait = setTimeout(() => setAgain((n) => n + 1), BUILDING_PAUSE_MS[building]);
+    if (unfinished === null) return;
+    const wait = setTimeout(() => setAgain((n) => n + 1), AGAIN_MS[unfinished]);
     return () => clearTimeout(wait);
-  }, [building, results]);
+  }, [unfinished, results]);
 
   // Another order is made here, of what is read: read on until it is worth making.
   const sorting = order !== "best" && landed?.more === true;
@@ -480,6 +538,7 @@ export function useSearch(
 
   return {
     question,
+    answered: answer?.question ?? null,
     ask: outside,
     end,
     answer,
@@ -502,12 +561,12 @@ export function useSearch(
     setHow,
     run: useCallback(
       (part: Partial<SearchQuestion> = {}) => {
-        const next = { ...latest.current.question, ...part };
+        const next = placed({ ...latest.current.question, ...part });
         setQuestion(next);
         put(next);
         setAgain((n) => n + 1);
       },
-      [put, setQuestion],
+      [placed, put, setQuestion],
     ),
     switched,
     asWords: useCallback(() => {

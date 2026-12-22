@@ -25,6 +25,7 @@ import type {
   GraphSearchInput,
 } from "@/lib/core/gen/operations";
 import {
+  growRiver,
   HOME_DOMAIN,
   HOME_IDS,
   RIVER_DOMAIN,
@@ -43,6 +44,7 @@ import { RECENT_KEY } from "./recent-searches";
 import RiverView from "./river-view";
 import { NO_QUESTION, type SearchQuestion } from "./search-question";
 import type { JourneyShell } from "./shell-port";
+import { FIRST_WAIT_MS } from "./use-river";
 import { useSearch } from "./use-search";
 
 const ASKED = "what did we agree about the harbor berth";
@@ -302,7 +304,9 @@ describe("only its own filters narrow it (E05-REQ-02)", () => {
     fireEvent.click(bar());
     fireEvent.click(chip("tgdrive"));
     fireEvent.click(chip("neuradrive"));
-    expect(chip("makidrive")).toBeDisabled();
+    expect(chip("makidrive")).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(chip("makidrive"));
+    expect(chip("makidrive")).toHaveAttribute("aria-pressed", "true");
     // The root holds everything: there is nothing to be under.
     expect(within(search()).queryByRole("button", { name: /^Only under/ })).toBeNull();
   });
@@ -317,6 +321,128 @@ describe("only its own filters narrow it (E05-REQ-02)", () => {
     fireEvent.change(field, { target: { value: "harbor" } });
     await waitFor(() => expect(stone()).not.toBeNull());
     expect(within(stone() as HTMLElement).getByText(/^\d+ in tgdrive$/)).toBeInTheDocument();
+  });
+});
+
+describe("a drive that is not on this device yet", () => {
+  /** `neuradrive` answers nothing until it is `here`. */
+  const late = (reason = "graph_unavailable") => {
+    const at = { here: false };
+    const t = rig({
+      answer: (_, input) => {
+        const { target } = (input ?? {}) as Partial<GraphSearchInput>;
+        if (at.here || target?.domain !== NEURA.domain) return undefined;
+        throw reason === "unknown_domain"
+          ? { code: "NOT_FOUND", reason, message: reason, retryable: false }
+          : { code: "UNAVAILABLE", reason, message: reason, retryable: true };
+      },
+    });
+    return { t, at };
+  };
+  const SENTENCE = "neuradrive is not on this device yet.";
+  const keep = (part: Partial<SearchQuestion>) =>
+    localStorage.setItem(
+      RECENT_KEY,
+      JSON.stringify([{ question: { ...NO_QUESTION, text: "berth", ...part }, found: 3 }]),
+    );
+  const pickRecent = () => {
+    fireEvent.click(bar());
+    fireEvent.click(
+      within(screen.getByRole("region", { name: "Recent" })).getByRole("button", {
+        name: /^berth/,
+      }),
+    );
+  };
+  const arrives = async (at: { here: boolean }) => {
+    at.here = true;
+    await act(() => vi.advanceTimersByTimeAsync(FIRST_WAIT_MS));
+  };
+
+  it.each([
+    "graph_unavailable",
+    "unknown_domain",
+  ])("is waited for when the question names it alone, and never answered by the others (%s)", async (reason) => {
+    const { t, at } = late(reason);
+    keep({ drives: [driveKey(NEURA)] });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await opened();
+      pickRecent();
+      await waitFor(() => expect(stone()).not.toBeNull());
+      const found = within(stone() as HTMLElement);
+      expect(found.getByText(SENTENCE)).toBeInTheDocument();
+      expect(found.queryByText("Nothing says or means this.")).toBeNull();
+      expect(found.getByRole("button", { name: "Only in neuradrive" })).toBeInTheDocument();
+      expect(found.queryByRole("alert")).toBeNull();
+      expect(searches(t).every((one) => one.target.domain === "neuradrive")).toBe(true);
+      // The answer has the cursor, though it lists nothing.
+      await waitFor(() => expect(document.querySelector("[data-search-answer]")).toHaveFocus());
+      fireEvent.click(bar());
+      expect(chip("neuradrive")).toHaveAttribute("aria-pressed", "true");
+      expect(chip("tgdrive")).toHaveAttribute("aria-pressed", "false");
+      await arrives(at);
+      await waitFor(() => expect(found.getByText(/^\d+ in neuradrive$/)).toBeInTheDocument());
+      expect(found.queryByText(SENTENCE)).toBeNull();
+      expect(searches(t).every((one) => one.target.domain === "neuradrive")).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("is named beside what the others found, and asked when it comes", async () => {
+    const { at } = late();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await opened();
+      await ask();
+      const found = within(stone() as HTMLElement);
+      expect(found.getByText("24 in 2 drives")).toBeInTheDocument();
+      expect(found.getByText(SENTENCE)).toBeInTheDocument();
+      // It is no failure: there is nothing to try again.
+      expect(found.queryByRole("alert")).toBeNull();
+      await arrives(at);
+      await waitFor(() => expect(found.getByText("28 in 3 drives")).toBeInTheDocument());
+      expect(found.queryByText(SENTENCE)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("is not a folder that is gone", async () => {
+    const { t, at } = late("unknown_domain");
+    keep({ under: { id: "t-sessions", title: "Session records", drives: [driveKey(NEURA)] } });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await opened();
+      pickRecent();
+      await waitFor(() => expect(stone()).not.toBeNull());
+      const found = within(stone() as HTMLElement);
+      expect(found.getByText(SENTENCE)).toBeInTheDocument();
+      expect(found.getByRole("button", { name: "Only under Session records" })).toBeInTheDocument();
+      expect(searches(t)).toHaveLength(0);
+      await arrives(at);
+      await waitFor(() => expect(searches(t)).not.toHaveLength(0));
+      for (const one of searches(t)) {
+        expect([one.target.domain, one.collection]).toEqual(["neuradrive", "t-sessions"]);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not keep a folder of another drive that is gone from being asked everywhere", async () => {
+    const { t } = late();
+    keep({ under: { id: "n-gone", title: "Gone", drives: [driveKey(TG)] } });
+    await opened();
+    pickRecent();
+    await waitFor(() => expect(stone()).not.toBeNull());
+    const found = within(stone() as HTMLElement);
+    await waitFor(() =>
+      expect(found.queryByRole("button", { name: "Only under Gone" })).toBeNull(),
+    );
+    expect(found.getByText(/^\d+ in 2 drives$/)).toBeInTheDocument();
+    expect(found.getByText(SENTENCE)).toBeInTheDocument();
+    expect(searches(t).every((one) => one.collection === undefined)).toBe(true);
   });
 });
 
@@ -724,11 +850,12 @@ describe("acting on a row (E05-REQ-17)", () => {
     const recent = within(screen.getByRole("region", { name: "Recent" }));
     expect(recent.getByRole("button", { name: /^harbor\s*\d+ found$/ })).toBeInTheDocument();
     fireEvent.click(recent.getByRole("button"));
+    // The bar folds at once, and its answer has the cursor when it lands.
+    expect(search()).toHaveAttribute("data-state", "answer");
+    expect(bar()).toHaveFocus();
     await waitFor(() => expect(stone()).not.toBeNull());
     expect(bar()).toHaveValue("harbor");
-    expect(bar()).toHaveFocus();
-    bar().focus();
-    fireEvent.keyDown(bar(), { key: "ArrowDown" });
+    expect(rows()[0]).toContainElement(document.activeElement as HTMLElement);
     row("n-search-harbor").focus();
     // The stone it stands on already: there is nowhere to go, and the search ends.
     fireEvent.keyDown(row("n-search-harbor"), { key: "Enter" });
@@ -889,6 +1016,53 @@ describe("acting on a row (E05-REQ-17)", () => {
     expect(screen.queryByTestId("journey-map-filter")).toBeNull();
   });
 
+  it("opens a folder whole, not under the filter of the stone that was left", async () => {
+    rig();
+    await opened(NOTES);
+    fireEvent.click(screen.getByRole("button", { name: "Filter in Notes" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter Notes" }), {
+      target: { value: "zzz" },
+    });
+    await answered("harbor");
+    fireEvent.click(row("n-search-harbor"));
+    await waitFor(() => expect(river()).toBe("n-search-harbor"));
+    expect(screen.queryByTestId("journey-map-filter")).toBeNull();
+    await waitFor(() => expect(row("f-search-keys")).toBeInTheDocument());
+  });
+
+  it("opens a folder of the answer's bank whole too", async () => {
+    rig();
+    await opened(NOTES);
+    fireEvent.click(screen.getByRole("button", { name: "Filter in Notes" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter Notes" }), {
+      target: { value: "zzz" },
+    });
+    await answered();
+    fireEvent.contextMenu(stoneButton("n-search-boat") as HTMLElement, { clientX: 9, clientY: 9 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Open Boat" }));
+    await waitFor(() => expect(river()).toBe("n-search-boat"));
+    expect(screen.queryByTestId("journey-map-filter")).toBeNull();
+    await waitFor(() => expect(row("f-search-costs")).toBeInTheDocument());
+  });
+
+  it("shows a file of a drive off the map in a folder both have: with that drive on it", async () => {
+    const t = rig();
+    await opened();
+    await ask("standup");
+    fireEvent.click(chip("tgdrive"));
+    fireEvent.click(chip("makidrive"));
+    await screen.findByRole("button", { name: "Only in neuradrive" });
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    const before = searches(t).length;
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "neuradrive" }));
+    await waitFor(() => expect(searches(t).length).toBeGreaterThan(before));
+    const open = await menu("tf-standup");
+    fireEvent.click(open.getByRole("menuitem", { name: "Show on the map" }));
+    await waitFor(() => expect(stone()).toBeNull());
+    await waitFor(() => expect(row("tf-standup")).toHaveFocus());
+    expect(crumbs()).toEqual(["All drives", "Session records", "Standup"]);
+  });
+
   it("moves with the keys: back up into the field, a page, the ends", async () => {
     rig();
     await opened();
@@ -996,7 +1170,289 @@ describe("answers land in order", () => {
   });
 });
 
+describe("an answer slower than its drives change", () => {
+  it("lands, and is asked again once after it", async () => {
+    const waiting: (() => void)[] = [];
+    const t = rig({
+      domains: [RIVER_DOMAIN],
+      answer: (operation, input) => {
+        if (operation !== "graph.search") return undefined;
+        return new Promise<void>((resolve) => waiting.push(resolve)).then(() =>
+          searchNodes(input as GraphSearchInput),
+        );
+      },
+    });
+    render(<RiverView shell={shell} />);
+    const field = await screen.findByRole("searchbox", { name: "Search tgdrive" });
+    vi.useFakeTimers();
+    try {
+      const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+      fireEvent.click(field);
+      fireEvent.change(field, { target: { value: "harbor" } });
+      fireEvent.keyDown(field, { key: "Enter" });
+      await pass(0);
+      expect(searches(t)).toHaveLength(1);
+      for (let i = 0; i < 5; i += 1) {
+        act(() => t.emit(["f-harbor-review"]));
+        await pass(700);
+      }
+      // Asked once, however often the drive changed: nothing in flight is thrown away.
+      expect(searches(t)).toHaveLength(1);
+      waiting[0]();
+      await pass(0);
+      expect(stone()).not.toBeNull();
+      expect(searches(t)).toHaveLength(2);
+      waiting[1]();
+      await pass(5_000);
+      expect(searches(t)).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("is asked at most once a second", async () => {
+    const t = rig({ domains: [RIVER_DOMAIN] });
+    render(<RiverView shell={shell} />);
+    const field = await screen.findByRole("searchbox", { name: "Search tgdrive" });
+    vi.useFakeTimers();
+    try {
+      const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+      fireEvent.click(field);
+      fireEvent.change(field, { target: { value: "harbor" } });
+      fireEvent.keyDown(field, { key: "Enter" });
+      await pass(0);
+      const first = searches(t).length;
+      for (let i = 0; i < 40; i += 1) {
+        act(() => t.emit([]));
+        await pass(100);
+      }
+      const asked = searches(t).length - first;
+      expect(asked).toBeGreaterThanOrEqual(3);
+      expect(asked).toBeLessThanOrEqual(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+/**
+ * A press as WebKit on a Mac makes it: a button without a `tabindex` takes no focus, so what had it
+ * gives it to nothing, unless the press was kept from moving it. `quick` lets go before the next frame.
+ */
+async function pressOnMac(el: Element, quick = false) {
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  const frame = () => act(() => new Promise<void>((then) => requestAnimationFrame(() => then())));
+  fireEvent.pointerDown(el);
+  const left = fireEvent.mouseDown(el);
+  if (left) act(() => (document.activeElement as HTMLElement).blur());
+  if (left && !quick) await frame();
+  fireEvent.pointerUp(el);
+  fireEvent.mouseUp(el);
+  fireEvent.click(el);
+  if (left && quick) await frame();
+}
+
+describe("a press where a button takes no focus (WebKit on a Mac)", () => {
+  const unfolded = () => expect(search()).toHaveAttribute("data-state", "open");
+  const recent = () => screen.getByRole("region", { name: "Recent" });
+
+  it("does what it is for in the bar, and leaves the cursor in the field", async () => {
+    rig();
+    await opened();
+    await answered("harbor");
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    fireEvent.click(bar());
+    expect(bar()).toHaveFocus();
+    await pressOnMac(chip("neuradrive"));
+    unfolded();
+    expect(chip("neuradrive")).toHaveAttribute("aria-pressed", "false");
+    expect(bar()).toHaveFocus();
+    await pressOnMac(chip("makidrive"));
+    // The last drive stays, and a press on it is no way out. Nor is one on the words.
+    await pressOnMac(chip("tgdrive"));
+    unfolded();
+    expect(chip("tgdrive")).toHaveAttribute("aria-pressed", "true");
+    await pressOnMac(within(recent()).getByRole("heading", { name: "Recent" }));
+    unfolded();
+    expect(bar()).toHaveFocus();
+    await pressOnMac(within(recent()).getByRole("button", { name: /^harbor/ }));
+    await waitFor(() => expect(stone()).not.toBeNull());
+    expect(bar()).toHaveValue("harbor");
+  });
+
+  it("opens a sentence that asks the graph", async () => {
+    rig();
+    await opened();
+    fireEvent.click(bar());
+    await pressOnMac(
+      within(screen.getByRole("region", { name: "Ask the graph" })).getByRole("button", {
+        name: "Folders holding the most files",
+      }),
+    );
+    unfolded();
+    const query = await screen.findByRole("textbox", { name: "Cypher query" });
+    expect((query as HTMLTextAreaElement).value).toMatch(/^MATCH \(folder:Collection\)/);
+    expect(query).toHaveFocus();
+  });
+
+  it("picks the result that is pressed with the bar open, where the list is", async () => {
+    rig();
+    await opened();
+    await ask();
+    bar().focus();
+    const list = screen.getByTestId("journey-map-leaf-list");
+    list.scrollTop = 300;
+    fireEvent.scroll(list);
+    const pressed = rows()[5].querySelector<HTMLElement>("[data-row]") as HTMLElement;
+    const id = pressed.dataset.row as string;
+    await pressOnMac(pressed);
+    expect(search()).toHaveAttribute("data-state", "answer");
+    expect(list.scrollTop).toBe(300);
+    expect(row(id)).toHaveAttribute("aria-current", "true");
+    expect(row(id)).toHaveFocus();
+  });
+
+  it.each([
+    false,
+    true,
+  ])("opens the map's menu from the open bar (let go at once: %s)", async (quick) => {
+    rig();
+    await opened();
+    fireEvent.click(bar());
+    await pressOnMac(screen.getByRole("button", { name: "Options" }), quick);
+    expect(search()).toHaveAttribute("data-state", "folded");
+    expect(screen.getByRole("menu", { name: "Map options" })).toBeInTheDocument();
+  });
+});
+
 describe("focus is moved only when what had it is gone", () => {
+  /** `graph.search` without the hits in `out`, as a drive answers once they are deleted. */
+  const without = (out: ReadonlySet<string>) =>
+    rig({
+      answer: (operation, input) => {
+        if (operation !== "graph.search") return undefined;
+        const asked = input as GraphSearchInput;
+        const found = searchNodes(asked);
+        const hits = found.hits.filter(
+          ({ placed, file }) =>
+            !out.has(placed?.node.id ?? `file ${driveKey(asked.target)} ${file?.entry}`),
+        );
+        return { ...found, hits, count: hits.length };
+      },
+    });
+
+  it("goes back to the result inspected, and stays with the person after that", async () => {
+    const t = rig();
+    await opened();
+    await answered("harbor");
+    const first = (document.activeElement as HTMLElement).dataset.row as string;
+    fireEvent.keyDown(document.activeElement as Element, { key: "i" });
+    const panel = await screen.findByRole("complementary", { name: "Inspector" });
+    const list = screen.getByTestId("journey-map-leaf-list");
+    list.scrollTop = 1_000;
+    fireEvent.scroll(list);
+    await waitFor(() => expect(document.querySelector(`[data-row="${first}"]`)).toBeNull());
+    const close = within(panel).getByRole("button", { name: "Close inspector" });
+    close.focus();
+    fireEvent.click(close);
+    await waitFor(() => expect(row(first)).toHaveFocus());
+
+    list.scrollTop = 1_000;
+    fireEvent.scroll(list);
+    fireEvent.click(bar());
+    const before = searches(t).length;
+    fireEvent.change(bar(), { target: { value: "harbor " } });
+    fireEvent.keyDown(bar(), { key: "Enter" });
+    await waitFor(() => expect(searches(t).length).toBeGreaterThan(before));
+    await act(async () => {});
+    expect(bar()).toHaveFocus();
+    expect(search()).toHaveAttribute("data-state", "open");
+  });
+
+  it("does not come back for a filter asked for before the person went on to search", async () => {
+    let release: () => void = () => {};
+    const slow = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let held = false;
+    const t = rig();
+    const call = t.call.bind(t);
+    t.call = async (operation, input) => {
+      if (held && operation === "graph.river") await slow;
+      return call(operation, input);
+    };
+    await opened(NOTES);
+    held = true;
+    fireEvent.contextMenu(stoneButton(RIVER_IDS.journal) as HTMLElement, {
+      clientX: 9,
+      clientY: 9,
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Filter inside Journal" }));
+    fireEvent.click(bar());
+    expect(bar()).toHaveFocus();
+    await act(async () => release());
+    await waitFor(() => expect(river()).toBe(RIVER_IDS.journal));
+    await screen.findByRole("textbox", { name: "Filter Journal" });
+    expect(bar()).toHaveFocus();
+  });
+
+  it("stays on a result that better ones are laid above", async () => {
+    let grown = false;
+    const t = rig({
+      answer: (operation, input) => {
+        if (operation !== "graph.search") return undefined;
+        const found = searchNodes(input as GraphSearchInput);
+        const [like] = searchNodes({ target: TG, text: "pier schedule", mode: "words" }).hits;
+        if (!grown || (input as GraphSearchInput).target.domain !== TG.domain) return found;
+        const more = Array.from({ length: 40 }, (_, at) => {
+          const title = `Better ${at}`;
+          const node = { ...like.placed?.node, id: `f-better-${at}`, title };
+          return {
+            ...like,
+            placed: { ...like.placed, node },
+            title: [{ text: title, hit: false }],
+            score: 9_000 - at,
+          };
+        });
+        return { ...found, count: found.count + 40, hits: [...more, ...found.hits] };
+      },
+    });
+    await opened();
+    await answered("harbor");
+    const id = rows()[2].querySelector<HTMLElement>("[data-row]")?.dataset.row as string;
+    row(id).focus();
+    grown = true;
+    act(() => t.emit(["f-better-0"]));
+    await waitFor(() => expect(row(id).closest("li")?.getAttribute("aria-posinset")).toBe("43"), {
+      timeout: 3_000,
+    });
+    expect(row(id)).toHaveFocus();
+  });
+
+  it("goes to the next result when a tick takes away the one that had it, then to the field", async () => {
+    const out = new Set<string>();
+    const t = without(out);
+    await opened();
+    await answered("harbor");
+    const ids = () =>
+      rows().map((one) => one.querySelector<HTMLElement>("[data-row]")?.dataset.row as string);
+    const all = ids();
+    row(all[1]).focus();
+    out.add(all[1]);
+    act(() => t.emit([all[1]]));
+    await waitFor(() => expect(ids()).not.toContain(all[1]), { timeout: 3_000 });
+    expect(row(all[2])).toHaveFocus();
+    // The last one has no next.
+    fireEvent.keyDown(row(all[2]), { key: "End" });
+    await waitFor(() =>
+      expect(document.activeElement?.closest("[data-index]")).toBe(rows().slice(-1)[0]),
+    );
+    const last = (document.activeElement as HTMLElement).dataset.row as string;
+    out.add(last);
+    act(() => t.emit([last]));
+    await waitFor(() => expect(bar()).toHaveFocus(), { timeout: 3_000 });
+  });
+
   it("goes to the field when a chip takes itself off", async () => {
     rig();
     await opened();
@@ -1294,25 +1750,33 @@ describe("a query's answer, as it is", () => {
     relations: [],
     ...part,
   });
-  const nodeCell = (title: string) => {
-    const { hits } = searchNodes({ target: TG, text: title, mode: "words", limit: 100 });
+  const nodeCell = (title: string) => nodeOf(TG, title);
+  /** Rows `tgdrive` alone has. */
+  const inTg = (rowsOf: () => GraphCypherCellVm[][]) => (domain: string) =>
+    domain === TG.domain ? rowsOf() : [];
+  const nodeOf = (target: typeof TG, title: string) => {
+    const { hits } = searchNodes({ target, text: title, mode: "words", limit: 100 });
     const placed = hits.find((one) => one.placed?.node.title === title)?.placed;
     if (placed == null) throw new Error(`no node ${title}`);
     return cell({ kind: "node", text: title, nodes: [placed] });
   };
-  const rigOf = (rowsOf: () => GraphCypherCellVm[][]) =>
+  const rigOf = (
+    rowsOf: (domain: string, limit: number) => GraphCypherCellVm[][],
+    truncated = false,
+  ) =>
     rig({
       answer: (operation, input) => {
         if (operation !== "graph.cypher") return undefined;
-        const { domain } = (input as Cypher).target;
-        const rows = domain === TG.domain ? rowsOf() : [];
+        const { target, limit } = input as Cypher;
+        const { domain } = target;
+        const rows = rowsOf(domain, limit ?? 0);
         return {
           ok: true,
           domain,
           revision: "0",
           columns: (rows[0] ?? []).map((_, at) => `c${at}`),
           rows,
-          truncated: false,
+          truncated,
           elapsed_ms: 1,
           problem: null,
         } satisfies GraphCypherOutput;
@@ -1329,11 +1793,13 @@ describe("a query's answer, as it is", () => {
   };
 
   it("counts its rows in the head and its nodes in the list, and goes back up to the pill", async () => {
-    rigOf(() => [
-      [nodeCell("Harbor review"), nodeCell("Session records")],
-      [nodeCell("Winter costs"), nodeCell("Boat")],
-      [nodeCell("Winter costs"), cell({})],
-    ]);
+    rigOf(
+      inTg(() => [
+        [nodeCell("Harbor review"), nodeCell("Session records")],
+        [nodeCell("Winter costs"), nodeCell("Boat")],
+        [nodeCell("Winter costs"), cell({})],
+      ]),
+    );
     await opened();
     await ran();
     expect(within(stone() as HTMLElement).getByText("3 rows")).toBeInTheDocument();
@@ -1344,7 +1810,13 @@ describe("a query's answer, as it is", () => {
   });
 
   it("narrows to a collection on the bank by its own rows", async () => {
-    rigOf(() => [[nodeCell("Harbor review")], [nodeCell("Winter costs")], [nodeCell("Insurance")]]);
+    rigOf(
+      inTg(() => [
+        [nodeCell("Harbor review")],
+        [nodeCell("Winter costs")],
+        [nodeCell("Insurance")],
+      ]),
+    );
     await opened();
     await ran();
     fireEvent.click(stoneButton("n-search-boat") as HTMLElement);
@@ -1357,8 +1829,122 @@ describe("a query's answer, as it is", () => {
     await waitFor(() => expect(rows()).toHaveLength(3));
   });
 
+  it("narrows to a folder two drives have, among a thousand rows", async () => {
+    const queries = () =>
+      t.calls.filter((c) => c.operation === "graph.cypher").map((c) => c.input as Cypher);
+    const t = rigOf((domain, limit) => {
+      if (domain === HOME_DOMAIN.domain) return [];
+      if (domain === NEURA.domain) return [[nodeOf(NEURA, "Standup")]];
+      // What is under the folder comes after the rows that are asked of a whole drive.
+      const others = Array.from({ length: 300 }, () => [nodeCell("Winter costs")]);
+      return [...others, [nodeCell("Harbor review")]].slice(0, limit);
+    }, true);
+    await opened({ ...TG, node: RIVER_IDS.sessions });
+    await ran();
+    expect(
+      within(stone() as HTMLElement).getByText("The first 200 rows. Add LIMIT or narrow it."),
+    ).toBeInTheDocument();
+    expect(document.querySelector('[data-row="f-harbor-review"]')).toBeNull();
+    // The stone it came from is one folder of two drives.
+    fireEvent.contextMenu(row("tf-standup"), { clientX: 20, clientY: 20 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Only under this folder" }));
+    const found = within(stone() as HTMLElement);
+    await waitFor(() => expect(found.getByText("2 rows")).toBeInTheDocument());
+    expect(found.getByRole("button", { name: "Only under Session records" })).toBeInTheDocument();
+    expect(rows().map((one) => one.querySelector<HTMLElement>("[data-row]")?.dataset.row)).toEqual([
+      "f-harbor-review",
+      "tf-standup",
+    ]);
+    expect(found.getByText("Among the first 1,000 rows.")).toBeInTheDocument();
+    expect(
+      queries()
+        .slice(-2)
+        .map((one) => [one.target.domain, one.limit]),
+    ).toEqual([
+      ["tgdrive", 1000],
+      ["neuradrive", 1000],
+    ]);
+  });
+
+  it("asks everywhere when the folder it was under is gone", async () => {
+    rigOf(inTg(() => [[nodeCell("Harbor review")], [nodeCell("Winter costs")]]));
+    localStorage.setItem(
+      RECENT_KEY,
+      JSON.stringify([
+        {
+          question: {
+            ...NO_QUESTION,
+            how: "cypher",
+            text: "MATCH (n) RETURN n",
+            under: { id: "n-gone", title: "Gone", drives: [driveKey(TG)] },
+          },
+          found: 1,
+        },
+      ]),
+    );
+    await opened();
+    fireEvent.click(bar());
+    fireEvent.click(
+      within(screen.getByRole("region", { name: "Recent" })).getByRole("button", {
+        name: /^MATCH/,
+      }),
+    );
+    await waitFor(() => expect(stone()).not.toBeNull());
+    await waitFor(() => expect(rows()).toHaveLength(2));
+    expect(screen.queryByRole("button", { name: "Only under Gone" })).toBeNull();
+  });
+
+  it("keeps the cursor in a query that was changed while it ran", async () => {
+    const waiting: (() => void)[] = [];
+    const answer = rigOf(inTg(() => [[nodeCell("Harbor review")]]));
+    const call = answer.call.bind(answer);
+    answer.call = async (operation, input) => {
+      if (operation === "graph.cypher") await new Promise<void>((then) => waiting.push(then));
+      return call(operation, input);
+    };
+    await opened();
+    fireEvent.click(bar());
+    fireEvent.click(screen.getByRole("tab", { name: "Cypher" }));
+    const query = await screen.findByRole("textbox", { name: "Cypher query" });
+    fireEvent.change(query, { target: { value: "MATCH (n) RETURN n" } });
+    fireEvent.keyDown(query, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(waiting).toHaveLength(3));
+    fireEvent.change(query, { target: { value: "MATCH (n) RETURN n LIMIT 5" } });
+    await act(async () => {
+      for (const then of waiting) then();
+    });
+    await waitFor(() => expect(stone()).not.toBeNull());
+    expect(search()).toHaveAttribute("data-state", "open");
+    expect(query).toHaveFocus();
+    expect(query).toHaveValue("MATCH (n) RETURN n LIMIT 5");
+  });
+
+  it("leaves the cursor with words asked for instead of a query that still runs", async () => {
+    const waiting: (() => void)[] = [];
+    const t = rig();
+    const call = t.call.bind(t);
+    t.call = async (operation, input) => {
+      if (operation === "graph.cypher" && (input as Cypher).check !== true) {
+        await new Promise<void>((then) => waiting.push(then));
+      }
+      return call(operation, input);
+    };
+    await opened();
+    fireEvent.click(bar());
+    fireEvent.change(bar(), { target: { value: "match harbor" } });
+    const query = await screen.findByRole("textbox", { name: "Cypher query" });
+    fireEvent.keyDown(query, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(waiting).toHaveLength(3));
+    fireEvent.click(screen.getByRole("button", { name: "Search for these words instead" }));
+    expect(bar()).toHaveFocus();
+    await waitFor(() => expect(stone()).not.toBeNull());
+    await act(async () => {});
+    expect(bar()).toHaveFocus();
+    expect(search()).toHaveAttribute("data-state", "open");
+  });
+
   it("is a table when a column holds nothing", async () => {
-    rigOf(() => [[nodeCell("Harbor review"), cell({})]]);
+    rigOf(inTg(() => [[nodeCell("Harbor review"), cell({})]]));
     await opened();
     await ran();
     expect(within(stone() as HTMLElement).getByRole("table")).toBeInTheDocument();
@@ -1366,7 +1952,7 @@ describe("a query's answer, as it is", () => {
   });
 
   it("folds the bar for a query picked under Recent as for one that is run", async () => {
-    rigOf(() => [[nodeCell("Harbor review")]]);
+    rigOf(inTg(() => [[nodeCell("Harbor review")]]));
     await opened();
     await ran();
     fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
@@ -1426,7 +2012,7 @@ describe("the river while an answer stands", () => {
     expect(await within(panel).findByRole("heading", { name: "Notes" })).toBeInTheDocument();
   });
 
-  it("names no drive that is off the map, and asks the others", async () => {
+  it("asks a drive it names though that is taken off the map, and says so", async () => {
     const t = rig();
     await opened();
     await ask("harbor");
@@ -1437,22 +2023,78 @@ describe("the river while an answer stands", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Options" }));
     fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "neuradrive" }));
-    await waitFor(() =>
-      expect(screen.queryByRole("button", { name: "Only in neuradrive" })).toBeNull(),
-    );
-    await waitFor(() =>
-      expect(
+    const before = searches(t).length;
+    await waitFor(() => expect(searches(t).length).toBeGreaterThan(before));
+    await act(async () => {});
+    expect(
+      new Set(
         searches(t)
-          .slice(-2)
+          .slice(before - 1)
           .map((one) => one.target.domain),
-      ).toEqual(["tgdrive", "makidrive"]),
+      ),
+    ).toEqual(new Set(["neuradrive"]));
+    expect(screen.getByRole("button", { name: "Only in neuradrive" })).toBeInTheDocument();
+    expect(rows().length).toBeGreaterThan(1);
+    // What it finds there is said to be there, can be inspected, and is reached by its drive coming
+    // back on the map.
+    expect(rows()[0]).toHaveTextContent(", in neuradrive");
+    row("tf-search-offer").focus();
+    fireEvent.keyDown(row("tf-search-offer"), { key: "i" });
+    const panel = await screen.findByRole("complementary", { name: "Inspector" });
+    expect(await within(panel).findByText("Selected file")).toBeInTheDocument();
+    fireEvent.contextMenu(row("tf-search-offer"), { clientX: 20, clientY: 20 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Show on the map" }));
+    await waitFor(() => expect(stone()).toBeNull());
+    await waitFor(() => expect(row("tf-search-offer")).toHaveFocus());
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    expect(screen.getByRole("menuitemcheckbox", { name: "neuradrive" })).toHaveAttribute(
+      "aria-checked",
+      "true",
     );
+  });
+
+  it("opens no selection of the map's by a key: Ctrl Enter is the answer's", async () => {
+    rig();
+    await opened(NOTES);
+    fireEvent.click(row("f-notes-0"));
+    await answered();
+    // On the answer itself, on no result of it.
+    const face = document.querySelector<HTMLElement>("[data-search-answer]") as HTMLElement;
+    face.focus();
+    fireEvent.keyDown(face, { key: "Enter", ctrlKey: true });
+    expect(openWindow).not.toHaveBeenCalled();
+    fireEvent.click(row("f-harbor-review"));
+    fireEvent.keyDown(face, { key: "Enter", ctrlKey: true });
+    expect(openWindow).toHaveBeenLastCalledWith(
+      expect.stringContaining("f-harbor-review"),
+      "Harbor review",
+      "file",
+    );
+    const back = stoneButton(RIVER_IDS.notes) as HTMLElement;
+    back.focus();
+    fireEvent.keyDown(back, { key: "Enter", ctrlKey: true });
+    expect(openWindow).toHaveBeenLastCalledWith(expect.stringContaining(RIVER_IDS.notes), "Notes");
+    expect(openWindow).toHaveBeenCalledTimes(2);
+    // Nor does the map's menu offer what cannot be seen.
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    expect(screen.queryByRole("menuitem", { name: /^Open Reading list/ })).toBeNull();
   });
 });
 
 describe("what others call (JS/AD-7)", () => {
   const tick = { seq: 0, event: null, recent: [] };
   const HIDDEN: readonly string[] = [];
+  const ASK = {
+    text: "harbor",
+    mode: "best" as const,
+    drives: null,
+    hidden: [],
+    kind: null,
+    priorities: [],
+    tags: [],
+    properties: [],
+    limit: 100,
+  };
   const open = () => {
     const transport = rig();
     const atlas = new Atlas(createCoreClient(transport), RIVER_DRIVES);
@@ -1490,6 +2132,207 @@ describe("what others call (JS/AD-7)", () => {
     ]);
   });
 
+  it("says what the stone answers apart from what is in the bar", async () => {
+    const { hook } = open();
+    expect(hook.result.current.answered).toBeNull();
+    act(() => hook.result.current.change({ text: "harbor" }));
+    expect(hook.result.current.answered).toBeNull();
+    await waitFor(() => expect(hook.result.current.answered?.text).toBe("harbor"));
+    const { answered } = hook.result.current;
+    act(() => hook.result.current.change({ text: "harbor li" }));
+    expect(hook.result.current.question.text).toBe("harbor li");
+    expect(hook.result.current.answered).toBe(answered);
+    await waitFor(() => expect(hook.result.current.answered?.text).toBe("harbor li"));
+    act(() => hook.result.current.end());
+    expect(hook.result.current.answered).toBeNull();
+  });
+
+  it("folds the bar for what is asked from outside it", async () => {
+    const { hook } = open();
+    act(() => hook.result.current.unfold());
+    act(() => hook.result.current.change({ text: "har" }));
+    act(() => hook.result.current.ask({ ...NO_QUESTION, text: "berth" }));
+    expect(hook.result.current.unfolded).toBe(false);
+    await waitFor(() => expect(hook.result.current.answered?.text).toBe("berth"));
+  });
+
+  it("keeps with a folder the drives it is in", async () => {
+    const { hook } = open();
+    const { transport } = open();
+    const atlas = new Atlas(createCoreClient(transport), RIVER_DRIVES);
+    const both = `${atlas.idOf(TG, RIVER_IDS.sessions)}+${atlas.idOf(NEURA, "t-sessions")}`;
+    const own = renderHook(() => useSearch(atlas, HIDDEN, tick));
+    const under = { id: both, title: "Session records" };
+    act(() => own.result.current.ask({ ...NO_QUESTION, text: "harbor", under }));
+    await waitFor(() => expect(own.result.current.answered).not.toBeNull());
+    expect(own.result.current.answered?.under).toEqual({
+      ...under,
+      drives: [driveKey(TG), driveKey(NEURA)],
+    });
+    // Another session's atlas asks each of the two of its own drive.
+    act(() => hook.result.current.ask(own.result.current.answered as SearchQuestion));
+    await waitFor(() => expect(hook.result.current.answered).not.toBeNull());
+    expect(hook.result.current.answered?.under?.id).toBe(both);
+  });
+
+  it("says nothing of the half of a shared folder that is gone", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const transport = rig({
+      answer: (operation, input) => {
+        const { collection } = input as GraphSearchInput;
+        if (operation !== "graph.search" || collection !== "t-sessions") return undefined;
+        throw {
+          code: "NOT_FOUND",
+          reason: "unknown_domain",
+          message: "unknown_domain",
+          retryable: false,
+        };
+      },
+    });
+    const atlas = new Atlas(createCoreClient(transport), RIVER_DRIVES);
+    const both = `${atlas.idOf(TG, RIVER_IDS.sessions)}+${atlas.idOf(NEURA, "t-sessions")}`;
+    const found = await atlas.searchAll({ ...ASK, under: { id: both } });
+    expect(found.count).toBeGreaterThan(0);
+    expect([found.failed, found.away, found.underGone]).toEqual([[], [], false]);
+    expect(found.drives).toEqual(["tgdrive"]);
+  });
+
+  it("keeps a drive that failed out of the later pages, and named, until all is read again", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    let broken = true;
+    const transport = rig({
+      answer: (operation, input) => {
+        const { target } = input as GraphSearchInput;
+        if (!broken || operation !== "graph.search" || target.domain !== NEURA.domain) return;
+        throw { code: "UNAVAILABLE", reason: "storage", message: "no", retryable: true };
+      },
+    });
+    const atlas = new Atlas(createCoreClient(transport), RIVER_DRIVES);
+    const ask = { ...ASK, limit: 10, under: null };
+    const first = await atlas.searchAll(ask);
+    expect(first.failed).toEqual(["neuradrive"]);
+    broken = false;
+    const second = await atlas.searchAll({ ...ask, after: first.next });
+    expect(second.failed).toEqual(["neuradrive"]);
+    const scores = [...first.hits, ...second.hits].map((hit) => hit.score);
+    expect(scores).toEqual([...scores].sort((a, b) => b - a));
+    expect([...first.hits, ...second.hits].some((hit) => hit.drive === NEURA)).toBe(false);
+    const again = await atlas.searchAll({ ...ask, limit: 100 });
+    expect(again.failed).toEqual([]);
+    expect(again.hits.some((hit) => hit.drive.domain === "neuradrive")).toBe(true);
+  });
+
+  it("calls no folder gone when its whole drive went since it was read", async () => {
+    let removed = false;
+    const transport = rig({
+      answer: (_, input) => {
+        const { target } = (input ?? {}) as Partial<GraphSearchInput>;
+        if (!removed || target?.domain !== NEURA.domain) return undefined;
+        throw {
+          code: "NOT_FOUND",
+          reason: "unknown_domain",
+          message: "unknown_domain",
+          retryable: false,
+        };
+      },
+    });
+    const atlas = new Atlas(createCoreClient(transport), RIVER_DRIVES);
+    await atlas.searchAll({ ...ASK, under: null });
+    removed = true;
+    const under = { id: atlas.idOf(NEURA, "t-sessions") };
+    const words = await atlas.searchAll({ ...ASK, under });
+    expect([words.underGone, words.away, words.count]).toEqual([false, ["neuradrive"], 0]);
+    const where = { drives: null, hidden: [], under, limit: 200, limitUnder: 1000 };
+    const rows = await atlas.cypherAll({ query: "MATCH (n) RETURN n", ...where });
+    expect([rows.underGone, rows.away, rows.parts]).toEqual([false, ["neuradrive"], []]);
+  });
+
+  it("names on every page a drive that could not say where its half of a folder is", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    let broken = true;
+    const transport = rig({
+      answer: (operation, input) => {
+        const { target } = input as GraphSearchInput;
+        if (!broken || operation !== "graph.view_node" || target.domain !== TG.domain) return;
+        throw { code: "UNAVAILABLE", reason: "storage", message: "no", retryable: true };
+      },
+    });
+    for (const at of [1, 2, 3]) growRiver.file("t-sessions", `tf-berth-${at}`, `Berth ${at}`);
+    const atlas = new Atlas(createCoreClient(transport), RIVER_DRIVES);
+    // A folder below the top, of which this session has read nothing.
+    const under = {
+      id: `${RIVER_IDS.y2026}+t-sessions`,
+      drives: [driveKey(TG), driveKey(NEURA)],
+    };
+    const ask = { ...ASK, text: "berth", limit: 1, under };
+    const first = await atlas.searchAll(ask);
+    broken = false;
+    expect(first.next).not.toBeNull();
+    const second = await atlas.searchAll({ ...ask, after: first.next });
+    expect([first.failed, second.failed]).toEqual([["tgdrive"], ["tgdrive"]]);
+    expect(second.hits).toHaveLength(1);
+    expect((await atlas.searchAll(ask)).failed).toEqual([]);
+  });
+
+  it("asks a drive that is named though it is off the map, and one no longer listed not at all", async () => {
+    const transport = rig();
+    const atlas = new Atlas(createCoreClient(transport), RIVER_DRIVES);
+    const found = await atlas.searchAll({
+      ...ASK,
+      hidden: [driveKey(NEURA)],
+      drives: [driveKey(NEURA), "https://hq.example workdrive"],
+      under: null,
+    });
+    expect(searches(transport).map((one) => one.target.domain)).toEqual(["neuradrive"]);
+    expect(found.drives).toEqual(["neuradrive"]);
+    expect(found.away).toEqual(["workdrive"]);
+  });
+
+  it("drops from Recent what is no question, and keeps what is", async () => {
+    const whole = { question: { ...NO_QUESTION, text: "harbor" }, found: 3 };
+    // Kept before the question had all its fields.
+    const older = { question: { text: "berth", how: "words" }, found: 2 };
+    const wrong = [
+      { how: "loud" },
+      { sentence: 4 },
+      { drives: "tgdrive" },
+      { drives: [null] },
+      { under: "n-notes" },
+      { under: { id: "n-notes" } },
+      { under: { id: "n-notes", title: "Notes", drives: 1 } },
+      { kind: "Folder" },
+      { priorities: "high" },
+      { priorities: ["urgent"] },
+      { tags: null },
+      { tags: [{}] },
+      { properties: [1] },
+      { text: "  " },
+    ].map((part) => ({ question: { ...whole.question, ...part }, found: 1 }));
+    localStorage.setItem(
+      RECENT_KEY,
+      JSON.stringify([
+        ...wrong,
+        { ...whole, found: "3" },
+        { ...whole, found: -1 },
+        null,
+        "harbor",
+        { found: 1 },
+        whole,
+        older,
+      ]),
+    );
+    rig();
+    await opened();
+    fireEvent.click(bar());
+    const recent = within(screen.getByRole("region", { name: "Recent" }));
+    expect(recent.getAllByRole("button").map((one) => one.textContent)).toEqual([
+      "harbor3 found",
+      "berth2 found",
+    ]);
+    fireEvent.click(recent.getByRole("button", { name: /^berth/ }));
+    await waitFor(() => expect(stone()).not.toBeNull());
+  });
+
   it("asks everywhere when the collection it was under is gone, and says so", async () => {
     const { transport, hook } = open();
     act(() =>
@@ -1520,18 +2363,7 @@ describe("what others call (JS/AD-7)", () => {
     });
     const atlas = new Atlas(createCoreClient(transport), RIVER_DRIVES);
     atlas.idOf(RIVER_DRIVES[0], RIVER_IDS.work);
-    const ask = {
-      text: "harbor",
-      mode: "best" as const,
-      drives: null,
-      hidden: [],
-      kind: null,
-      priorities: [],
-      tags: [],
-      properties: [],
-      limit: 100,
-    };
-    const gone = await atlas.searchAll({ ...ask, under: RIVER_IDS.work });
+    const gone = await atlas.searchAll({ ...ASK, under: { id: RIVER_IDS.work } });
     expect(gone.underGone).toBe(true);
     expect(gone.count).toBeGreaterThan(10);
     // A drive that cannot say whether it has one is no answer that it has not.
@@ -1542,9 +2374,11 @@ describe("what others call (JS/AD-7)", () => {
       },
     });
     const other = new Atlas(createCoreClient(broken), RIVER_DRIVES);
-    await expect(other.searchAll({ ...ask, under: "n-search-boat" })).rejects.toMatchObject({
-      message: "Try later.",
-    });
+    await expect(other.searchAll({ ...ASK, under: { id: "n-search-boat" } })).rejects.toMatchObject(
+      {
+        message: "Try later.",
+      },
+    );
   });
 
   it("reads words as a query once, and gives back the query written before", async () => {
