@@ -16,7 +16,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   jobsUnsubscribe: vi.fn(async () => undefined),
   filesSyncOverview: vi.fn(),
   recordingStatus: vi.fn(),
-  recordingSessionSummary: vi.fn(),
+  recordingSessionMeta: vi.fn(),
   frontendErrorReport: vi.fn(async () => undefined),
 }));
 
@@ -27,14 +27,14 @@ import {
   agentApprovalsSubscribe,
   filesSyncOverview,
   jobsSubscribe,
-  recordingSessionSummary,
+  recordingSessionMeta,
   recordingStatus,
   wireProposalsSubscribe,
 } from "@/lib/ipc/client";
 import { domainFixture, overviewFixture } from "@/test/drives-sync-fixture";
 import { docFixture, placesPort } from "../../../dev/river-places-fixture";
 import { NotificationsPlace, SEEN_NOTE } from "./notifications";
-import { publishedStore } from "./published";
+import { publishedStore, showPlaces } from "./published";
 import { syncSignal } from "./signals";
 import { SyncPlace } from "./sync";
 
@@ -76,7 +76,8 @@ beforeEach(() => {
     .mockReset()
     .mockResolvedValue(overviewFixture(domainFixture("neuradrive")));
   vi.mocked(recordingStatus).mockReset().mockResolvedValue(IDLE_RECORDING_STATUS);
-  vi.mocked(recordingSessionSummary).mockReset();
+  vi.mocked(recordingSessionMeta).mockReset();
+  showPlaces(["notifications"]);
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -170,12 +171,7 @@ describe("NotificationsPlace", () => {
   it("tells a recording that ended while the window was open, once, for as long as it is", async () => {
     const live = { ...IDLE_RECORDING_STATUS, outputPath: "/rec/2026-12-22 call" };
     vi.mocked(recordingStatus).mockResolvedValue({ ...live, state: "recording" });
-    vi.mocked(recordingSessionSummary).mockResolvedValue({
-      sessionFolder: live.outputPath,
-      screenSegmentCount: 1,
-      title: "Tuesday call",
-      totalBytes: 1,
-    });
+    vi.mocked(recordingSessionMeta).mockResolvedValue({ title: "Tuesday call" } as never);
     const kept = placesPort([], docFixture());
     const { unmount } = render(<NotificationsPlace kept={kept} />);
     await later(0);

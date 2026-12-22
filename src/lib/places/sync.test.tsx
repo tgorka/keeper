@@ -32,7 +32,7 @@ import {
   SYNC_SERVER,
 } from "@/test/drives-sync-fixture";
 import { homeVm } from "@/test/home-vm";
-import { publishedStore } from "./published";
+import { publishedStore, showPlaces } from "./published";
 import { SYNC_EVERY_MS, syncSignal } from "./signals";
 import { SyncPlace, syncVm } from "./sync";
 import { NOT_READ, type SyncRead } from "./sync-state";
@@ -138,6 +138,7 @@ describe("SyncPlace", () => {
     vi.mocked(filesReadonlyRoots).mockReset();
     vi.mocked(graphNodeOfEntry).mockReset();
     publishedStore.setState({ places: [] });
+    showPlaces(["sync"]);
     primaryViewStore.getState().setView("home");
   });
   afterEach(() => {
@@ -213,6 +214,22 @@ describe("SyncPlace", () => {
     document.dispatchEvent(new Event("visibilitychange"));
     await later(0);
     expect(place()?.reading.text).toBe("Up to date");
+  });
+
+  it("reads once to know its place, then only while a person sees it or the notices", async () => {
+    showPlaces([]);
+    render(<SyncPlace />);
+    await later(SYNC_EVERY_MS * 3);
+    expect(place()?.reading.text).toBe("Up to date");
+    expect(filesSyncOverview).toHaveBeenCalledTimes(1);
+    act(() => showPlaces(["recordings", "notifications"]));
+    await later(0);
+    expect(filesSyncOverview).toHaveBeenCalledTimes(2);
+    await later(SYNC_EVERY_MS);
+    expect(filesSyncOverview).toHaveBeenCalledTimes(3);
+    act(() => showPlaces(["recordings"]));
+    await later(SYNC_EVERY_MS * 3);
+    expect(filesSyncOverview).toHaveBeenCalledTimes(3);
   });
 
   it("says Not checked after a read that failed or never came back, and keeps the drives", async () => {

@@ -23,10 +23,11 @@ import {
 } from "@/lib/ipc/client";
 import type { DeviceFactsVm } from "@/lib/ipc/gen/DeviceFactsVm";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
+import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { ActivityPlace, type ActivityRead, activityVm, ageWords } from "./activity";
-import { publishedStore } from "./published";
+import { publishedStore, showPlaces } from "./published";
 import { DEVICE_EVERY_MS } from "./signals";
 import { jobName } from "./work";
 
@@ -180,10 +181,14 @@ describe("activityVm", () => {
     expect(detail(vm, "device:cpu")).toBe("34% in use");
     expect(detail(vm, "device:memory")).toBe("6.2 of 16 GB in use");
     expect(detail(vm, "device:disk")).toBe("212 GB free of 512 GB");
-    expect(detail(vm, "device:keeper")).toBe(
-      "2% of the processor, 512 MB of memory in 2 processes",
-    );
+    expect(detail(vm, "device:keeper")).toBe("2% of the processor, 512 MB of memory");
     expect(vm.face.note).toBe("Read 4 seconds ago.");
+  });
+
+  it("is reading before the first answer, and has no rows where keeper cannot ask", () => {
+    const first = vmOf({ device: { facts: null, failed: false, nowMs: 0 } });
+    expect(detail(first, "device:cpu")).toBe("Reading");
+    expect(vmOf({ device: null }).face).toMatchObject({ rows: [], note: null });
   });
 
   it("says not known, never a zero, of a figure it does not have", () => {
@@ -250,12 +255,51 @@ describe("ActivityPlace", () => {
       .mockReset()
       .mockImplementation(async () => ({ ...FACTS, atMs: Date.now() }));
     agentSessionsStore.setState({ rows: [], loaded: false, error: null });
+    platformStore.setState({ disclosure: null });
+    showPlaces(["activity"]);
   });
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  it("asks what the device uses only while it is on screen, and tells when it stopped answering", async () => {
+  it("asks what the device uses only while a person sees it, and at once when they do", async () => {
+    showPlaces(["messages"]);
+    render(<ActivityPlace />);
+    await later(MINUTE);
+    expect(place()?.reading.text).toBe("1 agent working");
+    expect(deviceFacts).not.toHaveBeenCalled();
+    act(() => showPlaces(["messages", "activity"]));
+    await later(0);
+    expect(deviceFacts).toHaveBeenCalledTimes(1);
+    act(() => showPlaces([]));
+    await later(8 * MINUTE);
+    expect(deviceFacts).toHaveBeenCalledTimes(1);
+    // The old figures are said to be old until the new ones are here.
+    let answer = (_facts: DeviceFactsVm) => {};
+    vi.mocked(deviceFacts).mockReturnValueOnce(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    act(() => showPlaces(["activity"]));
+    expect(place()?.face.note).toBe("Last read 8 minutes ago.");
+    answer({ ...FACTS, atMs: Date.now() });
+    await later(0);
+    expect(place()?.face.note).toBe("Read just now.");
+  });
+
+  it("asks a phone nothing about itself", async () => {
+    platformStore.setState({
+      disclosure: { heading: "On this iPhone", lines: [], docsUrl: "", docsLabel: "" },
+    });
+    render(<ActivityPlace />);
+    await later(MINUTE);
+    expect(deviceFacts).not.toHaveBeenCalled();
+    expect(place()?.face.rows.map(({ id }) => id)).toEqual(["agent:tgdrive:1"]);
+    expect(place()?.face.note).toBeNull();
+  });
+
+  it("tells when the device stopped answering, and stops with the map", async () => {
     const { unmount } = render(<ActivityPlace />);
     await later(0);
     expect(place()?.reading.text).toBe("1 agent working");

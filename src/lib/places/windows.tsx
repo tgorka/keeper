@@ -13,8 +13,9 @@ import type {
 import { sayFailure } from "@/lib/failure";
 import { keeperWindowShow } from "@/lib/ipc/client";
 import type { KeeperWindowVm } from "@/lib/ipc/gen/KeeperWindowVm";
+import { usePlatformStore } from "@/lib/stores/platform";
 import { publishPlace } from "./published";
-import { type Heard, readWindowsAgain, useSignal, windowsSignal } from "./signals";
+import { type Heard, type OpenWindow, readWindowsAgain, useSignal, windowsSignal } from "./signals";
 
 const KIND: Record<KeeperWindowVm["kind"], { words: string; icon: PlaceIcon }> = {
   main: { words: "This window", icon: "computer" },
@@ -35,12 +36,12 @@ export async function showWindow(label: string): Promise<void> {
   }
 }
 
-/** `null` until the windows were read, and where keeper has no windows of its own (a phone). */
-export function windowsVm({ value, failed }: Heard<KeeperWindowVm[]>): PlaceVm | null {
-  if (value === null ? failed === null : value.length === 0) return null;
+/** `null` until the windows were read. */
+export function windowsVm({ value, failed }: Heard<OpenWindow[]>): PlaceVm | null {
+  if (value === null && failed === null) return null;
   const windows = value ?? [];
   // Two windows on one file are one edge.
-  const shown = new Map<string, KeeperWindowVm>();
+  const shown = new Map<string, OpenWindow>();
   for (const one of windows) if (one.link !== null) shown.set(one.link, one);
   return {
     id: "windows",
@@ -51,7 +52,7 @@ export function windowsVm({ value, failed }: Heard<KeeperWindowVm[]>): PlaceVm |
     reading:
       value === null
         ? { tone: "warn", text: "Not checked", icon: "warning" }
-        : windows.length === 1
+        : windows.length < 2
           ? { tone: "quiet", text: "Only this one", icon: "window" }
           : { tone: "live", text: `${windows.length} open`, icon: "window" },
     face: {
@@ -83,7 +84,13 @@ export function windowsVm({ value, failed }: Heard<KeeperWindowVm[]>): PlaceVm |
   };
 }
 
+/** A phone has one window, and no command that lists it. */
 export function WindowsPlace() {
+  const desktop = usePlatformStore((state) => state.disclosure === null);
+  return desktop ? <WindowsHere /> : null;
+}
+
+function WindowsHere() {
   const read = useSignal(windowsSignal);
   const vm = useMemo(() => windowsVm(read), [read]);
   useEffect(() => publishPlace("windows", vm), [vm]);
