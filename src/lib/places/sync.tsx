@@ -38,11 +38,14 @@ const SYNC_VIEW = { to: "view", view: "sync" } as const;
 /** The right bank holds about four stones: some files in two versions, and the notices. */
 const CONFLICTS_ON_THE_BANK = 3;
 
-/** What *Sync now* is doing, and what it did, for as long as nothing changed since. */
+/** What *Sync now* is doing, and what it did, for long enough to read ({@link SAID_MS}). */
 export interface SyncNow {
   running: boolean;
   said: string | null;
 }
+
+/** Whatever changes meanwhile: an upload alone says something new every few seconds. */
+export const SAID_MS = 20_000;
 
 type Domains = readonly { domain: string; name: string }[];
 
@@ -106,6 +109,7 @@ function filesUnder(read: SyncRead, { domain, drive }: ListedDrive): PlaceRow[] 
             title: `${countLabel(left, { one: "more file", many: "more files" })} ${words}`,
             tone: "warn",
             icon: "warning",
+            inset: true,
             drive: mark,
             target: leadTo(SYNC_VIEW),
           },
@@ -120,6 +124,7 @@ function filesUnder(read: SyncRead, { domain, drive }: ListedDrive): PlaceRow[] 
           folder === "" ? versionsWords(conflict) : `${versionsWords(conflict)}, in ${folder}`,
         icon: "conflict",
         tone: "warn",
+        inset: true,
         drive: mark,
         atMs: conflict.atMs,
         target: leadTo(conflictLead(conflict, read)),
@@ -133,6 +138,7 @@ function filesUnder(read: SyncRead, { domain, drive }: ListedDrive): PlaceRow[] 
         detail: sentence,
         icon: "warning",
         tone: "warn",
+        inset: true,
         drive: mark,
         target: leadTo(SYNC_VIEW),
       }),
@@ -221,15 +227,19 @@ export function syncVm(
 export function SyncPlace() {
   const read = useSignal(syncSignal);
   const hidden = useHiddenViews().includes("sync");
-  const [now, setNow] = useState({ running: false, said: null as string | null, read });
+  const [now, setNow] = useState<SyncNow>({ running: false, said: null });
+  useEffect(() => {
+    if (now.said === null) return;
+    const timer = setTimeout(() => setNow({ running: false, said: null }), SAID_MS);
+    return () => clearTimeout(timer);
+  }, [now]);
   const vm = useMemo(() => {
     if (hidden) return null;
-    const said = now.read === read ? now.said : null;
-    return syncVm(read, { running: now.running, said }, async (domains) => {
-      setNow({ running: true, said: null, read });
+    return syncVm(read, now, async (domains) => {
+      setNow({ running: true, said: null });
       const { said, refused } = await syncNow(domains);
       await readSyncAgain();
-      setNow({ running: false, said, read: syncSignal.get() });
+      setNow({ running: false, said });
       return refused;
     });
   }, [read, now, hidden]);

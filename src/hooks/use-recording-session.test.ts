@@ -188,4 +188,22 @@ describe("useRecordingSession's elapsed line", () => {
     });
     await waitFor(() => expect(result.current.elapsed).toMatch(/^13:3/), { timeout: 3000 });
   });
+
+  it("asks once while nobody looks, and at once when somebody does", async () => {
+    vi.useFakeTimers();
+    try {
+      mockStatus.mockResolvedValue(RECORDING);
+      const { rerender } = renderHook(({ watched }) => useRecordingSession(5_000, watched), {
+        initialProps: { watched: false },
+      });
+      await act(() => vi.advanceTimersByTimeAsync(20_000));
+      expect(mockStatus).toHaveBeenCalledTimes(1);
+      rerender({ watched: true });
+      expect(mockStatus).toHaveBeenCalledTimes(2);
+      await act(() => vi.advanceTimersByTimeAsync(1_000));
+      expect(mockStatus).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

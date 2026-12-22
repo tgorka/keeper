@@ -19,6 +19,7 @@ import type {
   GraphSearchPartVm,
   GraphSearchReason,
 } from "@/lib/core/gen/operations";
+import { pathLink } from "@/lib/links/keeper-link";
 import {
   findNodes,
   growRiver,
@@ -290,7 +291,7 @@ export function searchNodes(
     for (const { entry, name, folder, ...written } of FILES[domain] ?? []) {
       const ranked = rank({ title: name, more: [], written }, words, mode);
       if (ranked === null) continue;
-      const link = `keeper://d/${domain}/path/${[folder, name].filter((part) => part).join("/")}`;
+      const link = pathLink(domain, [folder, name].filter((part) => part).join("/"));
       hits.push({ placed: null, file: { entry, name, folder, link }, ...ranked });
     }
   }

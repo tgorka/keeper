@@ -162,8 +162,11 @@ export interface UseRecordingSession {
   adoptRetitled: (summary: RecordingSummaryVm) => void;
 }
 
-/** The recording session. `idlePollMs`: ask this often while none runs, too. */
-export function useRecordingSession(idlePollMs?: number): UseRecordingSession {
+/**
+ * The recording session. `idlePollMs`: ask this often while none runs, too. `watched` is whether
+ * anybody looks: while not, only the first question is asked, and one at once when somebody does.
+ */
+export function useRecordingSession(idlePollMs?: number, watched = true): UseRecordingSession {
   const [status, setStatus] = useState<RecordingStatusVm>(IDLE_RECORDING_STATUS);
   const [elapsed, setElapsed] = useState<string | null>(null);
   const mounted = useRef(true);
@@ -211,11 +214,13 @@ export function useRecordingSession(idlePollMs?: number): UseRecordingSession {
   const live = isLiveRecording(status);
   const pollInFlight = useRef(false);
   const pollMs = live ? 1000 : idlePollMs;
+  const unwatched = useRef(false);
   useEffect(() => {
-    if (pollMs === undefined) {
+    if (!watched) {
+      unwatched.current = true;
       return;
     }
-    const interval = setInterval(() => {
+    const ask = () => {
       if (pollInFlight.current) {
         return;
       }
@@ -226,11 +231,19 @@ export function useRecordingSession(idlePollMs?: number): UseRecordingSession {
         .finally(() => {
           pollInFlight.current = false;
         });
-    }, pollMs);
+    };
+    if (unwatched.current) {
+      unwatched.current = false;
+      ask();
+    }
+    if (pollMs === undefined) {
+      return;
+    }
+    const interval = setInterval(ask, pollMs);
     return () => {
       clearInterval(interval);
     };
-  }, [pollMs, adopt]);
+  }, [pollMs, watched, adopt]);
 
   // The ticking elapsed line, client-computed from the host's clock. Each snapshot starts it
   // anew, so a pause stands still at once and a slow poll leaves it ticking.
@@ -240,14 +253,14 @@ export function useRecordingSession(idlePollMs?: number): UseRecordingSession {
       setElapsed(recorded === null ? null : formatElapsed(recorded));
     };
     tick();
-    if (!live) {
+    if (!live || !watched) {
       return;
     }
     const interval = setInterval(tick, 1000);
     return () => {
       clearInterval(interval);
     };
-  }, [status, live]);
+  }, [status, live, watched]);
 
   const start = useCallback(
     async (

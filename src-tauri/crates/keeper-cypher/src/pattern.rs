@@ -1,0 +1,205 @@
+//! `=~`: a pattern walked along a text, a letter at a time, at every place
+//! of the pattern the letter could stand at once. So it takes time in
+//! proportion to both and never more, whatever the pattern.
+//!
+//! The pattern is read and laid out by `regex-automata`; the walk is the
+//! crate's own, because a library's cannot be stopped once it has begun and
+//! does not say what memory it takes. Here every place tried is charged and
+//! the clock is read on the way. Groups are laid out as if they were none:
+//! only whether the whole text fits is ever asked.
+
+use regex_automata::nfa::thompson::{State, WhichCaptures, NFA};
+use regex_automata::util::primitives::StateID;
+
+use crate::budget::{Meter, Weight};
+use crate::problem::{Fallible, Problem, Span};
+
+/// The longest pattern, in bytes.
+const LONGEST: usize = 4 * 1024;
+/// The most a pattern takes when it is laid out, in bytes.
+const LARGEST: usize = 256 * 1024;
+/// What reading a pattern takes for each of its bytes: `\W` is two of them,
+/// and all the ranges of letters it stands for are written out.
+const READING: usize = 16 * 1024;
+/// How many places are tried for one step.
+const TRIED: usize = 32;
+/// How many are tried between two charges.
+const CHARGED: usize = 4 * 1024;
+
+/// A pattern laid out, and room to walk it.
+pub(crate) struct Pattern {
+    nfa: NFA,
+    now: Places,
+    next: Places,
+    /// Places reached and not yet looked at.
+    ahead: Vec<StateID>,
+    _weight: Weight,
+}
+
+/// The places of the pattern after some letters of the text.
+struct Places {
+    /// Those that wait for a letter.
+    waiting: Vec<StateID>,
+    /// The round each place was last reached in.
+    reached: Vec<u32>,
+    round: u32,
+    /// The pattern can end here.
+    whole: bool,
+}
+
+impl Places {
+    fn new(size: usize) -> Self {
+        Self {
+            waiting: Vec::with_capacity(size),
+            reached: vec![0; size],
+            round: 0,
+            whole: false,
+        }
+    }
+
+    fn begin(&mut self) {
+        self.waiting.clear();
+        self.whole = false;
+        self.round = self.round.checked_add(1).unwrap_or_else(|| {
+            self.reached.fill(0);
+            1
+        });
+    }
+
+    fn is_new(&mut self, place: StateID) -> bool {
+        let reached = &mut self.reached[place.as_usize()];
+        std::mem::replace(reached, self.round) != self.round
+    }
+}
+
+impl Pattern {
+    /// Whether `text` is short enough to be read as a pattern, before
+    /// anything else is done with it.
+    pub fn may_be(text: &str, at: Span) -> Fallible<()> {
+        if text.len() <= LONGEST {
+            return Ok(());
+        }
+        Err(Problem::limit(
+            at,
+            format!(
+                "This pattern is too long: `=~` reads at most {} KiB. `CONTAINS` finds a text of any length.",
+                LONGEST / 1024
+            ),
+        ))
+    }
+
+    /// `text` read as a pattern.
+    pub fn new(text: &str, meter: &mut Meter<'_>, at: Span) -> Fallible<Self> {
+        meter.step(200 + text.len() * 8, at)?;
+        let reading = meter.take(text.len() * READING + 2 * LARGEST, at)?;
+        let nfa = NFA::compiler()
+            .configure(
+                NFA::config()
+                    .which_captures(WhichCaptures::None)
+                    .nfa_size_limit(Some(LARGEST)),
+            )
+            .build(text)
+            .map_err(|error| match error.size_limit() {
+                Some(_) => Problem::limit(at, "This pattern is too large for `=~`."),
+                None => Problem::mistake(at, "This is not a pattern `=~` can read."),
+            })?;
+        drop(reading);
+        let size = nfa.states().len();
+        let room = nfa.memory_usage() + size * 5 * size_of::<StateID>();
+        let _weight = meter.take(room + room / 8, at)?;
+        Ok(Self {
+            now: Places::new(size),
+            next: Places::new(size),
+            ahead: Vec::with_capacity(size),
+            nfa,
+            _weight,
+        })
+    }
+
+    /// Whether the whole of `text` fits.
+    pub fn fits(&mut self, text: &str, meter: &mut Meter<'_>, span: Span) -> Fallible<bool> {
+        let Self {
+            nfa,
+            now,
+            next,
+            ahead,
+            ..
+        } = self;
+        let text = text.as_bytes();
+        now.begin();
+        let mut tried = 1 + reach(nfa, now, ahead, nfa.start_anchored(), text, 0);
+        for (at, letter) in text.iter().enumerate() {
+            if now.waiting.is_empty() {
+                now.whole = false;
+                break;
+            }
+            next.begin();
+            for place in &now.waiting {
+                let (to, looked) = match nfa.state(*place) {
+                    State::ByteRange { trans } => {
+                        (trans.matches_byte(*letter).then_some(trans.next), 1)
+                    }
+                    State::Sparse(all) => {
+                        (all.matches_byte(*letter), 1 + all.transitions.len() / 4)
+                    }
+                    State::Dense(all) => (all.matches_byte(*letter), 1),
+                    _ => (None, 1),
+                };
+                tried += looked;
+                if let Some(to) = to {
+                    tried += reach(nfa, next, ahead, to, text, at + 1);
+                }
+            }
+            std::mem::swap(now, next);
+            if tried >= CHARGED {
+                meter.step(tried / TRIED, span)?;
+                tried %= TRIED;
+            }
+        }
+        meter.step(1 + tried / TRIED, span)?;
+        Ok(now.whole)
+    }
+}
+
+/// Reach `first`, before byte `at` of `text`, and every place that needs no
+/// letter from there. Answers how many were looked at.
+fn reach(
+    nfa: &NFA,
+    places: &mut Places,
+    ahead: &mut Vec<StateID>,
+    first: StateID,
+    text: &[u8],
+    at: usize,
+) -> usize {
+    let mut looked = 0;
+    if places.is_new(first) {
+        ahead.push(first);
+    }
+    while let Some(place) = ahead.pop() {
+        looked += 1;
+        let mut go = |to: StateID| {
+            if places.is_new(to) {
+                ahead.push(to);
+            }
+        };
+        match nfa.state(place) {
+            State::Union { alternates } => alternates.iter().copied().for_each(go),
+            State::BinaryUnion { alt1, alt2 } => {
+                go(*alt1);
+                go(*alt2);
+            }
+            State::Capture { next, .. } => go(*next),
+            State::Look { look, next } => {
+                if nfa.look_matcher().matches(*look, text, at) {
+                    go(*next);
+                }
+            }
+            State::Match { .. } => places.whole = true,
+            State::Fail => {}
+            State::ByteRange { .. } | State::Sparse(_) | State::Dense(_) => {
+                places.waiting.push(place);
+            }
+        }
+    }
+    looked
+}

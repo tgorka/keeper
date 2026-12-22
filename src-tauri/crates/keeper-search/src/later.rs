@@ -1,0 +1,139 @@
+//! Times that come later and later: what failed is tried again soon, then
+//! less and less often.
+
+use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
+
+/// One such time.
+pub struct Later {
+    pub at: Option<Instant>,
+    wait: Duration,
+    first: Duration,
+    last: Duration,
+}
+
+impl Later {
+    pub fn new(first: Duration, last: Duration) -> Self {
+        Self {
+            at: None,
+            wait: first,
+            first,
+            last,
+        }
+    }
+
+    /// Set, and its time not come.
+    pub fn ahead(&self) -> bool {
+        self.at.is_some_and(|at| at > Instant::now())
+    }
+
+    pub fn come(&self) -> bool {
+        self.at.is_some_and(|at| at <= Instant::now())
+    }
+
+    pub fn again(&mut self) {
+        self.at = Some(Instant::now() + self.wait);
+        self.wait = (self.wait * 2).min(self.last);
+    }
+
+    pub fn never(&mut self) {
+        self.at = None;
+        self.wait = self.first;
+    }
+}
+
+/// Such a time for each of many things.
+pub struct Waiting {
+    /// When each is asked for next, and how long it waits after that.
+    each: HashMap<i64, (Instant, Duration)>,
+    line: BTreeSet<(Instant, i64)>,
+    first: Duration,
+    last: Duration,
+}
+
+impl Waiting {
+    pub fn new(first: Duration, last: Duration) -> Self {
+        Self {
+            each: HashMap::new(),
+            line: BTreeSet::new(),
+            first,
+            last,
+        }
+    }
+
+    /// `thing` is new here, whatever was known of it.
+    pub fn soon(&mut self, thing: i64) {
+        self.set(thing, Instant::now() + self.first, self.first * 2);
+    }
+
+    /// `thing` was asked for in vain.
+    pub fn again(&mut self, thing: i64, wait: Duration) {
+        let next = (wait * 2).min(self.last);
+        self.set(thing, Instant::now() + wait, next);
+    }
+
+    /// `thing` was not asked for after all: its turn is now, as it was.
+    pub fn still(&mut self, thing: i64, wait: Duration) {
+        self.set(thing, Instant::now(), wait);
+    }
+
+    fn set(&mut self, thing: i64, at: Instant, wait: Duration) {
+        if let Some((was, _)) = self.each.insert(thing, (at, wait)) {
+            self.line.remove(&(was, thing));
+        }
+        self.line.insert((at, thing));
+    }
+
+    /// Takes out up to `most` whose time has come, and how long each waits
+    /// if it is in vain again.
+    pub fn come(&mut self, most: usize) -> Vec<(i64, Duration)> {
+        let now = Instant::now();
+        let mut come = Vec::new();
+        while come.len() < most && self.line.first().is_some_and(|(at, _)| *at <= now) {
+            if let Some((_, thing)) = self.line.pop_first() {
+                come.extend(self.each.remove(&thing).map(|(_, wait)| (thing, wait)));
+            }
+        }
+        come
+    }
+
+    pub fn next(&self) -> Option<Instant> {
+        self.line.first().map(|(at, _)| *at)
+    }
+
+    pub fn clear(&mut self) {
+        self.each.clear();
+        self.line.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_thing_waits_by_itself() {
+        let unit = Duration::from_millis(20);
+        let mut waiting = Waiting::new(unit, unit * 4);
+        waiting.soon(1);
+        waiting.soon(2);
+        assert!(waiting.come(9).is_empty(), "not yet");
+        std::thread::sleep(unit * 2);
+        assert_eq!(waiting.come(1), [(1, unit * 2)], "one at a time");
+        // One in vain waits longer, the other is untouched by it.
+        waiting.again(1, unit * 2);
+        assert_eq!(waiting.come(9), [(2, unit * 2)]);
+        assert!(waiting.next().is_some_and(|at| at > Instant::now()));
+        std::thread::sleep(unit * 3);
+        assert_eq!(waiting.come(9), [(1, unit * 4)]);
+        waiting.again(1, unit * 4);
+        // Told anew, it is soon again and there once.
+        waiting.soon(1);
+        std::thread::sleep(unit * 5);
+        assert_eq!(waiting.come(9), [(1, unit * 2)]);
+        assert_eq!(waiting.next(), None);
+        // Put back, its turn is at once and its wait what it was.
+        waiting.still(1, unit * 2);
+        assert_eq!(waiting.come(9), [(1, unit * 2)]);
+    }
+}

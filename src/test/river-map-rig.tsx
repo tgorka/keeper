@@ -64,8 +64,13 @@ export const crumbs = () =>
 export const flags = () => screen.getByRole("group", { name: "Pinned places" });
 export const goTo = (name: string) =>
   fireEvent.click(within(flags()).getByRole("button", { name: new RegExp(`^Go to ${name}`) }));
-export const back = () => screen.getByRole("button", { name: /^Back/ });
-export const forward = () => screen.getByRole("button", { name: /^Forward/ });
+/** The two arrows before the path: the left bank may say `Back to` as well. */
+const steps = () =>
+  document.querySelectorAll<HTMLButtonElement>(
+    ".journey-visits .journey-visit",
+  ) as NodeListOf<HTMLButtonElement>;
+export const back = () => steps()[0];
+export const forward = () => steps()[1];
 export const enter = async (name: string) => {
   const stone = [...document.querySelectorAll<HTMLElement>('[data-place="right"]')].find(
     (el) => el.querySelector(".journey-title-text")?.textContent === name,

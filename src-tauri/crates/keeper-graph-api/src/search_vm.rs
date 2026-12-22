@@ -155,8 +155,11 @@ pub struct GraphCypherCellVm {
     /// The cell as JSON; a node, a relation or a path in it is its id.
     #[ts(type = "unknown")]
     pub value: serde_json::Value,
-    /// The nodes in it, in order (a path's from its start).
+    /// The nodes in it, in order (a path's from its start), the first 20 when
+    /// there are more: `text` then ends with how many there are, as in
+    /// `Harbor, Pier, … (212 files)`, and `value` still has the id of each.
     pub nodes: Vec<GraphPlacedNodeVm>,
+    /// The relations in it, the first 20 in the same way.
     pub relations: Vec<GraphCypherRelationVm>,
 }
 
@@ -186,7 +189,8 @@ pub struct GraphCypherVm {
     pub columns: Vec<String>,
     /// One cell a column in every row.
     pub rows: Vec<Vec<GraphCypherCellVm>>,
-    /// There are more rows than `limit`.
+    /// There are more rows than `limit`, or than the 3 MB an answer comes to
+    /// at most.
     pub truncated: bool,
     pub elapsed_ms: u32,
     pub problem: Option<GraphCypherProblemVm>,

@@ -374,15 +374,26 @@ export function offlineRuns(
   return runs;
 }
 
-/** The domains whose run lasted long enough to say, with since when. */
+/**
+ * The domains offline long enough to say, with since when. Once every one that syncs is offline the
+ * cause is their server's, and the first of them speaks for all: they are said together.
+ */
 export function longOffline(
   runs: Readonly<Record<string, OfflineRun>>,
+  vm: DrivesSyncVm,
   nowMs: number,
 ): Record<string, number> {
+  const long = ({ sinceMs, againMs }: OfflineRun) =>
+    nowMs - sinceMs >= OFFLINE_AFTER_MS && (againMs === sinceMs || nowMs - againMs >= SETTLE_MS);
+  const all = Object.entries(runs);
+  const said = serverOffline(vm, runs) && all.some(([, run]) => long(run));
   return Object.fromEntries(
-    Object.entries(runs)
-      .filter(([, run]) => nowMs - run.sinceMs >= OFFLINE_AFTER_MS)
-      .filter(([, run]) => run.againMs === run.sinceMs || nowMs - run.againMs >= SETTLE_MS)
-      .map(([domain, run]) => [domain, run.sinceMs]),
+    all.filter(([, run]) => said || long(run)).map(([domain, { sinceMs }]) => [domain, sinceMs]),
   );
+}
+
+/** Whether every domain that syncs is among `offline`: it is their server that is out of reach. */
+export function serverOffline(vm: DrivesSyncVm, offline: Readonly<Record<string, unknown>>) {
+  const syncing = vm.domains.filter(({ link }) => link !== "stopped");
+  return syncing.length > 0 && syncing.every(({ domain }) => offline[domain] !== undefined);
 }

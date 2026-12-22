@@ -55,10 +55,12 @@ export function tieEdges(
       : { x: side > 0 ? right : left, y: top + box.height * sy * 0.62 };
     const at = row === null ? undefined : rows.get(row);
     const to: Point =
-      at !== undefined
-        ? { x: side > 0 ? at.left : at.right, y: at.y }
-        : under
-          ? { x: river.x + (middle.x - river.x) / 2, y: river.y + half.y }
+      // The lines run under the stones: one from under the stone would be lost behind its face, so it
+      // ends at the stone's foot, whatever row it is about. Its name says which.
+      under
+        ? { x: from.x + (river.x - from.x) / 4, y: (stone.top + stone.height * 0.985) * sy }
+        : at !== undefined
+          ? { x: side > 0 ? at.left : at.right, y: at.y }
           : {
               x: river.x - side * half.x,
               y: Math.max(river.y - half.y * 0.7, Math.min(river.y + half.y * 0.7, from.y)),

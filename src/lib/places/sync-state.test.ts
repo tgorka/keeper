@@ -221,23 +221,45 @@ describe("offline for long enough", () => {
     let runs = watch({}, "offline", 0, 120_000);
     runs = watch(runs, "connecting", 125_000, 125_000);
     runs = watch(runs, "offline", 130_000, OFFLINE_AFTER_MS - 5_000);
-    expect(longOffline(runs, OFFLINE_AFTER_MS - 5_000)).toEqual({});
+    expect(longOffline(runs, vm("offline"), OFFLINE_AFTER_MS - 5_000)).toEqual({});
     runs = watch(runs, "offline", OFFLINE_AFTER_MS, OFFLINE_AFTER_MS);
-    expect(longOffline(runs, OFFLINE_AFTER_MS)).toEqual({ tgdrive: 0 });
+    expect(longOffline(runs, vm("offline"), OFFLINE_AFTER_MS)).toEqual({ tgdrive: 0 });
   });
 
   it("ends with the link, and starts over with the next loss", () => {
     const runs = watch(watch({}, "offline", 0, 400_000), "connected", 405_000, 405_000);
     expect(runs).toEqual({});
-    expect(longOffline(watch(runs, "offline", 410_000, 420_000), 420_000)).toEqual({});
+    expect(longOffline(watch(runs, "offline", 410_000, 420_000), vm("offline"), 420_000)).toEqual(
+      {},
+    );
   });
 
   it("gives the link a moment to come back after the computer slept", () => {
     const slept = 8 * 60 * 60_000;
     let runs = watch({}, "offline", 0, 60_000);
     runs = watch(runs, "offline", slept, slept + 5_000);
-    expect(longOffline(runs, slept + 5_000)).toEqual({});
+    expect(longOffline(runs, vm("offline"), slept + 5_000)).toEqual({});
     runs = watch(runs, "offline", slept + 10_000, slept + 30_000);
-    expect(longOffline(runs, slept + 30_000)).toEqual({ tgdrive: 0 });
+    expect(longOffline(runs, vm("offline"), slept + 30_000)).toEqual({ tgdrive: 0 });
+  });
+
+  it("is said of every drive at once when their server is out of reach", () => {
+    const at = (tgdrive: DomainSyncVm["link"], neuradrive: DomainSyncVm["link"]) =>
+      overviewFixture(
+        domainFixture("tgdrive", { link: tgdrive }),
+        domainFixture("neuradrive", { link: neuradrive }),
+        domainFixture("archive", { link: "stopped" }),
+      );
+    // The second link is lost 40 s after the first.
+    let runs: Record<string, OfflineRun> = {};
+    for (let now = 0; now <= OFFLINE_AFTER_MS; now += 5_000) {
+      runs = offlineRuns(runs, at("offline", now < 40_000 ? "connected" : "offline"), now);
+    }
+    const both = { tgdrive: 0, neuradrive: 40_000 };
+    expect(longOffline(runs, at("offline", "offline"), OFFLINE_AFTER_MS)).toEqual(both);
+    // Another that is in reach: it is not the server, and the second is not offline for long yet.
+    const back = at("offline", "offline");
+    back.domains.push(domainFixture("makidrive"));
+    expect(longOffline(runs, back, OFFLINE_AFTER_MS)).toEqual({ tgdrive: 0 });
   });
 });

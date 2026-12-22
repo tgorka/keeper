@@ -17,12 +17,13 @@ import { type CypherPart, driveKey, type SearchHit } from "./atlas";
 import { DriveMark, NodeDrives } from "./drive-marks";
 import { Chip } from "./finder";
 import type { Rect } from "./layout";
-import { namedFilters, nothingFound, whereFound } from "./search-bar";
+import { awaited, namedFilters, nothingFound, whereFound } from "./search-bar";
 import type { SearchQuestion } from "./search-question";
 import { Lantern } from "./stone";
 import { Boulder, FaceList, FaceRow, fileType } from "./stone-face";
 import {
   CYPHER_ROWS,
+  CYPHER_ROWS_UNDER,
   everywhere,
   narrowedBy,
   type SearchAnswer,
@@ -166,6 +167,8 @@ export interface SearchStoneProps {
   onAsk(question: SearchQuestion): void;
   /** What keeps this answer under a name (epic-journey-places). */
   keep?: ReactNode;
+  /** The results that are new in a kept search since it was last looked at, by link. */
+  fresh?: ReadonlySet<string>;
 }
 
 export function SearchStone(props: SearchStoneProps) {
@@ -251,7 +254,7 @@ export function SearchStone(props: SearchStoneProps) {
         <Notes answer={answer} order={props.order} onRetry={props.onRetry} />
         {none && (
           <div className="journey-face-empty">
-            <p>{nothingFound(answer)}</p>
+            {!answer.nowhere && <p>{nothingFound(answer)}</p>}
             <p className="journey-found-next">
               {question.how === "words" && (
                 <button
@@ -305,6 +308,7 @@ export function SearchStone(props: SearchStoneProps) {
                 selected={hit.id === selected}
                 windowsOpen={windowsOpen}
                 canOpen={props.canOpen(hit)}
+                fresh={props.fresh?.has(hit.placed?.node.link ?? hit.file?.link ?? "") === true}
                 onPick={() => props.onPick(hit)}
                 onOpen={() => props.onOpen(hit)}
                 onMenu={(event) => props.onMenu(event, hit)}
@@ -324,7 +328,8 @@ function foundLabel({ question, index }: SearchAnswer): string {
   return index?.words === "building" ? "Found so far" : "Found";
 }
 
-function foundTotal({ question, index, count: total, drives }: SearchAnswer): string {
+function foundTotal({ question, index, count: total, drives, nowhere }: SearchAnswer): string {
+  if (nowhere) return "nothing yet";
   if (question.how === "cypher") return `${count(total)} ${total === 1 ? "row" : "rows"}`;
   if (index?.words === "building") return count(total);
   return total === 0 ? "nothing" : `${count(total)} ${whereFound(drives)}`;
@@ -340,9 +345,10 @@ function Notes({
   order: SearchOrder;
   onRetry(): void;
 }) {
-  const { question, index, problem, partial, error, truncated } = answer;
+  const { question, index, problem, partial, error, truncated, away } = answer;
   const said = [
     ...(problem === null ? [] : [problem.message]),
+    ...(away.length === 0 ? [] : [awaited(away)]),
     ...(index?.words === "building"
       ? [
           `Reading the files: ${count(index.indexed)} of ${count(index.total)}. Results grow as it goes.`,
@@ -351,7 +357,11 @@ function Notes({
     ...(index?.meaning === "absent" && question.how !== "words"
       ? ["Searching by words only: this device has no meaning model."]
       : []),
-    ...(truncated ? [`The first ${CYPHER_ROWS} rows. Add LIMIT or narrow it.`] : []),
+    ...(!truncated
+      ? []
+      : question.under === null
+        ? [`The first ${CYPHER_ROWS} rows. Add LIMIT or narrow it.`]
+        : [`Among the first ${count(CYPHER_ROWS_UNDER)} rows.`]),
     ...(order !== "best" && answer.rest && !answer.more
       ? [
           `The ${count(SORTED_MOST)} best matches, ${order === "newest" ? "the newest first" : "by name"}.`,
@@ -384,6 +394,7 @@ function Found({
   selected,
   windowsOpen,
   canOpen,
+  fresh,
   onPick,
   onOpen,
   onMenu,
@@ -393,6 +404,7 @@ function Found({
   selected: boolean;
   windowsOpen: "desktop" | "mobile" | false;
   canOpen: boolean;
+  fresh: boolean;
   onPick(): void;
   onOpen(): void;
   onMenu(event: MouseEvent<HTMLElement>): void;
@@ -430,6 +442,11 @@ function Found({
       <Icon className="journey-face-row-icon" aria-hidden />
       <span id={name} className="journey-found-name">
         <Marked parts={hit.title} />
+        {fresh && (
+          <span className="place-row-new journey-found-new">
+            <span className="sr-only">, new</span>
+          </span>
+        )}
       </span>
       <span className="journey-found-end">
         {reasons.length > 0 && (

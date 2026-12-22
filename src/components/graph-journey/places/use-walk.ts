@@ -68,6 +68,8 @@ export interface Walk {
   standing: Standing | null;
   back: string | null;
   forward: string | null;
+  /** What Back leads to: a stone of the map, a feature or an answer. */
+  backTo: Stand["at"] | null;
   /** The row or the stone the person came back to, until they choose something else. */
   returnedTo: string | null;
   /** The person goes on from here, through a row or a stone when they left by one. */
@@ -323,6 +325,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
         const { standing, view } = now.current;
         if (view.answer === null && standing?.id === id) {
           setStanding({ id, onlyFresh });
+          view.focusRiver("place");
           return;
         }
         leave(through);
@@ -355,6 +358,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     under: view.answer === null ? null : standing,
     back: visits.back?.title ?? null,
     forward: visits.forward?.title ?? null,
+    backTo: visits.back?.stand.at ?? null,
     returnedTo,
     ...actions,
   };

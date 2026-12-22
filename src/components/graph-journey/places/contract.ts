@@ -224,6 +224,8 @@ export interface PlaceTie {
   link: string;
   verb: string;
   inward?: boolean;
+  /** Go there: what the menu of that stone offers. */
+  run?(): void;
 }
 
 export interface PlaceVm {

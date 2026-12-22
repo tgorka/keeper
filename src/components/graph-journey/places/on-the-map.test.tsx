@@ -20,6 +20,7 @@ import {
   opened,
   rig,
   river,
+  settle,
   shellWith,
 } from "@/test/river-map-rig";
 import { RIVER_IDS } from "../../../../dev/river-fixture";
@@ -282,7 +283,8 @@ describe("a kept search (E06-REQ-30, 31)", () => {
     const [kept] = port.changes;
     if (kept.kind !== "keepSearch") throw new Error("not kept");
     expect(kept.search).toMatchObject({ name: "harbor", question: { text: "harbor" } });
-    expect(kept.search.known?.length).toBeGreaterThan(0);
+    // Known once all of it was read, not only the page on the stone.
+    expect(kept.search.known).toBeNull();
     fireEvent.click(await within(river()).findByRole("button", { name: /^Pin harbor/ }));
     await waitFor(() =>
       expect(port.changes.slice(-1)[0]).toEqual({
@@ -292,6 +294,110 @@ describe("a kept search (E06-REQ-30, 31)", () => {
       }),
     );
   });
+});
+
+describe("what is new in a kept search (E06-REQ-31)", () => {
+  /** `harbor`, looked at before all but its last two results were there. */
+  const lookedBefore = async () => {
+    rig();
+    const first = await opened();
+    await settle(400);
+    goTo("harbor");
+    await waitFor(() => expect(document.querySelector("[data-search-answer]")).not.toBeNull());
+    await settle(300);
+    goTo("Messages");
+    await settle(300);
+    const doc = first.port.doc.get();
+    if (doc === null) throw new Error("nothing kept");
+    const [search] = doc.searches;
+    first.view.unmount();
+    resetCoreClientForTest();
+    return { ...doc, searches: [{ ...search, known: search.known?.slice(0, -2) ?? [] }] };
+  };
+
+  it("shows the new ones alone from the reading that counts them, marked among all", async () => {
+    const doc = await lookedBefore();
+    rig();
+    await opened({ doc });
+    const flag = () => document.querySelector<HTMLElement>('.place-flag[data-slot="4"]');
+    await waitFor(() => expect(flag()).toHaveTextContent("2 new"));
+    fireEvent.click(within(flag() as HTMLElement).getByRole("button", { name: /2 new/ }));
+    const results = await screen.findByRole("list", { name: "Search results" });
+    expect(within(results).getAllByRole("listitem")).toHaveLength(2);
+    expect(within(results).getAllByText(", new")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("radio", { name: /^All/ }));
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("list", { name: "Search results" })).getAllByRole("listitem")
+          .length,
+      ).toBeGreaterThan(2),
+    );
+  });
+
+  it("calls nothing new in a search that was just kept", async () => {
+    rig();
+    const { port } = await opened({ doc: NO_PINS });
+    fireEvent.change(document.querySelector(".journey-search-input") as HTMLElement, {
+      target: { value: "harbor" },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Keep this search" }));
+    fireEvent.submit(
+      (await screen.findByRole("textbox", { name: /name/i })).closest("form") as HTMLFormElement,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /^Pin harbor/ }));
+    await waitFor(() => expect(port.doc.get()?.searches[0].known?.length).toBeGreaterThan(0));
+    await waitFor(() => expect(flags()).toHaveTextContent(/results/));
+    expect(flags()).not.toHaveTextContent(/new/);
+  });
+});
+
+describe("every place can be found (E06-REQ-10, 40)", () => {
+  it("is in Options, flag or none, and can have its flag put up from Pinned places", async () => {
+    rig();
+    const { port } = await opened({ doc: NO_PINS });
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    for (const name of ["Recordings", "Messages", "Notifications", "Sync", "Activity"]) {
+      expect(screen.getByRole("menuitem", { name })).toBeInTheDocument();
+    }
+    fireEvent.click(screen.getByRole("menuitem", { name: "Pinned places" }));
+    await screen.findByRole("heading", { name: "Pinned places" });
+    const row = within(river()).getByText("Sync").closest(".place-row") as HTMLElement;
+    fireEvent.click(within(row).getByRole("button", { name: /Pin/ }));
+    await waitFor(() =>
+      expect(port.changes).toEqual([{ kind: "pin", slot: 0, pin: { kind: "place", id: "sync" } }]),
+    );
+  });
+
+  it("is used on its folder's stone though the folder is empty", async () => {
+    rig();
+    const inbox = nodeLink("tgdrive", "n-inbox");
+    const places = placesFixture(0).map((place) =>
+      place.id === "recordings" ? { ...place, folders: [inbox] } : place,
+    );
+    await opened({ places });
+    await settle(100);
+    goTo("Recordings");
+    await waitFor(() => expect(crumbs()).toEqual(["All drives", "Inbox"]));
+    expect(within(river()).getByRole("button", { name: "Finish and save" })).toBeInTheDocument();
+  });
+});
+
+it("says on the left bank what Back leads to, and leads there (E06-REQ-06)", async () => {
+  rig();
+  await opened();
+  await enter("Notes");
+  goTo("Recordings");
+  await screen.findByRole("heading", { name: "Recordings" });
+  const left = () =>
+    document.querySelector<HTMLElement>('[data-place="parent"] [data-stone-button]') as HTMLElement;
+  expect(left()).toHaveAccessibleName("Back to Notes");
+  goTo("Messages");
+  await screen.findByRole("heading", { name: "Messages" });
+  expect(left()).toHaveAccessibleName("Back to Recordings");
+  expect(back()).toHaveAttribute("title", "Back to Recordings");
+  fireEvent.click(left());
+  await screen.findByRole("heading", { name: "Recordings" });
+  expect(forward()).toHaveAttribute("title", "Forward to Messages");
 });
 
 describe("what is really related (E06-REQ-13, 32)", () => {
@@ -313,6 +419,35 @@ describe("what is really related (E06-REQ-13, 32)", () => {
     await enter("Session records");
     expect(tied()).toHaveLength(0);
     expect(document.querySelectorAll('[data-edge^="tie:"]')).toHaveLength(0);
+  });
+
+  it("goes to the window that shows a stone or a row, from its menu (E06-REQ-19)", async () => {
+    rig();
+    const run = vi.fn();
+    const [first] = placesFixture(0);
+    const windows: PlaceVm = {
+      ...(first as PlaceVm),
+      id: "windows",
+      title: "Windows",
+      folders: [],
+      ties: [{ link: NOTES, verb: "Open in a window", run }],
+    };
+    await opened({ places: [...placesFixture(0), windows] });
+    const row = (name: string) =>
+      within(screen.getByRole("list", { name: "All drives entries" })).getByText(name);
+    fireEvent.contextMenu(row("Notes"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Go to its window" }));
+    expect(run).toHaveBeenCalledTimes(1);
+    await enter("Notes");
+    fireEvent.contextMenu(river().querySelector("[data-stone-button]") as HTMLElement);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Go to its window" }));
+    expect(run).toHaveBeenCalledTimes(2);
+    // What no window shows has nowhere to go.
+    fireEvent.click(back());
+    await screen.findByRole("list", { name: "All drives entries" });
+    fireEvent.contextMenu(row("Session records"));
+    await screen.findByRole("menuitem", { name: "Inspect" });
+    expect(screen.queryByRole("menuitem", { name: "Go to its window" })).toBeNull();
   });
 
   it("says what an edge is without moving the map, and asks a question from it", async () => {

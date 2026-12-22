@@ -16,6 +16,12 @@ text: string,
  */
 value: unknown, 
 /**
- * The nodes in it, in order (a path's from its start).
+ * The nodes in it, in order (a path's from its start), the first 20 when
+ * there are more: `text` then ends with how many there are, as in
+ * `Harbor, Pier, … (212 files)`, and `value` still has the id of each.
  */
-nodes: Array<GraphPlacedNodeVm>, relations: Array<GraphCypherRelationVm>, };
+nodes: Array<GraphPlacedNodeVm>, 
+/**
+ * The relations in it, the first 20 in the same way.
+ */
+relations: Array<GraphCypherRelationVm>, };

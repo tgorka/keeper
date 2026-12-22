@@ -197,6 +197,18 @@ describe("what Messages says", () => {
     const filtered = here({ chats: chats([room("ada")], { within: "Work" }) });
     expect(filtered.reading.text).toBe("All read in Work");
     expect(filtered.face.note).toBe("Chats shows only Work now: the rest is not counted here.");
+    // The dock counts every room: the flag itself says that it does not.
+    const narrowed = chats([room("ada", { isUnread: true })], { within: "Work" });
+    expect(here({ chats: narrowed }).reading).toMatchObject({
+      tone: "fresh",
+      text: "1 unread in Work",
+    });
+    expect(here({ chats: narrowed }).face.lead).toBe("1 is unread in Work.");
+    const both = here({
+      chats: narrowed,
+      agents: agents([session("import", { attention: "doneUnread" })]),
+    });
+    expect(both.reading.text).toBe("2 unread, chats in Work only");
   });
 
   it("opens a row where it is read, and leads to what it raises", () => {

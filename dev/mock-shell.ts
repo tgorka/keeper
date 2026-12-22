@@ -10242,6 +10242,7 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  *
  * The search bar's `graph.search` answers over it too (`dev/river-search-fixture.ts`):
  * `?search=building` has an index still being built, `?search=words` no meaning model.
+ * `?late=neuradrive` keeps that drive from this device for half a minute.
  */
 const riverParam = new URLSearchParams(window.location.search).get("river");
 const RIVER_OPERATIONS = [
@@ -10255,7 +10256,19 @@ const RIVER_OPERATIONS = [
   "graph.edit",
 ];
 const searchParam = new URLSearchParams(window.location.search).get("search");
+const lateDrive = new URLSearchParams(window.location.search).get("late");
+const LATE_MS = 30_000;
 const riverFake = riverTransport({
+  answer: (_, input) => {
+    const { target } = (input ?? {}) as { target?: { domain: string } };
+    if (lateDrive === null || target?.domain !== lateDrive || performance.now() > LATE_MS) return;
+    throw {
+      code: "UNAVAILABLE",
+      reason: "graph_unavailable",
+      message: "graph_unavailable",
+      retryable: true,
+    };
+  },
   search: searchParam === "building" || searchParam === "words" ? searchParam : "ready",
   door: new URLSearchParams(window.location.search).get("door") === "web" ? "web" : "local",
   acceptAfterMs: 1500,

@@ -59,7 +59,9 @@ describe("windowsVm", () => {
       windowOf("note", { kind: "note", link: null }),
     ];
     const vm = windowsVm({ value: windows, failed: null });
-    expect(vm?.ties).toEqual([{ link: BRIEF, verb: "Open in a window" }]);
+    expect(vm?.ties).toEqual([
+      { link: BRIEF, verb: "Open in a window", run: expect.any(Function) },
+    ]);
     expect(vm?.face.links).toHaveLength(1);
     expect(vm?.face.rows.map(({ detail }) => detail)).toEqual([
       "This window",
@@ -108,6 +110,14 @@ describe("WindowsPlace", () => {
     act(() => target.run());
     await waitFor(() => expect(toast).toHaveBeenCalledWith("That window is closed."));
     await waitFor(() => expect(place()?.face.rows).toHaveLength(1));
+  });
+
+  it("leads from what is open in a window to that window", async () => {
+    vi.mocked(keeperWindowShow).mockResolvedValue(true);
+    render(<WindowsPlace />);
+    await waitFor(() => expect(place()?.ties).toHaveLength(1));
+    act(() => place()?.ties[0].run?.());
+    await waitFor(() => expect(keeperWindowShow).toHaveBeenCalledWith("a"));
   });
 
   it("says nothing new when only the focus moved", async () => {
