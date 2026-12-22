@@ -14,6 +14,8 @@ export type FlagForm = "full" | "compact" | "phone";
 
 export interface FlagBox extends Rect {
   form: FlagForm;
+  /** The open inspector's shade falls on it: its words stand on a darker ground. */
+  shaded?: boolean;
 }
 
 /** What is left for the stones, in the map's own pixels. */
@@ -44,7 +46,10 @@ export interface PlacesAsk {
   rightSlots: number;
   /** Source stones are on the map (incoming links are shown). */
   sources: boolean;
-  /** What the open inspector takes at the foot. */
+  /**
+   * What the open inspector covers at the foot: its own height as it stands (`useInspectorHeight`),
+   * from 130 px on one line to 54 % of a low map, never a guess from the map's size.
+   */
   bottomReserve: number;
 }
 
@@ -70,6 +75,13 @@ const FULL = [
   { x: 49, y: 89, w: 21.7 },
 ] as const;
 const FULL_H = 17;
+
+/**
+ * How far over an inspector `tall` pixels high a flag stands. Its shade reaches up past its edge
+ * (`.journey-water-inspector::before`), in shares of its height, so the further the lower it is: from
+ * here the words keep their contrast (`journey-contrast.test.ts`).
+ */
+export const overInspector = (tall: number) => Math.max(20, 49 - tall * 0.14);
 
 /** Under this the map has no room for two lines beside a cloth: a compact flag says its reading. */
 const LOW_MAP = 420;
@@ -100,8 +112,9 @@ function fullBox(slot: number, width: number, height: number): FlagBox {
   };
 }
 
-/** A compact flag in its corner; the near bank's stays in the middle. */
-function compactBox(slot: number, width: number, foot: number): FlagBox {
+/** A compact flag in its corner, `below` pixels over the foot at least; the near bank's stays in the
+ * middle. */
+function compactBox(slot: number, width: number, foot: number, below: number): FlagBox {
   const wide = width > 1020;
   const cramped = foot < CRAMPED_MAP;
   // As wide as the current stone's own column leaves it (`journeyBounds`: 25.3 % of a tight map).
@@ -117,9 +130,10 @@ function compactBox(slot: number, width: number, foot: number): FlagBox {
         ? TOPLINE_BOTTOM + TIGHT_GAP
         : Math.max(TOPLINE_BOTTOM + TIGHT_GAP, (foot * (y - FULL_H / 2)) / 100)
       : cramped
-        ? foot - h - 4
-        : Math.min(foot - h - 4, (foot * (y + FULL_H / 2)) / 100 - h);
-  return { form: "compact", left, top, width: w, height: h };
+        ? foot - h - below
+        : Math.min(foot - h - below, (foot * (y + FULL_H / 2)) / 100 - h);
+  const shaded = below > 4 && slot > 1;
+  return { form: "compact", left, top, width: w, height: h, ...(shaded && { shaded }) };
 }
 
 /** The five flags' boxes and what they leave for the stones; an empty slot reserves nothing. */
@@ -156,12 +170,12 @@ export function placesLayout(ask: PlacesAsk): PlacesLayout {
     };
   }
 
-  // The same foot `journeyBounds` counts from.
-  const foot = Math.max(280, height - ask.bottomReserve);
+  const foot = Math.max(200, height - ask.bottomReserve);
+  const below = ask.bottomReserve > 0 ? overInspector(ask.bottomReserve) : 4;
   const full = width > 1020 && !ask.sources && ask.bottomReserve <= 0;
   const gap = full ? GAP : TIGHT_GAP;
   const flags = slots.map((filled, slot) =>
-    !filled ? null : full ? fullBox(slot, width, height) : compactBox(slot, width, foot),
+    !filled ? null : full ? fullBox(slot, width, height) : compactBox(slot, width, foot, below),
   );
   const under = (slot: number) => {
     const box = flags[slot];
