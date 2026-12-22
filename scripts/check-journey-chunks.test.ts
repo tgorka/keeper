@@ -18,6 +18,7 @@ const NM = "/repo/node_modules";
 const ART = "/repo/src/assets/graph-journey/bend.1672.avif";
 const VIEW = "/repo/src/components/graph-journey/river-view.tsx";
 const PANEL = "/repo/src/components/graph-journey/cypher/cypher-panel.tsx";
+const FEEDS = "/repo/src/lib/places/feeds.tsx";
 
 function chunk(fileName: string, facts: Partial<ChunkFacts> = {}): ChunkFacts {
   return {
@@ -54,13 +55,24 @@ function clean(): ChunkFacts[] {
   ];
 }
 
-/** The same build once S2 lands: the journey view behind a dynamic import of `main`. */
+/**
+ * The same build once S2 lands: the journey view behind a dynamic import of `main`, and what
+ * keeper's features say on it behind another, asked for together.
+ */
 function withJourney(code = "export default function Journey() { return 'river'; }"): ChunkFacts[] {
   return clean()
     .map((item) =>
-      item.name === "main" ? { ...item, dynamicImports: ["assets/journey-view-x.js"] } : item,
+      item.name === "main"
+        ? { ...item, dynamicImports: ["assets/journey-view-x.js", "assets/feeds-x.js"] }
+        : item,
     )
     .concat(
+      chunk("assets/feeds-x.js", {
+        isDynamicEntry: true,
+        facadeModuleId: FEEDS,
+        imports: ["assets/vendor-x.js"],
+        moduleIds: [FEEDS],
+      }),
       chunk("assets/journey-view-x.js", {
         isDynamicEntry: true,
         facadeModuleId: VIEW,
@@ -146,7 +158,7 @@ describe("check:journey-chunks' analysis (INV-15, E02-REQ-07)", () => {
       journeyFolder: true,
     });
     expect(report.ok).toBe(true);
-    expect(report.lazyChunks).toEqual(["assets/journey-view-x.js"]);
+    expect(report.lazyChunks).toEqual(["assets/feeds-x.js", "assets/journey-view-x.js"]);
     expect(report.lazyLine).toMatch(
       /^journey lazy JS: \d+\.\d KB gzip \/ 120\.0 KB Passable, 90\.0 KB Good \(Good\)$/,
     );
@@ -195,7 +207,11 @@ describe("check:journey-chunks' analysis (INV-15, E02-REQ-07)", () => {
       journeyFolder: true,
     });
     expect(report.ok).toBe(true);
-    expect(report.lazyChunks).toEqual(["assets/journey-view-x.js", "assets/shared-x.js"]);
+    expect(report.lazyChunks).toEqual([
+      "assets/feeds-x.js",
+      "assets/journey-view-x.js",
+      "assets/shared-x.js",
+    ]);
     expect(report.pressed.map(({ name }) => name)).toEqual(["cypher-panel"]);
     expect(report.pressed[0]?.line).toMatch(
       /^loaded by a press, cypher-panel: 2\d\.\d KB gzip \/ 30\.0 KB \(OK\)$/,
@@ -239,6 +255,116 @@ describe("check:journey-chunks' analysis (INV-15, E02-REQ-07)", () => {
     expect(report.ok).toBe(false);
     expect(report.lazyLine).toMatch(/\(Good\)$/);
     expect(report.pressed[0]?.line).toMatch(/\(OVER\)$/);
+  });
+
+  const analyse = (chunks: readonly ChunkFacts[]) =>
+    analyseJourneyChunks(chunks, graphOf(chunks), { ...DEFAULT_OPTIONS, journeyFolder: true });
+  /** `chunks` with `facts` of the one of that facade changed. */
+  const change = (chunks: ChunkFacts[], facade: string, facts: Partial<ChunkFacts>) =>
+    chunks.map((item) => (item.facadeModuleId === facade ? { ...item, ...facts } : item));
+
+  it("counts what River's features load when it is opened", () => {
+    const light = analyse(withJourney());
+    const heavy = analyse(change(withJourney(), FEEDS, { code: noise(130) }));
+    expect(light.ok).toBe(true);
+    expect(heavy.ok).toBe(false);
+    expect(heavy.lazyLine).toMatch(/\(OVER\)$/);
+  });
+
+  it("counts a chunk that the river and the features share once", () => {
+    const shared = chunk("assets/shared-x.js", { code: noise(70) });
+    const both = { imports: ["assets/vendor-x.js", "assets/shared-x.js"] };
+    const chunks = change(change([...withJourney(), shared], VIEW, both), FEEDS, both);
+    const report = analyse(chunks);
+    expect(report.ok).toBe(true);
+    expect(report.lazyGzipBytes).toBeLessThan(BUDGETS.lazyJs.passable);
+  });
+
+  it("counts the river's chunk when another shares its code and it has no facade", () => {
+    const report = analyse(change(withJourney(noise(130)), VIEW, { facadeModuleId: null }));
+    expect(report.lazyChunks).toContain("assets/journey-view-x.js");
+    expect(report.pressed).toEqual([]);
+    expect(report.lazyLine).toMatch(/\(OVER\)$/);
+  });
+
+  it("fails when the features' chunk is not there to be counted", () => {
+    const report = analyse(withJourney().filter((item) => item.facadeModuleId !== FEEDS));
+    expect(report.ok).toBe(false);
+    expect(report.lazyLine).toMatch(/NO JOURNEY FEEDS/);
+  });
+
+  /** The river, or what `from` names, loading `facade` by an `import()` of its own. */
+  const loading = (facade: string | null, facts: Partial<ChunkFacts> = {}, from = VIEW) => [
+    ...change(withPanel(noise(1)), from, {
+      dynamicImports: [
+        ...(from === VIEW ? ["assets/cypher-panel-x.js"] : []),
+        "assets/elsewhere-x.js",
+      ],
+    }),
+    chunk("assets/elsewhere-x.js", {
+      name: "elsewhere",
+      isDynamicEntry: true,
+      facadeModuleId: facade,
+      moduleIds: facade === null ? [] : [facade],
+      code: noise(100),
+      ...facts,
+    }),
+  ];
+
+  it("fails on a library a press loads straight from the river, and names it", () => {
+    const report = analyse(loading(`${NM}/big/index.js`));
+    expect(report.ok).toBe(false);
+    expect(report.lazyLine).toMatch(/\(Good\)$/);
+    expect(report.elsewhere).toHaveLength(1);
+    expect(report.elsewhere[0]).toMatchObject({ name: `${NM}/big/index.js`, allowed: false });
+    expect(report.elsewhere[0]?.line).toMatch(/big\/index\.js: \d+\.\d KB gzip \(NOT ALLOWED/);
+  });
+
+  it("fails on another part of keeper that a panel or a feature loads", () => {
+    for (const from of [PANEL, FEEDS]) {
+      const report = analyse(loading("/repo/src/components/notes/notes-pane.tsx", {}, from));
+      expect(report.ok, from).toBe(false);
+      expect(report.elsewhere.map(({ allowed }) => allowed)).toEqual([false]);
+    }
+  });
+
+  it("names what the list allows with its size and its reason, each once", () => {
+    const [first, ...rest] = loading(`${NM}/@codemirror/view/dist/index.js`, {}, PANEL).reverse();
+    const second = {
+      ...(first as ChunkFacts),
+      fileName: "assets/state-x.js",
+      facadeModuleId: null,
+      moduleIds: [`${NM}/@codemirror/state/dist/index.js`],
+    };
+    const chunks = change([...rest, first as ChunkFacts, second], PANEL, {
+      dynamicImports: ["assets/elsewhere-x.js", "assets/state-x.js"],
+    });
+    const report = analyse(chunks);
+    expect(report.ok).toBe(true);
+    expect(report.elsewhere).toHaveLength(1);
+    expect(report.elsewhere[0]).toMatchObject({ name: "CodeMirror", allowed: true });
+    expect(report.elsewhere[0]?.line).toMatch(/CodeMirror: \d+\.\d KB gzip \(.*editor/);
+    expect(report.elsewhere[0]?.gzipBytes).toBeGreaterThan(150 * 1024);
+  });
+
+  it("does not follow what an allowed part of keeper loads later", () => {
+    const viewers = loading("/repo/src/lib/viewers/index.ts", {
+      dynamicImports: ["assets/pdf-x.js"],
+    });
+    const pdf = chunk("assets/pdf-x.js", {
+      isDynamicEntry: true,
+      facadeModuleId: `${NM}/pdfjs-dist/build/pdf.mjs`,
+    });
+    const report = analyse([...viewers, pdf]);
+    expect(report.ok).toBe(true);
+    expect(report.elsewhere.map(({ name }) => name)).toEqual(["keeper's file viewers"]);
+  });
+
+  it("does not name what an entry has loaded already", () => {
+    const chunks = change(withJourney(), VIEW, { dynamicImports: ["assets/vendor-x.js"] });
+    const report = analyse(chunks);
+    expect(report.ok).toBe(true);
+    expect(report.elsewhere).toEqual([]);
   });
 
   it("fails when src/components/graph-journey/ exists but no journey chunk does", () => {

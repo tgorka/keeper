@@ -105,11 +105,7 @@ import {
 } from "./context-menu";
 import { useDriveIcons } from "./drive-icons";
 import { type DriveLook, DriveLookContext, DriveMark } from "./drive-marks";
-import {
-  JourneyActionDialog,
-  type JourneyActionOutcome,
-  type JourneyActionRequest,
-} from "./journey-action-dialog";
+import type { JourneyActionOutcome, JourneyActionRequest } from "./journey-action-dialog";
 import {
   bankOf,
   isSearchChord,
@@ -153,20 +149,27 @@ import { type PlaceKey, placeKey, pointerStep } from "./places/keys";
 import { linksOf } from "./places/links";
 import { askingFirst, pinsPlace, searchesPlace, withMapSettings } from "./places/own";
 import type { Here } from "./places/pins";
-import { bankEdges, type KeptPlace, PlaceBank, PlaceStone, PlaceStrip } from "./places/place-stone";
+import type { KeptPlace } from "./places/place-stone";
 import {
   nodesOn,
   PLACE_END,
   type Relation,
   type RelationEnd,
-  RelationNote,
   relationOf,
-} from "./places/relation";
+} from "./places/relation-of";
 import { placesLayout } from "./places/slots";
 import { type FlagTie, flagEnd, tieEdges } from "./places/ties";
 import { flagTies, type Pinning, SLOT_NAMES, usePinning, usePlaces } from "./places/use-places";
 import { type KeptWalk, useWalk } from "./places/use-walk";
 import { VisitControls } from "./places/visit-controls";
+import {
+  ACTION_DIALOG,
+  came,
+  FEATURE_STONE,
+  RELATION_NOTE,
+  usePressed,
+  WATER_INSPECTOR,
+} from "./pressed";
 import {
   type DrawnEdge,
   drawnEdges,
@@ -192,10 +195,9 @@ import { Spike } from "./spike.tsx";
 import { Stone, type StonePlace } from "./stone";
 import { type Ambience, useAmbience } from "./use-ambience";
 import { type Finder, type FinderHit, useFinder } from "./use-finder";
-import { useInspector } from "./use-inspector";
+import type { Inspector } from "./use-inspector";
 import { type RiverFocus, useRiver } from "./use-river";
 import { type SearchAnswer, type SearchState, useCypherHelp, useSearch } from "./use-search";
-import { WaterInspector } from "./water-inspector";
 
 /** A label is narrower than its boulder: the edges end on the label's near side. */
 const LABEL_SHARE = 0.8;
@@ -343,6 +345,8 @@ interface PlacesProps {
   onFlagMenu(event: MouseEvent<HTMLElement>, slot: number): void;
   /** The feature whose own stone stands in the river, unless an answer does. */
   place: PlaceVm | null;
+  /** What such a stone is drawn with, once a press has asked for one. */
+  feature: ReturnType<typeof FEATURE_STONE.get>;
   onlyFresh: boolean;
   onOnlyFresh(only: boolean): void;
   /** How the person had the feature's stone when they left it, and how they have it now. */
@@ -440,8 +444,9 @@ function JourneyMap(
     onBankShown,
     cameFrom,
   } = props;
+  const { feature } = props;
   /** An answer stands before a feature's stone, as it does before the current one. */
-  const place = found === null ? props.place : null;
+  const place = found === null && feature !== null ? props.place : null;
   const depth = Math.max(frame.path.length, 1);
   const id = landscapeFor(depth);
   const landscape = LANDSCAPES[id];
@@ -833,8 +838,8 @@ function JourneyMap(
     const river = bounds.get(riverId);
     return [
       ...drawnEdges(effectiveEdges, boxes, rows),
-      ...(place !== null && river !== undefined
-        ? bankEdges(place.face.links, placeBoxes.map(inStage), inStage(river)).map(
+      ...(place !== null && feature !== null && river !== undefined
+        ? feature.bankEdges(place.face.links, placeBoxes.map(inStage), inStage(river)).map(
             (edge, at): DrawnEdge => ({
               ...edge,
               ...(place.face.links[at]?.inward
@@ -858,6 +863,7 @@ function JourneyMap(
     riverId,
     props.ties,
     flagBoxes,
+    feature,
   ]);
 
   // Right-bank scroll track & pager anchor coordinates.
@@ -1010,8 +1016,8 @@ function JourneyMap(
                 news={props.news}
                 fresh={props.freshLinks}
               />
-            ) : at === "river" && place !== null ? (
-              <PlaceStone
+            ) : at === "river" && place !== null && feature !== null ? (
+              <feature.PlaceStone
                 key={place.id}
                 place={place}
                 bounds={bounds.get(stone.node.id) ?? { left: 0, top: 0, width: 0, height: 0 }}
@@ -1101,8 +1107,8 @@ function JourneyMap(
               />
             ),
           )}
-          {place !== null && (
-            <PlaceBank
+          {place !== null && feature !== null && (
+            <feature.PlaceBank
               links={place.face.links}
               boxes={placeBoxes}
               onTarget={props.onNeighbour}
@@ -1305,6 +1311,7 @@ const logRiverFailure = logFailure("journey.river");
 const OPTIONS = "Map options";
 /** The inspector, as focus moves in and out of it. */
 const INSPECTOR = ".journey-water-inspector";
+const INSPECTOR_FOLD = `${INSPECTOR} [data-fold]`;
 
 /** Where a stone sits, read back from its `data-place`. */
 const PLACES: readonly StonePlace[] = ["river", "parent", "right", "source"];
@@ -1432,7 +1439,12 @@ export default function RiverView({
         : rows,
     );
   }, []);
-  const modalOpen = openLeaf !== null || actionDialog !== null;
+  const ActionDialog = usePressed(ACTION_DIALOG, actionDialog !== null, {
+    close: () => setActionDialog(null),
+    refuse: (sentence) => setRefusal(sentence),
+    until: "press",
+  });
+  const modalOpen = openLeaf !== null || (actionDialog !== null && ActionDialog !== null);
   const [contextMenu, setContextMenu] = useState<RiverMenuState | null>(null);
   const viewRef = useRef<HTMLElement>(null);
   const mapRef = useRef<HTMLElement>(null);
@@ -1546,7 +1558,7 @@ export default function RiverView({
     inspectedPlaces.find(({ drive }) => driveKey(drive) === inspectIn) ??
     inspectedPlaces[0] ??
     null;
-  const inspector = useInspector(inspectedAt?.drive ?? null, inspectedAt?.id ?? null, river.tick);
+  const inspector = useRef<Inspector | null>(null);
   const incomingShown = river.asked.selected !== null && river.asked.selected === inspected;
 
   const focusStone = useCallback((id: string | undefined) => {
@@ -1571,11 +1583,13 @@ export default function RiverView({
   const stoneButton = (id: string) => `[data-stone-button="${CSS.escape(id)}"]`;
   const setInspector = (open: boolean) => {
     if (!open) {
-      if (inspector.editing) inspector.cancel();
+      if (inspector.current?.editing) inspector.current.cancel();
       setInspectorFull(false);
+      // The focus that is in it, or was to be once it had come.
       if (
         frame !== null &&
-        viewRef.current?.querySelector(INSPECTOR)?.contains(document.activeElement)
+        (focusAfter.current === INSPECTOR_FOLD ||
+          viewRef.current?.querySelector(INSPECTOR)?.contains(document.activeElement))
       ) {
         const row = picked === null ? null : `[data-row="${CSS.escape(picked.id)}"]`;
         if (picked !== null && row !== null && mapRef.current?.querySelector(row) === null) {
@@ -1585,7 +1599,7 @@ export default function RiverView({
       }
     } else if (!inspectorOpen && !mapRef.current?.contains(document.activeElement)) {
       // Asked for from a menu that is gone now.
-      focusAfter.current = `${INSPECTOR} [data-fold]`;
+      focusAfter.current = INSPECTOR_FOLD;
     }
     setInspectorOpen(open);
   };
@@ -2047,6 +2061,10 @@ export default function RiverView({
     if (asked !== walk.ticket()) return;
     if (folder !== null) goNode(folder.hit, through);
     else {
+      if (FEATURE_STONE.get() === null) {
+        const here = await came(FEATURE_STONE, setRefusal);
+        if (!here || asked !== walk.ticket()) return;
+      }
       setInspectorOpen(false);
       walk.standAt(id, onlyFresh, through);
     }
@@ -2211,6 +2229,16 @@ export default function RiverView({
     />
   );
 
+  const feature = usePressed(FEATURE_STONE, placeHere !== null || places.inFolder !== null, {
+    refuse: setRefusal,
+  });
+  // A found file that is not on the map has an inspector of its own.
+  const inspecting = inspectorOpen && placeHere === null && picked?.placed !== null;
+  const WaterInspector = usePressed(WATER_INSPECTOR, frame !== null && inspecting, {
+    close: () => setInspector(false),
+    refuse: setRefusal,
+  });
+
   /** What the flags are really about, of what stands in the river (E06-REQ-13). */
   const { hits: rowsHere } = finder.results;
   const rowsByLink = useMemo(() => {
@@ -2236,6 +2264,11 @@ export default function RiverView({
   // ── A relationship, asked about at its name (JP/AD-11) ──
 
   const [related, setRelated] = useState<{ relation: Relation; anchor: HTMLElement } | null>(null);
+  const RelationNote = usePressed(RELATION_NOTE, related !== null, {
+    close: () => setRelated(null),
+    refuse: setRefusal,
+    until: related?.anchor,
+  });
   /** Everything an edge may join, by its id on the map. */
   const ends = useMemo(() => {
     const nodes = nodesOn([...(frame?.stones ?? []), ...river.bankCache.values()], selection?.node);
@@ -3032,7 +3065,7 @@ export default function RiverView({
   const refresh = () => {
     river.retry();
     finder.refresh();
-    inspector.retry();
+    inspector.current?.retry();
   };
   /** Follow a rename or a delete; whether the map travelled off a stone that is gone. */
   const settleOutcome = (outcome: JourneyActionOutcome): boolean => {
@@ -3681,6 +3714,7 @@ export default function RiverView({
                   }
                   onFlagMenu={openFlagMenu}
                   place={placeHere}
+                  feature={feature}
                   onlyFresh={walk.standing?.onlyFresh ?? false}
                   onOnlyFresh={walk.setOnlyFresh}
                   placeKept={placeKept.current}
@@ -3705,8 +3739,8 @@ export default function RiverView({
                   strip={
                     <>
                       {placeHere === null && replaceFlag}
-                      {places.inFolder !== null && (
-                        <PlaceStrip
+                      {feature !== null && places.inFolder !== null && (
+                        <feature.PlaceStrip
                           place={places.inFolder}
                           pin={null}
                           onTarget={(target) => goTarget(target)}
@@ -3717,7 +3751,8 @@ export default function RiverView({
                     </>
                   }
                   stripped={
-                    placeHere === null && (places.inFolder !== null || replaceFlag !== false)
+                    placeHere === null &&
+                    ((feature !== null && places.inFolder !== null) || replaceFlag !== false)
                   }
                   cameFrom={
                     (placeHere === null && !standing) || walk.backTo === "map" ? null : walk.back
@@ -3779,12 +3814,15 @@ export default function RiverView({
                 onClose={() => setInspector(false)}
               />
             )}
-            {frame !== null &&
+            {WaterInspector !== null &&
+              frame !== null &&
               inspectorOpen &&
               placeHere === null &&
               (picked === null || picked.placed !== null) && (
                 <WaterInspector
-                  inspector={inspector}
+                  node={inspectedAt?.id ?? null}
+                  tick={river.tick}
+                  held={inspector}
                   currentStone={current}
                   isSelectedFile={chosen !== null}
                   root={depth === 1}
@@ -3832,7 +3870,7 @@ export default function RiverView({
         </div>
         <RiverContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
         {/* Outside the map: a key or a press on the note is the note's. */}
-        {related !== null && (
+        {related !== null && RelationNote !== null && (
           <RelationNote
             relation={related.relation}
             anchor={related.anchor}
@@ -3841,8 +3879,8 @@ export default function RiverView({
             onClose={() => setRelated(null)}
           />
         )}
-        {atlas !== null && atlas.drives.length > 0 && (
-          <JourneyActionDialog
+        {ActionDialog !== null && atlas !== null && atlas.drives.length > 0 && (
+          <ActionDialog
             request={actionDialog}
             client={client}
             domain={atlas.drives[0]}
