@@ -6,7 +6,8 @@
 //!   [`Search::bind`] opens anything: a composition Settings makes for itself
 //!   asks the live index, and keeper's window in daemon mode, which holds no
 //!   domain, opens none (INV-1). A device the server removed opens none
-//!   either, and deletes those it had.
+//!   either, and deletes those it had once it is clear that it stays removed:
+//!   a sign-in that lapsed is told in the same words.
 //! - A file's text comes from what this device already holds of it
 //!   ([`HeldTexts`]): the context engine's snapshot, with the vectors it
 //!   brought and under its lease, then the drive's folder, then the file
@@ -14,10 +15,10 @@
 //! - Vectors come from the process's one embedding model, where this build
 //!   has it and the person installed it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use keeper_core::hq::{databases, Hq};
 use keeper_files::readers::Arrivals;
@@ -25,7 +26,7 @@ use keeper_files::Files;
 use keeper_graph_api::{SearchIndex, SearchQuestion, SearchRanking};
 use keeper_ports::server::ServerUrl;
 use keeper_ports::{LinkState, Source};
-use keeper_search::{Domain, Embedder, Entry, Indexes, Lease, News, Read, Texts};
+use keeper_search::{Clock, Domain, Embedder, Entry, Indexes, Lease, News, Read, Texts};
 
 use crate::desktop::Shell;
 
@@ -38,6 +39,8 @@ pub struct Search {
     /// Held while one binding's indexes give way to the next one's, so no
     /// file has two writers.
     changing: Mutex<()>,
+    /// How long the device has been removed.
+    pub(crate) clock: Clock,
 }
 
 #[derive(Default)]
@@ -45,6 +48,8 @@ struct Held {
     indexes: Option<Arc<Indexes>>,
     /// Counts the bindings: an opening another binding overtook is dropped.
     binding: u64,
+    /// Since when no binding found the server to know this device.
+    removed_since: Option<Instant>,
     stopped: bool,
 }
 
@@ -55,12 +60,36 @@ const LOOK_AGAIN: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const LOOK_AGAIN: Duration = Duration::from_millis(50);
 
+/// How long a removed device keeps its indexes, closed, unless signing in again
+/// is refused before. A sign-in that lapsed is renewed in seconds where somebody
+/// is signed in, and building an index anew takes minutes, or hours with
+/// meanings.
+const REMOVED: Duration = Duration::from_secs(10 * 60);
+
 /// What a binding is to index.
 #[derive(Default)]
 pub(crate) struct Wanted {
     pub(crate) domains: Vec<Domain>,
     /// Those of the binding's that are left out, for now.
     logs: Vec<HeldTexts>,
+    /// Nothing, as the server no longer knows this device.
+    removed: Option<Removed>,
+}
+
+/// The indexes of a device the server no longer knows, by their domains.
+struct Removed {
+    hq: Arc<Hq>,
+    indexes: Vec<(String, PathBuf)>,
+}
+
+impl Removed {
+    fn delete(&self) {
+        for (domain, file) in &self.indexes {
+            if let Err(error) = databases::remove_search_index(file) {
+                tracing::warn!(%domain, %error, "search: the index of a removed device is still here");
+            }
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -83,10 +112,13 @@ impl Search {
         };
         let search = Arc::clone(self);
         let thread = std::thread::Builder::new().name("keeper-search-open".to_owned());
-        let spawned = thread.spawn(move || {
-            let mut logs = search.change(binding, &wanted);
-            while search.left_out_long(binding, &logs) {
-                logs = search.change(binding, &wanted);
+        let spawned = thread.spawn(move || loop {
+            let (logs, removed) = search.change(binding, &wanted);
+            if let Some(removed) = removed {
+                return search.outlast(binding, &removed);
+            }
+            if !search.left_out_long(binding, &logs) {
+                return;
             }
         });
         if let Err(error) = spawned {
@@ -106,23 +138,39 @@ impl Search {
     }
 
     /// Opens what `binding` wants, unless another came after it; what it left
-    /// out.
-    fn change(&self, binding: u64, wanted: &dyn Fn() -> Wanted) -> Vec<HeldTexts> {
+    /// out, and what is to be deleted if the device stays removed.
+    fn change(
+        &self,
+        binding: u64,
+        wanted: &dyn Fn() -> Wanted,
+    ) -> (Vec<HeldTexts>, Option<Removed>) {
         let _one_at_a_time = lock(&self.changing);
         let before = {
             let mut held = lock(&self.held);
             // The later one may have been the quicker: what is open is its.
             if !held.wants(binding) {
-                return Vec::new();
+                return (Vec::new(), None);
             }
             held.indexes.take()
         };
         if let Some(before) = before {
             before.stop();
         }
-        let Wanted { domains, logs } = wanted();
+        let Wanted {
+            domains,
+            logs,
+            removed,
+        } = wanted();
+        {
+            let mut held = lock(&self.held);
+            // Bindings follow each other while it is removed: it is one removal.
+            held.removed_since = match (&removed, held.removed_since) {
+                (None, _) => None,
+                (Some(_), since) => since.or_else(|| Some(self.clock.now())),
+            };
+        }
         if domains.is_empty() {
-            return logs;
+            return (logs, removed);
         }
         let indexes = Arc::new(Indexes::open(domains));
         let mut held = lock(&self.held);
@@ -131,7 +179,34 @@ impl Search {
             Arc::clone(&indexes).follow();
             held.indexes = Some(indexes);
         }
-        logs
+        (logs, None)
+    }
+
+    /// Waits until it is clear that the device stays removed, and then deletes
+    /// its indexes; or until `binding` is over, as when it is known again.
+    fn outlast(&self, binding: u64, removed: &Removed) {
+        loop {
+            let since = {
+                let held = lock(&self.held);
+                let held = self
+                    .moved
+                    .wait_timeout_while(held, LOOK_AGAIN, |held| held.wants(binding))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+                if !held.wants(binding) {
+                    return;
+                }
+                held.removed_since
+            };
+            let long = since.is_none_or(|since| self.clock.now() >= since + REMOVED);
+            if removed.hq.removed() && (long || removed.hq.removed_for_good()) {
+                let _nobody_opens_one = lock(&self.changing);
+                if lock(&self.held).wants(binding) {
+                    removed.delete();
+                }
+                return;
+            }
+        }
     }
 
     /// Waits until one of `logs` holds more than that; `false` once `binding`
@@ -198,9 +273,8 @@ impl SearchIndex for Search {
 /// in it but keeper's own logs. `server` is the paired one as the modules'
 /// bindings name it.
 ///
-/// None where the server no longer knows this device, and what was indexed is
-/// deleted: the text of the drive's files is in it. No index is open then: the
-/// one before gave way first ([`Search::change`]).
+/// None where the server no longer knows this device: the text of the drive's
+/// files is in them.
 pub(crate) fn domains(
     data_dir: &Path,
     server: &str,
@@ -212,12 +286,14 @@ pub(crate) fn domains(
         return wanted;
     };
     if hq.removed() {
-        for source in hq.sources() {
+        let indexes = hq.sources().into_iter().map(|source| {
             let file = databases::search_index(data_dir, &address, &source.database, &source.actor);
-            if let Err(error) = databases::remove_search_index(&file) {
-                tracing::warn!(domain = %source.database, %error, "search: the index of a removed device is still here");
-            }
-        }
+            (source.database, file)
+        });
+        wanted.removed = Some(Removed {
+            hq: Arc::clone(hq),
+            indexes: indexes.collect(),
+        });
         return wanted;
     }
     let embedder = embedder();
@@ -453,6 +529,7 @@ mod tests {
                 embedder: None,
             }],
             logs: Vec::new(),
+            removed: None,
         }
     }
 

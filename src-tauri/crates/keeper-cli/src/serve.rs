@@ -325,14 +325,14 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
     let host = wire_host(&args.state, policy, held);
     let config = crate::graph::serve_config(&args.state);
     // The index of what the socket reaches, and of nothing else opened here;
-    // none, and none left, where the server no longer knows this device.
+    // none where the server no longer knows this device.
     let indexes = {
         let (state, url) = (args.state.clone(), args.url.clone());
         let sources = listed_sources.clone();
         let opened = tokio::task::spawn_blocking(move || {
             let kept = Kept::of(&state, &url, &sources);
             match removed {
-                true => kept.remove(),
+                true => kept.removed(),
                 false => kept.open(),
             }
             Arc::new(kept)

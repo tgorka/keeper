@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use keeper_graph_api::GraphSearchMode;
+use keeper_testkit::FakeOpener;
 
 use super::meanings::Ideas;
 use super::*;
@@ -699,9 +700,15 @@ fn a_text_that_is_lent_answers_no_longer_than_its_lease() {
     assert_eq!(asked.words("tajemnica"), [""; 0]);
     drop(other);
 
-    // Over, it goes, from the disk as well.
+    // Over for ten minutes, it goes, from the disk as well.
     world.bytes.answer(&id(10), Read::NotHere);
     world.bytes.tell(&[], Some(Lease::Over));
+    until("it is seen", || {
+        world.bytes.news.lock().expect("news").0.is_none()
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    asked.0.drives[0].clock.skip(Duration::from_secs(10 * 60));
+    world.bytes.tell(&[], None);
     until("it is missed", || asked.0.drives[0].progress().missing == 1);
     let left = || {
         ["", "-wal"].iter().any(|suffix| {
@@ -727,38 +734,92 @@ fn a_text_that_is_lent_answers_no_longer_than_its_lease() {
     world.bytes.tell(&[10], Some(Lease::Runs(day)));
     asked.until_words("tajemnica", &["Budowla"]);
     world.bytes.answer(&id(10), read(false));
-    world.bytes.tell(&[], Some(Lease::Over));
+    world.bytes.tell(&[10], Some(Lease::Over));
     asked.until_words("tajemnica", &["Budowla"]);
     assert_eq!(asked.0.drives[0].progress().lent, 0);
 }
 
-/// A lease ends by itself, though nobody asks and nobody tells: the text goes
-/// then, also of an index that was opened after.
+/// A lease that is over is over at once for who asks, and for the text only
+/// after ten minutes: a renewal that breaks off is made up for before, and
+/// thousands of texts would be deleted and written again. Tries that come to
+/// nothing do not make it longer, and a device that is refused has none left.
 #[test]
-fn what_is_lent_goes_when_its_time_is_over() {
+fn a_text_outlasts_a_renewal_that_broke_off_in_silence() {
     let world = World::new();
     world.file(10, ROOT, "umowa.md", "Tajemnica.");
     let (text, passages) = ("Tajemnica.".to_owned(), Vec::new());
     world.bytes.answer(&id(10), Read::Lent { text, passages });
-    let short = Lease::Runs(Duration::from_millis(1_500));
-    world.bytes.tell(&[], Some(short));
+    let day = Lease::Runs(Duration::from_secs(24 * 60 * 60));
+    world.bytes.tell(&[], Some(day));
     let asked = world.built(None);
+    let drive = Arc::clone(&asked.0.drives[0]);
+    let tell = |lease: Lease| {
+        world.bytes.tell(&[], Some(lease));
+        until("it is seen", || {
+            world.bytes.news.lock().expect("news").0.is_none()
+        });
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let read = world.bytes.asked().len();
+    tell(Lease::Over);
+    assert_eq!(asked.words("tajemnica"), [""; 0], "silent at once");
+    drive.clock.skip(Duration::from_secs(9 * 60));
+    tell(Lease::Renewing);
+    tell(Lease::Over);
+    assert_eq!(drive.progress().lent, 1, "kept");
+    tell(day);
     assert_eq!(asked.words("tajemnica"), ["umowa.md"]);
-    world.bytes.answer(&id(10), Read::NotHere);
-    *world.bytes.lease.lock().expect("lease") = Some(Lease::Over);
-    let missed = |asked: &Asked| asked.0.drives[0].progress().missing == 1;
-    until("it goes", || missed(&asked));
+    assert_eq!(world.bytes.asked().len(), read, "it was not read again");
 
+    // Again, and no renewal comes: counted anew, once.
+    world.bytes.answer(&id(10), Read::NotHere);
+    tell(Lease::Over);
+    drive.clock.skip(Duration::from_secs(9 * 60));
+    tell(Lease::Renewing);
+    tell(Lease::Over);
+    assert_eq!(drive.progress().lent, 1);
+    drive.clock.skip(Duration::from_secs(60));
+    tell(Lease::Over);
+    until("it goes", || drive.progress().missing == 1);
+    assert_eq!(drive.progress().lent, 0);
+}
+
+/// The server refused this device: what was lent goes at once.
+#[test]
+fn a_refused_device_keeps_nothing_that_was_lent() {
+    let world = World::new();
+    world.file(10, ROOT, "umowa.md", "Tajemnica.");
+    world.file(11, ROOT, "list.md", "Zostaje.");
     let (text, passages) = ("Tajemnica.".to_owned(), Vec::new());
     world.bytes.answer(&id(10), Read::Lent { text, passages });
-    world.bytes.tell(&[10], Some(Lease::Runs(Duration::MAX)));
-    asked.until_words("tajemnica", &["umowa.md"]);
+    let day = Lease::Runs(Duration::from_secs(24 * 60 * 60));
+    world.bytes.tell(&[], Some(day));
+    let asked = world.built(None);
+    assert_eq!(asked.0.drives[0].progress().lent, 1);
     drop(asked);
-    world.bytes.answer(&id(10), Read::NotHere);
-    *world.bytes.lease.lock().expect("lease") = Some(Lease::Over);
-    let asked = world.follow(None);
-    assert_eq!(asked.words("tajemnica"), [""; 0]);
-    until("it goes", || missed(&asked));
+    let opener = FakeOpener::default();
+    let spec = ReplicaSpec {
+        database: DB.to_owned(),
+        path: world.dir.path().join("fake"),
+        client_id: None,
+        link: None,
+        units: Vec::new(),
+        watch_presence: None,
+    };
+    let mut domain = world.domain(None);
+    domain.source.replica = keeper_ports::Opener::open(&opener, spec).expect("a replica");
+    let refused = opener.all().pop().expect("the one opened");
+    refused.set(keeper_ports::LinkState::Refused);
+    let indexes = Arc::new(Indexes::open(vec![domain]));
+    Arc::clone(&indexes).follow();
+    let count = |sql: &str| -> u32 {
+        let db = rusqlite::Connection::open(world.index_file()).expect("the index");
+        db.query_row(sql, [], |row| row.get(0)).expect("a count")
+    };
+    until("it goes", || {
+        count("SELECT count(*) FROM texts WHERE lent <> 0") == 0
+    });
+    assert_eq!(count("SELECT count(*) FROM passages"), 1, "the other stays");
 }
 
 /// What is lent may be taken back while the lease runs: the text goes then. And
