@@ -20,3 +20,5 @@ serde_json = { workspace = true }
 regex = { workspace = true }
 sha2 = { workspace = true }
 toml = { workspace = true }
+# Bounds a document's nesting before `toml` parses it (`home`).
+toml_parser = { workspace = true }

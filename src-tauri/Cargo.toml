@@ -308,6 +308,11 @@ tempfile = "3"
 clap = { version = "4", features = ["derive", "env"] }
 # TOML configuration files. MIT OR Apache-2.0 — passes `cargo deny check`.
 toml = "0.9"
+# `toml`'s own lexer, to refuse a document nested too deep before `toml`
+# recurses into it (`keeper-settings-api::home`). Keep it at the version `toml`
+# resolves to, or the two may end a string in different places. Already in
+# Cargo.lock through `toml`. MIT OR Apache-2.0.
+toml_parser = "1.1"
 # Byte-preserving edits of a note's `keeper-media` block (Epic 88, AD-354):
 # a marker is added, renamed or removed and every other byte, comments
 # included, stays. Already in Cargo.lock at this version through

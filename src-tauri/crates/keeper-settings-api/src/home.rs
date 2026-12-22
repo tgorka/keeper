@@ -21,6 +21,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
+use toml_parser::lexer::TokenKind;
+use toml_parser::Source;
 
 /// The key of the document naming the channel.
 pub const CHANNELS_KEY: &str = "keeper/channels.toml";
@@ -33,6 +35,15 @@ pub const CARD_KEY: &str = "drive/card.toml";
 
 /// The one document version this keeper reads.
 const VERSION: i64 = 1;
+
+/// How deep one statement may nest: its key's dots and the brackets open
+/// around it.
+///
+/// `toml` bounds the two apart, at 80 each, and they multiply: 1 KB of text
+/// overflows a 512 KiB stack. The deepest document this bound admits takes a
+/// seventh of that stack in a release build; the ones keeper reads nest two or
+/// three deep.
+const DEPTH_MAX: usize = 16;
 
 /// The device classes a document may name.
 const CLASSES: [&str; 3] = ["desktop", "tablet", "mobile"];
@@ -170,11 +181,13 @@ impl Feature {
         }
     }
 
-    /// The primary views that are drawn only while it is shown.
+    /// The primary views it has. A view of several features is drawn while
+    /// any of them is shown: `approval` holds the agents' approvals and the
+    /// chats' unsent drafts.
     #[must_use]
     pub const fn views(self) -> &'static [&'static str] {
         match self {
-            Self::Chats => &["inbox", "archive"],
+            Self::Chats => &["inbox", "archive", "approval"],
             Self::Agents => &["agents", "approval"],
             Self::Bridges => &["bridges"],
             Self::Recordings => &["recording", "recordings"],
@@ -242,8 +255,11 @@ pub struct Layer {
 /// words, which could name something another reader must not learn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HomeFault {
-    /// Not TOML; what the parser said.
-    Toml(String),
+    /// Not TOML, and the line the parser names. Its message is left out: it
+    /// quotes the document.
+    Toml(Option<usize>),
+    /// A statement nests past its bound.
+    TooDeep,
     /// `version` is missing or is not 1.
     Version,
     /// A device table outside the personal document.
@@ -272,7 +288,11 @@ pub enum HomeFault {
 impl fmt::Display for HomeFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Toml(message) => write!(f, "This is not valid TOML: {message}."),
+            Self::Toml(Some(line)) => {
+                write!(f, "This is not valid TOML: line {line} cannot be read.")
+            }
+            Self::Toml(None) => f.write_str("This is not valid TOML."),
+            Self::TooDeep => f.write_str("This document is nested too deep."),
             Self::Version => write!(f, "This document must say version = {VERSION}."),
             Self::DeviceTable => {
                 f.write_str("Only a person's own document may have a device table.")
@@ -483,11 +503,54 @@ pub struct Resolved {
     pub features: Vec<ResolvedFeature>,
 }
 
+/// Whether a statement of `text` nests past [`DEPTH_MAX`], told without
+/// recursing.
+///
+/// The tokens are the parser's own, so a string or a comment ends here where
+/// it ends there. A bracket is closed by its own kind alone, again as there:
+/// otherwise text that is not TOML could end its statement here and go on
+/// nesting in the parser, which builds what it can of such text too. For the
+/// same reason the dots between two brackets add up, siblings' too.
+fn too_deep(text: &str) -> bool {
+    let mut open = Vec::new();
+    let mut depth = 0;
+    for token in Source::new(text).lex() {
+        match token.kind() {
+            TokenKind::Dot => depth += 1,
+            opener @ (TokenKind::LeftSquareBracket | TokenKind::LeftCurlyBracket) => {
+                open.push((opener, depth));
+                depth += 1;
+            }
+            closer @ (TokenKind::RightSquareBracket | TokenKind::RightCurlyBracket) => {
+                let own = if closer == TokenKind::RightSquareBracket {
+                    TokenKind::LeftSquareBracket
+                } else {
+                    TokenKind::LeftCurlyBracket
+                };
+                if let Some((_, around)) = open.pop_if(|(opener, _)| *opener == own) {
+                    depth = around;
+                }
+            }
+            TokenKind::Newline if open.is_empty() => depth = 0,
+            _ => {}
+        }
+        if depth > DEPTH_MAX {
+            return true;
+        }
+    }
+    false
+}
+
 /// The TOML of a document of the version this keeper reads.
 fn document(text: &str) -> Result<Table, HomeFault> {
+    if too_deep(text) {
+        return Err(HomeFault::TooDeep);
+    }
     let doc: Table = toml::from_str(text).map_err(|err| {
-        let words: Vec<&str> = err.message().split_whitespace().collect();
-        HomeFault::Toml(words.join(" "))
+        HomeFault::Toml(err.span().map(|span| {
+            let before = text.bytes().take(span.start);
+            before.filter(|&byte| byte == b'\n').count() + 1
+        }))
     })?;
     match doc.get("version") {
         Some(Value::Integer(VERSION)) => Ok(doc),
@@ -657,14 +720,18 @@ fn link(value: &Value) -> Result<Link, HomeFault> {
 /// What `layers` come to on `device`, whatever order they are given in.
 ///
 /// Without an organisation layer every other layer is ignored: keeper looks
-/// exactly as it does with no configuration at all.
+/// exactly as it does with no configuration at all. Of several personal
+/// layers none applies: one may be another person's.
 #[must_use]
 pub fn resolve(layers: &[Layer], device: &DeviceFacts) -> Resolved {
     let organisation = layers
         .iter()
         .find(|layer| layer.kind == LayerKind::Organisation);
     let layers = if organisation.is_some() { layers } else { &[] };
-    let person = layers.iter().find(|layer| layer.kind == LayerKind::Person);
+    let mut persons = layers
+        .iter()
+        .filter(|layer| layer.kind == LayerKind::Person);
+    let person = persons.next().filter(|_| persons.next().is_none());
 
     let (channel, channel_from, channels_allowed) = channel(organisation, person, device);
     let locked = organisation
@@ -831,7 +898,7 @@ mod tests {
             .map(|feature| (feature.id(), feature.title(), feature.views()))
             .collect();
         let expected: Vec<(&str, &str, &[&str])> = vec![
-            ("chats", "Chats", &["inbox", "archive"]),
+            ("chats", "Chats", &["inbox", "archive", "approval"]),
             ("agents", "Agents", &["agents", "approval"]),
             ("bridges", "Bridges", &["bridges"]),
             ("recordings", "Recordings", &["recording", "recordings"]),
@@ -1149,6 +1216,22 @@ mod tests {
     }
 
     #[test]
+    fn of_several_personal_layers_none_applies() {
+        let mine = person("use = \"nightly\"", "[features]\nnotes = \"off\"\n");
+        let theirs = layer("them", LayerKind::Person, "", "");
+        let org = organisation("", "");
+        for layers in [
+            [org.clone(), mine.clone(), theirs.clone()],
+            [theirs, mine, org.clone()],
+        ] {
+            assert_eq!(
+                resolve(&layers, &mobile()),
+                resolve(std::slice::from_ref(&org), &mobile())
+            );
+        }
+    }
+
+    #[test]
     fn settings_is_always_shown_and_never_locked() {
         let org = organisation(
             "",
@@ -1184,17 +1267,130 @@ mod tests {
     }
 
     #[test]
-    fn a_document_that_is_not_toml_is_refused_in_one_line() {
-        for text in ["version = ", "version = 1\n[features\n", "a = 1\na = 2\n"] {
+    fn a_document_that_is_not_toml_is_refused_by_its_line_and_never_quoted() {
+        for (text, line) in [
+            ("version = ", 1),
+            ("version = 1\r\n[features\r\n", 2),
+            ("a = 1\na = 2\n", 2),
+            ("version = 1\n\norder = 99999999999999999999999\n", 3),
+            ("version = 1\npurpose = \"\"\"\nżółw\n\"\"\" secret\n", 4),
+        ] {
             let faults = [
                 channels_fault(text, LayerKind::Person),
                 features_fault(text, LayerKind::Organisation),
                 parse_card(text).expect_err("refused card"),
             ];
             for fault in faults {
-                assert!(matches!(fault, HomeFault::Toml(_)), "{fault:?}");
-                assert_eq!(fault.to_string().lines().count(), 1, "{fault}");
+                assert_eq!(fault, HomeFault::Toml(Some(line)), "{text}");
+                assert_eq!(
+                    fault.to_string(),
+                    format!("This is not valid TOML: line {line} cannot be read.")
+                );
             }
+        }
+    }
+
+    /// Parses `text` as each of the three documents on the smallest stack
+    /// keeper may read one on; an overflow aborts the test.
+    fn on_a_small_stack(text: String) -> [Option<HomeFault>; 3] {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                [
+                    parse_channels(&text, LayerKind::Person).err(),
+                    parse_features(&text, LayerKind::Person).err(),
+                    parse_card(&text).err(),
+                ]
+            })
+            .expect("a thread")
+            .join()
+            .expect("parsed")
+    }
+
+    #[test]
+    fn a_document_nested_too_deep_is_refused_before_it_is_parsed() {
+        // Each opens and never closes what a line of it nests.
+        let key = vec!["k"; 79].join(".");
+        let shapes = [
+            // On one line.
+            ("", format!("{key}={{")),
+            ("a=", "[".to_owned()),
+            ("", "k.".to_owned()),
+            // Over several lines inside an array.
+            ("a=[", format!("\n{{{key}=[")),
+            ("a=[", "\n{k.k=[ # ]}\n".to_owned()),
+            // Through a table's header.
+            ("[", "h.".to_owned()),
+            ("[[", "h.".to_owned()),
+            ("[h.h.h.h]\n", format!("{key}={{")),
+            // A bracket of the other kind closes nothing.
+            ("a=", "{k.k.k.k={]]\nk=".to_owned()),
+            ("a=[", "{k.k.k.k=[}}\n".to_owned()),
+        ];
+        for (start, unit) in shapes {
+            for size in [1_600, 4_096, 16_384] {
+                let count = (size - V1.len() - start.len()) / unit.len();
+                let text = format!("{V1}{start}{}", unit.repeat(count));
+                assert_eq!(
+                    on_a_small_stack(text),
+                    [const { Some(HomeFault::TooDeep) }; 3],
+                    "{start}{unit}"
+                );
+            }
+        }
+
+        // Valid but for its depth: every bracket is closed.
+        let closed = format!(
+            "{V1}{}{key}=1{}\n",
+            format!("{key}={{").repeat(79),
+            "}".repeat(79)
+        );
+        assert_eq!(
+            on_a_small_stack(closed),
+            [const { Some(HomeFault::TooDeep) }; 3]
+        );
+    }
+
+    #[test]
+    fn the_deepest_document_admitted_fits_a_small_stack() {
+        // A list of tables nests two levels a segment.
+        let headers: String = (1..DEPTH_MAX)
+            .map(|segments| format!("[[{}]]\n", vec!["h"; segments].join(".")))
+            .collect();
+        let deepest = |depth: usize| {
+            let (open, close) = ("k=[{".repeat(depth / 2), "}]".repeat(depth / 2));
+            format!("{V1}{headers}{open}{close}\n")
+        };
+        assert_eq!(on_a_small_stack(deepest(DEPTH_MAX)), [const { None }; 3]);
+        assert_eq!(
+            on_a_small_stack(deepest(DEPTH_MAX + 2)),
+            [const { Some(HomeFault::TooDeep) }; 3]
+        );
+    }
+
+    #[test]
+    fn dots_and_brackets_in_strings_comments_and_siblings_nest_nothing() {
+        let many = "a.b[{(".repeat(40);
+        let siblings = "{ title = \"T\", path = \"a.md\" }, ".repeat(LINKS_MAX);
+        for text in [
+            format!("# {many}\npurpose = \"x\" # {many}\n"),
+            format!("purpose = \"\\\"{many}\\\\\"\n"),
+            format!("purpose = '{many}\\'\n"),
+            format!("purpose = \"\"\"\n\"\" {many}\n\\\"\"\" {many}\"\"\"\"\"\n"),
+            format!("purpose = '''\n'' {many}\n\\'''''\n"),
+            format!("\"{many}\" = 1\n[device.'{many}']\norder = 1\n"),
+            format!("links = [ # {many}\n{siblings}\n]\n"),
+            "[[links]]\ntitle = \"T\"\npath = \"a.md\"\n".repeat(LINKS_MAX),
+            "[class.mobile]\n[class.tablet.x]\n[class.desktop]\n".to_owned(),
+        ] {
+            let text = format!("{V1}{text}");
+            assert!(
+                !matches!(
+                    parse_card(&text),
+                    Err(HomeFault::TooDeep | HomeFault::Toml(_))
+                ),
+                "{text}"
+            );
         }
     }
 

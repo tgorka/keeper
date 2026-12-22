@@ -6,10 +6,13 @@
 //! domain that cannot be read, or a document that is refused, is a fault of
 //! that domain; every other one still applies.
 
+use std::collections::BTreeSet;
+
 use keeper_ports::Replica;
 use keeper_settings_api::home::{
     parse_card, parse_channels, parse_features, resolve, Card, Channel, DeviceFacts, HomeFault,
-    Layer, LayerKind, Origin, OriginKind, Stage, CARD_KEY, CHANNELS_KEY, FEATURES_KEY,
+    Layer, LayerKind, Origin, OriginKind, ResolvedFeature, Stage, CARD_KEY, CHANNELS_KEY,
+    FEATURES_KEY,
 };
 use keeper_settings_api::write::DomainKind;
 use serde::{Deserialize, Serialize};
@@ -129,6 +132,10 @@ pub fn read(domains: &[DomainSource<'_>], device: &DeviceFacts) -> HomeVm {
     let mut faults = Vec::new();
     let mut layers = Vec::new();
     let mut drives = Vec::new();
+    let personal = domains
+        .iter()
+        .filter(|source| source.kind == DomainKind::Personal)
+        .count();
     for source in domains {
         let kind = match source.kind {
             DomainKind::General => LayerKind::Organisation,
@@ -136,16 +143,27 @@ pub fn read(domains: &[DomainSource<'_>], device: &DeviceFacts) -> HomeVm {
             DomainKind::Personal => LayerKind::Person,
         };
         let rows = rows(source, &mut faults);
-        layers.push(Layer {
-            domain: source.domain.to_owned(),
-            kind,
-            channels: document(source, &rows, CHANNELS_KEY, &mut faults, |text| {
-                parse_channels(text, kind)
-            }),
-            features: document(source, &rows, FEATURES_KEY, &mut faults, |text| {
-                parse_features(text, kind)
-            }),
-        });
+        // A person may be a member of someone else's personal domain, and the
+        // kind does not say whose it is: of several, none is applied.
+        if kind == LayerKind::Person && personal > 1 {
+            faults.push(fault(
+                source,
+                ROWS,
+                "This device opens more than one personal drive, so no personal settings are applied."
+                    .to_owned(),
+            ));
+        } else {
+            layers.push(Layer {
+                domain: source.domain.to_owned(),
+                kind,
+                channels: document(source, &rows, CHANNELS_KEY, &mut faults, |text| {
+                    parse_channels(text, kind)
+                }),
+                features: document(source, &rows, FEATURES_KEY, &mut faults, |text| {
+                    parse_features(text, kind)
+                }),
+            });
+        }
         drives.push((
             source,
             document(source, &rows, CARD_KEY, &mut faults, parse_card),
@@ -170,13 +188,7 @@ pub fn read(domains: &[DomainSource<'_>], device: &DeviceFacts) -> HomeVm {
         channel: resolved.channel,
         channel_from: resolved.channel_from.into(),
         channels_allowed: resolved.channels_allowed,
-        hidden_views: resolved
-            .features
-            .iter()
-            .filter(|feature| !feature.shown)
-            .flat_map(|feature| feature.feature.views())
-            .map(|&view| view.to_owned())
-            .collect(),
+        hidden_views: hidden_views(&resolved.features),
         features: resolved
             .features
             .into_iter()
@@ -195,6 +207,21 @@ pub fn read(domains: &[DomainSource<'_>], device: &DeviceFacts) -> HomeVm {
             .collect(),
         faults,
     }
+}
+
+/// The views no shown feature has, each once.
+fn hidden_views(features: &[ResolvedFeature]) -> Vec<String> {
+    let views = |shown: bool| {
+        features
+            .iter()
+            .filter(move |feature| feature.shown == shown)
+            .flat_map(|feature| feature.feature.views().iter().copied())
+    };
+    let mut seen: BTreeSet<&str> = views(true).collect();
+    views(false)
+        .filter(|&view| seen.insert(view))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn drive(source: &DomainSource<'_>, card: Option<Card>) -> HomeDriveVm {

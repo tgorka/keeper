@@ -236,8 +236,8 @@ fn the_layers_of_every_domain_resolve_to_one_home() {
         [
             "inbox",
             "archive",
-            "agents",
             "approval",
+            "agents",
             "bridges",
             "recording",
             "recordings",
@@ -248,6 +248,59 @@ fn the_layers_of_every_domain_resolve_to_one_home() {
 
     // The order the domains are given in changes nothing.
     assert_eq!(home(&[&ana, &board, &team, &org]), vm);
+}
+
+#[test]
+fn a_view_of_two_features_is_hidden_only_with_both() {
+    let org = organisation();
+    for (features, hidden) in [
+        (
+            "chats = \"off\"\nagents = \"off\"\n",
+            &["inbox", "archive", "approval", "agents"][..],
+        ),
+        ("chats = \"off\"\n", &["inbox", "archive"][..]),
+        ("agents = \"off\"\n", &["agents"][..]),
+        ("", &[][..]),
+    ] {
+        org.put(FEATURES_KEY, &format!("[features]\n{features}"));
+        assert_eq!(home(&[&org]).hidden_views, hidden, "{features}");
+    }
+}
+
+#[test]
+fn of_several_personal_domains_none_is_applied_and_each_is_a_fault() {
+    let (org, ana) = (organisation(), person());
+    ana.put(CHANNELS_KEY, "use = \"nightly\"\n");
+    let other = Domain::new(
+        "bendrive",
+        "Ben",
+        DomainKind::Personal,
+        &[
+            // Refused if it were read.
+            (CHANNELS_KEY, "use = \"beta\"\n"),
+            (FEATURES_KEY, "[features]\nnotes = \"off\"\n"),
+            (CARD_KEY, "purpose = \"Ben's own.\"\n"),
+        ],
+    );
+    let vm = home(&[&org, &ana, &other]);
+    let sentence =
+        "This device opens more than one personal drive, so no personal settings are applied.";
+    assert_eq!(
+        vm.faults,
+        ["anadrive", "bendrive"].map(|domain| HomeFaultVm {
+            domain: domain.to_owned(),
+            key: "config_values".to_owned(),
+            sentence: sentence.to_owned(),
+        })
+    );
+    assert_eq!(drives(&vm), ["anadrive", "bendrive", "makidrive"]);
+    assert_eq!(vm.drives[1].purpose.as_deref(), Some("Ben's own."));
+
+    // Everything else is what the organisation alone makes it.
+    let without = home(&[&org]);
+    assert_eq!(vm.channel_from, without.channel_from);
+    assert_eq!(vm.features, without.features);
+    assert_eq!(vm.hidden_views, without.hidden_views);
 }
 
 #[test]
