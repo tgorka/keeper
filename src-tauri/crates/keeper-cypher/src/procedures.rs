@@ -2,6 +2,8 @@
 //! caller adds through [`Procedures`] (JS/AD-5's `search.*`).
 
 use crate::graph::Graph;
+use crate::plan::Ex;
+use crate::problem::{Problem, Span};
 use crate::value::Value;
 
 /// A procedure: what it takes and what it yields.
@@ -26,16 +28,53 @@ pub struct Column {
     pub node: bool,
 }
 
+/// Why a procedure does not answer a call, and which of its words is at
+/// fault.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// The value at fault, by its place in the call; without one it is the
+    /// procedure's name.
+    pub value: Option<usize>,
+    /// One sentence for the person who asked.
+    pub message: String,
+    /// What to put in place of those words.
+    pub replacement: Option<String>,
+}
+
+impl Refusal {
+    /// The mistake it is in a query that writes the procedure's name at
+    /// `name` and gives it `values`.
+    pub(crate) fn placed(self, name: Span, values: &[Ex]) -> Box<Problem> {
+        let value = self.value.and_then(|at| values.get(at));
+        let mut problem = Problem::mistake(value.map_or(name, |value| value.span), self.message);
+        problem.replacement = self.replacement;
+        problem
+    }
+}
+
 /// The procedures a caller adds to the language's own.
 pub trait Procedures {
     fn list(&self) -> &[Procedure];
 
-    /// The rows of procedure `name`, each with one value a column it yields.
+    /// Whether procedure `name` can be called with `values`, before the query
+    /// runs: a value that only a row tells is `None`. Nothing is looked for.
     ///
     /// # Errors
     ///
-    /// Why it cannot answer, in one sentence for the person who asked.
-    fn call(&self, name: &str, values: &[Value], graph: &Graph) -> Result<Vec<Vec<Value>>, String>;
+    /// What [`Procedures::call`] would refuse whatever the rows are.
+    fn check(&self, _name: &str, _values: &[Option<&Value>]) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    /// The rows of procedure `name`, each with one value a column it yields:
+    /// a text, a number, a yes or no, or a node of `graph`. The time it takes
+    /// is the query's.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot answer.
+    fn call(&self, name: &str, values: &[Value], graph: &Graph)
+        -> Result<Vec<Vec<Value>>, Refusal>;
 }
 
 /// No procedures but the language's own.
@@ -47,8 +86,12 @@ impl Procedures for NoProcedures {
         &[]
     }
 
-    fn call(&self, _: &str, _: &[Value], _: &Graph) -> Result<Vec<Vec<Value>>, String> {
-        Err("There is no such procedure.".to_owned())
+    fn call(&self, _: &str, _: &[Value], _: &Graph) -> Result<Vec<Vec<Value>>, Refusal> {
+        Err(Refusal {
+            value: None,
+            message: "There is no such procedure.".to_owned(),
+            replacement: None,
+        })
     }
 }
 
