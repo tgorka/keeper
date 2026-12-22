@@ -258,7 +258,8 @@ ORDER BY score DESC
 
 `search.words`, `search.meaning` and `search.best` take the words and, if you like, how many at most
 (50 unless you say, 500 at the most). They yield `node`, `score` from 0 to 1, and `passage`, the text
-that matched. Where there is no index, or no model for `search.meaning`, they say so.
+that matched. Where there is no index they say so. Where there is no model `search.meaning` says so,
+and `search.best` goes by words.
 
 ### What it does not do
 
