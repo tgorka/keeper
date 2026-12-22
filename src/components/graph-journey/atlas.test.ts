@@ -29,6 +29,7 @@ import {
 } from "../../../dev/river-fixture";
 import {
   ALL_DRIVES,
+  type AskedWhere,
   Atlas,
   type AtlasAsk,
   driveKey,
@@ -633,7 +634,7 @@ describe("a query of several drives", () => {
     ...at("MATCH", "This takes too long: the query was stopped after 5 seconds."),
   };
   /** The three drives, each answering a query with this problem, or with one row. */
-  const answering = (problems: Record<string, GraphCypherProblemVm | null>) => {
+  const answering = (problems: Record<string, GraphCypherProblemVm | "fails" | null>) => {
     const call = async (operation: string, input: unknown) => {
       if (operation !== "graph.cypher") {
         return operation === "graph.river"
@@ -642,6 +643,7 @@ describe("a query of several drives", () => {
       }
       const { domain } = (input as Cypher).target;
       const problem = problems[domain] ?? null;
+      if (problem === "fails") throw new Error("the replica is locked");
       const cell = { kind: "text" as const, text: domain, value: domain, nodes: [], relations: [] };
       return {
         ok: true,
@@ -656,15 +658,9 @@ describe("a query of several drives", () => {
     };
     return new Atlas({ call } as unknown as Pick<CoreClient, "call">, RIVER_DRIVES);
   };
-  const ask = (atlas: Atlas) =>
-    atlas.cypherAll({
-      query: QUERY,
-      drives: null,
-      hidden: [],
-      under: null,
-      limit: 200,
-      limitUnder: 1000,
-    });
+  const EVERYWHERE: AskedWhere = { drives: null, hidden: [], under: null };
+  const ask = (atlas: Atlas, where = EVERYWHERE) =>
+    atlas.cypherAll({ query: QUERY, ...where, limit: 200, limitUnder: 1000 });
   const [TG, NEURA, HOME] = [RIVER_DOMAIN, TEAM_DOMAIN, HOME_DOMAIN].map(({ domain }) => domain);
 
   it("shows the rows of the drives that have the name, and says which have not", async () => {
@@ -673,11 +669,30 @@ describe("a query of several drives", () => {
     expect(answer.problem).toBeNull();
     expect(answer.parts.map(({ drive }) => drive.domain)).toEqual([NEURA]);
     expect(answer.apart).toEqual([
-      { domain: TG, lacks: "Berth", why: noKind.message },
-      { domain: HOME, lacks: "Berth", why: noKind.message },
+      { domain: TG, lacks: "Berth", why: noKind.message, again: false },
+      { domain: HOME, lacks: "Berth", why: noKind.message, again: false },
     ]);
     // Written, it is no mistake either.
-    expect(await atlas.checkCypher(QUERY, [])).toBeNull();
+    expect(await atlas.checkCypher(QUERY, EVERYWHERE)).toBeNull();
+    // It is one where only drives that have it not are asked.
+    const there = { ...EVERYWHERE, drives: [driveKey(RIVER_DOMAIN), driveKey(HOME_DOMAIN)] };
+    expect(await atlas.checkCypher(QUERY, there)).toEqual(noKind);
+    expect((await ask(atlas, there)).problem).toEqual(noKind);
+  });
+
+  it("is no mistake while a drive that may have the name was not heard", async () => {
+    const atlas = answering({ [TG]: noKind, [NEURA]: "fails", [HOME]: noKind });
+    const { problem, parts, apart, failed } = await ask(atlas);
+    expect([problem, parts, failed]).toEqual([null, [], [NEURA]]);
+    expect(apart.map(({ domain, lacks }) => [domain, lacks])).toEqual([
+      [TG, "Berth"],
+      [HOME, "Berth"],
+    ]);
+    expect(await atlas.checkCypher(QUERY, EVERYWHERE)).toBeNull();
+    // What is no name of a drive's is wrong wherever it is run.
+    const goes = { ...at("name", "The query goes on."), unfinished: true };
+    const written = answering({ [TG]: goes, [NEURA]: "fails", [HOME]: goes });
+    expect((await ask(written)).problem).toEqual(goes);
   });
 
   it("says any other trouble of a drive as the drive says it", async () => {
@@ -685,8 +700,8 @@ describe("a query of several drives", () => {
     const { apart, parts } = await ask(answering({ [NEURA]: slow, [HOME]: twice }));
     expect(parts).toHaveLength(1);
     expect(apart).toEqual([
-      { domain: NEURA, lacks: null, why: slow.message },
-      { domain: HOME, lacks: null, why: twice.message },
+      { domain: NEURA, lacks: null, why: slow.message, again: true },
+      { domain: HOME, lacks: null, why: twice.message, again: false },
     ]);
   });
 
@@ -696,7 +711,7 @@ describe("a query of several drives", () => {
       const atlas = answering({ [TG]: three[0], [NEURA]: three[1], [HOME]: three[2] });
       const { problem, parts, apart } = await ask(atlas);
       expect([parts, apart]).toEqual([[], []]);
-      expect(await atlas.checkCypher(QUERY, [])).toEqual(problem);
+      expect(await atlas.checkCypher(QUERY, EVERYWHERE)).toEqual(problem);
       return problem;
     };
     expect(await told(noKind, noKind, noKind)).toEqual(noKind);

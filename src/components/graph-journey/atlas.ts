@@ -252,16 +252,18 @@ export interface CypherApart {
   lacks: string | null;
   /** Why, as the drive says it. */
   why: string;
+  /** It may answer when it is asked again: it was stopped, or busy. */
+  again: boolean;
 }
 
 export interface CypherAnswer extends AskedOf {
   /** The drives that ran the query, in the map's order. */
   parts: CypherPart[];
-  /** Those that could not, when another could. */
+  /** Those that could not, unless that is the mistake in the query ({@link problem}). */
   apart: CypherApart[];
   /** Whether a node of `drive`'s rows is under the collection asked under, when there is one. */
   isUnder(drive: DomainVm, node: GraphPlacedNodeVm): boolean;
-  /** What is wrong with the query, when no drive could run it. */
+  /** What is wrong with the query, when every drive says that something is. */
   problem: GraphCypherProblemVm | null;
 }
 
@@ -1687,6 +1689,11 @@ export class Atlas {
     );
     const said = answers.filter((one) => one !== null);
     const ran = said.filter(({ output }) => output.problem == null);
+    const problem = oneProblem(
+      ask.query,
+      said.map(({ output }) => output),
+      failed.size + away.size === 0,
+    );
     return {
       parts: ran.map(({ drive, output }) => ({
         drive,
@@ -1695,37 +1702,37 @@ export class Atlas {
         truncated: output.truncated,
         elapsedMs: output.elapsed_ms,
       })),
-      apart: said.flatMap(({ drive, output: { problem } }) =>
-        problem == null || ran.length === 0
+      apart:
+        problem !== null
           ? []
-          : [{ domain: drive.domain, lacks: lacked(ask.query, problem), why: problem.message }],
-      ),
+          : said.flatMap(({ drive, output }) =>
+              output.problem == null ? [] : [apart(ask.query, drive, output.problem)],
+            ),
       isUnder: (drive, node) =>
         !narrowed ||
         scope.places.some(
           (one) => one.drive === drive && node.path.some(({ id }) => id === one.collection),
         ),
-      problem: oneProblem(
-        ask.query,
-        said.map(({ output }) => output),
-      ),
+      problem,
       failed: [...failed],
       away: [...away],
       underGone: under === null,
     };
   }
 
-  /** What is wrong with `query`, not running it; `null` when some asked drive could run it. */
-  async checkCypher(
-    query: string,
-    hidden: readonly string[],
-  ): Promise<GraphCypherProblemVm | null> {
+  /** What is wrong with `query`, not running it, by the rule {@link cypherAll} has. */
+  async checkCypher(query: string, where: AskedWhere): Promise<GraphCypherProblemVm | null> {
+    const scope = (await this.scope(where, false)) ?? this.whole(where);
+    const asked = this.drives.filter((drive) => scope.places.some((one) => one.drive === drive));
+    const here = asked.filter((drive) => !this.absent.has(driveKey(drive)));
+    const failed = new Set(scope.failed.keys());
     const answers = await each(
-      this.readable(hidden).map((drive) => ({ drive })),
-      new Set(),
+      here.map((drive) => ({ drive })),
+      failed,
       ({ drive }) => this.cypher(drive, { query, check: true }),
     );
-    return oneProblem(query, answers);
+    const all = failed.size + scope.away.length === 0 && here.length === asked.length;
+    return oneProblem(query, answers, all);
   }
 
   /** The hit a node of a query's answer is. */
@@ -1800,14 +1807,26 @@ function lacked(query: string, { message, start, end }: GraphCypherProblemVm): s
   return query.slice(start, end).replace(/^`|`$/g, "") || null;
 }
 
+/** Why `drive` did not run a query. */
+function apart(query: string, drive: DomainVm, problem: GraphCypherProblemVm): CypherApart {
+  return {
+    domain: drive.domain,
+    lacks: lacked(query, problem),
+    why: problem.message,
+    again: /\bwas stopped\b|\btry again\b/i.test(problem.message),
+  };
+}
+
 /**
  * What is wrong with `query` as several drives answered it: nothing when one can run it, for a name
- * another has not is no mistake. Else what a drive that has every name says, or the one that read
- * furthest, and of those one that knows what was meant.
+ * another has not is no mistake; nor while a drive that may have the name was not heard (`all`).
+ * Else what a drive that has every name says, or the one that read furthest, and of those one that
+ * knows what was meant.
  */
 function oneProblem(
   query: string,
   answers: readonly Pick<GraphCypherOutput, "problem">[],
+  all: boolean,
 ): GraphCypherProblemVm | null {
   const problems = answers.map(({ problem }) => problem ?? null);
   if (problems.includes(null)) return null;
@@ -1816,12 +1835,13 @@ function oneProblem(
     one.start,
     one.replacement == null ? 0 : 1,
   ];
-  return problems.reduce((best, one) => {
+  const told = problems.reduce((best, one) => {
     if (best === null || one === null) return best ?? one;
     const [a, b] = [rank(best), rank(one)];
     const at = a.findIndex((value, i) => value !== b[i]);
     return at >= 0 && b[at] > a[at] ? one : best;
   }, null);
+  return told !== null && !all && lacked(query, told) !== null ? null : told;
 }
 
 const NOTHING: AtlasAnswer = { hits: [], count: 0, next: null, failed: [] };

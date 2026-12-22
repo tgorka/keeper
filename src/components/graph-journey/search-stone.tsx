@@ -202,6 +202,7 @@ export function SearchStone(props: SearchStoneProps) {
         aria-labelledby={heading}
         aria-busy={waiting}
         data-search-answer=""
+        data-titled={!cypher ? undefined : question.sentence === null ? "code" : "sentence"}
         tabIndex={-1}
       >
         <div className="journey-face-summary">
@@ -244,13 +245,7 @@ export function SearchStone(props: SearchStoneProps) {
               </Suspense>
             )}
           </div>
-          <h3
-            id={heading}
-            className="journey-found-title"
-            data-said={cypher && question.sentence !== null ? "" : undefined}
-            data-code={cypher && question.sentence === null ? "" : undefined}
-            title={answerTitle(answer)}
-          >
+          <h3 id={heading} className="journey-found-title" title={answerTitle(answer)}>
             {answerTitle(answer)}
           </h3>
           {filters.length > 0 && (
@@ -423,11 +418,13 @@ function toldApart(apart: readonly CypherApart[]): string[] {
   );
   return [
     ...(lacking.length === 0 ? [] : [`${lacking.join(", ")}.`]),
-    ...apart.flatMap(({ domain, lacks, why }) =>
-      lacks !== null ? [] : quoted(why.includes(domain) ? why : `${domain}: ${why}`),
-    ),
+    ...apart.flatMap((one) => (one.lacks !== null || one.again ? [] : saidBy(one))),
   ];
 }
+
+/** What a drive says of itself, with its name. */
+const saidBy = ({ domain, why }: CypherApart): string =>
+  quoted(why.includes(domain) ? why : `${domain}: ${why}`);
 
 /** Where a question goes that is under no folder. */
 const wholeOf = ({ drives }: SearchQuestion): string =>
@@ -466,12 +463,15 @@ function Notes({
         ]
       : []),
   ];
-  const failure = error ?? partial;
+  // What may be answered when it is asked again.
+  const failures = [error ?? partial, ...apart.filter(({ again }) => again).map(saidBy)].filter(
+    (one) => one !== null,
+  );
   return (
     <>
-      {failure !== null && (
+      {failures.length > 0 && (
         <div className="journey-face-notice" role="alert">
-          <span>{failure}</span>
+          <span>{failures.join(" ")}</span>
           <button type="button" className="journey-face-clear" onClick={onRetry}>
             Retry
           </button>

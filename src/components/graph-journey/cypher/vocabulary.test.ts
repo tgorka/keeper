@@ -90,9 +90,7 @@ describe("one vocabulary", () => {
       ["pages", 1],
     ]);
     expect(a.read).toHaveBeenCalledTimes(1);
-    expect(a.read).toHaveBeenCalledWith(
-      "CALL db.propertyKeys() YIELD propertyKey RETURN propertyKey",
-    );
+    expect(a.read).toHaveBeenCalledWith("MATCH (n) UNWIND keys(n) AS key RETURN DISTINCT key");
     expect(b.read).not.toHaveBeenCalled();
   });
 
@@ -132,6 +130,27 @@ describe("one vocabulary", () => {
     ]);
     expect(all.kinds.map(({ name, count }) => [name, count])).toEqual([["Berth", 3]]);
     expect(all.properties).toHaveLength(1);
+  });
+
+  it("keeps two names apart that one drive tells apart by their case alone", async () => {
+    const cased = [named("`my:Status`", 2), named("`my:status`", 3)];
+    const all = await oneVocabulary([
+      drive({ kinds: cased }),
+      drive({ kinds: [named("status", 4)] }, ["my:status"]),
+    ]);
+    expect(all.kinds.map(({ name, count }) => [name, count])).toEqual([
+      ["`my:status`", 7],
+      ["`my:Status`", 2],
+    ]);
+  });
+
+  it("asks what a name with a colon of its own is, as any other that may be short", async () => {
+    const other = drive({ kinds: [named("`a:b:c`"), named("`x:b:c`")] });
+    const whole = await oneVocabulary([drive({ kinds: [named("`b:c`")] }, ["a:b:c"]), other]);
+    expect(whole.kinds.map(({ name }) => name)).toEqual(["`a:b:c`", "`x:b:c`"]);
+    // Its drive has it so, beside one that ends so.
+    const itself = drive({ kinds: [named("`b:c`")] }, ["b:c", "a:b:c"]);
+    expect((await oneVocabulary([itself, other])).kinds).toHaveLength(3);
   });
 
   it("keeps a node's `type` short though a relation's key that ends so is whole", async () => {

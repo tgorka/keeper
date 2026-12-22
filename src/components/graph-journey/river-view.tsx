@@ -154,8 +154,6 @@ const FILTER_FIELD = "[data-filter-field]";
 /** The first result on the search stone, and the stone itself when it lists none. */
 const FIRST_FOUND = `[data-index="0"] [data-row-of="${SEARCH_STONE}"]`;
 const FOUND_STONE = "[data-search-answer]";
-/** What scrolls on it: a list, or a table. */
-const FOUND_SCROLLER = ".journey-face-scroller, [data-answer-table]";
 
 function Landscape({ id }: { id: LandscapeId }) {
   const sources = artSources(LANDSCAPES[id].art);
@@ -1026,10 +1024,13 @@ const onScenery = (target: EventTarget): boolean =>
     ".journey-search, .journey-stone, button, a, input, select, textarea, [role='link']",
   ) === null;
 
-/** The row `el` is on: the thing itself, in a list or a table, or the row whose arrow it is. */
+/**
+ * The row `el` is on: the thing itself, in a list or a table, or the row or the first thing of the
+ * cell whose button it is.
+ */
 const rowAt = (el: Element | null): HTMLElement | null =>
   el?.closest<HTMLElement>("[data-row]") ??
-  el?.closest(".journey-face-row")?.querySelector<HTMLElement>("[data-row]") ??
+  el?.closest(".journey-face-row, td")?.querySelector<HTMLElement>("[data-row]") ??
   null;
 
 /** The name of the Options menu. */
@@ -1202,7 +1203,7 @@ export default function RiverView({
   const cypher = search.question.how === "cypher";
   // For the query that is written, and for the questions offered before a word is.
   const asking = cypher || search.question.text.trim() === "";
-  const help = useCypherHelp(atlas, shown.hidden, search.unfolded && asking);
+  const help = useCypherHelp(atlas, shown.hidden, search.unfolded && asking, search.question);
   /** The result picked on the search stone: the map's own selection waits for the search to end. */
   const [pickedId, setPickedId] = useState<string | null>(null);
   const picked =
@@ -1301,17 +1302,19 @@ export default function RiverView({
     const answer = mapRef.current?.querySelector<HTMLElement>(FOUND_STONE) ?? null;
     if (answer === null) return false;
     const first = answer.querySelector<HTMLElement>(FIRST_FOUND);
-    const list = answer.querySelector<HTMLElement>(FOUND_SCROLLER);
-    if (first === null && top !== null) {
+    const list = answer.querySelector<HTMLElement>(".journey-face-scroller");
+    const table = answer.querySelector<HTMLElement>("[data-answer-table]");
+    if (table === null && first === null && top !== null) {
       // Scrolled away from it: the list goes back to its top first. A table may still be on its way:
       // the stone has the cursor until it is there.
       if (list === null) answer.focus({ preventScroll: true });
       setRevealFound(top);
       return true;
     }
-    if (list !== null) list.scrollTop = 0;
-    // A table of words and numbers has the cursor itself, to be scrolled.
-    (first ?? list ?? answer).focus({ preventScroll: true });
+    for (const one of [list, table]) if (one !== null) one.scrollTop = 0;
+    // A table's first row may have nothing to go to, and all of it: then it has the cursor itself.
+    const target = first ?? table?.querySelector<HTMLElement>("[data-row]") ?? table ?? answer;
+    target.focus({ preventScroll: true });
     return true;
   };
 
@@ -1353,7 +1356,9 @@ export default function RiverView({
   // biome-ignore lint/correctness/useExhaustiveDependencies: each of them may have unmounted what had focus.
   useEffect(lost, [found?.question, search.unfolded]);
   useEffect(() => {
-    if (held.current?.closest("[data-index]") === null) lost();
+    // A row that a reading took away is told below, with the one that takes its place.
+    const { current } = held;
+    if (current?.closest("[data-index]") === null && rowAt(current) === null) lost();
   });
 
   // A tick can take the result that has focus out of the answer: the next one has it then, else the

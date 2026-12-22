@@ -1,7 +1,8 @@
 /**
  * A query's answer to paste somewhere else (EXPERIENCE.md › The search stone): a Markdown table with
- * keeper's links, CSV for a spreadsheet, JSON for a program. Whole: what the stone cuts short is
- * copied as the drive gave it.
+ * keeper's links, CSV for a spreadsheet, JSON for a program. What the stone cuts short of a text or
+ * a number is copied as the drive gave it. A drive's text is only text there too: no mark of
+ * Markdown, no formula of a spreadsheet.
  */
 import { columnsOf, relationWords, shownOf, type Thing } from "./answer-cells";
 import type { AnswerCell, AnswerPart } from "./use-search";
@@ -12,13 +13,11 @@ export type CopyAs = "markdown" | "csv" | "json";
 const DRIVE = "drive";
 
 const escaped = (text: string): string =>
-  text.replace(/[\\|]/g, "\\$&").replace(/\s*[\r\n]+\s*/g, " ");
+  text.replace(/[\\|`*_<>~[\]]/g, "\\$&").replace(/\s*[\r\n]+\s*/g, " ");
 
-/** `[Harbor walk](keeper://…)`, its brackets no part of the link's. */
-const linked = ({ title, node, hit }: Thing): string => {
-  const words = escaped(title).replace(/[[\]]/g, "\\$&");
-  return hit === null ? `#${words}` : `[${words}](${node.link})`;
-};
+/** `[Harbor walk](keeper://…)`. */
+const linked = ({ title, node, hit }: Thing): string =>
+  hit === null ? `#${escaped(title)}` : `[${escaped(title)}](${node.link})`;
 
 function markdownCell(cell: AnswerCell): string {
   const shown = shownOf(cell);
@@ -43,8 +42,12 @@ function markdownCell(cell: AnswerCell): string {
   }
 }
 
-const csvCell = (text: string): string =>
-  /[",\r\n]|^\s|\s$/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+/** What a spreadsheet would run instead of show; a number below nothing, or a phone's, is no such. */
+const FORMULA = /^[=+\-@\t\r](?![\d\s().,/-]*$)/;
+const csvCell = (raw: string): string => {
+  const text = FORMULA.test(raw) && Number.isNaN(Number(raw)) ? `'${raw}` : raw;
+  return /[",\r\n]|^\s|\s$/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+};
 
 /** A node as a program reads it. */
 const jsonNode = ({ title, node }: Thing) => ({

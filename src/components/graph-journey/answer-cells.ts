@@ -94,6 +94,20 @@ export function shownOf(cell: AnswerCell): Shown {
   return { is: "words", text };
 }
 
+/** The things of a cell that are drawn as things, in order: a map's nodes are only in its words. */
+export function thingsIn(shown: Shown): readonly Thing[] {
+  switch (shown.is) {
+    case "thing":
+      return [shown.thing];
+    case "things":
+      return shown.things;
+    case "path":
+      return shown.steps.map(({ thing }) => thing);
+    default:
+      return [];
+  }
+}
+
 export interface ColumnShape {
   name: string;
   /** It holds numbers and nothing else: they stand at the right, in line. */

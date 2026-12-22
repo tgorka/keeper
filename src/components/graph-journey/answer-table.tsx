@@ -33,6 +33,7 @@ import {
   type Shown,
   shownOf,
   type Thing,
+  thingsIn,
   type Way,
 } from "./answer-cells";
 import { type CopyAs, copied } from "./answer-copy";
@@ -157,6 +158,7 @@ function ThingLink({ thing, at, open }: { thing: Thing; at: string; open?: boole
           type="button"
           tabIndex={-1}
           className="journey-answer-open"
+          data-at={at}
           aria-label={`Open ${title}`}
           title={`Open ${title}`}
           onClick={(event) => {
@@ -268,18 +270,17 @@ function PathTrail({ path, at }: { path: Path; at: string }) {
 }
 
 function CellIn({
-  cell,
+  shown,
   column,
   at,
   alone = false,
 }: {
-  cell: AnswerCell;
+  shown: Shown;
   column: ColumnShape;
   at: string;
   /** It has a line of the stone to itself. */
   alone?: boolean;
 }): ReactNode {
-  const shown = shownOf(cell);
   switch (shown.is) {
     case "nothing":
       return (
@@ -322,6 +323,10 @@ function CellIn({
 /** Everything in a cell that can be gone to. */
 const PLACES = "[data-row], [data-at$='.rest']";
 
+/** The thing `el` is, or the first of the cell whose `+4` it is, by its place in the table. */
+const placeAt = (el: Element | null): string | null =>
+  el?.closest<HTMLElement>("[data-at]")?.dataset.at?.replace(/rest$/, "0") ?? null;
+
 /** The cursor goes to `el`, scrolled into view as little as shows it whole. */
 function gone(el: HTMLElement) {
   el.focus({ preventScroll: true });
@@ -336,25 +341,44 @@ const headOf = (el: HTMLElement): number =>
     0,
   );
 
-/** The rows of every drive as one list, each with its drive's place in the answer. */
+/** A row of the answer. */
 interface Line {
-  part: number;
-  cells: readonly AnswerCell[];
+  /** The same row when the answer is read again: by what stands in it, where something does. */
+  key: string;
+  cells: readonly { kind: AnswerCell["kind"]; shown: Shown }[];
+  /** What can be gone to in it, by its cell and its place there. */
+  places: readonly { at: string; hit: SearchHit }[];
 }
-const acting = ({ cells }: Line): boolean =>
-  cells.some(({ hits }) => hits.some((hit) => hit !== null));
+
+/** Every drive's rows as lines, one drive after another. */
+function linesOf(parts: readonly AnswerPart[]): Line[][] {
+  let index = -1;
+  return parts.map(({ rows }) => {
+    const twins = new Map<string, number>();
+    return rows.map((row) => {
+      index += 1;
+      const cells = row.map((cell) => ({ kind: cell.kind, shown: shownOf(cell) }));
+      const places = cells.flatMap(({ shown }, column) =>
+        thingsIn(shown).flatMap(({ hit }, n) =>
+          hit === null ? [] : [{ at: `${column}.${n}`, hit }],
+        ),
+      );
+      const said = places.map(({ at, hit }) => `${at} ${hit.id}`).join("\n");
+      const twin = twins.get(said) ?? 0;
+      twins.set(said, twin + 1);
+      return { key: said === "" ? `${index}` : `${twin} ${said}`, cells, places };
+    });
+  });
+}
 
 export default function AnswerTable(props: AnswerTableProps) {
   const { parts, tools, picked, fresh, canOpen, onPick, onOpen, onMenu, onLeaveTop } = props;
   const { reveal, onRevealed } = props;
   const region = useRef<HTMLElement>(null);
   const columns = useMemo(() => columnsOf(parts), [parts]);
-  const lines = useMemo(
-    () => parts.flatMap(({ rows }, part) => rows.map((cells): Line => ({ part, cells }))),
-    [parts],
-  );
+  const drives = useMemo(() => linesOf(parts), [parts]);
+  const lines = useMemo(() => drives.flat(), [drives]);
   const sheet = lines.length === 1;
-  const goes = lines.some(acting);
   const [drawn, setDrawn] = useState(AHEAD);
   const [seen, setSeen] = useState({
     from: 1,
@@ -368,16 +392,26 @@ export default function AnswerTable(props: AnswerTableProps) {
   const [last, setLast] = useState<string | null>(null);
   const [wanted, setWanted] = useState<{ line: number; column: number } | null>(null);
 
-  // The first thing there is has the table's place in the Tab order, until another was gone to.
+  // The first thing there is has the table's place in the Tab order, until another was gone to. The
+  // rows themselves have it where that is not drawn, and where there is nothing to go to at all.
   const first = useMemo(() => {
-    const line = lines.findIndex(acting);
-    const cell = lines[line]?.cells.findIndex(({ hits }) => hits.some((hit) => hit !== null));
-    const thing = lines[line]?.cells[cell ?? 0]?.hits.findIndex((hit) => hit !== null);
-    return line < 0 ? null : `${line}.${cell}.${thing}`;
+    const line = lines.findIndex(({ places }) => places.length > 0);
+    return line < 0 ? null : `${line}.${lines[line].places[0].at}`;
   }, [lines]);
-  const [line, cell, thing] = (last ?? "").split(".").map(Number);
-  const held = lines[line]?.cells[cell]?.hits[thing];
-  const tab = held == null ? first : last;
+  const tab = last ?? first;
+  const [bare, setBare] = useState(first === null);
+  useLayoutEffect(() => {
+    const el = region.current;
+    if (el === null) return;
+    // What has the cursor may be in another row since the answer was read again, and what had it may
+    // have been folded away.
+    const at = el.contains(document.activeElement) ? placeAt(document.activeElement) : null;
+    const there = (one: string | null) =>
+      one !== null && el.querySelector(`[data-row][data-at="${one}"]`) !== null;
+    if (at !== null && there(at)) setLast(at);
+    else if (last !== null && !there(last)) setLast(null);
+    setBare(!there(at) && !there(tab));
+  });
 
   // ── What is in view ──
   const look = useCallback(() => {
@@ -441,7 +475,7 @@ export default function AnswerTable(props: AnswerTableProps) {
   }, [look]);
 
   // ── Where the cursor goes ──
-  /** Go to `id` in a line, or to what is nearest to a column of it; whether there is anything. */
+  /** Go to `id` in a line, or to what is nearest to a column of it; whether there is anything drawn. */
   const focusIn = useCallback(
     (line: number, column: number, id?: string): boolean => {
       const row = sheet
@@ -459,26 +493,28 @@ export default function AnswerTable(props: AnswerTableProps) {
     [sheet],
   );
   useEffect(() => {
-    if (wanted !== null && focusIn(wanted.line, wanted.column)) setWanted(null);
-  });
+    if (wanted === null || wanted.line >= drawn) return;
+    focusIn(wanted.line, wanted.column);
+    setWanted(null);
+  }, [wanted, drawn, focusIn]);
   useEffect(() => {
     if (reveal === null) return;
-    const at = lines.findIndex(({ cells }) =>
-      cells.some(({ hits }) => hits.some((hit) => hit?.id === reveal)),
-    );
-    if (at >= drawn) setDrawn(at + AHEAD);
-    else {
-      if (at >= 0) focusIn(at, 0, reveal);
-      onRevealed();
+    const at = lines.findIndex(({ places }) => places.some(({ hit }) => hit.id === reveal));
+    if (at >= drawn) {
+      setDrawn(at + AHEAD);
+      return;
     }
+    // It may stand in no cell as a thing: then the rows have the cursor.
+    if (at < 0 || !focusIn(at, 0, reveal)) region.current?.focus({ preventScroll: true });
+    onRevealed();
   }, [reveal, lines, drawn, focusIn, onRevealed]);
-  // The stone had the cursor while this was loading, and there is nothing in it to go to.
+  // The stone had the cursor while this was loading.
   useEffect(() => {
     const el = region.current;
-    if (el !== null && !goes && el.closest("[data-search-answer]") === document.activeElement) {
-      el.focus({ preventScroll: true });
+    if (el !== null && el.closest("[data-search-answer]") === document.activeElement) {
+      (el.querySelector<HTMLElement>("[data-row]") ?? el).focus({ preventScroll: true });
     }
-  }, [goes]);
+  }, []);
 
   const go = (line: number, column: number) => {
     if (line === 0 && region.current !== null) region.current.scrollTop = 0;
@@ -491,15 +527,21 @@ export default function AnswerTable(props: AnswerTableProps) {
     const target = event.target as HTMLElement;
     const at = target.closest<HTMLElement>("[data-at]")?.dataset.at;
     if (at === undefined) {
-      // The arrows scroll what holds only words and numbers, and never walk the map.
+      // The arrows scroll what holds only words and numbers, and never walk the map. Where there is
+      // something to go to, down goes to the first.
       if (!/^(Arrow|Page|Home|End)/.test(event.key)) return;
       event.stopPropagation();
       if (event.key === "ArrowUp" && el.scrollTop < 1) {
         event.preventDefault();
         onLeaveTop();
+      } else if (event.key === "ArrowDown" && first !== null) {
+        event.preventDefault();
+        const [line, column] = first.split(".").map(Number);
+        go(line, column);
       }
       return;
     }
+    const acting = ({ places }: Line) => places.length > 0;
     const [line, column] = at.split(".").map(Number);
     /** The next line with something in it, `by` lines further or the nearest there is before that. */
     const next = (by: number): number | null => {
@@ -517,7 +559,7 @@ export default function AnswerTable(props: AnswerTableProps) {
     );
     const beside = (by: number) => {
       const places = [...el.querySelectorAll<HTMLElement>(PLACES)];
-      const to = places[places.indexOf(target.closest<HTMLElement>("[data-at]") ?? target) + by];
+      const to = places[places.findIndex((one) => one.dataset.at === at) + by];
       // A path alone goes down the stone: up and down are its own.
       if (to !== undefined && (sheet || to.dataset.at?.startsWith(`${line}.`))) {
         gone(to);
@@ -570,11 +612,10 @@ export default function AnswerTable(props: AnswerTableProps) {
     [tools, picked, fresh, canOpen, onPick, onOpen, onMenu, tab],
   );
   /** A right click beside a row's things is on the row: on its first. */
-  const rowMenu = (cells: readonly AnswerCell[]) => (event: MouseEvent<HTMLElement>) => {
-    const hit = cells.flatMap(({ hits }) => hits).find((one) => one !== null);
-    if (hit == null) return;
+  const rowMenu = (first: SearchHit | undefined) => (event: MouseEvent<HTMLElement>) => {
+    if (first === undefined) return;
     event.stopPropagation();
-    onMenu(event, hit);
+    onMenu(event, first);
   };
   const wide = columns.filter(({ numbers }) => !numbers).length;
   const elapsed = Math.max(0, ...parts.map(({ elapsedMs }) => elapsedMs));
@@ -591,23 +632,28 @@ export default function AnswerTable(props: AnswerTableProps) {
         data-more={seen.more}
         data-down={seen.down ? "" : undefined}
         aria-label="Rows"
-        // What scrolls and holds nothing to go to is reached by keyboard itself.
-        tabIndex={goes ? undefined : 0}
+        tabIndex={bare ? 0 : -1}
         onScroll={look}
         onKeyDown={onKeyDown}
         onFocus={(event) => {
-          const { at } = event.target.dataset;
-          if (at !== undefined && !at.endsWith(".rest")) setLast(at);
+          const at = placeAt(event.target);
+          if (at !== null) setLast(at);
         }}
       >
         {sheet ? (
           <table className="journey-answer-sheet">
             <tbody>
               {columns.map((column, n) => (
-                <tr key={column.name} data-index={n} onContextMenu={rowMenu([lines[0].cells[n]])}>
+                <tr
+                  key={column.name}
+                  data-index={n}
+                  onContextMenu={rowMenu(
+                    lines[0].places.find(({ at }) => at.startsWith(`${n}.`))?.hit,
+                  )}
+                >
                   <th scope="row">{column.name}</th>
                   <td data-kind={lines[0].cells[n].kind}>
-                    <CellIn cell={lines[0].cells[n]} column={column} at={`0.${n}`} alone />
+                    <CellIn shown={lines[0].cells[n].shown} column={column} at={`0.${n}`} alone />
                   </td>
                 </tr>
               ))}
@@ -638,7 +684,7 @@ export default function AnswerTable(props: AnswerTableProps) {
                   ))}
                 </tr>
               </thead>
-              {parts.map(({ drive, rows }) => (
+              {parts.map(({ drive, rows }, part) => (
                 <tbody key={`${drive.server} ${drive.domain}`}>
                   {parts.length > 1 && at + 1 < drawn && (
                     <tr className="journey-answer-drive">
@@ -652,12 +698,17 @@ export default function AnswerTable(props: AnswerTableProps) {
                       </th>
                     </tr>
                   )}
-                  {rows.map((cells) => {
+                  {drives[part].map((line) => {
                     at += 1;
                     const index = at;
                     if (index >= drawn) return null;
+                    const { cells } = line;
                     return (
-                      <tr key={index} data-index={index} onContextMenu={rowMenu(cells)}>
+                      <tr
+                        key={line.key}
+                        data-index={index}
+                        onContextMenu={rowMenu(line.places[0]?.hit)}
+                      >
                         {columns.map((column, n) => (
                           <td
                             key={column.name}
@@ -665,7 +716,7 @@ export default function AnswerTable(props: AnswerTableProps) {
                             data-numbers={column.numbers ? "" : undefined}
                           >
                             {cells[n] !== undefined && (
-                              <CellIn cell={cells[n]} column={column} at={`${index}.${n}`} />
+                              <CellIn shown={cells[n].shown} column={column} at={`${index}.${n}`} />
                             )}
                           </td>
                         ))}

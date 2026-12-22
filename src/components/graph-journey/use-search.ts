@@ -106,7 +106,7 @@ export interface SearchAnswer {
   partial: string | null;
   /** The drives asked that are not on this device yet; they are asked when they come. */
   away: readonly string[];
-  /** None of the drives asked is here: nothing was searched. */
+  /** None of the drives asked is here, or none could run the query: nothing was searched. */
   nowhere: boolean;
   /** Another page can be read. */
   more: boolean;
@@ -274,7 +274,7 @@ async function askCypher(atlas: Atlas, { question, hidden }: Asked): Promise<Ans
     failed,
     drives: kept.map(({ drive }) => drive.domain),
     away,
-    nowhere: away.length > 0 && parts.length === 0 && problem === null,
+    nowhere: parts.length === 0 && problem === null,
     index: null,
     underGone,
     rows: rows.length,
@@ -703,8 +703,16 @@ const NO_WORDS: CypherVocabulary = {
   functions: [],
 };
 
+/** Where a query is asked, as the bar's question says. */
+type Where = Pick<SearchQuestion, "drives" | "under">;
+
 /** What helps to write a query over the drives on the map, read while `active`. */
-export function useCypherHelp(atlas: Atlas | null, hidden: readonly string[], active: boolean) {
+export function useCypherHelp(
+  atlas: Atlas | null,
+  hidden: readonly string[],
+  active: boolean,
+  { drives, under }: Where = NO_QUESTION,
+) {
   const [vocabulary, setVocabulary] = useState<CypherVocabulary | null>(null);
   const [questions, setQuestions] = useState<readonly Question[] | null>(null);
   useEffect(() => {
@@ -741,8 +749,9 @@ export function useCypherHelp(atlas: Atlas | null, hidden: readonly string[], ac
     };
   }, [atlas, hidden, active]);
   const check = useCallback(
-    async (query: string) => (atlas === null ? null : atlas.checkCypher(query, hidden)),
-    [atlas, hidden],
+    async (query: string) =>
+      atlas === null ? null : atlas.checkCypher(query, { hidden, drives, under }),
+    [atlas, hidden, drives, under],
   );
   /** Names that say `text`; with `collection`, of folders alone or of files alone. */
   const titles = useCallback(

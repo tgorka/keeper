@@ -88,7 +88,8 @@ export function announced(answer: SearchAnswer | null): string {
   if (answer === null) return "";
   if (answer.status === "failed") return answer.error ?? "";
   if (answer.problem !== null) return quoted(answer.problem.message);
-  if (answer.nowhere) return awaited(answer.away);
+  // Else the stone's own sentences say it.
+  if (answer.nowhere) return answer.away.length === 0 ? "" : awaited(answer.away);
   if (answer.count === 0) return nothingFound(answer);
   if (answer.question.how === "cypher") return plural(answer.count, "row", "rows");
   return `${answer.count.toLocaleString("en")} found ${whereFound(answer.drives)}`;

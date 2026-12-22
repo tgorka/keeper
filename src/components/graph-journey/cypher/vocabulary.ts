@@ -6,7 +6,8 @@
  * backticks, where two do (`` `okf:status` `` beside `` `my:status` ``): there the short one is a
  * mistake. Between the drives a name is offered once, as all that have it read it: whole when any
  * writes it whole. Which name a short one is only its own drive can say, so it is asked, and only
- * when two drives write a name differently.
+ * when two drives write a name differently. Names that a drive tells apart by their letters' case
+ * alone stay apart.
  */
 import type { GraphVocabularyOutput } from "@/lib/core/gen/operations";
 import type { CypherVocabulary } from "./contract";
@@ -46,14 +47,15 @@ function spelled(
   );
   return Promise.all(
     written.map(async (own, at) => {
-      const short = own.filter((name) => !isWhole(name) && shared.has(fold(plainName(name))));
+      const short = own.filter((name) => shared.has(fold(plainName(name))));
       if (short.length === 0) return asIs;
       const all = await drives[at].read(query);
       const whole = new Map<string, string>();
       for (const name of short) {
-        const said = fold(plainName(name));
-        const meant = all.filter((one) => fold(end(one)) === said);
-        // A name with no namespace is itself, and two that end so were written whole.
+        const said = plainName(name);
+        // It is itself where the drive has it so, and two that end so were written whole.
+        if (all.includes(said)) continue;
+        const meant = all.filter((one) => fold(end(one)) === fold(said));
         if (meant.length === 1 && meant[0] !== end(meant[0])) whole.set(name, ticked(meant[0]));
       }
       return (name) => whole.get(name) ?? name;
@@ -81,7 +83,21 @@ function added<T extends { count: number }>(
 /** The most frequent values kept of a property, as `graph.vocabulary` answers them. */
 const MOST_SAMPLES = 12;
 
-const nameOf = (written: string): string => fold(plainName(written));
+/** What makes a name of `lists`, a drive's each, the same as another. */
+function sameness(lists: readonly (readonly string[])[]): Spell {
+  const cased = new Set<string>();
+  for (const own of lists) {
+    const held = new Map<string, string>();
+    for (const name of own.map(plainName)) {
+      if ((held.get(fold(name)) ?? name) !== name) cased.add(fold(name));
+      held.set(fold(name), name);
+    }
+  }
+  return (written) => {
+    const name = plainName(written);
+    return cased.has(fold(name)) ? name : fold(name);
+  };
+}
 /** `a`, then what `b` has more. */
 const union = (a: readonly string[], b: readonly string[], key: Spell): string[] => {
   const held = new Set(a.map(key));
@@ -90,7 +106,6 @@ const union = (a: readonly string[], b: readonly string[], key: Spell): string[]
 
 /** Every drive's names, each once, as all the drives that have it read it. */
 export async function oneVocabulary(drives: readonly DriveNames[]): Promise<CypherVocabulary> {
-  const keys = "CALL db.propertyKeys() YIELD propertyKey RETURN propertyKey";
   const [kinds, relations, ofNodes, ofRelations] = await Promise.all([
     spelled(
       drives,
@@ -102,16 +117,17 @@ export async function oneVocabulary(drives: readonly DriveNames[]): Promise<Cyph
       (names) => names.relations.map(({ name }) => name),
       "CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType",
     ),
-    // A relation has a `type` of its own and a node has not, so one short name can be two keys.
+    // A relation has a `type` of its own and a node has not, so one short name can be two keys, and
+    // `db.propertyKeys()` has both.
     spelled(
       drives,
       (names) => names.properties.flatMap((one) => (one.kinds.length > 0 ? one.key : [])),
-      keys,
+      "MATCH (n) UNWIND keys(n) AS key RETURN DISTINCT key",
     ),
     spelled(
       drives,
       (names) => names.properties.flatMap((one) => (one.kinds.length > 0 ? [] : one.key)),
-      keys,
+      "MATCH ()-[r]->() UNWIND keys(r) AS key RETURN DISTINCT key",
     ),
   ]);
   const all = drives.map(({ names }, at) => ({
@@ -131,27 +147,30 @@ export async function oneVocabulary(drives: readonly DriveNames[]): Promise<Cyph
       relations: one.relations.map(relations[at]),
     })),
   }));
+  const kind = sameness(all.map((one) => one.kinds.map(({ name }) => name)));
+  const relation = sameness(all.map((one) => one.relations.map(({ name }) => name)));
+  const key = sameness(all.map((one) => one.properties.map(({ key }) => key)));
   const functions = new Map(all.flatMap((one) => one.functions).map((one) => [one.name, one]));
   return {
     kinds: added(
       all.map((one) => one.kinds),
-      (one) => nameOf(one.name),
+      (one) => kind(one.name),
     ),
     relations: added(
       all.map((one) => one.relations),
-      (one) => nameOf(one.name),
+      (one) => relation(one.name),
     ),
     joins: added(
       all.map((one) => one.joins),
-      (one) => JSON.stringify([one.relation, one.from, one.to].map(nameOf)),
+      (one) => JSON.stringify([relation(one.relation), kind(one.from), kind(one.to)]),
     ),
     properties: added(
       all.map((one) => one.properties),
-      (one) => nameOf(one.key),
+      (one) => key(one.key),
       (a, b) => ({
         ...a,
-        kinds: union(a.kinds, b.kinds, nameOf),
-        relations: union(a.relations, b.relations, nameOf),
+        kinds: union(a.kinds, b.kinds, kind),
+        relations: union(a.relations, b.relations, relation),
         samples: union(a.samples, b.samples, (one) => one).slice(0, MOST_SAMPLES),
       }),
     ),

@@ -592,7 +592,7 @@
 }
 
 /* What a query asks, in a sentence, is read whole where two lines hold it. */
-.journey-found-title[data-said] {
+.journey-face[data-titled="sentence"] .journey-found-title {
   display: -webkit-box;
   font-size: clamp(19px, 4.6cqw, 30px);
   white-space: normal;
@@ -601,7 +601,7 @@
 }
 
 /* A query written by hand is called by its first line, drawn as what it is. */
-.journey-found-title[data-code] {
+.journey-face[data-titled="code"] .journey-found-title {
   font: 600 clamp(13.5px, 2.9cqw, 19px) / 1.9 var(--font-mono);
   letter-spacing: -0.01em;
 }
@@ -626,6 +626,7 @@
   flex: none;
   justify-content: flex-start;
   gap: 10px;
+  max-height: 76px;
   padding: 7px var(--face-side) 2px;
   font-size: clamp(11.5px, 2.1cqw, 13px);
 }

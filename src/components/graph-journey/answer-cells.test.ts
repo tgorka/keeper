@@ -172,10 +172,30 @@ describe("copying an answer", () => {
     expect(copied(one, "csv")).toBe(
       'file,sum,note\nWinter | costs [2026],1200,"say ""ahoy"", twice"\nwork,,"two\nlines"\n',
     );
-    expect(copied(two, "csv")).toContain("\nneuradrive,,2,=x\n");
+    expect(copied(two, "csv")).toContain("\nneuradrive,,2,'=x\n");
     // A column of the query's own keeps its name.
     const named = two.map((one) => ({ ...one, columns: ["drive", "sum", "note"] }));
     expect(copied(named, "csv").split("\n")[0]).toBe("drive (keeper),drive,sum,note");
+  });
+
+  it("keeps a drive's text text: no mark of Markdown, and no formula of a spreadsheet", () => {
+    const said = ["`a` *b* _c_ <d> ~e~", '=HYPERLINK("x")', "@a", "-1+2", "-E5"];
+    const plain = ["-5", "-1E-7", "+48 (22) 123-45", "-1,200.5", "a=b"];
+    const all = [
+      part(
+        ["said"],
+        [...said, ...plain].map((one) => [text(one)]),
+      ),
+    ];
+    expect(copied(all, "markdown")).toContain("| \\`a\\` \\*b\\* \\_c\\_ \\<d\\> \\~e\\~ |");
+    expect(copied(all, "csv").trimEnd().split("\n").slice(1)).toEqual([
+      said[0],
+      '"\'=HYPERLINK(""x"")"',
+      "'@a",
+      "'-1+2",
+      "'-E5",
+      ...["-5", "-1E-7", "+48 (22) 123-45", '"-1,200.5"', "a=b"],
+    ]);
   });
 
   it("writes JSON with every node, drawn or only counted, and every value as it is", () => {

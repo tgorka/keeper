@@ -449,6 +449,36 @@ describe("a name one drive has (E05-REQ-11)", () => {
     ).toBeInTheDocument();
   });
 
+  it("asks again a drive that was stopped or busy, and says why with its name", async () => {
+    const slow = "This takes too long: the query was stopped after 5 seconds.";
+    const answers: Answers = {
+      [TG]: { columns: ["n"], rows: [[text("a")], [text("b")]] },
+      [NEURA]: problem(slow),
+      [HOME]: problem("Other queries are still running. Try again in a moment."),
+    };
+    await opened(() => answers);
+    await asked();
+    await table();
+    expect(within(stone()).getByRole("alert")).toHaveTextContent(
+      `neuradrive: ${slow} makidrive: Other queries are still running. Try again in a moment.`,
+    );
+    answers[NEURA] = { columns: ["n"], rows: [[text("c")]] };
+    answers[HOME] = { columns: ["n"], rows: [] };
+    fireEvent.click(within(stone()).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(within(stone()).queryByRole("alert")).toBeNull());
+    expect(within(stone()).getByText("3 rows")).toBeInTheDocument();
+  });
+
+  it("is no mistake while the drive that may have it did not answer", async () => {
+    const lacks = problem("No kind is called `Berth` here: there is only Resource.");
+    await opened(() => ({ [TG]: lacks, [NEURA]: new Error("locked"), [HOME]: lacks }));
+    await asked("MATCH (b:Berth) RETURN b");
+    expect(within(stone()).getByText("tgdrive and makidrive have no “Berth”.")).toBeInTheDocument();
+    expect(within(stone()).getByRole("alert")).toHaveTextContent("neuradrive");
+    expect(within(stone()).getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(within(stone()).queryByText(/matched nothing/)).toBeNull();
+  });
+
   it("is what the fixture's drives answer too: only neuradrive has a `sprint`", async () => {
     await opened();
     await asked("MATCH (file:Resource) WHERE file.sprint IS NOT NULL RETURN file, file.sprint");
@@ -595,6 +625,88 @@ describe("acting on a node in a cell (E05-REQ-17)", () => {
     // Each of them has a file of the folder in some cell; the empty one has none.
     await waitFor(() => expect(within(stone()).getByText("3 rows")).toBeInTheDocument());
     expect(within(stone()).getByRole("button", { name: "Only under Boat" })).toBeInTheDocument();
+  });
+
+  it("keeps the cursor on its thing when the answer is read again", async () => {
+    const files = ["Harbor review", "Winter costs", "Insurance"];
+    const row = (title: string) => [node(title), text("x")];
+    let titles = files;
+    const t = await opened(() => ({
+      [TG]: { columns: ["file", "x"], rows: titles.map(row) },
+    }));
+    await asked();
+    await table();
+    const read = async (next: string[]) => {
+      titles = next;
+      act(() => t.emit([]));
+      await waitFor(() => expect(lines(stone()).map(([title]) => title)).toEqual(next), {
+        timeout: 5000,
+      });
+    };
+    const tabs = () =>
+      [...stone().querySelectorAll<HTMLElement>("[data-answer-table], [data-answer-table] *")]
+        .filter((one) => one.tabIndex === 0)
+        .map((one) => one.dataset.at);
+    act(() => link("Winter costs").focus());
+    const held = document.activeElement;
+    // A row above it went: it is the same row still, one place higher.
+    await read(["Winter costs", "Insurance"]);
+    expect(document.activeElement).toBe(held);
+    expect(tabs()).toEqual(["0.0.0"]);
+    key("ArrowDown");
+    expect(link("Insurance")).toHaveFocus();
+    // Its own row went and was the last: the bar has it. Else the next row has.
+    await read(["Winter costs", "Harbor review"]);
+    expect(screen.getByRole("button", { name: /^Change the query/ })).toHaveFocus();
+    act(() => link("Winter costs").focus());
+    await read(["Harbor review", "Insurance"]);
+    await waitFor(() => expect(link("Harbor review")).toHaveFocus());
+    expect(tabs()).toEqual(["0.0.0"]);
+  });
+
+  it("gives Tab a place where a node is only in the words of a cell", async () => {
+    const said = cell({
+      kind: "map",
+      text: "{file: Harbor review}",
+      value: { file: placed("Harbor review").node.id },
+      nodes: [placed("Harbor review")],
+    });
+    await opened(() => ({
+      [TG]: { columns: ["one", "n"], rows: [1, 2].map((n) => [said, number(n)]) },
+    }));
+    await asked();
+    await table();
+    const rows = within(stone()).getByRole("region", { name: "Rows" });
+    expect(within(rows).queryAllByRole("link")).toEqual([]);
+    expect(rows).toHaveFocus();
+    expect(rows).toHaveAttribute("tabindex", "0");
+    key("ArrowUp");
+    expect(screen.getByRole("button", { name: /^Change the query/ })).toHaveFocus();
+  });
+
+  it("goes on from the +4 of a cell, and from the arrow of what is picked", async () => {
+    const files = ["Harbor review", "Winter costs", "Insurance", "Session records"].map(placed);
+    await opened(() => ({
+      [TG]: {
+        columns: ["files", "file"],
+        rows: [
+          [listOf(files), node("Winter costs")],
+          [listOf(files.slice(0, 1)), node("Insurance")],
+        ],
+      },
+    }));
+    await asked();
+    await table();
+    const more = within(stone()).getByRole("button", { name: "Show 1 more" });
+    act(() => more.focus());
+    key("ArrowRight");
+    expect((document.activeElement as HTMLElement).dataset.at).toBe("0.1.0");
+    key("ArrowLeft");
+    expect(more).toHaveFocus();
+    fireEvent.click(document.querySelector('[data-at="1.1.0"]') as Element);
+    act(() => within(stone()).getByRole("button", { name: "Open Insurance" }).focus());
+    key("ArrowLeft");
+    expect((document.activeElement as HTMLElement).dataset.at).toBe("1.0.0");
   });
 
   it("goes to the last of many rows, which was not drawn", async () => {
