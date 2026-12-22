@@ -12,6 +12,9 @@ workspace = true
 
 # A leaf (JS/AD-4): no first-party crate, no I/O, no clock of its own.
 [dependencies]
+# `=~`: linear in the text whatever the pattern; how much of both it is given
+# at once is bounded where it is called.
+regex = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 unicode-normalization = { workspace = true }

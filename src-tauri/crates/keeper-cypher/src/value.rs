@@ -1,0 +1,760 @@
+//! What a cell of an answer holds, and openCypher's three ways to compare
+//! it: equality (`=`, where an unknown stays unknown), sameness (`DISTINCT`
+//! and grouping, where two unknowns are one) and order (`ORDER BY`, `min`,
+//! where everything has a place).
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use serde_json::{json, Value as Json};
+
+use crate::budget::Weight;
+use crate::graph::Graph;
+use crate::time::Duration;
+
+/// A node of a [`Graph`], by its place in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeId(pub u32);
+
+/// A relation of a [`Graph`], by its place in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RelId(pub u32);
+
+/// The deepest lists and maps stand in one another.
+pub(crate) const DEEPEST: u16 = 100;
+
+/// About how many bytes a value takes in a row or a list, and what a text,
+/// a list, a map, one entry of a map and a path take beside what is in them.
+pub(crate) const VALUE: usize = size_of::<Value>();
+pub(crate) const TEXT: usize = 80;
+pub(crate) const LIST: usize = 96;
+pub(crate) const MAP: usize = 96;
+pub(crate) const ENTRY: usize = 80;
+pub(crate) const PATH: usize = 128;
+
+/// A text, shared by everything that holds it.
+#[derive(Clone, Debug)]
+pub struct Text(Arc<Body>);
+
+#[derive(Debug)]
+struct Body {
+    text: Box<str>,
+    /// Kept for as long as the text is: dropping it gives the bytes back.
+    _weight: Weight,
+}
+
+impl std::ops::Deref for Text {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0.text
+    }
+}
+
+impl std::fmt::Display for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl From<&str> for Text {
+    fn from(text: &str) -> Self {
+        Self::new(Box::from(text), Weight::default())
+    }
+}
+
+impl Text {
+    pub(crate) fn new(text: Box<str>, weight: Weight) -> Self {
+        Self(Arc::new(Body {
+            text,
+            _weight: weight,
+        }))
+    }
+}
+
+/// Nodes and the relations between them, from its start.
+#[derive(Debug, Default)]
+pub struct Path {
+    /// One more than the relations.
+    pub nodes: Vec<NodeId>,
+    pub relations: Vec<RelId>,
+    pub(crate) _weight: Weight,
+}
+
+impl PartialEq for Path {
+    fn eq(&self, other: &Self) -> bool {
+        self.nodes == other.nodes && self.relations == other.relations
+    }
+}
+
+/// How deep a value goes, and how large it is with everything in it written
+/// out: what is shared inside it is held once but read, compared and printed
+/// every time.
+#[derive(Clone, Copy, Debug, Default)]
+struct Extent {
+    depth: u16,
+    size: usize,
+}
+
+/// A list.
+#[derive(Debug, Default)]
+pub struct List {
+    items: Vec<Value>,
+    extent: Extent,
+    _weight: Weight,
+}
+
+/// A map.
+#[derive(Debug, Default)]
+pub struct Map {
+    entries: BTreeMap<Text, Value>,
+    extent: Extent,
+    _weight: Weight,
+}
+
+/// One value. Whatever it holds is shared, so a copy takes no more than the
+/// value itself.
+#[derive(Clone, Debug)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(Text),
+    List(Arc<List>),
+    Map(Arc<Map>),
+    Node(NodeId),
+    Relation(RelId),
+    Path(Arc<Path>),
+    Duration(Arc<Duration>),
+}
+
+/// The extent of what holds `items`.
+fn around<'v>(items: impl Iterator<Item = &'v Value>) -> Extent {
+    items.fold(
+        Extent {
+            depth: 1,
+            size: VALUE,
+        },
+        |all, item| Extent {
+            depth: all.depth.max(item.extent().depth.saturating_add(1)),
+            size: all.size.saturating_add(item.extent().size),
+        },
+    )
+}
+
+impl List {
+    #[must_use]
+    pub fn items(&self) -> &[Value] {
+        &self.items
+    }
+}
+
+impl Map {
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.entries.get(key)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&Text, &Value)> {
+        self.entries.iter()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+impl std::borrow::Borrow<str> for Text {
+    fn borrow(&self) -> &str {
+        self
+    }
+}
+
+impl PartialEq for Text {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for Text {}
+
+impl PartialOrd for Text {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Text {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (**self).cmp(&**other)
+    }
+}
+
+impl Hash for Text {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (**self).hash(state);
+    }
+}
+
+// What the graph and the parameters are made of weighs nothing on a query:
+// it is there before the query is.
+
+impl From<&str> for Value {
+    fn from(text: &str) -> Self {
+        Self::Text(Text::from(text))
+    }
+}
+
+impl From<String> for Value {
+    fn from(text: String) -> Self {
+        Self::Text(Text::new(text.into_boxed_str(), Weight::default()))
+    }
+}
+
+impl From<Vec<Value>> for Value {
+    fn from(items: Vec<Value>) -> Self {
+        Self::list(items, Weight::default())
+    }
+}
+
+impl From<BTreeMap<Text, Value>> for Value {
+    fn from(entries: BTreeMap<Text, Value>) -> Self {
+        Self::map(entries, Weight::default())
+    }
+}
+
+impl Value {
+    pub(crate) fn list(items: Vec<Value>, weight: Weight) -> Self {
+        let extent = around(items.iter());
+        Self::List(Arc::new(List {
+            items,
+            extent,
+            _weight: weight,
+        }))
+    }
+
+    pub(crate) fn map(entries: BTreeMap<Text, Value>, weight: Weight) -> Self {
+        let mut extent = around(entries.values());
+        let keys = entries.keys().map(|key| VALUE + key.len());
+        extent.size = keys.fold(extent.size, usize::saturating_add);
+        Self::Map(Arc::new(Map {
+            entries,
+            extent,
+            _weight: weight,
+        }))
+    }
+
+    fn extent(&self) -> Extent {
+        let flat = |size| Extent { depth: 0, size };
+        match self {
+            Self::List(list) => list.extent,
+            Self::Map(map) => map.extent,
+            Self::Text(text) => flat(VALUE + text.len()),
+            Self::Path(path) => flat(VALUE + path.nodes.len() * VALUE),
+            _ => flat(VALUE),
+        }
+    }
+
+    pub(crate) fn too_deep(&self) -> bool {
+        self.extent().depth > DEEPEST
+    }
+
+    /// A text's words; nothing of anything else.
+    pub(crate) fn as_text(&self) -> &str {
+        match self {
+            Self::Text(text) => text,
+            _ => "",
+        }
+    }
+
+    /// How many steps it takes to read all of it, to compare or to sort it: a
+    /// text goes by quickly, a list a thing at a time.
+    pub(crate) fn reading(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len() / 1024,
+            other => other.size() / 64,
+        }
+    }
+
+    /// Its bytes with everything in it written out.
+    pub(crate) fn size(&self) -> usize {
+        self.extent().size
+    }
+
+    pub(crate) fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    /// `value` read as JSON. A whole number stays whole; what goes deeper
+    /// than a value may is unknown.
+    #[must_use]
+    pub fn from_json(value: &Json) -> Self {
+        Self::read(value, 0)
+    }
+
+    fn read(value: &Json, depth: u16) -> Self {
+        match value {
+            Json::Bool(b) => Self::Bool(*b),
+            Json::Number(n) => match (n.as_i64(), n.as_f64()) {
+                (Some(n), _) => Self::Int(n),
+                (None, Some(n)) => Self::Float(n),
+                (None, None) => Self::Null,
+            },
+            Json::String(text) => Self::from(text.as_str()),
+            Json::Array(items) if depth < DEEPEST => items
+                .iter()
+                .map(|item| Self::read(item, depth + 1))
+                .collect::<Vec<_>>()
+                .into(),
+            Json::Object(entries) if depth < DEEPEST => entries
+                .iter()
+                .map(|(key, item)| (Text::from(key.as_str()), Self::read(item, depth + 1)))
+                .collect::<BTreeMap<_, _>>()
+                .into(),
+            _ => Self::Null,
+        }
+    }
+
+    /// As JSON; a node and a relation is its id, a path the ids along it.
+    #[must_use]
+    pub fn to_json(&self, graph: &Graph) -> Json {
+        match self {
+            Self::Null => Json::Null,
+            Self::Bool(b) => json!(b),
+            Self::Int(n) => json!(n),
+            // JSON has no word for infinity.
+            Self::Float(n) => json!(n),
+            Self::Text(text) => json!(**text),
+            Self::List(list) => list.items.iter().map(|v| v.to_json(graph)).collect(),
+            Self::Map(map) => Json::Object(
+                map.entries
+                    .iter()
+                    .map(|(key, v)| ((**key).to_owned(), v.to_json(graph)))
+                    .collect(),
+            ),
+            Self::Node(id) => json!(&*graph.node_key(*id)),
+            Self::Relation(id) => json!(&*graph.relation_key(*id)),
+            Self::Path(path) => {
+                let mut ids = Vec::with_capacity(path.nodes.len() * 2);
+                for (i, node) in path.nodes.iter().enumerate() {
+                    ids.push(json!(&*graph.node_key(*node)));
+                    if let Some(relation) = path.relations.get(i) {
+                        ids.push(json!(&*graph.relation_key(*relation)));
+                    }
+                }
+                Json::Array(ids)
+            }
+            Self::Duration(duration) => json!(duration.to_string()),
+        }
+    }
+
+    /// In words, for reading and copying: a node is its title, a path its
+    /// titles with arrows between.
+    #[must_use]
+    pub fn to_text(&self, graph: &Graph) -> String {
+        let mut out = String::new();
+        self.write(graph, &mut out);
+        out
+    }
+
+    fn write(&self, graph: &Graph, out: &mut String) {
+        match self {
+            Self::Null => {}
+            Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Self::Int(n) => out.push_str(&n.to_string()),
+            Self::Float(n) => out.push_str(&float_text(*n)),
+            Self::Text(text) => out.push_str(text),
+            Self::List(list) => {
+                for (i, item) in list.items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    item.write(graph, out);
+                }
+            }
+            Self::Map(map) => {
+                for (i, (key, item)) in map.entries.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(key);
+                    out.push_str(": ");
+                    item.write(graph, out);
+                }
+            }
+            Self::Node(id) => out.push_str(&graph.title(*id)),
+            Self::Relation(id) => out.push_str(&graph.relation_words(*id)),
+            Self::Path(path) => {
+                for (i, node) in path.nodes.iter().enumerate() {
+                    if let Some(relation) = i.checked_sub(1).and_then(|i| path.relations.get(i)) {
+                        // Which way it runs: a path may go against a relation.
+                        let forward = graph.ends(*relation).1 == *node;
+                        out.push_str(if forward { " → " } else { " ← " });
+                    }
+                    out.push_str(&graph.title(*node));
+                }
+            }
+            Self::Duration(duration) => out.push_str(&duration.to_string()),
+        }
+    }
+
+    /// What this is, in words, for a sentence about a mistake.
+    pub(crate) fn sort(&self) -> &'static str {
+        match self {
+            Self::Null => "nothing",
+            Self::Bool(_) => "a yes or no",
+            Self::Int(_) | Self::Float(_) => "a number",
+            Self::Text(_) => "a text",
+            Self::List(_) => "a list",
+            Self::Map(_) => "a map",
+            Self::Node(_) => "a node",
+            Self::Relation(_) => "a relation",
+            Self::Path(_) => "a path",
+            Self::Duration(_) => "a length of time",
+        }
+    }
+}
+
+/// A number with a point as Cypher prints it.
+pub(crate) fn float_text(n: f64) -> String {
+    if n.is_nan() {
+        "NaN".to_owned()
+    } else if n.is_infinite() {
+        if n > 0.0 { "Infinity" } else { "-Infinity" }.to_owned()
+    } else if n != 0.0 && !(1e-4..1e16).contains(&n.abs()) {
+        format!("{n:E}")
+    } else {
+        format!("{n:?}")
+    }
+}
+
+// ── comparing ──────────────────────────────────────────────────────────
+
+/// A whole number beside one with a point, exactly.
+fn whole_beside(a: i64, b: f64) -> Option<Ordering> {
+    if b.is_nan() {
+        return None;
+    }
+    // Past the whole numbers' range the sign decides.
+    if b >= 9_223_372_036_854_775_808.0 {
+        return Some(Ordering::Less);
+    }
+    if b < -9_223_372_036_854_775_808.0 {
+        return Some(Ordering::Greater);
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let floor = b.floor() as i64;
+    Some(a.cmp(&floor).then_with(|| {
+        if b.fract() == 0.0 {
+            Ordering::Equal
+        } else {
+            Ordering::Less
+        }
+    }))
+}
+
+fn numbers(a: &Value, b: &Value) -> Option<Option<Ordering>> {
+    Some(match (a, b) {
+        (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
+        (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
+        (Value::Int(a), Value::Float(b)) => whole_beside(*a, *b),
+        (Value::Float(a), Value::Int(b)) => whole_beside(*b, *a).map(Ordering::reverse),
+        _ => return None,
+    })
+}
+
+/// `a = b`: `None` when it cannot be known.
+pub(crate) fn equals(a: &Value, b: &Value) -> Option<bool> {
+    if let Some(order) = numbers(a, b) {
+        return Some(order == Some(Ordering::Equal));
+    }
+    match (a, b) {
+        (Value::Null, _) | (_, Value::Null) => None,
+        (Value::List(a), Value::List(b)) => {
+            if a.items.len() != b.items.len() {
+                return Some(false);
+            }
+            all_equal(a.items.iter().zip(&b.items))
+        }
+        (Value::Map(a), Value::Map(b)) => {
+            if !a.entries.keys().eq(b.entries.keys()) {
+                return Some(false);
+            }
+            all_equal(a.entries.values().zip(b.entries.values()))
+        }
+        _ => Some(same(a, b)),
+    }
+}
+
+fn all_equal<'v>(pairs: impl Iterator<Item = (&'v Value, &'v Value)>) -> Option<bool> {
+    let mut known = Some(true);
+    for (a, b) in pairs {
+        match equals(a, b) {
+            Some(true) => {}
+            Some(false) => return Some(false),
+            None => known = None,
+        }
+    }
+    known
+}
+
+/// How `a` stands to `b` under `<`: `None` when it cannot be known, and
+/// `Some(None)` when it is neither less, equal nor more (`NaN`).
+pub(crate) fn compare(a: &Value, b: &Value) -> Option<Option<Ordering>> {
+    if let Some(order) = numbers(a, b) {
+        return Some(order);
+    }
+    match (a, b) {
+        (Value::Text(a), Value::Text(b)) => Some(Some(a.cmp(b))),
+        (Value::Bool(a), Value::Bool(b)) => Some(Some(a.cmp(b))),
+        (Value::List(a), Value::List(b)) => {
+            for (a, b) in a.items.iter().zip(&b.items) {
+                match compare(a, b) {
+                    Some(Some(Ordering::Equal)) => {}
+                    other => return other,
+                }
+            }
+            Some(Some(a.items.len().cmp(&b.items.len())))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `a` and `b` are one value to `DISTINCT` and to a group.
+pub(crate) fn same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Float(a), Value::Float(b)) if a.is_nan() && b.is_nan() => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Text(a), Value::Text(b)) => a == b,
+        (Value::Node(a), Value::Node(b)) => a == b,
+        (Value::Relation(a), Value::Relation(b)) => a == b,
+        (Value::Path(a), Value::Path(b)) => a == b,
+        (Value::Duration(a), Value::Duration(b)) => a == b,
+        (Value::List(a), Value::List(b)) => {
+            Arc::ptr_eq(a, b)
+                || (a.items.len() == b.items.len()
+                    && a.items.iter().zip(&b.items).all(|(a, b)| same(a, b)))
+        }
+        (Value::Map(a), Value::Map(b)) if Arc::ptr_eq(a, b) => true,
+        (Value::Map(a), Value::Map(b)) => {
+            a.entries.len() == b.entries.len()
+                && a.entries
+                    .iter()
+                    .zip(&b.entries)
+                    .all(|((k, a), (l, b))| k == l && same(a, b))
+        }
+        _ => matches!(numbers(a, b), Some(Some(Ordering::Equal))),
+    }
+}
+
+/// Where a sort of value stands among the others, from the first.
+fn rank(value: &Value) -> u8 {
+    match value {
+        Value::Map(_) => 0,
+        Value::Node(_) => 1,
+        Value::Relation(_) => 2,
+        Value::List(_) => 3,
+        Value::Path(_) => 4,
+        Value::Duration(_) => 5,
+        Value::Text(_) => 6,
+        Value::Bool(_) => 7,
+        Value::Int(_) | Value::Float(_) => 8,
+        Value::Null => 9,
+    }
+}
+
+/// The place of `a` before or after `b` in an ordered answer: maps, nodes,
+/// relations, lists, paths, texts, yes and no, numbers, and nothing last.
+pub(crate) fn order(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Map(a), Value::Map(b)) if Arc::ptr_eq(a, b) => Ordering::Equal,
+        (Value::List(a), Value::List(b)) if Arc::ptr_eq(a, b) => Ordering::Equal,
+        (Value::Map(a), Value::Map(b)) => a
+            .entries
+            .keys()
+            .cmp(b.entries.keys())
+            .then_with(|| in_turn(a.entries.values(), b.entries.values())),
+        (Value::Node(a), Value::Node(b)) => a.cmp(b),
+        (Value::Relation(a), Value::Relation(b)) => a.cmp(b),
+        (Value::List(a), Value::List(b)) => in_turn(a.items.iter(), b.items.iter()),
+        (Value::Path(a), Value::Path(b)) => {
+            let ids = |p: &Path| -> Vec<u32> {
+                let mut ids = Vec::with_capacity(p.nodes.len() * 2);
+                for (i, node) in p.nodes.iter().enumerate() {
+                    ids.push(node.0);
+                    ids.extend(p.relations.get(i).map(|r| r.0));
+                }
+                ids
+            };
+            ids(a).cmp(&ids(b))
+        }
+        (Value::Duration(a), Value::Duration(b)) => a.about().cmp(&b.about()),
+        (Value::Text(a), Value::Text(b)) => a.cmp(b),
+        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+        _ => match numbers(a, b) {
+            Some(Some(order)) => order,
+            // `NaN` is more than every number.
+            Some(None) => {
+                let nan = |v: &Value| matches!(v, Value::Float(n) if n.is_nan());
+                nan(a).cmp(&nan(b))
+            }
+            None => rank(a).cmp(&rank(b)),
+        },
+    }
+}
+
+fn in_turn<'v>(a: impl Iterator<Item = &'v Value>, b: impl Iterator<Item = &'v Value>) -> Ordering {
+    let mut b = b.fuse();
+    for a in a {
+        let Some(b) = b.next() else {
+            return Ordering::Greater;
+        };
+        match order(a, b) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    if b.next().is_some() {
+        Ordering::Less
+    } else {
+        Ordering::Equal
+    }
+}
+
+/// Values as the key of a group or of a row already seen.
+#[derive(Clone, Debug)]
+pub(crate) struct Key(pub Vec<Value>);
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(a, b)| same(a, b))
+    }
+}
+
+impl Eq for Key {}
+
+impl Hash for Key {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for value in &self.0 {
+            hash(value, state);
+        }
+    }
+}
+
+fn hash<H: Hasher>(value: &Value, state: &mut H) {
+    rank(value).hash(state);
+    match value {
+        Value::Null => {}
+        Value::Bool(b) => b.hash(state),
+        Value::Int(n) => n.hash(state),
+        Value::Float(n) => {
+            // A whole number hashes as one, however it is written.
+            #[allow(clippy::cast_possible_truncation)]
+            let whole = *n as i64;
+            if n.is_nan() {
+                f64::NAN.to_bits().hash(state);
+            } else if numbers(&Value::Int(whole), value) == Some(Some(Ordering::Equal)) {
+                whole.hash(state);
+            } else {
+                n.to_bits().hash(state);
+            }
+        }
+        Value::Text(text) => text.hash(state),
+        Value::List(list) => list.items.iter().for_each(|v| hash(v, state)),
+        Value::Map(map) => {
+            for (key, v) in &map.entries {
+                key.hash(state);
+                hash(v, state);
+            }
+        }
+        Value::Node(id) => id.hash(state),
+        Value::Relation(id) => id.hash(state),
+        Value::Path(path) => {
+            path.nodes.hash(state);
+            path.relations.hash(state);
+        }
+        Value::Duration(duration) => duration.hash(state),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(items: Vec<Value>) -> Value {
+        Value::from(items)
+    }
+
+    /// Rows and lists are counted by this.
+    #[test]
+    fn a_value_is_two_words() {
+        assert_eq!(VALUE, 16);
+    }
+
+    #[test]
+    fn equality_keeps_the_unknown_unknown() {
+        let (one, two, null) = (Value::Int(1), Value::Int(2), Value::Null);
+        assert_eq!(equals(&one, &Value::Float(1.0)), Some(true));
+        assert_eq!(equals(&one, &null), None);
+        assert_eq!(equals(&one, &Value::from("1")), Some(false));
+        let known = list(vec![one.clone(), two.clone()]);
+        let unknown = list(vec![one.clone(), null.clone()]);
+        assert_eq!(equals(&known, &unknown), None);
+        let other = list(vec![two, null.clone()]);
+        assert_eq!(equals(&known, &other), Some(false));
+        assert_eq!(equals(&known, &list(vec![one])), Some(false));
+        let nan = Value::Float(f64::NAN);
+        assert_eq!(equals(&nan, &nan), Some(false));
+        assert!(same(&nan, &nan) && same(&null, &null));
+    }
+
+    #[test]
+    fn whole_and_broken_numbers_compare_exactly() {
+        let big = (1_i64 << 53) + 1;
+        #[allow(clippy::cast_precision_loss)]
+        let near = (1_i64 << 53) as f64;
+        assert_eq!(whole_beside(big, near), Some(Ordering::Greater));
+        assert_eq!(whole_beside(-3, -2.5), Some(Ordering::Less));
+        assert_eq!(whole_beside(-2, -2.5), Some(Ordering::Greater));
+        assert_eq!(whole_beside(i64::MAX, 1e300), Some(Ordering::Less));
+    }
+
+    #[test]
+    fn everything_has_its_place_in_an_order() {
+        let sorted = [
+            Value::from(BTreeMap::from([(Text::from("a"), Value::Int(1))])),
+            Value::Node(NodeId(0)),
+            Value::Relation(RelId(0)),
+            list(vec![]),
+            list(vec![Value::Int(1)]),
+            list(vec![Value::Int(1), Value::Int(0)]),
+            Value::from("A"),
+            Value::from("a"),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Float(-1.5),
+            Value::Int(1),
+            Value::Float(f64::INFINITY),
+            Value::Float(f64::NAN),
+            Value::Null,
+        ];
+        for (i, a) in sorted.iter().enumerate() {
+            for (j, b) in sorted.iter().enumerate() {
+                assert_eq!(order(a, b), i.cmp(&j), "{a:?} beside {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_number_is_printed_as_cypher_prints_it() {
+        assert_eq!(float_text(1.0), "1.0");
+        assert_eq!(float_text(0.1), "0.1");
+        assert_eq!(float_text(-0.0), "-0.0");
+        assert_eq!(float_text(1e20), "1E20");
+        assert_eq!(float_text(f64::NEG_INFINITY), "-Infinity");
+    }
+}
