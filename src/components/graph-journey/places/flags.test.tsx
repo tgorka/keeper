@@ -471,6 +471,22 @@ describe("motion", () => {
     expect(moving.length).toBeGreaterThan(2);
     for (const [, selector] of moving) expect(selector).toContain('[data-motion="on"]');
   });
+
+  it("stirs one cloth at a time, and lets it hang still for the most of it", () => {
+    const { container } = up();
+    const slots = [...container.querySelectorAll<HTMLElement>(".place-flag")].map((flag) =>
+      Number(flag.style.getPropertyValue("--slot")),
+    );
+    expect(slots).toEqual([0, 1, 2, 3, 4]);
+    const css = readFileSync(resolve(__dirname, "places.css"), "utf8");
+    const [, round, turn] = (
+      /place-breeze (\d+)s ease-in-out calc\(\ds \+ var\(--slot\) \* (\d+)s\) infinite/.exec(css) ??
+      []
+    ).map(Number);
+    const still = Number(/@keyframes place-breeze \{\s*0%,\s*(\d+)%,\s*100% \{/.exec(css)?.[1]);
+    expect((still / 100) * round).toBeLessThanOrEqual(turn);
+    expect(turn * slots.length).toBeLessThanOrEqual(round);
+  });
 });
 
 describe("on the current stone", () => {
