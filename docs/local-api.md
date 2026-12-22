@@ -598,8 +598,9 @@ yet observe what they hand to the model.
 
 - The client sees three tools: `search_operations`, `describe_operation` and `call_operation`.
   Against a running keeper it also sees `graph_history` and `app_domains`, two aliases of one
-  operation each. The list does not grow with keeper's catalogue, and it is decided when the
-  program starts.
+  operation each, and, where that keeper offers `link.resolve` and `graph.river`, the two tools of
+  the [atlas card](#the-atlas-card). The list does not grow with keeper's catalogue, and it is
+  decided when the program starts.
 - Reads answer. A write becomes a proposal you decide in keeper's Settings list. Under `apply`
   too, the door never applies. A write with no proposal form is refused.
 - On `keeper-cli serve`, the door only reads: every write is refused with "keeper-cli serve makes
@@ -615,6 +616,34 @@ yet observe what they hand to the model.
 - Streams are not offered.
 - "Never applies" is true of this program only. An MCP client that can also run commands, as
   Claude Code can, can run `keeper-cli` and has whatever this device's setting gives.
+
+### The atlas card
+
+A client that draws MCP Apps (revision 2026-01-26) can show stones of keeper's map inside a
+conversation ([D-51](decisions.md)); any other client reads the same answer as text. The agent names
+the stones and keeper says what they are.
+
+| Tool | Who calls it (`_meta.ui.visibility`) | Input | Answer |
+|---|---|---|---|
+| `show_atlas` | the model | `{links}`: 1 to 12 `keeper://d/<domain>/node/<id>` links, each of at most 400 bytes | `{v: 1, as_of_ms, stones}`, one stone for each different link, in the order given |
+| `open_in_atlas` | the card, when the person asks | `{link}` | `{opened: true}`, or a tool error |
+
+- A stone is `{link, state: "shown", kind, title, path}`, with `date`, `entries` and `collections`
+  where it has them; a collection shown alone also has its first 8 `members` (`{link, kind, title}`)
+  and how many `more` there are. A link keeper cannot show, for any reason, is
+  `{link, state: "unavailable"}` and nothing else; its `link` is empty when the string was no node
+  link.
+- Every text is keeper's, read through the MCP door, so what is closed to that door is unavailable
+  here. A title has at most 120 characters; a path step, a kind and a date 60; an answer 7,000 bytes.
+- Another argument is refused by name: there is no field for a text of the agent's.
+- The page is `ui://keeper/atlas/v1` (`text/html;profile=mcp-app`), the one resource this program
+  serves; any other address is not found. It is built into the program, holds no data, and names no
+  origin and no permission, so its frame reaches no network. It may call `open_in_atlas` and no other
+  tool, and it holds no control that decides a proposal.
+- What the person picks reaches the agent as `{"keeper_picked": [link, …]}` with the person's next
+  message: links alone, and no approval of anything.
+- The page's source is `src/atlas-card/`. `bun run build:atlas-card` writes the committed page, and
+  `bun run check:atlas-card` fails when the two differ.
 
 ### One-source context reader (experimental)
 

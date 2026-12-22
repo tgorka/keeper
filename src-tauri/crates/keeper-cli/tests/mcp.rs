@@ -9,319 +9,30 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::fs;
-use std::io::{BufRead as _, BufReader};
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::ops::{Deref, DerefMut};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use keeper_runtime_api::{Door as RtDoor, ErrorCode, Kind, OpError, Reply};
-use keeper_wire::{Dispatch, Hooks, Limits, Server, Stream};
-use keeper_wire_api::{DataLock, Detail, OperationEntry, OperationPage};
-use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation,
-    ProtocolVersion,
-};
-use rmcp::service::RunningService;
-use rmcp::{ClientLifecycleMode, ClientServiceExt as _, RoleClient};
+use keeper_runtime_api::{Door as RtDoor, ErrorCode, OpError, Reply};
+use keeper_wire_api::{Detail, OperationPage};
+use rmcp::model::{CallToolResult, ReadResourceRequestParams};
+use rmcp::service::ServiceError;
 use serde_json::{json, Value};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 
-mod reaped;
-use reaped::Reaped;
+mod mcp_common;
+use mcp_common::*;
 mod adapter;
 
-const URL: &str = "http://127.0.0.1:9/";
 const BINDING_URL: &str = "https://MiXeD.example.test/";
 const PAIRED_URL: &str = "https://mixed.example.test";
 const NOT_RUNNING: &str = "keeper is not running with its wire on";
 const SERVE_SENTENCE: &str =
     "keeper-cli serve makes no proposals: they are made where keeper itself listens.";
-
-// ---------------------------------------------------------------- transcript
-
-/// The lines so far, and the unfinished line each way.
-type Lines = (Vec<(char, String)>, Vec<u8>, Vec<u8>);
-
-/// Every line both ways, in the order the client saw them: `>` to the
-/// program, `<` from it.
-#[derive(Clone, Default)]
-struct Transcript(Arc<Mutex<Lines>>);
-
-impl Transcript {
-    fn record(&self, out: bool, bytes: &[u8]) {
-        Self::push(&mut self.0.lock().unwrap(), out, bytes);
-    }
-
-    fn push(guard: &mut Lines, out: bool, bytes: &[u8]) {
-        let (lines, sent, received) = guard;
-        let (buf, dir) = if out { (sent, '>') } else { (received, '<') };
-        buf.extend_from_slice(bytes);
-        while let Some(end) = buf.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = buf.drain(..=end).collect();
-            let text = String::from_utf8(line[..line.len() - 1].to_vec()).unwrap();
-            lines.push((dir, text));
-        }
-    }
-
-    fn lines(&self) -> Vec<(char, String)> {
-        self.0.lock().unwrap().0.clone()
-    }
-
-    /// The program's raw answer to the request with `method`, the last one.
-    fn answer_to(&self, method: &str) -> String {
-        let lines = self.lines();
-        let id = lines
-            .iter()
-            .rev()
-            .filter(|(d, _)| *d == '>')
-            .map(|(_, l)| serde_json::from_str::<Value>(l).unwrap())
-            .find(|v| v["method"] == method)
-            .unwrap_or_else(|| panic!("no {method} request"))["id"]
-            .clone();
-        lines
-            .iter()
-            .filter(|(d, _)| *d == '<')
-            .find(|(_, l)| {
-                let v: Value = serde_json::from_str(l).unwrap();
-                v["id"] == id && v.get("method").is_none()
-            })
-            .map(|(_, l)| l.clone())
-            .unwrap_or_else(|| panic!("no answer to {method}"))
-    }
-
-    /// The lines with request ids numbered in order of appearance and the
-    /// versions of the two implementations replaced.
-    fn normalised(&self) -> String {
-        let mut ids: Vec<Value> = Vec::new();
-        let mut out = String::new();
-        for (dir, line) in self.lines() {
-            let mut value: Value = serde_json::from_str(&line).unwrap();
-            if let Some(id) = value.get("id").cloned() {
-                let n = ids.iter().position(|x| *x == id).unwrap_or_else(|| {
-                    ids.push(id);
-                    ids.len() - 1
-                });
-                value["id"] = json!(n);
-            }
-            scrub_versions(&mut value);
-            out.push(dir);
-            out.push(' ');
-            out.push_str(&serde_json::to_string(&value).unwrap());
-            out.push('\n');
-        }
-        out
-    }
-}
-
-fn scrub_versions(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            for (key, member) in map.iter_mut() {
-                if matches!(key.as_str(), "serverInfo" | "clientInfo")
-                    || key.ends_with("/serverInfo")
-                    || key.ends_with("/clientInfo")
-                {
-                    if let Some(v) = member.get_mut("version") {
-                        *v = json!("<version>");
-                    }
-                }
-                scrub_versions(member);
-            }
-        }
-        Value::Array(items) => items.iter_mut().for_each(scrub_versions),
-        _ => {}
-    }
-}
-
-struct TapRead<R> {
-    inner: R,
-    log: Transcript,
-}
-
-impl<R: AsyncRead + Unpin> AsyncRead for TapRead<R> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = poll {
-            let bytes = buf.filled()[before..].to_vec();
-            self.log.record(false, &bytes);
-        }
-        poll
-    }
-}
-
-struct TapWrite<W> {
-    inner: W,
-    log: Transcript,
-}
-
-impl<W: AsyncWrite + Unpin> AsyncWrite for TapWrite<W> {
-    /// The lines written are recorded under the lock the write ran under,
-    /// so an answer read back can never be recorded before its request.
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let log = self.log.clone();
-        let mut guard = log.0.lock().unwrap();
-        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(n)) = poll {
-            Transcript::push(&mut guard, true, &buf[..n]);
-        }
-        poll
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-// ------------------------------------------------------------------ the door
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Mode {
-    Discover,
-    Initialize,
-}
-
-struct McpDoor {
-    service: RunningService<RoleClient, ClientConfig>,
-    log: Transcript,
-    child: Child,
-}
-
-fn door_command(state: &Path, strace: Option<&Path>) -> Command {
-    let exe = env!("CARGO_BIN_EXE_keeper-cli");
-    let mut cmd = match strace {
-        Some(log) => {
-            let mut cmd = Command::new("strace");
-            cmd.args(["-f", "-e", "trace=openat", "-o"])
-                .arg(log)
-                .arg(exe);
-            cmd
-        }
-        None => Command::new(exe),
-    };
-    cmd.args(["mcp", "--state"]).arg(state);
-    cmd.env_remove("KEEPER_GRAPH_TOKEN");
-    cmd
-}
-
-impl McpDoor {
-    async fn start(state: &Path, mode: Mode) -> Self {
-        Self::start_with(door_command(state, None), mode).await
-    }
-
-    async fn start_with(mut cmd: Command, mode: Mode) -> Self {
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn keeper-cli mcp");
-        let log = Transcript::default();
-        let transport = (
-            TapRead {
-                inner: child.stdout.take().unwrap(),
-                log: log.clone(),
-            },
-            TapWrite {
-                inner: child.stdin.take().unwrap(),
-                log: log.clone(),
-            },
-        );
-        let config = ClientConfig::new(
-            ClientCapabilities::default(),
-            Implementation::new("keeper-cli-mcp-test", "0"),
-        );
-        let (config, lifecycle) = match mode {
-            Mode::Discover => (
-                config,
-                ClientLifecycleMode::Discover {
-                    preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-                },
-            ),
-            Mode::Initialize => (
-                config.with_protocol_version(ProtocolVersion::V_2025_11_25),
-                ClientLifecycleMode::Initialize,
-            ),
-        };
-        let service = config
-            .serve_with_lifecycle(transport, lifecycle)
-            .await
-            .expect("handshake");
-        Self {
-            service,
-            log,
-            child,
-        }
-    }
-
-    fn protocol(&self) -> String {
-        self.service
-            .peer_info()
-            .map(|i| i.protocol_version.as_str().to_owned())
-            .unwrap_or_default()
-    }
-
-    async fn tools(&self) -> Value {
-        self.service.list_tools(None).await.expect("tools/list");
-        serde_json::from_str(&self.log.answer_to("tools/list")).unwrap()
-    }
-
-    async fn call(&self, tool: &str, args: Value) -> CallToolResult {
-        let Value::Object(args) = args else {
-            panic!("arguments are an object")
-        };
-        self.service
-            .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(args))
-            .await
-            .unwrap_or_else(|e| panic!("tools/call {tool}: {e}"))
-    }
-
-    /// The program's own raw answer line to the last `tools/call`.
-    fn last_call_line(&self) -> String {
-        self.log.answer_to("tools/call")
-    }
-
-    async fn close(mut self) -> std::process::ExitStatus {
-        let _ = self.service.cancel().await;
-        tokio::time::timeout(Duration::from_secs(5), self.child.wait())
-            .await
-            .expect("the program exits once its stdin closes")
-            .expect("wait")
-    }
-}
-
-fn text(result: &CallToolResult) -> String {
-    let value = serde_json::to_value(&result.content).unwrap();
-    value[0]["text"].as_str().unwrap_or_default().to_owned()
-}
-
-fn is_error(result: &CallToolResult) -> bool {
-    result.is_error == Some(true)
-}
-
-fn structured(result: &CallToolResult) -> Value {
-    result
-        .structured_content
-        .clone()
-        .expect("structuredContent")
-}
 
 fn tokens(text: &str) -> usize {
     tiktoken_rs::o200k_base()
@@ -330,454 +41,7 @@ fn tokens(text: &str) -> usize {
         .len()
 }
 
-fn compact(value: &Value) -> String {
-    serde_json::to_string(value).unwrap()
-}
-
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("tempdir");
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 // ------------------------------------------------------------- the listeners
-
-/// `keeper-cli serve` on a fresh state; killed and reaped on drop, a
-/// failed start included.
-struct Serve {
-    _child: Reaped,
-    state: tempfile::TempDir,
-}
-
-impl Serve {
-    fn start(writes: &str) -> Self {
-        let state = private_dir();
-        let child = std::process::Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
-            .args(["--json", "serve", "--state"])
-            .arg(state.path())
-            .args([
-                "--url",
-                URL,
-                "--database",
-                "d1",
-                "--actor",
-                "a1",
-                "--client",
-                "c1",
-            ])
-            .args(["--writes", writes])
-            .env("KEEPER_GRAPH_TOKEN", "t")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn serve");
-        let mut child = Reaped(child);
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        assert!(line.contains("\"serving\""), "serve did not start: {line}");
-        Self {
-            _child: child,
-            state,
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.state.path()
-    }
-}
-
-/// The app's runtime in its test composition (SR-14), its wire on; killed
-/// and reaped on drop, a failed start included.
-struct AppStart {
-    _child: Reaped,
-    data: tempfile::TempDir,
-}
-
-impl AppStart {
-    fn start(writes: &str) -> Self {
-        let data = private_dir();
-        let conn = rusqlite::Connection::open(data.path().join("keeper.db")).unwrap();
-        conn.execute(
-            "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-            [],
-        )
-        .unwrap();
-        for (key, value) in [
-            ("wire.enabled", "1"),
-            ("wire.writes", writes),
-            ("wire.domains", r#"[{"server":"local","domain":"a"}]"#),
-        ] {
-            conn.execute(
-                "INSERT INTO settings(key, value) VALUES (?1, ?2)",
-                [key, value],
-            )
-            .unwrap();
-        }
-        drop(conn);
-        let child = std::process::Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
-            .args(["--json", "debug", "app-start", "--data"])
-            .arg(data.path())
-            .args(["--database", "a", "--for-ms", "60000"])
-            .env_remove("KEEPER_WIRE_DEBUG_ON")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn app-start");
-        let child = Reaped(child);
-        let socket = data.path().join("wire/wire.sock");
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !socket.exists() {
-            assert!(Instant::now() < deadline, "the app's socket never appeared");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Self {
-            _child: child,
-            data,
-        }
-    }
-}
-
-/// A fixture dispatcher behind a real `keeper-wire` server.
-#[derive(Default)]
-struct Fixture {
-    /// 100 more operations in the catalogue (B6).
-    extra: AtomicBool,
-    /// The capabilities changed after the program started (AC2).
-    changed: AtomicBool,
-    // Change launcher evidence while a specified wire response is pending.
-    change_binding: Mutex<Option<(&'static str, PathBuf)>>,
-    decision: Mutex<Option<Value>>,
-    graph_reply: Mutex<Option<Value>>,
-    evidence_reply: Mutex<Option<Value>>,
-    /// The doors calls came through.
-    doors: Mutex<Vec<RtDoor>>,
-    barrier: Option<tokio::sync::Barrier>,
-    /// The `limit` of every `graph.history` call, as asked.
-    asked: Mutex<Vec<Option<u64>>>,
-}
-
-const ROWS: usize = 120;
-const BODY_CHARS: usize = 30_000;
-
-fn body() -> String {
-    // Multi-byte characters, so a page must cut on a character boundary.
-    "keeper ż🙂 ".repeat(BODY_CHARS / 10)
-}
-
-/// The fixture's retained history: more events than `graph.history`'s
-/// default page of 100, each about a kilobyte.
-const EVENTS: u64 = 120;
-
-/// One page of the fixture's history, as `graph.history` pages: every
-/// event in `(after, scanned_through]`, at most `limit`; a full page ends
-/// at its last event, a short one at the head.
-fn history(after: u64, limit: u64) -> Value {
-    let last = after.saturating_add(limit).min(EVENTS);
-    let events: Vec<Value> = (after + 1..=last)
-        .map(|seq| {
-            json!({
-                "event": {"graph_seq": seq.to_string(), "id": format!("e{seq}")},
-                "ops": [{"note": "history ".repeat(120)}],
-            })
-        })
-        .collect();
-    let scanned = if events.len() as u64 == limit {
-        last
-    } else {
-        after.max(EVENTS)
-    };
-    json!({"ok": true, "page": {"events": events, "scanned_through": scanned.to_string()}})
-}
-
-const FX_OPS: &[(&str, Kind, &str, &str)] = &[
-    ("graph.context_map", Kind::Query, "read", "bound map"),
-    ("graph.context_query", Kind::Query, "read", "bound query"),
-    ("graph.context_check", Kind::Query, "read", "bound check"),
-    (
-        "graph.context_future",
-        Kind::Query,
-        "read",
-        "future bound read",
-    ),
-    (
-        "app.capabilities",
-        Kind::Query,
-        "read",
-        "what this keeper can do",
-    ),
-    (
-        "app.domains",
-        Kind::Query,
-        "read",
-        "the domains a wire caller may reach",
-    ),
-    (
-        "graph.apply",
-        Kind::Command,
-        "write",
-        "send a change to the graph",
-    ),
-    (
-        "graph.history",
-        Kind::Query,
-        "read",
-        "one page of retained history",
-    ),
-    ("fx.body", Kind::Query, "read", "one long body"),
-    ("fx.rows", Kind::Query, "read", "a list of 120 rows"),
-    ("fx.stream", Kind::Stream, "read", "a stream of rows"),
-    ("fx.wait", Kind::Query, "read", "answers once 16 calls wait"),
-];
-
-struct FixtureDispatch(Arc<Fixture>);
-
-impl FixtureDispatch {
-    fn ops(&self) -> Vec<(String, Kind, &'static str, String)> {
-        let mut ops: Vec<_> = FX_OPS
-            .iter()
-            .filter(|(id, ..)| !(self.0.changed.load(Ordering::SeqCst) && *id == "graph.history"))
-            .map(|(id, k, e, s)| ((*id).to_owned(), *k, *e, (*s).to_owned()))
-            .collect();
-        if self.0.extra.load(Ordering::SeqCst) {
-            for n in 0..100 {
-                ops.push((
-                    format!("fx.extra{n:03}"),
-                    Kind::Query,
-                    "read",
-                    format!("an added fixture operation, number {n}"),
-                ));
-            }
-        }
-        ops.sort_by(|a, b| a.0.cmp(&b.0));
-        ops
-    }
-}
-
-impl Dispatch for FixtureDispatch {
-    fn app_version(&self) -> String {
-        "0.0.0-fixture".into()
-    }
-    fn catalogue_digest(&self) -> String {
-        "fixture-digest".into()
-    }
-    fn kind(&self, _door: RtDoor, operation: &str) -> Option<Kind> {
-        if matches!(
-            operation,
-            "files.context_read"
-                | "files.context_check"
-                | "files.context_evidence"
-                | "files.context_release"
-        ) {
-            return Some(Kind::Query);
-        }
-        self.ops()
-            .into_iter()
-            .find(|(id, ..)| id == operation)
-            .map(|(_, k, ..)| k)
-    }
-    fn call(
-        &self,
-        door: RtDoor,
-        _call_id: &str,
-        operation: &str,
-        input: Value,
-    ) -> Pin<Box<dyn std::future::Future<Output = Reply> + Send>> {
-        self.0.doors.lock().unwrap().push(door);
-        let fx = Arc::clone(&self.0);
-        let available: Vec<Value> = self
-            .ops()
-            .iter()
-            .map(|(id, ..)| json!({"id": id, "available": true}))
-            .collect();
-        let operation = operation.to_owned();
-        Box::pin(async move {
-            if let Some((stage, path)) = fx.change_binding.lock().unwrap().as_ref() {
-                if *stage == operation {
-                    fs::write(
-                        path,
-                        json!({"server":BINDING_URL,"domain":"private","execution_id":"other"})
-                            .to_string(),
-                    )
-                    .unwrap();
-                }
-            }
-            match operation.as_str() {
-                "graph.context_map"
-                    if input == bound_context(json!({}))
-                        || input == bound_context(root_args())
-                        || input
-                            == bound_context(
-                                json!({"revision":REVISION,"continuation":"next"}),
-                            ) =>
-                {
-                    Ok(fx
-                        .graph_reply
-                        .lock()
-                        .unwrap()
-                        .clone()
-                        .unwrap_or_else(map_answer))
-                }
-                "graph.context_query"
-                    if input == bound_context(query_args())
-                        || input == bound_context(incoming_args()) =>
-                {
-                    Ok(fx
-                        .graph_reply
-                        .lock()
-                        .unwrap()
-                        .clone()
-                        .unwrap_or_else(query_answer))
-                }
-                "files.context_evidence"
-                    if input
-                        == bound_context(json!({
-                            "request":{"action":"assemble","query":"Harbor","budget":4096,"limit":5}
-                        })) =>
-                {
-                    Ok(fx
-                        .evidence_reply
-                        .lock()
-                        .unwrap()
-                        .clone()
-                        .unwrap_or_else(evidence_answer))
-                }
-                "files.context_check" | "graph.context_check" | "files.context_release" => {
-                    let expected = if operation == "files.context_check" {
-                        json!({
-                            "target":{"server":PAIRED_URL,"domain":"private"},"execution_id":"bound",
-                            "entry_id":"source","revision":"7","content_id":context_answer()["citation"]["content_id"]
-                        })
-                    } else if operation == "files.context_release" {
-                        bound_context(json!({"revision":"d".repeat(64)}))
-                    } else {
-                        bound_context(json!({"revision":REVISION}))
-                    };
-                    if input != expected {
-                        return Err(OpError::new(ErrorCode::Refused, "wrong_binding", ""));
-                    }
-                    let decision = fx
-                        .decision
-                        .lock()
-                        .unwrap()
-                        .clone()
-                        .unwrap_or_else(|| json!({"allowed":true}));
-                    if decision.is_null() {
-                        return Err(OpError::new(
-                            ErrorCode::Unavailable,
-                            "offline",
-                            "internal detail",
-                        ));
-                    }
-                    Ok(decision)
-                }
-                "files.context_read"
-                    if input
-                        == json!({"target":{"server":PAIRED_URL,"domain":"private"},"execution_id":"bound","entry_id":"source"}) =>
-                {
-                    Ok(context_answer())
-                }
-                "app.capabilities" => Ok(json!({"platform": "linux", "operations": available})),
-                "app.domains" => Ok(json!({"domains": [{"server": "local", "domain": "a"}]})),
-                "graph.history" => match input.pointer("/target/domain").and_then(Value::as_str) {
-                    Some("a") => {
-                        let after = input["after"].as_str().map_or(0, |a| a.parse().unwrap());
-                        let limit = input["limit"].as_u64();
-                        fx.asked.lock().unwrap().push(limit);
-                        Ok(history(after, limit.unwrap_or(100)))
-                    }
-                    _ => Err(OpError::new(ErrorCode::NotFound, "unknown_domain", "")),
-                },
-                "graph.apply" => Err(OpError::new(ErrorCode::Refused, "serve_no_proposals", "")),
-                "fx.rows" => Ok(json!({
-                    "rows": (0..ROWS).map(|n| json!({"n": n, "title": format!("row {n}")})).collect::<Vec<_>>(),
-                })),
-                "fx.body" => Ok(json!({"title": "a long body", "text": body()})),
-                "fx.wait" => {
-                    if let Some(barrier) = &fx.barrier {
-                        barrier.wait().await;
-                    }
-                    Ok(json!({"echo": input}))
-                }
-                _ => Err(OpError::new(ErrorCode::NotFound, "unknown_operation", "")),
-            }
-        })
-    }
-    fn watch(&self, _door: RtDoor, _operation: &str, _input: Value) -> Stream {
-        Box::pin(futures_once())
-    }
-    fn describe(&self, _door: RtDoor, detail: Detail) -> Vec<OperationEntry> {
-        let full = detail == Detail::Full;
-        self.ops()
-            .into_iter()
-            .map(|(id, kind, effect, summary)| OperationEntry {
-                write_as: (effect == "write").then(|| "refused".to_owned()),
-                page: (id == "graph.history").then(|| OperationPage {
-                    cursor: "/after".to_owned(),
-                    limit: "/limit".to_owned(),
-                    next: "/page/scanned_through".to_owned(),
-                }),
-                input_schema: full.then(|| json!({"type": "object"})),
-                output_schema: full.then(|| json!({"type": "object"})),
-                id,
-                kind: kind.as_str().to_owned(),
-                effect: effect.to_owned(),
-                summary,
-                hosted: None,
-            })
-            .collect()
-    }
-}
-
-fn futures_once() -> impl futures_core::Stream<Item = Reply> + Send {
-    struct Empty;
-    impl futures_core::Stream for Empty {
-        type Item = Reply;
-        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Reply>> {
-            Poll::Ready(None)
-        }
-    }
-    Empty
-}
-
-struct FixtureListener {
-    server: Option<Server>,
-    fixture: Arc<Fixture>,
-    dir: tempfile::TempDir,
-}
-
-impl FixtureListener {
-    fn start(fixture: Fixture) -> Self {
-        let dir = private_dir();
-        let fixture = Arc::new(fixture);
-        let mut this = Self {
-            server: None,
-            fixture,
-            dir,
-        };
-        this.restart();
-        this
-    }
-
-    fn restart(&mut self) {
-        let lock = Arc::new(DataLock::acquire(self.dir.path(), "mcp fixture").expect("lock"));
-        let dispatch: Arc<dyn Dispatch> = Arc::new(FixtureDispatch(Arc::clone(&self.fixture)));
-        self.server = Some(
-            Server::start(lock, dispatch, Limits::default(), Hooks::default()).expect("serve"),
-        );
-    }
-
-    async fn stop(&mut self) {
-        if let Some(server) = self.server.take() {
-            server.stop().await;
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.dir.path()
-    }
-}
 
 /// A directory whose `wire/wire.sock` forwards every connection to
 /// `target`, counting the connections it accepted.
@@ -919,6 +183,8 @@ async fn call_every_tool(door: &McpDoor, list: &Value) {
             "describe_operation" => json!({"operation": "graph.history"}),
             "call_operation" => json!({"operation": "app.domains", "arguments": {}}),
             "graph_history" => json!({"target": {"server": URL, "domain": "d1"}}),
+            // The atlas card's two are refused without an argument, whatever
+            // keeper holds and whether or not a window can open.
             _ => json!({}),
         };
         let result = door.call(&name, args).await;
@@ -975,7 +241,7 @@ async fn ac2_a_changing_listener_does_not_change_the_list() {
     let door = McpDoor::start(fx.path(), Mode::Discover).await;
     let before = door.tools().await;
     assert!(names(&before).contains(&"graph_history".to_owned()));
-    fx.fixture.changed.store(true, Ordering::SeqCst);
+    fx.fixture.missing.lock().unwrap().insert("graph.history");
     fx.fixture.extra.store(true, Ordering::SeqCst);
     let after = door.tools().await;
     assert_eq!(compact(&before["result"]), compact(&after["result"]));
@@ -1031,7 +297,15 @@ async fn b1_the_tools_array() {
             }
         }
         if surface == "pinned" {
-            assert_eq!(names(&list)[3..], ["graph_history", "app_domains"]);
+            assert_eq!(
+                names(&list)[3..],
+                [
+                    "graph_history",
+                    "app_domains",
+                    "show_atlas",
+                    "open_in_atlas"
+                ]
+            );
         }
         door.close().await;
     }
@@ -1558,7 +832,12 @@ async fn ac4_an_operation_that_pages_itself() {
 
     for (detail, items, ceiling) in [("concise", 10, 8_000), ("full", usize::MAX, 40_000)] {
         if detail == "full" {
-            let asked = std::mem::take(&mut *fx.fixture.asked.lock().unwrap());
+            let calls = std::mem::take(&mut *fx.fixture.calls.lock().unwrap());
+            let asked: Vec<Option<u64>> = calls
+                .iter()
+                .filter(|call| call.operation == "graph.history")
+                .map(|call| call.input["limit"].as_u64())
+                .collect();
             assert!(
                 asked.iter().all(|limit| limit.is_some_and(|l| l <= 10)),
                 "concise asks the operation for at most ten: {asked:?}"
@@ -1744,7 +1023,7 @@ async fn ac5_the_door_relays_and_offers_no_stream() {
         .call("describe_operation", json!({"operation": "fx.stream"}))
         .await;
     assert_eq!(text(&described), text(&unknown));
-    let doors = fx.fixture.doors.lock().unwrap().clone();
+    let doors = fx.fixture.take_doors();
     assert!(!doors.is_empty());
     assert!(
         doors.iter().all(|d| *d == RtDoor::Mcp),
@@ -2007,6 +1286,203 @@ async fn ac8_annotations() {
             "{name}"
         );
     }
+    assert_eq!(tool(&list, "show_atlas")["annotations"], reads);
+    assert_eq!(
+        tool(&list, "open_in_atlas")["annotations"],
+        json!({"readOnlyHint": true, "openWorldHint": false})
+    );
+    door.close().await;
+}
+
+// ------------------------------------------------------------ the atlas card
+// Companion E04 S1 (CO/AD-14, D-51): the contract's names, page and stubs.
+
+const PAGE_URI: &str = "ui://keeper/atlas/v1";
+const PAGE_MIME: &str = "text/html;profile=mcp-app";
+const CARD: [&str; 2] = ["show_atlas", "open_in_atlas"];
+const NODE: &str = "keeper://d/harbor/node/01JH0000000000000000000001";
+
+/// E04-REQ-08: the card's tools are listed against a keeper that offers both
+/// operations they read with, in either lifecycle; one alone is no card, and
+/// a tool that is not listed is no tool.
+#[tokio::test(flavor = "multi_thread")]
+async fn e04_the_card_is_listed_where_keeper_offers_both_reads() {
+    for mode in [Mode::Discover, Mode::Initialize] {
+        let fx = FixtureListener::start(Fixture::default());
+        let door = McpDoor::start(fx.path(), mode).await;
+        let list = door.tools().await;
+        assert_eq!(
+            names(&list)[3..],
+            [
+                "graph_history",
+                "app_domains",
+                "show_atlas",
+                "open_in_atlas"
+            ]
+        );
+        assert!(compact(&list["result"]["tools"]).len() <= 8_192);
+        door.close().await;
+        for missing in ["graph.river", "link.resolve"] {
+            let fx = FixtureListener::start(Fixture {
+                missing: Mutex::new([missing].into()),
+                ..Fixture::default()
+            });
+            let door = McpDoor::start(fx.path(), mode).await;
+            let list = door.tools().await;
+            assert_eq!(names(&list)[3..], ["graph_history", "app_domains"]);
+            for name in CARD {
+                let refused = door
+                    .service
+                    .call_tool(rmcp::model::CallToolRequestParams::new(name))
+                    .await;
+                let Err(ServiceError::McpError(error)) = refused else {
+                    panic!("{name} answered without {missing}");
+                };
+                assert_eq!(error.message, "unknown tool");
+            }
+            door.close().await;
+        }
+    }
+}
+
+/// E04-REQ-10: `open_in_atlas` alone is the card's, and every other tool,
+/// one added later too, is the model's; `show_atlas` alone names the page.
+#[tokio::test(flavor = "multi_thread")]
+async fn e04_the_card_may_call_one_tool_alone() {
+    let fx = FixtureListener::start(Fixture::default());
+    let empty = private_dir();
+    for state in [fx.path(), empty.path()] {
+        let door = McpDoor::start(state, Mode::Discover).await;
+        for tool in door.tools().await["result"]["tools"].as_array().unwrap() {
+            let ui = match tool["name"].as_str().unwrap() {
+                "open_in_atlas" => json!({"visibility": ["app"]}),
+                "show_atlas" => json!({"visibility": ["model"], "resourceUri": PAGE_URI}),
+                _ => json!({"visibility": ["model"]}),
+            };
+            assert_eq!(tool["_meta"], json!({"ui": ui}), "{}", tool["name"]);
+        }
+        door.close().await;
+    }
+}
+
+/// E04-REQ-03: one resource, keeper's committed page with its type, with no
+/// origin and no permission, served whether or not keeper listens; any other
+/// address is not found, and is not repeated.
+#[tokio::test(flavor = "multi_thread")]
+async fn e04_the_door_serves_its_one_page_and_nothing_else() {
+    let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/atlas-v1.html");
+    let page = fs::read_to_string(page).unwrap();
+    let fx = FixtureListener::start(Fixture::default());
+    let empty = private_dir();
+    for mode in [Mode::Discover, Mode::Initialize] {
+        for state in [fx.path(), empty.path()] {
+            let door = McpDoor::start(state, mode).await;
+            let resources = door.service.list_all_resources().await.unwrap();
+            let listed = serde_json::to_value(&resources).unwrap();
+            assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+            assert_eq!(listed[0]["uri"], PAGE_URI);
+            assert_eq!(listed[0]["mimeType"], PAGE_MIME);
+            let templates = door.service.list_all_resource_templates().await.unwrap();
+            assert!(templates.is_empty());
+
+            door.service
+                .read_resource(ReadResourceRequestParams::new(PAGE_URI))
+                .await
+                .unwrap();
+            let read: Value = serde_json::from_str(&door.log.answer_to("resources/read")).unwrap();
+            assert_eq!(
+                read["result"]["contents"],
+                json!([{
+                    "uri": PAGE_URI,
+                    "mimeType": PAGE_MIME,
+                    "text": page,
+                    "_meta": {"ui": {"prefersBorder": true}},
+                }])
+            );
+            for other in [
+                "ui://keeper/atlas/v2",
+                "file:///etc/passwd",
+                "ui://keeper/atlas/v1/",
+                "UI://keeper/atlas/v1",
+                "",
+            ] {
+                let refused = door
+                    .service
+                    .read_resource(ReadResourceRequestParams::new(other))
+                    .await;
+                let Err(ServiceError::McpError(error)) = refused else {
+                    panic!("{other} was served");
+                };
+                assert_eq!(error.message, "resource not found", "{other}");
+                // The code each revision gives a resource that is not there.
+                let not_found = match mode {
+                    Mode::Discover => rmcp::model::ErrorCode::INVALID_PARAMS,
+                    Mode::Initialize => rmcp::model::ErrorCode::RESOURCE_NOT_FOUND,
+                };
+                assert_eq!(error.code, not_found, "{other}");
+                assert!(error.data.is_none(), "{other}");
+            }
+            door.close().await;
+        }
+    }
+}
+
+/// The contract's arguments: 1 to 12 links and nothing else, one link and
+/// nothing else; a refusal names the field and reaches no operation.
+#[tokio::test(flavor = "multi_thread")]
+async fn e04_the_cards_arguments_are_closed() {
+    let fx = FixtureListener::start(Fixture::default());
+    let door = McpDoor::start(fx.path(), Mode::Discover).await;
+    fx.fixture.calls.lock().unwrap().clear();
+    for (tool, args, field) in [
+        ("show_atlas", json!({}), "links"),
+        ("show_atlas", json!({"links": null}), "links"),
+        ("show_atlas", json!({"links": NODE}), "links"),
+        ("show_atlas", json!({"links": []}), "links"),
+        ("show_atlas", json!({"links": [1]}), "links"),
+        ("show_atlas", json!({"links": vec![NODE; 13]}), "links"),
+        (
+            "show_atlas",
+            json!({"links": [NODE], "title": "Look"}),
+            "title",
+        ),
+        ("open_in_atlas", json!({}), "link"),
+        ("open_in_atlas", json!({"link": [NODE]}), "link"),
+        (
+            "open_in_atlas",
+            json!({"link": NODE, "view": "notes"}),
+            "view",
+        ),
+    ] {
+        let result = door.call(tool, args.clone()).await;
+        assert!(is_error(&result), "{tool} {args}");
+        let said = text(&result);
+        assert!(
+            said.starts_with(&format!("INVALID_ARGUMENT: {field}: ")),
+            "{tool} {args}: {said}"
+        );
+    }
+    assert!(fx.fixture.calls.lock().unwrap().is_empty());
+    door.close().await;
+}
+
+/// An answer keeps the contract's shape, and goes both ways a result goes:
+/// structured and as text, marked untrusted. A string that is no node link
+/// is not repeated.
+#[tokio::test(flavor = "multi_thread")]
+async fn e04_a_card_has_the_contracts_shape() {
+    let fx = FixtureListener::start(Fixture::default());
+    let door = McpDoor::start(fx.path(), Mode::Discover).await;
+    let list = door.tools().await;
+    let links = json!({"links": ["https://example.com/", "look here"]});
+    let result = door.call("show_atlas", links).await;
+    assert!(!is_error(&result), "{}", text(&result));
+    check_shape(&list, "show_atlas", &result);
+    let card = structured(&result);
+    assert_eq!(card["v"], 1);
+    assert!(card["as_of_ms"].as_u64().unwrap() > 1_700_000_000_000);
+    let none = json!({"state": "unavailable", "link": ""});
+    assert_eq!(card["stones"], json!([none, none]));
     door.close().await;
 }
 
@@ -2058,6 +1534,144 @@ async fn futures_join<T>(handles: Vec<tokio::task::JoinHandle<T>>) -> Vec<T> {
     out
 }
 
+/// What the context doors' tests answer, over a [`FixtureListener`].
+#[derive(Default)]
+struct ContextReplies {
+    // Change launcher evidence while a specified wire response is pending.
+    change_binding: Mutex<Option<(&'static str, PathBuf)>>,
+    decision: Mutex<Option<Value>>,
+    graph_reply: Mutex<Option<Value>>,
+    evidence_reply: Mutex<Option<Value>>,
+}
+
+struct ContextListener {
+    listener: FixtureListener,
+    replies: Arc<ContextReplies>,
+}
+
+impl Deref for ContextListener {
+    type Target = FixtureListener;
+    fn deref(&self) -> &FixtureListener {
+        &self.listener
+    }
+}
+
+impl DerefMut for ContextListener {
+    fn deref_mut(&mut self) -> &mut FixtureListener {
+        &mut self.listener
+    }
+}
+
+impl ContextListener {
+    fn start() -> Self {
+        let replies = Arc::new(ContextReplies::default());
+        let own = Arc::clone(&replies);
+        let listener = FixtureListener::start(Fixture {
+            unlisted: &[
+                "files.context_read",
+                "files.context_check",
+                "files.context_evidence",
+                "files.context_release",
+            ],
+            answers: Some(Box::new(move |operation, input| {
+                own.answer(operation, input).map(now)
+            })),
+            ..Fixture::default()
+        });
+        Self { listener, replies }
+    }
+}
+
+impl ContextReplies {
+    fn answer(&self, operation: &str, input: &Value) -> Option<Reply> {
+        if let Some((stage, path)) = self.change_binding.lock().unwrap().as_ref() {
+            if *stage == operation {
+                fs::write(
+                    path,
+                    json!({"server":BINDING_URL,"domain":"private","execution_id":"other"})
+                        .to_string(),
+                )
+                .unwrap();
+            }
+        }
+        Some(match operation {
+            "graph.context_map"
+                if *input == bound_context(json!({}))
+                    || *input == bound_context(root_args())
+                    || *input
+                        == bound_context(json!({"revision":REVISION,"continuation":"next"})) =>
+            {
+                Ok(self
+                    .graph_reply
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(map_answer))
+            }
+            "graph.context_query"
+                if *input == bound_context(query_args())
+                    || *input == bound_context(incoming_args()) =>
+            {
+                Ok(self
+                    .graph_reply
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(query_answer))
+            }
+            "files.context_evidence"
+                if *input
+                    == bound_context(json!({
+                        "request":{"action":"assemble","query":"Harbor","budget":4096,"limit":5}
+                    })) =>
+            {
+                Ok(self
+                    .evidence_reply
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(evidence_answer))
+            }
+            "files.context_check" | "graph.context_check" | "files.context_release" => {
+                let expected = if operation == "files.context_check" {
+                    json!({
+                        "target":{"server":PAIRED_URL,"domain":"private"},"execution_id":"bound",
+                        "entry_id":"source","revision":"7","content_id":context_answer()["citation"]["content_id"]
+                    })
+                } else if operation == "files.context_release" {
+                    bound_context(json!({"revision":"d".repeat(64)}))
+                } else {
+                    bound_context(json!({"revision":REVISION}))
+                };
+                if *input != expected {
+                    return Some(Err(OpError::new(ErrorCode::Refused, "wrong_binding", "")));
+                }
+                let decision = self
+                    .decision
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| json!({"allowed":true}));
+                if decision.is_null() {
+                    return Some(Err(OpError::new(
+                        ErrorCode::Unavailable,
+                        "offline",
+                        "internal detail",
+                    )));
+                }
+                Ok(decision)
+            }
+            "files.context_read"
+                if *input
+                    == json!({"target":{"server":PAIRED_URL,"domain":"private"},"execution_id":"bound","entry_id":"source"}) =>
+            {
+                Ok(context_answer())
+            }
+            _ => return None,
+        })
+    }
+}
+
 fn context_answer() -> Value {
     use sha2::{Digest as _, Sha256};
     let excerpt = "źródło";
@@ -2096,7 +1710,7 @@ async fn refused_source(door: &McpDoor) {
 
 #[tokio::test]
 async fn context_release_requires_a_fresh_exact_positive_check() {
-    let mut listener = FixtureListener::start(Fixture::default());
+    let mut listener = ContextListener::start();
     let path = listener.path().join("binding.json");
     let door = scoped_door(&listener, &path, Mode::Discover).await;
     // A prior success must never substitute for a fresh decision.
@@ -2116,10 +1730,10 @@ async fn context_release_requires_a_fresh_exact_positive_check() {
         json!({"allowed":true,"extra":1}),
         Value::Null,
     ] {
-        listener.fixture.doors.lock().unwrap().clear();
-        *listener.fixture.decision.lock().unwrap() = Some(decision);
+        listener.fixture.calls.lock().unwrap().clear();
+        *listener.replies.decision.lock().unwrap() = Some(decision);
         refused_source(&door).await;
-        assert_eq!(listener.fixture.doors.lock().unwrap().len(), 2);
+        assert_eq!(listener.fixture.calls.lock().unwrap().len(), 2);
     }
     door.close().await;
     listener.stop().await;
@@ -2127,7 +1741,7 @@ async fn context_release_requires_a_fresh_exact_positive_check() {
 
 #[tokio::test]
 async fn context_binding_loss_latches_before_read_after_read_and_at_handoff() {
-    let mut listener = FixtureListener::start(Fixture::default());
+    let mut listener = ContextListener::start();
     let path = listener.path().join("binding.json");
     for (stage, calls) in [
         ("missing", 0),
@@ -2135,7 +1749,7 @@ async fn context_binding_loss_latches_before_read_after_read_and_at_handoff() {
         ("files.context_read", 1),
         ("files.context_check", 2),
     ] {
-        listener.fixture.doors.lock().unwrap().clear();
+        listener.fixture.calls.lock().unwrap().clear();
         let door = scoped_door(&listener, &path, Mode::Discover).await;
         match stage {
             "missing" => fs::remove_file(&path).unwrap(),
@@ -2144,13 +1758,13 @@ async fn context_binding_loss_latches_before_read_after_read_and_at_handoff() {
                 write_binding(&new);
                 fs::rename(new, &path).unwrap();
             }
-            _ => *listener.fixture.change_binding.lock().unwrap() = Some((stage, path.clone())),
+            _ => *listener.replies.change_binding.lock().unwrap() = Some((stage, path.clone())),
         }
         refused_source(&door).await;
-        *listener.fixture.change_binding.lock().unwrap() = None;
+        *listener.replies.change_binding.lock().unwrap() = None;
         write_binding(&path);
         refused_source(&door).await;
-        assert_eq!(listener.fixture.doors.lock().unwrap().len(), calls);
+        assert_eq!(listener.fixture.calls.lock().unwrap().len(), calls);
         door.close().await;
     }
     listener.stop().await;
@@ -2158,10 +1772,10 @@ async fn context_binding_loss_latches_before_read_after_read_and_at_handoff() {
 
 #[tokio::test]
 async fn context_binding_normalizes_the_server_and_never_forwards_overrides() {
-    let mut listener = FixtureListener::start(Fixture::default());
+    let mut listener = ContextListener::start();
     let path = listener.path().join("binding.json");
     for mode in [Mode::Discover, Mode::Initialize] {
-        listener.fixture.doors.lock().unwrap().clear();
+        listener.fixture.calls.lock().unwrap().clear();
         let door = scoped_door(&listener, &path, mode).await;
         let list = door.tools().await;
         assert_eq!(names(&list), ["context_read"]);
@@ -2201,7 +1815,7 @@ async fn context_binding_normalizes_the_server_and_never_forwards_overrides() {
             context_answer()
         );
         assert_eq!(
-            *listener.fixture.doors.lock().unwrap(),
+            listener.fixture.take_doors(),
             [RtDoor::Mcp, RtDoor::Mcp, RtDoor::Mcp]
         );
         door.close().await;
@@ -2316,10 +1930,10 @@ async fn refused_graph(door: &McpDoor, name: &str, args: Value) {
 
 #[tokio::test]
 async fn context_graph_tools_are_exclusive_and_only_forward_bound_requests() {
-    let mut listener = FixtureListener::start(Fixture::default());
+    let mut listener = ContextListener::start();
     let path = listener.path().join("binding.json");
     for mode in [Mode::Discover, Mode::Initialize] {
-        listener.fixture.doors.lock().unwrap().clear();
+        listener.fixture.calls.lock().unwrap().clear();
         let door = graph_door(&listener, &path, mode).await;
         let list = door.tools().await;
         assert_eq!(names(&list), ["context_map", "context_query"]);
@@ -2383,7 +1997,7 @@ async fn context_graph_tools_are_exclusive_and_only_forward_bound_requests() {
             args[key] = json!(value);
             refused_graph(&door, "context_query", args).await;
         }
-        assert!(listener.fixture.doors.lock().unwrap().is_empty());
+        assert!(listener.fixture.calls.lock().unwrap().is_empty());
         for (name, args, expected) in [
             ("context_map", json!({}), map_answer()),
             ("context_map", root_args(), map_answer()),
@@ -2394,7 +2008,7 @@ async fn context_graph_tools_are_exclusive_and_only_forward_bound_requests() {
             check_shape(&list, name, &result);
             assert!(!door.last_call_line().contains("execution_id"));
         }
-        assert_eq!(*listener.fixture.doors.lock().unwrap(), [RtDoor::Mcp; 6]);
+        assert_eq!(listener.fixture.take_doors(), [RtDoor::Mcp; 6]);
         door.close().await;
     }
     listener.stop().await;
@@ -2402,26 +2016,26 @@ async fn context_graph_tools_are_exclusive_and_only_forward_bound_requests() {
 
 #[tokio::test]
 async fn context_graph_withholds_mismatched_results_and_rechecks_each_page() {
-    let mut listener = FixtureListener::start(Fixture::default());
+    let mut listener = ContextListener::start();
     let path = listener.path().join("binding.json");
     let door = graph_door(&listener, &path, Mode::Discover).await;
     let mut partial = map_answer();
     partial["coverage"] = json!("partial");
     partial["continuation"] = json!("next");
-    *listener.fixture.graph_reply.lock().unwrap() = Some(partial.clone());
+    *listener.replies.graph_reply.lock().unwrap() = Some(partial.clone());
     assert_eq!(
         structured(&door.call("context_map", json!({})).await),
         partial
     );
-    *listener.fixture.graph_reply.lock().unwrap() = None;
-    *listener.fixture.decision.lock().unwrap() = Some(json!({"allowed":false}));
+    *listener.replies.graph_reply.lock().unwrap() = None;
+    *listener.replies.decision.lock().unwrap() = Some(json!({"allowed":false}));
     refused_graph(
         &door,
         "context_map",
         json!({"revision":REVISION,"continuation":"next"}),
     )
     .await;
-    assert_eq!(listener.fixture.doors.lock().unwrap().len(), 4);
+    assert_eq!(listener.fixture.calls.lock().unwrap().len(), 4);
     for (name, args, answer) in [
         ("context_map", root_args(), map_answer()),
         ("context_query", query_args(), query_answer()),
@@ -2435,13 +2049,13 @@ async fn context_graph_withholds_mismatched_results_and_rechecks_each_page() {
         ] {
             let mut bad = answer.clone();
             bad[key] = json!(value);
-            *listener.fixture.graph_reply.lock().unwrap() = Some(bad);
-            listener.fixture.doors.lock().unwrap().clear();
+            *listener.replies.graph_reply.lock().unwrap() = Some(bad);
+            listener.fixture.calls.lock().unwrap().clear();
             refused_graph(&door, name, args.clone()).await;
-            assert_eq!(listener.fixture.doors.lock().unwrap().len(), 1);
+            assert_eq!(listener.fixture.calls.lock().unwrap().len(), 1);
         }
-        *listener.fixture.graph_reply.lock().unwrap() = None;
-        *listener.fixture.decision.lock().unwrap() = None;
+        *listener.replies.graph_reply.lock().unwrap() = None;
+        *listener.replies.decision.lock().unwrap() = None;
         assert_eq!(structured(&door.call(name, args.clone()).await), answer);
         for decision in [
             json!({"allowed":false}),
@@ -2449,10 +2063,10 @@ async fn context_graph_withholds_mismatched_results_and_rechecks_each_page() {
             json!({"allowed":true,"extra":1}),
             Value::Null,
         ] {
-            *listener.fixture.decision.lock().unwrap() = Some(decision);
-            listener.fixture.doors.lock().unwrap().clear();
+            *listener.replies.decision.lock().unwrap() = Some(decision);
+            listener.fixture.calls.lock().unwrap().clear();
             refused_graph(&door, name, args.clone()).await;
-            assert_eq!(listener.fixture.doors.lock().unwrap().len(), 2);
+            assert_eq!(listener.fixture.calls.lock().unwrap().len(), 2);
         }
     }
     door.close().await;
@@ -2461,7 +2075,7 @@ async fn context_graph_withholds_mismatched_results_and_rechecks_each_page() {
 
 #[tokio::test]
 async fn context_graph_rejects_inconsistent_counts_and_endpoints_before_handoff() {
-    let mut listener = FixtureListener::start(Fixture::default());
+    let mut listener = ContextListener::start();
     let path = listener.path().join("binding.json");
     let door = graph_door(&listener, &path, Mode::Discover).await;
 
@@ -2474,10 +2088,10 @@ async fn context_graph_rejects_inconsistent_counts_and_endpoints_before_handoff(
         let mut bad = map_answer();
         bad["matched_nodes"] = json!(matched);
         bad["nodes"] = Value::Array(vec![bad["nodes"][0].clone(); count]);
-        *listener.fixture.graph_reply.lock().unwrap() = Some(bad);
-        listener.fixture.doors.lock().unwrap().clear();
+        *listener.replies.graph_reply.lock().unwrap() = Some(bad);
+        listener.fixture.calls.lock().unwrap().clear();
         refused_graph(&door, "context_map", args).await;
-        assert_eq!(listener.fixture.doors.lock().unwrap().len(), 1);
+        assert_eq!(listener.fixture.calls.lock().unwrap().len(), 1);
     }
 
     let mut incoming = query_answer();
@@ -2488,7 +2102,7 @@ async fn context_graph_rejects_inconsistent_counts_and_endpoints_before_handoff(
         (query_args(), query_answer(), 1, "in", "from_id", "to_id"),
         (incoming_args(), incoming, 16, "out", "to_id", "from_id"),
     ] {
-        *listener.fixture.graph_reply.lock().unwrap() = Some(answer.clone());
+        *listener.replies.graph_reply.lock().unwrap() = Some(answer.clone());
         assert_eq!(
             structured(&door.call("context_query", args.clone()).await),
             answer
@@ -2504,17 +2118,17 @@ async fn context_graph_rejects_inconsistent_counts_and_endpoints_before_handoff(
             // Only the last row disagrees with the request.
             bad["rows"] = Value::Array(vec![answer["rows"][0].clone(); limit]);
             bad["rows"][limit - 1][field] = json!(value);
-            *listener.fixture.graph_reply.lock().unwrap() = Some(bad);
-            listener.fixture.doors.lock().unwrap().clear();
+            *listener.replies.graph_reply.lock().unwrap() = Some(bad);
+            listener.fixture.calls.lock().unwrap().clear();
             refused_graph(&door, "context_query", args.clone()).await;
-            assert_eq!(listener.fixture.doors.lock().unwrap().len(), 1);
+            assert_eq!(listener.fixture.calls.lock().unwrap().len(), 1);
         }
         let mut oversized = answer.clone();
         oversized["rows"] = Value::Array(vec![answer["rows"][0].clone(); limit + 1]);
-        *listener.fixture.graph_reply.lock().unwrap() = Some(oversized);
-        listener.fixture.doors.lock().unwrap().clear();
+        *listener.replies.graph_reply.lock().unwrap() = Some(oversized);
+        listener.fixture.calls.lock().unwrap().clear();
         refused_graph(&door, "context_query", args).await;
-        assert_eq!(listener.fixture.doors.lock().unwrap().len(), 1);
+        assert_eq!(listener.fixture.calls.lock().unwrap().len(), 1);
     }
     door.close().await;
     listener.stop().await;
@@ -2522,25 +2136,25 @@ async fn context_graph_rejects_inconsistent_counts_and_endpoints_before_handoff(
 
 #[tokio::test]
 async fn context_graph_binding_loss_latches_before_and_after_each_call() {
-    let mut listener = FixtureListener::start(Fixture::default());
+    let mut listener = ContextListener::start();
     let path = listener.path().join("binding.json");
     for (stage, calls) in [
         ("surface", 0),
         ("graph.context_map", 1),
         ("graph.context_check", 2),
     ] {
-        listener.fixture.doors.lock().unwrap().clear();
+        listener.fixture.calls.lock().unwrap().clear();
         let door = graph_door(&listener, &path, Mode::Discover).await;
         if stage == "surface" {
             write_binding(&path);
         } else {
-            *listener.fixture.change_binding.lock().unwrap() = Some((stage, path.clone()));
+            *listener.replies.change_binding.lock().unwrap() = Some((stage, path.clone()));
         }
         refused_graph(&door, "context_map", json!({})).await;
-        *listener.fixture.change_binding.lock().unwrap() = None;
+        *listener.replies.change_binding.lock().unwrap() = None;
         write_graph_binding(&path);
         refused_graph(&door, "context_query", query_args()).await;
-        assert_eq!(listener.fixture.doors.lock().unwrap().len(), calls);
+        assert_eq!(listener.fixture.calls.lock().unwrap().len(), calls);
         door.close().await;
     }
     listener.stop().await;
@@ -2548,12 +2162,12 @@ async fn context_graph_binding_loss_latches_before_and_after_each_call() {
 
 #[tokio::test]
 async fn general_mcp_hides_graph_context_even_if_the_listener_advertises_it() {
-    let mut listener = FixtureListener::start(Fixture::default());
+    let mut listener = ContextListener::start();
     let door = McpDoor::start(listener.path(), Mode::Discover).await;
     let catalogue = whole_catalogue(&door).await;
     assert!(catalogue.iter().any(|op| op["id"] == "graph.history"));
     assert!(!json!(catalogue).to_string().contains("graph.context_"));
-    listener.fixture.doors.lock().unwrap().clear();
+    listener.fixture.calls.lock().unwrap().clear();
     for id in [
         "graph.context_map",
         "graph.context_query",
@@ -2568,7 +2182,7 @@ async fn general_mcp_hides_graph_context_even_if_the_listener_advertises_it() {
             assert!(text(&result).starts_with("NOT_FOUND: "));
         }
     }
-    assert!(listener.fixture.doors.lock().unwrap().is_empty());
+    assert!(listener.fixture.calls.lock().unwrap().is_empty());
     for detail in ["full", "concise"] {
         let result = door
             .call(
@@ -2633,7 +2247,7 @@ async fn refused_evidence(door: &McpDoor, args: Value) {
 
 #[tokio::test]
 async fn context_evidence_schema_and_wire_enforce_exclusive_intent() {
-    let mut listener = FixtureListener::start(Fixture::default());
+    let mut listener = ContextListener::start();
     let path = listener.path().join("binding.json");
     let door = evidence_door(&listener, &path).await;
     let list = door.tools().await;
@@ -2663,17 +2277,17 @@ async fn context_evidence_schema_and_wire_enforce_exclusive_intent() {
         assert!(!validator.is_valid(&invalid));
         refused_evidence(&door, invalid).await;
     }
-    assert!(listener.fixture.doors.lock().unwrap().is_empty());
+    assert!(listener.fixture.calls.lock().unwrap().is_empty());
     let result = door.call("context_assemble", evidence_args()).await;
     assert_eq!(structured(&result), evidence_answer());
-    assert_eq!(listener.fixture.doors.lock().unwrap().len(), 2);
+    assert_eq!(listener.fixture.calls.lock().unwrap().len(), 2);
     door.close().await;
     listener.stop().await;
 }
 
 #[tokio::test]
 async fn context_evidence_rejects_malformed_packets_and_failed_final_release() {
-    let mut listener = FixtureListener::start(Fixture::default());
+    let mut listener = ContextListener::start();
     let path = listener.path().join("binding.json");
     let door = evidence_door(&listener, &path).await;
     for (location, value) in [
@@ -2689,11 +2303,11 @@ async fn context_evidence_rejects_malformed_packets_and_failed_final_release() {
     ] {
         let mut malformed = evidence_answer();
         *malformed.pointer_mut(location).unwrap() = value;
-        *listener.fixture.evidence_reply.lock().unwrap() = Some(malformed);
-        listener.fixture.doors.lock().unwrap().clear();
+        *listener.replies.evidence_reply.lock().unwrap() = Some(malformed);
+        listener.fixture.calls.lock().unwrap().clear();
         refused_evidence(&door, evidence_args()).await;
         assert_eq!(
-            listener.fixture.doors.lock().unwrap().len(),
+            listener.fixture.calls.lock().unwrap().len(),
             1,
             "{location}"
         );
@@ -2702,19 +2316,19 @@ async fn context_evidence_rejects_malformed_packets_and_failed_final_release() {
         let mut malformed = evidence_answer();
         malformed["profile"] = json!("kce-e5-small-384-v1");
         malformed[field] = json!("unquoted");
-        *listener.fixture.evidence_reply.lock().unwrap() = Some(malformed);
+        *listener.replies.evidence_reply.lock().unwrap() = Some(malformed);
         refused_evidence(&door, evidence_args()).await;
     }
-    *listener.fixture.evidence_reply.lock().unwrap() = None;
+    *listener.replies.evidence_reply.lock().unwrap() = None;
     for decision in [
         Value::Null,
         json!({"allowed":false}),
         json!({"allowed":true,"extra":"unquoted"}),
     ] {
-        *listener.fixture.decision.lock().unwrap() = Some(decision);
-        listener.fixture.doors.lock().unwrap().clear();
+        *listener.replies.decision.lock().unwrap() = Some(decision);
+        listener.fixture.calls.lock().unwrap().clear();
         refused_evidence(&door, evidence_args()).await;
-        assert_eq!(listener.fixture.doors.lock().unwrap().len(), 2);
+        assert_eq!(listener.fixture.calls.lock().unwrap().len(), 2);
     }
     door.close().await;
     listener.stop().await;
@@ -2722,7 +2336,7 @@ async fn context_evidence_rejects_malformed_packets_and_failed_final_release() {
 
 #[tokio::test]
 async fn context_evidence_binding_loss_prevents_handoff_and_latches() {
-    let mut listener = FixtureListener::start(Fixture::default());
+    let mut listener = ContextListener::start();
     let path = listener.path().join("binding.json");
     for (stage, calls) in [
         ("missing", 0),
@@ -2730,7 +2344,7 @@ async fn context_evidence_binding_loss_prevents_handoff_and_latches() {
         ("files.context_evidence", 1),
         ("files.context_release", 2),
     ] {
-        listener.fixture.doors.lock().unwrap().clear();
+        listener.fixture.calls.lock().unwrap().clear();
         let door = evidence_door(&listener, &path).await;
         let original = fs::read(&path).unwrap();
         match stage {
@@ -2740,13 +2354,13 @@ async fn context_evidence_binding_loss_prevents_handoff_and_latches() {
                 fs::write(&new, &original).unwrap();
                 fs::rename(new, &path).unwrap();
             }
-            _ => *listener.fixture.change_binding.lock().unwrap() = Some((stage, path.clone())),
+            _ => *listener.replies.change_binding.lock().unwrap() = Some((stage, path.clone())),
         }
         refused_evidence(&door, evidence_args()).await;
-        *listener.fixture.change_binding.lock().unwrap() = None;
+        *listener.replies.change_binding.lock().unwrap() = None;
         fs::write(&path, original).unwrap();
         refused_evidence(&door, evidence_args()).await;
-        assert_eq!(listener.fixture.doors.lock().unwrap().len(), calls);
+        assert_eq!(listener.fixture.calls.lock().unwrap().len(), calls);
         door.close().await;
     }
     listener.stop().await;

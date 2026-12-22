@@ -20,6 +20,10 @@ pub const NOT_RUNNING: &str = "keeper is not running with its wire on";
 /// The name the door gives in its `hello` (for keeper's log only).
 const CLIENT_NAME: &str = "keeper-cli mcp";
 
+/// The sentence for a listener that has no window to open (`keeper-cli
+/// serve`).
+pub const NO_WINDOW: &str = "this keeper has no window to open";
+
 /// A tool error: keeper's code and its fixed sentence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolError {
@@ -141,6 +145,26 @@ impl Door {
         Ok(answer)
     }
 
+    /// Bring keeper's window forward at `link`, or start it there: the
+    /// launcher frame (KD/AD-17), which is no operation and carries no door.
+    /// It opens whatever it is given, so the caller builds `link` itself from
+    /// what the door may read. What the listener says of the window is
+    /// dropped.
+    pub async fn open_window(&self, link: String) -> Result<(), ToolError> {
+        let client = self.client().await?;
+        match client.open_window(Some(link)).await {
+            Ok(_) => Ok(()),
+            // A listener with no launcher does not know the frame.
+            Err(error)
+                if error.code == Code::InvalidArgument
+                    && error.field.as_deref() == Some("/type") =>
+            {
+                Err(ToolError::new(Code::Unavailable, NO_WINDOW))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// The catalogue this door may reach, one line each (no schemas).
     pub async fn operations(&self) -> Result<Vec<OperationEntry>, ToolError> {
         let client = self.client().await?;
@@ -174,5 +198,137 @@ impl Door {
             .operations
             .into_iter()
             .find(|entry| entry.id == id && entry.kind != "stream"))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::future::Future;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::pin::Pin;
+    use std::sync::Mutex as StdMutex;
+
+    use keeper_runtime_api::{Door as RtDoor, ErrorCode, Kind, OpError, Reply};
+    use keeper_wire::{Dispatch, Hooks, Launcher, Limits, Server, Stream};
+    use keeper_wire_api::DataLock;
+    use serde_json::json;
+
+    use super::*;
+
+    const LINK: &str = "keeper://view/journey";
+
+    struct Window {
+        asked: StdMutex<Vec<Option<String>>>,
+        answer: Reply,
+    }
+
+    impl Launcher for Window {
+        fn app_version(&self) -> String {
+            "0.0.0-window".into()
+        }
+        fn open_window(
+            &self,
+            link: Option<String>,
+        ) -> Pin<Box<dyn Future<Output = Reply> + Send + 'static>> {
+            self.asked.lock().unwrap().push(link);
+            Box::pin(std::future::ready(self.answer.clone()))
+        }
+    }
+
+    /// A keeper that offers nothing, as a listener with no window.
+    struct Nothing;
+
+    impl Dispatch for Nothing {
+        fn app_version(&self) -> String {
+            "0.0.0-nothing".into()
+        }
+        fn catalogue_digest(&self) -> String {
+            String::new()
+        }
+        fn kind(&self, _: RtDoor, _: &str) -> Option<Kind> {
+            None
+        }
+        fn call(
+            &self,
+            _: RtDoor,
+            _: &str,
+            _: &str,
+            _: Value,
+        ) -> Pin<Box<dyn Future<Output = Reply> + Send + 'static>> {
+            unreachable!("no operation is offered")
+        }
+        fn watch(&self, _: RtDoor, _: &str, _: Value) -> Stream {
+            unreachable!("no operation is offered")
+        }
+        fn describe(&self, _: RtDoor, _: Detail) -> Vec<OperationEntry> {
+            Vec::new()
+        }
+    }
+
+    fn state() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    /// The answer of [`Door::open_window`] against a listener whose window
+    /// answers `answer`, and the links it was asked for.
+    async fn opened(answer: Reply) -> (Result<(), ToolError>, Vec<Option<String>>) {
+        let dir = state();
+        let window = Arc::new(Window {
+            asked: StdMutex::new(Vec::new()),
+            answer,
+        });
+        let lock = Arc::new(DataLock::acquire(dir.path(), "door test").unwrap());
+        let launcher: Arc<dyn Launcher> = window.clone();
+        let server =
+            Server::start_daemon(lock, launcher, None, Limits::default(), Hooks::default())
+                .unwrap();
+        let answered = Door::new(dir.path().to_owned())
+            .open_window(LINK.to_owned())
+            .await;
+        server.stop().await;
+        let asked = window.asked.lock().unwrap().clone();
+        (answered, asked)
+    }
+
+    /// The window is asked once with the link, and nothing it says returns.
+    #[tokio::test]
+    async fn open_window_asks_with_the_link_and_says_only_that_it_opened() {
+        let (answered, asked) = opened(Ok(json!({"window": "focused"}))).await;
+        assert_eq!(answered, Ok(()));
+        assert_eq!(asked, [Some(LINK.to_owned())]);
+        let refused = OpError::new(ErrorCode::Unavailable, "window_unstarted", "");
+        let (answered, _) = opened(Err(refused)).await;
+        assert_eq!(answered.unwrap_err().code, "UNAVAILABLE");
+    }
+
+    /// A listener with no window (`keeper-cli serve`) says so, not that the
+    /// frame was wrong.
+    #[tokio::test]
+    async fn open_window_where_there_is_no_window_says_so() {
+        let dir = state();
+        let lock = Arc::new(DataLock::acquire(dir.path(), "door test").unwrap());
+        let server =
+            Server::start(lock, Arc::new(Nothing), Limits::default(), Hooks::default()).unwrap();
+        let answered = Door::new(dir.path().to_owned())
+            .open_window(LINK.to_owned())
+            .await;
+        server.stop().await;
+        assert_eq!(answered, Err(ToolError::new(Code::Unavailable, NO_WINDOW)));
+    }
+
+    /// Nothing listening is the sentence every call gives.
+    #[tokio::test]
+    async fn open_window_with_no_keeper_says_it_is_not_running() {
+        let dir = state();
+        let answered = Door::new(dir.path().to_owned())
+            .open_window(LINK.to_owned())
+            .await;
+        assert_eq!(
+            answered,
+            Err(ToolError::new(Code::Unavailable, NOT_RUNNING))
+        );
     }
 }

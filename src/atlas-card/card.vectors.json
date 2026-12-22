@@ -1,0 +1,1478 @@
+{
+  "about": "The atlas card's contract (companion E04 S1). Both sides test it: keeper-cli's src/mcp/atlas/mod.rs and src/atlas-card/contract.ts. `cards` are answers of show_atlas both read, `refused` answers neither does, `links` which strings are node links a card takes.",
+  "page": {
+    "uri": "ui://keeper/atlas/v1",
+    "mime": "text/html;profile=mcp-app"
+  },
+  "tools": ["show_atlas", "open_in_atlas"],
+  "limits": {
+    "links": 12,
+    "link_bytes": 400,
+    "members": 8,
+    "title_chars": 120,
+    "label_chars": 60,
+    "answer_bytes": 7000,
+    "page_bytes": 65536
+  },
+  "cards": [
+    {
+      "name": "one stone",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a stone at the domain's root",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000004",
+            "kind": "Collection",
+            "title": "Harbor",
+            "path": [],
+            "entries": 0,
+            "collections": 5
+          }
+        ]
+      }
+    },
+    {
+      "name": "twelve stones, two unavailable",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000030",
+            "kind": "Resource",
+            "title": "Stone 1",
+            "path": ["Harbor", "Boats"]
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000031",
+            "kind": "Resource",
+            "title": "Stone 2",
+            "path": ["Harbor", "Boats"]
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000032",
+            "kind": "Resource",
+            "title": "Stone 3",
+            "path": ["Harbor", "Boats"]
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000033",
+            "kind": "Resource",
+            "title": "Stone 4",
+            "path": ["Harbor", "Boats"]
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000034",
+            "kind": "Resource",
+            "title": "Stone 5",
+            "path": ["Harbor", "Boats"]
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000035",
+            "kind": "Resource",
+            "title": "Stone 6",
+            "path": ["Harbor", "Boats"]
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000036",
+            "kind": "Resource",
+            "title": "Stone 7",
+            "path": ["Harbor", "Boats"]
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000037",
+            "kind": "Resource",
+            "title": "Stone 8",
+            "path": ["Harbor", "Boats"]
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000038",
+            "kind": "Resource",
+            "title": "Stone 9",
+            "path": ["Harbor", "Boats"]
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000039",
+            "kind": "Resource",
+            "title": "Stone 10",
+            "path": ["Harbor", "Boats"]
+          },
+          {
+            "state": "unavailable",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000040"
+          },
+          {
+            "state": "unavailable",
+            "link": ""
+          }
+        ]
+      }
+    },
+    {
+      "name": "a collection with its first members",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000002",
+            "kind": "Collection",
+            "title": "Boats",
+            "path": ["Harbor"],
+            "entries": 27,
+            "collections": 3,
+            "members": [
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000010",
+                "kind": "Collection",
+                "title": "Boat 1"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000011",
+                "kind": "Collection",
+                "title": "Boat 2"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000012",
+                "kind": "Collection",
+                "title": "Boat 3"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000013",
+                "kind": "Resource",
+                "title": "Boat 4"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000014",
+                "kind": "Resource",
+                "title": "Boat 5"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000015",
+                "kind": "Resource",
+                "title": "Boat 6"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000016",
+                "kind": "Resource",
+                "title": "Boat 7"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000017",
+                "kind": "Resource",
+                "title": "Boat 8"
+              }
+            ],
+            "more": 22
+          }
+        ]
+      }
+    },
+    {
+      "name": "a collection with no member",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000005",
+            "kind": "Collection",
+            "title": "Empty shelf",
+            "path": ["Harbor"],
+            "entries": 0,
+            "collections": 0,
+            "members": []
+          }
+        ]
+      }
+    },
+    {
+      "name": "one unavailable link",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "unavailable",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000041"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a link that was no node link",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "unavailable",
+            "link": ""
+          }
+        ]
+      }
+    },
+    {
+      "name": "the longest texts, counted as characters",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000003",
+            "kind": "KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK",
+            "title": "\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a\ud83c\udf0a",
+            "path": [
+              "\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c\u017c",
+              "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss"
+            ],
+            "date": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "entries": 4294967295,
+            "collections": 0,
+            "members": [
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000020",
+                "kind": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+                "title": "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000021",
+                "kind": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+                "title": "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000022",
+                "kind": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+                "title": "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000023",
+                "kind": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+                "title": "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000024",
+                "kind": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+                "title": "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000025",
+                "kind": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+                "title": "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000026",
+                "kind": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+                "title": "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000027",
+                "kind": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+                "title": "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT"
+              }
+            ],
+            "more": 4294967287
+          }
+        ]
+      }
+    },
+    {
+      "name": "twelve of the longest links",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "Quay",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "Quay",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "Quay",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/03aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "Quay",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/04aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "Quay",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/05aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "Quay",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/06aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "Quay",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/07aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "Quay",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/08aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "Quay",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/09aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "Quay",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/10aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "Quay",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/11aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "Quay",
+            "path": []
+          }
+        ]
+      }
+    },
+    {
+      "name": "the last time and the highest counts",
+      "card": {
+        "v": 1,
+        "as_of_ms": 9007199254740991,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000007",
+            "kind": "Collection",
+            "title": "Quay",
+            "path": ["Harbor", "Boats"],
+            "entries": 4294967295,
+            "collections": 4294967295
+          }
+        ]
+      }
+    },
+    {
+      "name": "markup, a link and quotes in the texts",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000006",
+            "kind": "<b>Resource</b>",
+            "title": "<img src=x onerror=alert(1)> \"keeper://d/harbor/node/x\" </script><!--",
+            "path": ["<script>alert(1)</script>", "a & b"]
+          }
+        ]
+      }
+    }
+  ],
+  "refused": [
+    {
+      "name": "another version",
+      "card": {
+        "v": 2,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "no version",
+      "card": {
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "no stone",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": []
+      }
+    },
+    {
+      "name": "thirteen stones",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "unavailable",
+            "link": ""
+          },
+          {
+            "state": "unavailable",
+            "link": ""
+          },
+          {
+            "state": "unavailable",
+            "link": ""
+          },
+          {
+            "state": "unavailable",
+            "link": ""
+          },
+          {
+            "state": "unavailable",
+            "link": ""
+          },
+          {
+            "state": "unavailable",
+            "link": ""
+          },
+          {
+            "state": "unavailable",
+            "link": ""
+          },
+          {
+            "state": "unavailable",
+            "link": ""
+          },
+          {
+            "state": "unavailable",
+            "link": ""
+          },
+          {
+            "state": "unavailable",
+            "link": ""
+          },
+          {
+            "state": "unavailable",
+            "link": ""
+          },
+          {
+            "state": "unavailable",
+            "link": ""
+          },
+          {
+            "state": "unavailable",
+            "link": ""
+          }
+        ]
+      }
+    },
+    {
+      "name": "a field of the agent's",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21"
+          }
+        ],
+        "title": "Look here"
+      }
+    },
+    {
+      "name": "another state",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "hidden",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "no state",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "an unavailable stone that says why",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "unavailable",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "reason": "deleted"
+          }
+        ]
+      }
+    },
+    {
+      "name": "an unavailable stone with a title",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "unavailable",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "title": "Tide tables"
+          }
+        ]
+      }
+    },
+    {
+      "name": "an unavailable stone that echoes any string",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "unavailable",
+            "link": "look here"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a shown stone with no link",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a shown stone with a path link",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/path/notes/tide.md",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a shown stone with a web address",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "https://example.com/",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a shown stone with an unknown field",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21",
+            "html": "<b>x</b>"
+          }
+        ]
+      }
+    },
+    {
+      "name": "no path",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a title over its length",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "ttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a kind over its length",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a path step over its length",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"],
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a date over its length",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a count below zero",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21",
+            "entries": -1
+          }
+        ]
+      }
+    },
+    {
+      "name": "a count that is not whole",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21",
+            "collections": 1.5
+          }
+        ]
+      }
+    },
+    {
+      "name": "a count over 32 bits",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21",
+            "entries": 4294967296
+          }
+        ]
+      }
+    },
+    {
+      "name": "a time past what a page can count",
+      "card": {
+        "v": 1,
+        "as_of_ms": 9007199254740992,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a time that is not whole",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1.5,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a date that is null",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "a entries that is null",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21",
+            "entries": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "a collections that is null",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21",
+            "collections": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "a members that is null",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21",
+            "members": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "a more that is null",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21",
+            "more": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "a line break in a title",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide\ntables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a control character in a kind",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource\u0085",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a line separator in a path",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor\u2028Boats"],
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a direction override in a title",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide \u202eselbat",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a direction isolate in a date",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "\u20662026"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a direction mark in a member",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000002",
+            "kind": "Collection",
+            "title": "Boats",
+            "path": ["Harbor"],
+            "entries": 27,
+            "collections": 3,
+            "members": [
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000010",
+                "kind": "Resource",
+                "title": "Boat\u200f"
+              }
+            ],
+            "more": 22
+          }
+        ]
+      }
+    },
+    {
+      "name": "nine members",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000002",
+            "kind": "Collection",
+            "title": "Boats",
+            "path": ["Harbor"],
+            "entries": 27,
+            "collections": 3,
+            "members": [
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000010",
+                "kind": "Resource",
+                "title": "Boat"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000011",
+                "kind": "Resource",
+                "title": "Boat"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000012",
+                "kind": "Resource",
+                "title": "Boat"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000013",
+                "kind": "Resource",
+                "title": "Boat"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000014",
+                "kind": "Resource",
+                "title": "Boat"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000015",
+                "kind": "Resource",
+                "title": "Boat"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000016",
+                "kind": "Resource",
+                "title": "Boat"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000017",
+                "kind": "Resource",
+                "title": "Boat"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000018",
+                "kind": "Resource",
+                "title": "Boat"
+              }
+            ],
+            "more": 22
+          }
+        ]
+      }
+    },
+    {
+      "name": "a member with no link",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000002",
+            "kind": "Collection",
+            "title": "Boats",
+            "path": ["Harbor"],
+            "entries": 27,
+            "collections": 3,
+            "members": [
+              {
+                "link": "",
+                "kind": "Resource",
+                "title": "Boat"
+              }
+            ],
+            "more": 22
+          }
+        ]
+      }
+    },
+    {
+      "name": "a member with a path",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000002",
+            "kind": "Collection",
+            "title": "Boats",
+            "path": ["Harbor"],
+            "entries": 27,
+            "collections": 3,
+            "members": [
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000010",
+                "kind": "Resource",
+                "title": "Boat",
+                "path": []
+              }
+            ],
+            "more": 22
+          }
+        ]
+      }
+    },
+    {
+      "name": "members beside another stone",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000002",
+            "kind": "Collection",
+            "title": "Boats",
+            "path": ["Harbor"],
+            "entries": 27,
+            "collections": 3,
+            "members": [
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000010",
+                "kind": "Collection",
+                "title": "Boat 1"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000011",
+                "kind": "Collection",
+                "title": "Boat 2"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000012",
+                "kind": "Collection",
+                "title": "Boat 3"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000013",
+                "kind": "Resource",
+                "title": "Boat 4"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000014",
+                "kind": "Resource",
+                "title": "Boat 5"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000015",
+                "kind": "Resource",
+                "title": "Boat 6"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000016",
+                "kind": "Resource",
+                "title": "Boat 7"
+              },
+              {
+                "link": "keeper://d/harbor/node/01JH0000000000000000000017",
+                "kind": "Resource",
+                "title": "Boat 8"
+              }
+            ],
+            "more": 22
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "more with no members",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21",
+            "more": 3
+          }
+        ]
+      }
+    },
+    {
+      "name": "a link over its length",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "Tide tables",
+            "path": ["Harbor", "Boats"],
+            "date": "2026-12-21"
+          }
+        ]
+      }
+    },
+    {
+      "name": "an answer over its bytes",
+      "card": {
+        "v": 1,
+        "as_of_ms": 1797926400000,
+        "stones": [
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/01aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/03aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/04aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/05aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/06aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/07aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/08aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/09aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/10aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt",
+            "path": []
+          },
+          {
+            "state": "shown",
+            "link": "keeper://d/harbor/node/11aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "Resource",
+            "title": "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt",
+            "path": []
+          }
+        ]
+      }
+    }
+  ],
+  "links": [
+    {
+      "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+      "node": true
+    },
+    {
+      "link": "KEEPER://d/harbor/node/a",
+      "node": true
+    },
+    {
+      "link": "keeper://d/harbor/node/a%2Fb",
+      "node": true
+    },
+    {
+      "link": "keeper://d/harbor/node/01aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "node": true
+    },
+    {
+      "link": "keeper://d/harbor/node/01aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "node": false
+    },
+    {
+      "link": "",
+      "node": false
+    },
+    {
+      "link": "keeper://d/harbor/path/notes/tide.md",
+      "node": false
+    },
+    {
+      "link": "keeper://view/journey",
+      "node": false
+    },
+    {
+      "link": "keeper://view/journey?focus=keeper%3A%2F%2Fd%2Fharbor%2Fnode%2Fa",
+      "node": false
+    },
+    {
+      "link": "keeper://sessions/a",
+      "node": false
+    },
+    {
+      "link": "keeper://setup",
+      "node": false
+    },
+    {
+      "link": "dev.tgorka.keeper://d/harbor/node/a",
+      "node": false
+    },
+    {
+      "link": "https://example.com/d/harbor/node/a",
+      "node": false
+    },
+    {
+      "link": "keeper://d/harbor/node/",
+      "node": false
+    },
+    {
+      "link": "keeper://d/harbor/node/a/b",
+      "node": false
+    },
+    {
+      "link": "keeper://d/harbor/node/a?x=1",
+      "node": false
+    },
+    {
+      "link": "keeper://d/harbor/node/a#x",
+      "node": false
+    },
+    {
+      "link": "keeper://d/harbor/node/a%0Ab",
+      "node": false
+    },
+    {
+      "link": "keeper://d/harbor/node/%zz",
+      "node": false
+    },
+    {
+      "link": "keeper://d/Harbor/node/a",
+      "node": false
+    },
+    {
+      "link": " keeper://d/harbor/node/01JH0000000000000000000001",
+      "node": false
+    }
+  ]
+}

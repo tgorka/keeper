@@ -1,0 +1,10 @@
+body {
+  margin: 0;
+}
+
+#card {
+  padding: 12px;
+  font:
+    14px / 1.4 system-ui,
+    sans-serif;
+}
