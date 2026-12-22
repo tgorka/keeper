@@ -13,7 +13,6 @@ import type {
   PlacesDoc,
   PlacesPort,
 } from "@/components/graph-journey/places/contract";
-import { PIN_SLOTS } from "@/components/graph-journey/places/contract";
 import type { SearchQuestion } from "@/components/graph-journey/search-question";
 import { logFailure } from "@/lib/failure";
 import {
@@ -22,6 +21,7 @@ import {
   listenJourneyPlacesChanged,
 } from "@/lib/ipc/client";
 import type { JourneyPlacesVm } from "@/lib/ipc/gen/JourneyPlacesVm";
+import { PIN_SLOTS } from "./pin-slots";
 
 const isText = (value: unknown): value is string => typeof value === "string";
 const isTexts = (value: unknown) => Array.isArray(value) && value.every(isText);

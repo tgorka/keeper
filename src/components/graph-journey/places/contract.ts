@@ -14,8 +14,8 @@ import type { SearchQuestion } from "../search-question";
 
 // ── What keeper keeps for the person on this device ──────────────────────────────────────────
 
-/** The flags there is room for. A slot keeps its place when another empties. */
-export const PIN_SLOTS = 5;
+/** A slot keeps its place when another empties. */
+export { PIN_SLOTS } from "@/lib/places/pin-slots";
 
 export type Pin =
   /** A feature, by {@link PlaceVm.id}. */
