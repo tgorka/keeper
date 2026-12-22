@@ -344,7 +344,7 @@ interface PlacesProps {
   /** How many stones the right bank draws. */
   onBankShown(count: number): void;
   /** An edge's name was pressed: say what it is. */
-  onEdgeName(edge: DrawnEdge, button: HTMLElement): void;
+  onEdgeName?(edge: DrawnEdge, button: HTMLElement): void;
   edgeTitle(id: string): string | undefined;
 }
 
@@ -2033,7 +2033,10 @@ export default function RiverView({
   const edgeTitle = useCallback((id: string) => ends.get(id)?.title, [ends]);
   const onEdgeName = (edge: DrawnEdge, anchor: HTMLElement) => {
     const relation = atlas === null ? null : relationOf(edge, ends, atlas, shown.hidden);
-    setRelated(relation === null ? null : { relation, anchor });
+    // The same name pressed again closes what it said.
+    setRelated((open) =>
+      relation === null || open?.anchor === anchor ? null : { relation, anchor },
+    );
   };
   const goEnd = ({ id, kind, link }: RelationEnd) => {
     if (kind !== PLACE_END) {
@@ -3382,7 +3385,7 @@ export default function RiverView({
                   returnedTo={walk.returnedTo}
                   tops={tops}
                   onBankShown={river.setBankShown}
-                  onEdgeName={onEdgeName}
+                  onEdgeName={standing ? undefined : onEdgeName}
                   edgeTitle={edgeTitle}
                   onActivate={activate}
                   onSelectRow={selectFile}
@@ -3430,15 +3433,6 @@ export default function RiverView({
                         ? "full"
                         : "summary"
                   }
-                />
-              )}
-              {related !== null && (
-                <RelationNote
-                  relation={related.relation}
-                  anchor={related.anchor}
-                  onAsk={askFrom}
-                  onGo={goEnd}
-                  onClose={() => setRelated(null)}
                 />
               )}
             </nav>
@@ -3502,6 +3496,16 @@ export default function RiverView({
           </div>
         </div>
         <RiverContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
+        {/* Outside the map: a key or a press on the note is the note's. */}
+        {related !== null && (
+          <RelationNote
+            relation={related.relation}
+            anchor={related.anchor}
+            onAsk={askFrom}
+            onGo={goEnd}
+            onClose={() => setRelated(null)}
+          />
+        )}
         {atlas !== null && atlas.drives.length > 0 && (
           <JourneyActionDialog
             request={actionDialog}
