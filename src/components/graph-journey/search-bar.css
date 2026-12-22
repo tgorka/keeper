@@ -15,6 +15,11 @@
   box-shadow: none;
 }
 
+/* What the folded bar is limited to may be longer than it is. */
+.journey-search .journey-search-input:placeholder-shown {
+  text-overflow: ellipsis;
+}
+
 .journey-search-limits {
   flex: 0 1 auto;
   overflow: hidden;
@@ -30,5 +35,10 @@
 @container (max-width: 630px) {
   .journey-search[data-how="cypher"][data-state="open"] > .journey-search-sheet {
     flex-direction: column;
+  }
+
+  /* In line with the panel's own words. */
+  .journey-search[data-how="cypher"] .journey-search-where {
+    padding: 2px 16px 10px;
   }
 }

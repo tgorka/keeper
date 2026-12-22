@@ -29,7 +29,14 @@ import {
   type SearchHit,
 } from "./atlas";
 import type { CypherTitle, CypherVocabulary } from "./cypher/contract";
-import { keepRecent, type RecentSearch, readRecent, withRecent } from "./recent-searches";
+import {
+  keepQuery,
+  keepRecent,
+  type RecentSearch,
+  readQuery,
+  readRecent,
+  withRecent,
+} from "./recent-searches";
 import { NO_QUESTION, type SearchQuestion } from "./search-question";
 import { type Page, usePages } from "./use-pages";
 import type { RiverTick } from "./use-river";
@@ -389,9 +396,12 @@ export function useSearch(
   const [recent, setRecent] = useState<readonly RecentSearch[]>(readRecent);
   /**
    * The question left when the person went from words to a query, or back. A query stays until the
-   * person empties it, whatever ends the search: it takes work to write.
+   * person empties it, whatever ends the search or closes the River: it takes work to write.
    */
-  const left = useRef<Partial<Record<"words" | "cypher", SearchQuestion>>>({});
+  const [stored] = useState(readQuery);
+  const left = useRef<Partial<Record<"words" | "cypher", SearchQuestion>>>(
+    stored === null ? {} : { cypher: stored },
+  );
   /** A query that is written nowhere now; one the person emptied until the bar folds. */
   const [dropped, setDropped] = useState<{ query: SearchQuestion; meant: boolean } | null>(null);
   /** How the word began that is written large in the query it became. */
@@ -501,6 +511,7 @@ export function useSearch(
     const query = question.how === "cypher" ? question : left.current.cypher;
     return query === undefined || query.text.trim() === "" ? null : query;
   }, []);
+  useEffect(() => () => keepQuery(written()), [written]);
   /** `text` takes that one's place: it can be put back, unless it ran and is under Recent. */
   const displace = useCallback(
     (text: string, meant = false) => {
@@ -704,13 +715,14 @@ export function useSearch(
     fold: useCallback(() => {
       setUnfolded(false);
       remember();
+      keepQuery(written());
       setDropped((held) => (held?.meant ? null : held));
       // An empty query is nothing to come back to: the bar asks for words again.
       const { how, text, drives, under } = latest.current.question;
       if (how !== "cypher" || text.trim() !== "") return;
       left.current = {};
       setQuestion({ ...NO_QUESTION, drives, under });
-    }, [remember, setQuestion]),
+    }, [remember, setQuestion, written]),
     change,
     setHow,
     paste: useCallback(

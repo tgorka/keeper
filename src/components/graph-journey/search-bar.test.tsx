@@ -4,7 +4,7 @@
  * paste, what is under Recent, and a property by its short name.
  */
 import { EditorView } from "@codemirror/view";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { Cypher, GraphSearchInput } from "@/lib/core/gen/operations";
@@ -141,6 +141,19 @@ describe("a query somebody wrote is not lost", () => {
     fireEvent.click(document.querySelector(".journey-search-field") as HTMLElement);
     expect(recent()).toEqual([]);
     expect(said(await cypher())).toBe(wrong);
+  });
+
+  it("is still there when the River is closed and opened again", async () => {
+    await opened();
+    write(await cypher(), QUERY);
+    cleanup();
+    await opened();
+    const query = await cypher();
+    expect(said(query)).toBe(QUERY);
+    fireEvent.click(screen.getByRole("button", { name: "Empty the query" }));
+    cleanup();
+    await opened();
+    expect(said(await cypher())).toBe("");
   });
 
   it("is dropped by × in the panel alone, which stays there and can be undone", async () => {
