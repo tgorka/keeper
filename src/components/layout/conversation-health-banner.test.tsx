@@ -21,7 +21,15 @@ const ACCOUNT_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 function seedHealth(networkId: string, health: BridgeHealth, networkName = networkId) {
   bridgeHealthStore.getState().applySnapshot({
     sessions: [
-      { accountId: ACCOUNT_ID, networkId, networkName, health, lastCheckedMs: 1, detail: null },
+      {
+        accountId: ACCOUNT_ID,
+        networkId,
+        bot: `${networkId}bot`,
+        networkName,
+        health,
+        lastCheckedMs: 1,
+        detail: null,
+      },
     ],
   });
 }
@@ -74,5 +82,36 @@ describe("ConversationHealthBanner", () => {
     fireEvent.click(screen.getByRole("button", { name: "Re-link" }));
     // The shipped login Sheet opens — its title names the network being re-linked.
     expect(await screen.findByRole("dialog", { name: /Connect WhatsApp/ })).toBeInTheDocument();
+  });
+
+  it("offers no Re-link when the worst session is a self-hosted bridge", () => {
+    // Login drives the hosted bot, so re-linking from here would act on the wrong one.
+    bridgeHealthStore.getState().applySnapshot({
+      sessions: [
+        {
+          accountId: ACCOUNT_ID,
+          networkId: "discord",
+          bot: "discordbot",
+          networkName: "Discord",
+          health: "healthy",
+          lastCheckedMs: 1,
+          detail: null,
+        },
+        {
+          accountId: ACCOUNT_ID,
+          networkId: "discord",
+          bot: "sh-discordbot",
+          networkName: "Discord (self-hosted)",
+          health: "disconnected",
+          lastCheckedMs: 1,
+          detail: null,
+        },
+      ],
+    });
+    render(<ConversationHealthBanner accountId={ACCOUNT_ID} networkId="discord" />);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Discord (self-hosted) disconnected — messages may not arrive.",
+    );
+    expect(screen.queryByRole("button", { name: "Re-link" })).not.toBeInTheDocument();
   });
 });

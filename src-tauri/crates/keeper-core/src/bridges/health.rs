@@ -3,8 +3,9 @@
 //!
 //! A bridge session can silently die (device unlinked, token expired) and vanish for
 //! days. This module adds a per-session health state — [`BridgeHealth`] `{ Healthy,
-//! Degraded, Disconnected }`, keyed by `(account_id, network_id)` — fed by two legs
-//! into one machine:
+//! Degraded, Disconnected }`, keyed by `(account_id, network_id, bot)` — the bot
+//! localpart tells a hosted and a self-hosted bridge of one network apart
+//! (E01-REQ-22) — fed by two legs into one machine:
 //!
 //! - **Leg 1 (primary, real-time):** a Matrix event handler on the bot management
 //!   room classifies the bot's own notices as they arrive via the running sync
@@ -207,13 +208,15 @@ impl HealthState {
 }
 
 /// A monitored session's identity + resolved display name, paired with its pure
-/// [`HealthState`]. Keyed by `(account_id, network_id)` in the owning map.
+/// [`HealthState`]. Keyed by `(account_id, network_id, bot)` in the owning map.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitoredSession {
     /// Opaque keeper account id.
     pub account_id: String,
-    /// The stable machine `network_id` (the `protocol.id`) — the join key.
+    /// The stable catalogue `network_id` — the join key.
     pub network_id: String,
+    /// The bridge instance's bot localpart (e.g. `"sh-discordbot"`).
+    pub bot: String,
     /// The Network's display name for the card/banner copy.
     pub network_name: String,
     /// The pure per-session health state.
@@ -227,6 +230,7 @@ impl MonitoredSession {
         BridgeSessionHealthVm {
             account_id: self.account_id.clone(),
             network_id: self.network_id.clone(),
+            bot: self.bot.clone(),
             network_name: self.network_name.clone(),
             health: self.state.health(),
             last_checked_ms,
@@ -235,12 +239,23 @@ impl MonitoredSession {
     }
 }
 
-/// The stable per-session key `(account_id, network_id)` used to order and diff the
-/// monitored set.
-pub type SessionKey = (String, String);
+/// The stable per-session key `(account_id, network_id, bot)` used to order and diff
+/// the monitored set.
+pub type SessionKey = (String, String, String);
+
+impl MonitoredSession {
+    /// This session's [`SessionKey`].
+    pub fn key(&self) -> SessionKey {
+        (
+            self.account_id.clone(),
+            self.network_id.clone(),
+            self.bot.clone(),
+        )
+    }
+}
 
 /// Build a stable snapshot map from a set of monitored sessions and a shared
-/// `last_checked_ms`, keyed by `(account_id, network_id)` (a `BTreeMap` for
+/// `last_checked_ms`, keyed by `(account_id, network_id, bot)` (a `BTreeMap` for
 /// deterministic order). The pure input to [`diff_sessions`] and to the emitted
 /// [`BridgeHealthSnapshot`].
 pub fn snapshot_map(
@@ -314,7 +329,7 @@ pub struct HealthAggregator {
 }
 
 struct AggregatorState {
-    /// Every monitored session across all accounts, keyed `(account_id, network_id)`.
+    /// Every monitored session across all accounts, keyed `(account_id, network_id, bot)`.
     sessions: BTreeMap<SessionKey, MonitoredSession>,
     /// The last emitted snapshot map (for the pure `diff_sessions` cadence gate).
     last_emitted: BTreeMap<SessionKey, BridgeSessionHealthVm>,
@@ -384,16 +399,16 @@ impl HealthAggregator {
         Self::send(&mut state, &map);
     }
 
-    /// Apply one observation to the session keyed `(account_id, network_id)` and, if
+    /// Apply one observation to the session keyed `(account_id, network_id, bot)` and, if
     /// the session's effective state changed, recompute the whole snapshot and emit it
     /// — but only when the pure [`diff_sessions`] reports a real change (idempotent
     /// recompute → no emit). An observation for an unknown/unmonitored session is a
     /// no-op (only logged-in sessions have health).
-    pub fn observe(&self, account_id: &str, network_id: &str, obs: &HealthObservation) {
+    pub fn observe(&self, account_id: &str, network_id: &str, bot: &str, obs: &HealthObservation) {
         let Ok(mut state) = self.inner.lock() else {
             return;
         };
-        let key = (account_id.to_owned(), network_id.to_owned());
+        let key = (account_id.to_owned(), network_id.to_owned(), bot.to_owned());
         // Capture the health BEFORE applying so we can detect the transition **into**
         // `Disconnected` (Story 10.4): only a real transition notifies — a session that
         // stays `Disconnected` never re-notifies, and `apply` already reports no change
@@ -446,7 +461,7 @@ impl HealthAggregator {
             return;
         };
         let before = state.sessions.len();
-        state.sessions.retain(|(acct, _), _| acct != account_id);
+        state.sessions.retain(|(acct, _, _), _| acct != account_id);
         if state.sessions.len() == before {
             return;
         }
@@ -493,10 +508,11 @@ impl Drop for HandlerGuard {
 }
 
 /// One monitored session's live wiring inside a [`HealthMonitor`]: the session's stable
-/// `network_id`, the resolved bot management `Room`, the bot's MXID (to filter its
-/// notices), the network's grammar, and the mgmt-room handler guard.
+/// `network_id` and instance `bot`, the resolved bot management `Room`, the bot's MXID
+/// (to filter its notices), the network's grammar, and the mgmt-room handler guard.
 struct SessionWiring {
     network_id: String,
+    bot: String,
     room: Room,
     bot_mxid: OwnedUserId,
     grammar: BridgeHealthGrammar,
@@ -540,11 +556,13 @@ impl HealthMonitor {
             // (this runs automatically at launch). A session with no existing bot DM is
             // left unobserved (stays Healthy) rather than provoking a `create_dm`.
             let Some((room, bot_mxid)) =
-                crate::bridges::find_bot_room(&client, &session.network_id).await
+                crate::bridges::find_bot_room(&client, &session.network_id, Some(&session.bot))
+                    .await
             else {
                 tracing::debug!(
                     account_id = %account_id,
                     network_id = %session.network_id,
+                    bot = %session.bot,
                     "health: no existing bot management room; session unmonitored"
                 );
                 continue;
@@ -554,11 +572,13 @@ impl HealthMonitor {
                 bot_mxid.clone(),
                 account_id.clone(),
                 session.network_id.clone(),
+                session.bot.clone(),
                 grammar.clone(),
                 aggregator.clone(),
             );
             wirings.push(SessionWiring {
                 network_id: session.network_id.clone(),
+                bot: session.bot.clone(),
                 room,
                 bot_mxid,
                 grammar,
@@ -595,6 +615,7 @@ fn register_mgmt_handler(
     bot_mxid: OwnedUserId,
     account_id: String,
     network_id: String,
+    bot: String,
     grammar: BridgeHealthGrammar,
     aggregator: HealthAggregator,
 ) -> HandlerGuard {
@@ -603,6 +624,7 @@ fn register_mgmt_handler(
         let bot_mxid = bot_mxid.clone();
         let account_id = account_id.clone();
         let network_id = network_id.clone();
+        let bot = bot.clone();
         let grammar = grammar.clone();
         let aggregator = aggregator.clone();
         async move {
@@ -614,6 +636,7 @@ fn register_mgmt_handler(
                 aggregator.observe(
                     &account_id,
                     &network_id,
+                    &bot,
                     &HealthObservation::Notice {
                         health,
                         reason: body,
@@ -676,9 +699,9 @@ async fn run_liveness_tick(
         let pings = wirings
             .iter()
             .filter(|w| w.grammar.enable_ping)
-            .map(|wiring| async move { (&wiring.network_id, ping_once(wiring).await) });
-        for (network_id, obs) in futures_util::future::join_all(pings).await {
-            aggregator.observe(&account_id, network_id, &obs);
+            .map(|wiring| async move { (wiring, ping_once(wiring).await) });
+        for (wiring, obs) in futures_util::future::join_all(pings).await {
+            aggregator.observe(&account_id, &wiring.network_id, &wiring.bot, &obs);
         }
     }
 }
@@ -828,7 +851,11 @@ mod tests {
         let sessions = map_of(vec![session("acctA", "signal", BridgeHealth::Healthy)]);
         // Give the session a Network display name for the copy.
         let mut sessions = sessions;
-        if let Some(s) = sessions.get_mut(&("acctA".to_owned(), "signal".to_owned())) {
+        if let Some(s) = sessions.get_mut(&(
+            "acctA".to_owned(),
+            "signal".to_owned(),
+            "signalbot".to_owned(),
+        )) {
             s.network_name = "Signal".to_owned();
         }
         let aggregator = HealthAggregator::new(Box::new(|_snapshot| true), sessions);
@@ -848,7 +875,7 @@ mod tests {
         let notifier = CapturingNotifier::new();
         let config = Arc::new(NotifyConfig::new(true));
         let aggregator = notify_aggregator(notifier.clone(), config);
-        aggregator.observe("acctA", "signal", &disconnect_notice());
+        aggregator.observe("acctA", "signal", "signalbot", &disconnect_notice());
         assert_eq!(
             notifier.bodies(),
             vec!["Signal disconnected — re-link to keep receiving messages.".to_owned()]
@@ -869,10 +896,15 @@ mod tests {
         let notifier = CapturingNotifier::new();
         let config = Arc::new(NotifyConfig::new(true));
         let aggregator = notify_aggregator(notifier.clone(), config);
-        aggregator.observe("acctA", "signal", &disconnect_notice());
-        aggregator.observe("acctA", "signal", &disconnect_notice());
+        aggregator.observe("acctA", "signal", "signalbot", &disconnect_notice());
+        aggregator.observe("acctA", "signal", "signalbot", &disconnect_notice());
         // A sustained-silence ping timeout on an already-Disconnected session also no-ops.
-        aggregator.observe("acctA", "signal", &HealthObservation::PingTimeout);
+        aggregator.observe(
+            "acctA",
+            "signal",
+            "signalbot",
+            &HealthObservation::PingTimeout,
+        );
         assert_eq!(notifier.bodies().len(), 1, "one alert per drop");
     }
 
@@ -882,15 +914,16 @@ mod tests {
         let notifier = CapturingNotifier::new();
         let config = Arc::new(NotifyConfig::new(true));
         let aggregator = notify_aggregator(notifier.clone(), config);
-        aggregator.observe("acctA", "signal", &disconnect_notice());
+        aggregator.observe("acctA", "signal", "signalbot", &disconnect_notice());
         aggregator.observe(
             "acctA",
             "signal",
+            "signalbot",
             &HealthObservation::PingReply {
                 health: BridgeHealth::Healthy,
             },
         );
-        aggregator.observe("acctA", "signal", &disconnect_notice());
+        aggregator.observe("acctA", "signal", "signalbot", &disconnect_notice());
         assert_eq!(notifier.bodies().len(), 2, "each fresh drop notifies");
     }
 
@@ -903,6 +936,7 @@ mod tests {
         aggregator.observe(
             "acctA",
             "signal",
+            "signalbot",
             &HealthObservation::Notice {
                 health: BridgeHealth::Degraded,
                 reason: "reconnecting".to_owned(),
@@ -919,7 +953,7 @@ mod tests {
         let config = Arc::new(NotifyConfig::new(true));
         config.set_dnd_enabled(true);
         let aggregator = notify_aggregator(notifier.clone(), config);
-        aggregator.observe("acctA", "signal", &disconnect_notice());
+        aggregator.observe("acctA", "signal", "signalbot", &disconnect_notice());
         assert!(notifier.bodies().is_empty(), "DND suppresses the toast");
     }
 
@@ -1165,22 +1199,91 @@ mod tests {
 
     // --- diff_sessions idempotence ------------------------------------------
 
+    /// A session on the network's hosted bot (`{network}bot`).
     fn session(account: &str, network: &str, health: BridgeHealth) -> MonitoredSession {
+        instance_session(account, network, &format!("{network}bot"), health)
+    }
+
+    fn instance_session(
+        account: &str,
+        network: &str,
+        bot: &str,
+        health: BridgeHealth,
+    ) -> MonitoredSession {
         let mut state = HealthState::new_healthy();
         state.health = health;
         MonitoredSession {
             account_id: account.to_owned(),
             network_id: network.to_owned(),
+            bot: bot.to_owned(),
             network_name: network.to_owned(),
             state,
         }
     }
 
     fn map_of(sessions: Vec<MonitoredSession>) -> BTreeMap<SessionKey, MonitoredSession> {
-        sessions
-            .into_iter()
-            .map(|s| ((s.account_id.clone(), s.network_id.clone()), s))
-            .collect()
+        sessions.into_iter().map(|s| (s.key(), s)).collect()
+    }
+
+    #[test]
+    fn two_discord_bridges_of_one_account_change_independently() {
+        // A hosted and a self-hosted Discord bridge are two sessions (E01-REQ-22).
+        let sessions = map_of(vec![
+            instance_session("acctA", "discord", "discordbot", BridgeHealth::Healthy),
+            instance_session("acctA", "discord", "sh-discordbot", BridgeHealth::Healthy),
+        ]);
+        let emitted: Arc<StdMutex<Vec<BridgeHealthSnapshot>>> = Arc::default();
+        let sink_emitted = emitted.clone();
+        let aggregator = HealthAggregator::new(
+            Box::new(move |snapshot| {
+                sink_emitted.lock().expect("lock").push(snapshot);
+                true
+            }),
+            sessions,
+        );
+        aggregator.emit_initial();
+
+        aggregator.observe("acctA", "discord", "sh-discordbot", &disconnect_notice());
+
+        let health_of = |snapshot: &BridgeHealthSnapshot, bot: &str| {
+            snapshot
+                .sessions
+                .iter()
+                .find(|s| s.network_id == "discord" && s.bot == bot)
+                .map(|s| s.health)
+        };
+        let snapshots = emitted.lock().expect("lock").clone();
+        assert_eq!(snapshots.len(), 2, "the bootstrap and one change");
+        let last = &snapshots[1];
+        assert_eq!(last.sessions.len(), 2);
+        assert_eq!(health_of(last, "discordbot"), Some(BridgeHealth::Healthy));
+        assert_eq!(
+            health_of(last, "sh-discordbot"),
+            Some(BridgeHealth::Disconnected)
+        );
+
+        // The hosted one changes on its own, leaving the self-hosted one as it was.
+        aggregator.observe(
+            "acctA",
+            "discord",
+            "discordbot",
+            &HealthObservation::Notice {
+                health: BridgeHealth::Degraded,
+                reason: "reconnecting".to_owned(),
+            },
+        );
+        let snapshots = emitted.lock().expect("lock").clone();
+        let last = snapshots.last().expect("an emission");
+        assert_eq!(health_of(last, "discordbot"), Some(BridgeHealth::Degraded));
+        assert_eq!(
+            health_of(last, "sh-discordbot"),
+            Some(BridgeHealth::Disconnected)
+        );
+
+        // An observation for a bot that is not monitored changes nothing.
+        let before = emitted.lock().expect("lock").len();
+        aggregator.observe("acctA", "discord", "sh-otherbot", &disconnect_notice());
+        assert_eq!(emitted.lock().expect("lock").len(), before);
     }
 
     #[test]
