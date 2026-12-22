@@ -65,11 +65,21 @@ const SUBSETS = Array.from({ length: 31 }, (_, i) =>
   Array.from({ length: 5 }, (_, slot) => ((i + 1) & (1 << slot)) !== 0),
 );
 
-/** What the open inspector takes, as `river-view.tsx` reckons it. */
-const reserves = (width: number, height: number) =>
-  width <= 630
-    ? [0]
-    : [0, Math.min(168, Math.round(height * 0.24)), Math.min(310, Math.round(height * 0.42))];
+/**
+ * How tall the open inspector is, read from the running River (22 December 2026): its facts are in
+ * one line on a wide map and in two up to 960 px, and all of its properties take up to 357 px, never
+ * more than 54 % of the map (`.journey-water-inner`). The last is as low as the map can get.
+ */
+const inspectors = (width: number, height: number) => {
+  if (width <= 630) return [0];
+  const all = Math.min(357, Math.floor(height * 0.54));
+  return [0, width > 960 ? 130 : 231, all, Math.floor(height * 0.54)];
+};
+/**
+ * What must be left over the inspector for the current stone's 260×200 between the flags; a narrow
+ * map has a third source over that stone, not beside it.
+ */
+const enough = (width: number) => (width > 800 ? 330 : 375);
 
 /** The body is never lower (`river.css`), so a narrow window's map is not either. */
 const desktop = (width: number, height: number) => width > 800 || (width > 630 && height >= 630);
@@ -82,7 +92,7 @@ describe("flags and stones never meet", () => {
       let looked = 0;
       for (const width of WIDTHS) {
         for (const height of HEIGHTS) {
-          for (const bottomReserve of reserves(width, height)) {
+          for (const bottomReserve of new Set(inspectors(width, height))) {
             for (const incoming of [0, 1, 3]) {
               for (const filled of SUBSETS) {
                 const ask: PlacesAsk = {
@@ -103,6 +113,8 @@ describe("flags and stones never meet", () => {
                 if (flags.some((flag, slot) => (flag !== null) !== filled[slot]))
                   say("the wrong flags are up");
                 const foot = height - bottomReserve;
+                const inspector = { left: 0, top: foot, width, height: bottomReserve };
+                const roomy = desktop(width, height) && foot >= enough(width);
                 const up = flags.filter((flag): flag is FlagBox => flag !== null);
                 const topline = { left: 0, top: 0, width, height: TOPLINE_BOTTOM };
                 // A phone has the search field and Options at its foot (`river-controls.css`).
@@ -110,10 +122,11 @@ describe("flags and stones never meet", () => {
                 for (const [i, flag] of up.entries()) {
                   if (!inside(flag, width, foot)) say("a flag leaves the map");
                   if (meet(flag, topline)) say("a flag meets the topline");
+                  if (meet(flag, inspector)) say("a flag meets the inspector");
                   if (width <= 630 && meet(flag, bar)) say("a flag meets the bar at the foot");
                   if (up.slice(i + 1).some((other) => meet(flag, other))) say("two flags meet");
                 }
-                if (desktop(width, height) && room.river.bottom - room.river.top < 200)
+                if (roomy && room.river.bottom - room.river.top < 200)
                   say("the current stone's room is low");
                 for (const held of new Set([0, 1, 2, room.right.slots])) {
                   if (held > room.right.slots) continue;
@@ -175,7 +188,7 @@ describe("flags and stones never meet", () => {
                       if (
                         place === "river" &&
                         expanded &&
-                        desktop(width, height) &&
+                        roomy &&
                         (box.width < 260 || box.height < 200)
                       )
                         say(

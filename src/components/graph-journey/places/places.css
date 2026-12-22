@@ -331,19 +331,46 @@
   inset: -3px -10px -6px;
 }
 
-.place-flag[data-tone="live"] .place-reading {
+/* A clock and the button that has it: the button is pressed anywhere on the line. */
+.place-timed {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4em;
+  max-width: 100%;
+  min-height: 24px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.place-timed > .place-reading {
+  position: static;
+  flex: none;
+  min-height: 0;
+}
+
+.place-timed > .place-reading:focus-visible {
+  outline: none;
+}
+
+.place-timed:has(> .place-reading:focus-visible) {
+  outline: 2px solid var(--river-lantern);
+  outline-offset: 2px;
+}
+
+.place-flag[data-tone="live"] :is(.place-reading, .place-timed) {
   color: var(--journey-ink);
 }
 
-.place-flag[data-tone="fresh"] .place-reading {
+.place-flag[data-tone="fresh"] :is(.place-reading, .place-timed) {
   color: var(--river-lantern);
 }
 
-.place-flag[data-tone="warn"] .place-reading {
+.place-flag[data-tone="warn"] :is(.place-reading, .place-timed) {
   color: var(--place-warn);
 }
 
-.place-reading:hover .place-text {
+:is(.place-reading:hover, .place-timed:has(> .place-reading:hover)) .place-text {
   text-decoration: underline;
   text-decoration-thickness: 1px;
   text-underline-offset: 0.22em;
@@ -502,12 +529,32 @@
     linear-gradient(0deg, transparent, black 8px calc(100% - 12px), transparent);
 }
 
+/* The inspector's shade dims the words with what is under them: that must be darker for them. */
+.place-flag[data-shaded] .place-words::before {
+  background: linear-gradient(var(--river-scrim), var(--river-scrim)), var(--river-scrim-strong);
+}
+
 .place-flag[data-form="compact"] .place-name {
   font-size: 14px;
 }
 
-.place-flag[data-form="compact"] .place-reading {
+.place-flag[data-form="compact"] :is(.place-reading, .place-timed) {
   min-height: 20px;
+}
+
+/* The narrowest flag: what a press does is a sign without its ring, so the words are whole. */
+.place-timed[data-narrow] {
+  gap: 0.3em;
+}
+
+.place-timed[data-narrow] .place-digits {
+  letter-spacing: -0.05em;
+}
+
+.place-timed[data-narrow] .place-act {
+  width: 1.1em;
+  background: none;
+  box-shadow: none;
 }
 
 /* ── A phone: the cloths alone, in one row ── */
@@ -521,6 +568,22 @@
 .place-flag[data-form="phone"] .place-cloth {
   left: 50%;
   margin-left: calc(var(--flag-h) * -0.42);
+}
+
+/* From the cloth toward the middle of the screen, so none of it leaves the screen. */
+.place-flag[data-form="phone"] .place-said {
+  right: auto;
+  left: 0;
+}
+
+.place-flag[data-form="phone"][data-slot="2"] .place-said {
+  left: calc(50% - 23cqw);
+  width: 46cqw;
+}
+
+.place-flag[data-form="phone"]:is([data-slot="3"], [data-slot="4"]) .place-said {
+  right: 0;
+  left: auto;
 }
 
 /* What its reading would say, as a shape: a dot for what runs, a diamond for what is new, the

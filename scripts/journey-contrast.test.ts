@@ -24,7 +24,11 @@ import {
   STAGE,
 } from "../src/components/graph-journey/layout";
 import { GROUND, LOW_ROCK } from "../src/components/graph-journey/places/flags";
-import { type FlagBox, placesLayout } from "../src/components/graph-journey/places/slots";
+import {
+  type FlagBox,
+  overInspector,
+  placesLayout,
+} from "../src/components/graph-journey/places/slots";
 import { ASSET_DIR } from "./lib/journey-art";
 import {
   type Box,
@@ -608,6 +612,49 @@ describe("the pinned places' flags (epic-journey-places, OKR-7)", () => {
       expect(failures).toEqual([]);
     });
   }
+
+  it("keep their readings over an open inspector, whose shade reaches up to them", () => {
+    const river = readFileSync(join(ROOT, "src/components/graph-journey/river.css"), "utf8");
+    const pill = readToken(CSS, "river-pill");
+    expect(rule(".place-flag[data-shaded] .place-words::before")).toMatch(
+      /var\(--river-scrim\)[^;]*var\(--river-scrim-strong\)/,
+    );
+    // A reading's line ends this far over the flag's foot.
+    const foot = number('.place-flag[data-form="compact"] .place-words', /bottom: (\d+)px/);
+    for (const [selector, heights] of [
+      [".journey-water-inspector::before", [130, 206, 231]],
+      ['.journey-water-inspector[data-expanded="true"]::before', [230, 302, 357]],
+    ] as const) {
+      const at = river.indexOf(`\n${selector} {`);
+      const shade = river.slice(at, river.indexOf("\n}", at));
+      const reach = Number(/inset: -(\d+)px 0 0;/.exec(shade)?.[1]);
+      // The gradient's stops, from the inspector's foot up: how much of the pill, and where.
+      const stops = [
+        ...shade.matchAll(
+          /(?:var\(--river-pill\) (\d+)%, (?:black|transparent)\)|(transparent)) (\d+)%/g,
+        ),
+      ].map(([, share, , where]) => ({
+        alpha: share === undefined ? 0 : (pill.alpha * Number(share)) / 100,
+        where: Number(where) / 100,
+      }));
+      expect(stops.length, selector).toBeGreaterThanOrEqual(4);
+      for (const tall of heights) {
+        const here = (tall + overInspector(tall) + foot) / (tall + reach);
+        const i = stops.findIndex(({ where }) => where >= here);
+        const [low, high] = [stops[i - 1], stops[i]];
+        const part = (here - low.where) / (high.where - low.where);
+        const veil = { rgb: pill.rgb, alpha: low.alpha + part * (high.alpha - low.alpha) };
+        // White under both scrims: no art is brighter.
+        const ground = over(over([255, 255, 255], SCRIMS["scrim-strong"]), SCRIMS.scrim);
+        for (const ink of [over(ground, { rgb: INK, alpha: 0.8 }), LANTERN, WARN]) {
+          expect(
+            contrast(over(ink, veil), over(ground, veil)),
+            `${selector} at ${tall}px`,
+          ).toBeGreaterThanOrEqual(FLOOR);
+        }
+      }
+    }
+  });
 
   it("light the banner the person stands at, and none of its words", () => {
     const glow = rule(".place-flag[data-here]::before");

@@ -19,7 +19,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { useLongPress } from "@/hooks/use-long-press";
+import { type LongPressDetail, useLongPress } from "@/hooks/use-long-press";
 import { artSources } from "../art";
 import { PlaceClothArt } from "./cloth";
 import type { PlaceClock, PlaceCloth, PlaceIcon, PlaceReading, PlaceTone } from "./contract";
@@ -139,6 +139,45 @@ function Art({ name, className }: { name: string; className: string }) {
   );
 }
 
+/**
+ * The release that ends a hold is no press: where the menu came up under the finger, it would choose
+ * an entry. The next click is swallowed, unless something else was pressed first or it does not come.
+ */
+function ignoreRelease(flag: HTMLElement): void {
+  let timer: number | undefined;
+  const over = () => {
+    window.clearTimeout(timer);
+    window.removeEventListener("click", onClick, true);
+    window.removeEventListener("pointerdown", over, true);
+    window.removeEventListener("keydown", over, true);
+    window.removeEventListener("pointerup", onLift, true);
+    window.removeEventListener("pointercancel", onLift, true);
+  };
+  const onClick = (event: globalThis.MouseEvent) => {
+    over();
+    // On the flag itself the hold's own handlers do it (`useLongPress`).
+    if (event.target instanceof Node && flag.contains(event.target)) return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
+  const onLift = () => {
+    timer = window.setTimeout(over, 500);
+  };
+  window.addEventListener("click", onClick, true);
+  window.addEventListener("pointerdown", over, true);
+  window.addEventListener("keydown", over, true);
+  window.addEventListener("pointerup", onLift, true);
+  window.addEventListener("pointercancel", onLift, true);
+}
+
+/** A held cloth opens its menu, as a right click does, where the finger is. */
+function holdMenu({ target, clientX, clientY }: LongPressDetail): void {
+  ignoreRelease(target);
+  target.dispatchEvent(
+    new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX, clientY }),
+  );
+}
+
 /** Two lines beside the cloth, or the reading alone. */
 const hasName = (box: FlagBox) =>
   box.form === "full" || (box.form === "compact" && box.height >= 48);
@@ -146,35 +185,54 @@ const hasName = (box: FlagBox) =>
 const spoken = ({ text, act }: PlaceReading) =>
   act === undefined ? text : `${text}. ${act.label}`;
 
-/** What the reading shows: its mark, its words or its clock, and what a press does. */
-function Reading({ reading, roomy }: { reading: PlaceReading; roomy: boolean }) {
-  const { tone, text, clock, act } = reading;
+/** What the reading says: its mark, and its words or its clock. */
+function Says({ reading, roomy }: { reading: PlaceReading; roomy: boolean }) {
+  const { tone, text, clock, icon } = reading;
   const running = clock !== undefined && clock.sinceMs !== null;
-  return (
-    <>
-      {running || (tone === "live" && clock === undefined) ? (
-        <span className="place-dot" />
-      ) : tone === "warn" ? (
-        <PlaceGlyph icon="warning" className="place-glyph" />
-      ) : (
-        clock === undefined &&
-        reading.icon !== undefined && <PlaceGlyph icon={reading.icon} className="place-glyph" />
-      )}
-      {clock === undefined ? (
-        <span className="place-text">{text}</span>
-      ) : (
-        <span className="place-text">
-          {!running && roomy && "Paused "}
+  if (clock !== undefined) {
+    return (
+      <>
+        {running ? (
+          <span className="place-dot" />
+        ) : (
+          // In a narrow flag the word says it alone: it stays, the sign goes.
+          tone === "warn" && roomy && <PlaceGlyph icon="warning" className="place-glyph" />
+        )}
+        <span className="place-text" role="timer">
+          {!running && "Paused "}
           <Clock clock={clock} />
         </span>
+      </>
+    );
+  }
+  const glyph = tone === "warn" ? "warning" : icon;
+  return (
+    <>
+      {tone === "live" ? (
+        <span className="place-dot" />
+      ) : (
+        glyph !== undefined && <PlaceGlyph icon={glyph} className="place-glyph" />
       )}
-      {act?.icon !== undefined && (
-        <span className="place-act">
-          <PlaceGlyph icon={act.icon} />
-        </span>
-      )}
+      <span className="place-text">{text}</span>
     </>
   );
+}
+
+/** Moves a flag's sentence over the menu that opened with it, or under it where there is no room. */
+function clearOfMenu(sentence: HTMLElement): void {
+  sentence.style.translate = "";
+  const menu = document.querySelector('[role="menu"]')?.getBoundingClientRect();
+  if (menu === undefined) return;
+  const own = sentence.getBoundingClientRect();
+  const beside =
+    own.right <= menu.left ||
+    own.left >= menu.right ||
+    own.bottom <= menu.top ||
+    own.top >= menu.bottom;
+  if (beside) return;
+  const over = menu.top - 6 - own.bottom;
+  const least = (sentence.closest(".journey-map")?.getBoundingClientRect().top ?? 0) + 8;
+  sentence.style.translate = `0 ${own.top + over >= least ? over : menu.bottom + 6 - own.top}px`;
 }
 
 /** What a node that is gone, or whose drive is not here, says in place of its reading. */
@@ -197,20 +255,25 @@ function PlaceFlag({
   const { act } = reading;
   const says = useId();
   const [said, setSaid] = useState<string | null>(null);
+  const sentence = useRef<HTMLParagraphElement>(null);
   const clearing = useRef<number | undefined>(undefined);
   const busy = useRef(false);
   useEffect(() => () => window.clearTimeout(clearing.current), []);
 
-  const say = (sentence: string | null) => {
+  const say = (words: string | null) => {
     window.clearTimeout(clearing.current);
-    setSaid(sentence);
-    if (sentence !== null) clearing.current = window.setTimeout(() => setSaid(null), SAID_MS);
+    setSaid(words);
+    if (words !== null) clearing.current = window.setTimeout(() => setSaid(null), SAID_MS);
   };
 
   /** Not here: says why, and its menu offers to take the flag down. */
   const refuse = (event: MouseEvent<HTMLElement>, why: string) => {
     say(why);
     onMenu(event, slot);
+    // Both are up before the next frame is drawn, and the menu has found its place by then.
+    requestAnimationFrame(() => {
+      if (sentence.current !== null) clearOfMenu(sentence.current);
+    });
   };
 
   const go = (event: MouseEvent<HTMLButtonElement>) => {
@@ -237,6 +300,8 @@ function PlaceFlag({
 
   const phone = box.form === "phone";
   const named = hasName(box);
+  const clocked = reading.clock !== undefined;
+  const narrow = box.width <= 168 ? "" : undefined;
   const { rock, floor } = GROUND[slot];
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: the menu opens from either button in it
@@ -244,6 +309,7 @@ function PlaceFlag({
       className="place-flag"
       data-slot={slot}
       data-form={box.form}
+      data-shaded={box.shaded ? "" : undefined}
       data-tone={reading.tone}
       data-here={here ? "" : undefined}
       data-away={away === null ? undefined : ""}
@@ -287,12 +353,12 @@ function PlaceFlag({
             {reading.tone === "warn" && <PlaceGlyph icon="warning" />}
           </span>
         )}
-        {phone && (
-          <span id={says} className="sr-only">
-            {reading.text}
-          </span>
-        )}
       </button>
+      {phone && (
+        <span id={says} className="sr-only">
+          {reading.text}
+        </span>
+      )}
       {!phone && (
         <div className="place-words" data-lines={named ? 2 : 1}>
           {named && (
@@ -302,20 +368,30 @@ function PlaceFlag({
               <span>{title}</span>
             </span>
           )}
-          <button
-            type="button"
-            className="place-reading"
-            aria-label={spoken(reading)}
-            aria-disabled={act?.off ? true : undefined}
-            title={spoken(reading)}
-            onClick={read}
-          >
-            <Reading reading={reading} roomy={box.width >= 168} />
-          </button>
+          {/* A clock stands beside its button, not in it: a name that ticked would be read out again
+              and again, and one that did not would say another time than the one shown. */}
+          <span className={clocked ? "place-timed" : "contents"} data-narrow={narrow}>
+            {clocked && <Says reading={reading} roomy={narrow === undefined} />}
+            <button
+              type="button"
+              className="place-reading"
+              aria-label={spoken(reading)}
+              aria-disabled={act?.off ? true : undefined}
+              title={spoken(reading)}
+              onClick={read}
+            >
+              {!clocked && <Says reading={reading} roomy={narrow === undefined} />}
+              {act?.icon !== undefined && (
+                <span className="place-act">
+                  <PlaceGlyph icon={act.icon} />
+                </span>
+              )}
+            </button>
+          </span>
         </div>
       )}
       {said !== null && (
-        <p className="place-said" role="alert">
+        <p ref={sentence} className="place-said" role="alert">
           {said}
         </p>
       )}
@@ -337,7 +413,8 @@ function Tray({ boxes }: { boxes: readonly FlagBox[] }) {
   );
 }
 
-/** Says aloud that a quiet place now needs the person, and nothing else a reading does. */
+/** Says aloud that a place now needs the person, whatever it said before, and nothing else a reading
+ * does. A flag that goes up warning is seen by whoever put it there. */
 function useWarning(flags: readonly (Flag | null)[]): string {
   const [said, setSaid] = useState("");
   const tones = useRef(new Map<string, PlaceTone>());
@@ -346,7 +423,7 @@ function useWarning(flags: readonly (Flag | null)[]): string {
     const up = flags.filter((flag) => flag !== null);
     tones.current = new Map(up.map(({ key, reading }) => [key, reading.tone]));
     const warns = up.filter(({ reading }) => reading.tone === "warn");
-    const turned = warns.filter(({ key }) => before.get(key) === "quiet");
+    const turned = warns.filter(({ key }) => before.has(key) && before.get(key) !== "warn");
     if (turned.length > 0) {
       setSaid(turned.map(({ title, reading }) => `${title}: ${reading.text}`).join(". "));
     } else if (warns.length === 0) {
@@ -358,7 +435,7 @@ function useWarning(flags: readonly (Flag | null)[]): string {
 }
 
 export function PlaceFlags({ flags, boxes, motion, onGo, onReading, onMenu }: PlaceFlagsProps) {
-  const press = useLongPress();
+  const press = useLongPress({ onLongPress: holdMenu });
   const warning = useWarning(flags);
   const up = flags.flatMap((flag, slot) => {
     const box = boxes[slot];

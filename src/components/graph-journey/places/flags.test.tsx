@@ -116,6 +116,18 @@ describe("a flag's two buttons", () => {
     expect(here).toHaveFocus();
   });
 
+  it("has the running time beside the button that has it, never as part of its name", () => {
+    up();
+    const pause = button("Recording, 12 minutes 41 seconds. Pause recording");
+    expect(pause).toHaveTextContent("");
+    const time = screen.getByRole("timer");
+    expect(time).toHaveTextContent("12:41");
+    expect(pause.parentElement).toContainElement(time);
+    act(() => vi.advanceTimersByTime(3000));
+    expect(time).toHaveTextContent("12:44");
+    expect(pause).toHaveAccessibleName("Recording, 12 minutes 41 seconds. Pause recording");
+  });
+
   it("says why a place cannot be opened, and offers its menu", () => {
     const why = "neuradrive is not on this device.";
     const { onGo, onReading, onMenu } = up(fixture({ 1: { away: why } }));
@@ -127,6 +139,48 @@ describe("a flag's two buttons", () => {
     expect(onMenu).toHaveBeenCalledTimes(2);
     expect(onGo).not.toHaveBeenCalled();
     expect(onReading).not.toHaveBeenCalled();
+  });
+});
+
+describe("a sentence and the menu that opens with it", () => {
+  /** jsdom lays nothing out: each part answers where the River had it. */
+  const rects = (menu: [number, number, number, number]) => {
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: Element,
+    ) {
+      if (this.matches('[role="menu"]')) return new DOMRect(...menu);
+      if (this.matches(".place-said")) return new DOMRect(676, 694, 264, 32);
+      return new DOMRect(0, 28, 1500, 872);
+    });
+  };
+  const pressed = (menu: [number, number, number, number]) => {
+    rects(menu);
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((frame) =>
+      window.setTimeout(() => frame(0), 16),
+    );
+    const { onMenu } = up(fixture({ 4: { away: "Harbor plan is gone." } }));
+    onMenu.mockImplementation(() => {
+      const opened = document.createElement("div");
+      opened.setAttribute("role", "menu");
+      document.body.append(opened);
+    });
+    fireEvent.click(button("Go to Sync"));
+    act(() => vi.advanceTimersByTime(20));
+    document.body.querySelector('[role="menu"]')?.remove();
+    return screen.getByRole("alert").style.translate;
+  };
+
+  it("stands over the menu where that would cover it", () => {
+    // Its foot at 726, the menu's head at 680: six pixels over it.
+    expect(pressed([814, 680, 324, 212])).toBe("0 -52px");
+  });
+
+  it("stands under a menu that reaches the map's head", () => {
+    expect(pressed([814, 40, 324, 700])).toBe("0 52px");
+  });
+
+  it("stays where it is beside one", () => {
+    expect(pressed([950, 680, 324, 212])).toBe("");
   });
 });
 
@@ -290,6 +344,34 @@ describe("the menu", () => {
       expect(onGo).not.toHaveBeenCalled();
       fireEvent.click(cloth);
       expect(onGo).toHaveBeenCalledExactlyOnceWith(1);
+
+      // The menu came up under the finger: lifting it is no choice, and the next press is one.
+      const entry = document.createElement("button");
+      const chosen = vi.fn();
+      entry.addEventListener("click", chosen);
+      document.body.append(entry);
+      const hold = () => {
+        fireEvent.pointerDown(cloth, at);
+        act(() => vi.advanceTimersByTime(LONG_PRESS_MS));
+        fireEvent.pointerUp(entry, at);
+      };
+      hold();
+      fireEvent.click(entry);
+      expect(chosen).not.toHaveBeenCalled();
+      fireEvent.pointerDown(entry, at);
+      fireEvent.pointerUp(entry, at);
+      fireEvent.click(entry);
+      expect(chosen).toHaveBeenCalledOnce();
+      // A release that made no click takes none from what is pressed after it.
+      hold();
+      fireEvent.keyDown(entry, { key: "Enter" });
+      fireEvent.click(entry);
+      expect(chosen).toHaveBeenCalledTimes(2);
+      hold();
+      act(() => vi.advanceTimersByTime(600));
+      fireEvent.click(entry);
+      expect(chosen).toHaveBeenCalledTimes(3);
+      entry.remove();
     } finally {
       window.matchMedia = original;
     }
@@ -300,20 +382,53 @@ describe("what is said aloud", () => {
   const sync = (reading: PlaceReading) => fixture({ 4: { reading } });
   const status = () => screen.getByRole("status");
 
-  it("is only a quiet place that now needs the person", () => {
+  it("is a place that now needs the person, whatever it said before", () => {
     const { now } = up(sync({ tone: "warn", text: "2 conflicts" }));
+    // It was put up so: whoever did sees it.
     expect(status()).toBeEmptyDOMElement();
+    now(sync({ tone: "warn", text: "3 conflicts" }));
     now(sync({ tone: "live", text: "Sending 3 files" }));
-    now(sync({ tone: "warn", text: "1 conflict" }));
-    expect(status()).toBeEmptyDOMElement();
     now(sync({ tone: "quiet", text: "Up to date" }));
     now(sync({ tone: "fresh", text: "2 new" }));
     expect(status()).toBeEmptyDOMElement();
-    now(sync({ tone: "quiet", text: "Up to date" }));
     now(sync({ tone: "warn", text: "Offline" }));
     expect(status()).toHaveTextContent("Sync: Offline");
     now(sync({ tone: "quiet", text: "Up to date" }));
     expect(status()).toBeEmptyDOMElement();
+  });
+
+  it("is a recording that pauses by itself", () => {
+    const { now } = up();
+    const clock = { baseMs: 761_000, sinceMs: null };
+    now(
+      fixture({
+        0: { reading: { tone: "warn", text: "Paused, 12 minutes 41 seconds", clock } },
+      }),
+    );
+    expect(status()).toHaveTextContent("Recordings: Paused, 12 minutes 41 seconds");
+  });
+});
+
+describe("the narrowest flag", () => {
+  it("keeps the word Paused, and lets the warning's sign go", () => {
+    const paused = fixture({
+      0: {
+        reading: {
+          tone: "warn",
+          text: "Paused, 12 minutes 41 seconds",
+          clock: { baseMs: 761_000, sinceMs: null },
+          act: { id: "resume", label: "Go on recording", icon: "play", run: () => null },
+        },
+      },
+    });
+    const { container, unmount } = up(paused, [1500, 900]);
+    expect(screen.getByRole("timer")).toHaveTextContent("Paused 12:41");
+    expect(container.querySelector('[data-slot="0"] .place-glyph')).not.toBeNull();
+    unmount();
+    const narrow = up(paused, [640, 800]).container;
+    expect(screen.getByRole("timer")).toHaveTextContent("Paused 12:41");
+    expect(narrow.querySelector('[data-slot="0"] .place-glyph')).toBeNull();
+    expect(narrow.querySelector('[data-slot="0"] .place-act')).not.toBeNull();
   });
 });
 
@@ -393,7 +508,11 @@ describe("on the current stone", () => {
 describe("axe (OKR-7)", () => {
   const violations = async (root: Element) => {
     vi.useRealTimers();
-    const result = await axe.run(root, { resultTypes: ["violations"] });
+    const result = await axe.run(root, {
+      resultTypes: ["violations"],
+      // Off by default, and what a person who speaks to the screen depends on.
+      rules: { "label-content-name-mismatch": { enabled: true } },
+    });
     return result.violations.map(
       ({ id, nodes }) => `${id}: ${nodes.map((node) => node.target.join(" ")).join(", ")}`,
     );
