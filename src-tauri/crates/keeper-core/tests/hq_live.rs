@@ -4416,3 +4416,300 @@ async fn a_restored_map_removes_no_copy_until_it_is_reconciled() {
     post(&env("KEEPER_HQ_LIVE_ADMIN_LEAVE")).await;
     running.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Epic makidrive-home, story 4.3: a settings file saved in the person's own
+// drive, published by the server's own rule. Besides the variables above
+// (KEEPER_HQ_LIVE_OPERATOR_TOKEN must reach the admin path from here):
+//
+//   KEEPER_HQ_LIVE_SETTINGS_OWN=<KEEPER_HQ_LIVE_ACTOR's own personal domain>
+//   KEEPER_HQ_LIVE_SETTINGS_GROUP=<a group domain they are in, its `drive/card.toml` alone
+//       delegated to them, holding no documents>
+//   KEEPER_HQ_LIVE_SETTINGS_STRANGER=<a domain of the server they are not in>
+//
+// The test withdraws the delegation at its end.
+
+const CARD: &str = "drive/card.toml";
+
+fn a_card(purpose: &str) -> String {
+    format!("# Zażółć gęślą jaźń\r\nversion = 1\npurpose = \"{purpose}\"\n\n")
+}
+
+/// The person's Save of `<domain>-<document>.toml` in their own drive.
+async fn save_settings(
+    device: &Arc<Hq>,
+    file: String,
+    text: &str,
+) -> keeper_settings::publish::SettingsPublicationVm {
+    let (device, text) = (Arc::clone(device), text.to_owned());
+    let own = env("KEEPER_HQ_LIVE_SETTINGS_OWN");
+    let file = keeper_core::hq::publish::DriveFile::Path(format!("settings/{file}.toml"));
+    off(move || device.publish_settings(&own, &file, &text))
+        .await
+        .expect("a settings file")
+}
+
+/// How the file stands now.
+async fn stands_now(
+    device: &Arc<Hq>,
+    file: String,
+    text: &str,
+) -> keeper_settings::publish::SettingsPublicationVm {
+    let (device, text) = (Arc::clone(device), text.to_owned());
+    let own = env("KEEPER_HQ_LIVE_SETTINGS_OWN");
+    let file = keeper_core::hq::publish::DriveFile::Path(format!("settings/{file}.toml"));
+    off(move || device.settings_publication(&own, &file, &text))
+        .await
+        .expect("a settings file")
+}
+
+/// How the file stands once it is no longer on its way.
+async fn settled(
+    device: &Arc<Hq>,
+    file: String,
+    text: &str,
+) -> keeper_settings::publish::SettingsPublicationVm {
+    use keeper_settings::publish::SettingsPublicationState::Waiting;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let said = stands_now(device, file.clone(), text).await;
+        if said.state != Waiting {
+            return said;
+        }
+        assert!(Instant::now() < deadline, "still on its way: {said:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The document `key` of `domain` as `device` holds it: its text, its
+/// revision and who issued it.
+async fn document(device: &Arc<Hq>, domain: &str, key: &str) -> Option<(String, i64, String)> {
+    let replica = device.replica(domain).expect("held");
+    let rows = query(
+        &replica,
+        "SELECT value, revision, issuer FROM config_values WHERE key = ?1",
+        vec![json!(key)],
+    )
+    .await;
+    let row = rows.first()?;
+    let text = serde_json::from_str(row["value"].as_str()?).expect("a JSON string");
+    Some((
+        text,
+        row["revision"].as_i64()?,
+        row["issuer"].as_str()?.to_owned(),
+    ))
+}
+
+/// Wait until `device` holds `want` as `domain`'s card, at `revision`.
+async fn wait_card(device: &Arc<Hq>, domain: &str, want: &str, revision: i64) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let held = document(device, domain, CARD).await;
+        if held.as_ref().is_some_and(|(text, ..)| text == want) {
+            assert_eq!(held.expect("a card").1, revision, "written once");
+            return;
+        }
+        assert!(Instant::now() < deadline, "the card is {held:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// `path` of the operator's admin path.
+async fn admin(method: reqwest::Method, path: &str, body: Option<Value>) -> Value {
+    let url = format!("{}{path}", env("KEEPER_HQ_LIVE_URL"));
+    let mut request = reqwest::Client::new()
+        .request(method, url)
+        .bearer_auth(env("KEEPER_HQ_LIVE_OPERATOR_TOKEN"));
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let answer = request.send().await.expect("the admin path answers");
+    let status = answer.status();
+    let body: Value = answer.json().await.expect("json");
+    assert!(status.is_success(), "{path}: {status} {body}");
+    body
+}
+
+/// E04-REQ-13, E04-REQ-14 against the server's own rule: published to the
+/// byte and seen on another running device; refused in words, the row
+/// unchanged; waiting over a cut connection and a restart, the last Save
+/// alone written, once; and a delegation withdrawn while a card waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a running agents server and the settings domains; see the story 4.3 notes above"]
+async fn a_saved_settings_file_is_published_by_the_servers_rule() {
+    use keeper_core::org_account::layout::DeviceClass;
+    use keeper_settings::publish::SettingsPublicationState::{NotPublished, Published, Waiting};
+
+    let (server, operator, actor) = (
+        env("KEEPER_HQ_LIVE_URL"),
+        env("KEEPER_HQ_LIVE_OPERATOR_TOKEN"),
+        env("KEEPER_HQ_LIVE_ACTOR"),
+    );
+    let dbs = env("KEEPER_HQ_LIVE_DATABASES").split(',').count();
+    let group = env("KEEPER_HQ_LIVE_SETTINGS_GROUP");
+    let stranger = env("KEEPER_HQ_LIVE_SETTINGS_STRANGER");
+    let card = || format!("{group}-card");
+    let relay = Relay::start(server.trim_start_matches("http://").to_owned()).await;
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let platform = device(&scratch.path().join("one"));
+    let one = paired(&platform, &server, &operator, &actor, dbs).await;
+    // The same pairing behind the relay: its connection can be cut.
+    one.shutdown().await;
+    let token = platform
+        .keychain_get(&format!("agents-server/{server}"))
+        .expect("keychain")
+        .expect("paired");
+    platform
+        .keychain_set(&format!("agents-server/{}", relay.url()), &token)
+        .expect("keychain");
+    let one = hq(&platform, "hq_live settings");
+    one.start().await.expect("starts");
+    one.set_server(&relay.url())
+        .await
+        .expect("stores the address");
+    let connected = |s: &HqStatusVm| {
+        s.databases.len() == dbs
+            && s.databases
+                .iter()
+                .all(|db| db.state == HqDatabaseState::Connected)
+    };
+    wait_status(&one, "connects", connected, Duration::from_secs(30)).await;
+    let two = paired(
+        &device(&scratch.path().join("two")),
+        &server,
+        &operator,
+        &actor,
+        dbs,
+    )
+    .await;
+
+    // Published to the byte, as the person; the other device's Home has it.
+    let first = a_card("The first sentence.");
+    save_settings(&one, card(), &first).await;
+    let said = settled(&one, card(), &first).await;
+    assert_eq!(said.state, Published, "{said:?}");
+    wait_card(&two, &group, &first, 1).await;
+    let (_, _, issuer) = document(&two, &group, CARD).await.expect("a card");
+    assert_eq!(issuer, actor);
+    let home = {
+        let two = Arc::clone(&two);
+        off(move || two.home(DeviceClass::Desktop))
+            .await
+            .expect("known")
+    };
+    let drive = home.drives.iter().find(|drive| drive.domain == group);
+    assert_eq!(
+        drive.expect("the group's drive").purpose.as_deref(),
+        Some("The first sentence.")
+    );
+
+    // Refused here: a broken file, no delegation, and one answer for a
+    // domain the person is not in and for none at all.
+    let broken = save_settings(&one, card(), "version = 1\npurpose = \n").await;
+    assert_eq!(broken.state, NotPublished);
+    assert!(broken.sentence.contains("line 2"), "{broken:?}");
+    let features = save_settings(&one, format!("{group}-features"), "version = 1\n").await;
+    assert!(
+        features.sentence.contains("You may not change"),
+        "{features:?}"
+    );
+    let theirs = save_settings(&one, format!("{stranger}-card"), &first).await;
+    let nobodys = save_settings(&one, "nodrive-card".to_owned(), &first).await;
+    assert_eq!(theirs, nobodys);
+    assert_eq!(theirs.state, NotPublished);
+
+    // Refused by the server, for a word the device cannot know about, and
+    // not told apart.
+    let named = a_card(&format!("See {stranger}."));
+    save_settings(&one, card(), &named).await;
+    let said = settled(&one, card(), &named).await;
+    assert_eq!(
+        said.sentence,
+        "Not published. The server did not accept this document."
+    );
+    wait_card(&one, &group, &first, 1).await;
+
+    // Cut, two Saves, a restart: the last one alone is written, once.
+    let cut_off = |s: &HqStatusVm| {
+        s.databases
+            .iter()
+            .all(|db| db.state != HqDatabaseState::Connected)
+    };
+    relay.cut();
+    wait_status(&one, "is cut off", cut_off, Duration::from_secs(60)).await;
+    let replaced = a_card("Never published.");
+    let second = a_card("The second sentence.");
+    for text in [&replaced, &second] {
+        assert_eq!(save_settings(&one, card(), text).await.state, Waiting);
+    }
+    one.shutdown().await;
+    let one = hq(&platform, "hq_live settings");
+    one.start().await.expect("starts cut off");
+    assert_eq!(stands_now(&one, card(), &second).await.state, Waiting);
+    relay.restore();
+    assert_eq!(settled(&one, card(), &second).await.state, Published);
+    wait_card(&two, &group, &second, 2).await;
+
+    // The operator publishes while a card waits: theirs stays.
+    wait_status(&one, "connects again", connected, Duration::from_secs(60)).await;
+    relay.cut();
+    wait_status(&one, "is cut off again", cut_off, Duration::from_secs(60)).await;
+    let third = a_card("The third sentence.");
+    assert_eq!(save_settings(&one, card(), &third).await.state, Waiting);
+    let theirs = a_card("The operator's sentence.");
+    admin(
+        reqwest::Method::POST,
+        "/admin/config",
+        Some(json!({"op": "set", "domain": group, "key": CARD, "value": theirs})),
+    )
+    .await;
+    relay.restore();
+    let said = settled(&one, card(), &third).await;
+    assert!(
+        said.sentence.contains("changed elsewhere first"),
+        "{said:?}"
+    );
+    wait_card(&two, &group, &theirs, 3).await;
+    // Saved again, on purpose, it replaces it.
+    wait_card(&one, &group, &theirs, 3).await;
+    save_settings(&one, card(), &third).await;
+    assert_eq!(settled(&one, card(), &third).await.state, Published);
+    wait_card(&two, &group, &third, 4).await;
+
+    // The delegation withdrawn while a card waits: refused, the published
+    // one stays.
+    relay.cut();
+    wait_status(&one, "is cut off last", cut_off, Duration::from_secs(60)).await;
+    let last = a_card("The last sentence.");
+    assert_eq!(save_settings(&one, card(), &last).await.state, Waiting);
+    let map = admin(reqwest::Method::GET, "/admin/map", None).await;
+    admin(
+        reqwest::Method::POST,
+        "/admin/map",
+        Some(json!({
+            "request_id": ulid::Ulid::new().to_string(),
+            "expected_revision": map["revision"].as_i64().expect("a revision"),
+            "command": {
+                "op": "remove_settings_delegation", "domain": group, "actor_id": actor,
+                "key": CARD,
+            },
+        })),
+    )
+    .await;
+    relay.restore();
+    let said = settled(&one, card(), &last).await;
+    assert!(
+        said.sentence
+            .contains("You may not change that drive's card"),
+        "{said:?}"
+    );
+    let held = one.replica(&group).expect("held");
+    let refused = off(move || held.refused_commits("config_values"))
+        .await
+        .expect("reads");
+    assert_eq!(refused[0].rejection.code, "config.not_delegated");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    wait_card(&two, &group, &third, 4).await;
+    one.shutdown().await;
+    two.shutdown().await;
+}

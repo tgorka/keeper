@@ -787,6 +787,7 @@ export type { SessionTaskMoveVm } from "./gen/SessionTaskMoveVm";
 export type { SessionTaskVm } from "./gen/SessionTaskVm";
 export type { SessionTemplateEntryVm } from "./gen/SessionTemplateEntryVm";
 export type { SessionTreeVm } from "./gen/SessionTreeVm";
+export type { SettingsPublicationVm } from "./gen/SettingsPublicationVm";
 export type { SheetsVm } from "./gen/SheetsVm";
 export type { SheetVm } from "./gen/SheetVm";
 export type { ShellRegistryVm } from "./gen/ShellRegistryVm";
@@ -989,6 +990,7 @@ import type { SessionSpaceVm } from "./gen/SessionSpaceVm";
 import type { SessionTaskMoveVm } from "./gen/SessionTaskMoveVm";
 import type { SessionTemplateEntryVm } from "./gen/SessionTemplateEntryVm";
 import type { SessionTreeVm } from "./gen/SessionTreeVm";
+import type { SettingsPublicationVm } from "./gen/SettingsPublicationVm";
 import type { ShellRegistryVm } from "./gen/ShellRegistryVm";
 import type { ShownApprovalVm } from "./gen/ShownApprovalVm";
 import type { SpacesSnapshot } from "./gen/SpacesSnapshot";
@@ -8250,6 +8252,34 @@ export async function homeSubscribe(onVm: (vm: HomeVm) => void): Promise<string>
 /** Stop following this device's home. */
 export async function homeUnsubscribe(subscriptionId: string): Promise<void> {
   await invoke<void>("home_unsubscribe", { subscriptionId });
+}
+
+/**
+ * A file open in one of keeper's two editors: the stone's by its domain and entry, the Files
+ * viewer's by its drive on this device and its path there, each as Rust listed it.
+ */
+export type EditedFile =
+  | { domain: string; entryId: string }
+  | { profileId: string; subpath: string };
+
+/**
+ * The person's Save has just written `text` into `file`: publish it to its domain if it is a
+ * settings document of their own drive, and say how it stands; `null` for any other file. Called
+ * after a Save and nowhere else.
+ */
+export async function settingsPublish(
+  file: EditedFile,
+  text: string,
+): Promise<SettingsPublicationVm | null> {
+  return await invoke<SettingsPublicationVm | null>("settings_publish", { file, text });
+}
+
+/** How `file`, holding `text`, stands with its domain; `null` for a file that is no settings document. */
+export async function settingsPublication(
+  file: EditedFile,
+  text: string,
+): Promise<SettingsPublicationVm | null> {
+  return await invoke<SettingsPublicationVm | null>("settings_publication", { file, text });
 }
 
 /**

@@ -1,0 +1,459 @@
+//! A home document a person saved in their own drive, published: its text
+//! written to its domain's `config_values` row as that person.
+//!
+//! [`refusal`] judges the text before anything is written; [`save`] writes
+//! the row, or keeps the document waiting; [`publication`] says how it
+//! stands, for the line beside the file. The server is the authority and may
+//! still refuse what passes here.
+//!
+//! **Waiting.** While the replica has no live link the document is a file
+//! beside it, one per key, and not yet a commit: a commit in the outbox
+//! cannot be taken back, and a later Save must replace the document, not
+//! follow it. [`send_waiting`] commits it once the link is live.
+//!
+//! **The base.** A commit names the version of the row as it was at the Save,
+//! so a document published elsewhere in the meantime is a conflict, never
+//! silently replaced.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use keeper_ports::{LinkState, RowOp, Source, CONFLICT};
+use keeper_settings_api::config::{check_config_write, ConfigWriter};
+use keeper_settings_api::home::{HomeFault, LayerKind, CHANNELS_KEY, FEATURES_KEY, KEYS};
+use keeper_settings_api::publish::check_document;
+use keeper_settings_api::write::DomainKind;
+use keeper_settings_api::{limits, Refusal};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use ts_rs::TS;
+
+use crate::seed::row_text;
+use crate::SettingsError;
+
+/// The table of a domain's shared documents.
+const TABLE: &str = "config_values";
+
+/// How a settings file stands with its domain, as the editor shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SettingsPublicationVm {
+    pub state: SettingsPublicationState,
+    /// One line of plain English.
+    pub sentence: String,
+    /// Saving the same text again may publish it.
+    pub again: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum SettingsPublicationState {
+    /// The domain holds this text.
+    Published,
+    /// It is on its way, or waits for this device to be online.
+    Waiting,
+    NotPublished,
+}
+
+/// Why a document is not published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotPublished {
+    /// The file names no domain the person is in. One sentence for a domain
+    /// that exists and for one that does not.
+    NoSuchDrive,
+    /// The device opens several personal domains and cannot tell whose is
+    /// whose, as [`crate::home::read`] cannot.
+    SeveralPersonal,
+    /// The domain's documents never reached this device: what a write would
+    /// replace is not known.
+    NotHere,
+    /// The general domain: the operator's alone.
+    OperatorOnly,
+    /// The person holds no delegation of this key.
+    NotDelegated(&'static str),
+    Fault(HomeFault),
+    /// The text names a domain of the person's own list.
+    NamesDrive,
+    TooLong,
+    /// Another write of the row came first.
+    ChangedElsewhere,
+    /// The server refused it. Its reason is not said: it can tell that a word
+    /// in the text is the name of a domain the person is not in.
+    Refused,
+    /// The file holds a text its domain does not, and nobody pressed Save.
+    NotSaved,
+    /// The device could not write it.
+    Failed,
+}
+
+impl NotPublished {
+    fn sentence(&self) -> String {
+        match self {
+            Self::NoSuchDrive => {
+                "Not published. This file's name does not start with the name of a drive you \
+                 are in."
+                    .to_owned()
+            }
+            Self::SeveralPersonal => "Not published. This device opens more than one personal \
+                                      drive, so keeper cannot tell which is yours."
+                .to_owned(),
+            Self::NotHere => "Not published. That drive's settings are not on this device yet. \
+                              Save again in a moment."
+                .to_owned(),
+            Self::OperatorOnly => "Not published. Only the operator of your keeper server \
+                                   changes that drive's settings."
+                .to_owned(),
+            Self::NotDelegated(key) => format!(
+                "Not published. You may not change that drive's {}. The operator of your keeper \
+                 server can allow it.",
+                match *key {
+                    CHANNELS_KEY => "channel",
+                    FEATURES_KEY => "features",
+                    _ => "card",
+                }
+            ),
+            Self::Fault(fault) => format!("Not published. {fault}"),
+            Self::NamesDrive => "Not published. The text names a drive, and settings may not, \
+                                 even in a comment."
+                .to_owned(),
+            Self::TooLong => format!(
+                "Not published. This document is longer than {} KB.",
+                limits().setting_value_max_bytes / 1024
+            ),
+            Self::ChangedElsewhere => "Not published. These settings were changed elsewhere \
+                                       first. Save again to replace them."
+                .to_owned(),
+            Self::Refused => "Not published. The server did not accept this document.".to_owned(),
+            Self::NotSaved => "Not published yet. Save to publish it.".to_owned(),
+            Self::Failed => {
+                "Not published. keeper could not write it on this device. Save again.".to_owned()
+            }
+        }
+    }
+
+    /// Whether the same text, saved again, may be published: not one its own
+    /// words keep back, nor a file of the wrong name or domain.
+    fn again(&self) -> bool {
+        !matches!(
+            self,
+            Self::NoSuchDrive
+                | Self::SeveralPersonal
+                | Self::OperatorOnly
+                | Self::Fault(_)
+                | Self::NamesDrive
+                | Self::TooLong
+        )
+    }
+}
+
+impl From<NotPublished> for SettingsPublicationVm {
+    fn from(why: NotPublished) -> Self {
+        Self {
+            state: SettingsPublicationState::NotPublished,
+            sentence: why.sentence(),
+            again: why.again(),
+        }
+    }
+}
+
+/// The domain a document goes to, as this device knows it.
+#[derive(Clone, Copy)]
+pub struct Target<'a> {
+    pub source: &'a Source,
+    pub kind: DomainKind,
+    /// The keys discovery says the person was delegated there.
+    pub delegated: &'a [String],
+    /// Every domain the person is in.
+    pub domains: &'a [&'a str],
+    /// Where a document waits ([`send_waiting`]): the replica's own place.
+    pub waiting: &'a Path,
+}
+
+/// Why `text` may not be published as `key` in `target`, as far as this
+/// device can tell; `None` when it may.
+#[must_use]
+pub fn refusal(target: &Target<'_>, key: &'static str, text: &str) -> Option<NotPublished> {
+    let layer = match target.kind {
+        DomainKind::General => return Some(NotPublished::OperatorOnly),
+        DomainKind::Group => LayerKind::Group,
+        DomainKind::Personal => LayerKind::Person,
+    };
+    // The contract's own rule, as a member: discovery listed the domain.
+    let writer = ConfigWriter::Person {
+        role: None,
+        member: true,
+        delegated: target.delegated.to_vec(),
+    };
+    let ruled = check_config_write(&writer, target.kind, key, text, target.domains, &limits());
+    if ruled == Err(Refusal::ConfigNotDelegated) {
+        return Some(NotPublished::NotDelegated(key));
+    }
+    if let Err(fault) = check_document(key, text, layer) {
+        return Some(NotPublished::Fault(fault));
+    }
+    match ruled {
+        Ok(()) => None,
+        Err(Refusal::ConfigNamesDomain) => Some(NotPublished::NamesDrive),
+        // The key is one of three and well formed: only the length is left.
+        Err(Refusal::ConfigMalformed) => Some(NotPublished::TooLong),
+        Err(_) => Some(NotPublished::Refused),
+    }
+}
+
+/// The person saved `text` as `key` of `target`: whatever waited for the key
+/// is set aside, and the text is written, or waits for the link, unless
+/// [`refusal`] names a reason or the domain holds it already.
+///
+/// # Errors
+///
+/// Nothing was written and nothing waits.
+pub fn save(
+    target: &Target<'_>,
+    key: &'static str,
+    text: &str,
+    now_ms: i64,
+) -> Result<(), SettingsError> {
+    withdraw(target.waiting, key)?;
+    if refusal(target, key, text).is_some() {
+        return Ok(());
+    }
+    let row = Row::read(target.source, key)?;
+    if row.text.as_deref() == Some(text) {
+        return Ok(());
+    }
+    let sent = target.source.replica.row_writes(TABLE, key, None)?.pending;
+    // A commit of the row already on its way cannot be taken back: this one
+    // follows it.
+    if connected(target.source) || !sent.is_empty() {
+        // Over a row only that commit wrote there is no version to name.
+        let base = (row.version > 0 || sent.is_empty()).then_some(row.version);
+        match commit(target.source, key, text, base, now_ms) {
+            Ok(()) => return Ok(()),
+            // The replica may be closing to open again: the next one sends it.
+            Err(error) => tracing::warn!(
+                domain = %target.source.database, key, %error,
+                "a saved settings document was not written; it waits"
+            ),
+        }
+    }
+    keep(
+        target.waiting,
+        &Waiting {
+            key: key.to_owned(),
+            text: text.to_owned(),
+            base_version: row.version,
+        },
+    )
+}
+
+/// Commit the documents waiting in `waiting` for `source`'s domain, once its
+/// link is live. Each goes once: one a crash left behind its own commit is
+/// only dropped.
+///
+/// # Errors
+///
+/// What was not committed still waits.
+pub fn send_waiting(source: &Source, waiting: &Path, now_ms: i64) -> Result<(), SettingsError> {
+    if !connected(source) {
+        return Ok(());
+    }
+    for key in KEYS {
+        let Some(held) = held(waiting, key)? else {
+            continue;
+        };
+        let sent = source.replica.row_writes(TABLE, key, None)?.pending;
+        let there = Row::read(source, key)?.text;
+        if sent.is_empty() && there.as_deref() != Some(held.text.as_str()) {
+            commit(source, key, &held.text, Some(held.base_version), now_ms)?;
+        }
+        withdraw(waiting, key)?;
+    }
+    Ok(())
+}
+
+/// How `text`, the text of the file, stands as `key` of `target`.
+///
+/// # Errors
+///
+/// This device's own copy does not read.
+pub fn publication(
+    target: &Target<'_>,
+    key: &'static str,
+    text: &str,
+) -> Result<SettingsPublicationVm, SettingsError> {
+    let source = target.source;
+    let sent = source.replica.row_writes(TABLE, key, None)?.pending;
+    if !sent.is_empty() || held(target.waiting, key)?.is_some() {
+        return Ok(SettingsPublicationVm {
+            state: SettingsPublicationState::Waiting,
+            sentence: if connected(source) {
+                "Publishing…"
+            } else {
+                "Waiting. It is published when this device is online."
+            }
+            .to_owned(),
+            again: false,
+        });
+    }
+    if Row::read(source, key)?.text.as_deref() == Some(text) {
+        return Ok(SettingsPublicationVm {
+            state: SettingsPublicationState::Published,
+            sentence: "Published.".to_owned(),
+            again: false,
+        });
+    }
+    if let Some(why) = refusal(target, key, text) {
+        return Ok(why.into());
+    }
+    // The refusal of this very text: one of an older text says nothing of it.
+    let refused = source.replica.refused_commits(TABLE)?;
+    let Some(refused) = refused.iter().find(|refused| {
+        refused.rows.iter().any(|(table, row)| {
+            table == TABLE
+                && row.get("key").and_then(Value::as_str) == Some(key)
+                && text_of(source, row).as_deref() == Some(text)
+        })
+    }) else {
+        return Ok(NotPublished::NotSaved.into());
+    };
+    let why = match refused.rejection.code.as_str() {
+        CONFLICT => NotPublished::ChangedElsewhere,
+        code if code == Refusal::ConfigNotDelegated.code()
+            || code == Refusal::ConfigWriterRefused.code() =>
+        {
+            NotPublished::NotDelegated(key)
+        }
+        _ => NotPublished::Refused,
+    };
+    Ok(why.into())
+}
+
+fn connected(source: &Source) -> bool {
+    source.replica.state().link == LinkState::Connected
+}
+
+/// The row of a key as this device sees it, its own unsent writes included.
+struct Row {
+    text: Option<String>,
+    revision: i64,
+    /// The server's version of the row; 0 when the server holds none, which
+    /// as a base means "only if there is still none".
+    version: i64,
+}
+
+impl Row {
+    fn read(source: &Source, key: &str) -> Result<Row, SettingsError> {
+        let rows = source.replica.query(
+            "SELECT key, value, value_blob, revision, _sync_version AS version \
+             FROM config_values WHERE key = ?1",
+            &[json!(key)],
+        )?;
+        let Some(row) = rows
+            .iter()
+            .find(|row| row.get("key").and_then(Value::as_str) == Some(key))
+        else {
+            return Ok(Row {
+                text: None,
+                revision: 0,
+                version: 0,
+            });
+        };
+        let number = |column: &str| row.get(column).and_then(Value::as_i64).unwrap_or(0);
+        Ok(Row {
+            text: text_of(source, row),
+            revision: number("revision"),
+            version: number("version").max(0),
+        })
+    }
+}
+
+/// The document a row holds; `None` for one with no readable text, which is no
+/// document.
+fn text_of(source: &Source, row: &Map<String, Value>) -> Option<String> {
+    row_text(row, |blob| source.replica.cached_blob(blob)).ok()
+}
+
+fn commit(
+    source: &Source,
+    key: &str,
+    text: &str,
+    base_version: Option<i64>,
+    now_ms: i64,
+) -> Result<(), SettingsError> {
+    let writes = source.replica.row_writes(TABLE, key, None)?;
+    let mut earlier = writes.pending;
+    earlier.extend(writes.refused.into_iter().map(|refused| refused.commit_id));
+    let revision = Row::read(source, key)?.revision + 1;
+    let values = Map::from_iter([
+        ("key".to_owned(), json!(key)),
+        ("dir".to_owned(), json!(source.database)),
+        // A JSON column: the text as a JSON string.
+        ("value".to_owned(), json!(json!(text).to_string())),
+        ("value_blob".to_owned(), Value::Null),
+        ("revision".to_owned(), json!(revision)),
+        ("issuer".to_owned(), json!(source.actor)),
+        ("updated_at_ms".to_owned(), json!(now_ms)),
+        ("author_actor".to_owned(), json!(source.actor)),
+        ("author_client".to_owned(), json!(source.client)),
+    ]);
+    let op = RowOp::Upsert {
+        table: TABLE.to_owned(),
+        values,
+        base_version,
+    };
+    source.replica.mutate_superseding(vec![op], earlier)?;
+    source.replica.sync_now();
+    tracing::info!(domain = %source.database, key, "a settings document was sent to its domain");
+    Ok(())
+}
+
+/// One document waiting for the link.
+#[derive(Debug, Serialize, Deserialize)]
+struct Waiting {
+    key: String,
+    text: String,
+    /// The row's version at the Save ([`Row::version`]).
+    base_version: i64,
+}
+
+fn waiting_file(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{}.json", key.replace('/', "-")))
+}
+
+fn held(dir: &Path, key: &str) -> Result<Option<Waiting>, SettingsError> {
+    match std::fs::read(waiting_file(dir, key)) {
+        Ok(bytes) => serde_json::from_slice::<Waiting>(&bytes)
+            .map(|held| (held.key == key).then_some(held))
+            .map_err(|error| SettingsError::Malformed(error.to_string())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(waiting_error(&error)),
+    }
+}
+
+/// Whole or not at all, and on the disk before it is answered as waiting.
+fn keep(dir: &Path, waiting: &Waiting) -> Result<(), SettingsError> {
+    let bytes =
+        serde_json::to_vec(waiting).map_err(|error| SettingsError::Malformed(error.to_string()))?;
+    std::fs::create_dir_all(dir)
+        .and_then(|()| {
+            let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+            staged.write_all(&bytes)?;
+            staged.as_file().sync_all()?;
+            staged.persist(waiting_file(dir, &waiting.key))?;
+            Ok(())
+        })
+        .map_err(|error| waiting_error(&error))
+}
+
+fn withdraw(dir: &Path, key: &str) -> Result<(), SettingsError> {
+    match std::fs::remove_file(waiting_file(dir, key)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(waiting_error(&error)),
+        _ => Ok(()),
+    }
+}
+
+fn waiting_error(error: &std::io::Error) -> SettingsError {
+    SettingsError::Table(format!("a waiting document: {error}"))
+}

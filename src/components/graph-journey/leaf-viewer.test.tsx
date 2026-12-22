@@ -5,6 +5,7 @@
  * iframe, no request), PDF in the document viewer, TOML as text; a row with no file, a failed read
  * with Retry and a body that is not text; the breadcrumb from the root to the row; Esc and Back.
  */
+import { EditorView } from "@codemirror/view";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DOCUMENT_PDF_TESTID } from "@/components/viewers/document-viewer";
@@ -15,7 +16,12 @@ import {
 import { HTML_PANE_TESTID } from "@/components/viewers/raw-rendered-view";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphRiverNodeVm, GraphRiverOutput, ViewNode } from "@/lib/core/gen/operations";
-import { filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
+import {
+  filesReadonlyGet,
+  filesReadonlyText,
+  settingsPublication,
+  settingsPublish,
+} from "@/lib/ipc/client";
 import { readOnlyFileUrl, UNKNOWN_VIEWER_TESTID } from "@/lib/viewers";
 import {
   leafEntryId,
@@ -39,6 +45,8 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
   filesReadonlyGet: vi.fn(),
   filesReadonlyText: vi.fn(),
+  settingsPublication: vi.fn(async () => null),
+  settingsPublish: vi.fn(async () => null),
 }));
 
 const { onCloseRequested } = vi.hoisted(() => ({ onCloseRequested: vi.fn() }));
@@ -210,6 +218,69 @@ describe("which viewer (E02-REQ-33)", () => {
     fireEvent.click(within(dialog()).getByRole("button", { name: "Close viewer" }));
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(puts).toHaveLength(0);
+  });
+
+  describe("a settings file (E04-REQ-13, E04-REQ-14)", () => {
+    const FILE = { domain: "tgdrive", entryId: leafEntryId("f-2026-3") };
+    const said = () => document.querySelector('[data-slot="settings-publication"]');
+    const save = () => within(dialog()).getByRole("button", { name: "Save" });
+
+    /** The TOML leaf, its drive answering a put with `outcome`. */
+    async function edit(outcome: Record<string, unknown>): Promise<string> {
+      vi.mocked(settingsPublication).mockReset().mockResolvedValue(null);
+      vi.mocked(settingsPublish).mockReset().mockResolvedValue({
+        state: "published",
+        sentence: "Published.",
+        again: false,
+      });
+      const client = {
+        async call(operation: string, input: unknown) {
+          if (operation === "graph.view_node") return riverViewNode(input as ViewNode);
+          if (operation === "files.put") {
+            expect(settingsPublish).not.toHaveBeenCalled();
+            return { entry_id: FILE.entryId, ...outcome };
+          }
+          return { ok: true, kept: false };
+        },
+        watch: () => ({ started: Promise.resolve(), stop() {} }),
+        describe: () => Promise.reject(new Error("unused")),
+      };
+      resetCoreClientForTest(client as unknown as CoreClient);
+      open("f-2026-3");
+      await waitFor(() => expect(settingsPublication).toHaveBeenCalledTimes(1));
+      expect(vi.mocked(settingsPublication).mock.lastCall?.[0]).toEqual(FILE);
+      await waitFor(() => expect(document.querySelector(".cm-content")).not.toBeNull());
+      act(() => {
+        const view = EditorView.findFromDOM(document.querySelector(".cm-content") as HTMLElement);
+        view?.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: "version = 1\n" },
+        });
+      });
+      expect(settingsPublish).not.toHaveBeenCalled();
+      fireEvent.click(save());
+      await waitFor(() =>
+        expect(document.querySelector(".journey-viewer-banner, [role=alert]")).not.toBeNull(),
+      );
+      await act(async () => {});
+      return dialog().textContent ?? "";
+    }
+
+    it("is published by Save, once the drive has the text", async () => {
+      expect(await edit({ outcome: "accepted" })).toContain("Published.");
+      expect(settingsPublish).toHaveBeenCalledExactlyOnceWith(FILE, "version = 1\n");
+      expect(said()).toHaveAttribute("data-state", "published");
+      expect(save()).toBeDisabled();
+    });
+
+    it.each([
+      ["a proposal", { outcome: "proposed" }],
+      ["a conflict copy", { outcome: "conflict_copy", conflict: { name: "copy.toml" } }],
+      ["a refusal", { outcome: "refused", refused: "No." }],
+    ])("is not published by %s", async (_name, outcome) => {
+      await edit(outcome);
+      expect(settingsPublish).not.toHaveBeenCalled();
+      expect(said()).toBeNull();
+    });
   });
 
   it("leaves the closing of its own window to the system while nothing is unsaved", async () => {

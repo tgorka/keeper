@@ -64,6 +64,7 @@ pub mod live;
 pub mod members;
 pub mod mention;
 pub mod pairing;
+pub mod publish;
 pub mod push;
 pub mod routes;
 pub mod send;
@@ -78,7 +79,7 @@ pub mod vm;
 pub mod vocabulary;
 pub mod window;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -426,6 +427,9 @@ pub struct Hq {
     /// One push target request at a time, so the last wish is the one the
     /// server keeps.
     push_turn: tokio::sync::Mutex<()>,
+    /// One write of a home document at a time ([`publish`]): a Save and the
+    /// link coming back never both send, or both drop, what waits.
+    publishing: Mutex<()>,
     /// The person's domains, now and at every change (114.5).
     domains: watch::Sender<DomainsVm>,
     /// The view last kept on disk, and the turn to keep it.
@@ -552,6 +556,7 @@ impl Hq {
             labels: session_label::Labels::default(),
             prefs: Mutex::default(),
             push_turn: tokio::sync::Mutex::new(()),
+            publishing: Mutex::default(),
             domains: watch::channel(DomainsVm::default()).0,
             domains_kept: Mutex::new(None),
             rediscovery_ms: AtomicU64::new(REDISCOVERY.as_millis() as u64),
@@ -1023,6 +1028,11 @@ impl Hq {
         let me = self.me.clone();
         let watched = Arc::downgrade(replica);
         tokio::spawn(async move {
+            // The link may be live before anything is watched: what waited
+            // for it goes now.
+            if let (Some(hq), Some(database)) = (me.upgrade(), database.clone()) {
+                tokio::task::spawn_blocking(move || hq.send_waiting_settings(&database));
+            }
             // Nothing is taken as seen before the first change: one landing
             // before this task first runs is still published.
             let mut last: Option<ReplicaState> = None;
@@ -1045,9 +1055,13 @@ impl Hq {
                 if let Some(database) = &database {
                     hq.on_link(database, &watched, state.link, generation);
                     // A refusal of a note's focus may have arrived (§ 9.1a):
-                    // its message goes again without it, off this task.
+                    // its message goes again without it, off this task. A
+                    // settings document that waited for the link goes too.
                     let (hq, database) = (Arc::clone(&hq), database.clone());
-                    tokio::task::spawn_blocking(move || hq.resend_withheld(&database));
+                    tokio::task::spawn_blocking(move || {
+                        hq.resend_withheld(&database);
+                        hq.send_waiting_settings(&database);
+                    });
                 }
                 hq.publish();
             }
@@ -1218,11 +1232,7 @@ impl Hq {
                     }
                     inner.answered = true;
                     inner.offline = false;
-                    Some(Authorization {
-                        removed: false,
-                        replaced: Authorization::replaced_by(&found.entries),
-                        open: found.databases,
-                    })
+                    Some(Authorization::listed(found.databases, &found.entries))
                 }
                 Err(RouteError::Unauthorized) => {
                     tracing::warn!("the agents server no longer knows this device; every replica stops syncing");
@@ -1230,6 +1240,7 @@ impl Hq {
                         removed: true,
                         open: inner.authorization.open.clone(),
                         replaced: Vec::new(),
+                        delegated: BTreeMap::new(),
                     })
                 }
                 Err(error) => {
@@ -1492,6 +1503,17 @@ impl Hq {
             }
             stale
         };
+        // A settings document still waiting for a domain the person left is
+        // not theirs to publish, not even when they are let in again. Once
+        // the domain is off the list, no Save can add another.
+        for (name, _) in &left {
+            self.drop_waiting_settings(&databases::settings_waiting(
+                &data_dir,
+                &server,
+                name,
+                &pairing.actor_id,
+            ));
+        }
         drop(stale_contact);
         self.publish();
         if authorization.removed {
@@ -1781,11 +1803,10 @@ impl Hq {
         let stored = serde_json::to_string(&record).map_err(sentence)?;
         self.platform
             .keychain_set(&keychain_key(&server), &stored)?;
-        Authorization {
-            removed: false,
-            open: redeemed.discovery.databases.clone(),
-            replaced: Authorization::replaced_by(&redeemed.discovery.entries),
-        }
+        Authorization::listed(
+            redeemed.discovery.databases.clone(),
+            &redeemed.discovery.entries,
+        )
         .save(&data_dir, &server)?;
         crate::registry::set_agents_server_url(&data_dir, Some(&server))?;
         {

@@ -14,6 +14,7 @@ pub mod credential;
 pub mod home;
 pub mod keys;
 pub mod models;
+pub mod publish;
 pub mod record;
 pub mod refusal;
 pub mod retirement;

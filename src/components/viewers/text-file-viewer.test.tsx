@@ -24,11 +24,13 @@ import { EditorView } from "@codemirror/view";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
+  EditedFile,
   NoteCsvVm,
   NoteFolderVm,
   NoteRefVm,
   NoteRowVm,
   PanelTargetVm,
+  SettingsPublicationVm,
   TextFileVm,
 } from "@/lib/ipc/client";
 import { withRangeRects } from "@/test/layout";
@@ -43,7 +45,14 @@ const syncReadFrontmatter = vi.fn<(profileId: string, subpath: string) => Promis
 const sessionsFileRename =
   vi.fn<(profileId: string, subpath: string, expected: string, block: string) => Promise<string>>();
 
+const settingsPublication =
+  vi.fn<(file: EditedFile, text: string) => Promise<SettingsPublicationVm | null>>();
+const settingsPublish =
+  vi.fn<(file: EditedFile, text: string) => Promise<SettingsPublicationVm | null>>();
+
 vi.mock("@/lib/ipc/client", () => ({
+  settingsPublication: (file: EditedFile, text: string) => settingsPublication(file, text),
+  settingsPublish: (file: EditedFile, text: string) => settingsPublish(file, text),
   syncReadText: (profileId: string, subpath: string) => syncReadText(profileId, subpath),
   syncWriteEntry: (profileId: string, subpath: string, text: string) =>
     syncWriteEntry(profileId, subpath, text),
@@ -90,7 +99,11 @@ import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { type ViewerFile, viewerComponentFor } from "@/lib/viewers";
 import { FILE_SAVE_LABEL, TEXT_FILE_CAVEAT_TESTID } from "./text-file-frame";
-import { TEXT_FILE_NOTICE_SLOT, TextFileViewer } from "./text-file-viewer";
+import {
+  SETTINGS_PUBLICATION_SLOT,
+  TEXT_FILE_NOTICE_SLOT,
+  TextFileViewer,
+} from "./text-file-viewer";
 
 /**
  * The configured world for a test that needs one (Story 45.18).
@@ -283,6 +296,8 @@ afterAll(() => {
 beforeEach(() => {
   syncReadText.mockReset();
   syncWriteEntry.mockReset();
+  settingsPublication.mockReset().mockResolvedValue(null);
+  settingsPublish.mockReset().mockResolvedValue(null);
   notesCsvRead.mockReset();
   notesTree.mockReset();
   notesResolveLink.mockReset();
@@ -1666,5 +1681,81 @@ describe("the properties block is drawn once, not twice (Story 52.3)", () => {
       SESSION_README,
       `${BLOCK}# Weekly\n\nalpha\nbeta\n`,
     );
+  });
+});
+
+/** The Files editor of a settings file (E04-REQ-13, E04-REQ-14): Save publishes, nothing else. */
+describe("a settings file", () => {
+  const FILE = { profileId: "profile-1", subpath: "settings/crew-card.toml" };
+  const said = (): HTMLElement | null =>
+    document.querySelector(`[data-slot="${SETTINGS_PUBLICATION_SLOT}"]`);
+  const save = () => screen.getByRole("button", { name: FILE_SAVE_LABEL });
+
+  async function type(text: string): Promise<void> {
+    const editor = await editorHost();
+    act(() => {
+      const view = EditorView.findFromDOM(editor);
+      view?.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
+    });
+  }
+
+  function open(): void {
+    syncReadText.mockResolvedValue(vm({ text: "version = 1\n" }));
+    openThroughTheRegistry(target({ name: "crew-card.toml", relativePath: FILE.subpath }));
+  }
+
+  it("is published by Save, with the text the file was given, and only then", async () => {
+    open();
+    await type("version = 1\norder = 3\n");
+    expect(settingsPublication).toHaveBeenCalledExactlyOnceWith(FILE, "version = 1\n");
+    expect(settingsPublish).not.toHaveBeenCalled();
+
+    settingsPublish.mockImplementation(async () => {
+      expect(syncWriteEntry).toHaveBeenCalledTimes(1);
+      return { state: "published", sentence: "Published.", again: false };
+    });
+    syncWriteEntry.mockResolvedValue(undefined);
+    fireEvent.click(save());
+    await waitFor(() => expect(said()).toHaveTextContent("Published."));
+    expect(settingsPublish).toHaveBeenCalledExactlyOnceWith(FILE, "version = 1\norder = 3\n");
+    expect(save()).toBeDisabled();
+  });
+
+  it("is not published when the file was not saved", async () => {
+    open();
+    await type("version = 2\n");
+    syncWriteEntry.mockRejectedValue({ message: "The drive is gone." });
+    fireEvent.click(save());
+    await screen.findByText("The drive is gone.");
+    expect(settingsPublish).not.toHaveBeenCalled();
+  });
+
+  it("can be saved again unchanged while it may still be published", async () => {
+    settingsPublication.mockResolvedValue({
+      state: "notPublished",
+      sentence: "Not published yet. Save to publish it.",
+      again: true,
+    });
+    settingsPublish.mockResolvedValue({ state: "waiting", sentence: "Waiting.", again: false });
+    syncWriteEntry.mockResolvedValue(undefined);
+    open();
+    await waitFor(() => expect(said()).toHaveTextContent("Not published yet."));
+    expect(said()).toHaveAttribute("data-state", "notPublished");
+    fireEvent.click(save());
+    await waitFor(() => expect(said()).toHaveTextContent("Waiting."));
+    expect(syncWriteEntry).toHaveBeenCalledExactlyOnceWith(
+      "profile-1",
+      FILE.subpath,
+      "version = 1\n",
+    );
+    expect(settingsPublish).toHaveBeenCalledExactlyOnceWith(FILE, "version = 1\n");
+    expect(save()).toBeDisabled();
+  });
+
+  it("is asked about only when it is TOML", async () => {
+    syncReadText.mockResolvedValue(vm({ text: "version = 1\n" }));
+    openThroughTheRegistry(target({ name: "crew-card.txt", relativePath: "crew-card.txt" }));
+    await editorHost();
+    expect(settingsPublication).not.toHaveBeenCalled();
   });
 });

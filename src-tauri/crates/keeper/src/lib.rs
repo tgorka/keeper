@@ -121,6 +121,7 @@ mod recorder;
 mod recording_protocol;
 mod sessions_ipc;
 mod sessions_root;
+mod settings_publish_ipc;
 // Share out (Story 66.3, AD-200): the phone's reveal. The containment half
 // compiles everywhere and is tested on Linux; the `UIActivityViewController`
 // half is `cfg(target_os = "ios")` inside, and a desktop answers `unsupported`
@@ -1260,6 +1261,9 @@ pub fn run_with(mode: Mode) {
                 hq_ipc::hq_domains_unsubscribe,
                 hq_ipc::home_subscribe,
                 hq_ipc::home_unsubscribe,
+                // A settings file saved in either editor, published to its domain.
+                settings_publish_ipc::settings_publish,
+                settings_publish_ipc::settings_publication,
                 // A fenced drive's read-only root (118.4).
                 files_readonly_ipc::files_readonly_roots,
                 files_readonly_ipc::files_readonly_list,

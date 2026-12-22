@@ -20,10 +20,13 @@
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { useSettingsPublication } from "@/hooks/use-settings-publication";
+import type { EditedFile } from "@/lib/ipc/client";
 import { followExternalUrl, resolveWikilink } from "@/lib/notes/follow-link";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { ensureNotesVaultsHydrated, useNotesVaultsStore } from "@/lib/stores/notes-vaults";
 import { panelsStore } from "@/lib/stores/panels";
+import { cn } from "@/lib/utils";
 import { notePathForFile, OPEN_IN_NOTES_LABEL, openNoteForFile } from "@/lib/vault-link";
 import type { ViewerProps } from "@/lib/viewers";
 import { TextFileFrame } from "./text-file-frame";
@@ -36,8 +39,30 @@ import { useTextFile } from "./use-text-file";
  */
 export const TEXT_FILE_NOTICE_SLOT = "text-file-notice";
 
+/** The line saying how a settings file stands with the drive it is a document of. */
+export const SETTINGS_PUBLICATION_SLOT = "settings-publication";
+
 export function TextFileViewer({ file, entry, frame = null }: ViewerProps): React.ReactElement {
-  const state = useTextFile({ profileId: file.profileId, subpath: file.relativePath });
+  const loaded = useTextFile({ profileId: file.profileId, subpath: file.relativePath });
+  // A settings document is a whole TOML file of a drive; Rust says whether this one is.
+  const edited: EditedFile | null =
+    entry.language === "toml" &&
+    file.profileId !== null &&
+    file.writeRefusal === null &&
+    loaded.vm !== null &&
+    !loaded.vm.binary &&
+    !loaded.vm.oversize
+      ? { profileId: file.profileId, subpath: file.relativePath }
+      : null;
+  const { publication, saved } = useSettingsPublication(edited, loaded.persisted);
+  const saveAgain = publication?.again === true;
+  // The one place here a document is published: right after the person's Save wrote the file.
+  const save = async (): Promise<boolean> => {
+    const written = await loaded.save(saveAgain);
+    if (written && edited !== null) await saved(edited, loaded.content);
+    return written;
+  };
+  const state = { ...loaded, save };
   const vaults = useNotesVaultsStore((each) => each.vaults);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -232,6 +257,19 @@ export function TextFileViewer({ file, entry, frame = null }: ViewerProps): Reac
           {notice}
         </p>
       )}
+      {publication === null ? null : (
+        <p
+          role="status"
+          data-slot={SETTINGS_PUBLICATION_SLOT}
+          data-state={publication.state}
+          className={cn(
+            "shrink-0 border-b px-3 py-1 text-meta",
+            publication.state === "notPublished" ? "text-destructive" : "text-muted-foreground",
+          )}
+        >
+          {publication.sentence}
+        </p>
+      )}
     </>
   );
 
@@ -275,6 +313,7 @@ export function TextFileViewer({ file, entry, frame = null }: ViewerProps): Reac
       // that draws its own — the frame then keeps the shape it had.
       frame={frame}
       notices={notices}
+      saveAgain={saveAgain}
     />
   );
 }

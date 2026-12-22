@@ -22,6 +22,7 @@ use keeper_core::hq::approvals::ShownApprovalVm;
 use keeper_core::hq::default_agent::{self, DefaultAgentVm, SetDefaultError, KEEPER_VERSION};
 use keeper_core::hq::grants::AlwaysAllow;
 use keeper_core::hq::live::AgentViewPrefsPatch;
+use keeper_core::hq::publish::DriveFile;
 use keeper_core::hq::sessions::AgentSessionRef;
 use keeper_core::hq::settings::{AgentSettingsChange, AgentSettingsPick};
 use keeper_core::hq::vm::{HqDatabaseState, HqDatabaseVm};
@@ -124,6 +125,8 @@ pub const COMMANDS: &[&str] = &[
     "files_durability",
     "files_inline_names",
     "files_cached_file",
+    "settings_publish",
+    "settings_publication",
     "hq_blob",
     "hq_blob_thumbnail",
 ];
@@ -406,6 +409,11 @@ args!(InlineQuery {
     domain: String,
     drive: String,
     query: String,
+});
+args!(SettingsFile {
+    domain: String,
+    file: DriveFile,
+    text: String,
 });
 args!(Blob {
     database: String,
@@ -1193,6 +1201,23 @@ async fn drive_reads(
             } = read_args(args)?;
             with_cached(host, domain, move |files| {
                 super::drives::inline_names(files, &drive, &query)
+            })
+            .await
+        }
+        // A settings file the person saved in the window's editor, and how
+        // one stands: `keeper_core::hq::publish`'s answer, `null` for any
+        // other file.
+        "settings_publish" => {
+            let SettingsFile { domain, file, text } = read_args(args)?;
+            blocking(host, move |hq| {
+                Ok(hq.publish_settings(&domain, &file, &text))
+            })
+            .await
+        }
+        "settings_publication" => {
+            let SettingsFile { domain, file, text } = read_args(args)?;
+            blocking(host, move |hq| {
+                Ok(hq.settings_publication(&domain, &file, &text))
             })
             .await
         }

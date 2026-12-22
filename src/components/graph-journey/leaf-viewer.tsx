@@ -43,6 +43,7 @@ import {
 import { safeHref } from "@/components/viewers/html-view";
 import { RawRenderedView } from "@/components/viewers/raw-rendered-view";
 import { isOversizeForEditing, TextEditorSurface } from "@/components/viewers/text-viewer";
+import { useSettingsPublication } from "@/hooks/use-settings-publication";
 import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
@@ -258,7 +259,15 @@ type Shown =
   | { kind: "loading"; phase: LoadingPhase }
   | { kind: "no-file" }
   | { kind: "failed"; sentence: string; retryable: boolean }
-  | { kind: "text"; entryId: string; file: ViewerFile; entry: ViewerEntry; text: string }
+  | {
+      kind: "text";
+      entryId: string;
+      /** The entry it was opened by: a file recreated by a save has another, at the same path. */
+      openedId: string;
+      file: ViewerFile;
+      entry: ViewerEntry;
+      text: string;
+    }
   | { kind: "pdf"; entryId: string; file: ViewerFile; entry: ViewerEntry; bytes: Uint8Array }
   | { kind: "refused"; entryId: string; file: ViewerFile; entry: ViewerEntry; sentence: string }
   | {
@@ -394,7 +403,7 @@ async function read(
 
   try {
     const { text } = await filesReadonlyText(domain.domain, entryId);
-    return { kind: "text", entryId, file, entry, text };
+    return { kind: "text", entryId, openedId: entryId, file, entry, text };
   } catch (error: unknown) {
     if (isCoreError(error) && NOT_SHOWN.has(error.reason)) {
       return { kind: "refused", entryId, file, entry, sentence: error.message };
@@ -684,6 +693,16 @@ export function LeafViewer({
     shown.kind === "text" && shown.entry.writable && !isOversizeForEditing(shown.text);
   const dirty = savable && draft !== savedText;
   dirtyRef.current = dirty;
+  // A settings document is a whole TOML file; Rust says whether this one is. Saving is offered
+  // while one may still be published, though nothing changed.
+  const { publication, saved } = useSettingsPublication(
+    savable && shown.entry.language === "toml"
+      ? { domain: domain.domain, entryId: shown.openedId }
+      : null,
+    savedText,
+    displayNameOverride,
+  );
+  const canSave = dirty || (savable && publication?.again === true);
 
   // In standalone OS windows, intercept the window close button / Cmd+W while edits are unsaved, and
   // only then: with a listener there, Tauri leaves every close to this page, so a window with
@@ -761,6 +780,11 @@ export function LeafViewer({
         setSavedText(nextText);
         setSaveMessage(res.sentence);
         if (res.notice !== undefined) setSaveError(res.notice);
+        // The one place here a document is published: the person's Save wrote the file. A
+        // proposal wrote nothing yet, and accepting it later publishes nothing either.
+        if (shown.entry.language === "toml" && res.outcome !== "proposed") {
+          await saved({ domain: domain.domain, entryId: shown.openedId }, nextText);
+        }
         return true;
       } catch (error: unknown) {
         if (loadGenRef.current !== gen) return false;
@@ -772,7 +796,7 @@ export function LeafViewer({
         setSaving(false);
       }
     },
-    [client, domain, shown, savable, savedText],
+    [client, domain, shown, savable, savedText, saved],
   );
 
   const runNav = useCallback(
@@ -827,7 +851,7 @@ export function LeafViewer({
     ) {
       event.preventDefault();
       event.stopPropagation();
-      if (dirty) void save(draft);
+      if (canSave) void save(draft);
       return;
     }
     if (event.key !== "Escape") return;
@@ -859,7 +883,7 @@ export function LeafViewer({
         label: "Save changes",
         icon: <Save className="size-3.5" />,
         shortcut: "Ctrl S",
-        disabled: !dirty || saving,
+        disabled: !canSave || saving,
         onSelect: () => void save(draft),
       });
     }
@@ -932,7 +956,7 @@ export function LeafViewer({
             <button
               type="button"
               className="journey-viewer-button journey-viewer-save"
-              disabled={!dirty || saving}
+              disabled={!canSave || saving}
               onClick={() => void save(draft)}
             >
               {saving ? (
@@ -1002,6 +1026,21 @@ export function LeafViewer({
           inert={modalLocked}
         >
           <span>{saveError ?? saveMessage}</span>
+        </div>
+      )}
+      {publication !== null && (
+        <div
+          className={
+            publication.state === "notPublished"
+              ? "journey-viewer-banner-error"
+              : "journey-viewer-banner"
+          }
+          role="status"
+          data-slot="settings-publication"
+          data-state={publication.state}
+          inert={modalLocked}
+        >
+          <span>{publication.sentence}</span>
         </div>
       )}
       {pendingNav !== null && (

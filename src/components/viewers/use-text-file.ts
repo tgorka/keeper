@@ -160,9 +160,12 @@ export interface UseTextFileResult {
   setContent: (next: string) => void;
   /** Whether the buffer differs from what was last persisted. */
   dirty: boolean;
-  /** Write the buffer through Story 45.3's command. Declines, loudly, when it
-   *  must — see the module doc. */
-  save: () => Promise<void>;
+  /** The text last read from the file or saved into it. */
+  persisted: string;
+  /** Write the buffer through Story 45.3's command, and say whether it was
+   *  written. Declines, loudly, when it must — see the module doc. `again`
+   *  writes a buffer that has not changed. */
+  save: (again?: boolean) => Promise<boolean>;
   /** Re-read from disk and replace the buffer. For after an outside write. */
   reload: () => Promise<void>;
   /** A whole sentence, already worded by Rust, or `null`. */
@@ -270,44 +273,45 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
     void read();
   }, [read]);
 
-  const save = useCallback(async (): Promise<void> => {
-    const declined = (reason: string): void => {
-      console.info(`keeper: not saving ${source.label} — ${reason}`);
-    };
-    if (source.unreachable !== null) {
-      declined(source.unreachable.reason);
-      return;
-    }
-    if (vm === null) {
-      declined("it has not finished opening.");
-      return;
-    }
-    if (vm.binary) {
-      declined("its bytes are not text, so there is nothing an editor could write back.");
-      return;
-    }
-    if (vm.oversize) {
-      declined(
-        `it is ${vm.sizeLabel} and only the first part was loaded; saving would truncate it.`,
-      );
-      return;
-    }
-    if (content === persisted) {
-      declined("nothing changed.");
-      return;
-    }
-    try {
-      await source.write(content);
-      // Only now. A rejection must leave the file dirty so the next save tries
-      // again, and must never roll the buffer back: losing what someone typed
-      // is worse than showing text the disk does not have yet.
-      setPersisted(content);
-      setError(null);
-    } catch (failure) {
-      logFailure("textFile.save")(failure);
-      setError(sentence(failure, `keeper could not save ${source.label}.`));
-    }
-  }, [content, persisted, source, vm]);
+  const save = useCallback(
+    async (again = false): Promise<boolean> => {
+      const declined = (reason: string): false => {
+        console.info(`keeper: not saving ${source.label} — ${reason}`);
+        return false;
+      };
+      if (source.unreachable !== null) {
+        return declined(source.unreachable.reason);
+      }
+      if (vm === null) {
+        return declined("it has not finished opening.");
+      }
+      if (vm.binary) {
+        return declined("its bytes are not text, so there is nothing an editor could write back.");
+      }
+      if (vm.oversize) {
+        return declined(
+          `it is ${vm.sizeLabel} and only the first part was loaded; saving would truncate it.`,
+        );
+      }
+      if (content === persisted && !again) {
+        return declined("nothing changed.");
+      }
+      try {
+        await source.write(content);
+        // Only now. A rejection must leave the file dirty so the next save tries
+        // again, and must never roll the buffer back: losing what someone typed
+        // is worse than showing text the disk does not have yet.
+        setPersisted(content);
+        setError(null);
+        return true;
+      } catch (failure) {
+        logFailure("textFile.save")(failure);
+        setError(sentence(failure, `keeper could not save ${source.label}.`));
+        return false;
+      }
+    },
+    [content, persisted, source, vm],
+  );
 
   // One object per file rather than one per render, so a consumer may put it in
   // a dependency array without rebuilding on every keystroke — which is exactly
@@ -322,6 +326,7 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
     content,
     setContent: setContentState,
     dirty: content !== persisted,
+    persisted,
     save,
     reload: read,
     error,

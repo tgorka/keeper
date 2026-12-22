@@ -1116,6 +1116,26 @@ the next sync that reaches the repository. Values a sync applies never start ano
 sync, and without an account none of this happens. Each such commit reads
 `tgorka: settings from macbook`.
 
+### A drive's settings, from your own drive
+
+A drive's card, channel and features are three documents of its domain. A person the operator
+delegated one to changes it from their own personal drive: they edit
+`settings/<drive>-card.toml`, `-channels.toml` or `-features.toml` there, in the river's viewer or
+in Files, and press Save. keeper saves the file and then publishes its text, byte for byte, as that
+person.
+
+- **Save alone publishes.** A file changed by an agent, an accepted proposal, a synced folder or
+  another device publishes nothing, and neither does renaming or deleting it. No operation of the
+  local API, MCP or `keeper-cli` publishes one.
+- **The line beside the file** says it is published, on its way, waiting for this device to be
+  online, or why it is not published. A waiting document survives quitting keeper and is sent once;
+  a later Save replaces it.
+- **The server decides.** What keeper sees first (a broken document, no delegation, a text that
+  names a drive) it says without asking; the server may still refuse the rest, and the published
+  document then stays. So it does when the document was changed elsewhere first: Save again replaces
+  it.
+- A drive you are not in and one that does not exist get the same answer.
+
 ### Who can change your settings
 
 keeper writes only in your own directory. The repository's permissions decide who else

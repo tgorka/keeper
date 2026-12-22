@@ -715,7 +715,7 @@ impl Replica for HubReplica {
     }
 
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
-        if !matches!(scope_of(table), Some((scoped, _)) if scoped == variable) {
+        if scope_of(table).is_some_and(|(scoped, _)| scoped != variable) {
             return Ok(Vec::new());
         }
         let local = self.local.lock().unwrap_or_else(PoisonError::into_inner);

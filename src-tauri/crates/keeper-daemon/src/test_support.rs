@@ -193,8 +193,8 @@ pub fn seed_a_drive(path: &Path) {
 
 /// An agents server whose discovery opens `tgdrive` (so keeperd links it
 /// and `keeper-files` opens it) with the `files_writes` it is set to
-/// (`open` at first; keeper asks again every 30 s); every other route is
-/// unreachable.
+/// (`open` at first; keeper asks again every 30 s), its card delegated to the
+/// person; every other route is unreachable.
 pub struct Discovers {
     writes: std::sync::Mutex<&'static str>,
 }
@@ -238,7 +238,8 @@ mod discovers {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let entry = serde_json::from_value(serde_json::json!({
                 "name": "tgdrive", "mount": "/tgdrive", "kind": "personal",
-                "display_name": "tgdrive", "files_writes": writes
+                "display_name": "tgdrive", "files_writes": writes,
+                "delegated_keys": ["drive/card.toml"]
             }))
             .expect("an entry");
             Box::pin(async move {
