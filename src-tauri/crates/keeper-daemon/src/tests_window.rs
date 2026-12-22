@@ -1219,3 +1219,157 @@ async fn with_no_agents_server_the_home_is_the_default() {
     drop(channel);
     drop(headless.stop().await);
 }
+
+// ── epic makidrive-home, story 4.3: a settings file saved in the window ──
+
+/// [`with_an_agent`], and the drive of [`crate::test_support::seed_a_settings_file`].
+fn with_a_settings_file(path: &Path) {
+    with_an_agent(path);
+    crate::test_support::seed_a_settings_file(path);
+}
+
+/// E04-REQ-13: in daemon mode the window's Save of a settings file, named by
+/// its entry or by its path, goes to keeperd's replica, or waits beside it.
+/// Save alone: `files.put` of that very file, by the person over the pair or
+/// through the socket's command-line and MCP doors, publishes nothing, and no
+/// door knows an operation that does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_windows_save_publishes_a_settings_file() {
+    const CARD: &str = "version = 1\n";
+    let (dir, headless, server) = crate::tests_replicas::keeperd_holding_routed(
+        with_a_settings_file,
+        crate::test_support::Discovers::open(),
+    )
+    .await;
+    let channel = attach(&headless, report()).await;
+    let hq = keeperds_hq(&headless);
+    assert!(
+        eventually(Duration::from_secs(10), || hq
+            .domain_link("tgdrive")
+            .is_some())
+        .await,
+        "keeperd links tgdrive"
+    );
+    let server_url = keeper_ports::server::ServerUrl::parse(&server)
+        .unwrap()
+        .unwrap();
+    let waiting =
+        keeper_core::hq::databases::settings_waiting(dir.path(), &server_url, "tgdrive", "ana");
+    let documents = || {
+        let replica = hq.replica("tgdrive").expect("held");
+        let rows = replica
+            .query("SELECT key FROM config_values", &[])
+            .expect("reads");
+        let kept = std::fs::read_dir(&waiting).map_or(0, |files| files.count());
+        (rows.len(), kept)
+    };
+
+    let put = json!({
+        "target": {"server": server, "domain": "tgdrive"}, "entry": "card1",
+        "content": "dmVyc2lvbiA9IDEK",
+    });
+    let wire = Client::connect(dir.path(), "keeperd-window-test")
+        .await
+        .expect("connects");
+    let person = channel.call("files.put", put.clone()).await;
+    let cli = wire.call("files.put", put.clone(), door(Door::Cli)).await;
+    let mcp = wire.call("files.put", put, door(Door::Mcp)).await;
+    assert_eq!(documents(), (0, 0), "{person:?} {cli:?} {mcp:?}");
+    let args = json!({"domain": "tgdrive", "file": {"entry": "card1"}, "text": CARD});
+    for d in [Door::Cli, Door::Mcp] {
+        for op in ["window.call", "settings_publish", "settings.publish"] {
+            let input = json!({"command": "settings_publish", "args": args});
+            let refused = wire.call(op, input, door(d)).await.unwrap_err();
+            assert_eq!(refused.code, Code::NotFound, "{op} over {d:?}");
+        }
+    }
+    assert_eq!(documents(), (0, 0));
+
+    let asked = call(&channel, "settings_publication", args.clone()).await;
+    assert_eq!(
+        asked.expect("answers")["sentence"],
+        "Not published yet. Save to publish it."
+    );
+    assert_eq!(documents(), (0, 0), "asking publishes nothing");
+
+    let named = json!({
+        "domain": "tgdrive", "file": {"path": "settings/tgdrive-card.toml"}, "text": CARD,
+    });
+    for args in [args, named] {
+        let said = call(&channel, "settings_publish", args).await;
+        assert_eq!(
+            said.expect("answers"),
+            json!({
+                "state": "waiting",
+                "sentence": "Waiting. It is published when this device is online.",
+                "again": false,
+            })
+        );
+        assert_eq!(documents(), (0, 1), "the server does not answer: it waits");
+    }
+    let other = json!({"domain": "tgdrive", "file": {"entry": "file1"}, "text": CARD});
+    let said = call(&channel, "settings_publish", other).await;
+    assert_eq!(said, Ok(Value::Null), "no settings file");
+    drop(channel);
+    drop(headless.stop().await);
+}
+
+/// Replicas of one in-memory server's domain, connected once they are linked.
+struct Connected(keeper_testkit::hub::Hub);
+
+impl keeper_ports::Opener for Connected {
+    fn open(
+        &self,
+        spec: keeper_ports::ReplicaSpec,
+    ) -> Result<Arc<dyn keeper_ports::Replica>, keeper_ports::ReplicaError> {
+        use keeper_ports::Replica as _;
+        let replica = self.0.replica("dev1");
+        replica.subscribe(keeper_ports::Unit::of("dir", &spec.database))?;
+        replica.sync_now();
+        replica.set_online(spec.link.is_some());
+        Ok(replica)
+    }
+    fn remove(&self, _: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// E04-REQ-13 in daemon mode, to its end: the window's Save writes the row
+/// through keeperd's replica, as the person, and the window is told so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_windows_save_is_published_through_keeperd() {
+    const CARD: &str = "version = 1\r\npurpose = \"Where it starts.\"\n";
+    let dir = crate::tests_replicas::private_dir();
+    let hub = keeper_testkit::hub::Hub::new();
+    let hq = crate::test_support::holding_tgdrive_opened(
+        dir.path(),
+        |_| (),
+        crate::test_support::Discovers::open(),
+        Arc::new(Connected(hub.clone())),
+    )
+    .await;
+    let headless = crate::test_support::keeperd_over(dir.path(), Arc::clone(&hq), &[]).await;
+    let channel = attach(&headless, report()).await;
+    assert!(
+        eventually(Duration::from_secs(10), || hq
+            .domain_link("tgdrive")
+            .is_some())
+        .await,
+        "keeperd links tgdrive"
+    );
+    let args = json!({
+        "domain": "tgdrive", "file": {"path": "settings/tgdrive-card.toml"}, "text": CARD,
+    });
+    let published = json!({"state": "published", "sentence": "Published.", "again": false});
+    let said = call(&channel, "settings_publish", args.clone()).await;
+    assert_eq!(said.expect("answers"), published);
+    let rows = hub.rows("config_values");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["key"], "drive/card.toml");
+    assert_eq!(rows[0]["value"], json!(json!(CARD).to_string()));
+    assert_eq!(rows[0]["issuer"], "ana");
+    let asked = call(&channel, "settings_publication", args).await;
+    assert_eq!(asked.expect("answers"), published);
+    drop(channel);
+    drop(headless.stop().await);
+}

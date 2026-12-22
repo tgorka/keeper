@@ -5,6 +5,7 @@
  * iframe, no request), PDF in the document viewer, TOML as text; a row with no file, a failed read
  * with Retry and a body that is not text; the breadcrumb from the root to the row; Esc and Back.
  */
+import { EditorView } from "@codemirror/view";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DOCUMENT_PDF_TESTID } from "@/components/viewers/document-viewer";
@@ -15,7 +16,13 @@ import {
 import { HTML_PANE_TESTID } from "@/components/viewers/raw-rendered-view";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphRiverNodeVm, GraphRiverOutput, ViewNode } from "@/lib/core/gen/operations";
-import { filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
+import {
+  filesReadonlyGet,
+  filesReadonlyText,
+  filesRename,
+  settingsPublication,
+  settingsPublish,
+} from "@/lib/ipc/client";
 import { readOnlyFileUrl, UNKNOWN_VIEWER_TESTID } from "@/lib/viewers";
 import {
   leafEntryId,
@@ -39,6 +46,9 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
   filesReadonlyGet: vi.fn(),
   filesReadonlyText: vi.fn(),
+  filesRename: vi.fn(),
+  settingsPublication: vi.fn(async () => null),
+  settingsPublish: vi.fn(async () => null),
 }));
 
 const { onCloseRequested } = vi.hoisted(() => ({ onCloseRequested: vi.fn() }));
@@ -210,6 +220,124 @@ describe("which viewer (E02-REQ-33)", () => {
     fireEvent.click(within(dialog()).getByRole("button", { name: "Close viewer" }));
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(puts).toHaveLength(0);
+  });
+
+  describe("a settings file (E04-REQ-13, E04-REQ-14)", () => {
+    const FILE = {
+      server: RIVER_DOMAIN.server,
+      domain: "tgdrive",
+      entryId: leafEntryId("f-2026-3"),
+    };
+    const puts: unknown[] = [];
+    const said = () => document.querySelector('[data-slot="settings-publication"]');
+    const save = () => within(dialog()).getByRole("button", { name: "Save" });
+
+    /** The TOML leaf, its drive answering a put with `outcome`. */
+    async function edit(
+      outcome: Record<string, unknown>,
+      text: string | null = "version = 1\n",
+    ): Promise<string> {
+      // Unchanged, it can be saved only while Rust says it may still be published.
+      vi.mocked(settingsPublication)
+        .mockReset()
+        .mockResolvedValue(
+          text === null
+            ? { state: "notPublished", sentence: "Not published yet.", again: true }
+            : null,
+        );
+      vi.mocked(settingsPublish).mockReset().mockResolvedValue({
+        state: "published",
+        sentence: "Published.",
+        again: false,
+      });
+      const client = {
+        async call(operation: string, input: unknown) {
+          if (operation === "graph.view_node") return riverViewNode(input as ViewNode);
+          if (operation === "files.put") {
+            puts.push(input);
+            expect(settingsPublish).not.toHaveBeenCalled();
+            return { entry_id: FILE.entryId, ...outcome };
+          }
+          if (operation === "files.drives") return { drives: [{ name: "tg", root_id: "root" }] };
+          if (operation === "files.ls") {
+            const path = "settings/crew-card.toml";
+            const file = { id: FILE.entryId, drive: "tg", name: "crew-card.toml", path };
+            return { entries: [{ ...file, kind: "file", parent_id: "root" }] };
+          }
+          return { ok: true, kept: false };
+        },
+        watch: () => ({ started: Promise.resolve(), stop() {} }),
+        describe: () => Promise.reject(new Error("unused")),
+      };
+      resetCoreClientForTest(client as unknown as CoreClient);
+      open("f-2026-3");
+      await waitFor(() => expect(settingsPublication).toHaveBeenCalledTimes(1));
+      expect(vi.mocked(settingsPublication).mock.lastCall?.[0]).toEqual(FILE);
+      await waitFor(() => expect(document.querySelector(".cm-content")).not.toBeNull());
+      if (text !== null) {
+        act(() => {
+          const view = EditorView.findFromDOM(document.querySelector(".cm-content") as HTMLElement);
+          view?.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
+        });
+      }
+      expect(settingsPublish).not.toHaveBeenCalled();
+      fireEvent.click(save());
+      await waitFor(() =>
+        expect(document.querySelector(".journey-viewer-banner, [role=alert]")).not.toBeNull(),
+      );
+      await act(async () => {});
+      return dialog().textContent ?? "";
+    }
+
+    it("is published by Save, once the drive has the text", async () => {
+      expect(await edit({ outcome: "accepted" })).toContain("Published.");
+      expect(settingsPublish).toHaveBeenCalledExactlyOnceWith(FILE, "version = 1\n");
+      expect(said()).toHaveAttribute("data-state", "published");
+      expect(save()).toBeDisabled();
+    });
+
+    it("is published by Save though nothing changed, while it may still be", async () => {
+      puts.length = 0;
+      expect(await edit({ outcome: "accepted" }, null)).toContain("Published.");
+      expect(puts).toHaveLength(1);
+      expect(settingsPublish).toHaveBeenCalledExactlyOnceWith(FILE, riverLeafText("f-2026-3"));
+      expect(save()).toBeDisabled();
+    });
+
+    it("is asked about by its new name once it is renamed", async () => {
+      await edit({ outcome: "accepted" }, null);
+      expect(said()).toHaveTextContent("Published.");
+      vi.mocked(settingsPublication).mockClear().mockResolvedValue(null);
+      vi.mocked(filesRename).mockResolvedValue("settings/notes.toml");
+      fireEvent.click(within(dialog()).getByRole("button", { name: "Rename file" }));
+      const input = await screen.findByRole("textbox", { name: /name/i });
+      fireEvent.change(input, { target: { value: "notes.toml" } });
+      fireEvent.submit(input);
+      await waitFor(() => expect(filesRename).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(said()).toBeNull());
+      expect(settingsPublication).toHaveBeenCalledExactlyOnceWith(
+        { ...FILE, name: "notes.toml" },
+        riverLeafText("f-2026-3"),
+      );
+      expect(settingsPublish).toHaveBeenCalledTimes(1);
+    });
+
+    it("is published by the entry it was opened as, when the Save made the file again", async () => {
+      const recreated = { entry_id: "e-new" };
+      await edit({ outcome: "recreated", ...recreated, recreated });
+      expect(settingsPublish).toHaveBeenCalledExactlyOnceWith(FILE, "version = 1\n");
+      expect(said()).toHaveTextContent("Published.");
+    });
+
+    it.each([
+      ["a proposal", { outcome: "proposed" }],
+      ["a conflict copy", { outcome: "conflict_copy", conflict: { name: "copy.toml" } }],
+      ["a refusal", { outcome: "refused", refused: "No." }],
+    ])("is not published by %s", async (_name, outcome) => {
+      await edit(outcome);
+      expect(settingsPublish).not.toHaveBeenCalled();
+      expect(said()).toBeNull();
+    });
   });
 
   it("leaves the closing of its own window to the system while nothing is unsaved", async () => {

@@ -848,11 +848,10 @@ impl Hq {
         };
         let stored = serde_json::to_string(&record).map_err(json_sentence)?;
         self.platform.keychain_set(&key, &stored)?;
-        Authorization {
-            removed: false,
-            open: enrolled.discovery.databases.clone(),
-            replaced: Authorization::replaced_by(&enrolled.discovery.entries),
-        }
+        Authorization::listed(
+            enrolled.discovery.databases.clone(),
+            &enrolled.discovery.entries,
+        )
         .save(&data_dir, server)?;
         tracing::info!(
             adopted = enrolled.adopted,

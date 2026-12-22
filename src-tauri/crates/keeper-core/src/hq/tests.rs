@@ -642,7 +642,7 @@ async fn a_rename_is_checked_against_the_complete_replicated_directory() {
         crate::hq::databases::Authorization {
             removed: false,
             open: open.iter().map(|db| (*db).to_owned()).collect(),
-            replaced: Vec::new(),
+            ..Default::default()
         }
         .save(&world.data_dir(), &server)
         .expect("saved");
@@ -3101,7 +3101,7 @@ async fn cached_registry_rows_do_not_authorize_a_rename_before_discovery() {
     Authorization {
         removed: false,
         open: vec!["alpha".to_owned()],
-        replaced: Vec::new(),
+        ..Default::default()
     }
     .save(&world.data_dir(), &server)
     .expect("cached authorization");
@@ -4534,3 +4534,5 @@ async fn discovery_sets_and_updates_store_slots_in_place() {
 
 #[path = "home_tests.rs"]
 mod home_tests;
+#[path = "publish_tests.rs"]
+mod publish_tests;

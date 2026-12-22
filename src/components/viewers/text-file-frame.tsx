@@ -456,6 +456,11 @@ export interface TextFileFrameProps {
    * profile and holds no such verdict.
    */
   writeRefusal?: string | null;
+  /**
+   * Save is offered though nothing changed: the host does more with a Save than write the file
+   * (it publishes a settings document), and that part is still owed.
+   */
+  saveAgain?: boolean;
   /** Test seam for 44.16's backend, handed straight through. */
   csvOptions?: CsvTableOptions;
 }
@@ -469,6 +474,7 @@ export function TextFileFrame({
   writeRefusal = null,
   frame = null,
   notices = null,
+  saveAgain = false,
   csv,
   properties,
   onPropertiesRenamed,
@@ -911,8 +917,8 @@ export function TextFileFrame({
                   type="button"
                   variant="outline"
                   size="xs"
-                  disabled={!dirty}
-                  title={dirty ? undefined : FILE_SAVE_CLEAN_TITLE}
+                  disabled={!dirty && !saveAgain}
+                  title={dirty || saveAgain ? undefined : FILE_SAVE_CLEAN_TITLE}
                   // The same call `Mod-s` makes, and the only one: the hook holds
                   // the buffer, so there is nothing for this to pass and nothing
                   // it could pass that would differ from what the editor last
@@ -1086,7 +1092,9 @@ export function TextFileFrame({
           // The editor hands over its exact current text and the loader already
           // holds it: `onChange` has fired for every keystroke that produced
           // it, so `save()` writes the same characters the editor just named.
-          onSave={() => save()}
+          onSave={async () => {
+            await save();
+          }}
           csv={csv}
           preview={preview}
           writingTools={writingTools}

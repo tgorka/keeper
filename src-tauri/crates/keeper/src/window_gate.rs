@@ -13,7 +13,8 @@
 //!   - a journey window (`journey_window::is_journey_label`):
 //!     [`JOURNEY_COMMANDS`], the Core API, its own window opener, the leaf
 //!     viewer's three reads of the files cache (`files_readonly_get`,
-//!     `files_readonly_text`, `files_readonly_bytes`) and the error report;
+//!     `files_readonly_text`, `files_readonly_bytes`), the publishing of a
+//!     settings file saved there and the error report;
 //!   - the print window (`print-*`): [`PRINT_COMMANDS`];
 //!   - the voice pill (`voice`): [`VOICE_COMMANDS`], none;
 //!   - a quick-capture window (`keeper_core::capture::is_capture_label`):
@@ -51,6 +52,8 @@ pub(crate) const JOURNEY_COMMANDS: &[&str] = &[
     "files_readonly_get",
     "files_readonly_text",
     "files_readonly_bytes",
+    "settings_publish",
+    "settings_publication",
     "frontend_error_report",
 ];
 

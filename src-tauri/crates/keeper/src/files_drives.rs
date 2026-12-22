@@ -636,7 +636,7 @@ pub(crate) mod daemon;
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "files_drives_daemon_tests.rs"]
-mod daemon_tests;
+pub(crate) mod daemon_tests;
 
 #[cfg(test)]
 #[path = "files_drives_tests.rs"]

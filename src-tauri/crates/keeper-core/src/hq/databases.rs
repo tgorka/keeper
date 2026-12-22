@@ -16,6 +16,7 @@
 //! cleared, that server's replicas stay listed and written to, and what is
 //! written waits in each one's outbox — no request is made.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -130,20 +131,32 @@ pub fn jobs_state(data_dir: &Path, server: &ServerUrl, database: &str, actor: &s
     replica(data_dir, server, database, actor).with_extension("jobs")
 }
 
+/// Where a home document of one database waits for `actor`'s link
+/// (`keeper_settings::publish`), beside its replica.
+pub fn settings_waiting(
+    data_dir: &Path,
+    server: &ServerUrl,
+    database: &str,
+    actor: &str,
+) -> PathBuf {
+    replica(data_dir, server, database, actor).with_extension("settings")
+}
+
 /// What else of one database's copy for `actor` lies beside its replica:
-/// the graph's query projection and intent queue, and the jobs state
-/// directory. The replica's own files are the opener's
+/// the graph's query projection and intent queue, the jobs state directory
+/// and the settings waiting to be published. The replica's own files are the opener's
 /// ([`keeper_ports::Opener::remove`]).
 pub fn beside_replica(
     data_dir: &Path,
     server: &ServerUrl,
     database: &str,
     actor: &str,
-) -> [PathBuf; 3] {
+) -> [PathBuf; 4] {
     [
         projection(data_dir, server, database, actor),
         graph_queue(data_dir, server, database, actor),
         jobs_state(data_dir, server, database, actor),
+        settings_waiting(data_dir, server, database, actor),
     ]
 }
 
@@ -228,6 +241,10 @@ pub struct Authorization {
     /// [`normalize_remote`]: crate::org_account::settings_sync::normalize_remote
     #[serde(default)]
     pub replaced: Vec<String>,
+    /// The home documents delegated to this person, by domain: the
+    /// `delegated_keys` of each entry that names any.
+    #[serde(default)]
+    pub delegated: BTreeMap<String, Vec<String>>,
 }
 
 fn authorization_file(data_dir: &Path, server: &ServerUrl) -> PathBuf {
@@ -235,6 +252,22 @@ fn authorization_file(data_dir: &Path, server: &ServerUrl) -> PathBuf {
 }
 
 impl Authorization {
+    /// What a successful answer said: `open` are the databases it names.
+    pub fn listed(
+        open: Vec<String>,
+        entries: &[keeper_accounts_api::discovery::DomainEntry],
+    ) -> Authorization {
+        Authorization {
+            removed: false,
+            open,
+            replaced: Authorization::replaced_by(entries),
+            delegated: entries
+                .iter()
+                .filter_map(|entry| Some((entry.name.clone(), entry.delegated_keys.clone()?)))
+                .collect(),
+        }
+    }
+
     /// The repositories the cut-over domains among `entries` replaced:
     /// `files_writes` `open` and a `replaced_repository`, normalised.
     pub fn replaced_by(entries: &[keeper_accounts_api::discovery::DomainEntry]) -> Vec<String> {
@@ -404,6 +437,7 @@ mod tests {
             removed: true,
             open: vec!["alpha".to_owned()],
             replaced: vec!["github.com/org/drive".to_owned()],
+            delegated: BTreeMap::from([("alpha".to_owned(), vec!["drive/card.toml".to_owned()])]),
         };
         said.save(dir.path(), &a).expect("saves");
         assert_eq!(Authorization::load(dir.path(), &a), said);

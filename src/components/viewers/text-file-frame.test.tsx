@@ -152,7 +152,8 @@ function state(over: Partial<UseTextFileResult> = {}): UseTextFileResult {
     content: "# Meeting\n",
     setContent: vi.fn(),
     dirty: false,
-    save: vi.fn(async () => {}),
+    persisted: "# Meeting\n",
+    save: vi.fn(async () => true),
     reload: vi.fn(async () => {}),
     error: null,
     loading: false,
@@ -424,7 +425,7 @@ describe("the Save control", () => {
   });
 
   it("saves the buffer the hook is holding, and nothing else", async () => {
-    const save = vi.fn(async () => {});
+    const save = vi.fn(async () => true);
     mount({ dirty: true, save });
 
     screen.getByRole("button", { name: FILE_SAVE_LABEL }).click();

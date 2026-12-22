@@ -36,6 +36,19 @@ impl RelayHost for NoWindow {
     }
 }
 
+/// This process attached to `headless` as its window, over a real pair.
+pub(crate) async fn attach(headless: &keeper_daemon::headless::Headless) {
+    let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+    let digest = keeper_daemon::info(String::new(), Vec::new(), Vec::new()).snapshot_digest;
+    let window: Arc<dyn RelayHost> = Arc::new(NoWindow);
+    let (attached, channel) = tokio::join!(
+        headless.attach_shell(theirs),
+        ShellChannel::connect(ours, &digest, AttachReport::default(), window)
+    );
+    attached.expect("keeperd attached the window");
+    crate::shell_mode::attached_for_test(Arc::new(channel.expect("the window attached")));
+}
+
 /// Run `work` off the async workers, as the window's commands run it.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(work).await.expect("ran")
@@ -52,15 +65,7 @@ async fn the_window_reads_keeperds_drives_in_daemon_mode() {
         Arc::clone(&discovers),
     )
     .await;
-    let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
-    let digest = keeper_daemon::info(String::new(), Vec::new(), Vec::new()).snapshot_digest;
-    let window: Arc<dyn RelayHost> = Arc::new(NoWindow);
-    let (attached, channel) = tokio::join!(
-        headless.attach_shell(theirs),
-        ShellChannel::connect(ours, &digest, AttachReport::default(), window)
-    );
-    attached.expect("keeperd attached the window");
-    crate::shell_mode::attached_for_test(Arc::new(channel.expect("the window attached")));
+    attach(&headless).await;
     assert!(crate::hq_ipc::in_daemon_mode());
     // INV-1: the window holds no agents server, so it can open no replica:
     // every answer below is keeperd's.

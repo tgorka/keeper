@@ -64,6 +64,17 @@ pub async fn holding_tgdrive_routed(
     seed: impl FnOnce(&Path),
     routes: Arc<dyn keeper_core::hq::routes::Routes>,
 ) -> Arc<Hq> {
+    let opener = Arc::new(keeper_replica::SyncularOpener);
+    holding_tgdrive_opened(data_dir, seed, routes, opener).await
+}
+
+/// [`holding_tgdrive_routed`], its replicas opened by `opener`.
+pub async fn holding_tgdrive_opened(
+    data_dir: &Path,
+    seed: impl FnOnce(&Path),
+    routes: Arc<dyn keeper_core::hq::routes::Routes>,
+    opener: Arc<dyn keeper_ports::Opener>,
+) -> Arc<Hq> {
     use keeper_ports::Replica as _;
     let server = keeper_ports::server::ServerUrl::parse(TEST_SERVER)
         .expect("url")
@@ -93,7 +104,7 @@ pub async fn holding_tgdrive_routed(
     };
     let hq = Hq::new(
         Arc::new(device),
-        Arc::new(keeper_replica::SyncularOpener),
+        opener,
         routes,
         Arc::new(keeper_core::hq::signin::NoAccount),
         "keeper on test".to_owned(),
@@ -191,10 +202,32 @@ pub fn seed_a_drive(path: &Path) {
     }
 }
 
+/// [`seed_a_drive`], its drive holding `settings/tgdrive-card.toml` too.
+pub fn seed_a_settings_file(path: &Path) {
+    seed_a_drive(path);
+    let conn = rusqlite::Connection::open(path).expect("the replica");
+    for (id, parent, name, kind) in [
+        ("dir2", "root1", "settings", "dir"),
+        ("card1", "dir2", "tgdrive-card.toml", "file"),
+    ] {
+        conn.execute(
+            "INSERT INTO files_entries (id, domain, drive_key, parent_id, name, name_fold, kind, \
+             content_id, size, media_type, mtime_ms, mode, revision, lifecycle, \
+             created_event_id, updated_event_id, updated_seq, author_actor, author_client, \
+             _syncular_version) \
+             VALUES (?1, 'tgdrive', 'tgdrive/tg', ?2, ?3, ?3, ?4, \
+             CASE ?4 WHEN 'file' THEN 'c1' END, CASE ?4 WHEN 'file' THEN 3 END, NULL, 1, \
+             'normal', 'r1', 'live', 'e1', 'e1', '1', 'ana', 'dev1', 1)",
+            rusqlite::params![id, parent, name, kind],
+        )
+        .expect("an entry");
+    }
+}
+
 /// An agents server whose discovery opens `tgdrive` (so keeperd links it
 /// and `keeper-files` opens it) with the `files_writes` it is set to
-/// (`open` at first; keeper asks again every 30 s); every other route is
-/// unreachable.
+/// (`open` at first; keeper asks again every 30 s), its card delegated to the
+/// person; every other route is unreachable.
 pub struct Discovers {
     writes: std::sync::Mutex<&'static str>,
 }
@@ -238,7 +271,8 @@ mod discovers {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let entry = serde_json::from_value(serde_json::json!({
                 "name": "tgdrive", "mount": "/tgdrive", "kind": "personal",
-                "display_name": "tgdrive", "files_writes": writes
+                "display_name": "tgdrive", "files_writes": writes,
+                "delegated_keys": ["drive/card.toml"]
             }))
             .expect("an entry");
             Box::pin(async move {

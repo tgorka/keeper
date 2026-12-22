@@ -4455,6 +4455,7 @@ dependencies = [
  "keeper-runtime-api",
  "keeper-sessions-api",
  "keeper-settings",
+ "keeper-testkit",
  "keeper-wire",
  "keeper-wire-api",
  "keyring",
