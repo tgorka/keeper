@@ -101,6 +101,19 @@ impl Hq {
         lock(&self.inner).authorization.removed
     }
 
+    /// Whether it stays so whatever keeper does: a sign-in that merely lapsed is
+    /// refused in the same words and signs in again by itself, and here that was
+    /// refused too.
+    #[must_use]
+    pub fn removed_for_good(&self) -> bool {
+        let inner = lock(&self.inner);
+        let refused = matches!(
+            inner.sign_in.outcome,
+            Some(super::signin::Outcome::Refused(_))
+        );
+        inner.authorization.removed && refused
+    }
+
     pub(crate) fn source(&self, database: &str) -> Result<Source, HqError> {
         self.sources()
             .into_iter()

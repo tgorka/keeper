@@ -47,6 +47,11 @@ const MISSING_LAST: Duration = Duration::from_secs(60 * 60);
 const LEASE: Duration = Duration::from_secs(60 * 60);
 const RENEWING: Duration = Duration::from_secs(5);
 
+/// How long texts whose lease is over are kept, silent. A renewal that broke off
+/// leaves none, and is made up for in seconds or minutes: thousands of texts
+/// would be deleted and written again.
+const OVER: Duration = Duration::from_secs(10 * 60);
+
 /// When an encoder that refused is asked again; then twice as late. Another
 /// may only have it for a moment.
 const REFUSED_FIRST: Duration = Duration::from_millis(250);
@@ -196,6 +201,8 @@ struct Writer<'a> {
     caught_up: bool,
     /// When the lease of the texts that are lent is looked at.
     lease_at: Instant,
+    /// Since when it is over, renewals that came to nothing included.
+    over_since: Option<Instant>,
     /// Told while it slept.
     news: Option<News>,
     /// Texts were put aside that took too long.
@@ -246,6 +253,7 @@ impl<'a> Writer<'a> {
             missing: Waiting::new(MISSING_FIRST, MISSING_FEW, MISSING_LAST),
             caught_up: false,
             lease_at: Instant::now(),
+            over_since: None,
             news: None,
             slow: Later::new(SLOW_FIRST, SLOW_LAST),
             line: VecDeque::new(),
@@ -382,7 +390,10 @@ impl<'a> Writer<'a> {
         match state.link {
             LinkState::Closed => return Err(Trouble::Stopped),
             // Nothing is answered from it, so nothing is made of it.
-            _ if self.drive.refused() => return Ok(Turn::Rest(None)),
+            _ if self.drive.refused() => {
+                self.give_back()?;
+                return Ok(Turn::Rest(None));
+            }
             _ => {}
         }
         if self.drive.damaged.swap(false, Ordering::AcqRel) {
@@ -440,14 +451,24 @@ impl<'a> Writer<'a> {
         let lent = drive.progress().lent > 0;
         if lent && self.lease_at <= Instant::now() {
             let next = match drive.texts.lease() {
-                Lease::Runs(left) => left.min(LEASE),
+                Lease::Runs(left) => {
+                    self.over_since = None;
+                    left.min(LEASE)
+                }
                 Lease::Renewing => RENEWING,
                 Lease::Over => {
-                    let things = write::lent(db)?;
-                    write::unlend(drive, db, &things, &stopping)?;
-                    self.caught_up = false;
-                    self.gone();
-                    return Ok(Turn::Again);
+                    let now = drive.clock.now();
+                    let since = *self.over_since.get_or_insert(now);
+                    let left = (since + OVER).saturating_duration_since(now);
+                    if left.is_zero() {
+                        let things = write::lent(db)?;
+                        write::unlend(drive, db, &things, &stopping)?;
+                        self.over_since = None;
+                        self.caught_up = false;
+                        self.gone();
+                        return Ok(Turn::Again);
+                    }
+                    left
                 }
             };
             self.lease_at = Instant::now() + next;
@@ -584,6 +605,25 @@ impl<'a> Writer<'a> {
             lent.then_some(self.lease_at),
         ];
         Ok(Turn::Rest(next.into_iter().flatten().min()))
+    }
+
+    /// The server refused this device: what was lent goes at once, from the disk
+    /// too, as nothing else is done here from now on.
+    fn give_back(&mut self) -> Result<(), Trouble> {
+        let (drive, work) = (self.drive, self.work);
+        let Some(db) = self.db.as_mut().filter(|_| drive.progress().lent > 0) else {
+            return Ok(());
+        };
+        let stopping = || work.stopping();
+        let things = write::lent(db)?;
+        write::unlend(drive, db, &things, &stopping)?;
+        let mut done = write::sweep(db, true, false)?;
+        while !done {
+            stopping()?;
+            done = write::sweep(db, false, false)?;
+        }
+        store::empty_log(db)?;
+        Ok(())
     }
 
     /// Words went that may be left on the disk: in the log, which is emptied

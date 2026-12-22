@@ -519,10 +519,13 @@ async fn only_the_live_binding_opens_an_index() {
     assert!(!core.search.is_open(), "stopped is stopped");
 }
 
+/// How long a removed device keeps its indexes, and a little less.
+const TEN_MINUTES: Duration = Duration::from_secs(10 * 60);
+
 /// JS/AD-2: once the server no longer knows this device, nothing answers from
-/// what its files say, whoever asks, and the index with their text is deleted;
-/// and it stays so at the next start, although no link is refused any more. The
-/// titles go on answering, as they do in the graph.
+/// what its files say, whoever asks, at the next start too, although no link is
+/// refused any more. The index with their text is deleted when that has lasted
+/// ten minutes. The titles go on answering, as they do in the graph.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_the_server_removed_keeps_no_index() {
     let World { dir, hq, keeperd } = {
@@ -540,13 +543,9 @@ async fn a_device_the_server_removed_keeps_no_index() {
         discovers.remove();
         let hq = holding_tgdrive_routed(dir.path(), |_| {}, discovers).await;
         let keeperd = keeperd_over(dir.path(), Arc::clone(&hq), &[]).await;
-        let gone = || {
-            hq.removed()
-                && ["search", "search-wal", "search-shm"]
-                    .iter()
-                    .all(|file| !index.with_extension(file).exists())
-        };
-        assert!(eventually(gone).await, "{start}");
+        let core = Arc::clone(keeperd.inner());
+        let closed = || hq.removed() && !core.search.is_open();
+        assert!(eventually(closed).await, "{start}");
         let link = hq.sources()[0].replica.state().link;
         assert_eq!(link, keeper_ports::LinkState::Local, "{start}");
         let local = keeperd.local();
@@ -574,9 +573,97 @@ async fn a_device_the_server_removed_keeps_no_index() {
         if let Ok(found) = wire.call("graph.search", asked, options).await {
             assert_eq!(shown(&found), Vec::<&str>::new(), "{found}");
         }
+        core.search
+            .clock
+            .skip(TEN_MINUTES - Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(index.exists(), start == "it is told so", "{start}");
+        core.search.clock.skip(Duration::from_secs(60));
+        let files = ["search", "search-wal", "search-shm"];
+        let gone = || !files.iter().any(|f| index.with_extension(f).exists());
+        assert!(eventually(gone).await, "{start}");
+        drop(core);
         drop(keeperd.stop().await);
-        assert!(!index.exists(), "{start}");
+        assert!(gone(), "{start}");
     }
+}
+
+/// keeperd over a drive that was indexed before, of somebody signed in whose
+/// sign-in the server does not take for now; and the index's inode.
+async fn lapsed() -> (tempfile::TempDir, Arc<Discovers>, Arc<Hq>, Headless, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    let World { dir, hq, keeperd } = {
+        let w = World::new().await;
+        w.until_built().await;
+        w
+    };
+    drop(keeperd.stop().await);
+    drop(hq);
+    let inode = std::fs::metadata(index_of(dir.path()))
+        .expect("built")
+        .ino();
+    let discovers = Discovers::open();
+    discovers.remove();
+    let hq = crate::test_support::holding_tgdrive_signed_in(
+        dir.path(),
+        |_| {},
+        Arc::clone(&discovers) as Arc<dyn keeper_core::hq::routes::Routes>,
+        Arc::new(keeper_replica::SyncularOpener),
+        Arc::new(crate::test_support::SignedIn),
+    )
+    .await;
+    let keeperd = keeperd_over(dir.path(), Arc::clone(&hq), &[]).await;
+    let core = Arc::clone(keeperd.inner());
+    let closed = || hq.removed() && !core.search.is_open();
+    assert!(eventually(closed).await, "the server knows it still");
+    (dir, discovers, hq, keeperd, inode)
+}
+
+/// A sign-in that lapsed, as after a week without the computer, is refused as a
+/// removed device is, and keeper signs in again by itself: nothing answers
+/// meanwhile, and then the same index does, with nothing read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sign_in_that_lapsed_costs_no_index() {
+    use std::os::unix::fs::MetadataExt as _;
+    let (dir, discovers, hq, keeperd, inode) = lapsed().await;
+    let local = keeperd.local();
+    let phrase = json!({"text": "\"two months of rent\""});
+    let found = search(&local, phrase.clone()).await;
+    assert_eq!(shown(&found), Vec::<&str>::new(), "{found}");
+    let core = Arc::clone(keeperd.inner());
+    core.search
+        .clock
+        .skip(TEN_MINUTES - Duration::from_secs(60));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // What it says it says of what was read before.
+    std::fs::remove_dir_all(dir.path().join("tg")).expect("gone");
+    discovers.answer_sign_in(true);
+    let open = || !hq.removed() && core.search.is_open();
+    assert!(eventually(open).await, "signed in again");
+    core.search.clock.skip(TEN_MINUTES);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Its replica is opened anew, linked, and the index with it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while shown(&search(&keeperd.local(), phrase.clone()).await) != ["The flat"] {
+        assert!(Instant::now() < deadline, "not found any more");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let now = std::fs::metadata(index_of(dir.path())).expect("kept").ino();
+    assert_eq!(now, inode, "the same file");
+    drop(core);
+    drop(keeperd.stop().await);
+}
+
+/// Where signing in again is refused for good, nothing is waited for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_is_refused_for_good_loses_its_index_at_once() {
+    let (dir, discovers, hq, keeperd, _) = lapsed().await;
+    let index = index_of(dir.path());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(index.exists() && !hq.removed_for_good());
+    discovers.answer_sign_in(false);
+    assert!(eventually(|| !index.exists()).await, "no clock was moved");
+    drop(keeperd.stop().await);
 }
 
 /// E05-REQ-08: a file whose bytes were not here is found by its words soon
@@ -881,18 +968,6 @@ async fn a_text_from_the_context_snapshot_is_found_as_long_as_its_lease_runs() {
     assert_eq!(found("gaśnie").await, "", "the lease is over");
     assert_eq!(found("daleki").await, "daleki.txt", "its name");
     until("\"two months of rent\"", "The flat", "it is in the folder").await;
-    let kept = || {
-        ["search", "search-wal"].iter().any(|file| {
-            let file = index_of(dir.path()).with_extension(file);
-            let bytes = std::fs::read(file).unwrap_or_default();
-            bytes.windows(7).any(|part| part == "gaśnie".as_bytes())
-        })
-    };
-    assert!(
-        eventually(|| !kept()).await,
-        "its text is still on the disk"
-    );
-
     // The server is back, and the drive moves on.
     lender.lend(600, &[FAR, NEAR]);
     far("2");

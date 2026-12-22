@@ -16,7 +16,7 @@ use crate::meaning::Meaning;
 use crate::store::{self, Readers, Trouble};
 use crate::vectors::Vectors;
 use crate::write::{self, State};
-use crate::{rank, Domain, Lease, Texts};
+use crate::{rank, Clock, Domain, Lease, Texts};
 
 pub struct Drive {
     pub server: String,
@@ -26,6 +26,8 @@ pub struct Drive {
     pub encoder: Option<Arc<Encoder>>,
     /// The longest one file's text is worked on ([`write::TOO_LONG`]).
     pub too_long: Duration,
+    /// How long a lease has been over.
+    pub clock: Clock,
     /// This process writes the index.
     pub keep: bool,
     pub readers: Readers,
@@ -307,6 +309,7 @@ impl Drive {
             texts: domain.texts,
             encoder,
             too_long: write::TOO_LONG,
+            clock: Clock::default(),
             keep,
             mail: Arc::default(),
             refused: AtomicBool::new(false),

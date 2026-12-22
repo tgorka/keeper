@@ -2316,10 +2316,11 @@ mod fresh_state_standin {
             .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)))
     }
 
-    /// JS/AD-2: once the server no longer knows this device, `serve` answers
-    /// from no index and leaves none: the text of the files is in it.
+    /// JS/AD-2: while the server does not know this device `serve` answers from no
+    /// index. It is there still: the sign-in may only have lapsed, and what
+    /// follows is told by `Kept`'s own test.
     #[tokio::test]
-    async fn a_device_the_server_removed_keeps_no_index() {
+    async fn a_device_the_server_removed_answers_from_no_index() {
         let text = "The pilot boards the ship two miles off the harbour.";
         let dir = state_with_a_file("pilot #1.md", text);
         let standin = StandInServer::start(&[("mine", "personal", &["a1"])]);
@@ -2333,16 +2334,13 @@ mod fresh_state_standin {
         wait_serving(&mut server);
         assert!(left() > 0);
         assert_eq!(stop(&mut server).code(), Some(0));
-        // Of a domain that is not served now, by an earlier one.
-        let old = dir.path().join("old.search");
-        std::fs::write(&old, text).expect("written");
 
         let mut removed = serve_against(dir.path(), &url, &["mine"], &["mine"]);
         removed.env("KEEPER_GRAPH_TOKEN", "of-a-removed-device");
         let removed = removed.stdout(Stdio::piped()).stderr(Stdio::null());
         let mut server = Reaped(removed.spawn().expect("spawns"));
         wait_serving(&mut server);
-        assert_eq!((left(), old.exists()), (0, false));
+        assert!(left() > 0);
         let client = Client::connect(dir.path(), "test").await.expect("connects");
         let phrase = "\"boards the ship\"";
         let input = json!({"target": {"server": &url, "domain": "mine"}, "text": phrase});
@@ -2354,7 +2352,6 @@ mod fresh_state_standin {
         assert_eq!(answer["index"]["words"], "absent", "{answer}");
         drop(client);
         assert_eq!(stop(&mut server).code(), Some(0));
-        assert_eq!(left(), 0);
     }
 
     /// Story 5.6 (E05-REQ-04, E05-REQ-18): `serve` keeps the search index of
