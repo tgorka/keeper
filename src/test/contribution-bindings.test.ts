@@ -12,6 +12,7 @@ import { icons } from "lucide-react";
 import { describe, expect, it } from "vitest";
 import { FILES_SELECTION_ACTIONS, FILES_SELECTION_ACTIONS_SLOT } from "@/lib/contributions/files";
 import { ICONS } from "@/lib/contributions/icons";
+import { moduleOf, NODE_SLOTS } from "@/lib/contributions/nodes";
 import {
   HOST_PANEL_KIND,
   PANEL_FILE_ACTIONS,
@@ -78,6 +79,7 @@ describe("the component map binds exactly the registry (124.2-AC8)", () => {
     const hosted: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
       [PANEL_FILE_ACTIONS_SLOT]: PANEL_FILE_ACTIONS,
       [FILES_SELECTION_ACTIONS_SLOT]: FILES_SELECTION_ACTIONS,
+      ...NODE_SLOTS,
       // The journey's agent slots host a2ui surfaces, never fills (RJ/AD-7).
       ...Object.fromEntries(A2UI_HOSTED_SLOTS.map((slot) => [slot, {}])),
     };
@@ -90,6 +92,21 @@ describe("the component map binds exactly the registry (124.2-AC8)", () => {
     for (const slot of SNAPSHOT.slots) {
       const declared = slot.fills.map((fill) => fill.component);
       expect(mismatch(declared, Object.keys(hosted[slot.id] ?? {})), slot.id).toEqual(NONE);
+    }
+  });
+
+  it("gives a node four slots, hosted by the app, each fill named by module and place (E03-REQ-01)", () => {
+    const node = SNAPSHOT.slots.filter(({ id }) => id.startsWith("node/"));
+    expect(node.map(({ id }) => id).sort()).toEqual([
+      "node/create/v1",
+      "node/open/v1",
+      "node/settings/v1",
+      "node/view/v1",
+    ]);
+    for (const { id, module, fills } of node) {
+      expect(module, id).toBe("app");
+      for (const fill of fills)
+        expect(id).toBe(`node/${fill.id.slice(moduleOf(fill.id).length + 1)}/v1`);
     }
   });
 

@@ -573,6 +573,36 @@
       "fills": []
     },
     {
+      "id": "node/create/v1",
+      "module": "app",
+      "fills": []
+    },
+    {
+      "id": "node/open/v1",
+      "module": "app",
+      "fills": []
+    },
+    {
+      "id": "node/settings/v1",
+      "module": "app",
+      "fills": []
+    },
+    {
+      "id": "node/view/v1",
+      "module": "app",
+      "fills": [
+        {
+          "id": "recordings.view",
+          "module": "app",
+          "component": "recordings.view",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        }
+      ]
+    },
+    {
       "id": "panels/file-actions/v1",
       "module": "app",
       "fills": [

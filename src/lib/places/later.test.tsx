@@ -55,6 +55,21 @@ describe("a feed that comes after the map", () => {
     expect(place()?.title).toBe("Loaded");
   });
 
+  it("is given what its place is given, and may not be wanted without it", async () => {
+    const Feed = vi.fn((_: { at: string[] }) => null);
+    const load = vi.fn(async () => ({ default: Feed }));
+    const Late = laterFeed(PEOPLE_SIGN, load, ({ at }) => at.length > 0);
+    const { rerender } = render(<Late at={[]} />);
+    act(() => showPlaces([]));
+    await settle();
+    expect(place()).toBeUndefined();
+    expect(load).not.toHaveBeenCalled();
+    rerender(<Late at={["alpha"]} />);
+    expect(place()?.reading.text).toBe("Loading");
+    await settle();
+    expect(Feed.mock.lastCall?.[0]).toEqual({ at: ["alpha"] });
+  });
+
   it("says that it did not come, and tries again when asked", async () => {
     const { load, Late, come, fail } = late();
     render(<Late />);

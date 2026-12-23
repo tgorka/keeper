@@ -730,6 +730,12 @@ mod tests {
             .map(|kind| kind.id.as_str())
             .collect();
         assert_eq!(a2ui, ["a2ui"]);
+        // graph-modules E03-REQ-01: a node's four slots are the app's.
+        for place in ["view", "create", "settings", "open"] {
+            let id = format!("node/{place}/v1");
+            let slot = registry.slots.iter().find(|slot| slot.id == id);
+            assert_eq!(slot.map(|slot| slot.module.as_str()), Some("app"), "{id}");
+        }
     }
 
     /// A module that fills a slot its required host does not declare.

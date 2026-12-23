@@ -111,7 +111,7 @@ export async function findSettingsFolder(domain: string): Promise<FoldersFound> 
 /** A burst of changes is one read, this long after its first. */
 export const CHANGED_WAIT_MS = 3_000;
 /** What could not be read, or has no node yet, is asked for again after these. */
-const AGAIN_MS = [3_000, 10_000, 30_000, 60_000];
+export const AGAIN_MS = [3_000, 10_000, 30_000, 60_000];
 
 const NONE: Pick<FoldersFound, "folders" | "drives"> = { folders: [], drives: [] };
 
