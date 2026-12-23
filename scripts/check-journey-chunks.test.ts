@@ -360,6 +360,17 @@ describe("check:journey-chunks' analysis (INV-15, E02-REQ-07)", () => {
     expect(report.elsewhere.map(({ allowed }) => allowed)).toEqual([false]);
   });
 
+  it("counts what the river loads by itself once it has drawn with the feeds that do, not as a press", () => {
+    const SPIKE = "/repo/src/components/graph-journey/spike.tsx";
+    const [light, heavy] = [20, 40].map((kib) => analyse(loading(SPIKE, { code: noise(kib) })));
+    expect(light?.ok).toBe(true);
+    expect(light?.pressed.map(({ name }) => name)).toEqual(["cypher-panel"]);
+    expect(light?.later.map(({ name }) => name)).toEqual(["Spike"]);
+    expect(light?.elsewhere).toEqual([]);
+    expect(heavy?.ok).toBe(false);
+    expect(heavy?.later[0]?.line).toMatch(/\(OVER\)$/);
+  });
+
   it("fails on another part of keeper that a panel or a feature loads", () => {
     for (const from of [PANEL, FEEDS]) {
       const report = analyse(loading("/repo/src/components/notes/notes-pane.tsx", {}, from));

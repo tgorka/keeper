@@ -5,7 +5,7 @@
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
 import { nodeLink } from "@/lib/links/keeper-link";
 import {
@@ -31,8 +31,12 @@ import {
   shapeRiver,
 } from "../../../../dev/river-fixture";
 import { docFixture, placesFixture } from "../../../../dev/river-places-fixture";
+import { RIVER_MENU } from "../pressed";
 import RiverView from "../river-view";
 import type { PlaceVm } from "./contract";
+
+// A menu comes with its press (`pressed.test.tsx`): here it is there at once.
+beforeAll(() => RIVER_MENU.load());
 
 afterEach(() => {
   resetCoreClientForTest();

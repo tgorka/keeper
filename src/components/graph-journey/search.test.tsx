@@ -19,7 +19,7 @@ import {
   within,
 } from "@testing-library/react";
 import axe from "axe-core";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import type {
   Cypher,
@@ -50,6 +50,7 @@ import {
 } from "../../../dev/river-transport";
 import { withRangeRects } from "../../test/layout";
 import { Atlas, driveKey } from "./atlas";
+import { RIVER_MENU, SEARCH_ANSWER } from "./pressed";
 import { RECENT_KEY } from "./recent-searches";
 import RiverView, { resetFollowedLinksForTest } from "./river-view";
 import { NO_QUESTION, type SearchQuestion } from "./search-question";
@@ -78,6 +79,9 @@ function memory(): Storage {
 const openWindow = vi.fn();
 const openLink = vi.fn();
 const shell: JourneyShell = { openWindow, openLink, LeafViewer: () => null };
+
+// Both come with a press (`pressed.test.tsx`): here they are there at once.
+beforeAll(() => Promise.all([RIVER_MENU.load(), SEARCH_ANSWER.load()]));
 
 function rig(options: RiverTransportOptions = {}): RiverTransport {
   const transport = riverTransport({ domains: [...RIVER_DRIVES], ...options });

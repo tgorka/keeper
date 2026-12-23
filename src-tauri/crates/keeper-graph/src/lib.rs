@@ -75,6 +75,12 @@ pub mod runtime;
 pub mod search;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod supervisor;
+#[cfg(all(
+    test,
+    feature = "module",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod topic_tests;
 #[cfg(feature = "module")]
 pub mod ui;
 #[cfg(all(test, feature = "module"))]

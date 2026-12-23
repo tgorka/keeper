@@ -37,7 +37,7 @@ use keeper_ports::{LinkState, Source};
 use keeper_runtime_api::OpError;
 use serde_json::{json, Map, Value};
 
-use crate::find::{self, Parsed};
+use crate::find::{self, Parsed, Scope};
 use crate::module::river_error;
 use crate::river::{self, Reader, RiverError, ACTIVE};
 use crate::ui::{Graph, ReadError};
@@ -116,6 +116,7 @@ pub fn search(
         graph: &graph,
         domain: &source.database,
     };
+    let mut scope = None;
     let there = loop {
         let ranking =
             index.and_then(|index| index.rank(&input.target.server, &source.database, &question));
@@ -126,16 +127,25 @@ pub fn search(
         let Some(ranking) = ranking else {
             return by_name(source, input, text);
         };
+        if scope.is_none() {
+            scope = find::scope(&reader, &filters).map_err(river_error)?;
+        }
         let all = ranking.ranked.len() < question.most;
-        let there =
-            There::of(&reader, &filters, input.mode, ranking.ranked).map_err(river_error)?;
+        let there = There::of(
+            &reader,
+            &filters,
+            scope.as_ref(),
+            input.mode,
+            ranking.ranked,
+        )
+        .map_err(river_error)?;
         if all || there.hits.len() > MOST {
             answer.index = ranking.index;
             break there;
         }
         question.most = question.most.saturating_mul(FURTHER);
     };
-    let page = Page::of(&reader, &filters, there).map_err(river_error)?;
+    let page = Page::of(&reader, &filters, scope.as_ref(), there).map_err(river_error)?;
     answer.hits = page.hits;
     answer.count = page.count;
     answer.next = page.next;
@@ -187,12 +197,13 @@ impl There {
     fn of(
         reader: &Reader<'_>,
         filters: &Parsed,
+        scope: Option<&Scope>,
         mode: GraphSearchMode,
         ranked: Vec<SearchRanked>,
     ) -> Result<Self, RiverError> {
         let entries: Vec<String> = ranked.iter().filter_map(|r| r.entry.clone()).collect();
         let files = files(reader, &entries)?;
-        let hits = nearest(there(reader, filters, ranked, &files)?, mode);
+        let hits = nearest(there(reader, filters, scope, ranked, &files)?, mode);
         Ok(Self { hits, files })
     }
 }
@@ -204,12 +215,16 @@ struct Page {
 }
 
 impl Page {
-    fn of(reader: &Reader<'_>, filters: &Parsed, there: There) -> Result<Self, RiverError> {
+    fn of(
+        reader: &Reader<'_>,
+        filters: &Parsed,
+        scope: Option<&Scope>,
+        there: There,
+    ) -> Result<Self, RiverError> {
         let There {
             mut hits,
             mut files,
         } = there;
-        let scope = find::scope(reader, filters)?;
         let count = river::len(hits.len().min(MOST + 1));
         hits.truncate(MOST);
         let end = filters.offset.saturating_add(filters.limit);
@@ -226,7 +241,7 @@ impl Page {
                 Now::File(id) => entries.push(id.clone()),
             }
         }
-        let mut placed = find::placed(reader, filters, scope.as_ref(), &nodes)?;
+        let mut placed = find::placed(reader, filters, scope, &nodes)?;
         let mut folders = folders(reader, &entries)?;
         // Read a moment after the ranked were: what went meanwhile is left
         // out here too.
@@ -253,6 +268,7 @@ impl Page {
 fn there(
     reader: &Reader<'_>,
     filters: &Parsed,
+    scope: Option<&Scope>,
     ranked: Vec<SearchRanked>,
     files: &HashMap<String, File>,
 ) -> Result<Vec<(Now, SearchRanked)>, RiverError> {
@@ -264,7 +280,7 @@ fn there(
         .chain(files.values().filter_map(|file| file.node.as_ref()))
         .collect();
     let nodes: Vec<String> = nodes.into_iter().cloned().collect();
-    let through = find::among(reader, filters, &nodes)?;
+    let through = find::among(reader, filters, scope, &nodes)?;
     let mut seen: HashSet<String> = HashSet::with_capacity(ranked.len());
     let mut there = Vec::with_capacity(ranked.len());
     for mut ranked in ranked {

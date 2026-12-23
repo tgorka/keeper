@@ -21,14 +21,19 @@ import {
   within,
 } from "@testing-library/react";
 import axe from "axe-core";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeCookie } from "@/components/ui/cookie-writer";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import { RIVER_IDS } from "../../../dev/river-fixture";
 import { type RiverTransport, riverTransport } from "../../../dev/river-transport";
 import { AMBIENCE_COOKIE, insideWater, MAX_LEAVES, SCENES } from "./ambience.ts";
+import { RIVER_MENU } from "./pressed";
 import RiverView from "./river-view";
+import { SPIKE } from "./spike-later";
 import { useAmbience } from "./use-ambience";
+
+// Both come later (`spike-later.test.tsx`, `pressed.test.tsx`): here they are there with the map.
+beforeAll(() => Promise.all([SPIKE.load(), RIVER_MENU.load()]));
 
 function rig(): RiverTransport {
   const transport = riverTransport();

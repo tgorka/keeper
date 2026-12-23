@@ -2934,3 +2934,29 @@ first. How a module is added: [river.md](river.md).
 - **Refused:** a kind of node for each module, which the river would not draw and an agent's grant would not
   admit; modules loaded while keeper runs.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-58 — A topic's members are a query on its tag, and a tag holds what lies below it
+
+Owner, 2026-12-23: the wiki's topics are tags of at most three levels, `topic/subtopic/detail`, and the first two are
+defined by a collection with `keeper:tag`. Story 8.1 of `epic-graph-topics` (keeper-hq's planning tree) made the two
+reads of a device's own rows, `graph.find` and `graph.river`, follow it.
+
+- **A tag asked for takes what lies below it, for every caller.** `product` finds `product/benchmarks` and never
+  `products`. The search bar, `graph.search`, a kept search, the command line and MCP all filter through `graph.find`, so
+  they change together: a filter that differed between the bar and a topic would give two answers to one question. In
+  Cypher a tag stays its exact text, and the notes' own query language is as it was.
+- **A topic's members are what it contains and what carries its tag**, or one below it, each once. Its rows, its child
+  stones, its counts, its pages, its whole list, the members beside its level and a search under it all go by the same
+  members. Neither the topic nor the folder it lies in is a member of it, whatever tags they carry: that folder is the
+  way to it, and the map draws it as its parent already. A node that is contained and tagged keeps the place its edge
+  gives it in the drive's own order; one that is only tagged has no place there and comes after those that have one.
+- **A tagged page stays where it is.** It gets no edge and no second home: its path, and the folder a search shows it in,
+  are those of the collection that contains it; only the topic's own list has it under the topic. So a frame has no
+  `contains` edge between a topic and a folder that is only tagged.
+- **`keeper:tag` is read as every tag is** (trimmed, small letters, no `#`), though the server admits it only in that
+  form. One that is no tag, or has more than two levels, makes an ordinary collection, with no error.
+- **A search under a stone takes each node once instead of counting levels.** `contains` has no loops, for the server
+  refuses them and anything past 64 levels, but tags can make one: a folder may carry the tag of a topic far below it. What
+  lies under the stone is read once for the whole search, and each step starts at what the last one reached; SQLite had
+  started at every node of the domain, and a search under the root of 3,000 pages took 13 seconds in a test build.
+- **Status / owner:** decided and built 2026-12-23; the owner decided the topics, story 8.1 the rest.
