@@ -196,8 +196,38 @@ met. Its `handles`, one or a list, are read in Rust alone (`keeper-core/src/acco
 
 ## A session's rooms and people
 
-Not built yet (Companion E05 S7). `crates/keeper/src/session_links_ipc.rs`, `src/lib/people/sessions.ts`,
-`src/components/chat/room-links/`, `src/lib/ipc/messenger/session-links.ts`.
+A session's `README.md` lists its `rooms` and its `people` beside `t3_projects`; `docs/sessions.md`, Conversations, says
+what they are and that they grant nothing. `src/lib/people/sessions.ts` reads and follows them, for every place that shows
+one:
+
+| Asked | Answers |
+| --- | --- |
+| `sessionsOf(room or person)` | the sessions that list it, the newest active one first; a person's, of their note's drive alone |
+| `projectLinks(projects)` | by a project's key, its sessions and where their lists lead: each room as `rooms_at` finds it, each note as its drive has it |
+| `activeSessions`, `sessionAt` | the sessions something can be added to, for a picker; the main window's alone |
+| `pathOfNote(person)` | a note's path, as `people` writes it |
+| `linkToSession(session, key, value, remove?)` | writes one entry or takes it out: `null`, or the sentence that says why it is not in the README, or not yet |
+
+- One `graph.cypher` a drive finds the documents with the key that is asked about. The graph knows no file names: the
+  listing of the folder a document stands in says whether it is the `README.md` of a session, `<zone>/active/<name>` or
+  `<zone>/archive/<year>/<name>`. In the main window the zone is the folder the drive's `sessions` role names. The shape is
+  the whole test where no role says more: in the messages window, which may not ask for one, and in the main window for a
+  drive that names no such folder or did not answer for its roles.
+- Rooms are compared by the `uri` of `rooms_at`, so two ways of writing one address are one room. A path in `people` is
+  asked for only when it is a plain one, by the rule of `keeper://` links.
+- `session_links_edit` changes the text and nothing else (`crates/keeper/src/session_links_ipc.rs`). It writes a room as
+  `rooms_at` writes its `uri`, and no path with a backslash or a control character: it could not take that one out again.
+- `linkToSession` reads the README and its `revision`, has it changed, reads both again right before `files.put`, and tells
+  the graph with `sync_document`. `files.put` takes no revision to write over: a change that comes between that last look
+  and the put is written over, unless this device has not heard of it, and then the drive keeps both (`conflict_copy`).
+- It changes no text that is not the last one: none while a file of that folder waits in this device's queue, and none while
+  the drive still answers the revision that was last written over from here. It waits five seconds for a later one, then says
+  so and writes nothing, however often it is asked. One that had waited in the queue holds the README back once: the drive may
+  have refused it since.
+- `useSessionsRead` (`src/lib/people/use-sessions.ts`) reads again when a list was changed here, when the person comes back
+  to keeper, and ever more rarely while a drive could not be read. While the window is hidden it tries nothing again.
+- Under an open room's head (`src/components/chat/room-links/`) each session leads to its stone: on the map of the main
+  window, or from the messages window in a window of the map. Adding and taking out are the main window's.
 
 A conversation of the companion is one of a session's when the conversation's `project.key` is among the session's
 `t3_projects`: both are `<environment>/<project>`. `companion.threads`, `companion.next` and `companion.settings` answer
