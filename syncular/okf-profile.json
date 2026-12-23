@@ -64,6 +64,11 @@
     "grammar": "$locator",
     "maxBytes": 4096
   },
+  "versions": {
+    "property": "keeper:versions",
+    "maxNames": 50,
+    "maxNameChars": 60
+  },
   "names": [
     {
       "name": "okf:about",

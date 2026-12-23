@@ -3258,3 +3258,36 @@ rules are in `syncular/README.md` (*What a page says*) and `syncular/okf-format.
   person in a drive before 0.3 and where the version is not known, as in what a model is told; from 0.3 on only
   `human:` is one.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-76 — Old versions may go after a time, and only the owner starts it
+
+The drive's contract kept every version for ever (116.1, decision 4). Owner, 2026-12-23: old versions of large media
+may be removed after a time, with a setting. graph-modules E09 S2 writes the rule before any server removes a byte,
+because nothing brings a removed content back: `syncular/README.md`, *Which old versions may go*,
+`syncular/files-retention.vectors.json` and `keeper-files-api::retention`. This amends decision 4 and no more: without
+a setting everything is kept, as before.
+
+- **The setting is a document of the drive**, `drive/versions.toml`, as `drive/search.toml` is (D-60): 0, 30, 90, 180
+  or 365 days, for audio and video or for every file. keeper offers 90 days and media. The document itself has no
+  default, because one that leaves a key out may have meant anything.
+- **Whatever is missing, broken or not understood keeps the version.** A drive's own document that cannot be read is
+  not passed over for the general domain's, a fact nobody could read is a line of the keep list, and a time that is 0
+  is no time.
+- **A name holds on every revision the content stood at.** A file that was only moved has a new revision and the same
+  bytes, so a name on either keeps them. Names are read from every node that names the file: `kg_file_refs` leads to
+  one, and a name given on a node that was archived since would be lost.
+- **One that is kept keeps the bytes for all.** Contents are stored once, so the rule judges a content with every
+  version of the domain that has it.
+- **A connection's days join the same rule** (D-56) as folders with days of their own, and code from GitHub goes after
+  7. They count only where the drive's own setting removes something, and they stand in what the owner is shown and
+  starts: a new connection is a wider setting.
+- **What was started is the narrowest setting since.** Days that went up and come down again, and a setting switched
+  off and on, are listed again before anything goes.
+- **A name for a version** is an entry `{revision, name}` in `keeper:versions`, at most 50 a file. The name of the
+  property and its meaning stay, so the profile stays version 5.
+- **`files.history` keeps its answer.** Installed clients refuse a page with a member they do not know, so a query of
+  its own tells what was removed.
+- **Not decided here:** who may take a name away. Whoever may change the node may, an agent with that grant too, and
+  the version may then go.
+- **Status / owner:** the owner decided the removal, the days and the scope; built 2026-12-23 for the graph-modules
+  initiative. No server follows it yet.

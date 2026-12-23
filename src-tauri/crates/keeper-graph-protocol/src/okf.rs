@@ -13,7 +13,7 @@
 //! - `okf:importance`'s range ([`admits_importance`]);
 //! - the `keeper:` names (version 3): their values ([`admits_priority`],
 //!   [`admits_module`], [`admits_status`], [`admits_tag`],
-//!   [`admits_source_kind`], [`admits_written`]) and, over one node or one
+//!   [`admits_source_kind`], [`admits_written`], [`admits_versions`]) and, over one node or one
 //!   edge, their kinds too ([`Profile::check_node`], [`Profile::check_edge`])
 //!   — called by whoever judges a change, never by the change rules
 //!   themselves. When a text must carry [`SOURCE_KIND`] is
@@ -26,6 +26,8 @@
 //! `syncular/okf-profile.vectors.json` pins every rule here; keeper-hq's
 //! server tests read the same two files. The profile writes nothing: a domain
 //! receives it as `Vocabulary` nodes from keeper-hq's profile tool.
+
+use std::collections::BTreeSet;
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -101,6 +103,10 @@ pub const PRIORITY_MAX: i64 = 99;
 pub const MAX_MODULE_BYTES: usize = 64;
 /// The values of [`STATUS`].
 pub const STATUSES: [&str; 4] = ["open", "doing", "done", "dropped"];
+/// The most names a file's versions may have ([`VERSIONS`]).
+pub const MAX_VERSION_NAMES: usize = 50;
+/// The most characters of such a name.
+pub const MAX_VERSION_NAME_CHARS: usize = 60;
 /// [`SOURCE_KIND`]'s one value: a recording's own transcript.
 pub const CONVERSATION: &str = "conversation";
 /// The most levels (`topic/subtopic`) of a [`TAG`].
@@ -127,6 +133,7 @@ pub struct Profile {
     pub tag: Tag,
     pub written: Written,
     pub resource: Resource,
+    pub versions: Versions,
     pub names: Vec<ProfileName>,
     pub model_text: ModelText,
 }
@@ -239,6 +246,15 @@ pub struct Resource {
     pub max_bytes: usize,
 }
 
+/// `keeper:versions`' bounds: a list of `{revision, name}`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Versions {
+    pub property: String,
+    pub max_names: usize,
+    pub max_name_chars: usize,
+}
+
 /// What a name defines, as `$definition.of` states it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -344,7 +360,7 @@ impl Profile {
                 TAG => admits_tag(value),
                 SOURCE_KIND => admits_source_kind(value),
                 WRITTEN => admits_written(value),
-                // `keeper:versions`: its shape is not fixed yet.
+                VERSIONS => admits_versions(value),
                 _ => true,
             };
             if !(kind_ok && value_ok) {
@@ -496,6 +512,48 @@ pub fn admits_source_kind(value: &Value) -> bool {
 #[must_use]
 pub fn admits_written(value: &Value) -> bool {
     value.is_boolean()
+}
+
+/// `keeper:versions`: a list of at most [`MAX_VERSION_NAMES`] objects
+/// `{revision, name}` and nothing beside them, each revision (the entry's, a
+/// decimal text from `"1"`) and each name once. A name has 1 to
+/// [`MAX_VERSION_NAME_CHARS`] characters, no white space at its ends and no
+/// control character; two that differ in case alone are one.
+#[must_use]
+pub fn admits_versions(value: &Value) -> bool {
+    let (mut revisions, mut names) = (BTreeSet::new(), BTreeSet::new());
+    value.as_array().is_some_and(|list| {
+        list.len() <= MAX_VERSION_NAMES
+            && list.iter().all(|entry| {
+                let text = |member| entry.get(member).and_then(Value::as_str);
+                let (Some(revision), Some(name)) = (text("revision"), text("name")) else {
+                    return false;
+                };
+                entry.as_object().is_some_and(|members| members.len() == 2)
+                    && is_revision(revision)
+                    && is_version_name(name)
+                    && revisions.insert(revision)
+                    && names.insert(
+                        name.chars()
+                            .flat_map(char::to_lowercase)
+                            .collect::<String>(),
+                    )
+            })
+    })
+}
+
+fn is_revision(text: &str) -> bool {
+    !text.starts_with('0')
+        && text.bytes().all(|b| b.is_ascii_digit())
+        && text.parse::<u64>().is_ok()
+}
+
+/// Whether a person may give a version this name.
+#[must_use]
+pub fn is_version_name(name: &str) -> bool {
+    (1..=MAX_VERSION_NAME_CHARS).contains(&name.chars().count())
+        && name.trim() == name
+        && !name.chars().any(char::is_control)
 }
 
 /// `okf:resource`: a text the grammar of a `$locator` admits, so an address

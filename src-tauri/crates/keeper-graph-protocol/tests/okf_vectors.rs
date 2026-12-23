@@ -6,9 +6,9 @@
 
 use keeper_graph_protocol::okf::{
     self, admits_importance, admits_mark, admits_module, admits_name, admits_priority,
-    admits_resource, admits_source_kind, admits_status, admits_tag, admits_written, between,
-    insert_at, is_name, is_order_key, later_key, seed_keys, sets_mark, shadows_reserved, title,
-    Member, Of, On, Profile, Sender,
+    admits_resource, admits_source_kind, admits_status, admits_tag, admits_versions,
+    admits_written, between, insert_at, is_name, is_order_key, later_key, seed_keys, sets_mark,
+    shadows_reserved, title, Member, Of, On, Profile, Sender,
 };
 use keeper_graph_protocol::value::{check_node_properties, digest};
 use keeper_graph_protocol::vocabulary::{check_definition, RESERVED_KINDS, RESERVED_RELATIONS};
@@ -104,6 +104,9 @@ fn the_profile_file_and_the_crate_agree() {
     assert_eq!(p.resource.property, okf::RESOURCE);
     assert_eq!(p.resource.grammar, locator::MEMBER);
     assert_eq!(p.resource.max_bytes, locator::MAX_LOCATOR_BYTES);
+    assert_eq!(p.versions.property, okf::VERSIONS);
+    assert_eq!(p.versions.max_names, okf::MAX_VERSION_NAMES);
+    assert_eq!(p.versions.max_name_chars, okf::MAX_VERSION_NAME_CHARS);
     // The alphabet is in ASCII order, so a key's order is its byte order.
     assert!(okf::ALPHABET.windows(2).all(|pair| pair[0] < pair[1]));
 }
@@ -351,13 +354,13 @@ fn list<'a>(value: &'a Value, what: &str) -> &'a Vec<Value> {
     list
 }
 
-/// E01-REQ-01, E01-REQ-02, E02-REQ-21, E06-REQ-01: the values of the
+/// E01-REQ-01, E01-REQ-02, E02-REQ-21, E06-REQ-01, E09-REQ-07: the values of the
 /// properties that have a rule.
 #[test]
 fn values_are_accepted_and_refused_as_the_vectors_say() {
     let v = vectors();
     type Rule = (&'static str, fn(&Value) -> bool);
-    let rules: [Rule; 7] = [
+    let rules: [Rule; 8] = [
         ("priority", admits_priority),
         ("module", admits_module),
         ("status", admits_status),
@@ -365,6 +368,7 @@ fn values_are_accepted_and_refused_as_the_vectors_say() {
         ("tag", admits_tag),
         ("written", admits_written),
         ("resource", admits_resource),
+        ("versions", admits_versions),
     ];
     for (rule, admits) in rules {
         for value in list(&v[rule]["accepted"], rule) {

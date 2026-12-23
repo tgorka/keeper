@@ -2,7 +2,11 @@
 //! every refusal the README describes has one, and the vectors pin each).
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
+
+/// The `reason` a [`Code::ContentAbsent`] carries when the content was a version
+/// that was removed (D-76); without it the content was never there.
+pub const VERSION_REMOVED: &str = "version_removed";
 
 /// A stable refusal code, on the wire in snake case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -77,5 +81,25 @@ impl Refusal {
             code,
             detail: Some(detail),
         }
+    }
+
+    /// The refusal of a change or a reversal that names a removed version's
+    /// content.
+    #[must_use]
+    pub fn version_removed(removed_at_ms: i64) -> Self {
+        Self::with_detail(
+            Code::ContentAbsent,
+            json!({ "reason": VERSION_REMOVED, "removed_at_ms": removed_at_ms }),
+        )
+    }
+
+    /// When the content this refusal names was removed; `None` when it is
+    /// refused for another reason.
+    #[must_use]
+    pub fn removed_at_ms(&self) -> Option<i64> {
+        let detail = self.detail.as_ref()?;
+        (self.code == Code::ContentAbsent && detail.get("reason")? == VERSION_REMOVED)
+            .then(|| detail.get("removed_at_ms")?.as_i64())
+            .flatten()
     }
 }

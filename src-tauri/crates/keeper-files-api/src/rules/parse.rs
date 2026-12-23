@@ -53,9 +53,12 @@ const APPROVABLE: [&str; 6] = [
     "files.reverse",
 ];
 
-/// Steps 3–6.
-pub(crate) fn parse(caller: &Caller, descriptor: &str, params: &Value) -> Result<Request, Refusal> {
-    // Step 3: envelope shape, reserved fields, context_id rules, ULIDs.
+/// Step 3: envelope shape, reserved fields, context_id rules, ULIDs.
+pub(crate) fn envelope(
+    caller: &Caller,
+    descriptor: &str,
+    params: &Value,
+) -> Result<Envelope, Refusal> {
     let env: Envelope = serde_json::from_value(params.clone()).map_err(|_| invalid())?;
     // `job` is a job caller's alone (the server's registration point judged
     // its attempt current before deriving one); a job caller always names it.
@@ -105,6 +108,12 @@ pub(crate) fn parse(caller: &Caller, descriptor: &str, params: &Value) -> Result
     {
         return Err(invalid());
     }
+    Ok(env)
+}
+
+/// Steps 3–6.
+pub(crate) fn parse(caller: &Caller, descriptor: &str, params: &Value) -> Result<Request, Refusal> {
+    let env = envelope(caller, descriptor, params)?;
 
     // Step 4: descriptor validity and import caller isolation.
     if !wire::DESCRIPTORS.contains(&descriptor) {

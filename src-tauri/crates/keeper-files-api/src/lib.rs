@@ -25,6 +25,8 @@
 //!   `files.record_facts`' reference rule.
 //! - [`outside`]: whose text a file in `inbox` is (D-59) — the person's own
 //!   or outside content, from plain facts.
+//! - [`retention`]: which old versions of a file may go (D-76) — the rule, the
+//!   setting it goes by, the read of what is due and the owner's start.
 //! - [`recording`]: a recording another program made (D-66) — its
 //!   `recording.json`.
 //!
@@ -49,6 +51,7 @@ pub mod names;
 pub mod outside;
 pub mod recording;
 pub mod refusal;
+pub mod retention;
 pub mod reversal;
 pub mod review;
 pub mod roles;
