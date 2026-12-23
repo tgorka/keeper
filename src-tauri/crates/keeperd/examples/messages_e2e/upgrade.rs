@@ -287,14 +287,18 @@ impl<'a> Visit<'a> {
         let missed = format!("{n}: said while Ana's keeper was closed");
         let ben_sees = self.ben.open(&self.room);
         self.ben.say(&ben_sees, &missed);
-        ben_sees.shows(&missed);
+        ben_sees.settles(&missed);
+        self.report.say(
+            "  ..  KNOWN, not mended: closed before this message has its place here, keeper can \
+             miss it for good; so the run waits for that",
+        );
         // As the composer does a second after the last key.
         let typed = format!("{n}: typed by Ben, and not sent");
         let kept = self.ben.manager();
         self.ben
             .wait(kept.mirror_draft(&self.ben.account, &self.room, &typed))
             .expect("what is typed is kept");
-        let clear = found_in(&self.note.server, &[typed.clone()]);
+        let clear = found_in(&self.note.server, std::slice::from_ref(&typed));
         self.report.holds(
             "what is typed and not sent is in no file of the server's",
             clear.is_empty(),

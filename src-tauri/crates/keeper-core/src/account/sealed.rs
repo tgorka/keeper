@@ -258,7 +258,7 @@ const TRIED_AGAIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 
 /// else wait without a word for a reconnect or for the next one the person sends.
 /// `changed` is called each time it falls silent, or speaks again.
 pub(crate) async fn keep_trying(client: Client, changed: impl Fn()) {
-    let mut silent = false;
+    let mut silent = !client.send_queue().is_enabled();
     loop {
         let off = !client.send_queue().is_enabled();
         let now = off && start_sending(&client).await.is_err();

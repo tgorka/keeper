@@ -60,8 +60,12 @@ const ANSWERS: Duration = Duration::from_secs(20);
 struct Taken {
     body: String,
     updated_ts: i64,
-    /// The device that wrote it.
+    /// The device that wrote it, or the last one of `merged`.
     origin: String,
+    /// Whether it is texts of more than one put together: then it is only added to, and
+    /// no device is done with all of it.
+    #[serde(default)]
+    merged: bool,
     /// Whether the person has it before them as the room's own draft: not to be offered
     /// again. Kept all the same, for when that device is done with it ([`ended`]).
     used: bool,
@@ -116,19 +120,23 @@ pub(crate) async fn keep(
         return Ok(());
     }
     let before = read(room).await?.filter(|before| !before.used);
-    let body = match before {
-        // The same device's words from before, or part of these: it wrote on.
-        Some(before) if before.origin == text.origin || text.body.contains(&before.body) => {
-            text.body.clone()
+    let (body, merged) = match before {
+        Some(before) if before.body.contains(&text.body) => (before.body, before.merged),
+        // The same device's words from before, and nobody else's: it wrote on.
+        Some(before)
+            if text.body.contains(&before.body)
+                || (before.origin == text.origin && !before.merged) =>
+        {
+            (text.body.clone(), false)
         }
-        Some(before) if before.body.contains(&text.body) => before.body,
-        Some(before) => format!("{}\n\n{}", text.body, before.body),
-        None => text.body.clone(),
+        Some(before) => (format!("{}\n\n{}", text.body, before.body), true),
+        None => (text.body.clone(), false),
     };
     let taken = Taken {
         body,
         updated_ts: text.updated_ts,
         origin: text.origin,
+        merged,
         used: false,
     };
     write(room, &taken).await?;
@@ -179,7 +187,7 @@ async fn ended(room: &Room, account_id: &str, data_dir: &Path, origin: &str) {
     let Ok(Some(taken)) = read(room).await else {
         return;
     };
-    if taken.origin != origin || origin == drafts::own_device_id(room) {
+    if taken.merged || taken.origin != origin || origin == drafts::own_device_id(room) {
         return;
     }
     let room_id = room.room_id().as_str();
@@ -317,6 +325,8 @@ async fn take_back(room: &Room, account_id: &str, data_dir: &Path) -> Result<boo
             None => return Err(CoreError::Internal("the server did not say".to_owned())),
         },
     }
+    // As late as can be, for a server has no "empty it if it still says this": what another
+    // device writes between this and the emptying is gone from here, and still on that one.
     let Some(now) = at_server(room).await? else {
         return Ok(true);
     };

@@ -315,6 +315,32 @@ async fn taking_over_and_taking_back_at_once_lose_nothing() {
     }
 }
 
+/// Two other devices left something, and the second revises its own: what is replaced is
+/// its earlier text, never one that the first one's words were put together with. And
+/// when it is done with its own, the first one's stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_that_revises_its_draft_does_not_take_anothers_words_away() {
+    let server = Homeserver::new();
+    let (person, client, _) = person_with(&server).await;
+    let data = person.platform.data_dir.clone();
+    registry::set_draft(&data, "a", SEALED, "my own", 1).expect("saved");
+    let said = [
+        from("PHONE", WORDS, 5),
+        from("TABLET", "bring the rope", 6),
+        from("TABLET", "bring a longer rope", 7),
+        from("TABLET", "", 8),
+    ];
+    for (n, draft) in (2..).zip(said) {
+        arrives(&server, &client, n, SEALED, draft).await;
+        until_emptied(&server, SEALED).await;
+        // The worker writes before it empties, and rests a second after.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+    }
+    let offer = person.offered(SEALED).await.expect("an offer");
+    assert!(offer.contains(WORDS), "{offer}");
+    assert!(offer.contains("bring a longer rope"), "{offer}");
+}
+
 /// A server that refuses is not asked at once about the next one, and what it says in
 /// its refusal, which may be the person's own words, reaches no log and no page.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

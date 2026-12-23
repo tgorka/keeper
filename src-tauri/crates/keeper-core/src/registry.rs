@@ -1147,10 +1147,10 @@ fn ensure_sealed_outbox(conn: &Connection) -> Result<(), CoreError> {
     if !there {
         return Ok(());
     }
-    let moved = [("outbox", "NULL"), ("thread_outbox", "thread_root")].map(|(table, root)| {
+    let moved = MOVED_FROM.map(|(table, of_a_thread)| {
         format!(
-            "INSERT OR IGNORE INTO sealed_outbox({HELD}, thread_root, stuck) \
-                SELECT {HELD}, {root}, stuck FROM {table} WHERE {marked}; \
+            "INSERT OR IGNORE INTO sealed_outbox({HELD}, thread_root, taken_back, stuck) \
+                SELECT {HELD}, {of_a_thread}, stuck FROM {table} WHERE {marked}; \
              DELETE FROM {table} WHERE {marked};"
         )
     });
@@ -4089,10 +4089,10 @@ pub fn hold_back(
     let moving = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(failed)?;
-    for (table, root) in [("outbox", "NULL"), ("thread_outbox", "thread_root")] {
+    for (table, of_a_thread) in MOVED_FROM {
         let copy = format!(
-            "INSERT INTO sealed_outbox({HELD}, thread_root) \
-             SELECT {HELD}, {root} FROM {table} WHERE id = ?1"
+            "INSERT INTO sealed_outbox({HELD}, thread_root, taken_back) \
+             SELECT {HELD}, {of_a_thread} FROM {table} WHERE id = ?1"
         );
         moving
             .execute(&copy, rusqlite::params![id])
@@ -4188,6 +4188,13 @@ pub fn forget_strange_threads(data_dir: &Path) -> Result<(), CoreError> {
 /// Where held sends are: `outbox`, which every keeper reads, what needs a thread, and what
 /// is held back ([`hold_back`]).
 const HELD_IN: [&str; 3] = ["outbox", "thread_outbox", "sealed_outbox"];
+
+/// Where a row that is held back comes from, and its thread there and whether the person
+/// took it back: one that was is never sent, wherever it is.
+const MOVED_FROM: [(&str, &str); 2] = [
+    ("outbox", "NULL, 0"),
+    ("thread_outbox", "thread_root, taken_back"),
+];
 
 /// Those of them that name a thread, and keep what the person took back there.
 const OF_THREADS: [&str; 2] = ["thread_outbox", "sealed_outbox"];

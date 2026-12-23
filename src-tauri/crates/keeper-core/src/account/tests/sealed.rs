@@ -429,6 +429,46 @@ fn what_was_held_back_where_the_earlier_keeper_looks_is_moved() {
     assert_eq!(held_in(data.path(), "sealed_outbox", "").0, 1);
 }
 
+/// One that the person took back in a thread is moved as that, and never sent.
+#[test]
+fn what_was_taken_back_in_a_thread_is_moved_as_taken_back() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let data = folder.path();
+    let kind = MessageKind::Text;
+    registry::insert_outbox(data, "one", "a", "!r:h", WORDS, kind, WORDS, 1, 2).expect("held");
+    let mut row = registry::held_row(data, "one")
+        .expect("read")
+        .expect("there");
+    registry::delete_outbox(data, "one").expect("deleted");
+    row.thread_root = Some("$root:h".to_owned());
+    registry::insert_held(data, &row).expect("held");
+    registry::take_back(data, "one").expect("taken back");
+    let file = rusqlite::Connection::open(data.join("keeper.db")).expect("the file");
+    file.execute("UPDATE thread_outbox SET stuck = 'not encrypted'", [])
+        .expect("marked");
+    let sent = registry::list_outbox_rows_for_account(data, "a").expect("read");
+    assert!(sent.is_empty(), "{sent:?}");
+    let back = registry::list_taken_back(data, "a", "!r:h", "$root:h").expect("read");
+    assert_eq!(back.len(), 1);
+    assert_eq!(held_in(data, "sealed_outbox", "").0, 1);
+}
+
+/// The account sent nothing as it started, and the first try after that is well: that is
+/// a change, and whoever says that nothing goes hears of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_try_that_is_well_is_told_too() {
+    let server = Homeserver::new();
+    let (_person, client) = Person::with_rooms(&server, "a", nothing()).await;
+    client.send_queue().set_enabled(false).await;
+    let told = Arc::new(tokio::sync::Notify::new());
+    let changed = Arc::clone(&told);
+    let trying = tokio::spawn(keep_trying(client.clone(), move || changed.notify_one()));
+    let heard = tokio::time::timeout(Duration::from_secs(3), told.notified()).await;
+    trying.abort();
+    heard.expect("nobody was told");
+    assert!(client.send_queue().is_enabled());
+}
+
 /// A store that does not say what the server told is no server that denied nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_store_that_does_not_tell_is_no_leave_to_send() {
