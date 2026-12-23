@@ -238,8 +238,18 @@ impl Desk {
     }
 
     fn click_at(&self, x: &Value, y: &Value, button: &str) {
-        let (x, y) = (x.to_string(), y.to_string());
         let window = self.window();
+        // The page's pixels are not the window's where the display has other than 96 to
+        // the inch, as this one: far from the corner a press would miss.
+        let across = self.page("innerWidth").and_then(|w| w.as_f64());
+        let wide = run("xdotool", &["getwindowgeometry", "--shell", &window]);
+        let wide = wide.and_then(|size| {
+            let width = size.lines().find_map(|line| line.strip_prefix("WIDTH="))?;
+            width.parse::<f64>().ok()
+        });
+        let scale = across.zip(wide).map_or(1.0, |(page, window)| window / page);
+        let at = |value: &Value| format!("{:.0}", value.as_f64().expect("a place") * scale);
+        let (x, y) = (at(x), at(y));
         let moved = ["mousemove", "--sync", "--window", &window, &x, &y];
         run("xdotool", &moved).expect("moved");
         std::thread::sleep(Duration::from_millis(150));
@@ -1085,6 +1095,8 @@ async fn the_window_on_a_real_server() {
         Some(json!(["", "", false]))
     );
 
+    the_list_starts_folded(&desk, &first).await;
+
     // keeper's look, dark and light, while the page stays.
     let theme = r#"[localStorage.getItem("t3code:theme"), document.documentElement.classList.contains("dark")]"#;
     for (look, dark, shot) in [
@@ -1180,6 +1192,86 @@ async fn the_window_on_a_real_server() {
 
     desk.person(DISCONNECT).await;
     t3.stop();
+}
+
+/// T3 Code's list of threads is folded the first time the window opens, and so a
+/// conversation's details stand docked beside it. The person folds and unfolds both;
+/// what they made of them is there when the window opens again.
+async fn the_list_starts_folded(desk: &Desk, conversation: &str) {
+    let list = r#"document.querySelector('[data-slot="sidebar-wrapper"]')?.dataset.sidebarState"#;
+    let is = |what: &str, expected: &str| {
+        wait(&format!("the list is {what}"), 30, || {
+            desk.page(list) == Some(json!(expected))
+        });
+        // What slides comes to rest.
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    // The details as the page draws them, docked or not at all, wholly on it.
+    let docked = r#"(() => { const at = document.querySelector('[data-thread-details-panel="inline"]')?.getBoundingClientRect();
+        return Boolean(at && at.width > 200 && at.right <= innerWidth); })()"#;
+    let details = |expected: bool| {
+        wait(&format!("the details are docked: {expected}"), 30, || {
+            desk.page(docked) == Some(json!(expected))
+        });
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    let both = |shot: &'static str| async move {
+        for (look, dark, name) in [(Look::Light, false, "light"), (Look::Dark, true, "dark")] {
+            desk.look(look).await;
+            wait("the page follows", 30, || {
+                desk.page(r#"document.documentElement.classList.contains("dark")"#)
+                    == Some(json!(dark))
+            });
+            std::thread::sleep(Duration::from_secs(2));
+            desk.shot(&format!("window-folded-{shot}-{name}"));
+        }
+    };
+    let details_button = "document.querySelector('[data-thread-panel-toggle] button')";
+    let list_button = r#"[...document.querySelectorAll('[data-sidebar="trigger"]')].find((e) => e.checkVisibility())"#;
+    let again = |expected: &'static str| async move {
+        let window = desk.window();
+        run("xdotool", &["windowquit", &window]).expect("closed");
+        // Until keeper knows that it is over, with all it started, it asks the window that
+        // was to come forward.
+        let start = Instant::now();
+        while let Some(open) = &desk.windows.state.lock().await.open {
+            if !open.process.runs() {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "the window went");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        desk.open(conversation).await;
+        desk.stands(conversation);
+        is("as it was", expected);
+    };
+
+    is("folded", "collapsed");
+    // As it comes: nobody made it wider. This display makes 1154 of its pixels the page's.
+    let size = run("xdotool", &["getwindowgeometry", &desk.window()]).expect("a size");
+    assert!(size.ends_with("Geometry: 1200x800"), "{size}");
+    // The chat keeps its whole width beside them.
+    details(true);
+    both("first").await;
+    // One press folds the details, one expands them where they were.
+    desk.click_on(details_button, "1");
+    details(false);
+    again("collapsed").await;
+    details(false);
+    desk.click_on(details_button, "1");
+    details(true);
+
+    // Unfolded, the list takes the room: T3 Code offers the details over the chat.
+    desk.click_on(list_button, "1");
+    is("unfolded", "expanded");
+    details(false);
+    both("unfolded").await;
+    again("expanded").await;
+    // By its shortcut it folds again, and stays so too.
+    desk.keys(&["ctrl+b"]);
+    is("folded", "collapsed");
+    details(true);
+    again("collapsed").await;
 }
 
 /// The page wears keeper's own colours, light: what it paints with is what

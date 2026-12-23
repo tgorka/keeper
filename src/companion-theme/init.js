@@ -12,6 +12,12 @@
 // right after such a record keeper's theme is picked again and the client is
 // told through a `storage` event, which it reloads its theme on.
 //
+// It also folds T3 Code's thread list, once: the window stands beside keeper,
+// whose map has the conversations, and folded it leaves the room in which T3
+// Code docks a conversation's details (lineage, servers, git) beside it. Only
+// where the client has kept nothing of the list yet; the record of it is
+// keeper's own, so whatever the person does with the list later stays.
+//
 // Where storage is refused the page is as T3 Code draws it: nothing here
 // throws into the page or changes what its own calls do.
 (() => {
@@ -31,6 +37,18 @@
   const { getItem, setItem, removeItem } = Storage.prototype;
   const read = (key) => getItem.call(store, key);
   const write = (key, value) => setItem.call(store, key, value);
+  // Whether the list is unfolded, as the client's sidebar keeps it.
+  const LIST = "chat_thread_sidebar_open";
+  const FOLDED = "keeper:companion-list-folded:v1";
+  try {
+    if (read(FOLDED) === null) {
+      const kept = read(LIST);
+      write(FOLDED, "1");
+      if (kept === null) write(LIST, "false");
+    }
+  } catch {
+    // The list is as the client draws it.
+  }
   // The same theme whatever the order of its keys.
   const text = (value) =>
     JSON.stringify(value, (_, part) =>
