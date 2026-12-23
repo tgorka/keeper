@@ -1,6 +1,6 @@
 [package]
 name = "keeper-messages-api"
-description = "The messages module's contract (D-52): a program's draft for a room, its effect classes, view models and refusals"
+description = "The messages module's contract (D-53): a program's draft for a room, its effect classes, view models and refusals"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

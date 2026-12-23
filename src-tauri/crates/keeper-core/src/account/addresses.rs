@@ -1,4 +1,4 @@
-//! A room's address and the rooms it leads to (D-52). A room is written
+//! A room's address and the rooms it leads to (D-53). A room is written
 //! `matrix:roomid/abc:example.org`, as the Matrix URI scheme writes it: in a
 //! session's README, and in the draft another program leaves. The commands of an
 //! open room take an account and a room id. This is the one place that goes from

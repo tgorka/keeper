@@ -1,4 +1,4 @@
-//! The messages module (D-52): the drafts programs on this computer leave for
+//! The messages module (D-53): the drafts programs on this computer leave for
 //! the person, kept on this device until the person sends or discards them. The contract, `keeper-messages-api`, says who reaches what.
 //!
 //! The module sends nothing and knows no room. [`Messages`] is its state: the

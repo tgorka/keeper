@@ -1,5 +1,5 @@
 /**
- * What another program's text holds that a person should know before it goes to a room (D-52): where
+ * What another program's text holds that a person should know before it goes to a room (D-53): where
  * its links lead and whom it calls. Hints for reading, never a rule: nothing here opens a link, and
  * the whole text stands beside them.
  */

@@ -38,7 +38,7 @@ pub use wire::{
 pub const PRESENT_MODULE: &str = "a2ui";
 
 /// The module whose operations no browser reaches, not even the one a program
-/// on this computer does (D-52): through the Web door every `messages.*` is an
+/// on this computer does (D-53): through the Web door every `messages.*` is an
 /// unknown id. Named here because the runtime depends on no module's contract;
 /// `keeper-daemon`'s tests hold it to `keeper_messages_api::MODULE`.
 pub const MESSAGES_MODULE: &str = "messages";

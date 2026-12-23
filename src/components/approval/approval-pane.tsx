@@ -17,7 +17,7 @@
  * per-draft and user-initiated.
  *
  * What programs on this computer drafted stands above them, in {@link DraftedSection}
- * (D-52): kept apart, with everything a person should know of a text that is not theirs.
+ * (D-53): kept apart, with everything a person should know of a text that is not theirs.
  */
 import {
   type MouseEvent as ReactMouseEvent,

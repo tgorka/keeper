@@ -1,4 +1,4 @@
-/** A room's threads (D-52; Companion E05 S3). */
+/** A room's threads (D-53; Companion E05 S3). */
 import { subscribe, type TimelineBatch } from "@/lib/ipc/client";
 
 /**

@@ -1,4 +1,4 @@
-//! Who reaches the messages module from outside keeper (D-52, Companion E05 S1,
+//! Who reaches the messages module from outside keeper (D-53, Companion E05 S1,
 //! E05-REQ-08): over a running `keeperd`'s real socket, every operation of its
 //! catalogue through each door, in each write mode, the browser's door on and
 //! off. Only `messages.draft`, and only through the command line and MCP.

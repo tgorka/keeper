@@ -80,7 +80,7 @@ fn every_sensitive_command_is_main_only() {
         ] {
             assert!(!admits(label, name), "{label} {name}");
         }
-        // D-52: the messages window is keeper's messenger, so it sends text;
+        // D-53: the messages window is keeper's messenger, so it sends text;
         // that one command is the whole of the exception.
         assert_eq!(admits("messages", name), name == "send_text", "{name}");
     }
@@ -206,7 +206,7 @@ fn a_journey_window_dispatches_only_reads_and_a_persons_edits() {
         .chain(keeper_messages_api::OPERATIONS);
     let mut refused_effects = Vec::new();
     for spec in specs {
-        // CO/AD-4, D-52: the companion window's two and a program's draft are no
+        // CO/AD-4, D-53: the companion window's two and a program's draft are no
         // webview's, `main` included.
         assert_eq!(
             admit_effect("main", spec.id, Some(spec.effect)).is_ok(),
@@ -340,7 +340,7 @@ fn the_companion_window_is_no_webviews_and_the_atlas_is_admitted_by_name() {
     }
 }
 
-/// E05-REQ-08 (Companion E05 S1, D-52): each messages operation, and the four
+/// E05-REQ-08 (Companion E05 S1, D-53): each messages operation, and the four
 /// reads, from each window. A program's draft is no window's, whatever effect a
 /// catalogue lists for it; the person's three are the main window's, and the
 /// messages window has the two that read; the detached Atlas, quick capture and a label keeper does not build

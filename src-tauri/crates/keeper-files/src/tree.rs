@@ -3,6 +3,7 @@
 //! `parent_id` to its drive's root, a typed path resolved segment by
 //! segment under the stored fold. Nothing here makes a request.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use keeper_files_api::facts::EntryFacts;
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::graph::NodeMark;
+use crate::live_tree::Named;
 use crate::{Files, FilesError, Target};
 
 /// One listed entry: the contract's view model, its derived drive-relative
@@ -70,6 +72,19 @@ const ENTRY_FIELDS: [&str; 17] = [
     "updated_event_id",
     "updated_seq",
 ];
+
+/// Where folders lie, while someone goes over many entries of the domain
+/// ([`Files::path_through`]). What it knows is as old as it is itself.
+#[derive(Default)]
+pub(crate) struct Folders(HashMap<String, FolderPlace>);
+
+#[derive(Clone)]
+struct FolderPlace {
+    drive: String,
+    path: PathBuf,
+    /// How many folders are above it.
+    depth: usize,
+}
 
 /// A `files_entries` row as the contract's [`Entry`].
 pub(crate) fn entry_of(row: &Map<String, Value>) -> Result<Entry, FilesError> {
@@ -139,6 +154,27 @@ impl Files {
                 "SELECT * FROM files_entries WHERE parent_id = ? AND id <> parent_id \
                  AND lifecycle = 'live' ORDER BY name_fold, id",
                 &[json!(parent_id)],
+            )?
+            .iter()
+            .map(entry_of)
+            .collect()
+    }
+
+    /// The live files of the domain, of every drive, that `named` names, by id.
+    /// It looks at every entry's row: once a pass, not once a file.
+    pub(crate) fn live_files(&self, named: Named<'_>) -> Result<Vec<Entry>, FilesError> {
+        let (condition, name) = match named {
+            Named::Exactly(name) => ("name = ?", name),
+            Named::Holding(part) => ("instr(name, ?) > 0", part),
+        };
+        self.source
+            .replica
+            .query(
+                &format!(
+                    "SELECT * FROM files_entries WHERE {condition} AND kind = 'file' \
+                     AND lifecycle = 'live' ORDER BY id"
+                ),
+                &[json!(name)],
             )?
             .iter()
             .map(entry_of)
@@ -255,31 +291,61 @@ impl Files {
     /// walking `parent_id` to its drive's root and joining the names
     /// through `keeper-paths`.
     pub fn path_of(&self, entry: &Entry) -> Result<(String, String), FilesError> {
-        let mut names: Vec<String> = Vec::new();
+        self.path_through(entry, &mut Folders::default())
+    }
+
+    /// [`Files::path_of`] for one of many entries: `known` has where each folder
+    /// on the way lies, read once for all of them.
+    pub(crate) fn path_through(
+        &self,
+        entry: &Entry,
+        known: &mut Folders,
+    ) -> Result<(String, String), FilesError> {
+        let too_deep = || {
+            let id = &entry.id;
+            FilesError::Row(format!("entry {id} is deeper than {MAX_DEPTH}"))
+        };
+        let mut below: Vec<Entry> = Vec::new();
         let mut current = entry.clone();
-        for _ in 0..=MAX_DEPTH {
-            if current.is_root() {
-                names.reverse();
-                let mut joined = PathBuf::new();
-                for name in &names {
-                    joined = keeper_paths::lexical_join(&joined, name)
-                        .map_err(|refusal| FilesError::Row(format!("{refusal:?}")))?;
-                }
-                let path = joined
-                    .to_str()
-                    .ok_or_else(|| FilesError::Row(format!("entry {}", entry.id)))?
-                    .to_owned();
-                return Ok((current.name, path));
+        let mut place = loop {
+            if let Some(place) = known.0.get(&current.id) {
+                break place.clone();
             }
-            names.push(current.name.clone());
+            if current.is_root() {
+                let place = FolderPlace {
+                    drive: current.name,
+                    path: PathBuf::new(),
+                    depth: 0,
+                };
+                known.0.insert(current.id, place.clone());
+                break place;
+            }
+            if below.len() == MAX_DEPTH {
+                return Err(too_deep());
+            }
+            let parent_id = current.parent_id.clone();
+            below.push(current);
             current = self
-                .entry(&current.parent_id)?
+                .entry(&parent_id)?
                 .ok_or_else(|| FilesError::Row(format!("entry {} has no root", entry.id)))?;
+        };
+        for step in below.into_iter().rev() {
+            place.path = keeper_paths::lexical_join(&place.path, &step.name)
+                .map_err(|refusal| FilesError::Row(format!("{refusal:?}")))?;
+            place.depth += 1;
+            if place.depth > MAX_DEPTH {
+                return Err(too_deep());
+            }
+            if step.kind == Kind::Dir {
+                known.0.insert(step.id, place.clone());
+            }
         }
-        Err(FilesError::Row(format!(
-            "entry {} is deeper than {MAX_DEPTH}",
-            entry.id
-        )))
+        let path = place
+            .path
+            .to_str()
+            .ok_or_else(|| FilesError::Row(format!("entry {}", entry.id)))?
+            .to_owned();
+        Ok((place.drive, path))
     }
 
     /// `entry` as a listing shows it.

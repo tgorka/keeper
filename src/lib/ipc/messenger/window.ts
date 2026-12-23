@@ -1,5 +1,5 @@
 /**
- * The messages window's commands (D-52; Companion E05 S2): opening it at a room, the one row a
+ * The messages window's commands (D-53; Companion E05 S2): opening it at a room, the one row a
  * window without an inbox draws its head from, and that room's drafts from other devices. Types beside
  * the commands that answer them.
  */

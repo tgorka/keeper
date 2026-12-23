@@ -1,4 +1,4 @@
-//! keeper's messenger in a window of its own, beside the companion (D-52): one
+//! keeper's messenger in a window of its own, beside the companion (D-53): one
 //! window, labelled [`LABEL`], on its own document, that shows one room. What its
 //! page may invoke and dispatch is `window_gate`'s list, by this label.
 //!

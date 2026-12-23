@@ -106,7 +106,7 @@ export interface ComposerState {
   /**
    * The submission under way, or `null`: it settles once Rust answered, `true` when what stood in
    * the field was sent or run and is spent, `false` when it stands there still, refused or failed,
-   * and the composer says why. It never rejects. A window that is about to go waits for it (D-52).
+   * and the composer says why. It never rejects. A window that is about to go waits for it (D-53).
    */
   submitting: Promise<boolean> | null;
   /**

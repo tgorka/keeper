@@ -1,5 +1,5 @@
 /**
- * One line above the composer while another program's draft waits for this room (D-52): that there is
+ * One line above the composer while another program's draft waits for this room (D-53): that there is
  * one, whose it is and how it begins. It leads to that draft in Approvals, where the person reads it
  * whole and sends or discards it. Nothing here touches the draft or the person's message.
  */

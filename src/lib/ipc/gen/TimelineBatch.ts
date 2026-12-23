@@ -22,7 +22,7 @@ ops: Array<TimelineOp>,
 pagination?: PaginationStatusBatch, 
 /**
  * What keeper calls the thread this view shows while it runs (`thread-3`), on
- * the first batch of a thread's view and nowhere else (D-52). Its messages and
+ * the first batch of a thread's view and nowhere else (D-53). Its messages and
  * its held answers carry the same name ([`HeldSendVm::thread`]); it says nothing
  * about the event the thread begins with.
  */

@@ -60,7 +60,7 @@ export default defineConfig(async () => ({
     },
   },
 
-  // Seven entry points, not one (AD-60, AD-185; journey E02 S4; D-52). `index.html` is the app;
+  // Seven entry points, not one (AD-60, AD-185; journey E02 S4; D-53). `index.html` is the app;
   // `capture.html` is the quick-capture panel's own document, loaded by the
   // statically declared `quick-capture` window; `voice.html` is the voice
   // pill's, loaded by the window `voice_window.rs` creates when voice is a

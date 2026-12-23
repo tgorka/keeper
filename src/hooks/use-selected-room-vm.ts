@@ -10,7 +10,7 @@
  * not in any window (a future true-windowing or filter-hidden case). The header then
  * degrades gracefully to the account-initial chip alone.
  *
- * The messages window holds no inbox (D-52): there the four are empty, and the row is
+ * The messages window holds no inbox (D-53): there the four are empty, and the row is
  * the one it asked for ({@link oneRoomStore}).
  */
 import { useMemo } from "react";

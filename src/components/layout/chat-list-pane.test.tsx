@@ -222,7 +222,7 @@ afterEach(() => {
 });
 
 describe("ChatListPane", () => {
-  it("reads the marks of unsent text again when the window comes to the front (D-52)", async () => {
+  it("reads the marks of unsent text again when the window comes to the front (D-53)", async () => {
     render(<ChatListPane />);
     await waitFor(() => expect(listDrafts).toHaveBeenCalledOnce());
     draftsStore.getState().mark("acct", "!sent:h", true);

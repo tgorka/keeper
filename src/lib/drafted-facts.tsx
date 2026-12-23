@@ -1,5 +1,5 @@
 /**
- * What a person reads of another program's draft before it goes (D-52): whose it is, which room, who
+ * What a person reads of another program's draft before it goes (D-53): whose it is, which room, who
  * reads there, where its links lead and whom it calls. Approvals and the line above the composer say
  * it in the same words.
  *

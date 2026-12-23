@@ -1,4 +1,4 @@
-//! What keeper's core lends the messages module (D-52): its one state per
+//! What keeper's core lends the messages module (D-53): its one state per
 //! [`crate::Core`], the table it keeps drafts in, beside the wire's switch in
 //! `wire/state.db`, the time and keeper's redactor. Composed where the socket is:
 //! `keeperd`, headless or with its window, and the desktop app; never on a phone

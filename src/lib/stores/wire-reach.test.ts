@@ -18,7 +18,9 @@ vi.mock("@/lib/ipc/client", () => ({
 import { wireSettingsGet } from "@/lib/ipc/client";
 import { readWireReach, wireReachChanged } from "@/lib/stores/wire-reach";
 
-const listed = [{ server: "https://hq.example", domain: "tgdrive", listed: true, reason: null }];
+const listed = [
+  { server: "https://hq.example", domain: "tgdrive", listed: true, group: false, reason: null },
+];
 
 afterEach(() => {
   pending.resolves.length = 0;

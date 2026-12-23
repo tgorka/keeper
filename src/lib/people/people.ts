@@ -1,5 +1,5 @@
 /**
- * The people of a drive, read from the graph this device holds (D-52): each document of `type:
+ * The people of a drive, read from the graph this device holds (D-53): each document of `type:
  * person`, with its `handles`. Nothing is kept of them but what a caller shows, and nothing of them
  * is written to a log: a failure is logged by its code alone.
  */

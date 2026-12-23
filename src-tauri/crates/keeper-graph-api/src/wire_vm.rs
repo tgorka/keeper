@@ -123,8 +123,11 @@ pub struct WireProposalsVm {
 pub struct WireReachVm {
     pub server: String,
     pub domain: String,
-    /// In the reach list now.
+    /// In its list now: the group domains' for a `group` one, else the
+    /// person's own.
     pub listed: bool,
+    /// A group's domain: listed apart, and only ever read (D-52).
+    pub group: bool,
     /// Why it may not be listed, or stopped passing while listed (MA/OQ-3);
     /// `None` when it may.
     pub reason: Option<String>,

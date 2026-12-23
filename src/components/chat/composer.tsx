@@ -131,7 +131,7 @@ interface ComposerProps {
   transport?: "matrix" | "session";
   /**
    * Whether the text in the field is the room's draft: restored, saved and mirrored by
-   * account and room. A Matrix composer's is; a thread's is not (D-52), so its text never
+   * account and room. A Matrix composer's is; a thread's is not (D-53), so its text never
    * replaces the room's and lives as long as the thread is open ({@link onDraftChange}).
    * Read once, when the composer mounts.
    */
@@ -513,7 +513,7 @@ export function Composer({
   // chat's failure line (R410).
   const draftWrites = useRef(new Map<string, number>());
   // Two windows may show this chat, and both keep their text in its one kept draft
-  // (D-52). What was written here last and neither sent nor emptied; and the kept
+  // (D-53). What was written here last and neither sent nor emptied; and the kept
   // draft as this composer read or saved it, and as it is saving it: one that reads
   // otherwise is the other window's.
   const written = useRef<{ text: string; atMs: number } | null>(null);
@@ -584,7 +584,7 @@ export function Composer({
     [flushMirror],
   );
 
-  /** Delete this composer's kept draft, and leave there what another window wrote (D-52). */
+  /** Delete this composer's kept draft, and leave there what another window wrote (D-53). */
   const clearOwnDraft = useCallback(async (a: string, r: string) => {
     const latest = () => draftWrites.current.get(`${a}\u0000${r}`);
     const asked = latest();
@@ -772,7 +772,7 @@ export function Composer({
   // returns the held body and the pill calls `composer.restore(accountId, roomId,
   // body)`, bumping `restoreNonce`. Apply it here, establishing the composer text
   // (latching `restoreConsumed` so a late mount-restore can't clobber it) and persisting
-  // it as the durable draft. What the person is writing stays, after it (D-52): the message
+  // it as the durable draft. What the person is writing stays, after it (D-53): the message
   // may have gone from Approvals, which never emptied this field. Seeded to the current
   // nonce so a fresh mount does not self-apply a stale, already-consumed restore. The
   // restore only applies when its target matches this composer's chat, so a restore that
@@ -904,7 +904,7 @@ export function Composer({
   }, [remoteDraft, adoptRemote, inEdit]);
 
   // What was written here may have been sent from another window, which read it from the kept
-  // draft (D-52): it shows as said since, or waits there for Undo, and is not kept again below.
+  // draft (D-53): it shows as said since, or waits there for Undo, and is not kept again below.
   // Asked in the layout phase: after it the open chat empties its timeline as it goes.
   useLayoutEffect(
     () => () => {
@@ -933,7 +933,7 @@ export function Composer({
       flushDraft();
       flushMirror();
       // A message sent from another window deleted the draft both keep, and what was written
-      // here went with it (D-52): it is kept again. So is a message that is on its way from here,
+      // here went with it (D-53): it is kept again. So is a message that is on its way from here,
       // for nobody knows yet whether it goes: once it went, `clearPersistedDraft` deletes it.
       const text = written.current?.text;
       if (text === undefined) return;
@@ -1351,7 +1351,7 @@ export function Composer({
 
   /**
    * Open the native file picker and add each chosen path to the tray. Rust opens it, and so knows
-   * what this window may attach (D-52).
+   * what this window may attach (D-53).
    */
   async function pickFiles(filters?: Parameters<typeof attachmentPick>[0]) {
     if (!attachEnabled) {

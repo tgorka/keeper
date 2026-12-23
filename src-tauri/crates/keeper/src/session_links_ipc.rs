@@ -1,4 +1,4 @@
-//! A session's `rooms` and `people` in its README (D-52): one entry of one key
+//! A session's `rooms` and `people` in its README (D-53): one entry of one key
 //! added or taken out of the text, every other byte as it was. The page reads
 //! and saves the file; nothing here touches a drive.
 //!

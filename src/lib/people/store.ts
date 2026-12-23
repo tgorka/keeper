@@ -1,5 +1,5 @@
 /**
- * What the People place shows now (D-52): the people of each drive, the drive and the person chosen,
+ * What the People place shows now (D-53): the people of each drive, the drive and the person chosen,
  * and what is known of that person: their note's path, rooms, sessions and conversations. A mirror of
  * what the graph, the messenger and the companion answered, never a source.
  *

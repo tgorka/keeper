@@ -1,5 +1,5 @@
 /**
- * One room open in two windows, whose composers keep its unsent text in one row (D-52), the last one
+ * One room open in two windows, whose composers keep its unsent text in one row (D-53), the last one
  * written: what is written in one and not sent outlives a message sent from the other, whichever comes
  * first, and a text that was sent never comes back.
  */

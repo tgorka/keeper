@@ -1,4 +1,4 @@
-//! D-52 (Companion E05 S2, E05-REQ-01): the one row of a window that holds no
+//! D-53 (Companion E05 S2, E05-REQ-01): the one row of a window that holds no
 //! inbox. It is the inbox's own row of that room, the inbox goes on beside two
 //! views of the room that both send, and both the row and what is heard of the
 //! room end when the person is no longer in it.

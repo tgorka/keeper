@@ -1,8 +1,8 @@
 /**
- * The drafts other programs left for the person (D-52; Companion E05 S5): the three operations
- * keeper's main window may dispatch, of which the messages window has the two that read. What a program calls, `messages.draft`, is refused
- * to every window. Each rejects with the `CoreError` (`reason: "drafts_unavailable"`) and its sentence
- * while drafts are not built.
+ * The drafts other programs left for the person (D-53; Companion E05 S5): the three operations
+ * keeper's main window may dispatch, of which the messages window has the two that read. What a
+ * program calls, `messages.draft`, is refused to every window. Each rejects with the `CoreError`
+ * (`reason: "drafts_unavailable"`) and its sentence while drafts are not built.
  */
 import { coreClient } from "@/lib/core";
 import type { MessagesDraftsVm } from "@/lib/ipc/gen/MessagesDraftsVm";

@@ -1,5 +1,5 @@
 /**
- * A group room (D-52): a name and its people, typed, on the account the person chose. Rust reads the
+ * A group room (D-53): a name and its people, typed, on the account the person chose. Rust reads the
  * addresses and says which one is wrong before anything is made. The room is opened as soon as it is
  * there; whom the server would not invite is named here, with the reason and another try.
  */

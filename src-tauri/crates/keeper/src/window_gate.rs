@@ -24,7 +24,7 @@
 //!     [`CAPTURE_COMMANDS`], the capture flow only;
 //!   - the messages window (`messages_window::LABEL`): [`MESSAGES_COMMANDS`],
 //!     what an open chat does, [`MESSAGES_SENDS`] of a main-only family among
-//!     them (D-52);
+//!     them (D-53);
 //!   - any other label: nothing.
 //!
 //! Each list must be a subset of what that window's page can invoke —
@@ -109,7 +109,7 @@ pub(crate) const CAPTURE_COMMANDS: &[&str] = &[
     "notes_vaults",
 ];
 
-/// The commands the messages window (`messages.html`) invokes (D-52): what an
+/// The commands the messages window (`messages.html`) invokes (D-53): what an
 /// open chat does — read, write, send, mark read, its threads and its people, and
 /// whether its account is connected, which says "Queued" there — a session's stone
 /// on the map, the messages operations by name
@@ -185,7 +185,7 @@ pub(crate) const MESSAGES_COMMANDS: &[&str] = &[
 ];
 
 /// The one main-only command another window invokes: the messages window is
-/// keeper's own messenger, where the person writes and presses Send (D-52).
+/// keeper's own messenger, where the person writes and presses Send (D-53).
 /// Every other window stays refused.
 pub(crate) const MESSAGES_SENDS: &str = "send_text";
 
@@ -318,7 +318,7 @@ pub(crate) const COMPANION_NATIVE: &[&str] = &["companion.window", "companion.wi
 pub(crate) const COMPANION_ATLAS: &[&str] = &[];
 
 /// The messages module's id and its person's operations as the gate names them
-/// (D-52), as the companion's above.
+/// (D-53), as the companion's above.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use keeper_messages_api::{MODULE as MESSAGES, PERSONS_WINDOWS as MESSAGES_PERSONS};
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -335,7 +335,7 @@ pub(crate) const MESSAGES_OPERATIONS: &[&str] =
 /// keeper's main window's alone.
 const MESSAGES_SETTLE: &str = "messages.settle";
 
-/// Whether the messages window may dispatch `id` listed as `effect` (D-52): what
+/// Whether the messages window may dispatch `id` listed as `effect` (D-53): what
 /// waits for the person, which an open chat says, by name whatever the effect, and
 /// [`MESSAGES_OPERATIONS`] while the catalogue lists them as reads.
 fn messages_window_dispatches(id: &str, effect: Option<Effect>) -> bool {
@@ -406,7 +406,7 @@ pub(crate) fn admit_input(
 /// (`DETACHED_ATLAS`: status, threads, next, organize, save), whatever their
 /// effect, and no other.
 ///
-/// So are the messages (D-52): a program's own operation, `messages.draft`, is
+/// So are the messages (D-53): a program's own operation, `messages.draft`, is
 /// refused to every window, `main` included — a page that could leave a draft
 /// could forge a program's — the other three are the main window's, and a journey
 /// window dispatches none. The messages window dispatches the two of them that only

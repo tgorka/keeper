@@ -22,7 +22,7 @@ function draftKey(accountId: string, roomId: string): string {
 /** What composers are writing into the kept drafts, or reading of them to do so. */
 const writes = new Set<Promise<unknown>>();
 
-/** `write` is under way: a window that closes waits for it (D-52). */
+/** `write` is under way: a window that closes waits for it (D-53). */
 export function writesDraft(write: Promise<unknown>): void {
   writes.add(write);
   const over = () => writes.delete(write);

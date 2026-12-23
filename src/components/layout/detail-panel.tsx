@@ -33,7 +33,7 @@ export function DetailPanel({ floating = false }: DetailPanelProps) {
         </p>
       )}
       {room !== null ? (
-        // The open room's name, topic and people (D-52).
+        // The open room's name, topic and people (D-53).
         <div className="min-h-0 flex-1 overflow-y-auto">
           <RoomPeople accountId={room.accountId} roomId={room.roomId} />
         </div>

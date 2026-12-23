@@ -187,7 +187,7 @@ function MatrixChatListPane() {
     };
   }, [accountKey]);
 
-  // The messages window writes and sends drafts too (D-52), and marks them in its own page: read
+  // The messages window writes and sends drafts too (D-53), and marks them in its own page: read
   // them again when this window comes back to the front, once the text typed there is saved.
   useEffect(() => {
     let settled: ReturnType<typeof setTimeout> | null = null;

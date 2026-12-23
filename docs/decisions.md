@@ -2370,7 +2370,8 @@ change the socket's own settings.
   (`Guidance`, `Vocabulary`, `guidance_scope`, or unknown ids) become proposals even under `apply`
   and are refused on `serve`; callers cannot set `approval_id`, `event_time_ms`, or proposal
   metadata; only domains in `wire.domains` that the person holds and that currently name this
-  person alone are reachable, with all others returning identical `NOT_FOUND` bytes; per-device caps
+  person alone are reachable (and, for reading, the group domains of D-52), with all others
+  returning identical `NOT_FOUND` bytes; per-device caps
   apply (20 open wire-made proposals, 4 MiB of open changes, 10 writes a minute); proposals are
   recorded in `<data dir>/wire/proposals.jsonl` and each call emits one log line without payloads;
   and `wire.enabled`, `wire.domains`, and `wire.writes` are `SessionState` that never leave the
@@ -2715,7 +2716,36 @@ the decision CO/AD-14.
 - **Status / owner:** decided 2026-12-22 for the companion initiative; the owner. The contract is
   story companion E04 S1; the facts, the page and the opening are its stories S2 to S4.
 
-## D-52 — People stay in keeper's messenger, beside the companion
+## D-52 — A group's domain may be read through the local socket, where you list it, and never changed
+
+Owner, 2026-12-22, asked whether agents may reach the group domains he belongs to, by a switch on each
+device, off by default and read-only, knowing they would then see other members' notes: "tak, przygotuj
+PR w keeperze z tym przełącznikiem".
+
+D-43 let a caller on the socket reach only a domain that names this person alone. An agent that works on
+a group's project could therefore read nothing of it. keeper now lets a person list a group's domain for
+reading, one by one, on one device.
+
+- **What changes.** A second list, `wire.group_domains`, empty until the person ticks a group's domain in
+  Settings › Local socket. `keeper-cli serve --group-domain` is its headless form. A listed one answers
+  every operation that reads. The dispatcher refuses every write to it, a proposal included, in every
+  write mode (`group_read_only`).
+- **Why a list of its own.** A tick given for a personal domain is no consent for a group. If that domain
+  becomes a group's, it is reached through neither list until the person lists it again. The other way
+  round holds too.
+- **What it costs, stated so it is chosen.** The other members are not asked and not told: what they
+  wrote becomes readable by every program running as this person, and may leave the computer. Settings
+  says so above the list.
+- **What stays true.** The organisation's general domain is never listed. Membership and kind are asked
+  at every call, so leaving a group ends the reach. D-34 binds keeper's own agents as before; they never
+  use the socket.
+- **What it does not do.** The `keeper_context` tools keep to the one listed personal domain: keeper-hq
+  serves their snapshot for a domain of one person alone. Reading a group's domain by meaning through
+  them is keeper-hq's to decide first.
+- **What it amends.** D-43's reach, for reading alone. The rest of D-43 stands.
+- **Status / owner.** Decided and built 2026-12-22; the owner.
+
+## D-53 — People stay in keeper's messenger, beside the companion
 
 The companion (D-50) is where a person works with coding agents. People are talked to in keeper's own
 messenger, in a window beside it. Companion E05 S1 fixes how; the architecture names it CO/AD-15.
@@ -2745,8 +2775,8 @@ What each part is and where it lives: [messages.md](messages.md).
   through the command line and MCP only. It is refused while the person refuses writes, and waits even
   where writes are applied: no new switch. Its answer is an id and "waiting", whether or not the room
   exists. `messages.drafts` and `messages.next` are `secret`, for the main and the messages window, and
-  `messages.settle` is `decide`, for the main window alone; through every door they are an unknown id, and through the browser's so
-  is `messages.draft`; what lists operations and modules names them to no door that does not reach them.
+  `messages.settle` is `decide`, for the main window alone; through every door they are an unknown id,
+  and through the browser's so is `messages.draft`; what lists operations and modules names them to no door that does not reach them.
   No window may dispatch `messages.draft`, and the detached Atlas none of the four.
 - **A program's draft stays on this device** until the person sends it, apart from the person's own
   unsent text: a chat says that one waits and leads to it in Approvals, and never writes it into the

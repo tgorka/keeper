@@ -3718,7 +3718,7 @@ pub struct OutboxRow {
     /// A held attachment (Story 101.3, R432): `body` is then its caption.
     pub attachment: Option<HeldAttachment>,
     /// The event at the root of the thread it was written in, which it goes to
-    /// when the window elapses; `None` for a message of the room (D-52).
+    /// when the window elapses; `None` for a message of the room (D-53).
     pub thread_root: Option<String>,
     /// Why it did not leave when its window passed ([`set_outbox_stuck`]).
     pub stuck: Option<HeldStuck>,
@@ -3757,7 +3757,7 @@ pub struct HeldReply {
     pub within: ReplyWithin,
 }
 
-/// Where a message that is answered stands (D-52).
+/// Where a message that is answered stands (D-53).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ReplyWithin {
@@ -3867,7 +3867,7 @@ pub fn insert_held(data_dir: &Path, row: &OutboxRow) -> Result<(), CoreError> {
 }
 
 /// Keep why the elapsed row `id` has not left, or that nothing holds it any more, so
-/// the person is told also after a restart (D-52).
+/// the person is told also after a restart (D-53).
 pub fn set_outbox_stuck(
     data_dir: &Path,
     id: &str,

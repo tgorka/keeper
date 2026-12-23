@@ -1,4 +1,4 @@
-/** Rooms by their address in the browser rig (D-52): the mock inbox's rooms, on their accounts. */
+/** Rooms by their address in the browser rig (D-53): the mock inbox's rooms, on their accounts. */
 import type { InboxRoomVm } from "@/lib/ipc/client";
 import type { AddressVm } from "@/lib/ipc/gen/AddressVm";
 

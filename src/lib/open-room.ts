@@ -1,5 +1,5 @@
 /**
- * The one way anything outside Chats opens a room (D-52): the map's places, a chat's row, a person's
+ * The one way anything outside Chats opens a room (D-53): the map's places, a chat's row, a person's
  * rooms, a session's. It opens in the messages window, beside what the person is doing; where there is
  * no such window it opens in Chats, and in the messages window itself it opens in place.
  */

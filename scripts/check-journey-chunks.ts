@@ -4,7 +4,7 @@
  *
  * keeper's initial chunks — `main`, `capture`, `voice`, the detached journey window's own entry
  * `journey` (journey E02 S4: it loads the same lazy chunk) and the messages window's, `messages`
- * (D-52) — carry no journey module and no art byte: nothing under `src/components/graph-journey/` or
+ * (D-53) — carry no journey module and no art byte: nothing under `src/components/graph-journey/` or
  * `src/assets/graph-journey/` may sit in their static graph, read as `check:a2ui-chunks` reads it (the chunks an entry loads statically, then
  * the module graph from its facade, so a tree-shaken import is still seen). And only
  * `src/components/graph-journey/` may import `src/assets/graph-journey/`: a source anywhere else

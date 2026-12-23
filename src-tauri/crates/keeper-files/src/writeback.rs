@@ -46,6 +46,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -67,9 +68,11 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::command::Delivered;
 use crate::folder::{Descent, DirHandle, FolderStamp, Item, ItemKind};
+use crate::live_tree::{LiveTree, Named};
 use crate::local::store::FolderId;
 use crate::local::{Row, Seen, Unbound, DOMAIN_WIDE};
 use crate::queue::PendingOp;
+use crate::tree::Folders;
 use crate::{Files, FilesError, PutOutcome, Target};
 
 /// Tier 2's quiescence window when nothing shortens it: `keeper-sync`'s
@@ -492,35 +495,6 @@ pub(crate) enum TakeOut {
     Unknown,
 }
 
-/// A drive's live tree from the replica.
-struct Tree {
-    /// Folded path → entry (the root is `""`).
-    by_fold: HashMap<String, Entry>,
-    /// Entry id → path (real names).
-    path_of: HashMap<String, String>,
-    /// Entry id → live child ids.
-    children: HashMap<String, Vec<String>>,
-}
-
-impl Tree {
-    fn at(&self, rel: &str) -> Option<&Entry> {
-        self.by_fold.get(&fold_path(rel))
-    }
-
-    /// Live entries below `id`, `id` excluded.
-    fn descendants(&self, id: &str) -> usize {
-        let mut count = 0;
-        let mut stack = vec![id];
-        while let Some(current) = stack.pop() {
-            for child in self.children.get(current).into_iter().flatten() {
-                count += 1;
-                stack.push(child);
-            }
-        }
-        count
-    }
-}
-
 struct DiskFile {
     rel: String,
     abs: PathBuf,
@@ -725,24 +699,40 @@ impl Disk {
             .flatten()
     }
 
+    /// Whether no file is at `rel` now, as when the folder was walked. What
+    /// cannot be told is not gone.
+    fn still_gone(&self, rel: &str) -> bool {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        let found = self
+            .open_dir(parent_of(rel))
+            .and_then(|dir| dir.file(OsStr::new(leaf_of(rel))));
+        match found {
+            Ok(file) => file.is_none(),
+            Err(error) => matches!(error.kind(), NotFound | NotADirectory),
+        }
+    }
+
     fn skipped_sample(&self, rel: &str) -> Option<FileSample> {
         self.skipped_file(rel).map(|(_, sample)| sample)
     }
 
     /// List `dir` (at `prefix`): take its files, skip what the walk does
-    /// not take, and answer the directories to walk below it.
+    /// not take, and answer the directories to walk below it. What the drive
+    /// holds there is read before the directory is: an entry deleted elsewhere
+    /// in between is still one the drive held, and no file the person made.
     fn visit(
         &mut self,
         dir: &DirHandle,
         prefix: &str,
         excludes: &Excludes,
-        tree: &Tree,
+        tree: &LiveTree<'_>,
         hidden: &mut Vec<Vec<std::ffi::OsString>>,
-    ) -> Below {
+    ) -> Result<Below, FilesError> {
         let mut below = Below::new();
+        tree.read(prefix)?;
         let Ok((items, partial)) = dir.items() else {
             self.incomplete = true;
-            return below;
+            return Ok(below);
         };
         self.incomplete |= partial;
         let mut folds: HashMap<String, usize> = HashMap::new();
@@ -783,7 +773,7 @@ impl Disk {
             };
             let rel = join(prefix, &name);
             let spellings = folds.get(&name_fold(&name)).copied().unwrap_or(1);
-            match verdict(prefix, &name, kind, spellings, excludes, tree) {
+            match verdict(prefix, &name, kind, spellings, excludes, tree)? {
                 Verdict::Take => {}
                 Verdict::Skip => {
                     self.skip(dir, &rel, &item);
@@ -807,7 +797,7 @@ impl Disk {
                 self.skip(dir, &rel, &item);
             }
         }
-        below
+        Ok(below)
     }
 
     /// Read the folders under a name that is not text: only their files'
@@ -998,38 +988,38 @@ fn verdict(
     kind: ItemKind,
     spellings: usize,
     excludes: &Excludes,
-    tree: &Tree,
-) -> Verdict {
+    tree: &LiveTree<'_>,
+) -> Result<Verdict, FilesError> {
     if prefix.is_empty() && crate::folder::is_marker_dir(name) {
-        return Verdict::Skip;
+        return Ok(Verdict::Skip);
     }
     // Never followed, and never read as gone: a folder moved elsewhere and
     // linked back still holds what it held.
     if kind == ItemKind::Symlink || kind == ItemKind::Other {
-        return Verdict::Skip;
+        return Ok(Verdict::Skip);
     }
     let rel = join(prefix, name);
     if excludes.skips(&rel, kind == ItemKind::Dir) {
-        return Verdict::Skip;
+        return Ok(Verdict::Skip);
     }
     // The spelling the manifest already names keeps its place; every other
     // one must be renamed.
-    if spellings > 1 && !tree.at(&rel).is_some_and(|entry| entry.name == name) {
-        return Verdict::Named(WriteBackProblem::CaseCollision);
+    if spellings > 1 && !tree.at(&rel)?.is_some_and(|entry| entry.name == name) {
+        return Ok(Verdict::Named(WriteBackProblem::CaseCollision));
     }
     if keeper_files_api::names::admit_name(name).is_err() {
-        return Verdict::Named(WriteBackProblem::NameRefused);
+        return Ok(Verdict::Named(WriteBackProblem::NameRefused));
     }
-    Verdict::Take
+    Ok(Verdict::Take)
 }
 
 /// What a walk of one drive's folder would take, read once per
 /// `follow_remote` for its local deletes (119.3): the excludes, the live
 /// tree, and each folder's listing the first time a delete asks about it —
 /// a folder of N files deleted elsewhere is listed once, not N times.
-struct Rules {
+struct Rules<'f> {
     excludes: Excludes,
-    tree: Tree,
+    tree: LiveTree<'f>,
     /// By the folder's path and its device and inode.
     listings: HashMap<(String, (u64, u64)), Listing>,
     /// How many folders were listed.
@@ -1042,18 +1032,24 @@ struct Listing {
     spellings: HashMap<String, usize>,
 }
 
-impl Rules {
+impl Rules<'_> {
     /// Whether a walk listing `dir` (the folder at `prefix`) would take
     /// `name` as a `kind`: listed there as one, under [`verdict`]'s rule.
-    fn takes(&mut self, dir: &DirHandle, prefix: &str, name: &str, kind: ItemKind) -> bool {
+    fn takes(
+        &mut self,
+        dir: &DirHandle,
+        prefix: &str,
+        name: &str,
+        kind: ItemKind,
+    ) -> Result<bool, FilesError> {
         let Ok(id) = dir.id() else {
-            return false;
+            return Ok(false);
         };
         let listing = match self.listings.entry((prefix.to_owned(), id)) {
             std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
             std::collections::hash_map::Entry::Vacant(slot) => {
                 let Ok((items, _)) = dir.items() else {
-                    return false;
+                    return Ok(false);
                 };
                 self.listed += 1;
                 let mut listing = Listing {
@@ -1070,24 +1066,25 @@ impl Rules {
             }
         };
         if listing.kinds.get(OsStr::new(name)) != Some(&kind) {
-            return false;
+            return Ok(false);
         }
         let spellings = listing
             .spellings
             .get(&name_fold(name))
             .copied()
             .unwrap_or_default();
-        matches!(
-            verdict(prefix, name, kind, spellings, &self.excludes, &self.tree),
+        Ok(matches!(
+            verdict(prefix, name, kind, spellings, &self.excludes, &self.tree)?,
             Verdict::Take
-        )
+        ))
     }
 }
 
 /// Walk `folder` — the handle its binding was proven through — never by its
 /// path: every listing below it is relative to the directory it came from,
 /// and at most [`crate::folder::HANDLE_BUDGET`] of them are open at once.
-fn walk(folder: DirHandle, excludes: &Excludes, tree: &Tree) -> Disk {
+/// A question about the drive that fails ends it.
+fn walk(folder: DirHandle, excludes: &Excludes, tree: &LiveTree<'_>) -> Result<Disk, FilesError> {
     // Without a second handle no file below a skipped item can be told by
     // identity, and without the folder's device no file at all: nothing
     // may then be read as gone.
@@ -1104,7 +1101,7 @@ fn walk(folder: DirHandle, excludes: &Excludes, tree: &Tree) -> Disk {
     let mut prefix = String::new();
     loop {
         if let Some(dir) = descent.current() {
-            for (name, dev, ino, rel) in disk.visit(dir, &prefix, excludes, tree, &mut hidden) {
+            for (name, dev, ino, rel) in disk.visit(dir, &prefix, excludes, tree, &mut hidden)? {
                 descent.queue(name, dev, ino, (rel, dev, ino));
             }
         }
@@ -1133,7 +1130,7 @@ fn walk(folder: DirHandle, excludes: &Excludes, tree: &Tree) -> Disk {
         .map(|(i, file)| (fold_path(&file.rel), i))
         .collect();
     disk.dir_index = disk.dirs.iter().map(|rel| fold_path(rel)).collect();
-    disk
+    Ok(disk)
 }
 
 /// What lies where no walk looks, for the files this device had that no
@@ -1158,7 +1155,7 @@ struct Skipped {
 /// for any reason but this user being refused it: then nothing is known
 /// gone this pass.
 fn held_where_skipped(
-    scans: &[Scan],
+    scans: &[Scan<'_>],
     wanted: &HashSet<Identity>,
     found: &mut HashMap<Identity, (String, String)>,
 ) -> Option<Skipped> {
@@ -1221,10 +1218,12 @@ struct Vanished {
 }
 
 /// One drive's comparison of disk and manifest, before anything is sent.
-struct Scan {
+struct Scan<'f> {
     drive: String,
     folder: PathBuf,
-    tree: Tree,
+    tree: LiveTree<'f>,
+    /// The conflict copies live in the drive before the walk.
+    copies: Vec<String>,
     disk: Disk,
     vanished: Vec<Vanished>,
     /// New files (no live entry at the path), by index into `disk.files`.
@@ -1240,30 +1239,41 @@ struct Scan {
     report: DriveWriteBack,
 }
 
-impl Scan {
+impl Scan<'_> {
     /// The conflict copies live in the drive as the pass found it, less
-    /// those it deleted: files whose name carries the copy marker
-    /// (`keeper_paths::conflict::originals_of`, the readers' one shape).
+    /// those it deleted.
     fn conflict_copies(&self) -> Vec<String> {
         let deleted: HashSet<String> = self.report.deleted.iter().map(|p| fold_path(p)).collect();
-        let mut copies: Vec<String> = self
-            .tree
-            .path_of
-            .iter()
-            .filter(|(id, path)| {
-                !keeper_paths::conflict::originals_of(path).is_empty()
-                    && !deleted.contains(&fold_path(path))
-                    && self
-                        .tree
-                        .by_fold
-                        .get(&fold_path(path))
-                        .is_some_and(|entry| entry.id == **id && entry.kind == Kind::File)
-            })
-            .map(|(_, path)| path.clone())
-            .collect();
-        copies.sort();
+        let copies = self.copies.iter();
         copies
+            .filter(|path| !deleted.contains(&fold_path(path)))
+            .cloned()
+            .collect()
     }
+}
+
+/// What a pass knows of a drive before it looks at the disk.
+struct Before<'f> {
+    tree: LiveTree<'f>,
+    /// The conflict copies live in the drive.
+    copies: Vec<String>,
+    /// The files this device had, by their entries.
+    had: HashMap<String, Seen>,
+}
+
+/// The conflict copies live in `tree`, by path: files whose name carries the
+/// copy marker (`keeper_paths::conflict::originals_of`, the readers' one shape).
+fn conflict_copies_in(tree: &LiveTree<'_>) -> Result<Vec<String>, FilesError> {
+    let mut copies = Vec::new();
+    for (path, entry) in tree.files(Named::Holding(keeper_paths::conflict::MARK))? {
+        if !keeper_paths::conflict::originals_of(&path).is_empty()
+            && tree.at(&path)?.is_some_and(|at| at.id == entry.id)
+        {
+            copies.push(path.to_string());
+        }
+    }
+    copies.sort();
+    Ok(copies)
 }
 
 /// A put the pass will make.
@@ -1306,6 +1316,8 @@ pub(crate) struct Seam {
     pub(crate) mount_root: Option<PathBuf>,
     /// Runs after a folder's binding is proven, before it is walked.
     pub(crate) after_check: Option<Hook>,
+    /// Runs after a folder was walked, before what was found is compared.
+    pub(crate) after_walk: Option<Hook>,
     /// Runs after the scans, before the first batch is sent.
     pub(crate) before_send: Option<Hook>,
     /// Runs after a fetch read its folder's binding, before it writes.
@@ -1413,11 +1425,16 @@ struct Plan {
 impl Plan {
     /// The id of folder `rel` of scan `index`: the manifest's, or one created
     /// earlier in this change.
-    fn parent_id(&self, index: usize, scan: &Scan, rel: &str) -> Option<String> {
-        if let Some(entry) = scan.tree.at(rel) {
-            return (entry.kind == Kind::Dir).then(|| entry.id.clone());
+    fn parent_id(
+        &self,
+        index: usize,
+        scan: &Scan<'_>,
+        rel: &str,
+    ) -> Result<Option<String>, FilesError> {
+        if let Some(entry) = scan.tree.at(rel)? {
+            return Ok((entry.kind == Kind::Dir).then(|| entry.id.clone()));
         }
-        self.new_ids.get(&(index, fold_path(rel))).cloned()
+        Ok(self.new_ids.get(&(index, fold_path(rel))).cloned())
     }
 }
 
@@ -1462,26 +1479,37 @@ fn prune(root: &DirHandle, folders: &[&str]) {
     }
 }
 
+/// How many of `folders`, one below the other, the drive no longer holds live,
+/// counted from the deepest: those a delete below them may take with it.
+fn not_live_from_below(folders: &[&str], tree: &LiveTree<'_>) -> Result<usize, FilesError> {
+    let mut count = 0;
+    for depth in (1..=folders.len()).rev() {
+        let above = folders.get(..depth).unwrap_or_default();
+        if tree.at(&above.join("/"))?.is_some() {
+            break;
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
 /// Remove the folders a local delete emptied, deepest first, each through
 /// the handle of the folder above it (`chain[i]` is the folder at
-/// `folders[..i]`): only an empty one the drive no longer holds live (a
-/// folder still on the drive stays, or its absence would read as the
-/// person's delete), never the bound folder itself, and only as high as a
-/// handle is still open. A folder holding only the system's own files
+/// `folders[..i]`): only an empty one the drive no longer holds live, `most` of
+/// them ([`not_live_from_below`]; a folder still on the drive stays, or its
+/// absence would read as the person's delete), never the bound folder itself,
+/// and only as high as a handle is still open. A folder holding only the system's own files
 /// ([`os_metadata`]) is empty: they go with it. A folder holding anything
 /// else — keeper's own folder of a drive bound inside, an excluded name, a
 /// file saved meanwhile — stays and stops the climb.
-fn prune_emptied(chain: &[Option<DirHandle>], folders: &[&str], tree: &Tree) {
-    for depth in (1..chain.len()).rev() {
+fn prune_emptied(chain: &[Option<DirHandle>], folders: &[&str], most: usize) {
+    for depth in (1..chain.len()).rev().take(most) {
         let (Some(Some(parent)), Some(above)) = (chain.get(depth - 1), folders.get(..depth)) else {
             return;
         };
         let Some(name) = above.last() else {
             return;
         };
-        if tree.at(&above.join("/")).is_some() {
-            return;
-        }
         let name = OsStr::new(name);
         if parent.remove_dir(name).is_err()
             && !(clear_os_metadata(parent, name) && parent.remove_dir(name).is_ok())
@@ -1575,14 +1603,14 @@ fn leftover(
     gone: &HashMap<String, Seen>,
     held: &HashSet<FolderId>,
     excludes: &Excludes,
-    tree: &Tree,
+    tree: &LiveTree<'_>,
     depth: usize,
-) -> Option<Leftover> {
+) -> Result<Option<Leftover>, FilesError> {
     if depth >= crate::folder::HANDLE_BUDGET {
-        return None;
+        return Ok(None);
     }
     let Ok((items, false)) = dir.items() else {
-        return None;
+        return Ok(None);
     };
     let mut folds: HashMap<String, usize> = HashMap::new();
     for item in &items {
@@ -1604,25 +1632,32 @@ fn leftover(
         if is_os_metadata(dir, item) {
             continue;
         }
-        match verdict(rel, name, item.kind, spellings, excludes, tree) {
+        match verdict(rel, name, item.kind, spellings, excludes, tree)? {
             Verdict::Take => match item.kind {
                 ItemKind::Dir => {
-                    let child = dir.child(&item.name).ok()?;
+                    let Ok(child) = dir.child(&item.name) else {
+                        return Ok(None);
+                    };
                     let id = child.id().ok().filter(|id| *id != (0, 0));
-                    let below = leftover(&child, &at, gone, held, excludes, tree, depth + 1)?;
+                    let Some(below) = leftover(&child, &at, gone, held, excludes, tree, depth + 1)?
+                    else {
+                        return Ok(None);
+                    };
                     if !below.gone && !id.is_some_and(|id| held.contains(&id)) {
-                        return None;
+                        return Ok(None);
                     }
                     found.gone |= below.gone;
                     found.kept |= below.kept;
                 }
                 ItemKind::File => {
-                    let sample = item.sample.as_ref()?;
+                    let Some(sample) = item.sample.as_ref() else {
+                        return Ok(None);
+                    };
                     if !gone
                         .get(&fold_path(&at))
                         .is_some_and(|seen| identity_of(seen, sample))
                     {
-                        return None;
+                        return Ok(None);
                     }
                     found.gone = true;
                 }
@@ -1631,7 +1666,7 @@ fn leftover(
             Verdict::Skip | Verdict::Named(_) => found.kept = true,
         }
     }
-    Some(found)
+    Ok(Some(found))
 }
 
 /// The name a file keeper set aside goes back under (as a conflict copy)
@@ -1730,7 +1765,7 @@ impl Files {
         let held = self.follow(None)?;
         let now = self.now();
         let waiting = self.waiting_places()?;
-        let mut scans: Vec<Scan> = Vec::new();
+        let mut scans: Vec<Scan<'_>> = Vec::new();
         let mut paused: Vec<(String, Unbound)> = Vec::new();
         // Every bound folder walked whole: only then does a pass learn
         // that nothing this device had is missing from a disk.
@@ -1754,7 +1789,7 @@ impl Files {
                 }
             };
             let volume = self.volume_of(&row.drive, &folder)?;
-            let tree = match self.tree(&row.drive) {
+            let tree = match self.live_tree(&row.drive) {
                 Ok(tree) => tree,
                 Err(FilesError::NotFound(_)) => {
                     whole = false;
@@ -1762,16 +1797,35 @@ impl Files {
                 }
                 Err(error) => return Err(error),
             };
+            // The drive is read before the disk: where each file and each
+            // folder this device had lies in it, whether or not the disk still
+            // has them, and then every folder just before the walk lists it.
+            let mut had: HashMap<String, Seen> = HashMap::new();
+            for seen in self.local.seen_in(&row.drive)? {
+                tree.path_of(&seen.entry_id)?;
+                had.insert(seen.entry_id.clone(), seen);
+            }
+            if let Ok((dev, _)) = bound.dir.id() {
+                for entry in self.local.folder_ids(&row.drive, dev)?.keys() {
+                    tree.path_of(entry)?;
+                }
+            }
+            let copies = conflict_copies_in(&tree)?;
+            let before = Before { tree, copies, had };
             #[cfg(test)]
             if let Some(hook) = &self.seam.after_check {
                 hook(self);
             }
-            let disk = walk(bound.dir, &state.excludes, &tree);
+            let disk = walk(bound.dir, &state.excludes, &before.tree)?;
+            #[cfg(test)]
+            if let Some(hook) = &self.seam.after_walk {
+                hook(self);
+            }
             let mut scan = self.scan(
                 row.drive,
                 folder,
                 bound.generation,
-                tree,
+                before,
                 disk,
                 &waiting,
                 &state.excludes,
@@ -1926,8 +1980,9 @@ impl Files {
                 }
             }
             let waiting = self.waiting_places()?;
+            let mut folders = Folders::default();
             // What a walk of this folder would take, read once a delete needs it.
-            let mut rules: Option<Rules> = None;
+            let mut rules: Option<Rules<'_>> = None;
             for seen in self.local.seen_in(&row.drive)? {
                 let Some(entry) = self.entry(&seen.entry_id)? else {
                     continue;
@@ -1942,7 +1997,7 @@ impl Files {
                                     .map_err(|error| FilesError::Storage(error.to_string()))?,
                             );
                             excludes.sessions_of(&self.local.roles(&row.drive)?);
-                            match self.tree(&row.drive) {
+                            match self.live_tree(&row.drive) {
                                 Ok(tree) => {
                                     rules = Some(Rules {
                                         excludes,
@@ -1966,8 +2021,13 @@ impl Files {
                     }
                     continue;
                 }
-                let Ok((drive, path)) = self.path_of(&entry) else {
-                    continue;
+                let (drive, path) = match self.path_through(&entry, &mut folders) {
+                    Ok(place) => place,
+                    // Rows that make no path yet: a later round looks again.
+                    Err(FilesError::Row(_)) => continue,
+                    // Where it went is not known. Passed over, the file would
+                    // be taken for a new one where it still lies.
+                    Err(error) => return Err(error),
                 };
                 if drive == seen.drive && path == seen.path {
                     continue;
@@ -2086,7 +2146,7 @@ impl Files {
             ExcludeSet::new(&[]).map_err(|error| FilesError::Storage(error.to_string()))?,
         );
         excludes.sessions_of(&self.local.roles(&seen.drive)?);
-        let tree = match self.tree(&seen.drive) {
+        let tree = match self.live_tree(&seen.drive) {
             Ok(tree) => tree,
             Err(FilesError::NotFound(_)) => return Ok(TakeOut::Stayed),
             Err(error) => return Err(error),
@@ -2116,7 +2176,7 @@ impl Files {
         folder: &Path,
         generation: &str,
         seen: &Seen,
-        rules: &mut Rules,
+        rules: &mut Rules<'_>,
     ) -> Result<TakeOut, FilesError> {
         if self
             .local
@@ -2151,7 +2211,7 @@ impl Files {
                 let Some(Some(dir)) = chain.last() else {
                     return Ok(TakeOut::Stayed);
                 };
-                if !rules.takes(dir, &prefix, name, ItemKind::Dir) {
+                if !rules.takes(dir, &prefix, name, ItemKind::Dir)? {
                     return Ok(TakeOut::Stayed);
                 }
                 let Ok(child) = dir.child(OsStr::new(name)) else {
@@ -2170,7 +2230,7 @@ impl Files {
         let Some(Some(dir)) = chain.last() else {
             return Ok(TakeOut::Stayed);
         };
-        if !rules.takes(dir, &prefix, leaf, ItemKind::File) {
+        if !rules.takes(dir, &prefix, leaf, ItemKind::File)? {
             return Ok(TakeOut::Stayed);
         }
         let leaf = OsStr::new(leaf);
@@ -2189,12 +2249,15 @@ impl Files {
         if self.local.folder_generation(&seen.drive)?.as_deref() != Some(generation) {
             return Ok(TakeOut::Stayed);
         }
+        // Asked while the file is still there: nothing can fail between its
+        // end and that of the folders it leaves empty.
+        let emptied = not_live_from_below(folders, &rules.tree)?;
         if !self.remove_as_seen(dir, leaf, &sync, seen, generation) {
             return Ok(TakeOut::Stayed);
         }
         self.local.forget_seen(&seen.entry_id)?;
         self.local.delete_row(&seen.entry_id)?;
-        prune_emptied(&chain, folders, &rules.tree);
+        prune_emptied(&chain, folders, emptied);
         Ok(TakeOut::Removed)
     }
 
@@ -2640,46 +2703,16 @@ impl Files {
     /// Whether `scan`'s folder is still bound at the generation it was
     /// walked at: checked again before any batch that removes or moves an
     /// entry, so a scan older than the binding sends nothing destructive.
-    fn still_bound(&self, scan: &Scan) -> Result<bool, FilesError> {
+    fn still_bound(&self, scan: &Scan<'_>) -> Result<bool, FilesError> {
         Ok(self.generation_of(&scan.drive, &scan.folder)?.as_deref()
             == Some(scan.generation.as_str()))
-    }
-
-    /// `drive`'s live tree.
-    fn tree(&self, drive: &str) -> Result<Tree, FilesError> {
-        let found = self.drive(drive)?;
-        let root = self
-            .entry(&found.root_id)?
-            .ok_or_else(|| FilesError::NotFound(format!("drive {drive}")))?;
-        let mut tree = Tree {
-            by_fold: HashMap::new(),
-            path_of: HashMap::new(),
-            children: HashMap::new(),
-        };
-        let mut stack = vec![(root, String::new())];
-        while let Some((entry, rel)) = stack.pop() {
-            if entry.kind == Kind::Dir {
-                let children = self.children(&entry.id)?;
-                tree.children.insert(
-                    entry.id.clone(),
-                    children.iter().map(|child| child.id.clone()).collect(),
-                );
-                for child in children {
-                    let child_rel = join(&rel, &child.name);
-                    stack.push((child, child_rel));
-                }
-            }
-            tree.path_of.insert(entry.id.clone(), rel.clone());
-            tree.by_fold.insert(fold_path(&rel), entry);
-        }
-        Ok(tree)
     }
 
     /// The folders the drive held at `rel` (not live now) under its live
     /// parent in `tree`, when it held one there and deleted it: no live
     /// entry has its place. Empty otherwise.
-    fn deleted_dirs_at(&self, tree: &Tree, rel: &str) -> Result<Vec<String>, FilesError> {
-        let Some(parent) = tree.at(parent_of(rel)) else {
+    fn deleted_dirs_at(&self, tree: &LiveTree<'_>, rel: &str) -> Result<Vec<String>, FilesError> {
+        let Some(parent) = tree.at(parent_of(rel))? else {
             return Ok(Vec::new());
         };
         let ever = self.children_by_fold_ever(&parent.id, &name_fold(leaf_of(rel)))?;
@@ -2700,20 +2733,20 @@ impl Files {
     fn deleted_folders(
         &self,
         drive: &str,
-        tree: &Tree,
+        tree: &LiveTree<'_>,
         disk: &Disk,
     ) -> Result<HashSet<FolderId>, FilesError> {
         let mut records = self.local.folder_ids(drive, disk.dev)?;
-        let mut live: HashMap<FolderId, &str> = HashMap::new();
+        let mut live: HashMap<FolderId, String> = HashMap::new();
         let mut set = Vec::new();
         for rel in &disk.dirs {
-            let (Some(entry), Some(id)) = (tree.at(rel), disk.dir_id(rel)) else {
+            let (Some(entry), Some(id)) = (tree.at(rel)?, disk.dir_id(rel)) else {
                 continue;
             };
             if entry.kind != Kind::Dir || id == (0, 0) {
                 continue;
             }
-            live.insert(id, &entry.id);
+            live.insert(id, entry.id.clone());
             if records.get(&entry.id) != Some(&id) {
                 records.insert(entry.id.clone(), id);
                 set.push((entry.id.clone(), id));
@@ -2723,14 +2756,14 @@ impl Files {
         let mut forget = Vec::new();
         let mut deleted = HashSet::new();
         for (entry, id) in &records {
-            let owner = live.get(id).copied();
+            let owner = live.get(id).map(String::as_str);
             if owner.is_some_and(|owner| owner != entry.as_str())
                 || (!disk.incomplete && !walked.contains(id))
             {
                 forget.push(entry.clone());
                 continue;
             }
-            if owner.is_some() || tree.path_of.contains_key(entry) {
+            if owner.is_some() || tree.path_of(entry)?.is_some() {
                 continue;
             }
             if self
@@ -2771,16 +2804,16 @@ impl Files {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn scan(
-        &self,
+    fn scan<'f>(
+        &'f self,
         drive: String,
         folder: PathBuf,
         generation: String,
-        tree: Tree,
+        Before { tree, copies, had }: Before<'f>,
         mut disk: Disk,
         waiting: &Waiting,
         excludes: &Excludes,
-    ) -> Result<Scan, FilesError> {
+    ) -> Result<Scan<'f>, FilesError> {
         let mut report = DriveWriteBack {
             drive: drive.clone(),
             problems: std::mem::take(&mut disk.problems),
@@ -2808,10 +2841,15 @@ impl Files {
                 gone_elsewhere.insert(key, seen);
                 continue;
             }
+            // A file the round brought, or moved to another place, since the
+            // drive was read may have come after its folder was listed: that it
+            // is not on the disk says nothing yet, and the next pass looks.
+            if had.get(&entry.id) != Some(&seen) {
+                continue;
+            }
             let here = tree
-                .path_of
-                .get(&entry.id)
-                .is_some_and(|path| fold_path(path) == key);
+                .path_of(&entry.id)?
+                .is_some_and(|path| fold_path(&path) == key);
             if here
                 && disk.file_at(&seen.path).is_none()
                 && !disk.incomplete
@@ -2824,7 +2862,7 @@ impl Files {
         let mut new_files = Vec::new();
         let mut changed = Vec::new();
         for (index, file) in disk.files.iter().enumerate() {
-            if let Some(entry) = tree.at(&file.rel) {
+            if let Some(entry) = tree.at(&file.rel)? {
                 if entry.kind != Kind::File {
                     report.problems.push(WriteBackProblemVm::new(
                         &file.rel,
@@ -2844,7 +2882,7 @@ impl Files {
                     fold_path(&seen.path) == key && identity_of(&seen, &file.sample)
                 });
                 if !known {
-                    changed.push((index, entry.clone()));
+                    changed.push((index, (*entry).clone()));
                 }
                 continue;
             }
@@ -2855,7 +2893,7 @@ impl Files {
                 // Deleted elsewhere and untouched here: 119.3's to decide.
                 continue;
             }
-            let waits = tree.at(parent_of(&file.rel)).is_some_and(|parent| {
+            let waits = tree.at(parent_of(&file.rel))?.is_some_and(|parent| {
                 waiting
                     .creates
                     .contains(&(parent.id.clone(), name_fold(leaf_of(&file.rel))))
@@ -2883,7 +2921,10 @@ impl Files {
         let mut held = self.deleted_folders(&drive, &tree, &disk)?;
         let mut new_dirs: Vec<String> = Vec::new();
         let mut bare: Vec<String> = Vec::new();
-        for rel in disk.dirs.iter().filter(|rel| tree.at(rel).is_none()) {
+        for rel in &disk.dirs {
+            if tree.at(rel)?.is_some() {
+                continue;
+            }
             let key = fold_path(rel);
             if bare.iter().any(|above| under(&key, above)) {
                 continue;
@@ -2896,9 +2937,10 @@ impl Files {
                 self.deleted_dirs_at(&tree, rel)?
             };
             if recorded || !place.is_empty() {
-                let left = disk.open_dir(rel).ok().and_then(|dir| {
-                    leftover(&dir, rel, &gone_elsewhere, &held, excludes, &tree, 0)
-                });
+                let left = match disk.open_dir(rel) {
+                    Ok(dir) => leftover(&dir, rel, &gone_elsewhere, &held, excludes, &tree, 0)?,
+                    Err(_) => None,
+                };
                 if let Some(left) = left.filter(|left| recorded || left.gone) {
                     if let (false, Some(id)) = (recorded, id) {
                         let set: Vec<(String, FolderId)> =
@@ -2927,6 +2969,7 @@ impl Files {
             drive,
             folder,
             tree,
+            copies,
             disk,
             vanished,
             new_files,
@@ -2940,18 +2983,18 @@ impl Files {
     /// Step 3: folders and moves, as `files.change` within the bound.
     fn structure(
         &self,
-        scans: &mut [Scan],
+        scans: &mut [Scan<'_>],
         sent_ok: &mut bool,
         stirred: &mut bool,
     ) -> Result<(), FilesError> {
         let mut plan = Plan::default();
-        Self::pair_dirs(scans, &mut plan);
-        Self::pair_files(scans, &mut plan);
+        Self::pair_dirs(scans, &mut plan)?;
+        Self::pair_files(scans, &mut plan)?;
         // Folders the person made: parents first, each under its manifest
         // parent or a folder created earlier in this change.
         for (index, scan) in scans.iter().enumerate() {
             for rel in &scan.new_dirs {
-                let Some(parent_id) = plan.parent_id(index, scan, parent_of(rel)) else {
+                let Some(parent_id) = plan.parent_id(index, scan, parent_of(rel))? else {
                     continue;
                 };
                 let id = ulid::Ulid::new().to_string();
@@ -3029,10 +3072,10 @@ impl Files {
     /// move of the folder's own row. To another drive above the bound: the
     /// folder is created there from the content ids the server holds, and the
     /// source's entries wait for step 5.
-    fn pair_dirs(scans: &mut [Scan], plan: &mut Plan) {
+    fn pair_dirs(scans: &mut [Scan<'_>], plan: &mut Plan) -> Result<(), FilesError> {
         // Topmost vanished folders: the highest missing ancestor of each
         // vanished file.
-        let mut sources: Vec<(usize, String, Entry)> = Vec::new();
+        let mut sources: Vec<(usize, String, Rc<Entry>)> = Vec::new();
         for (index, scan) in scans.iter().enumerate() {
             for vanished in &scan.vanished {
                 let mut top: Option<&str> = None;
@@ -3046,11 +3089,11 @@ impl Files {
                 let Some(top) = top else {
                     continue;
                 };
-                let Some(entry) = scan.tree.at(top) else {
+                let Some(entry) = scan.tree.at(top)? else {
                     continue;
                 };
                 if !sources.iter().any(|(i, r, _)| *i == index && r == top) {
-                    sources.push((index, top.to_owned(), entry.clone()));
+                    sources.push((index, top.to_owned(), entry));
                 }
             }
         }
@@ -3105,7 +3148,7 @@ impl Files {
                 continue;
             };
             let Some(parent_id) =
-                plan.parent_id(target_index, &scans[target_index], parent_of(&target_rel))
+                plan.parent_id(target_index, &scans[target_index], parent_of(&target_rel))?
             else {
                 continue;
             };
@@ -3118,7 +3161,7 @@ impl Files {
                 // 116.1 decision 5: two row operations per carried entry.
                 scans[source_index]
                     .tree
-                    .descendants(&dir.id)
+                    .descendants(&dir)?
                     .saturating_add(1)
                     .saturating_mul(2)
             };
@@ -3243,11 +3286,12 @@ impl Files {
             scan.vanished
                 .retain(|v| !moved.iter().any(|m| under(&fold_path(&v.seen.path), m)));
         }
+        Ok(())
     }
 
     /// Pair a file this device had (gone from its path) with a new file that
     /// is it by identity (a rename keeps the inode): one move.
-    fn pair_files(scans: &mut [Scan], plan: &mut Plan) {
+    fn pair_files(scans: &mut [Scan<'_>], plan: &mut Plan) -> Result<(), FilesError> {
         let mut taken: HashSet<(usize, usize)> = HashSet::new();
         let mut pairs: Vec<(usize, usize, usize, usize)> = Vec::new();
         for (target_index, scan) in scans.iter().enumerate() {
@@ -3277,7 +3321,7 @@ impl Files {
             // A file into a folder made in this pass waits for the next one.
             let Some(parent_id) = scans[target_index]
                 .tree
-                .at(parent_of(&rel))
+                .at(parent_of(&rel))?
                 .filter(|parent| parent.kind == Kind::Dir)
                 .map(|parent| parent.id.clone())
             else {
@@ -3313,10 +3357,11 @@ impl Files {
                 keep
             });
         }
+        Ok(())
     }
 
     /// Bookkeeping of an accepted structural operation.
-    fn after(&self, planned: &Planned, scans: &mut [Scan]) -> Result<(), FilesError> {
+    fn after(&self, planned: &Planned, scans: &mut [Scan<'_>]) -> Result<(), FilesError> {
         match &planned.after {
             After::Created { scan, rel } => scans[*scan].report.created.push(rel.clone()),
             After::MovedDir {
@@ -3400,7 +3445,7 @@ impl Files {
     /// this device had is recorded, not sent.
     fn settled_puts(
         &self,
-        scan: &mut Scan,
+        scan: &mut Scan<'_>,
         gate: &mut StabilityGate,
         now: i64,
         structure_ok: bool,
@@ -3448,7 +3493,7 @@ impl Files {
                     )?;
                     continue;
                 }
-            } else if !structure_ok && scan.tree.at(parent_of(&file.rel)).is_none() {
+            } else if !structure_ok && scan.tree.at(parent_of(&file.rel))?.is_none() {
                 continue;
             }
             puts.push(PutItem {
@@ -3649,7 +3694,7 @@ impl Files {
     /// files are kept, and the folder is named; every other delete goes.
     fn deletes(
         &self,
-        scans: &mut [Scan],
+        scans: &mut [Scan<'_>],
         stirred: &mut bool,
         holding: &mut Holding,
         whole: bool,
@@ -3736,6 +3781,20 @@ impl Files {
                 {
                     continue;
                 }
+                // The uploads between the walk and this may take long. keeper
+                // may have let go of the file meanwhile, or fetched it again,
+                // and the person may have taken it back out of the trash.
+                if self.local.seen(&entry.id)?.as_ref() != Some(&vanished.seen)
+                    || !scan.disk.still_gone(&vanished.seen.path)
+                {
+                    continue;
+                }
+                // Moved elsewhere since the drive was read: a deletion never
+                // overrides that either.
+                let (drive, path) = self.path_of(&entry)?;
+                if drive != scan.drive || fold_path(&path) != fold_path(&vanished.seen.path) {
+                    continue;
+                }
                 ids_gone.insert(entry.id.clone());
                 ops.push((delete_op(&entry), vanished.seen.path.clone(), Some(*id)));
             }
@@ -3759,16 +3818,16 @@ impl Files {
             }
             candidates.sort_by_key(|rel| std::cmp::Reverse(rel.matches('/').count()));
             for rel in candidates {
-                let Some(dir) = scan.tree.at(&rel) else {
+                let Some(dir) = scan.tree.at(&rel)? else {
                     continue;
                 };
-                let empty =
-                    scan.tree.children.get(&dir.id).is_none_or(|children| {
-                        children.iter().all(|child| ids_gone.contains(child))
-                    });
+                let empty = scan
+                    .tree
+                    .children(&dir)?
+                    .is_none_or(|children| children.iter().all(|child| ids_gone.contains(child)));
                 if empty {
                     ids_gone.insert(dir.id.clone());
-                    ops.push((delete_op(dir), rel, None));
+                    ops.push((delete_op(&dir), rel, None));
                 }
             }
             for batch in ops.chunks(CHANGE_LIMIT) {
@@ -3842,10 +3901,9 @@ impl Files {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
-    use super::{
-        os_metadata, walk, ExcludeSet, Excludes, HashMap, Tree, APPLEDOUBLE_MAGIC, DS_STORE_MAGIC,
-    };
+    use super::{os_metadata, walk, ExcludeSet, Excludes, APPLEDOUBLE_MAGIC, DS_STORE_MAGIC};
     use crate::folder::DirHandle;
+    use crate::live_tree::tests::Manifest;
 
     /// On a case-insensitive disk keeper's own folder may be listed as
     /// `.Keeper-Sync` (a folder of that name was there first): the walk
@@ -3857,17 +3915,15 @@ mod tests {
         std::fs::create_dir_all(folder.path().join(".Keeper-Sync")).expect("own");
         std::fs::write(folder.path().join(".Keeper-Sync/folder.0.json"), b"{}").expect("marker");
         std::fs::write(folder.path().join("a.txt"), b"a").expect("a");
-        let tree = Tree {
-            by_fold: HashMap::new(),
-            path_of: HashMap::new(),
-            children: HashMap::new(),
-        };
+        let empty = Manifest::empty();
+        let tree = empty.tree();
         let excludes = Excludes::new(ExcludeSet::new(&[]).expect("excludes"));
         let disk = walk(
             DirHandle::open(folder.path()).expect("open"),
             &excludes,
             &tree,
-        );
+        )
+        .expect("the drive is read");
         let files: Vec<&str> = disk.files.iter().map(|file| file.rel.as_str()).collect();
         assert_eq!(files, vec!["a.txt"], "keeper's own folder is not walked");
         assert!(disk.dirs.is_empty(), "nor listed as a folder to create");
@@ -3946,11 +4002,8 @@ mod tests {
         }
         std::fs::create_dir_all(&deep).expect("deep");
         std::fs::write(deep.join("bottom.txt"), b"b").expect("bottom");
-        let tree = Tree {
-            by_fold: HashMap::new(),
-            path_of: HashMap::new(),
-            children: HashMap::new(),
-        };
+        let empty = Manifest::empty();
+        let tree = empty.tree();
         let excludes = Excludes::new(ExcludeSet::new(&[]).expect("excludes"));
         let open = std::fs::read_dir("/proc/self/fd").expect("fds").count();
         let limit = u64::try_from(open + 48).expect("limit");
@@ -3966,7 +4019,8 @@ mod tests {
             DirHandle::open(folder.path()).expect("open"),
             &excludes,
             &tree,
-        );
+        )
+        .expect("the drive is read");
         assert!(!disk.incomplete, "every folder was listed");
         assert_eq!(disk.dirs.len(), 1 + 600 + 1 + 100);
         assert_eq!(disk.files.len(), 601);

@@ -1,5 +1,5 @@
 /**
- * keeper's messenger in a window of its own (D-52; Companion E05 S2): one room, with all that Chats
+ * keeper's messenger in a window of its own (D-53; Companion E05 S2): one room, with all that Chats
  * does in it, beside whatever else the person has open. The conversation and its details are Chats'
  * own panes; the head is this window's, because it holds no inbox, no accounts and no sidebar to say
  * where the room is.

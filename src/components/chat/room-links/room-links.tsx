@@ -1,5 +1,5 @@
 /**
- * The sessions that list the open room (D-52), under the room's head, each leading to its stone on
+ * The sessions that list the open room (D-53), under the room's head, each leading to its stone on
  * the map. In keeper's main window the person also adds the room to a session here and takes it out;
  * the messages window writes to no drive. With no drive that keeps sessions there is nothing here.
  */

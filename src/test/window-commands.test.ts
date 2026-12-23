@@ -8,7 +8,7 @@
  * - print and voice: the list is exactly what the page can invoke;
  * - quick capture and a journey window: the list is an explicit subset of what the page can reach
  *   — the shared note editor and viewers reach more, and those are refused there by design;
- * - the messages window (D-52): each command in the list is one its code invokes or, until the part
+ * - the messages window (D-53): each command in the list is one its code invokes or, until the part
  *   that will is built, one that part's fixture in `dev/messenger/` names;
  * - no list holds a main-only family (`window_gate::main_only`, mirrored below), but for the messages
  *   window's one named exception, sending text.

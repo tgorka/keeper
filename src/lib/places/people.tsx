@@ -1,5 +1,5 @@
 /**
- * People on the river map (D-52, companion E05 S6): the person notes of a drive, and of the one
+ * People on the river map (D-53, companion E05 S6): the person notes of a drive, and of the one
  * chosen the note, the rooms its addresses lead to, the sessions that list it and their
  * conversations. Each opens where it is read; nothing is sent from here.
  *

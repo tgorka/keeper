@@ -1,4 +1,4 @@
-//! One room for a window that holds no inbox (D-52): Rust keeps one inbox
+//! One room for a window that holds no inbox (D-53): Rust keeps one inbox
 //! subscription, and a second window's would stop the main window's, so the
 //! messages window asks for its one row here and again when the room's timeline
 //! moves. What it hears of the person's drafts is that room's too

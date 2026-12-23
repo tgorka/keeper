@@ -1,5 +1,5 @@
 /**
- * A room's thread beside it (D-52; Companion E05 S3): opened from its first message or an answer,
+ * A room's thread beside it (D-53; Companion E05 S3): opened from its first message or an answer,
  * acting in its own view, its held answers its own, and its text never the room's draft.
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";

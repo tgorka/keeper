@@ -190,7 +190,7 @@ export function SidebarPane({ collapsed, onToggleFold }: SidebarPaneProps) {
   // bridge-health store. `null` when nothing is monitored (no dot).
   const bridgeHealth = useWorstBridgeHealth();
   // The count of chats with a pending draft across all accounts (Story 7.3), and of what
-  // programs on this computer drafted (D-52). Drives the amber "Approvals" count badge —
+  // programs on this computer drafted (D-53). Drives the amber "Approvals" count badge —
   // shown only when at least one draft is held.
   const pendingDraftCount = usePendingDraftCount() + useDraftedCount();
   const capabilityState = useCapabilitiesStore((s) => s);

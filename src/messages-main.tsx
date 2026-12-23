@@ -1,5 +1,5 @@
 /**
- * The messages window's entry (D-52; Companion E05 S2): keeper's messenger in a window of its own.
+ * The messages window's entry (D-53; Companion E05 S2): keeper's messenger in a window of its own.
  *
  * `messages_window.rs` builds the window at `messages.html?window=…&account=…&room=…`. Deliberately thin, like
  * `journey-main.tsx`: no sync, hotkeys, deep links, updates, inbox or bridge health, which are keeper's

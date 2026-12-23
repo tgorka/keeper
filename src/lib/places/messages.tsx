@@ -1,7 +1,7 @@
 /**
  * Messages on the river map (epic-journey-places, E06-REQ-15): the person's chats and agent
  * conversations in one list, what is unread and who waits for an answer. Opening one goes where it
- * is read, a chat into the messages window beside the map (D-52): the map holds no chat.
+ * is read, a chat into the messages window beside the map (D-53): the map holds no chat.
  *
  * {@link messagesVm} is the whole of what the place says, over plain values. {@link MessagesPlace}
  * reads the mirrored stores: the shell's one inbox subscription (`use-inbox-subscription.ts`) keeps

@@ -1,5 +1,5 @@
 /**
- * The messages window's page (D-52; Companion E05 S2) over a core that answers as `messages_window.rs`,
+ * The messages window's page (D-53; Companion E05 S2) over a core that answers as `messages_window.rs`,
  * `one_room.rs` and the messenger do: it stands at the room it was opened at, goes where it is sent,
  * says when the room is gone, keeps what was typed, and asks for nothing its list does not grant.
  */

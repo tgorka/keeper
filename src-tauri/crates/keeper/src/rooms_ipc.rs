@@ -1,4 +1,4 @@
-//! A group room and its people for the page (D-52): `keeper_core::account::rooms`
+//! A group room and its people for the page (D-53): `keeper_core::account::rooms`
 //! decides, this file is the call site. Inviting is `room_invite`, as `/invite`.
 
 use keeper_core::account::rooms::{RoomActError, RoomCreatedVm, RoomPeopleVm};

@@ -129,25 +129,34 @@ impl Waiting {
 mod tests {
     use super::*;
 
+    /// `time` goes by for `waiting`: each of its times is that much nearer.
+    /// Nothing sleeps, so a busy machine that wakes late changes nothing.
+    fn go_by(waiting: &mut Waiting, time: Duration) {
+        waiting.line.clear();
+        for (thing, (at, wait)) in std::mem::take(&mut waiting.each) {
+            waiting.set(thing, at - time, wait);
+        }
+    }
+
     #[test]
     fn each_thing_waits_by_itself() {
-        let unit = Duration::from_millis(20);
+        let unit = Duration::from_secs(60);
         let mut waiting = Waiting::new(unit, unit * 2, unit * 4);
         waiting.soon(1);
         waiting.soon(2);
         assert!(waiting.come(9).is_empty(), "not yet");
-        std::thread::sleep(unit * 2);
+        go_by(&mut waiting, unit * 2);
         assert_eq!(waiting.come(1), [(1, unit * 2)], "one at a time");
         // One in vain waits longer, the other is untouched by it.
         waiting.again(1, unit * 2);
         assert_eq!(waiting.come(9), [(2, unit * 2)]);
         assert!(waiting.next().is_some_and(|at| at > Instant::now()));
-        std::thread::sleep(unit * 3);
+        go_by(&mut waiting, unit * 3);
         assert_eq!(waiting.come(9), [(1, unit * 4)]);
         waiting.again(1, unit * 4);
         // Told anew, it is soon again and there once.
         waiting.soon(1);
-        std::thread::sleep(unit * 5);
+        go_by(&mut waiting, unit * 5);
         assert_eq!(waiting.come(9), [(1, unit * 2)]);
         assert_eq!(waiting.next(), None);
         // Put back, its turn is at once and its wait what it was.
@@ -156,9 +165,9 @@ mod tests {
         // Not expected, it is asked for once and then rarely, or rarely.
         waiting.once(1);
         waiting.late(2);
-        std::thread::sleep(unit * 2);
+        go_by(&mut waiting, unit * 2);
         assert_eq!(waiting.come(9), [(1, unit * 4)]);
-        std::thread::sleep(unit * 3);
+        go_by(&mut waiting, unit * 3);
         assert_eq!(waiting.come(9), [(2, unit * 4)]);
     }
 }

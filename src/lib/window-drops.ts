@@ -1,5 +1,5 @@
 /**
- * Files dropped on a window whose page is told of them by keeper (D-52): the messages window, which has
+ * Files dropped on a window whose page is told of them by keeper (D-53): the messages window, which has
  * no event of Tauri's. The room and its open thread both hear, and one of them takes the files, by where
  * they fell, as in the main window.
  */

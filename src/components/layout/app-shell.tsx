@@ -97,7 +97,7 @@ export function AppShell() {
   useSessionsShortcut();
   // Wire ⌘3 to the Approval Pane (Story 7.3).
   useApprovalShortcut();
-  // What leads to Approvals from a chat may do so here, where they are (D-52).
+  // What leads to Approvals from a chat may do so here, where they are (D-53).
   useHasApprovals();
   // Wire ⌘K to toggle the command palette (Story 9.1).
   useCommandPaletteShortcut();

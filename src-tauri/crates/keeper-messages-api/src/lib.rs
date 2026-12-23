@@ -1,4 +1,4 @@
-//! The messages module's contract (D-52): a program on this computer may leave
+//! The messages module's contract (D-53): a program on this computer may leave
 //! a draft of a message; the person reads it, and only the person sends it.
 //!
 //! # Who reaches what

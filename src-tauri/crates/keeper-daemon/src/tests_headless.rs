@@ -364,6 +364,8 @@ fn the_first_open_copies_the_keys_once() {
         &[
             ("wire.enabled", "1"),
             ("wire.domains", &listed()),
+            // Never copied (D-52): a consent for a group is given here alone.
+            ("wire.group_domains", &listed()),
             ("theme", "dark"),
         ],
     );
@@ -386,6 +388,7 @@ fn the_first_open_copies_the_keys_once() {
     assert_eq!(mode & 0o777, 0o600);
     assert!(store.switched_on());
     assert_eq!(store.policy().domains.len(), 1);
+    assert!(store.policy().group_domains.is_empty());
     assert_eq!(store.daemon_mode(), keeper_daemon_api::DaemonMode::Embedded);
     drop(store);
 

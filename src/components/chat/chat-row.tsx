@@ -33,7 +33,7 @@
  * favourites a one-time muted hint (UX-DR13) sits by the Favorite item explaining
  * the section; it disappears once any favourite exists.
  *
- * "Open in its own window" (D-52) opens the chat in the messages window, beside this
+ * "Open in its own window" (D-53) opens the chat in the messages window, beside this
  * list and whatever it shows. A phone has one window, so the item is not there.
  */
 

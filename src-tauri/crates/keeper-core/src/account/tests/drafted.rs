@@ -1,4 +1,4 @@
-//! D-52 (Companion E05 S5, E05-REQ-11): the last step of a program's draft, the
+//! D-53 (Companion E05 S5, E05-REQ-11): the last step of a program's draft, the
 //! person's Send in Approvals, over the loopback homeserver. The draft names a
 //! room by its address; what goes there is the text that was approved, as text
 //! and once, whatever is written in it.

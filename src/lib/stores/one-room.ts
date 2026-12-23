@@ -1,5 +1,5 @@
 /**
- * The one room of a window that holds no inbox (D-52; Companion E05 S2). The main window's rooms come
+ * The one room of a window that holds no inbox (D-53; Companion E05 S2). The main window's rooms come
  * over its inbox subscription, of which Rust keeps one; the messages window asks for its room's row
  * instead, and asks again whenever the room moves. A mirror of what Rust answered last, as every store
  * here is.

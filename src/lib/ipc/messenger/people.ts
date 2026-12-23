@@ -1,4 +1,4 @@
-/** The rooms a person's addresses lead to (D-52; Companion E05 S6). */
+/** The rooms a person's addresses lead to (D-53; Companion E05 S6). */
 import { invoke } from "@/lib/ipc/client";
 import type { HandleRoomsVm } from "@/lib/ipc/gen/HandleRoomsVm";
 

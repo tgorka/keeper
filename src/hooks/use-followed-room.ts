@@ -1,5 +1,5 @@
 /**
- * Follows the room a window without an inbox shows (D-52; Companion E05 S2): its row
+ * Follows the room a window without an inbox shows (D-53; Companion E05 S2): its row
  * ({@link oneRoomStore}) and the person's drafts of it on other devices. Rust streams neither on its
  * own, so the row is read again when the room's timeline moves, when the window comes to the front and
  * when Rust says that nothing more is heard of the room (`readRoomAgain`). Its account's connection is followed too, of

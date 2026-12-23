@@ -14,7 +14,7 @@ import { ReactionPopover } from "@/components/chat/reaction-popover";
 import { Button } from "@/components/ui/button";
 import { IconHint } from "@/components/ui/tooltip";
 
-/** Opens a message's thread, or begins one (D-52). */
+/** Opens a message's thread, or begins one (D-53). */
 export const REPLY_IN_THREAD = "Reply in thread";
 
 interface MessageActionsProps {

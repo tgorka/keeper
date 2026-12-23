@@ -171,6 +171,7 @@ impl WireHost for Host {
                 DomainRef::new(SERVER, "tgdrive"),
                 DomainRef::new(OTHER_SERVER, "neuradrive"),
             ],
+            group_domains: Vec::new(),
             writes: WriteMode::Apply,
             surfaces: true,
             // The browser door is open (KD/AD-6): `link.resolve` is a read

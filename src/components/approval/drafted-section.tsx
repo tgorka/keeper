@@ -1,5 +1,5 @@
 /**
- * What programs on this computer drafted, in Approvals (D-52): the whole text and everything a person
+ * What programs on this computer drafted, in Approvals (D-53): the whole text and everything a person
  * should know of it, above the buttons that decide. Nothing here goes anywhere before Send is
  * pressed, and then exactly the text that stands there goes, once.
  */

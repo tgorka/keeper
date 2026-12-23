@@ -26,7 +26,7 @@ const DETAIL_FLOAT_BREAKPOINT = 1280;
 export const TABLET_SPLIT_MIN_WIDTH = 840;
 
 /**
- * Whether this window of keeper's is one pane to begin with (the messages window, D-52). Its width then
+ * Whether this window of keeper's is one pane to begin with (the messages window, D-53). Its width then
  * never makes it the phone's stack: it has a keyboard and a mouse however narrow it stands, so Enter
  * sends there and its controls keep the desktop's size. No other window provides it, and a phone is a
  * phone in any case.

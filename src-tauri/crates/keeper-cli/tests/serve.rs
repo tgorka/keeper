@@ -565,7 +565,7 @@ async fn ac6_serve_follows_the_wire_rule() {
 }
 
 /// Run `serve` with `extra` arguments to its exit: (status, first line).
-/// D-52, Companion E05 S5: `keeper-cli serve` hosts no messages module. A draft and
+/// D-53, Companion E05 S5: `keeper-cli serve` hosts no messages module. A draft and
 /// the operations about drafts are unknown ids through either door it has, nobody
 /// names them, and no draft is kept in its state.
 #[tokio::test]
@@ -1326,6 +1326,116 @@ mod fresh_state_standin {
             unit_count, 0,
             "unlisted domain `other` must persist zero rows in _syncular_units"
         );
+    }
+
+    /// D-52: `--group-domain` serves a two-person group's domain for reading,
+    /// beside the person's own, under `--writes apply` too; every other
+    /// domain opened here stays an unknown id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_group_domain_is_served_for_reading_beside_the_persons_own() {
+        let standin = StandInServer::start(&[
+            ("mine", "personal", &["a1"]),
+            ("team", "group", &["a1", "a2"]),
+            ("crew", "group", &["a1", "a2"]),
+        ]);
+        let url = standin.url();
+        let dir = fresh_state_dir();
+        let mut cmd = serve_against(dir.path(), &url, &["mine", "team", "crew"], &["mine"]);
+        cmd.args(["--group-domain", "team", "--writes", "apply"]);
+        let mut server = Reaped(
+            cmd.stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn keeper-cli serve"),
+        );
+        let line = read_first_line(&mut server, WAIT_SERVING_TIMEOUT);
+        let value: Value = serde_json::from_str(line.trim()).expect("one JSON line");
+        assert_eq!(value["ok"], Value::Bool(true), "line={line}");
+        let client = Client::connect(dir.path(), "test").await.expect("connect");
+        let ask = |operation: &'static str, input: Value| {
+            let client = &client;
+            async move { client.call(operation, input, Default::default()).await }
+        };
+
+        // The group's directory is not waited for at the start.
+        let deadline = Instant::now() + WAIT_SERVING_TIMEOUT;
+        loop {
+            let offered = ask("app.domains", json!({})).await.expect("app.domains");
+            let names: Vec<&str> = offered["domains"]
+                .as_array()
+                .expect("domains")
+                .iter()
+                .filter_map(|d| d["domain"].as_str())
+                .collect();
+            if names == ["mine", "team"] {
+                break;
+            }
+            assert_eq!(names, ["mine"], "nothing else is ever offered");
+            assert!(Instant::now() < deadline, "the group's domain never came");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let on = |domain: &str| json!({"target": {"server": &url, "domain": domain}});
+        let read = ask("accounts.domains", on("team")).await.expect("a read");
+        assert_eq!(read["domains"][0]["kind"], "group");
+        let unknown = ask("nope.nothing", json!({})).await.expect_err("unknown");
+        assert_eq!(ask("accounts.domains", on("crew")).await, Err(unknown));
+
+        let mut submit = on("team");
+        submit["kind"] = json!("okf.describe");
+        submit["input"] = json!({});
+        let refused = ask("jobs.submit", submit).await.expect_err("a write");
+        assert_eq!(refused.code, Code::Refused, "{refused:?}");
+        assert_eq!(
+            refused.message,
+            keeper_wire_api::sentence(Code::Refused, "group_read_only")
+        );
+        drop(client);
+        assert_eq!(stop(&mut server).code(), Some(0));
+    }
+
+    /// D-52: a `--group-domain` that may not be read now is named on stderr
+    /// and never served, and the person's own domain is served all the same;
+    /// one not opened here is refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_group_domain_that_is_none_leaves_the_persons_own_served() {
+        let standin =
+            StandInServer::start(&[("mine", "personal", &["a1"]), ("own", "personal", &["a1"])]);
+        let url = standin.url();
+        let dir = fresh_state_dir();
+        let mut cmd = serve_against(dir.path(), &url, &["mine", "own"], &["mine"]);
+        cmd.args(["--group-domain", "own"]);
+        let mut server = Reaped(
+            cmd.stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn keeper-cli serve"),
+        );
+        let line = read_first_line(&mut server, WAIT_SERVING_TIMEOUT);
+        assert!(line.contains("\"ok\":true"), "line={line}");
+        let client = Client::connect(dir.path(), "test").await.expect("connect");
+        let offered = client
+            .call("app.domains", json!({}), Default::default())
+            .await
+            .expect("app.domains");
+        assert_eq!(
+            offered["domains"],
+            json!([{"server": &url, "domain": "mine"}])
+        );
+        drop(client);
+        assert_eq!(stop(&mut server).code(), Some(0));
+
+        let dir = fresh_state_dir();
+        let mut cmd = serve_against(dir.path(), &url, &["mine"], &["mine"]);
+        cmd.args(["--group-domain", "team"]);
+        let mut server = Reaped(
+            cmd.stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn keeper-cli serve"),
+        );
+        let line = read_first_line(&mut server, WAIT_SERVING_TIMEOUT);
+        assert!(line.contains("not_listable"), "line={line}");
+        assert_eq!(wait_exit(&mut server, WAIT_EXIT_TIMEOUT).code(), Some(3));
     }
 
     /// A123-01 (b): a two-person domain in `--domain` on a fresh state exits `3`

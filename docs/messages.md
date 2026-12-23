@@ -1,6 +1,6 @@
 # Messages beside the companion
 
-People are talked to in keeper's own messenger (D-52). This says what each part of it does and where it is
+People are talked to in keeper's own messenger (D-53). This says what each part of it does and where it is
 built. A part that is not built yet answers, in one sentence, that it is not available.
 
 ## An act names its view

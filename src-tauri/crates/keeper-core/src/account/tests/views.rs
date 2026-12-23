@@ -1,4 +1,4 @@
-//! D-52 (Companion E05 S1, E05-REQ-07): one room open in more than one view.
+//! D-53 (Companion E05 S1, E05-REQ-07): one room open in more than one view.
 //! Every act carries the view it was made in and meets the message that view
 //! shows; a key of another view or a closed view changes nothing; an act made
 //! in no view never borrows one that shows a thread.

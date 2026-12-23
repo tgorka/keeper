@@ -1,4 +1,4 @@
-//! A program's draft of a message over a running `keeperd` (D-52, Companion E05
+//! A program's draft of a message over a running `keeperd` (D-53, Companion E05
 //! S5): what each door gets in each write mode, what is kept, what a program can
 //! learn of it, and what keeper's stop leaves. Who reaches which operation is
 //! `tests_messages.rs`'s; every bound of the module itself is `keeper-messages`'.
