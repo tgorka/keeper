@@ -1523,12 +1523,17 @@ export async function setHonorRemoteDeletions(enabled: boolean): Promise<void> {
 
 /**
  * Persist the composer draft for `(accountId, roomId)` (Story 7.1, AD-15). Upserts
- * the trimmed `body` into the `drafts` table in `keeper.db`. Called fire-and-forget
- * on the debounced keystroke path, so callers `void` it and never await — a failure
- * must never block typing. Resolves once persisted. The body is never logged.
+ * the trimmed `body` into the `drafts` table in `keeper.db`. A composer writes through
+ * `src/lib/draft-writes.ts`, which keeps a chat's writes in their order, and never awaits
+ * it — a failure must never block typing. Resolves once persisted. The body is never logged.
  */
 export async function saveDraft(accountId: string, roomId: string, body: string): Promise<void> {
   await invoke<void>("set_draft", { accountId, roomId, body });
+}
+
+/** As {@link saveDraft} where the chat has no draft; one that it has stays as it is. */
+export async function keepDraft(accountId: string, roomId: string, body: string): Promise<void> {
+  await invoke<void>("set_draft", { accountId, roomId, body, whereNone: true });
 }
 
 /**

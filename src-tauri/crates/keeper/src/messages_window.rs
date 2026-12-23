@@ -16,9 +16,11 @@
 //!   closes itself by [`messages_close`], which closes the window that asks.
 //! - **Closing.** The page takes a close on itself, to keep what is unsent, and may
 //!   ask the person first. It never holds the window by not answering: it says that
-//!   it heard ([`messages_close_heard`]) or is closed after [`ANSWERS_WITHIN`], and
-//!   once it leaves ([`messages_leaving`]) its window is gone after
-//!   [`LEAVES_WITHIN`], whatever becomes of the page.
+//!   it leaves ([`messages_leaving`]), or that it waits for the person or a message
+//!   ([`messages_close_heard`]), or is closed after [`ANSWERS_WITHIN`]; and once it
+//!   leaves its window is gone after [`LEAVES_WITHIN`], whatever becomes of the page.
+//!   No text is lost with a window that ends without it, nor with keeper: each change
+//!   of a draft is written as it is made (`src/lib/draft-writes.ts`).
 //! - **What it loads.** `messages.html?window=…&account=…&room=…`, and it stays there
 //!   ([`stays`]): the river window's rule.
 //! - **What it never does.** It holds no inbox and starts nothing the app window
@@ -69,12 +71,12 @@ const WINDOW_SIZE: (f64, f64) = (640.0, 780.0);
 #[cfg(desktop)]
 const WINDOW_MIN_SIZE: (f64, f64) = (360.0, 420.0);
 
-/// How long a page may take to say that it heard of a close. Its window is closed
-/// without it then: a page that hangs or is gone holds no window.
+/// How long a page may take to say that it heard of a close, or to leave. Its window
+/// is closed without it then: a page that hangs or is gone holds no window. It gives
+/// up its own question sooner (`LEAVING_MS` in `messages-window.tsx`).
 const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
 
-/// How long a page that leaves may take to be gone. It bounds itself by less
-/// (`PUT_AWAY_MS` in `messages-window.tsx`).
+/// How long a page that leaves may take to be gone.
 const LEAVES_WITHIN: Duration = Duration::from_secs(4);
 
 /// How long the system may take to take a window down once it was told to.

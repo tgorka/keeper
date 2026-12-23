@@ -17,10 +17,10 @@ import { DetailPanel } from "@/components/layout/detail-panel";
 import { AskFirst } from "@/components/messages/ask-first";
 import {
   drawsTheChat,
+  holdsTheWindow,
   leaveKeeping,
   leavesAtOnce,
   mayLeave,
-  untilKept,
 } from "@/components/messages/unsent";
 import { WebLinks } from "@/components/messages/web-links";
 import { Button } from "@/components/ui/button";
@@ -30,6 +30,7 @@ import { IconHint, TooltipProvider } from "@/components/ui/tooltip";
 import { useFollowedRoom } from "@/hooks/use-followed-room";
 import { OnePaneWindow, useShellLayout } from "@/hooks/use-shell-layout";
 import { accountHueVar } from "@/lib/account-hue";
+import { DraftsAtOnce, draftsWritten } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import type { ConversationRoomVm } from "@/lib/ipc/gen/ConversationRoomVm";
 import type { MessagesPageVm } from "@/lib/ipc/gen/MessagesPageVm";
@@ -50,8 +51,11 @@ export const GONE_TITLE = "This chat is not here any more.";
 export const GONE_BODY = "You left it, or its account signed out of keeper.";
 export const NO_CHAT = "No chat is open here.";
 
-/** The longest a closing window waits for text to be kept. */
-export const PUT_AWAY_MS = 1500;
+/**
+ * How long the page waits for keeper's word that it may leave: less than keeper waits to hear of a close
+ * (`ANSWERS_WITHIN` in `messages_window.rs`).
+ */
+export const LEAVING_MS = 1500;
 
 /** The room this window's address names (`messages_window::page_url`), or `null`. */
 export function roomOf(search: string): RoomRef | null {
@@ -76,30 +80,11 @@ export async function goTo(room: RoomRef): Promise<void> {
   if (last === null || (last.accountId === room.accountId && last.roomId === room.roomId)) {
     go();
   } else if (free || (await mayLeave("chat"))) {
-    await leaveKeeping(last, "chat", go);
+    leaveKeeping(last, "chat", go);
   }
 }
 
-const waited = () => new Promise<"late">((ok) => setTimeout(() => ok("late"), PUT_AWAY_MS));
-
-/**
- * Close the window, once nothing is lost with it or the person said so. `rooms` is how many rooms keeper
- * had sent this page to when the person closed the window, and `takeDown` ends the page.
- *
- * It goes on keeper's yes alone. A no is said of a window that was sent to a chat since: it stays with
- * that chat. So does one whose question failed. From a yes on, a chat that is asked for gets another
- * window, and this one is gone in a few seconds, also when the page never comes to the end of this
- * (`messages_window.rs`).
- */
-async function closeWindow(rooms: number, takeDown: () => void): Promise<void> {
-  if (!(await mayLeave("window")) || !(await messagesLeaving(rooms))) return;
-  // Taking the conversation down saves what stands in the message field.
-  const room = roomsStore.getState().selected;
-  const leaves = room === null ? takeDown() : leaveKeeping(room, "window", takeDown);
-  // The chat before it may still be keeping its text, too.
-  await Promise.race([Promise.all([leaves, untilKept()]), waited()]);
-  await messagesClose();
-}
+const late = () => new Promise<"late">((ok) => setTimeout(() => ok("late"), LEAVING_MS));
 
 /**
  * What the page does with what keeper tells it (`messages_window.rs`). `takeDown` ends the page, which
@@ -107,8 +92,42 @@ async function closeWindow(rooms: number, takeDown: () => void): Promise<void> {
  */
 export function hearing(takeDown: () => void): (said: MessagesPageVm) => void {
   let rooms = 0;
-  /** Whether a closing is under way: asked again meanwhile, it goes on as it was. */
-  let closing = false;
+  /** A closing under way: something is waited for, or keeper was asked whether the page may leave. */
+  let closing: "waits" | "asks" | null = null;
+
+  /** keeper leaves the window to the page. Unsaid, it ends the window itself, two seconds after the close. */
+  const heard = () => {
+    messagesCloseHeard().catch(logFailure("messages.closeHeard"));
+  };
+
+  /**
+   * Close the window, once nothing is lost with it or the person said so. It goes on keeper's yes alone,
+   * for the `rooms` it had been sent to when the person closed it. A no is said of a window that was sent to
+   * a chat since: it stays with that chat, as it does when the question failed. No answer in time is
+   * neither: the page is free for the next close, and keeper may end the window by then, for the text is
+   * written.
+   */
+  async function close(): Promise<void> {
+    const at = rooms;
+    closing = "waits";
+    if (holdsTheWindow()) heard();
+    if (!(await mayLeave("window"))) return;
+    closing = "asks";
+    const leaves = messagesLeaving(at).catch(logFailure("messages.leaving"));
+    const answer = await Promise.race([leaves, late()]);
+    if (answer === "late") return;
+    if (answer !== true) {
+      heard();
+      return;
+    }
+    const room = roomsStore.getState().selected;
+    if (room === null) takeDown();
+    else leaveKeeping(room, "window", takeDown);
+    // The last change is on its way to Rust.
+    await draftsWritten();
+    await messagesClose();
+  }
+
   return (said) => {
     switch (said.kind) {
       case "room":
@@ -128,14 +147,15 @@ export function hearing(takeDown: () => void): (said: MessagesPageVm) => void {
         }
         return;
       case "closeAsked":
-        messagesCloseHeard().catch(logFailure("messages.closeHeard"));
-        if (closing) return;
-        closing = true;
-        closeWindow(rooms, takeDown)
-          .catch(logFailure("messages.close"))
-          .finally(() => {
-            closing = false;
-          });
+        if (closing === null) {
+          void close()
+            .catch(logFailure("messages.close"))
+            .finally(() => {
+              closing = null;
+            });
+        } else if (closing === "waits") {
+          heard();
+        }
     }
   };
 }
@@ -330,11 +350,13 @@ export function MessagesWindow() {
     <>
       <AppCrashBoundary>
         <OnePaneWindow value={true}>
-          <TooltipProvider>
-            <OneRoom />
-            <WebLinks />
-            <Toaster />
-          </TooltipProvider>
+          <DraftsAtOnce value={true}>
+            <TooltipProvider>
+              <OneRoom />
+              <WebLinks />
+              <Toaster />
+            </TooltipProvider>
+          </DraftsAtOnce>
         </OnePaneWindow>
       </AppCrashBoundary>
       {/* Outside the boundary: a window whose page crashed still has to ask, or it could not close. */}

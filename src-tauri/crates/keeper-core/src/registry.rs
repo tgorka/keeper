@@ -771,6 +771,31 @@ pub fn set_draft(
     body: &str,
     updated_ts: i64,
 ) -> Result<(), CoreError> {
+    write_draft(data_dir, account_id, room_id, body, updated_ts, false)
+}
+
+/// Keep `body` as the draft of `(account_id, room_id)` where none is kept, and leave one
+/// that is. Two windows may show one room and keep its draft in this one row (D-52): what a
+/// message sent from the one took away is put back for the other, in one statement, so
+/// whoever goes has nothing to read first and nothing to wait for.
+pub fn keep_draft(
+    data_dir: &Path,
+    account_id: &str,
+    room_id: &str,
+    body: &str,
+    updated_ts: i64,
+) -> Result<(), CoreError> {
+    write_draft(data_dir, account_id, room_id, body, updated_ts, true)
+}
+
+fn write_draft(
+    data_dir: &Path,
+    account_id: &str,
+    room_id: &str,
+    body: &str,
+    updated_ts: i64,
+    only_where_none: bool,
+) -> Result<(), CoreError> {
     let body = cap_draft_body(body);
     let conn = open(data_dir)?;
     // One statement, so no sign-out comes between the question and the write: a composer
@@ -781,8 +806,15 @@ pub fn set_draft(
             "INSERT INTO drafts(account_id, room_id, body, updated_ts) \
              SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM accounts WHERE account_id = ?1) \
              ON CONFLICT(account_id, room_id) DO UPDATE SET \
-                body = excluded.body, updated_ts = excluded.updated_ts",
-            rusqlite::params![account_id, room_id, body.as_ref(), updated_ts],
+                body = CASE WHEN ?5 THEN body ELSE excluded.body END, \
+                updated_ts = CASE WHEN ?5 THEN updated_ts ELSE excluded.updated_ts END",
+            rusqlite::params![
+                account_id,
+                room_id,
+                body.as_ref(),
+                updated_ts,
+                only_where_none
+            ],
         )
         .map_err(|e| CoreError::Internal(format!("could not write draft: {e}")))?;
     if written == 0 {
@@ -4808,6 +4840,23 @@ mod tests {
             None
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Companion E05 S2: text put back where another window's message took it away, and
+    /// nowhere else.
+    #[test]
+    fn a_draft_is_kept_only_where_there_is_none() {
+        let dir = temp_dir();
+        assert!(keep_draft(&dir, "acctA", "!r1", "nobody's", 1).is_err());
+        signed_in(&dir, &["acctA"]);
+        let kept = || get_draft(&dir, "acctA", "!r1").expect("read");
+        keep_draft(&dir, "acctA", "!r1", "stood here", 1).expect("kept");
+        assert_eq!(kept().as_deref(), Some("stood here"));
+        keep_draft(&dir, "acctA", "!r1", "not this", 2).expect("left");
+        assert_eq!(kept().as_deref(), Some("stood here"));
+        set_draft(&dir, "acctA", "!r1", "written since", 3).expect("saved");
+        assert_eq!(kept().as_deref(), Some("written since"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

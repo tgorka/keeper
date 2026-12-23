@@ -117,6 +117,19 @@ function windowIs(at: { focused?: boolean; visible?: boolean }) {
   });
 }
 
+/** jsdom's own side of `of`: a script cannot make an event that is trusted. */
+function inner<T>(of: object): T {
+  const impl = Object.getOwnPropertySymbols(of).find(({ description }) => description === "impl");
+  return Reflect.get(of, impl ?? "") as T;
+}
+
+/** The person presses `at`: an event the browser made, on the way every event takes. */
+function personDoes(press: string, at: Element) {
+  const event = inner<Event & { isTrusted: boolean }>(new Event(press, { bubbles: true }));
+  event.isTrusted = true;
+  act(() => inner<{ _dispatch: (event: Event) => void }>(at)._dispatch(event));
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   vi.spyOn(document, "hasFocus").mockImplementation(() => front.hasFocus);
@@ -269,10 +282,13 @@ describe("what is marked read", () => {
         windowIs({ focused: false });
         arrives(`v7-${press}`);
         await later(5000);
-        expect(marked(), press).toBe(seen);
+        // One a script made up is nobody's.
         act(() => {
           button.dispatchEvent(new Event(press, { bubbles: true }));
         });
+        await later(5000);
+        expect(marked(), press).toBe(seen);
+        personDoes(press, button);
         await later(1000);
         seen += 1;
         expect(marked(), press).toBe(seen);

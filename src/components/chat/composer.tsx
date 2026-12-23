@@ -14,7 +14,7 @@
  * is restored from `keeper.db` (unless entering edit mode, whose prefill wins), and
  * each keystroke schedules a ~200 ms debounced, fire-and-forget `saveDraft`
  * (trimmed-empty → `clearDraft`) plus a `draftsStore` marker update — never a
- * synchronous IPC write on the keystroke path. The pending save is flushed on unmount
+ * synchronous IPC write on the keystroke path. The messages window's goes at once. The pending save is flushed on unmount
  * (room switch), and the row + marker are cleared on a successful reply/text send. An
  * edit-send instead re-queues the restored pre-edit draft, so the stored row keeps
  * tracking the composer even when the edit cancelled a still-debounced keystroke.
@@ -39,6 +39,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -68,6 +69,7 @@ import { BAR_CLASS, useBarFold } from "@/hooks/use-bar-fold";
 import { useInlineSlash } from "@/hooks/use-inline-slash";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { useSlashMenu } from "@/hooks/use-slash-menu";
+import { clearDraft, DraftsAtOnce, loadDraft, saveDraft } from "@/lib/draft-writes";
 import { logFailure, sayFailure } from "@/lib/failure";
 import { formatFileSize } from "@/lib/file-size";
 import {
@@ -76,13 +78,10 @@ import {
   type ChatInlinePreviewVm,
   chatCommandPreview,
   chatInlinePreview,
-  clearDraft,
   clearDraftMirror,
   type IpcError,
-  loadDraft,
   loadRemoteDraft,
   mirrorDraft,
-  saveDraft,
 } from "@/lib/ipc/client";
 import { asShownPhoto } from "@/lib/shown-photo";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
@@ -626,7 +625,11 @@ export function Composer({
     clearMirror();
   }, [clearMirror]);
 
-  /** Queue `body` for a ~200 ms debounced persist, updating the marker immediately. */
+  const atOnce = useContext(DraftsAtOnce);
+  /**
+   * Queue `body` for a ~200 ms debounced persist, updating the marker immediately. In a window whose
+   * drafts go at once nothing is queued.
+   */
   const scheduleDraftSave = useCallback(
     (body: string) => {
       if (!matrixDrafts.current) return;
@@ -637,12 +640,13 @@ export function Composer({
       if (draftSaveTimer.current !== null) {
         clearTimeout(draftSaveTimer.current);
       }
-      draftSaveTimer.current = setTimeout(flushDraft, DRAFT_SAVE_DEBOUNCE_MS);
+      if (atOnce) flushDraft();
+      else draftSaveTimer.current = setTimeout(flushDraft, DRAFT_SAVE_DEBOUNCE_MS);
       // Also mirror cross-device (Story 7.2) on a looser, separate debounce off the
       // keystroke path — best-effort, never blocks typing or local persistence.
       scheduleMirror(body);
     },
-    [flushDraft, scheduleMirror],
+    [atOnce, flushDraft, scheduleMirror],
   );
 
   const attachments = useConversationAttachments((s) => s.pending);

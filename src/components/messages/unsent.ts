@@ -5,8 +5,8 @@
 import { toast } from "sonner";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
+import { keepDraft } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
-import { loadDraft, saveDraft } from "@/lib/ipc/client";
 import type { RoomRef } from "@/lib/people/contract";
 import { attachmentsStore } from "@/lib/stores/attachments";
 import { composerStore } from "@/lib/stores/composer";
@@ -96,6 +96,11 @@ const givenUp = (mine: AbortSignal) =>
     mine.addEventListener("abort", () => resolve("given up"), { once: true });
   });
 
+/** Whether closing has something to wait for: a message being sent, or the person's word on files. */
+export function holdsTheWindow(): boolean {
+  return drawn && (composerStore.getState().submitting !== null || hasUnsentFiles());
+}
+
 /**
  * Whether the chat may be left this moment, nothing being lost with it. Text is not: it is kept, also
  * text that is being sent and fails ({@link leaveKeeping}). Where files are, ask {@link mayLeave}.
@@ -166,52 +171,27 @@ function standing(room: RoomRef): string | null {
   return field?.value.trim() || null;
 }
 
-async function keep(room: RoomRef, text: string | null): Promise<void> {
-  try {
-    const kept = await loadDraft(room.accountId, room.roomId);
-    if (text !== null && !kept && isWritten(room)) {
-      await saveDraft(room.accountId, room.roomId, text);
-    }
-  } catch (raw: unknown) {
-    logFailure("messages.keepUnsent")(raw);
-  }
-}
-
-/** The text of chats that were left, while the core has not taken it yet. */
-const keeping = new Set<Promise<void>>();
-
-/** Settles once the core has taken all that is being kept now. */
-export async function untilKept(): Promise<void> {
-  await Promise.all(keeping);
-}
-
 /**
  * Run `leave`, which takes `room`'s composer away, and keep what stood there.
  *
- * The composer saves its text itself: shortly after a keystroke, and what was typed since when it goes.
- * That is not enough with two windows on one chat. They keep its draft in one row, so a message sent in
- * the main window takes away the text that was saved from here, and here it still stood: it is put back
- * when the row holds nothing. Other text in the row was written later, in the other window, and stays.
+ * It is kept already: each change of it went to Rust as it was made. But two windows keep the draft of one
+ * chat in one row, so a message sent in the main window takes away the text that was written here, and
+ * here it still stood. It is put back where the row holds nothing; other text in the row was written
+ * later, in the other window, and stays. Rust decides that as it writes, so there is nothing to wait for.
  *
  * A message still being sent is kept as well: it is a draft if it fails, and if it goes the composer
  * empties the row, also after its chat was left. That it failed is said, for nobody sees that composer any
  * more. A window that closes has waited already ({@link mayLeave}).
- *
- * The text is kept once the core has answered, so it has taken what the composer saved too. A window that
- * closes meanwhile waits for that ({@link untilKept}).
  */
-export async function leaveKeeping(
-  room: RoomRef,
-  leaving: Leaving,
-  leave: () => void,
-): Promise<void> {
+export function leaveKeeping(room: RoomRef, leaving: Leaving, leave: () => void): void {
   const text = standing(room);
   const { submitting } = composerStore.getState();
   leave();
-  const keeps = keep(room, text);
-  keeping.add(keeps);
-  await keeps.finally(() => keeping.delete(keeps));
-  if (leaving === "chat" && text !== null && submitting !== null && !(await submitting)) {
-    toast.error(MESSAGE_NOT_SENT);
+  if (text === null) return;
+  keepDraft(room.accountId, room.roomId, text).catch(logFailure("messages.keepUnsent"));
+  if (leaving === "chat") {
+    void submitting?.then((spent) => {
+      if (!spent) toast.error(MESSAGE_NOT_SENT);
+    });
   }
 }

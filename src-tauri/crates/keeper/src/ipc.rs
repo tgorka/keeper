@@ -2570,17 +2570,23 @@ pub fn set_honor_remote_deletions(
 /// body, so a stored row is always non-empty. Sync — a small keeper-local write, never
 /// a secret. Failures funnel
 /// through [`to_ipc_error`]; the frontend fires this fire-and-forget so a failure never
-/// blocks typing. The body is never logged.
+/// blocks typing. The body is never logged. With `where_none`, a draft that is kept
+/// already stays as it is (`registry::keep_draft`).
 #[tauri::command]
 pub fn set_draft(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
     body: String,
+    where_none: Option<bool>,
 ) -> Result<(), IpcError> {
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
-    keeper_core::registry::set_draft(&data_dir, &account_id, &room_id, &body, now_ms())
-        .map_err(to_ipc_error)
+    let write = if where_none == Some(true) {
+        keeper_core::registry::keep_draft
+    } else {
+        keeper_core::registry::set_draft
+    };
+    write(&data_dir, &account_id, &room_id, &body, now_ms()).map_err(to_ipc_error)
 }
 
 /// Read the composer draft for `(account_id, room_id)` (Story 7.1). Resolves with the
