@@ -203,9 +203,9 @@ fn a_window_that_cannot_be_built_is_an_error() {
     assert_eq!(error.reason, "window_failed");
 }
 
-/// The capability file scopes `core:default`, the opener's web links and the
-/// window's own closing, and nothing else, to the labels `journey_label`
-/// makes, on the desktop.
+/// The capability file scopes the opener's web links, and nothing else, to the labels
+/// `journey_label` makes, on the desktop: nothing of Tauri's core, whose commands take
+/// the label of any window.
 #[test]
 fn the_capability_glob_matches_journey_labels() {
     let capability: serde_json::Value =
@@ -218,19 +218,88 @@ fn the_capability_glob_matches_journey_labels() {
     assert!(label.starts_with(glob.trim_end_matches('*')));
     assert_eq!(
         capability["permissions"],
-        serde_json::json!([
-            "core:default",
-            "core:window:allow-destroy",
-            {
-                "identifier": "opener:allow-open-url",
-                "allow": [{"url": "http://*"}, {"url": "https://*"}, {"url": "mailto:*"}]
-            }
-        ])
+        serde_json::json!([{
+            "identifier": "opener:allow-open-url",
+            "allow": [{"url": "http://*"}, {"url": "https://*"}, {"url": "mailto:*"}]
+        }])
     );
     assert_eq!(
         capability["platforms"],
         serde_json::json!(["macOS", "windows", "linux"])
     );
+}
+
+/// A map window closes itself and holds its own close: neither command names a window, and
+/// no other window may ask, keeper's app window among them.
+#[test]
+fn a_map_window_speaks_for_itself_alone() {
+    let journey = journey_label(&keeper_link_api::node_link("tgdrive", "n-journal"));
+    assert!(itself(&journey).is_ok());
+    for label in [
+        "main",
+        "messages",
+        "quick-capture",
+        "journey-",
+        "journey-x",
+        "",
+    ] {
+        assert!(itself(label).is_err(), "{label}");
+    }
+    let source = include_str!("journey_window.rs");
+    for command in ["fn journey_hold_close(", "fn journey_close("] {
+        let body = &source[source.find(command).expect(command)..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        let asks = body.find("itself(webview.label())?;").expect("it asks");
+        let does = body.find("HOLDING.").or(body.find(".destroy()"));
+        assert!(asks < does.expect("it does something"), "{command}");
+        assert!(!body.contains("label: "), "{command} names no window");
+    }
+    // The system closes the window unless its own page holds that, and a page that loads
+    // again, or a window that is gone, holds nothing.
+    for line in [
+        "tauri::WindowEvent::CloseRequested { api, .. } if HOLDING.say_to(&label) => {",
+        "HOLDING.ends(window.label());",
+        "HOLDING.ends(&label);",
+    ] {
+        assert!(source.contains(line), "{line}");
+    }
+}
+
+/// Who listens hears of its own window alone, the last page of it, and until it is gone:
+/// a close held by one map window holds no other's.
+#[test]
+fn a_page_hears_of_its_own_window() {
+    let told = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let page = |name: &'static str, there: bool| -> Hears {
+        let told = std::sync::Arc::clone(&told);
+        Box::new(move || {
+            told.lock().expect("told").push(name);
+            there
+        })
+    };
+    let take = || std::mem::take(&mut *told.lock().expect("told"));
+    let pages = Listening::new();
+    assert!(!pages.say_to("journey-a"), "nobody holds it");
+    pages.listens("journey-a", page("a", true));
+    pages.listens("journey-b", page("b, before it loaded again", true));
+    pages.listens("journey-b", page("b", true));
+    assert!(pages.say_to("journey-a"));
+    assert_eq!(take(), ["a"]);
+    assert!(!pages.say_to("main"));
+    pages.say_to_all();
+    assert_eq!(take(), ["a", "b"]);
+
+    pages.ends("journey-a");
+    assert!(!pages.say_to("journey-a"), "the system closes it again");
+    pages.listens("journey-b", page("b, gone", false));
+    assert!(
+        !pages.say_to("journey-b"),
+        "a page that is gone holds nothing"
+    );
+    take();
+    pages.say_to_all();
+    pages.say_to_all();
+    assert_eq!(take(), ["b, gone"], "and is forgotten");
 }
 
 /// Security review H1, re-check M1: a journey window navigates only to its

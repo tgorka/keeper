@@ -9,7 +9,7 @@
  */
 import { emit } from "@tauri-apps/api/event";
 import type { PlacesChange } from "@/components/graph-journey/places/contract";
-import { JOURNEY_PLACES_CHANGED_EVENT, KEEPER_WINDOWS_CHANGED_EVENT } from "@/lib/ipc/client";
+import { KEEPER_WINDOWS_CHANGED_EVENT } from "@/lib/ipc/client";
 import type { DeviceFactsVm } from "@/lib/ipc/gen/DeviceFactsVm";
 import type { JourneyPlacesVm } from "@/lib/ipc/gen/JourneyPlacesVm";
 import type { KeeperWindowVm } from "@/lib/ipc/gen/KeeperWindowVm";
@@ -106,12 +106,18 @@ export function placesMockHandlers(): Record<
   string,
   (payload: Record<string, unknown>) => unknown
 > {
-  // Another tab changed what is kept: `storage` is said in every tab but the one that wrote.
+  /** Tells this page that what is kept changed, once it listens. */
+  let changed = () => {};
+  // Another tab changed it: `storage` is said in every tab but the one that wrote.
   window.addEventListener("storage", ({ key }) => {
-    if (key === KEPT_KEY) void emit(JOURNEY_PLACES_CHANGED_EVENT);
+    if (key === KEPT_KEY) changed();
   });
   return {
     journey_places_get: () => kept(),
+    journey_places_watch: ({ channel }) => {
+      changed = () => (channel as { onmessage?: (said: null) => void }).onmessage?.(null);
+      return null;
+    },
     journey_places_change: (payload) => {
       const change = payload.change as PlacesChange;
       const doc = kept();
@@ -122,7 +128,7 @@ export function placesMockHandlers(): Record<
       // The window's own guess of a change is Rust's rule, which is all a viewing aid needs.
       const next = applied(doc as Parameters<typeof applied>[0], change);
       localStorage.setItem(KEPT_KEY, JSON.stringify(next));
-      void emit(JOURNEY_PLACES_CHANGED_EVENT);
+      changed();
       return next;
     },
     // As long as Rust takes to see a processor work.

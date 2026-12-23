@@ -5,9 +5,9 @@
  * `voice-capability.test.ts`:
  *
  * - the **label prefix**, which `capabilities/journey.json` scopes its plugin grants to (a window
- *   whose label matches no capability renders and can invoke nothing): `core:default`,
- *   `opener:allow-open-url` scoped to http, https and mailto URLs, and `core:window:allow-destroy`,
- *   without which a page that listens for the close request can never be closed. That file does not scope keeper's own commands (there is no app manifest):
+ *   whose label matches no capability renders and can invoke nothing of Tauri's):
+ *   `opener:allow-open-url` scoped to http, https and mailto URLs, and nothing of the core
+ *   (`capabilities.test.ts` says why). That file does not scope keeper's own commands (there is no app manifest):
  *   `window_gate.rs` does, by label, and its Rust tests enumerate them;
  * - the **document**, which Vite must build as an entry and Rust must load;
  * - the **commands**, registered in `lib.rs` and invoked by `client.ts`.
@@ -50,12 +50,10 @@ const document = /pub\(crate\) const JOURNEY_DOCUMENT: &str = "([^"]+)";/.exec(
 )?.[1];
 
 describe("the detached journey window", () => {
-  it("is scoped by its label prefix to the invoke path, the opener and its own closing", () => {
+  it("is scoped by its label prefix to the opener's web links alone", () => {
     expect(prefix).toBe("journey-");
     expect(capability.windows).toEqual([`${prefix}*`]);
     expect(capability.permissions).toEqual([
-      "core:default",
-      "core:window:allow-destroy",
       {
         identifier: "opener:allow-open-url",
         allow: [{ url: "http://*" }, { url: "https://*" }, { url: "mailto:*" }],
@@ -105,7 +103,13 @@ describe("the detached journey window", () => {
   });
 
   it("has its commands registered and invoked under one spelling", () => {
-    for (const command of ["journey_open_window", "files_readonly_text"]) {
+    for (const command of [
+      "journey_open_window",
+      "journey_hold_close",
+      "journey_close",
+      "journey_places_watch",
+      "files_readonly_text",
+    ]) {
       expect(LIB_RS).toMatch(new RegExp(`::${command},`));
       expect(CLIENT_TS).toContain(`"${command}"`);
     }

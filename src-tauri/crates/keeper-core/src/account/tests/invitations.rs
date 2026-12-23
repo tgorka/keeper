@@ -77,7 +77,7 @@ async fn a_late_sync(server: &Homeserver, client: &Client) {
     tokio::time::sleep(Duration::from_millis(300)).await;
     server.queue_sync(invited(2));
     sync_once(client).await;
-    server.stop("/members", false);
+    server.stall("/members", false);
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
@@ -89,7 +89,7 @@ async fn an_answer_to_an_invitation_goes_though_a_late_sync_forgets_the_join() {
     server.name_everybody();
     let (person, client) = Person::with_rooms(&server, ACCOUNT, invited(1)).await;
     let view = person.open(ACCOUNT, ROOM, Shows::Room).await;
-    server.stop("/members", true);
+    server.stall("/members", true);
     let first = say(&person, &view, "I am coming");
     let second = async {
         server.until_asked("/join", 1).await;

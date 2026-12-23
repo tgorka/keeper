@@ -47,8 +47,6 @@ const READING: Duration = Duration::from_secs(20);
 pub struct Asked {
     pub synapse: PathBuf,
     pub port: u16,
-    /// Every known fault ends the run.
-    pub strict: bool,
     /// Answer invitations this many times and do nothing else.
     pub answers: u32,
 }
@@ -112,7 +110,7 @@ fn sentence<T>(refused: &Result<T, RoomActError>) -> String {
 
 impl<'a> Run<'a> {
     fn begin(world: &'a World, asked: &Asked) -> Self {
-        let mut report = Report::new(world, asked.strict);
+        let mut report = Report::new(world);
         report.step("a server of the run's own, and three people on it");
         let begun = Instant::now();
         let server = Homeserver::start(world, &asked.synapse, asked.port);
@@ -677,16 +675,11 @@ impl<'a> Run<'a> {
             let lines = view.lines();
             let stays = lines.iter().any(|line| line.ends_with(": deleted"));
             let what = format!("{who} draws it as deleted, in its place");
-            if who.ends_with("room") {
-                self.report.holds(&what, stays, lines);
-                continue;
-            }
             let events = json!({
                 "root": root, "deleted": slipped, "deletion": raw["event_id"],
                 "redacts": raw["content"]["redacts"], "drawn": lines,
             });
-            let fixed_by = "companion/people-held";
-            self.report.should_hold(&what, fixed_by, stays, events);
+            self.report.holds(&what, stays, events);
         }
         let after = self.whisper("half past six it is");
         self.ana.say(&ana_thread, &after);
@@ -1174,23 +1167,19 @@ impl<'a> Run<'a> {
             asked.is_empty(),
             asked,
         );
-        let fixed_by = "companion/people-known";
         let both = [portal, quiet];
-        self.report.should_hold(
-            "keeper reads by itself who is in both channels, also the one of no note",
-            fixed_by,
+        self.report.holds(
+            "keeper read by itself who is in both channels, also the one of no note",
             both.iter()
                 .all(|room| lists.iter().any(|read| read == room)),
             json!({ "channels": both, "read": lists }),
         );
-        self.report.should_hold(
-            "Dee is met in the channel, though nobody opened that",
-            fixed_by,
+        self.report.holds(
+            "and Dee is met in the channel, though nobody opened that",
             names(&found[1]) == in_channel,
             json!({
                 "handle": handles[1], "answer": found[1], "room": portal,
                 "m.room.name": CHANNEL, "joined": [id_of(BOT), id_of(STAND_IN), ana],
-                "why": "Synapse's sliding sync names the people of a room without a name only",
             }),
         );
         let address = address_of(portal);
@@ -1718,7 +1707,6 @@ impl<'a> Run<'a> {
         );
         // The archive of what was said stays by the person's choice (FR-6); what was
         // never said is not in it.
-        let known = "companion/people-known";
         let names: Vec<String> = [GROUP, RENAMED, TOPIC, CHANNEL, QUIET]
             .map(str::to_owned)
             .to_vec();
@@ -1736,28 +1724,22 @@ impl<'a> Run<'a> {
             rows,
         );
         let rows = rows_holding(&self.ana.data, &[account.clone(), room.clone()]);
-        self.report.should_hold(
+        self.report.holds(
             "no row outside the archive is about the account or a room of it",
-            known,
             rows.is_empty(),
             rows,
         );
         let staged = left.iter().filter(|path| path.starts_with("outbox-files"));
         let staged: Vec<&String> = staged.collect();
-        self.report.should_hold(
-            "no file of a held send is left",
-            known,
-            staged.is_empty(),
-            staged,
-        );
-        let mut words = found_in(&self.ana.data, &unsent);
+        self.report
+            .holds("no file of a held send is left", staged.is_empty(), staged);
+        let words = found_in(&self.ana.data, &unsent);
         let kept = archive(&words);
         self.report.holds(
             "the archive never had what was not sent",
             kept.is_empty(),
             kept,
         );
-        words.retain(|line| !line.contains("/outbox-files/"));
         self.report.holds(
             "and no database has it, not even as bytes it forgot",
             words.is_empty(),
@@ -1777,10 +1759,6 @@ impl<'a> Run<'a> {
         let purge = self.ana.manager().delete_account_archive(&account);
         self.ana.wait(purge).expect("the archive deleted");
         let left = found_in(&self.ana.data, &self.whispered);
-        let left: Vec<&String> = left
-            .iter()
-            .filter(|line| !line.contains("/outbox-files/"))
-            .collect();
         self.report.holds(
             "the archive deleted, no word of any message is in any file",
             left.is_empty(),

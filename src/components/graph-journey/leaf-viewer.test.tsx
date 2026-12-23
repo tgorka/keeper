@@ -20,6 +20,7 @@ import {
   filesReadonlyGet,
   filesReadonlyText,
   filesRename,
+  journeyHoldClose,
   settingsPublication,
   settingsPublish,
 } from "@/lib/ipc/client";
@@ -49,10 +50,8 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   filesRename: vi.fn(),
   settingsPublication: vi.fn(async () => null),
   settingsPublish: vi.fn(async () => null),
+  journeyHoldClose: vi.fn(async () => {}),
 }));
-
-const { onCloseRequested } = vi.hoisted(() => ({ onCloseRequested: vi.fn() }));
-vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ onCloseRequested }) }));
 
 const views: ViewNode[] = [];
 
@@ -341,13 +340,38 @@ describe("which viewer (E02-REQ-33)", () => {
   });
 
   it("leaves the closing of its own window to the system while nothing is unsaved", async () => {
-    // With a close listener Tauri closes nothing itself: a clean window must not register one.
+    // A close that is held is the page's to finish: a clean window must not hold its own.
     vi.stubGlobal("__TAURI_INTERNALS__", {});
-    onCloseRequested.mockClear();
+    vi.mocked(journeyHoldClose).mockClear();
     open("f-2026-0", { standalone: true });
     await screen.findByRole("tab", { name: "Source" });
     await act(async () => {});
-    expect(onCloseRequested).not.toHaveBeenCalled();
+    expect(journeyHoldClose).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it("holds the closing of its own window while a change is unsaved, and closes on Discard", async () => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    vi.mocked(journeyHoldClose).mockClear();
+    const onClose = vi.fn();
+    const { unmount } = open("f-2026-3", { onClose, standalone: true });
+    await waitFor(() => expect(document.querySelector(".cm-content")).not.toBeNull());
+    act(() => {
+      const view = EditorView.findFromDOM(document.querySelector(".cm-content") as HTMLElement);
+      view?.dispatch({ changes: { from: 0, insert: "# unsaved\n" } });
+    });
+    await waitFor(() => expect(journeyHoldClose).toHaveBeenCalledTimes(1));
+    // The person closes the window: the page asks, and the window is still there.
+    const asked = vi.mocked(journeyHoldClose).mock.lastCall?.[0];
+    act(() => asked?.());
+    fireEvent.click(await screen.findByRole("button", { name: "Keep editing" }));
+    expect(onClose).not.toHaveBeenCalled();
+    act(() => asked?.());
+    fireEvent.click(await screen.findByRole("button", { name: "Discard" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    // Nothing is held for a page that has nothing to lose, or is gone.
+    unmount();
+    expect(vi.mocked(journeyHoldClose).mock.lastCall).toEqual([null]);
     vi.unstubAllGlobals();
   });
 

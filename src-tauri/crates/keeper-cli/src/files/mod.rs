@@ -452,6 +452,27 @@ fn left_answer() -> Value {
     failure("left", keeper_files_api::local::LEFT_SENTENCE)
 }
 
+/// `source`'s files under `state`, with their transfer, for what `serve` has
+/// fetched by itself; `None` when the server cannot be reached now. It
+/// subscribes nothing. Blocking.
+pub(crate) fn to_fetch(
+    state: &Path,
+    server: &str,
+    source: &Source,
+    token: &str,
+) -> Result<Option<Files>, String> {
+    let dir = state.join(format!("{}.files", source.database));
+    let said = |answer: Value| answer["error"].as_str().unwrap_or_default().to_owned();
+    let plans = dir.join("plans");
+    let Some(transfer) = transfer(server, &source.database, token, plans, None).map_err(said)?
+    else {
+        return Ok(None);
+    };
+    files_over(server, source, Some(&transfer), &Layout::under(&dir), None)
+        .map(Some)
+        .map_err(said)
+}
+
 /// Delete the SQLite database at `path`, of a domain that was left or a device
 /// that was removed: its log first, which left alone would be played back into
 /// the next one.

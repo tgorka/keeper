@@ -28,7 +28,7 @@ use ts_rs::TS;
 use super::bridged::{bridged, bridged_among, mark_made, stand_in, Bridge, Bridged, Told};
 use super::AccountManager;
 use crate::bridge;
-use crate::bridges::{self, data};
+use crate::bridges;
 use crate::error::{CoreError, TimelineError};
 
 /// How many people one answer carries.
@@ -161,38 +161,21 @@ fn handle_of(user: &UserId) -> String {
 }
 
 /// The network whose bridge made `user` up: the one rule of their names
-/// ([`stand_in`]) **and** that bridge there, by a room it says it made or by a bot
-/// of its in one of the person's rooms. A name alone is somebody's name.
+/// ([`stand_in`]) **and** that very bridge there, by one of the person's rooms that is
+/// known to be its. A name alone is somebody's name, and so is a bot's.
 async fn stand_in_of(client: &Client, user: &UserId) -> Option<&'static str> {
     let me = client.user_id()?;
     let made_up = stand_in(user, me)?;
-    let prefix = if made_up.self_hosted {
-        data::SELF_HOSTED_BOT_PREFIX
-    } else {
-        ""
-    };
-    let bots: Vec<OwnedUserId> = data::known_bots()
-        .ok()?
-        .bots
-        .iter()
-        .filter(|known| known.network_id == made_up.network)
-        .flat_map(|known| &known.localparts)
-        .filter_map(|bot| UserId::parse(format!("@{prefix}{bot}:{}", me.server_name())).ok())
-        .collect();
     let told = Told::load(client).await;
     for room in client.joined_rooms() {
-        if let Bridged::By(bridge) = bridged_among(&room, me, &told).await {
-            if bridge.network == made_up.network && bridge.own == Some(made_up.self_hosted) {
-                return Some(made_up.network);
-            }
-        }
-        let targets = room.direct_targets();
-        for bot in &bots {
-            if targets.iter().any(|with| with.as_user_id() == Some(bot))
-                || matches!(room.get_member_no_sync(bot).await, Ok(Some(_)))
-            {
-                return Some(made_up.network);
-            }
+        let whose = bridged_among(&room, me, &told).await;
+        let Bridged::By(bridge) = &whose else {
+            continue;
+        };
+        let there = bridge.network == made_up.network
+            && (bridge.own.as_ref()).is_some_and(|own| own.self_hosted == made_up.self_hosted);
+        if there && (made_up.id.is_some() || whose.is_own_bot(user)) {
+            return Some(made_up.network);
         }
     }
     None
@@ -775,13 +758,13 @@ mod tests {
         let refused = make(&person, "Trip", &["@slackgo_t1-u2:h"]).await;
         assert!(refused.expect_err("refused").contains("the Slack bridge"));
 
-        // The bridge's bot in a room says it too, where no bridge's state came.
+        // Somebody called as a bridge's bot is, in a room no bridge made, is no
+        // bridge: whoever is called as its stand-ins are is somebody, and so is he.
         let member_only = vec![named("@discordbot:h", "Bridge", "join", 6)];
         let (_other, elsewhere, _client) = with_room(member_only).await;
-        for name in ["@discord_42:h", "@discordgo_42:h"] {
-            let refused = make(&elsewhere, "Trip", &[name]).await;
-            assert!(refused.expect_err(name).contains("the Discord bridge"));
-        }
+        let people = ["@discord_42:h", "@discordgo_42:h", "@discordbot:h"];
+        let made = make(&elsewhere, "Trip", &people).await.expect("made");
+        assert_eq!(made.refused, []);
 
         // A name alone is somebody's: that bridge is not on their server, and
         // no Discord bridge is on this one.
@@ -1046,8 +1029,16 @@ mod tests {
     /// wrong address before it asks, and says the server's reason.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_invitation_is_checked_and_its_refusal_said() {
-        let bot = named("@slackbot:h", "Bridge", "join", 6);
-        let (server, person, _client) = with_room(vec![bot]).await;
+        let (server, person, client) = with_room(Vec::new()).await;
+        // The bridge is known by a room of its, not by the one somebody is invited to.
+        let mut portal = room_state(BEN);
+        portal.push(bridge_state("slack", "Slack", 6));
+        bring(
+            &server,
+            &client,
+            sync(2, "!portal:h", portal, Vec::new(), false),
+        )
+        .await;
         let invite = |address: &'static str| person.manager.room_invite(ACCOUNT, ROOM, address);
         for (address, says) in [
             ("cy", "“cy” is not a Matrix id like @name:server."),

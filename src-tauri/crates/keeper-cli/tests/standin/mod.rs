@@ -60,6 +60,16 @@ pub struct Shared {
     pub discovery_requests: usize,
     pub operations: Vec<Value>,
     pub replies: std::collections::VecDeque<Value>,
+    /// The domains whose files are kept, by name ([`StandInServer::keep_files`]).
+    files: BTreeMap<String, KeptFiles>,
+}
+
+/// Where a domain's grants are asked for, with what, and where its store is.
+#[derive(Clone)]
+struct KeptFiles {
+    grants: String,
+    token: String,
+    store: String,
 }
 
 pub struct StandInServer {
@@ -82,6 +92,7 @@ impl StandInServer {
             discovery_requests: 0,
             operations: Vec::new(),
             replies: Default::default(),
+            files: BTreeMap::new(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -154,6 +165,18 @@ impl StandInServer {
         domain
             .live_commits
             .push((seq, "actors", encode_actor_change(db, actor_id, seq)));
+    }
+
+    /// From now on `db`'s files are `kept`'s: its store is announced, and its
+    /// download grants are answered as `kept` answers them.
+    pub fn keep_files(&self, db: &str, kept: &keeper_testkit::store::StandIn) {
+        let files = KeptFiles {
+            grants: kept.server_url(),
+            token: kept.token().to_owned(),
+            store: kept.store_origin(),
+        };
+        let mut guard = self.shared.lock().unwrap();
+        guard.files.insert(db.to_owned(), files);
     }
 
     /// The server writes `db`'s `config_values` row of `key`.
@@ -348,6 +371,21 @@ fn write_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &[
     let _ = stream.flush();
 }
 
+/// Answers `body`, posted to `path`, as the server of `files` does.
+fn forward(stream: &mut TcpStream, files: &KeptFiles, path: &str, body: &[u8]) {
+    let host = files.grants.trim_start_matches("http://");
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        files.token,
+        body.len()
+    );
+    let mut server = TcpStream::connect(host).expect("the files' server");
+    server.write_all(head.as_bytes()).expect("asked");
+    server.write_all(body).expect("asked");
+    let _ = std::io::copy(&mut server, stream);
+    let _ = stream.flush();
+}
+
 fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -412,12 +450,16 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>) {
                 .domains
                 .iter()
                 .map(|(name, spec)| {
-                    json!({
+                    let mut entry = json!({
                         "name": name,
                         "mount": format!("/{name}"),
                         "kind": spec.kind,
                         "display_name": name,
-                    })
+                    });
+                    if let Some(files) = guard.files.get(name) {
+                        entry["store"] = json!(files.store);
+                    }
+                    entry
                 })
                 .collect();
             serde_json::to_vec(&json!({
@@ -432,6 +474,13 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>) {
     }
 
     if method == "POST" {
+        let db = path.strip_prefix('/');
+        let db = db.and_then(|path| path.strip_suffix("/files/download-grant"));
+        let files = db.and_then(|db| shared.lock().unwrap().files.get(db).cloned());
+        if let Some(files) = files {
+            forward(&mut stream, &files, path, body);
+            return;
+        }
         if path == "/mine/operations" {
             let mut guard = shared.lock().unwrap();
             guard.operations.push(serde_json::from_slice(body).unwrap());

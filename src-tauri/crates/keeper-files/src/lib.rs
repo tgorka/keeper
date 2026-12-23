@@ -63,6 +63,7 @@ pub mod module;
 pub mod organise;
 mod put;
 pub mod queue;
+pub mod quiet;
 pub mod readers;
 pub mod readonly;
 pub mod review;

@@ -149,10 +149,6 @@ pub struct Report {
     log: std::fs::File,
     at: PathBuf,
     steps: Vec<Step>,
-    /// What is known not to hold yet, and did not.
-    faults: Vec<String>,
-    /// Whether a known fault ends the run like any other.
-    strict: bool,
 }
 
 struct Step {
@@ -167,14 +163,12 @@ fn ms(took: Duration) -> u64 {
 }
 
 impl Report {
-    pub fn new(world: &World, strict: bool) -> Self {
+    pub fn new(world: &World) -> Self {
         let log = world.logs.join("messages-e2e.log");
         Self {
             log: std::fs::File::create(log).expect("the log"),
             at: world.logs.join("report.json"),
             steps: Vec::new(),
-            faults: Vec::new(),
-            strict,
         }
     }
 
@@ -232,24 +226,6 @@ impl Report {
         self.holds(what, true, ());
     }
 
-    /// `what` should hold and is known not to, until `until` is done: the run goes on
-    /// and says so, with what was `seen`, here and at its end. A strict run ends here.
-    #[track_caller]
-    pub fn should_hold(&mut self, what: &str, until: &str, held: bool, seen: impl std::fmt::Debug) {
-        if held {
-            self.say(&format!("  ok  {what} (known not to: that can go)"));
-            return;
-        }
-        assert!(
-            !self.strict,
-            "WRONG, until {until}: {what}\n  seen: {seen:#?}"
-        );
-        self.say(&format!(
-            "  !!  KNOWN FAULT, until {until}: not so: {what}\n{seen:#?}"
-        ));
-        self.faults.push(format!("{what} (until {until})"));
-    }
-
     /// `what` took this long.
     pub fn took(&mut self, what: &str, took: Duration) {
         self.say(&format!("  ..  {what}: {} ms", took.as_millis()));
@@ -262,9 +238,6 @@ impl Report {
     pub fn end(&mut self) {
         self.over();
         self.say("\n== all steps passed");
-        for fault in self.faults.clone() {
-            self.say(&format!("  but a known fault: {fault}"));
-        }
         let steps: Vec<Value> = self
             .steps
             .iter()
@@ -290,9 +263,7 @@ impl Report {
         for line in lines {
             self.say(&line);
         }
-        let text =
-            serde_json::to_string_pretty(&json!({ "steps": steps, "known_faults": self.faults }))
-                .expect("json");
+        let text = serde_json::to_string_pretty(&json!({ "steps": steps })).expect("json");
         std::fs::write(&self.at, text).expect("the report");
     }
 }

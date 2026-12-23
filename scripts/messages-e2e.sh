@@ -5,10 +5,9 @@
 # keeperd and keeper-cli where a program drafts a message.
 #
 #   scripts/messages-e2e.sh --synapse /path/to/matrix-synapse [--port 8448]
-#                           [--strict] [--answers 100]
+#                           [--answers 100]
 #
-# --strict ends the run at a known fault too: what keeper should do, and does not
-# do yet, is otherwise said and passed over. --answers only answers invitations,
+# The first thing that is not so ends the run. --answers only answers invitations,
 # that many times: a sync that crosses the join shows itself once in a while.
 #
 # --synapse names the folder that holds bin/synapse_homeserver, as the package
@@ -35,7 +34,6 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --synapse) synapse="${2:-}"; shift 2 ;;
     --port) port="${2:-}"; shift 2 ;;
-    --strict) more+=(--strict); shift ;;
     --answers) more+=(--answers "${2:-}"); shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac

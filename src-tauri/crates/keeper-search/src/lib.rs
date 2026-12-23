@@ -8,8 +8,8 @@
 //! handed in by the composition. It ranks for `graph.search` through
 //! [`keeper_graph_api::SearchIndex`]. Nothing here opens a network
 //! connection. A composition may fetch what [`Texts`] lacks, by its own means
-//! and of the files it chooses, and tells of it as of any file that came
-//! ([`News`]).
+//! and of the files it chooses, one at a time and out of the way ([`fetch`]),
+//! and tells of it as of any file that came ([`News`]).
 //!
 //! ```text
 //! let indexes = Arc::new(Indexes::open(domains)); // reads the files, on a blocking thread
@@ -25,6 +25,7 @@ mod cut;
 mod drive;
 mod encoder;
 mod excerpt;
+pub mod fetch;
 mod fold;
 mod follow;
 mod html;

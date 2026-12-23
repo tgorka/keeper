@@ -14,7 +14,8 @@
  * is restored from `keeper.db` (unless entering edit mode, whose prefill wins), and
  * each keystroke schedules a ~200 ms debounced, fire-and-forget `saveDraft`
  * (trimmed-empty → `clearDraft`) plus a `draftsStore` marker update — never a
- * synchronous IPC write on the keystroke path. The pending save is flushed on unmount
+ * synchronous IPC write on the keystroke path. The messages window writes each change as it
+ * is made (`draft-writes.ts`). The pending save is flushed on unmount
  * (room switch), and the row + marker are cleared on a successful reply/text send. An
  * edit-send instead re-queues the restored pre-edit draft, so the stored row keeps
  * tracking the composer even when the edit cancelled a still-debounced keystroke.
@@ -39,6 +40,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -68,6 +70,14 @@ import { BAR_CLASS, useBarFold } from "@/hooks/use-bar-fold";
 import { useInlineSlash } from "@/hooks/use-inline-slash";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { useSlashMenu } from "@/hooks/use-slash-menu";
+import {
+  clearDraft,
+  DraftsAtOnce,
+  keepDraft,
+  loadDraft,
+  saveDraft,
+  writesWhenAsked,
+} from "@/lib/draft-writes";
 import { logFailure, sayFailure } from "@/lib/failure";
 import { formatFileSize } from "@/lib/file-size";
 import {
@@ -76,13 +86,10 @@ import {
   type ChatInlinePreviewVm,
   chatCommandPreview,
   chatInlinePreview,
-  clearDraft,
   clearDraftMirror,
   type IpcError,
-  loadDraft,
   loadRemoteDraft,
   mirrorDraft,
-  saveDraft,
 } from "@/lib/ipc/client";
 import { asShownPhoto } from "@/lib/shown-photo";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
@@ -92,7 +99,7 @@ import {
   useConversationComposer,
   useConversationStores,
 } from "@/lib/stores/conversation-stores";
-import { draftsStore, useRemoteDraft, writesDraft } from "@/lib/stores/drafts";
+import { draftsStore, useRemoteDraft } from "@/lib/stores/drafts";
 import { useIncognito } from "@/lib/stores/incognito";
 import { outboxStore } from "@/lib/stores/outbox";
 import { syncErrorMessage } from "@/lib/stores/sync";
@@ -514,13 +521,10 @@ export function Composer({
   const draftWrites = useRef(new Map<string, number>());
   // Two windows may show this chat, and both keep their text in its one kept draft
   // (D-53). What was written here last and neither sent nor emptied; and the kept
-  // draft as this composer read or saved it, and as it is saving it: one that reads
-  // otherwise is the other window's.
+  // draft as this composer read or saved it last, then each it is saving since: one
+  // that reads otherwise is the other window's.
   const written = useRef<{ text: string; atMs: number } | null>(null);
-  const ownDraft = useRef<{ kept: string | null; saving: string | null }>({
-    kept: null,
-    saving: null,
-  });
+  const ownDrafts = useRef<{ text: string }[]>([]);
   // Cross-device mirror (Story 7.2, AD-15) runs on its own looser debounce, off the
   // keystroke path. `pendingMirror` holds the body a debounced mirror will write;
   // `null` means nothing is queued. Best-effort — never blocks or fails local persistence.
@@ -586,17 +590,15 @@ export function Composer({
 
   /** Delete this composer's kept draft, and leave there what another window wrote (D-53). */
   const clearOwnDraft = useCallback(async (a: string, r: string) => {
-    const latest = () => draftWrites.current.get(`${a}\u0000${r}`);
-    const asked = latest();
-    const row = await loadDraft(a, r).catch(logFailure("composer.loadDraft"));
-    // Written on meanwhile, and saved: it is this composer's again.
-    if (latest() !== asked) return;
-    const { kept, saving } = ownDraft.current;
-    if (row && !isKeptAs(row, kept) && !isKeptAs(row, saving)) {
-      draftsStore.getState().mark(a, r, true);
-      return;
-    }
-    await clearDraft(a, r);
+    const own = [...ownDrafts.current];
+    const stays = await clearDraft(
+      a,
+      r,
+      own.map(({ text }) => text),
+    );
+    // The same words there later are another's.
+    ownDrafts.current = ownDrafts.current.filter((one) => !own.includes(one));
+    if (stays) draftsStore.getState().mark(a, r, true);
   }, []);
 
   /** Persist the queued draft now (trimmed-empty deletes the row). Fire-and-forget. */
@@ -637,16 +639,26 @@ export function Composer({
       }
     };
     if (trimmed.length > 0) {
-      ownDraft.current.saving = trimmed;
-      void saveDraft(a, r, trimmed).then(() => {
-        ownDraft.current.kept = trimmed;
-        landed();
-      }, failed("composer.saveDraft"));
+      const own = { text: trimmed };
+      ownDrafts.current.push(own);
+      void saveDraft(a, r, trimmed).then(
+        () => {
+          // What was kept before it is not any more.
+          ownDrafts.current.splice(0, ownDrafts.current.indexOf(own));
+          landed();
+        },
+        (raw: unknown) => {
+          ownDrafts.current = ownDrafts.current.filter((one) => one !== own);
+          failed("composer.saveDraft")(raw);
+        },
+      );
     } else {
-      writesDraft(clearOwnDraft(a, r).then(landed, failed("composer.clearDraft")));
+      void clearOwnDraft(a, r).then(landed, failed("composer.clearDraft"));
     }
     draftsStore.getState().mark(a, r, trimmed.length > 0);
   }, [clearOwnDraft]);
+
+  useEffect(() => writesWhenAsked(flushDraft), [flushDraft]);
 
   /**
    * Delete the persisted draft + its marker after a successful send / composer clear
@@ -667,7 +679,7 @@ export function Composer({
     const key = `${a}\u0000${r}`;
     draftWrites.current.set(key, (draftWrites.current.get(key) ?? 0) + 1);
     written.current = null;
-    writesDraft(clearOwnDraft(a, r).catch(logFailure("composer.clearDraft")));
+    void clearOwnDraft(a, r).catch(logFailure("composer.clearDraft"));
     draftsStore.getState().mark(a, r, false);
     // Nothing is left to save, so nothing is left unsaved.
     setUnsavedDraft(null);
@@ -676,9 +688,13 @@ export function Composer({
     clearMirror();
   }, [clearMirror, clearOwnDraft]);
 
-  /** Queue `body` for a ~200 ms debounced persist, updating the marker immediately. */
+  const atOnce = useContext(DraftsAtOnce);
+  /**
+   * Queue `body` for a ~200 ms debounced persist, updating the marker immediately. In a window whose
+   * drafts go at once nothing is queued, unless Rust has it already (`kept`).
+   */
   const scheduleDraftSave = useCallback(
-    (body: string) => {
+    (body: string, kept = false) => {
       if (!matrixDrafts.current) return;
       pendingDraft.current = body;
       const text = body.trim();
@@ -689,12 +705,13 @@ export function Composer({
       if (draftSaveTimer.current !== null) {
         clearTimeout(draftSaveTimer.current);
       }
-      draftSaveTimer.current = setTimeout(flushDraft, DRAFT_SAVE_DEBOUNCE_MS);
+      if (atOnce && !kept) flushDraft();
+      else draftSaveTimer.current = setTimeout(flushDraft, DRAFT_SAVE_DEBOUNCE_MS);
       // Also mirror cross-device (Story 7.2) on a looser, separate debounce off the
       // keystroke path — best-effort, never blocks typing or local persistence.
       scheduleMirror(body);
     },
-    [flushDraft, scheduleMirror],
+    [atOnce, flushDraft, scheduleMirror],
   );
 
   const attachments = useConversationAttachments((s) => s.pending);
@@ -796,17 +813,18 @@ export function Composer({
       return;
     }
     restoreConsumed.current = true;
-    const own = [body, ownDraft.current.kept, ownDraft.current.saving];
+    const own = [body, ...ownDrafts.current.map(({ text }) => text)];
     const isOwn = (kept: string) => own.some((text) => isKeptAs(kept, text));
-    const put = (text: string) => {
-      ownDraft.current.kept = text;
+    const put = (text: string, kept: boolean) => {
+      ownDrafts.current.push({ text });
       setDraft(text);
       setError(null);
-      scheduleDraftSave(text);
+      scheduleDraftSave(text, kept);
     };
     const written = draftRef.current;
     const text = givenBack(body, written);
-    put(text);
+    // Read first, below: written now, it would replace what is read.
+    put(text, true);
     if (!matrixDrafts.current) return;
     // Rust put it before what was kept for the chat (`cancel_held_send`). Written in another
     // window, or before this one showed the chat, that stays as well.
@@ -815,7 +833,7 @@ export function Composer({
       const rest = row.startsWith(`${body}\n\n`) ? row.slice(body.length + 2) : row;
       if (isOwn(rest)) return;
       const now = draftRef.current;
-      put(givenBack(now === written ? text : now, rest));
+      put(givenBack(now === written ? text : now, rest), false);
     }, logFailure("composer.loadDraft"));
   }, [restoreNonce, scheduleDraftSave, composer]);
 
@@ -853,7 +871,7 @@ export function Composer({
         // Restore the local draft (7.1). If a differing remote exists, offer it — local
         // wins, remote is only surfaced for one-tap adoption.
         setDraft(localBody);
-        ownDraft.current.kept = localBody;
+        ownDrafts.current.push({ text: localBody });
         if (remoteBody !== null && remoteBody !== localBody) {
           setRemoteOffer(remoteBody);
         }
@@ -933,20 +951,18 @@ export function Composer({
       flushDraft();
       flushMirror();
       // A message sent from another window deleted the draft both keep, and what was written
-      // here went with it (D-53): it is kept again. So is a message that is on its way from here,
-      // for nobody knows yet whether it goes: once it went, `clearPersistedDraft` deletes it.
+      // here went with it (D-53): it is kept again where none is. So is a message that is on its
+      // way from here, for nobody knows yet whether it goes: once it went, `clearPersistedDraft`
+      // deletes it.
       const text = written.current?.text;
       if (text === undefined) return;
       const [a, r] = [accountIdRef.current, roomIdRef.current];
-      const kept = loadDraft(a, r)
-        .then(async (row) => {
-          if (row) return;
-          ownDraft.current.saving = text;
-          await saveDraft(a, r, text);
-          draftsStore.getState().mark(a, r, true);
-        })
-        .catch(logFailure("composer.keepWritten"));
-      writesDraft(kept);
+      ownDrafts.current.push({ text });
+      draftsStore.getState().mark(a, r, true);
+      keepDraft(a, r, text).catch((raw: unknown) => {
+        logFailure("composer.keepWritten")(raw);
+        draftsStore.getState().mark(a, r, false);
+      });
     },
     [flushDraft, flushMirror],
   );

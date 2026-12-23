@@ -67,6 +67,13 @@ impl Seen {
         self.uncounted.changed(items, items.get(at)?, new)
     }
 
+    /// Whether `item` is a message of a thread that the room knows to be deleted.
+    pub(super) fn is_deleted(&self, item: &TimelineItem) -> bool {
+        let event = item.as_event().and_then(|event| event.event_id());
+        let deletions = self.deletions.as_ref();
+        deletions.is_some_and(|deletions| event.is_some_and(|event| deletions.gone.contains(event)))
+    }
+
     pub(super) fn correct(&self, item: &TimelineItem, vm: TimelineItemVm) -> TimelineItemVm {
         let vm = self.uncounted.correct(item, vm);
         match &self.deletions {
@@ -76,13 +83,17 @@ impl Seen {
     }
 }
 
-/// An op that draws anew each of `items` that shows one of `events`.
-pub(super) fn drawn_anew(
-    items: &Vector<Arc<TimelineItem>>,
+/// An op that draws anew each of `items` that shows one of `events`. Without any, as
+/// after nearly every change of a timeline, nothing is looked through.
+pub(super) fn drawn_anew<'i>(
+    items: impl IntoIterator<Item = &'i Arc<TimelineItem>>,
     events: &[OwnedEventId],
     draw: impl Fn(&Arc<TimelineItem>) -> TimelineItemVm,
 ) -> Vec<TimelineOp> {
-    let touched = items.iter().enumerate().filter(|(_, item)| {
+    if events.is_empty() {
+        return Vec::new();
+    }
+    let touched = items.into_iter().enumerate().filter(|(_, item)| {
         let event = item.as_event().and_then(|event| event.event_id());
         event.is_some_and(|event| events.iter().any(|one| one == event))
     });
@@ -172,6 +183,12 @@ impl Deletions {
                 sender_display_name,
                 timestamp,
                 ..
+            }
+            | TimelineItemVm::Utd {
+                key,
+                sender,
+                sender_display_name,
+                timestamp,
             } => TimelineItemVm::Redacted {
                 key,
                 sender,
@@ -199,6 +216,18 @@ fn deletes(diff: &VectorDiff<matrix_sdk::deserialized_responses::TimelineEvent>)
                 )
         })
     })
+}
+
+/// The one item of `items` that `diff` takes out.
+pub(super) fn taken_out<'i>(
+    diff: &VectorDiff<Arc<TimelineItem>>,
+    items: &'i Vector<Arc<TimelineItem>>,
+) -> Option<&'i Arc<TimelineItem>> {
+    match diff {
+        VectorDiff::Remove { index } => items.get(*index),
+        VectorDiff::PopBack => items.last(),
+        _ => None,
+    }
 }
 
 /// What `diff` brings.
@@ -328,5 +357,21 @@ impl Uncounted {
             *thread = None;
         }
         vm
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A change that deletes nothing, which is nearly every one, does not look through
+    /// the loaded history.
+    #[test]
+    fn nothing_to_draw_anew_looks_at_no_item() {
+        let history = std::iter::from_fn(|| -> Option<&'static Arc<TimelineItem>> {
+            panic!("the history was looked through")
+        });
+        let ops = drawn_anew(history, &[], |_| unreachable!("nothing is drawn"));
+        assert!(ops.is_empty());
     }
 }

@@ -96,6 +96,11 @@ const givenUp = (mine: AbortSignal) =>
     mine.addEventListener("abort", () => resolve("given up"), { once: true });
   });
 
+/** Whether closing has something to wait for: a message being sent, or the person's word. */
+export function holdsTheWindow(): boolean {
+  return drawn && (composerStore.getState().submitting !== null || hasUnsentFiles() || waitsHere());
+}
+
 /**
  * Whether the chat may be left this moment, nothing being lost with it. Text is not: it is kept, also
  * text that is being sent and fails ({@link leaveChat}). Where files are, ask {@link mayLeave}.

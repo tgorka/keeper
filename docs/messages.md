@@ -68,10 +68,11 @@ window's code invokes nor an unbuilt part's fixture names under `window`.
 A room keeps the person's unsent text in one row, whichever window it was written in: one text a room, the last one
 written. The composer (`src/components/chat/composer.tsx`) minds what a second window does to it:
 
-- **When it goes** and what was written in it was not sent, it saves that again if the row is empty: a message sent from
-  the other window took the row away.
+- **When it goes** and what was written in it was not sent, it puts that back if the row is empty: a message sent from
+  the other window took the row away (`keep_draft`).
 - **When it sends or is emptied** it takes away only its own text. A row that reads otherwise than it was read or saved
-  here is the other window's, and stays.
+  here is the other window's, and stays (`delete_own_draft`). Rust decides both in one statement each, so nothing is read
+  first and nobody waits.
 - **What was sent does not come back.** A text that the other window read from the row and sent is known by the message
   that shows in the room, or waits there for Undo, with the same words and not before they were written here. Sent in
   other words, the text comes back: one too many is better than one lost.
@@ -110,12 +111,13 @@ moves it there and brings it forward. Its size and place are not remembered.
 - **How the two speak.** The page gives keeper a channel (`messages_ready`) and hears on it: go to this room, nothing
   more is heard of the room, this account signed out, these files were dropped, the person closes the window
   (`MessagesPageVm`).
-- **Closing.** The page takes a close on itself, to keep what is unsent and to ask where something would be lost, and it
-  is one act however often it is asked. It never holds the window: one that does not say within two seconds that it
-  heard (`messages_close_heard`) is closed without it, and so is one that is still there four seconds after it said that
-  it leaves (`messages_leaving`). A page that crashed asks nothing. It may not leave when it was sent to a room since the
-  person closed it, and it goes on keeper's yes alone: a no and an error keep it open. `messages_close` closes the window
-  that asks and no other, and only after that yes.
+- **Closing.** The page takes a close on itself, to ask where something would be lost, and it is one act however often it is
+  asked. While it waits for the person or for a message it says so (`messages_close_heard`). Else it asks at once whether it
+  may leave (`messages_leaving`) and goes on keeper's yes alone: a no means that it was sent to a room since the person
+  closed it, and with a no or an error it stays. No answer within 1.5 seconds is neither, and the next close asks again. It
+  never holds the window: one that says neither within two seconds is closed without it, and so is one that is still there
+  four seconds after it left. A page that crashed asks nothing. `messages_close` closes the window that asks and no other,
+  and only after that yes.
 - **It reaches no other window.** Its capability grants nothing of Tauri's core. The window commands there take the
   label of any window, the events reach every page and hear what is sent to another's, and the menu and the tray are the
   app's. So no code of this page may use `@tauri-apps/api/window`, `/webview` or `/event`: the calls are refused. It
@@ -135,9 +137,11 @@ moves it there and brings it forward. Its size and place are not remembered.
   and forgets the room's name, its account and what was written there. It asks again every few seconds, so a room the
   person is in again comes back. An account that is not there keeps no draft: Rust refuses the text a composer saves as
   it goes with its account.
-- **Unsent text** is the composer's, the same in both windows ([A text that was not sent](#a-text-that-was-not-sent)). A
-  closing window waits up to 1.5 seconds for what its composers still write (`untilDraftsWritten`), also for the room it
-  left just before. The main window reads the marks of its chats with a draft again when it comes to the front.
+- **Unsent text** is the composer's, the same in both windows ([A text that was not sent](#a-text-that-was-not-sent)).
+  Here each change of it goes to Rust as it is made, one write of a chat at a time and then the newest
+  (`src/lib/draft-writes.ts`), so nothing waits in the page when the window closes, keeper quits or either crashes. The
+  main window writes 200 ms after the last key, and at once when keeper quits (`src/hooks/use-quitting.ts`): only what was typed in
+  that time is lost to a crash. It reads the marks of its chats with a draft again when it comes to the front.
 - **What the panes hold.** A thread stands beside the chat, or over it where the window is narrow; the people of the room
   are in its details, with what this account may do there; the sessions that list the room lead to the map, and are
   changed in the main window alone; a program's draft is named, and sent or discarded in the main window alone. A file goes to the
@@ -151,7 +155,7 @@ moves it there and brings it forward. Its size and place are not remembered.
 - **Read receipts.** What arrives in a window that is minimised, hidden or not the one in use is not marked read; it is
   when the person comes back. `isInFront` (`src/hooks/use-in-front.ts`) is the one answer, asked again as the receipt
   goes out; it goes by the window's own events, for `document.hasFocus()` lags behind them in WebKit, and any press or key
-  in the window proves that it is in front. The main window
+  of the person in the window proves that it is in front. The main window
   does the same: until now an open chat there marked what arrived as read also while keeper was behind another program.
   A phone goes by what is on screen.
 - **Narrow, and still a desktop window.** Every other window under 768 px is the phone's stack. This one opts out
@@ -177,15 +181,23 @@ on a message nobody answered begins one. A bridged Slack channel's threads are M
   by its name as well.
 - **What is written there lands there.** The composer's one gate sends it with the thread's root, which keeper writes itself,
   for words and files alike (`in_thread` in `send.rs`): left to the SDK, an answer after a deleted one can begin a thread of
-  its own. What answers no message in particular says so (`is_falling_back`) and mentions nobody. The outbox row keeps the
+  its own. What answers no message in particular says so (`is_falling_back`) and mentions nobody. The held row keeps the
   root (`thread_root`), so Undo Send and a restart change nothing.
+- **What needs a thread is held apart**, in `thread_outbox`, with its files under `thread-files/`. A keeper from before
+  threads reads `outbox` alone and would send it to the whole room: it does not see it, so after a step back it waits, and
+  goes on once keeper is newer again. Signing out deletes both (`account::forget_held`).
+- **A held send is in one hand at a time** (`account/in_hand.rs`): the scheduler takes the row before it sends and looks
+  whether it is still there, and Undo takes it before it gives it back. Of an original that is gone the server is asked
+  once; one it fails to give is asked for again.
 - **In the room, Reply on a marked message goes to that message's thread**, and keeper says so before it is sent. Files sent
   under a reply answer the same message, each of them (`replyToKey`, `replyToEvent` of the two attachment commands). A held
   reply keeps where its original stood (`ReplyWithin`): deleted meanwhile, the reply still goes to the thread, and one whose
   place nobody can tell stays held rather than go to the room, and says why (`HeldSendVm.stuck`), with Undo as the way out. On a message that is in no thread, Reply is a plain reply; the
   Slack bridge makes a thread of that too, so no word in keeper promises otherwise.
 - **An undone answer goes back to its thread's composer.** While the thread is closed its held answer shows in the room, and
-  Undo there opens the thread.
+  Undo there opens the thread. During an edit it waits for the edit's end, then stands before what was typed. Its row keeps
+  it, taken back, until something is sent from the thread: after a restart the first batch of the thread's first view
+  brings it (`givenBack`). An undone reply says whether it goes to a thread (`intoThread`), loaded or not.
 - **Its unsent text is not the room's draft.** It is neither saved nor mirrored. When the thread closes, in whatever way, the
   page keeps text and files for its next opening (`keepUnsent` in `src/lib/stores/outbox.ts`); quitting keeper drops them, and so does
   signing the account out, for whatever comes back later too.
@@ -197,7 +209,9 @@ on a message nobody answered begins one. A bridged Slack channel's threads are M
 
 matrix-sdk 0.19 leaves gaps that keeper closes, and some it does not. With two threads in memory it gives a deletion to
 whichever it finds first; `timeline/deleted.rs` asks the room instead, so an open thread draws the message as deleted and the
-room counts one answer less. Others' edits of a thread's first message, and reactions to it, come to the room's view alone;
+room counts one answer less. Where the SDK does bring the deletion, it takes the message out of the thread: `timeline/kept.rs`
+keeps its row, as deleted, while the thread is open. Opened later, the thread is without it: a deleted message says no
+thread any more. Others' edits of a thread's first message, and reactions to it, come to the room's view alone;
 the page draws them in the thread from there. What stays: the count is of the answers this device has read, and is made anew
 only when a sync brings one, so it can lag after a gap in the sync or a deletion while the room was closed; and when the
 server refuses the first message, the SDK drops the older answers that came with it, and Retry fails the same way.
@@ -309,12 +323,15 @@ what this device holds. It asks no server: that would say which room, and so who
 - `bridged(room, me)` answers one of three: `No`; `By(bridge)` with its network; `NotKnown`, which is no "no". The room
   list asks for `m.bridge` and `uk.half-shot.bridge` of every room (`tools/matrix-sdk-ui`, D-39). Rooms an account had
   before that are not known until the room list, over a connection of a new name, was sent each of them once more: the
-  arrival of a room's creation makes it one of the told, which are written once for each answer of the server.
+  arrival of a room's creation makes it one of the told, which are written once for each answer of the server. A store
+  that refuses is tried again with every answer after it.
 - `bridge.own` says that the bridge itself wrote that state. Anybody who may write state in a room can name a bridge
-  there: such a room is `By` it all the same, and nobody in it is then known to be a stand-in.
+  there: such a room is `By` it all the same, and nobody in it is then known to be a stand-in, or a bridge's bot.
 - `stand_in(user, me)` is the one rule of names: a bot of `known-bots.json`, or `<network>_<id>` by the network's id, one
   of its aliases (`slackgo`) or its bot's name, each with `sh-` before it or not, on the account's own server. Never
-  `matrix`, and never the account itself.
+  `matrix`, and never the account itself. It is a rule of names alone: where no bridge is, `@slackbot` is somebody. So
+  a bot is left out of who is in a chat only by `is_own_bot`: the room is known to be bridged, and it is the very bot
+  that bridge calls its own. Whoever may not be invited is refused only where a room shows that bridge to be there.
 
 ## People
 
@@ -331,10 +348,18 @@ met. Its `handles`, one or a list, are read in Rust alone (`keeper-core/src/acco
 - `people_rooms {handles}` answers for each handle its kind, its address and its rooms, in the order given. **It asks no
   server.** Any room of more than 20 people is left out by its count, a direct chat too, before a member of it is read.
   A direct chat (`m.direct`) others are in and they are not is no longer theirs; `direct` says that nobody else is in it.
+- An account that signs out takes its rooms out of what the place read, and the session links are read again.
 - What this device cannot tell it counts and never calls "none": `unread`, the rooms it does not know all people of, or
-  whose bridge is not known; `unproven`, the rooms with somebody only called as the stand-in is. A sync names the first
-  five others of a room, so one of seven to twenty people is known in full once keeper has read its people, as it does
-  when something is sent in an encrypted one.
+  whose bridge is not known; `unproven`, the rooms with somebody only called as the stand-in is.
+- **What a server is asked, and why.** A sync names a few of a room's people only where the room has no name, for it to
+  be called after them; of a named room, as every channel of Slack or Discord is, it names nobody. So keeper reads who is
+  in small rooms by itself (`keeper-core/src/account/members.rs`, `GET /rooms/{room}/members` by the SDK's own call into
+  its own store): rooms of at most 20 people whose people this device does not hold, the one something happened in last
+  first, once the sync has settled and again when a room came or its people may have changed. One at a time, a second
+  apart, at most 300 a day for an account, a room at most once a minute, and not while the server cannot be reached; a
+  keeper that starts again goes on where it stopped. The server learns that keeper reads small rooms, which it sees of
+  any client, and nothing of whom the person looks up: no note, search or place has a part in which rooms are read, in
+  what order or when. Until a room was read, the note says that it is not known yet.
 - The answer is refused only while no account is up. One that is not up is not looked through; the page names it.
 - A note may lie, so its name never stands without the address (`src/lib/places/people.tsx`). An address is drawn letter
   by letter: any but a plain one by its number, so no two look alike, and the whole of a long one stands under the row
@@ -415,8 +440,7 @@ the timings (`report.json`) stay in `src-tauri/target/messages-e2e/`. It is no p
 | 9 | After signing out: no secret, no store, no draft, no held message, not even as bytes `keeper.db` forgot. A late Undo or Send writes nothing back. Signed in again, the recovery key opens all that was said |
 | Logs | `keeper.log` as a person has it, and at `keeper_core=trace`: no message, no name or topic of a room, no person's or file's name, no password, token or recovery key. Ids of accounts, rooms and events are there |
 
-A line `KNOWN FAULT` says what keeper should do and does not yet, with the events, and what will mend it. It does not end
-the run, but with `--strict` it does; anything else that is not so always does. `--answers 100` only answers invitations, a
+The first thing that is not so ends the run, with what was there instead. `--answers 100` only answers invitations, a
 hundred times two: a sync that crosses the join shows itself once in a while.
 
 ## For whoever builds a part
@@ -429,7 +453,7 @@ Six parts are built side by side, each in files of its own. Rust paths are under
 
 | Story | Owns |
 | --- | --- |
-| S2, the window | `keeper/src/messages_window.rs` and `messages_window/`, `window_gate.rs`, `window_gate_tests.rs`, `attach_files.rs`, `keeper_windows.rs`, `keeper/capabilities/messages.json`, `keeper-core/src/account/one_room.rs`; `messages.html`, `src/messages-main.tsx`, `vite.config.ts`, `scripts/check-journey-chunks.ts`, `src/test/window-commands.test.ts`, `src/lib/open-room.ts`, `src/lib/ipc/messenger/window.ts`, `dev/messenger/window.ts`, `src/components/layout/conversation-pane.tsx`, `src/hooks/use-selected-room-vm.ts`, `src/lib/places/messages.tsx`, `windows.tsx`, `src/lib/contributions/messages-window.tsx`, `src/components/messages/`, `src/components/command-palette/go-to-chat.tsx`, `src/components/chat/chat-row.tsx`, `src/components/layout/chat-list-pane.tsx`, `src/lib/stores/one-room.ts`, `src/hooks/` `use-shell-layout.ts`, `use-followed-room.ts` and `use-in-front.ts` |
+| S2, the window | `keeper/src/messages_window.rs` and `messages_window/`, `window_gate.rs`, `window_gate_tests.rs`, `attach_files.rs`, `keeper_windows.rs`, `keeper/capabilities/messages.json`, `keeper-core/src/account/one_room.rs`; `messages.html`, `src/messages-main.tsx`, `vite.config.ts`, `scripts/check-journey-chunks.ts`, `src/test/window-commands.test.ts`, `src/lib/open-room.ts`, `src/lib/ipc/messenger/window.ts`, `dev/messenger/window.ts`, `src/components/layout/conversation-pane.tsx`, `src/hooks/use-selected-room-vm.ts`, `src/lib/places/messages.tsx`, `windows.tsx`, `src/lib/contributions/messages-window.tsx`, `src/components/messages/`, `src/components/command-palette/go-to-chat.tsx`, `src/components/chat/chat-row.tsx`, `src/components/layout/chat-list-pane.tsx`, `src/lib/stores/one-room.ts`, `src/lib/draft-writes.ts`, `src/hooks/` `use-shell-layout.ts`, `use-followed-room.ts` and `use-in-front.ts` |
 | S3, threads | `keeper-core/src/account.rs`, `account/threads.rs`, `account/restored_replies.rs`, `timeline.rs`, `timeline/`, `send.rs`, `registry.rs` (the outbox), `vm.rs` (the timeline item), `keeper/src/threads_ipc.rs`; `src/components/chat/thread/`, `conversation-body.tsx`, `message-bubble.tsx`, `message-actions.tsx`, `src/lib/stores/` `timeline.ts`, `outbox.ts` and `conversation-stores.ts`, `src/lib/ipc/messenger/threads.ts`, `dev/messenger/threads.ts` |
 | S4, group rooms | `keeper-core/src/account/rooms.rs`, `keeper/src/rooms_ipc.rs`; `src/components/chat/room-people/`, `new-chat-dialog.tsx`, `src/lib/stores/new-chat.ts`, `src/components/layout/detail-panel.tsx`, `src/lib/ipc/messenger/rooms.ts`, `dev/messenger/rooms.ts` |
 | S5, drafts | `keeper-messages/`, `keeper-daemon/src/messages.rs`, `keeper-daemon/src/tests_messages.rs`; `src/components/approval/`, `src/components/chat/drafted/`, `composer.tsx`, `src/lib/stores/proposed-drafts.ts`, `src/components/layout/sidebar-pane.tsx`, `src/components/settings/local-api-section.tsx`, `src/lib/places/` `notices`, `notifications` and `signals`, `src/lib/ipc/messenger/drafts.ts`, `dev/messenger/drafts.ts`, `docs/local-api.md` |

@@ -10,8 +10,12 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   frontendErrorReport: vi.fn(async () => undefined),
 }));
 
+import type { AccountVm } from "@/lib/ipc/client";
+import { accountsStore } from "@/lib/stores/accounts";
 import { resetSessionLinksForTest } from "./sessions";
 import { useSessionsRead } from "./use-sessions";
+
+type Names = { unread: string[]; names: string };
 
 const later = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
 const show = (state: "visible" | "hidden") =>
@@ -64,5 +68,35 @@ describe("a reading that failed", () => {
     expect(read).toHaveBeenCalledTimes(1);
     await later(1_000);
     expect(read).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("an account that signed out", () => {
+  const account = (accountId: string) => ({ accountId }) as AccountVm;
+  const sees = (names: string) => async () => ({ unread: [], names });
+  beforeEach(() => accountsStore.getState().hydrateAll([account("a"), account("b")]));
+  afterEach(() => accountsStore.getState().clear());
+
+  it("takes what was read with it at once, and it is read again", async () => {
+    const read = vi.fn(sees("the room of a"));
+    const { result } = renderHook(() => useSessionsRead(read));
+    await later();
+    expect(result.current.found?.names).toBe("the room of a");
+    read.mockImplementation(sees("nothing of a"));
+    act(() => accountsStore.getState().removeAccount("a"));
+    expect(result.current.found).toBeNull();
+    await later();
+    expect(result.current.found?.names).toBe("nothing of a");
+  });
+
+  it("takes it from a place nobody sees too", async () => {
+    const { result, rerender } = renderHook(({ read }) => useSessionsRead(read), {
+      initialProps: { read: sees("the room of a") as (() => Promise<Names>) | null },
+    });
+    await later();
+    rerender({ read: null });
+    expect(result.current.found?.names).toBe("the room of a");
+    act(() => accountsStore.getState().removeAccount("a"));
+    expect(result.current.found).toBeNull();
   });
 });

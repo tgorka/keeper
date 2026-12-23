@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Composer, DRAFT_NOT_SAVED } from "@/components/chat/composer";
+import { writeAllNow } from "@/lib/draft-writes";
 import { attachmentsStore } from "@/lib/stores/attachments";
 import { composerStore } from "@/lib/stores/composer";
 import { draftsStore } from "@/lib/stores/drafts";
@@ -16,6 +17,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     attachmentPick: vi.fn(async () => null),
     loadDraft: vi.fn(async () => null),
     saveDraft: vi.fn(async () => {}),
+    keepDraft: vi.fn(async () => {}),
     clearDraft: vi.fn(async () => {}),
     // Cross-device mirror (Story 7.2): default to no remote draft; individual tests
     // override `loadRemoteDraft`. The write/clear mirror calls are best-effort no-ops.
@@ -741,7 +743,9 @@ describe("Composer persistent drafts (Story 7.1)", () => {
 
     // Select all, delete: nothing is left to save once the deletion lands.
     fireEvent.change(textarea, { target: { value: "" } });
-    await waitFor(() => expect(clearDraft).toHaveBeenCalledWith(ACCT, ROOM), { timeout: 2000 });
+    await waitFor(() => expect(clearDraft).toHaveBeenCalledWith(ACCT, ROOM, expect.any(Array)), {
+      timeout: 2000,
+    });
     await waitFor(() => expect(screen.queryByText(DRAFT_NOT_SAVED)).not.toBeInTheDocument());
   });
 
@@ -760,7 +764,9 @@ describe("Composer persistent drafts (Story 7.1)", () => {
     expect(await screen.findByText(DRAFT_NOT_SAVED, {}, { timeout: 2000 })).toBeInTheDocument();
 
     fireEvent.change(textarea, { target: { value: "" } });
-    await waitFor(() => expect(clearDraft).toHaveBeenCalledWith(ACCT, ROOM), { timeout: 2000 });
+    await waitFor(() => expect(clearDraft).toHaveBeenCalledWith(ACCT, ROOM, expect.any(Array)), {
+      timeout: 2000,
+    });
     await new Promise((settle) => setTimeout(settle, 50));
     expect(screen.getByText(DRAFT_NOT_SAVED)).toBeInTheDocument();
   });
@@ -775,7 +781,24 @@ describe("Composer persistent drafts (Story 7.1)", () => {
       expect(draftsStore.getState().keys.has(`${ACCT} ${ROOM}`)).toBe(false);
 
       await vi.advanceTimersByTimeAsync(200);
-      expect(clearDraft).toHaveBeenCalledWith(ACCT, ROOM);
+      expect(clearDraft).toHaveBeenCalledWith(ACCT, ROOM, expect.any(Array));
+    } finally {
+      vi.runOnlyPendingTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("writes at once what still waits when keeper quits", () => {
+    vi.useFakeTimers();
+    try {
+      render(<Composer accountId={ACCT} roomId={ROOM} onSend={vi.fn()} />);
+      const textarea = screen.getByRole("textbox", { name: "Message" });
+      fireEvent.change(textarea, { target: { value: "typed as it quits" } });
+      expect(saveDraft).not.toHaveBeenCalled();
+      writeAllNow();
+      expect(saveDraft).toHaveBeenCalledWith(ACCT, ROOM, "typed as it quits");
+      vi.advanceTimersByTime(500);
+      expect(saveDraft).toHaveBeenCalledTimes(1);
     } finally {
       vi.runOnlyPendingTimers();
       vi.useRealTimers();
@@ -804,7 +827,7 @@ describe("Composer persistent drafts (Story 7.1)", () => {
     fireEvent.change(textarea, { target: { value: "send me" } });
     fireEvent.keyDown(textarea, { key: "Enter" });
     await waitFor(() => expect(onSend).toHaveBeenCalledWith("send me", expect.anything()));
-    await waitFor(() => expect(clearDraft).toHaveBeenCalledWith(ACCT, ROOM));
+    await waitFor(() => expect(clearDraft).toHaveBeenCalledWith(ACCT, ROOM, expect.any(Array)));
     expect(draftsStore.getState().keys.has(`${ACCT} ${ROOM}`)).toBe(false);
   });
 

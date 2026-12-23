@@ -113,6 +113,8 @@ mod notes_window;
 mod org_models;
 // The model providers notes search asks (Story 108.3a): every target.
 mod providers_ipc;
+#[cfg(desktop)]
+mod quitting;
 mod recorder;
 // Audio on Linux: the microphone and the computer's sound through GStreamer.
 #[cfg(target_os = "linux")]
@@ -1298,6 +1300,8 @@ pub fn run_with(mode: Mode) {
                 // A node of the river map in its own keeper window (journey
                 // E02 S4, RJ/AD-8): every target, `UNSUPPORTED` on a phone.
                 journey_window::journey_open_window,
+                journey_window::journey_hold_close,
+                journey_window::journey_close,
                 // The companion window's native opener (CO/AD-4): every
                 // target, `UNSUPPORTED` where keeper hosts no companion; it
                 // answers a `bool`, never an address.
@@ -1324,6 +1328,7 @@ pub fn run_with(mode: Mode) {
                 drive_readers_ipc::drive_readers_agree,
                 journey_places::journey_places_get,
                 journey_places::journey_places_change,
+                journey_places::journey_places_watch,
                 // Registered on every platform, unlike the rest of the sync
                 // surface: the report is what tells a desktop user their `git`
                 // is unusable, and a phone gets `unsupported` rather than an
@@ -2114,13 +2119,18 @@ pub fn run_with(mode: Mode) {
         // sheet, and have the callback re-request the exit with
         // `QUIT_CONFIRMED` set; the second pass then runs stop → bounded
         // finalize (→ force-kill on timeout) BEFORE the bounded sync shutdown.
-        // Cancel simply leaves the app (and recording) running. With no live
-        // recording this arm is byte-for-byte the pre-18.2 quit path.
-        tauri::RunEvent::ExitRequested { api, .. } => {
-            // iOS never records (the recorder is honestly `Unsupported`), so the
-            // desktop-only quit guard below is the only consumer of `api`.
+        // Cancel simply leaves the app (and recording) running.
+        tauri::RunEvent::ExitRequested { code, api, .. } => {
+            // iOS never records (the recorder is honestly `Unsupported`), and no
+            // phone's page waits to write: the desktop alone holds an exit.
             #[cfg(not(desktop))]
-            let _ = api;
+            let _ = (code, api);
+            // What the person typed a moment ago is written first.
+            #[cfg(desktop)]
+            if quitting::hold(app_handle, code) {
+                api.prevent_exit();
+                return;
+            }
             let state = app_handle.state::<ipc::AppState>();
             #[cfg(desktop)]
             if ipc::recording_snapshot(&state).state.is_live() {

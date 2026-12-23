@@ -5,7 +5,7 @@
 //! else it refuses ([`world::World::enter`]). Each step says what it saw, and
 //! the first thing that is not so ends the run and says what was there instead.
 //!
-//!     messages_e2e --synapse <its folder> --port <port> [--strict] [--answers <times>]
+//!     messages_e2e --synapse <its folder> --port <port> [--answers <times>]
 //!
 //! What stands in for something: a bridge ([`homeserver::Homeserver::by_hand`]
 //! writes its state and speaks for its people, as a bridge does through the same
@@ -40,10 +40,6 @@ fn main() {
         return window::run();
     }
     while let Some(name) = given.next() {
-        if name == "--strict" {
-            asked.strict = true;
-            continue;
-        }
         let value = given.next().unwrap_or_default();
         match name.as_str() {
             "--synapse" => asked.synapse = value.into(),
