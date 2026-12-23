@@ -41,6 +41,7 @@
 //!   and what *Sync now* did.
 //! - [`mirror`]: a folder that follows something outside (graph-modules E11):
 //!   a change list with staged bytes becomes the folder's content.
+//! - [`recordings`]: the recordings each drive's rows name, here or not.
 //! - [`organise`]: a writable drive from the Files pane: an upload planned
 //!   then run, rename, delete, a new folder, a file brought here to open.
 //! - [`Files`]: one domain of one server, as one device holds it.
@@ -69,6 +70,7 @@ pub mod queue;
 pub mod quiet;
 pub mod readers;
 pub mod readonly;
+pub mod recordings;
 pub mod review;
 pub mod sync_view;
 pub mod tree;

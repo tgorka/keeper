@@ -2934,3 +2934,29 @@ first. How a module is added: [river.md](river.md).
 - **Refused:** a kind of node for each module, which the river would not draw and an agent's grant would not
   admit; modules loaded while keeper runs.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-61 — A drive's rows name its recordings, and the index says what this disk knows of them
+
+graph-modules E03 S2: the Recordings stone lists every recording of every drive, wherever its files are.
+
+- **Two sources, each for what it knows.** The index (`archive.db`) knows the recordings on this disk: title,
+  length, transcript, what plays. A drive's rows (`keeper_files::recordings`) name every folder with a
+  `manifest.json` below the drive's recordings folder, before a byte of it is here. A recording both know is one,
+  matched by its drive and its folder in it, and the index's words win; where its files are, the rows' read says.
+- **What the rows cannot say is not guessed.** The manifest is not fetched to be read, so such a recording has the
+  time and the title its folder's name gives, its size, and no length. The name has no zone: it is read on this
+  device's clock. A name that says no time is shown as it is and stands where its manifest last changed.
+- **"Here" is asked of the disk**, not of the record of what was fetched: a recording is here when all its sound and
+  pictures lie in the drive's folder. Otherwise it is on the server, whatever the index still says of playing it.
+- **Which folder:** that of the module's node, else of the `recordings` role (D-57). A domain is read by itself, and
+  its answer holds nothing of another. One that cannot be read, or whose rows have not all arrived, is named, and the
+  others are listed.
+- **Read again while somebody looks**, once a minute, and sooner where a drive could not be read: rows that arrive
+  send the window no event of their own. The index is not searched again for that; it says when it moved.
+- **Where the two disagree the index is behind**, or a recording is not sent yet: a folder renamed or removed on
+  another device, or fetched here, moves the index only at its next pass. So the window asks for that pass
+  (`recordings_reconcile_now`), once for each such recording.
+- **keeperd answers the same command**, since in daemon mode the window holds no replica.
+- **Refused:** rows written into the index, which would then list what this disk does not have in the Recordings
+  view, its search and the removal; a manifest fetched for its title, which is one request a recording.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.

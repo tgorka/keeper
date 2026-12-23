@@ -314,6 +314,13 @@ before Epic 88 stop resolving (a stub's `keeper-media` block names the session b
 its identity, and plays wherever the index finds it). The card says so before you
 save, not after. Move them yourself first if you want to keep them listed.
 
+### A recording made on another device
+
+The river map's **Recordings** stone lists the recordings of every drive on this device, newest first, also
+those whose files are not here: the drive's rows name them (D-61). One whose sound is not here says *On the
+server* and has nothing to play. A drive that could not be read is named above the list. The Recordings view
+and its search know only what is on this disk:
+
 ### Every synced folder that holds recordings is indexed
 
 The recordings browser and its search read an index (`archive.db`) that keeper

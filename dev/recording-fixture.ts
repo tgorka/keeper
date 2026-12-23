@@ -27,7 +27,7 @@ const BYTES_A_MS = 16;
  */
 export const MOCK_OWN_NAME = "main";
 
-const DESTINATIONS: RecordingAudioDestinationVm[] = [
+export const DESTINATIONS: RecordingAudioDestinationVm[] = [
   {
     profileId: "files-7467647269766574676472697665",
     domain: "tgdrive",
