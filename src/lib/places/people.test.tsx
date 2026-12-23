@@ -319,7 +319,7 @@ describe("one person", () => {
     expect(says(place)).toContainEqual(["@ada:example.org", "Matrix, no room found so far"]);
     expect(says(place)).toContainEqual([
       "2 more rooms may have them",
-      "This device does not know who is in",
+      "This device does not know enough of them",
     ]);
     expect(says(place)).toContainEqual([
       "1 room with a like name",

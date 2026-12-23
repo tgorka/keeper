@@ -2258,16 +2258,23 @@ one small change each, and keeper builds both from copies under `tools/`, wired 
   knows which network a room is of; asking for one room's state when a person is looked up would
   tell the server who is. Accounts begin a new room list connection once, so that rooms they had
   before are brought with it.
+  **Beware of a bump:** the patch is for 0.19.1. When the workspace asks for a version it does not
+  satisfy, Cargo builds the published crate and says only, in a warning, that the patch was not used;
+  everything compiles and no room's bridge is known any more. The test
+  `account::bridged::tests::a_room_from_before_is_not_known_until_the_sync_told_it` (keeper-core)
+  reads what the room list asks a server for, and fails then.
   **Removal:** when a matrix-sdk-ui release lets the required state of the room list be added to.
 - **Rule for all three:** each directory's `VENDORED.md` names the published version, the sha256 of the
   `.crate` it came from and the exact diff; no other edit is made inside them. A copy is retired by
   deleting its directory and its `[patch.crates-io]` line and running `cargo update -p <crate>`.
 - **Gate:** `bun run check:one-sqlite` — the build holds exactly one `libsqlite3-sys` (0.39.x); and
   `cargo tree -i rusqlite --edges normal,build` shows one `rusqlite` (0.41.x).
-- **Revisit triggers:** either upstream release above; a second change needed inside either copy,
-  which would make it a fork rather than a pinned patch.
-- **Status / owner:** decided within the owner's choice of the newest Syncular release (story
-  115.6), 2026-11-19. Owner is the architect.
+- **Revisit triggers:** any of the three upstream releases above; a second change needed inside any
+  of the copies, which would make it a fork rather than a pinned patch.
+- **Status / owner:** the first two decided within the owner's choice of the newest Syncular release
+  (story 115.6), 2026-11-19; owner is the architect. `tools/matrix-sdk-ui` accepted 2026-12-23, for
+  this copy: the coordinating architect of the companion initiative. The reason is privacy, the
+  change is one constant and its use, and its removal is named above.
 
 ## D-40 — A file's bytes go to the object store the server names, by signed link
 

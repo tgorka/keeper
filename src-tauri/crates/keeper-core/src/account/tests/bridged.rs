@@ -189,3 +189,50 @@ async fn a_room_from_before_is_not_known_until_the_sync_told_it() {
     assert_eq!(asked(&next, "!own:h").await, Bridged::No);
     assert_eq!(asked(&next, "!slack:h").await, by_slack());
 }
+
+/// The rooms one answer brings are written at once, before the second of them is
+/// heard of, so before the sync keeps its place; what another keeper kept stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_rooms_of_one_answer_are_told_at_once() {
+    let server = Homeserver::new();
+    let first = sync(1, "!old:h", room_state(BEN), Vec::new(), false);
+    let (_person, client) = Person::with_rooms(&server, ACCOUNT, first).await;
+
+    let heard: Arc<std::sync::Mutex<Vec<usize>>> = Arc::default();
+    let hears = Arc::clone(&heard);
+    // Who made a room is told of right before who is in it.
+    client.add_event_handler(
+        move |_: matrix_sdk::ruma::events::room::member::SyncRoomMemberEvent, client: Client| {
+            let hears = Arc::clone(&hears);
+            async move {
+                let told = Told::load(&client).await.0.len();
+                hears.lock().expect("heard").push(told);
+            }
+        },
+    );
+    let mut three = sync(2, "!a:h", room_state(BEN), Vec::new(), false);
+    for room in ["!b:h", "!c:h"] {
+        three["rooms"]["join"][room] = three["rooms"]["join"]["!a:h"].clone();
+    }
+    server.queue_sync(three);
+    crate::account::tests::homeserver::sync_once(&client).await;
+    let heard = heard.lock().expect("heard").clone();
+    assert!(
+        !heard.is_empty() && heard.iter().all(|told| *told == 4),
+        "{heard:?}"
+    );
+}
+
+/// Nothing is remembered for an account that was shut down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shut_down_account_remembers_no_more() {
+    let server = Homeserver::new();
+    let first = sync(1, "!a:h", room_state(BEN), Vec::new(), false);
+    let (person, client) = Person::with_rooms(&server, ACCOUNT, first).await;
+    assert_eq!(asked(&client, "!a:h").await, Bridged::No);
+    person.manager.shutdown(ACCOUNT).await;
+    server.queue_sync(sync(2, "!b:h", room_state(BEN), Vec::new(), false));
+    crate::account::tests::homeserver::sync_once(&client).await;
+    assert_eq!(asked(&client, "!b:h").await, Bridged::NotKnown);
+    assert_eq!(asked(&client, "!a:h").await, Bridged::No);
+}

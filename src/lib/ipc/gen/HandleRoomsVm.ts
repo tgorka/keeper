@@ -20,8 +20,8 @@ address: string,
  */
 rooms: Array<HandleRoomVm>, 
 /**
- * How many more rooms may be one of these: this device does not know who is in
- * them, or could not read it.
+ * How many more rooms may be one of these: this device does not know, or could
+ * not read, who is in them or which network they are of.
  */
 unread: number, 
 /**

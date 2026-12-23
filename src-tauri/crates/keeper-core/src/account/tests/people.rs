@@ -426,6 +426,157 @@ async fn who_was_only_asked_is_not_in_a_room() {
     assert_eq!(ids(&read[0]), [("!chat:h", true)]);
 }
 
+/// A sync brings the membership of few, so most who are in a room are not known to
+/// be: only who is known to be asked is left out of it. Where the server names more
+/// than it counts and nobody here knows whom it asked, none of them is claimed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_who_is_in_a_room_stays_in_it_when_another_is_asked() {
+    let server = Homeserver::new();
+    let (cy, dot, eve) = ("@cy:h", "@dot:h", "@eve:h");
+    let asked = |name: &str, known: &[Value]| {
+        let mut held = mine(name, &[]);
+        held.extend(known.iter().cloned());
+        let (_, mut said) = room("!", held, 3);
+        said["summary"]["m.heroes"] = json!([cy, dot, eve]);
+        said["summary"]["m.invited_member_count"] = json!(1);
+        said
+    };
+    let first = brings(
+        vec![
+            (
+                "!known:h".to_owned(),
+                asked("Known", &[member(eve, ME, "invite", 40)]),
+            ),
+            (
+                "!unknown:h".to_owned(),
+                asked("Unknown", &[member(dot, dot, "join", 41)]),
+            ),
+        ],
+        json!({}),
+    );
+    let (person, _client) = with(&server, first).await;
+    let read = ask(&server, &person, &[cy, dot, eve]).await;
+    assert_eq!(
+        (ids(&read[0]), unsure(&read[0])),
+        (vec![("!known:h", false)], (1, 0))
+    );
+    let both = vec![("!known:h", false), ("!unknown:h", false)];
+    assert_eq!((ids(&read[1]), unsure(&read[1])), (both, (0, 0)));
+    assert_eq!((ids(&read[2]), unsure(&read[2])), (Vec::new(), (1, 0)));
+}
+
+/// Two accounts on two servers, each with a bridge of its own, and a third that is
+/// not up. Each room is of the account that is in it; a stand-in of one server is
+/// none on the other; and the third keeps nobody from an answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_room_is_of_the_account_that_is_in_it() {
+    const OTHER: &str = "other";
+    let (home, away) = (Homeserver::new(), Homeserver::new());
+    let cy = "@cy:h";
+    let mut slack = mine("Home slack", &[SLACK]);
+    slack.push(bridge_state("slack", "Slack", 30));
+    let first = brings(
+        vec![
+            room("!slack:h", slack, 2),
+            room("!cy:h", mine("Home Cy", &[cy]), 2),
+        ],
+        json!({}),
+    );
+    let (person, _client) = with(&home, first).await;
+
+    let me = "@ana.n:o";
+    person.sign_in_as(me, OTHER, away.base(), 2);
+    person.sign_in_as("@ana:gone", "down", "http://127.0.0.1:9", 3);
+    person
+        .manager
+        .subscribe_outbox(&person.platform(), OTHER, "!none:o", Box::new(|_| true))
+        .await
+        .expect("live");
+    let client = person.live(OTHER).await;
+    let held = |name: &str, others: &[&str]| {
+        let create = json!({ "creator": me, "room_version": "11" });
+        let mut held = vec![
+            state("m.room.create", "", me, create, 1),
+            state("m.room.name", "", me, json!({ "name": name }), 2),
+            member(me, me, "join", 3),
+        ];
+        held.extend(
+            (10..)
+                .zip(others)
+                .map(|(n, user)| member(user, user, "join", n)),
+        );
+        held
+    };
+    // The bridge there is one the person runs.
+    let bot = "@sh-slackbot:o";
+    let content =
+        json!({ "bridgebot": bot, "protocol": { "id": "slackgo", "displayname": "Slack" } });
+    let made = |sender: &str| state("m.bridge", "b", sender, content.clone(), 30);
+    let mut own = held("Away slack", &["@sh-slack_t0abc-u0def:o"]);
+    own.push(made(bot));
+    let mut foreign = held("Away foreign", &[SLACK]);
+    foreign.push(made(bot));
+    let mut second = brings(
+        vec![
+            room("!slack:o", own, 2),
+            room("!foreign:o", foreign, 2),
+            room("!cy:o", held("Away Cy", &[cy]), 2),
+        ],
+        json!({}),
+    );
+    for said in second["rooms"]["join"]
+        .as_object_mut()
+        .expect("rooms")
+        .values_mut()
+    {
+        let heroes = said["summary"]["m.heroes"].as_array_mut().expect("heroes");
+        heroes.retain(|user| user != me);
+    }
+    crate::account::tests::homeserver::bring(&away, &client, second).await;
+
+    let before = away.requests().len();
+    let read = ask(&home, &person, &["slack:T0ABC/U0DEF", cy, ME]).await;
+    assert_eq!(
+        away.requests().len(),
+        before,
+        "nor was the other server asked"
+    );
+    let of = |read: &HandleRoomsVm| -> Vec<(String, String)> {
+        let rooms = read.rooms.iter();
+        rooms
+            .map(|room| (room.account_id.clone(), room.room_id.clone()))
+            .collect()
+    };
+    let is = |rooms: &[(&str, &str)]| -> Vec<(String, String)> {
+        let rooms = rooms.iter();
+        rooms
+            .map(|(account, room)| ((*account).to_owned(), (*room).to_owned()))
+            .collect()
+    };
+    assert_eq!(
+        of(&read[0]),
+        is(&[(OTHER, "!slack:o"), (ACCOUNT, "!slack:h")])
+    );
+    assert_eq!(unsure(&read[0]), (0, 0));
+    assert_eq!(of(&read[1]), is(&[(OTHER, "!cy:o"), (ACCOUNT, "!cy:h")]));
+    // On the other account this address would be somebody else, who is in no room.
+    assert_eq!((of(&read[2]), unsure(&read[2])), (is(&[]), (0, 0)));
+}
+
+/// An account that says not who it is cannot be looked through: that is said of whom
+/// its rooms may be about, and of no mail address.
+#[tokio::test]
+async fn an_account_without_a_name_is_said_of_whom_it_may_be_about() {
+    let server = Homeserver::new();
+    let client = Client::builder().homeserver_url(server.base()).build();
+    let client = client.await.expect("a client nobody signed in to");
+    let sought = ["@cy:h", "discord:123", "cy@example.org", "fax 12"].map(Handle::read);
+    let mut all = vec![Rooms::default(); sought.len()];
+    look_through(ACCOUNT, &client, &sought, &mut all).await;
+    let unread: Vec<u32> = all.iter().map(|one| one.unread).collect();
+    assert_eq!(unread, [1, 1, 0, 0]);
+}
+
 /// With no account up nothing was looked at: that is no answer either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_account_that_is_not_up_is_not_an_empty_one() {
