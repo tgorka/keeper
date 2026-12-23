@@ -2726,8 +2726,8 @@ pub struct HeldSendVm {
 }
 
 /// Why a held send whose window has passed is still held (D-53): keeper cannot tell
-/// where the reply belongs, and sends nothing to the room on a guess. The person may
-/// always undo it.
+/// where the reply belongs, and sends nothing to the room on a guess, or the server
+/// could read it where it must not. The person may always undo it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -2736,6 +2736,9 @@ pub enum HeldStuck {
     AnsweredGone,
     /// The message it answers could not be read for now: keeper asks again.
     AnsweredUnread,
+    /// The group was made here as an encrypted one, and its server says it is none:
+    /// whoever runs that could read the message (companion E05).
+    NotEncrypted,
 }
 
 /// What Undo hands back to the composer for a held send (Stories 8.3, 101.3,

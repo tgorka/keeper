@@ -1538,7 +1538,10 @@ pub(crate) fn to_ipc_error(err: CoreError) -> IpcError {
         // Same `SendFailed` code, `false`. The empty-body guard exists so the
         // frontend's catch retains the draft rather than clearing unsent text.
         CoreError::Send(
-            SendError::TargetNotFound | SendError::NotEditable | SendError::EmptyBody,
+            SendError::TargetNotFound
+            | SendError::NotEditable
+            | SendError::EmptyBody
+            | SendError::NotEncrypted,
         ) => (IpcErrorCode::SendFailed, false),
         // Any verification failure (crypto not ready / flow not found / SDK action
         // failure) is retriable: the user can restart verification.

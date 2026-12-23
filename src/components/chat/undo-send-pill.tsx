@@ -112,6 +112,8 @@ export const HELD_STUCK: Record<HeldStuck, string> = {
     "Not sent: the message this replies to is gone, so keeper can't tell where the reply belongs. Undo puts it back in the composer.",
   answeredUnread:
     "Not sent yet: keeper couldn't read the message this replies to. It keeps trying; Undo puts it back in the composer.",
+  notEncrypted:
+    "Not sent: this group was made encrypted, and the server now says it isn't, so whoever runs it could read this. Undo puts it back in the composer.",
 };
 
 interface PillRowProps {

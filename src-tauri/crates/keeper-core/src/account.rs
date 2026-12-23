@@ -86,6 +86,8 @@ mod inbox_owners;
 pub(crate) mod lifetime;
 // Whether a bridge made a room, and who is a stand-in: one answer for all of it.
 pub(crate) mod bridged;
+// What the server must not get to read, whatever it says of a room.
+pub(crate) mod sealed;
 // Starting and stopping an account's sync, whatever the SDK does.
 mod stopping;
 // Who is in the small rooms, read whoever is looked at.
@@ -518,7 +520,8 @@ async fn run_outbox_scheduler(
             }
             let place = goes_to(&client, &parsed_room, &row).await;
             let stuck = match &place {
-                Ok(_) => None,
+                // Said by the dispatch itself, below, and still so until it goes.
+                Ok(_) => row.stuck.filter(|stuck| *stuck == HeldStuck::NotEncrypted),
                 Err(CoreError::Send(SendError::TargetNotFound)) => Some(HeldStuck::AnsweredGone),
                 Err(_) => Some(HeldStuck::AnsweredUnread),
             };
@@ -586,6 +589,11 @@ async fn run_outbox_scheduler(
                     let failures = backoff.get(&row.id).map_or(1, |(n, _)| n.saturating_add(1));
                     let wait_ms = outbox_retry_delay_ms(failures);
                     backoff.insert(row.id.clone(), (failures, now.saturating_add(wait_ms)));
+                    let why = HeldStuck::NotEncrypted;
+                    if matches!(e, CoreError::Send(SendError::NotEncrypted)) && stuck != Some(why) {
+                        changed |=
+                            registry::set_outbox_stuck(&data_dir, &row.id, Some(why)).is_ok();
+                    }
                     tracing::warn!(account_id = %account_id, error = %e, failures, wait_ms, "outbox scheduler: dispatch failed; will retry");
                 }
             }
@@ -6345,6 +6353,9 @@ async fn activate(
     // body is never logged; a notifier failure is swallowed and never blocks sync.
     let notify_handler =
         notify::register_notify_handler(&client, account_id, platform.clone(), notify_config);
+
+    // Before the queues start, and before anything opens a room's.
+    sealed::seal_queued(&client).await;
 
     // Archive-first back-pagination (Story 5.6, FR-17): the SDK's event cache takes in
     // every batch from the first sync on and keeps it in the `SqliteEventCacheStore`

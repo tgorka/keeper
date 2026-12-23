@@ -25,7 +25,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ts_rs::TS;
 
-use super::bridged::{bridged, bridged_among, mark_made, stand_in, Bridge, Bridged, Told};
+use super::bridged::{bridged, bridged_among, stand_in, Bridge, Bridged, Told};
+use super::sealed;
 use super::AccountManager;
 use crate::bridge;
 use crate::bridges;
@@ -369,6 +370,12 @@ impl AccountManager {
             }
         }
 
+        // Written down before the server is asked: it may make the group and not say so.
+        if sealed::asked_for(&client, name).await.is_none() {
+            return not_asked(
+                "keeper could not write down on this computer that the group is encrypted. No group was made.".to_owned(),
+            );
+        }
         let mut request = Request::new();
         request.name = Some(name.to_owned());
         request.preset = Some(RoomPreset::PrivateChat);
@@ -385,7 +392,9 @@ impl AccountManager {
             })
         })?;
         // Known at once, so whoever was refused can be invited again before a sync.
-        mark_made(&room).await;
+        if sealed::mark_made(&room).await {
+            sealed::confirmed(&client, name).await;
+        }
         tracing::info!(account_id = %account_id, "group room made");
         Ok(RoomCreatedVm {
             account_id: account_id.to_owned(),

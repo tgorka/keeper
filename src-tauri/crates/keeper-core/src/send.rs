@@ -92,6 +92,7 @@ use matrix_sdk_ui::timeline::{EventTimelineItem, SendTarget, Timeline, TimelineE
 use mime::Mime;
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::account::sealed;
 use crate::error::SendError;
 
 /// What caused a content dispatch through the single send gate (AD-13).
@@ -228,7 +229,7 @@ async fn enqueue(
     thread: Option<&OwnedEventId>,
     answers: Option<&OwnedEventId>,
 ) -> Result<SendHandle, SendError> {
-    join_if_invited(timeline.room()).await?;
+    may_send(timeline.room()).await?;
     if let Some(root) = thread {
         let (relation, mentions) = in_thread(timeline, root, answers).await;
         message.relates_to = Some(Relation::Thread(relation));
@@ -423,6 +424,15 @@ async fn join_if_invited(room: &Room) -> Result<(), SendError> {
     Ok(())
 }
 
+/// What stands before every message, file and edit: the person is in `room`, and what
+/// they write is not to be read by its server where keeper made it encrypted
+/// ([`sealed`]). A reaction and a deletion hold no words, and go unencrypted into any
+/// room, as Matrix has them.
+async fn may_send(room: &Room) -> Result<(), SendError> {
+    join_if_invited(room).await?;
+    sealed::check(room).await
+}
+
 /// Join `room`; a sync that says meanwhile that the person is in it has done it.
 async fn join(room: &Room) -> Result<(), SendError> {
     match room.join().await {
@@ -481,7 +491,7 @@ pub async fn submit_reply_to(
         let sent = enqueue(timeline, message, thread, Some(&event_id)).await;
         return sent.map(drop);
     }
-    join_if_invited(timeline.room()).await?;
+    may_send(timeline.room()).await?;
     let content = RoomMessageEventContentWithoutRelation::text_plain(text);
     // SOLE-REPLY-GATE: the one and only `Timeline::send_reply` call site (FR-41).
     timeline
@@ -543,6 +553,7 @@ pub async fn submit_edit(
     };
     let content =
         EditedContent::RoomMessage(RoomMessageEventContentWithoutRelation::text_plain(new_text));
+    may_send(timeline.room()).await?;
     // SOLE-EDIT-GATE: the one and only `Timeline::edit` call site (FR-41).
     timeline
         .edit(&item_id, content)
@@ -659,6 +670,7 @@ async fn waiting(
 /// single-gate invariant.
 pub async fn retry(timeline: &Timeline, item_key: &str) -> Result<(), SendError> {
     let (item, target) = waiting(timeline, item_key).await?;
+    sealed::check(timeline.room()).await?;
     let again = timeline.retry_send(&item, target).await;
     if !again.map_err(|e| SendError::Dispatch(e.to_string()))? {
         // It went out, or was cancelled, a moment ago.
@@ -729,7 +741,7 @@ pub async fn submit_attachment(
             .map(|relation| serde_json::Map::from_iter([("m.relates_to".to_owned(), relation)])),
         ..AttachmentConfig::default()
     };
-    join_if_invited(timeline.room()).await?;
+    may_send(timeline.room()).await?;
     // SOLE-ATTACHMENT-GATE: the one and only `send_attachment` call site (FR-41 guard).
     timeline
         .room()

@@ -34,6 +34,7 @@ use tokio::sync::broadcast::Receiver;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
+use super::sealed::was_made;
 use crate::bridge;
 use crate::bridges::data::{self, SELF_HOSTED_BOT_PREFIX};
 
@@ -161,7 +162,7 @@ fn read(event: &Value, me: &UserId) -> Option<Bridge> {
 pub(crate) async fn bridged(room: &Room, me: &UserId) -> Bridged {
     let told = Told::load(&room.client()).await;
     match bridged_among(room, me, &told).await {
-        Bridged::NotKnown if was_made(room).await => Bridged::No,
+        Bridged::NotKnown if was_made(room).await == Some(true) => Bridged::No,
         known => known,
     }
 }
@@ -215,7 +216,7 @@ impl Told {
         Some(Self(rooms.unwrap_or_default()))
     }
 
-    fn holds(&self, room: &RoomId) -> bool {
+    pub(super) fn holds(&self, room: &RoomId) -> bool {
         self.0.contains(room)
     }
 
@@ -381,30 +382,6 @@ impl Drop for Teller {
     fn drop(&mut self) {
         self.task.abort();
     }
-}
-
-/// Where an account's own store keeps that `room` was made here. A key a room, and
-/// never a place in [`Told`]: that list has one writer, which holds it in memory.
-fn made(room: &RoomId) -> Vec<u8> {
-    format!("keeper.room-made-here::{room}").into_bytes()
-}
-
-/// Remember that the person has just made `room` here, before a sync tells of it:
-/// no bridge did.
-pub(crate) async fn mark_made(room: &Room) {
-    let client = room.client();
-    let key = made(room.room_id());
-    let marked = client.state_store().set_custom_value(&key, vec![1]);
-    if marked.await.is_err() {
-        tracing::warn!("a room made here could not be remembered as no bridge's");
-    }
-}
-
-async fn was_made(room: &Room) -> bool {
-    let client = room.client();
-    let key = made(room.room_id());
-    let marked = client.state_store().get_custom_value(&key).await;
-    matches!(marked, Ok(Some(_)))
 }
 
 #[cfg(test)]

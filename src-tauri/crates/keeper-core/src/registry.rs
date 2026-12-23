@@ -4005,6 +4005,7 @@ pub fn set_outbox_stuck(
     let stored = stuck.map(|stuck| match stuck {
         HeldStuck::AnsweredGone => "gone",
         HeldStuck::AnsweredUnread => "unread",
+        HeldStuck::NotEncrypted => "not encrypted",
     });
     let conn = open(data_dir)?;
     for table in HELD_IN {
@@ -4185,6 +4186,7 @@ fn map_outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRow> {
         stuck: match r.get::<_, Option<String>>(11)?.as_deref() {
             Some("gone") => Some(HeldStuck::AnsweredGone),
             Some("unread") => Some(HeldStuck::AnsweredUnread),
+            Some("not encrypted") => Some(HeldStuck::NotEncrypted),
             _ => None,
         },
     })
