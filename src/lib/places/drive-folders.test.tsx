@@ -14,6 +14,7 @@ const files = vi.hoisted(() => ({
   filesReadonlyRoots: vi.fn(),
   filesReadonlyList: vi.fn(),
   filesRoles: vi.fn(),
+  frontendErrorReport: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
@@ -103,9 +104,10 @@ describe("a feature's folders", () => {
       link: "keeper://d/tgdrive/node/r1",
     });
     files.filesReadonlyRoots.mockClear();
-    // Read once: nothing polls while nothing changed.
+    // Read once: nothing polls while nothing changed, and a drive with no such folder is no failure.
     await pass(120_000);
     expect(files.filesReadonlyRoots).not.toHaveBeenCalled();
+    expect(files.frontendErrorReport).not.toHaveBeenCalled();
   });
 
   it("are read again when a drive's graph moves, a burst once, until the map is left", async () => {

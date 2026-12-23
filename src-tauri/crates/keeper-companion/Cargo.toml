@@ -52,5 +52,7 @@ keeper-runtime-api = { path = "../keeper-runtime-api" }
 tempfile = { workspace = true }
 # The temp file's name is one the drive never uploads.
 keeper-folder = { path = "../keeper-folder" }
+# What the module logs, captured: no title, project or folder is in it.
+tracing-subscriber = { workspace = true }
 # A paused clock for the pauses history keeps between two writes.
 tokio = { workspace = true, features = ["test-util"] }

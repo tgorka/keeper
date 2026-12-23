@@ -92,6 +92,47 @@ pub(crate) async fn remembered(companion: &Companion) -> Vec<Consent> {
     read.await.unwrap_or_default()
 }
 
+/// What the server calls the project `id` now, clean; `None` while it lists
+/// none of that id, or gives it no name.
+fn title_of(companion: &Companion, id: &str) -> Option<String> {
+    let title = companion.listing(|listing| listing.project(id).map(|p| p.title.clone()))?;
+    Some(companion.clean(title.trim())).filter(|title| !title.is_empty())
+}
+
+/// Remember what the server calls each project chosen by itself, so that its
+/// choice is named while the server says nothing: one chosen by an earlier
+/// keeper, or called something else since.
+pub(crate) async fn name_choices(companion: &Companion) {
+    let Ok(environment) = super::environment(companion).await else {
+        return;
+    };
+    let (history, home) = (companion.remembered(), environment.clone());
+    let Ok(choices) = super::blocking(move || history.consents(&home)).await else {
+        return;
+    };
+    let called: Vec<(String, String)> = choices
+        .into_iter()
+        .filter_map(|choice| {
+            let ConsentScope::Project(id) = choice.scope else {
+                return None;
+            };
+            let title = title_of(companion, &id)?;
+            (choice.project_title.as_ref() != Some(&title)).then_some((id, title))
+        })
+        .collect();
+    if called.is_empty() {
+        return;
+    }
+    let history = companion.remembered();
+    // One that is not remembered was logged there, and is tried again.
+    let _ = super::blocking(move || {
+        called
+            .iter()
+            .try_for_each(|(id, title)| history.name_project(&environment, id, title))
+    })
+    .await;
+}
+
 /// Forget the choice of `scope`, whatever the server does and with the switch
 /// off too.
 async fn take_back(companion: &Companion, scope: ConsentScope) -> Result<CompanionStatusVm, Fault> {
@@ -156,8 +197,13 @@ pub async fn keep(companion: &Companion, input: KeepInput) -> Result<CompanionSt
             "The drive's readers are not the ones you were shown; look at them again.",
         ));
     }
+    let project_title = match &scope {
+        ConsentScope::Project(project) => title_of(companion, project),
+        ConsentScope::All => None,
+    };
     let consent = Consent {
         scope,
+        project_title,
         drive: id.clone(),
         readers: input.readers_seen,
         since_ms: companion.now_ms(),
@@ -218,6 +264,7 @@ mod tests {
     fn choice(scope: ConsentScope) -> Consent {
         Consent {
             scope,
+            project_title: None,
             drive: "d".to_owned(),
             readers: Vec::new(),
             since_ms: 0,

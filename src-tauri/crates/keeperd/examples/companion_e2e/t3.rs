@@ -10,6 +10,7 @@ use std::process::{Child, Stdio};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Value};
+use sha2::Digest as _;
 use tungstenite::client::IntoClientRequest as _;
 use tungstenite::{Message, WebSocket};
 
@@ -41,6 +42,17 @@ pub struct T3<'a> {
 
 fn id() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+/// Ids as T3 makes them for what an agent begins and for what it delegates
+/// (`threadAccess.ts`, `IdAllocator.ts`): a hash after two colons, and one part
+/// escaped as an address is, with its `%` in the id.
+pub fn agents_ids() -> [String; 2] {
+    let hash = format!("{:x}", sha2::Sha256::digest(id()));
+    [
+        format!("mcp:launch:{hash}"),
+        format!("thread:delegated-task:command%3Amcp%3A{}", id()),
+    ]
 }
 
 impl<'a> T3<'a> {
@@ -237,9 +249,10 @@ impl<'a> T3<'a> {
         rows.iter().any(|row| row["id"] == id)
     }
 
-    /// Make the project conversations are begun in.
+    /// Make the project conversations are begun in, with an id as T3 gives one
+    /// an agent makes.
     pub fn project(&self, title: &str) -> String {
-        let project = id();
+        let project = format!("mcp:{}", id());
         self.call(
             "projects.mutate",
             &json!({"type": "project.create", "commandId": id(), "projectId": project,
@@ -250,6 +263,11 @@ impl<'a> T3<'a> {
 
     /// Begin a conversation, as the person does in T3's window.
     pub fn begin(&self, project: &str, title: &str, text: &str) -> String {
+        self.begin_as(id(), project, title, text)
+    }
+
+    /// Begin the conversation `thread`.
+    pub fn begin_as(&self, thread: String, project: &str, title: &str, text: &str) -> String {
         // A server that just started asks its agent for its models first.
         let model = || {
             let config = self.call("server.getConfig", &json!({}));
@@ -261,7 +279,6 @@ impl<'a> T3<'a> {
             named.then(|| on[0]["instanceId"].clone())
         };
         let (agent, _) = within(Duration::from_secs(30), model).expect("the agent's model");
-        let thread = id();
         self.call(
             "orchestration.launchThread",
             &json!({

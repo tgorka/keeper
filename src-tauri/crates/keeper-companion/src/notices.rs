@@ -8,7 +8,7 @@
 //!
 //! | Notice | Said by | Heard by |
 //! |---|---|---|
-//! | `Listed`, `RunEnded`, `Settled`, `Archived` | the index | history |
+//! | `Listed`, `ProjectChanged`, `RunEnded`, `Settled`, `Archived` | the index | history |
 //! | `Saved` | history | the index: that row's link changed |
 //! | `HistoryChanged` | history | whoever shows its state |
 //! | `DrivesChanged` | the composition root | history: what could not be written may be now |
@@ -43,6 +43,8 @@ pub enum Notice {
     /// The server's whole list was taken, at a start or after a gap: a run
     /// may have ended meanwhile that no other notice names.
     Listed,
+    /// A project changed: it may be called something else now.
+    ProjectChanged,
     /// A run of this conversation ended.
     RunEnded {
         thread: Box<ThreadRecord>,

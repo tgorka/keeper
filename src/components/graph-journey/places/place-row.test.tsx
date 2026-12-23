@@ -1,7 +1,11 @@
-/** How old a thing is, said short, and how tall the rows of a stone stand (E06-REQ-10). */
-import { describe, expect, it } from "vitest";
+/**
+ * How old a thing is, said short, how tall the rows of a stone stand (E06-REQ-10), and whose a press
+ * on a row is: its own or an act's.
+ */
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PlaceRow } from "./contract";
-import { rowHeight, rowLines, shortAge } from "./place-row";
+import { PlaceRows, rowHeight, rowLines, shortAge, useActs } from "./place-row";
 
 const at = (iso: string) => new Date(iso).getTime();
 /** Local time, as a person reads it: no zone. */
@@ -54,5 +58,174 @@ describe("the rows' height", () => {
       expect(rowHeight(lines, 200)).toBeGreaterThanOrEqual(38);
       expect(rowHeight(lines, 2000)).toBeLessThanOrEqual(64);
     }
+  });
+});
+
+describe("a press on a row", () => {
+  const [archive, open, onSelect] = [vi.fn(() => null), vi.fn(), vi.fn()];
+  const row: PlaceRow = {
+    id: "thread:mcp:launch:1",
+    title: "Berths",
+    target: { to: "elsewhere", run: open },
+    acts: [
+      { id: "settle", label: "Settle", run: () => null },
+      { id: "archive", label: "Archive", run: archive },
+    ],
+  };
+  function Rows() {
+    return (
+      <PlaceRows
+        label="Rows"
+        rows={[row]}
+        width={600}
+        returnedTo={null}
+        selected={null}
+        openAt={0}
+        onTop={() => {}}
+        acts={useActs()}
+        driveOf={() => undefined}
+        onSelect={onSelect}
+        onTarget={(target) => target.to === "elsewhere" && target.run()}
+      />
+    );
+  }
+  const name = () => screen.getByRole("link", { name: "Berths" });
+  const button = (label = "Archive") => screen.getByRole("button", { name: label });
+  const wait = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+  /** The pointer comes onto the row at `x`, over `on`. */
+  const comes = (on: Element, x: number, pointerType = "mouse") => {
+    fireEvent.pointerEnter(name(), { pointerType, clientX: x, clientY: 20 });
+    moves(on, x, pointerType);
+  };
+  const moves = (on: Element, x: number, pointerType = "mouse") =>
+    fireEvent.pointerMove(on, { pointerType, clientX: x, clientY: 20 });
+  const press = async (on: Element, { x = 200, pointerType = "mouse", detail = 1 } = {}) => {
+    const at = { pointerType, clientX: x, clientY: 20, detail };
+    fireEvent.pointerDown(on, at);
+    // The press gives a control the focus, unless somebody takes that away.
+    if (fireEvent.mouseDown(on, at)) (on as HTMLElement).focus();
+    fireEvent.pointerUp(on, at);
+    fireEvent.mouseUp(on, at);
+    fireEvent.click(on, at);
+    if (detail === 2) fireEvent.doubleClick(on, at);
+    await act(async () => {});
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    for (const one of [archive, open, onSelect]) one.mockClear();
+    render(<Rows />);
+  });
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it.each([
+    0, 150, 2_000,
+  ])("is the row's where an act came to lie under it, %d ms on", async (ms) => {
+    comes(button(), 200);
+    await wait(ms);
+    // A hand at rest is not quite still.
+    moves(button(), 202);
+    await wait(ms);
+    await press(button(), { x: 202 });
+    expect(archive).not.toHaveBeenCalled();
+    expect(onSelect).toHaveBeenLastCalledWith(row.id);
+    // The next key is the row's too: Enter opens it, and archives nothing.
+    expect(name()).toHaveFocus();
+    await press(button(), { x: 202, detail: 2 });
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(archive).not.toHaveBeenCalled();
+  });
+
+  it("is an act's once the pointer went to it and stayed a moment", async () => {
+    comes(name(), 20);
+    await wait(1_000);
+    moves(button("Settle"), 120);
+    await wait(400);
+    // Another act is another one to go to.
+    moves(button(), 200);
+    await wait(150);
+    await press(button());
+    expect(archive).not.toHaveBeenCalled();
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    // The second press of a double click comes later, and is no other.
+    await wait(200);
+    await press(button(), { detail: 2 });
+    expect(archive).not.toHaveBeenCalled();
+    expect(open).toHaveBeenCalledTimes(1);
+
+    moves(button(), 215);
+    await wait(350);
+    onSelect.mockClear();
+    await press(button(), { x: 215 });
+    expect(archive).toHaveBeenCalledTimes(1);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("is an act's that was drawn before the pointer came, for the focus in the row", async () => {
+    comes(button(), 200);
+    await press(button());
+    expect(name()).toHaveFocus();
+    // It leaves, and comes back to an act that is there to be seen.
+    comes(button(), 200);
+    await wait(150);
+    await press(button());
+    expect(archive).not.toHaveBeenCalled();
+    comes(button(), 200);
+    await wait(350);
+    await press(button());
+    expect(archive).toHaveBeenCalledTimes(1);
+  });
+
+  it("is the row's when the pointer left the act and came straight back to it", async () => {
+    comes(name(), 20);
+    moves(button(), 200);
+    await wait(1_000);
+    fireEvent.pointerOut(button(), { relatedTarget: name(), pointerType: "mouse" });
+    moves(name(), 100);
+    moves(button(), 200);
+    await wait(100);
+    await press(button());
+    expect(archive).not.toHaveBeenCalled();
+    expect(onSelect).toHaveBeenLastCalledWith(row.id);
+
+    // From its label to its icon it is still on it.
+    moves(button(), 215);
+    await wait(200);
+    const label = screen.getByText("Archive");
+    fireEvent.pointerOut(label, { relatedTarget: button(), pointerType: "mouse" });
+    moves(button(), 216);
+    await wait(150);
+    await press(button(), { x: 216 });
+    expect(archive).toHaveBeenCalledTimes(1);
+  });
+
+  it("is guarded for a pen that hovers as for a mouse, and at once for one that does not", async () => {
+    const pen = { pointerType: "pen" };
+    comes(name(), 200, "pen");
+    await press(button(), pen);
+    expect(archive).not.toHaveBeenCalled();
+    moves(button(), 215, "pen");
+    await wait(350);
+    await press(button(), { ...pen, x: 215 });
+    expect(archive).toHaveBeenCalledTimes(1);
+    // One that draws nothing before it touches comes with its press.
+    fireEvent.pointerEnter(name(), { ...pen, clientX: 200, clientY: 20 });
+    await press(button(), pen);
+    expect(archive).toHaveBeenCalledTimes(2);
+  });
+
+  it("is an act's at once by a finger and by the keyboard", async () => {
+    await press(button(), { pointerType: "touch" });
+    expect(archive).toHaveBeenCalledTimes(1);
+    comes(button(), 200);
+    await press(button());
+    expect(archive).toHaveBeenCalledTimes(1);
+    button().focus();
+    fireEvent.click(button(), { detail: 0 });
+    await act(async () => {});
+    expect(archive).toHaveBeenCalledTimes(2);
   });
 });

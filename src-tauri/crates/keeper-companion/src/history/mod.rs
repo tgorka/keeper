@@ -211,7 +211,12 @@ async fn hear(companion: &Companion, notice: Notice) {
         Notice::Settled(thread) | Notice::Archived(thread) => {
             slot.schedule(*thread, Instant::now())
         }
-        Notice::Listed | Notice::DrivesChanged => sweep(companion).await,
+        Notice::Listed => {
+            consent::name_choices(companion).await;
+            sweep(companion).await;
+        }
+        Notice::ProjectChanged => consent::name_choices(companion).await,
+        Notice::DrivesChanged => sweep(companion).await,
         Notice::Saved { .. } | Notice::HistoryChanged => {}
     }
 }
@@ -246,7 +251,12 @@ async fn sweep(companion: &Companion) {
         match left_out(companion, since_ms, &mut unlisted).await {
             Ok(()) => *lock(&slot.swept) = Some(sequence),
             // What was read of it is written; the rest is read next time.
-            Err(fault) => tracing::debug!(?fault, "companion: the archive was not read whole"),
+            Err(fault) => {
+                tracing::debug!(
+                    fault = fault.word(),
+                    "companion: the archive was not read whole"
+                );
+            }
         }
     }
     // A conversation going on is written when its run ends; one that never
@@ -357,7 +367,10 @@ async fn write_due(companion: &Companion, thread: ThreadRecord) {
         .listing(|listing| listing.thread(&thread.id).cloned())
         .unwrap_or(thread);
     if let Err(fault) = save_thread(companion, thread, false, gate).await {
-        tracing::debug!(?fault, "companion: a conversation was not written");
+        tracing::debug!(
+            fault = fault.word(),
+            "companion: a conversation was not written"
+        );
         *lock(&slot.swept) = None;
     }
 }
@@ -491,6 +504,12 @@ async fn transcript(companion: &Companion, thread_id: &str) -> Result<Vec<Messag
         let page = companion
             .ask(|server| server.transcript(thread_id, from.take()))
             .await?;
+        // Another's words would be kept under this one's name and yes.
+        if page.thread_id != thread_id {
+            return Err(Fault::Refused(
+                "The companion server answered with another conversation.".to_owned(),
+            ));
+        }
         size += page
             .messages
             .iter()
@@ -652,7 +671,7 @@ fn write(
         tracing::warn!(%error, "companion: what the person chose to keep could not be read");
         Unwritten::Stopped(Stopped::Disk)
     })?;
-    if consent::covering(&choices, project) != Some(chosen) {
+    if !consent::covering(&choices, project).is_some_and(|now| now.is(chosen)) {
         return Err(Unwritten::Unchosen);
     }
     match job.drives.drive(&chosen.drive) {
@@ -746,7 +765,7 @@ fn job(
         asked: false,
         yes_ms: 0,
         key: format!("{environment}/{}", thread.project_id),
-        base: base(place::id_part(&thread.id, 8)),
+        base: base(place::short_id(&thread.id)),
         base_whole: base(place::whole_id(&thread.id)),
         date: now.format("%Y-%m-%d").to_string(),
         stamp: now.format("%Y-%m-%d-%H%M").to_string(),

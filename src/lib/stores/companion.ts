@@ -420,9 +420,11 @@ async function withConversation(
   return null;
 }
 
-/** Change one conversation in the companion. */
-export const organizeConversation = (threadId: string, change: OrganizeChange) =>
-  withConversation(threadId, () => ask("companion.organize", { threadId, change }));
+/** Change one conversation in the companion; `until` is a snooze's end. */
+export const organizeConversation = (threadId: string, change: OrganizeChange, until?: number) =>
+  withConversation(threadId, () =>
+    ask("companion.organize", { threadId, change, snoozedUntilMs: until }),
+  );
 
 /** Write one conversation to its session's folder now. */
 export const saveConversation = (threadId: string) =>

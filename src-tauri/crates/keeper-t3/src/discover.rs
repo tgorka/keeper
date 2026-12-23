@@ -25,7 +25,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 
-use keeper_ports::companion::{CompanionError, ServerFacts};
+use keeper_ports::companion::{CompanionError, ServerFacts, THREAD_ID_MAX};
 use serde::Deserialize;
 use serde_json::Value;
 use url::{Host, Url};
@@ -206,19 +206,28 @@ async fn listening(inner: &Inner, places: Vec<Base>) -> Result<Base, CompanionEr
     Err(why)
 }
 
-/// Whether `id` may name a secret and a path segment: T3's are UUIDs.
+/// Whether an address can hold `id` as a segment of its own: `.` and `..` no
+/// URL holds, whatever they are escaped to.
+fn segment(id: &str) -> bool {
+    !matches!(id, "" | "." | "..")
+}
+
+/// Whether `id` may name a secret, and the first segment of a conversation's
+/// address: T3's environment ids are UUIDs.
 pub(crate) fn plain_id(id: &str) -> bool {
-    !id.is_empty()
+    segment(id)
         && id.len() <= 128
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-/// Whether `id` may name a conversation in a path: a plain id that a URL
-/// does not read as `.` or `..`.
+/// Whether `id` may name a conversation. T3's rule for one is any trimmed text
+/// (`makeEntityId`): what an agent began is `mcp:launch:<hash>`, and what it
+/// delegated holds a `%`. [`Base::url`] makes one segment of it, escaped once,
+/// and T3's client and its server each unescape a segment once.
 pub(crate) fn thread_id(id: &str) -> bool {
-    plain_id(id) && !id.chars().all(|c| c == '.')
+    segment(id) && id.chars().count() <= THREAD_ID_MAX && !id.chars().any(char::is_control)
 }
 
 /// The server's facts from its environment document (protocol note §1):

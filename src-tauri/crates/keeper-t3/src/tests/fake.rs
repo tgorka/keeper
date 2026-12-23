@@ -176,7 +176,11 @@ impl FakeT3 {
                             lock(&shared.streams).push(clone);
                         }
                         let shared = Arc::clone(&shared);
-                        std::thread::spawn(move || serve(stream, &shared));
+                        // What a real T3 would log is no log of keeper's.
+                        let quiet = tracing::subscriber::NoSubscriber::new();
+                        std::thread::spawn(move || {
+                            tracing::subscriber::with_default(quiet, || serve(stream, &shared));
+                        });
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(5)),
                 }

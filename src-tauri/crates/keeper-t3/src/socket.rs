@@ -6,7 +6,9 @@
 //! request it sends — the credential with it — at trace level (INV-4).
 //!
 //! From then on each connection is a blocking `tungstenite` client on a thread
-//! of its own, bridged to async by channels. The thread reads for a short
+//! of its own, bridged to async by channels. `tungstenite` logs every message
+//! whole at trace level, titles and folders with it: nothing said on that thread
+//! reaches a log, whatever level the person asks for. The thread reads for a short
 //! time at once, even while bytes trickle in ([`Paced`]), so between two reads
 //! it sends what it was asked to and sees whether it is still wanted: it ends
 //! within a moment of its [`Socket`] being dropped. Every `Chunk` is
@@ -25,6 +27,7 @@ use keeper_ports::companion::{CompanionError, Refusal};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
+use tracing::subscriber::{with_default, NoSubscriber};
 use tungstenite::handshake::client::generate_key;
 use tungstenite::handshake::derive_accept_key;
 use tungstenite::protocol::{Role, WebSocketConfig};
@@ -82,7 +85,7 @@ pub(crate) async fn open(
     };
     std::thread::Builder::new()
         .name("keeper-t3-socket".to_owned())
-        .spawn(move || thread.follow())
+        .spawn(move || with_default(NoSubscriber::new(), || thread.follow()))
         .map_err(|_| CompanionError::Unreachable)?;
     Ok(Socket {
         out,
