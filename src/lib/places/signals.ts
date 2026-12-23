@@ -267,7 +267,7 @@ export const syncSignal: Live<SyncRead> = shared<SyncRead>(NOT_READ, (say) => {
     failed = SYNC_NOT_READ;
     tell();
   };
-  const stop = polled(["sync", "notifications"], SYNC_EVERY_MS, ask, late, true);
+  const stop = polled(["sync", "notifications", "activity"], SYNC_EVERY_MS, ask, late, true);
   return () => {
     stop();
     readSync = null;
@@ -452,7 +452,7 @@ export const deviceSignal = shared<DeviceRead>({ facts: null, failed: false, now
       none();
     }
   };
-  return polled(["activity"], DEVICE_EVERY_MS, ask, none);
+  return polled(["devices"], DEVICE_EVERY_MS, ask, none);
 });
 
 // ── keeper's windows ─────────────────────────────────────────────────────────────────────────

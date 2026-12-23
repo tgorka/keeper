@@ -485,6 +485,28 @@ export function shapeRiver(numbered = true): void {
   sayRiver();
 }
 
+/**
+ * What keeper does, in the drives of {@link shapeRiver} (`?river=modules`; graph-modules E05): of a person's
+ * own drive every module of it, of a team's those a team has, and in the home drive sync alone.
+ */
+export function doingsRiver(): void {
+  const module = (id: string, title: string, parent: string, name: string, priority: number) =>
+    add(id, title, parent, { module: name, priority });
+  const own = { sync: 10, devices: 20, jobs: 40, notifications: 50 };
+  const team = { sync: 10, jobs: 40, notifications: 50 };
+  for (const [prefix, parent, modules] of [
+    ["m", RIVER_IDS.root, own],
+    ["mt", TEAM_IDS.folder, team],
+    ["mh", HOME_IDS.folder, { sync: 10 }],
+  ] as const) {
+    const activity = `${prefix}-activity`;
+    module(activity, "activity", parent, "activity", 70);
+    for (const [name, priority] of Object.entries(modules)) {
+      module(`${prefix}-${name}`, name, activity, name, priority);
+    }
+  }
+}
+
 /** What stones and opened stones say of themselves: a person's texts, a model's, and one of each state. */
 function sayRiver(): void {
   const { say } = growRiver;

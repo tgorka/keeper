@@ -1906,6 +1906,7 @@ export default function RiverView({
   const focusedId = frame?.focus ?? null;
   const onPlace = walk.standing?.id ?? null;
   const selectedLink = selection?.node?.link ?? null;
+  const selectedId = selection?.id ?? null;
   const here = useMemo<Here>(
     () => ({
       place: onPlace,
@@ -1916,9 +1917,17 @@ export default function RiverView({
           ? []
           : linksOf(atlas, focusedId)),
         ...(selectedLink === null || standing || onPlace !== null ? [] : [selectedLink]),
+        // A folder of several drives is one row, with a link in each.
+        ...(selectedLink === null ||
+        selectedId === null ||
+        atlas === null ||
+        standing ||
+        onPlace !== null
+          ? []
+          : linksOf(atlas, selectedId)),
       ],
     }),
-    [atlas, focusedId, onPlace, keptHere?.id, selectedLink, standing],
+    [atlas, focusedId, onPlace, keptHere?.id, selectedLink, selectedId, standing],
   );
 
   const pinningNow = useRef<{
@@ -2003,7 +2012,16 @@ export default function RiverView({
     ({ id }: SavedSearch) => keptReading(answers[id] ?? UNREAD),
     [answers],
   );
-  const places = usePlaces({ port, client, atlas, tick: river.tick, here, own, searchReading });
+  const places = usePlaces({
+    port,
+    client,
+    atlas,
+    tick: river.tick,
+    hidden: shown.hidden,
+    here,
+    own,
+    searchReading,
+  });
   placesNow.current = places.byId;
   const pinning = usePinning(places, setRefusal);
   const { cancel: cancelPinning } = pinning;
@@ -2037,7 +2055,11 @@ export default function RiverView({
   const saidThere = [...(placeHere?.face.rows ?? []), ...(placeHere?.face.links ?? [])].flatMap(
     ({ target }) => (target?.to === "place" ? [target.id] : []),
   );
-  const showing = [...new Set([...flagIds, onPlace, places.inFolder?.id, ...saidThere])]
+  // So does a strip, of the ones that are part of its own.
+  const partsThere = places.inFolder?.face.rows.flatMap(({ part }) => part ?? []) ?? [];
+  const showing = [
+    ...new Set([...flagIds, onPlace, places.inFolder?.id, ...saidThere, ...partsThere]),
+  ]
     .filter((id) => id != null)
     .join();
   const { showing: sayShowing } = port ?? {};

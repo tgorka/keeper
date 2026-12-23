@@ -361,6 +361,33 @@ pub const RECORDINGS_SETTINGS_FILL: &str = "recordings.settings";
 /// E03 S5); its component id is its own id.
 pub const RECORDINGS_OPEN_FILL: &str = "recordings.open";
 
+/// Fill: what runs in the person's drives, and what each module below the node
+/// of `activity` says in one line (D-82); its component id is its own id, as
+/// is that of each of the seven after it.
+pub const ACTIVITY_VIEW_FILL: &str = "activity.view";
+
+/// Fill: how each drive stands with its server, on a node of `sync`.
+pub const SYNC_VIEW_FILL: &str = "sync.view";
+
+/// Fill: what this device keeps of each drive.
+pub const SYNC_SETTINGS_FILL: &str = "sync.settings";
+
+/// Fill: what this device uses now, on a node of `devices`.
+pub const DEVICES_VIEW_FILL: &str = "devices.view";
+
+/// Fill: this device's name.
+pub const DEVICES_SETTINGS_FILL: &str = "devices.settings";
+
+/// Fill: the jobs that run, wait or failed, on a node of `jobs`. Their section
+/// of Settings is a press away, so they have no settings of their own.
+pub const JOBS_VIEW_FILL: &str = "jobs.view";
+
+/// Fill: what needs the person, on a node of `notifications`.
+pub const NOTIFICATIONS_VIEW_FILL: &str = "notifications.view";
+
+/// Fill: the switches of notifications.
+pub const NOTIFICATIONS_SETTINGS_FILL: &str = "notifications.settings";
+
 /// The modules whose slots the app module fills: `files`, the host of
 /// Files' header (story 123.7), optional so a list without it still starts.
 pub static REQUIRES: &[Requirement] = &[Requirement {
@@ -818,7 +845,16 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         SlotDecl {
             id: NODE_VIEW_SLOT,
             agents: false,
-            order: &[RECORDINGS_VIEW_FILL, CALENDAR_VIEW_FILL, INBOX_VIEW_FILL],
+            order: &[
+                RECORDINGS_VIEW_FILL,
+                CALENDAR_VIEW_FILL,
+                INBOX_VIEW_FILL,
+                ACTIVITY_VIEW_FILL,
+                SYNC_VIEW_FILL,
+                DEVICES_VIEW_FILL,
+                JOBS_VIEW_FILL,
+                NOTIFICATIONS_VIEW_FILL,
+            ],
         },
         SlotDecl {
             id: NODE_CREATE_SLOT,
@@ -828,7 +864,12 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         SlotDecl {
             id: NODE_SETTINGS_SLOT,
             agents: false,
-            order: &[RECORDINGS_SETTINGS_FILL],
+            order: &[
+                RECORDINGS_SETTINGS_FILL,
+                SYNC_SETTINGS_FILL,
+                DEVICES_SETTINGS_FILL,
+                NOTIFICATIONS_SETTINGS_FILL,
+            ],
         },
         SlotDecl {
             id: NODE_OPEN_SLOT,
@@ -882,6 +923,56 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             id: RECORDINGS_SETTINGS_FILL,
             slot: NODE_SETTINGS_SLOT,
             component: RECORDINGS_SETTINGS_FILL,
+            condition: Condition::ALWAYS,
+        },
+        // Always: each of what keeper does says by itself what this device has of it,
+        // and stands on a stone of its own where no drive has its node (D-82).
+        SlotFill {
+            id: ACTIVITY_VIEW_FILL,
+            slot: NODE_VIEW_SLOT,
+            component: ACTIVITY_VIEW_FILL,
+            condition: Condition::ALWAYS,
+        },
+        SlotFill {
+            id: SYNC_VIEW_FILL,
+            slot: NODE_VIEW_SLOT,
+            component: SYNC_VIEW_FILL,
+            condition: Condition::ALWAYS,
+        },
+        SlotFill {
+            id: SYNC_SETTINGS_FILL,
+            slot: NODE_SETTINGS_SLOT,
+            component: SYNC_SETTINGS_FILL,
+            condition: Condition::ALWAYS,
+        },
+        SlotFill {
+            id: DEVICES_VIEW_FILL,
+            slot: NODE_VIEW_SLOT,
+            component: DEVICES_VIEW_FILL,
+            condition: Condition::ALWAYS,
+        },
+        SlotFill {
+            id: DEVICES_SETTINGS_FILL,
+            slot: NODE_SETTINGS_SLOT,
+            component: DEVICES_SETTINGS_FILL,
+            condition: Condition::ALWAYS,
+        },
+        SlotFill {
+            id: JOBS_VIEW_FILL,
+            slot: NODE_VIEW_SLOT,
+            component: JOBS_VIEW_FILL,
+            condition: Condition::ALWAYS,
+        },
+        SlotFill {
+            id: NOTIFICATIONS_VIEW_FILL,
+            slot: NODE_VIEW_SLOT,
+            component: NOTIFICATIONS_VIEW_FILL,
+            condition: Condition::ALWAYS,
+        },
+        SlotFill {
+            id: NOTIFICATIONS_SETTINGS_FILL,
+            slot: NODE_SETTINGS_SLOT,
+            component: NOTIFICATIONS_SETTINGS_FILL,
             condition: Condition::ALWAYS,
         },
         // Always: a recording listed here plays here, or says what is missing.
@@ -969,8 +1060,8 @@ mod tests {
         // Files' header slot is the files module's since 123.7; a node has four.
         assert_eq!(CONTRIBUTIONS.slots.len(), 5);
         // A file's export and attach, what Recordings, the Calendar and Inbox say on a node, a new recording,
-        // the settings of recordings and how one opens.
-        assert_eq!(CONTRIBUTIONS.fills.len(), 8);
+        // the settings of recordings and how one opens; and what keeper does: five views, three settings.
+        assert_eq!(CONTRIBUTIONS.fills.len(), 16);
     }
 
     /// E03-REQ-01, E03-REQ-03: a node's four slots take modules' fills alone,

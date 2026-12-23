@@ -103,13 +103,13 @@ function declare(...fills: string[]): void {
   });
 }
 
-/** The registry with `fill` alone in `node/view/v1`, however many modules keeper has by now. */
-function declareOnly(fill: string): void {
+/** The registry with `module` alone on its nodes, however many modules keeper has by now. */
+function declareOnly(module: string): void {
   const { registry } = shellRegistryStore.getState();
   if (registry === null) throw new Error("no registry");
   const slots = registry.slots.map((slot) =>
-    slot.id === "node/view/v1"
-      ? { ...slot, fills: slot.fills.filter(({ id }) => id === fill) }
+    slot.id.startsWith("node/")
+      ? { ...slot, fills: slot.fills.filter(({ id }) => id.startsWith(`${module}.`)) }
       : slot,
   );
   shellRegistryStore.setState({ registry: { ...registry, slots } });
@@ -188,7 +188,7 @@ describe("the nodes of a module (E03-REQ-02, E03-REQ-03)", () => {
     given = [];
     standing = 0;
     bound.views = { "recordings.view": Probe };
-    declareOnly("recordings.view");
+    declareOnly("recordings");
     const watched: string[] = [];
     const transport: CoreTransport = {
       async call(operation, input) {
@@ -578,6 +578,7 @@ describe("a module on the real map", () => {
   });
 
   it("nobody knows is a plain list that keeps its properties (E03-REQ-05)", async () => {
+    declareOnly("recordings");
     bound.views = { "recordings.view": TidesPlace };
     rig();
     growRiver.folder("x-far", "Far away", RIVER_IDS.root, { module: "teleport", priority: 1 });
@@ -619,16 +620,23 @@ describe("the feeds of the map (E03-REQ-07)", () => {
     ),
   );
 
-  it("write no graph event when they are mounted, refreshed and taken away", async () => {
+  /** Every feed over the mocked shell, all of them looked at; what each asks of keeper is written down. */
+  async function overTheShell() {
     Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
     installMockShell();
     vi.useFakeTimers();
     vi.spyOn(console, "debug").mockImplementation(() => {});
     vi.spyOn(console, "info").mockImplementation(() => {});
     companionStore.setState({ on: true });
-    resetRiverFixture();
-    growRiver.folder("x-audio", "Audio", RIVER_IDS.root, { module: "recordings" });
-
+    const commands: string[] = [];
+    const internals = Reflect.get(window, "__TAURI_INTERNALS__") as {
+      invoke(command: string, ...rest: unknown[]): unknown;
+    };
+    const { invoke } = internals;
+    internals.invoke = (command, ...rest) => {
+      commands.push(command);
+      return invoke(command, ...rest);
+    };
     const shell = createTauriCoreTransport("test");
     const called: string[] = [];
     const ears = new Set<(frame: CoreFrame) => void>();
@@ -646,16 +654,34 @@ describe("the feeds of the map (E03-REQ-07)", () => {
         },
       }),
     );
-
     const { unmount } = render(<PlaceFeeds />);
     // All of them are looked at, so all of them read.
     act(() => showPlaces([...PLACE_ORDER]));
     await pass(1_000);
     await pass(5_000);
-    const places = () => publishedStore.getState().places;
-    expect(places().find(({ id }) => id === "recordings")?.folders).toEqual([
-      "keeper://d/tgdrive/node/x-audio",
-    ]);
+    return {
+      called,
+      commands,
+      ears,
+      async close() {
+        act(() => showPlaces([]));
+        unmount();
+        await pass(60_000);
+        companionStore.setState({ on: null });
+        clearMocks();
+        Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+        vi.restoreAllMocks();
+      },
+    };
+  }
+  const places = () => publishedStore.getState().places;
+  const place = (id: string) => places().find((one) => one.id === id);
+
+  it("write no graph event when they are mounted, refreshed and taken away", async () => {
+    resetRiverFixture();
+    growRiver.folder("x-audio", "Audio", RIVER_IDS.root, { module: "recordings" });
+    const { called, ears, close } = await overTheShell();
+    expect(place("recordings")?.folders).toEqual(["keeper://d/tgdrive/node/x-audio"]);
     const mounted = called.length;
     for (let round = 1; round <= 5; round += 1) {
       for (const heard of ears) {
@@ -664,19 +690,43 @@ describe("the feeds of the map (E03-REQ-07)", () => {
       await pass(60_000);
     }
     expect(called.slice(mounted)).toContain("graph.find");
-    act(() => showPlaces([]));
-    unmount();
-    await pass(60_000);
+    await close();
     expect(places()).toEqual([]);
 
     for (const write of ["edit", "apply", "enqueue", "propose"]) {
       expect(changing).toContain(`graph.${write}`);
     }
     expect(called.filter((operation) => changing.has(operation))).toEqual([]);
+  });
 
-    companionStore.setState({ on: null });
-    clearMocks();
-    Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
-    vi.restoreAllMocks();
+  it("only read, however often: an hour of what keeper does writes nothing (E05-REQ-05)", async () => {
+    resetRiverFixture();
+    const doings = ["activity", "sync", "devices", "jobs", "notifications"];
+    for (const module of doings) {
+      growRiver.folder(`x-${module}`, `My ${module}`, RIVER_IDS.root, { module });
+    }
+    const { called, commands, close } = await overTheShell();
+    for (const module of doings) {
+      expect(place(module)?.folders).toEqual([`keeper://d/tgdrive/node/x-${module}`]);
+    }
+    const settled = { called: called.length, commands: commands.length };
+    for (let minute = 0; minute < 60; minute += 1) await pass(60_000);
+    const hour = commands.slice(settled.commands);
+    // Five seconds apart: as often as anything here is read.
+    for (const reading of ["files_sync_overview", "device_facts"]) {
+      expect(hour.filter((command) => command === reading)).toHaveLength(720);
+    }
+    // No graph moved, so none was asked again, and nothing the catalogue calls a change was called.
+    expect(called.slice(settled.called).filter((one) => one.startsWith("graph."))).toEqual([]);
+    expect(called.filter((operation) => changing.has(operation))).toEqual([]);
+    // What the window asks beside the catalogue has no such word: of a graph and the files, these reads alone.
+    const asked = new Set(commands.filter((command) => /^(files|graph)_/.test(command)));
+    expect([...asked].sort()).toEqual([
+      "files_readonly_list",
+      "files_readonly_roots",
+      "files_roles",
+      "files_sync_overview",
+    ]);
+    await close();
   });
 });

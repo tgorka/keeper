@@ -623,6 +623,33 @@
             "capability": null,
             "tier": null
           }
+        },
+        {
+          "id": "sync.settings",
+          "module": "app",
+          "component": "sync.settings",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "devices.settings",
+          "module": "app",
+          "component": "devices.settings",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "notifications.settings",
+          "module": "app",
+          "component": "notifications.settings",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
         }
       ]
     },
@@ -652,6 +679,51 @@
           "id": "inbox.view",
           "module": "app",
           "component": "inbox.view",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "activity.view",
+          "module": "app",
+          "component": "activity.view",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "sync.view",
+          "module": "app",
+          "component": "sync.view",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "devices.view",
+          "module": "app",
+          "component": "devices.view",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "jobs.view",
+          "module": "app",
+          "component": "jobs.view",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "notifications.view",
+          "module": "app",
+          "component": "notifications.view",
           "condition": {
             "capability": null,
             "tier": null

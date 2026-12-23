@@ -1,13 +1,13 @@
 /**
  * The work keeper does for the person, worded (epic-journey-places, story 7): the jobs of their
- * domains and the agents' conversations, as Activity lists them and the notices tell them. Pure.
+ * domains and the agents' conversations, as Jobs and Activity list them and the notices tell them. Pure.
  */
-import type { AgentSessionRowVm, JobsVm, JobVm } from "@/lib/ipc/client";
+import type { AgentSessionRowVm, JobCommandVm, JobsVm, JobVm } from "@/lib/ipc/client";
 
 const DAY_MS = 24 * 60 * 60_000;
 /** The server keeps every job, so a failure of long ago is history, not something to look at. */
 const FAILED_LISTED_MS = 7 * DAY_MS;
-/** Activity's flag speaks of what failed in the last day; its stone lists the rest of the week. */
+/** The flag of Jobs speaks of what failed in the last day; its stone lists the rest of the week. */
 export const FAILED_SAID_MS = DAY_MS;
 
 /** What the server's kinds do, as a person would say it. */
@@ -46,6 +46,25 @@ function jobsIn(jobs: JobsVm | null, wanted: (job: JobVm) => boolean): ListedJob
 
 export const runningJobs = (jobs: JobsVm | null): ListedJob[] =>
   jobsIn(jobs, ({ state }) => state === "claimed");
+
+/** The jobs nobody took yet, the newest first. */
+export const waitingJobs = (jobs: JobsVm | null): ListedJob[] =>
+  jobsIn(jobs, ({ state }) => state === "queued");
+
+/** A job asked for on this device that its domain does not list yet. */
+export interface AskedJob {
+  domain: string;
+  asked: JobCommandVm;
+}
+
+/** Only a submit names a kind, and one that was refused waits for nothing. */
+export const askedHere = (jobs: JobsVm | null): AskedJob[] =>
+  (jobs?.domains ?? []).flatMap(({ domain, jobs: listed, pending }) =>
+    pending
+      .filter(({ kind, state }) => kind !== null && state !== "refused")
+      .filter(({ jobId }) => !listed.some(({ id }) => id === jobId))
+      .map((asked) => ({ domain, asked })),
+  );
 
 /** The jobs that failed or were given up in the last week, the newest first. */
 export function failedJobs(jobs: JobsVm | null, nowMs: number): ListedJob[] {

@@ -6,10 +6,24 @@
 import { useMemo } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
-import type { PlaceAct, PlaceFace } from "@/components/graph-journey/places/contract";
+import type { PlaceAct, PlaceFace, PlaceLink } from "@/components/graph-journey/places/contract";
+import { nodeLink } from "@/lib/links/keeper-link";
+import type { SettingsNode } from "./module-nodes";
 
 /** What a module's fill says of its settings. */
 export type NodeSettings = Pick<PlaceFace, "lead" | "settings" | "links" | "note">;
+
+/** The nodes that hold a module's settings, each a neighbour of its stone. */
+export const configuredBy = (nodes: readonly SettingsNode[]): PlaceLink[] =>
+  nodes.map(({ domain, server, node, title }) => ({
+    id: `settings:${domain}/${node}`,
+    verb: "Configures",
+    inward: true,
+    title,
+    icon: "gear",
+    drive: { domain, server },
+    target: { to: "node", link: nodeLink(domain, node) },
+  }));
 
 /**
  * By module: `null` closed, `"asked"` from the press until its fill has said them, `"failed"` closed

@@ -170,6 +170,8 @@ export interface PlaceRow {
   fresh?: boolean;
   /** It belongs to the row above it that is not inset: a file under its drive. */
   inset?: boolean;
+  /** The id of a feature that is part of this one: the strip on its folder has this row too. */
+  part?: string;
   target?: PlaceTarget;
   acts?: PlaceAct[];
 }
@@ -291,7 +293,16 @@ export interface PlaceVm {
   reading: PlaceReading;
   face: PlaceFace;
   ties: PlaceTie[];
+  /**
+   * What it says of some drives alone, by their domains: on the stone of those drives' folders nothing
+   * else stands (graph-modules E05-REQ-07). `null`: it knows nothing of them. Absent: it is not a
+   * drive's to say, or each row says whose it is.
+   */
+  within?(domains: readonly string[]): PlaceSaid | null;
 }
+
+/** What a place says somewhere. */
+export type PlaceSaid = Pick<PlaceVm, "reading" | "face">;
 
 // ── What keeper's shell gives the map ────────────────────────────────────────────────────────
 

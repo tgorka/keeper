@@ -221,6 +221,7 @@ import {
 } from "./recording-open-fixture";
 import { stopped } from "./river-cypher-fixture";
 import {
+  doingsRiver,
   growRiver,
   MODULE_IDS,
   RIVER_DOMAIN,
@@ -10379,7 +10380,10 @@ if (riverParam === "inbox") shapeInbox();
 else if (modulesParam) {
   shapeRiver(riverParam === "modules");
   // What the calendar's fixture says was recorded during its Planning.
-  if (riverParam === "modules") growRiver.folder("mt-talk", "planning-talk", MODULE_IDS.calls);
+  if (riverParam === "modules") {
+    growRiver.folder("mt-talk", "planning-talk", MODULE_IDS.calls);
+    doingsRiver();
+  }
 } else if (riverParam === "topics") {
   // `?profile=2` has the second drive at an older profile, which has no topics.
   const beta = new URLSearchParams(window.location.search).get("profile");

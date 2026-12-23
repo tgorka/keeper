@@ -801,7 +801,7 @@ const NO_ROWS: readonly PlaceRow[] = [];
  * The same feature on its own folder's stone: a strip above the folder's list, never over it. What is
  * true and what can be done, a line each; what an act asks stands between them while it asks, and
  * takes the room it needs from the list. The feature's own rows are not here: `onAll` opens the stone
- * that has them.
+ * that has them. The features that are part of it are, a line each with what it says now.
  */
 export function PlaceStrip({
   place,
@@ -815,6 +815,7 @@ export function PlaceStrip({
   const strip = useRef<HTMLDivElement>(null);
   const takeBack = useQuestion(strip, face.cancel, acts);
   const focus = useKeptFocus(strip, NO_ROWS);
+  const parts = face.rows.filter(({ part }) => part !== undefined);
   return (
     // biome-ignore lint/a11y/useSemanticElements: what the feature says on this stone, not a form's fieldset.
     <div
@@ -834,7 +835,10 @@ export function PlaceStrip({
     >
       <div className="place-strip-line place-strip-head">
         <div className="place-strip-says" tabIndex={-1} data-focus-home="">
-          {(speaks(reading) || !face.lead) && <State reading={reading} level={face.level} />}
+          {/* A reading that is these drives' own is why it stands here. */}
+          {(speaks(reading) || !face.lead || place.within !== undefined) && (
+            <State reading={reading} level={face.level} />
+          )}
           {face.lead && (
             <p className="place-strip-lead" title={face.lead}>
               {face.lead}
@@ -875,6 +879,27 @@ export function PlaceStrip({
               );
             })}
         </div>
+      )}
+      {parts.length > 0 && (
+        <ul className="place-strip-parts" aria-label={`What ${place.title} is made of`}>
+          {parts.map(({ id, title, detail, icon, tone = "quiet", target }) => (
+            <li key={id}>
+              <button
+                type="button"
+                className="place-strip-part"
+                data-tone={tone}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (target !== undefined) onTarget(target);
+                }}
+              >
+                {icon !== undefined && <PlaceGlyph icon={icon} className="place-stone-act-icon" />}
+                <span className="place-strip-part-name">{title}</span>
+                <span className="place-strip-part-says">{detail}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
       )}
       {(face.acts.length > 0 || takeBack !== null || onAll !== undefined) && (
         <div className="place-strip-line place-strip-does">
