@@ -139,14 +139,14 @@ more than 64 MB. What was fetched stays in the file cache, as every file does.
 
 **What it costs**, measured on 23 December 2026 over an invented tree of 77 projects: 34,000 files of
 640 MB together, of them 25,500 source files of 396 MB, beside 2,000 notes. The computer has 16 threads and
-was busy with other work (a load of 33).
+was busy with other work (a load of 20 to 25).
 
 | What | |
 | --- | --- |
-| to read it all, once it is on the disk | 77 seconds, the notes within the first 9 |
+| to read it all, once it is on the disk | 48 seconds, the notes within the first 8 |
 | the index's file | 688 MB, of them 62 MB without source code: 1.6 times what the source files take |
-| a question of the bar, typed letter by letter | half of them within 37 ms, 19 of 20 within 92 ms |
-| to switch it off | the words are gone after 63 seconds, and the disk has the room back after 81 |
+| a question of the bar, typed letter by letter | half of them within 18 ms, 19 of 20 within 63 ms |
+| to switch it off | the words are gone after 29 seconds, and the disk has the room back after 50 |
 
 What is fetched takes its own room in the file cache beside that. To make the table again:
 

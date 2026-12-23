@@ -339,13 +339,18 @@ fn source_code_waits_until_it_is_known_what_is_left_out() {
     let asked = Asked(indexes);
     asked.until_words("lighthouse", &["readme.md"]);
     asked.until_built();
-    assert_eq!(world.bytes.asked(), [id(9)], "the note alone");
+    // Nor when the drive moves meanwhile, and it is looked at once more.
+    world.file(60, ROOT, "later.rs", "let later = keepOf60(1);\n");
+    asked.until_words("later", &["later.rs"]);
+    world.file(61, ROOT, "later.md", "The lighthouse again.");
+    until("the second note", || asked.words("lighthouse").len() == 2);
+    assert_eq!(world.bytes.asked(), [id(9), id(61)], "the notes alone");
     // The domain's documents are here, and none of them is a list.
     general
         .subscribe(Unit::of("dir", "general"))
         .expect("a unit");
     general.sync_now();
-    until("it is read", || asked.words("keep").len() == 40);
+    until("it is read", || asked.words("keep").len() == 41);
 }
 
 /// There is room for so much source code, whatever a drive has; what was changed

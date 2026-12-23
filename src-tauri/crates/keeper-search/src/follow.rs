@@ -208,8 +208,9 @@ struct Writer<'a> {
     /// How they stood then, and when everything is compared all the same.
     looked: Option<Looked>,
     whole_at: Instant,
-    /// What the drive left out then, and where its folders were.
-    rules: Option<SearchDoc>,
+    /// What the drive left out then and whether that was known, and where its
+    /// folders were.
+    rules: Option<(SearchDoc, bool)>,
     places: Option<Places>,
     /// That is known: until then nothing is given to the encoder, and no source
     /// code is asked for.
@@ -540,15 +541,17 @@ impl<'a> Writer<'a> {
         let began = Instant::now();
         let changed = self.seen != Some(now) || self.rules_at.is_some_and(|at| at <= began);
         if changed && began >= self.pass_at {
-            let told = left::rules(drive, db, self.rules.as_ref())?;
-            let was_ruled = std::mem::replace(&mut self.ruled, told.known);
+            // What was only taken for want of better is no answer to go on with.
+            let last = self.rules.as_ref().filter(|(_, known)| *known);
+            let told = left::rules(drive, db, last.map(|(rules, _)| rules))?;
+            self.ruled = told.known;
             self.rules_at = match (told.again, told.known) {
                 (true, _) => Some(began + RULES),
                 (false, false) => Some(began + UNKNOWN),
                 (false, true) => None,
             };
-            let rules = told.rules;
-            let ruled = self.rules.as_ref() != Some(&rules) || was_ruled != told.known;
+            let rules = (told.rules, told.known);
+            let ruled = self.rules.as_ref() != Some(&rules);
             if !ruled && self.seen.is_some_and(|seen| seen.own == now.own) {
                 // A row of the general domain that says nothing of the search.
                 self.seen = Some(now);
@@ -571,7 +574,7 @@ impl<'a> Writer<'a> {
                 // that fails has written some of them all the same.
                 self.line.clear();
                 let before = self.places.take().filter(|_| !ruled);
-                let by = (&rules, told.known);
+                let by = (&rules.0, rules.1);
                 let (moved, places) = write::pass(drive, db, halves, by, before, &stopping)?;
                 self.places = Some(places);
                 if moved.any {

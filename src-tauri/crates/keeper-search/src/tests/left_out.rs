@@ -377,6 +377,11 @@ fn what_is_not_known_yet_is_given_to_no_model() {
         meant(&asked).is_empty(),
         "its words alone, until it is known"
     );
+    // Also when the drive moves meanwhile, and it is looked at once more.
+    world.file(26, 9, "g.md", text("wilga"));
+    asked.until_words("wilga", &["g.md"]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(meant(&asked).is_empty());
     general
         .subscribe(Unit::of("dir", "general"))
         .expect("a unit");
@@ -384,7 +389,7 @@ fn what_is_not_known_yet_is_given_to_no_model() {
         .mutate(vec![rules_row("general", EXCLUDED)])
         .expect("rows");
     general.sync_now();
-    until_meant(&asked, &["f.md"]);
+    until_meant(&asked, &["f.md", "g.md"]);
     assert_eq!(asked.words("kruk"), ["e.md"]);
     drop(asked);
 
