@@ -6080,7 +6080,9 @@ pub(crate) const RECOVERY_KEY_KEY_PREFIX: &str = "recovery_key/";
 /// lifetime-of-account reconnect supervisor is spawned to re-enable the send
 /// queue on every transition back into `Running`; its `JoinHandle` is returned
 /// for the caller to store on the `AccountHandle`.
-#[tracing::instrument(skip(platform, session, archive, life), fields(account_id = %account_id))]
+// `skip_all`: the notification settings name the chat that is open, and this span
+// stands in every line of the account's.
+#[tracing::instrument(skip_all, fields(account_id = %account_id))]
 async fn activate(
     platform: &Arc<dyn Platform>,
     account_id: &str,
