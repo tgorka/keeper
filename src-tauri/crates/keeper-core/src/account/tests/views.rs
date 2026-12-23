@@ -96,23 +96,16 @@ fn state_of(view: &View, said: &str) -> Option<Option<SendState>> {
     })
 }
 
-/// A render key names a message in one view only: each begins with its own
-/// view's id. Without it one key would be two messages here: the views number
-/// the older page's differently.
+/// A render key names a message in one view only: each begins with its own view's id.
+/// What follows is the SDK's own count, which may be the same in two views: without the
+/// view's id one key would then name two messages.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_views_of_a_room_share_no_key() {
     let (_server, _person, first, second) = two_views().await;
-    let (one, two) = (
-        first.key("mine before").await,
-        second.key("mine before").await,
-    );
-    let number = |view: &View, key: &str| -> String {
-        let begins = format!("v{}-", view.id);
-        key.strip_prefix(&begins)
-            .expect("its view's key")
-            .to_owned()
-    };
-    assert_ne!(number(&first, &one), number(&second, &two));
+    for view in [&first, &second] {
+        let key = view.key("mine before").await;
+        assert!(key.starts_with(&format!("v{}-", view.id)), "{key}");
+    }
     let keys = |view: &View| -> Vec<String> {
         let items = view.drawn.items().into_iter();
         let messages = items.filter_map(|item| match item {

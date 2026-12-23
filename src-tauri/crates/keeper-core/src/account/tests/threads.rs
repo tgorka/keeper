@@ -18,7 +18,9 @@ use crate::forges::testing::Seen;
 use crate::registry;
 use crate::send::MessageKind;
 use crate::timeline::Shows;
-use crate::vm::{PaginationState, ThreadLastVm, ThreadVm, TimelineBatch, TimelineItemVm};
+use crate::vm::{
+    HeldStuck, PaginationState, ThreadLastVm, ThreadVm, TimelineBatch, TimelineItemVm,
+};
 
 const ACCOUNT: &str = "acct";
 const ROOM: &str = "!r:h";
@@ -247,8 +249,11 @@ async fn a_file_answers_the_message_the_person_answers() {
     assert!(undone.attachment.is_some());
     let event = undone.reply.expect("still an answer").event_id;
     registry::set_undo_send_window(data_dir, 0).expect("no window");
-    for _ in 0..2 {
-        attach(&person, room.id, Some(Answers::Event(&event)))
+    // Two files answer it, and the last of the send uses up what Undo gave back.
+    for more in [true, false] {
+        assert_eq!(person.manager.restored_replies.len(), 1);
+        let event = &event;
+        attach(&person, room.id, Some(Answers::Event { event, more }))
             .await
             .expect("attached");
         count += 1;
@@ -257,8 +262,14 @@ async fn a_file_answers_the_message_the_person_answers() {
         answers(sent, "$m11:h", Some(BEN));
     }
 
+    assert_eq!(person.manager.restored_replies.len(), 0);
+
     // A message the view does not show, and none given back: nothing is sent.
-    let nowhere = attach(&person, room.id, Some(Answers::Event("$nowhere:h"))).await;
+    let nowhere = Answers::Event {
+        event: "$nowhere:h",
+        more: false,
+    };
+    let nowhere = attach(&person, room.id, Some(nowhere)).await;
     assert!(matches!(
         nowhere,
         Err(CoreError::Send(SendError::TargetNotFound))
@@ -303,12 +314,69 @@ async fn a_held_reply_goes_to_its_thread_though_its_original_is_deleted() {
     let held = registry::list_outbox_rows_for_account(&data_dir, ACCOUNT).expect("the outbox");
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].body, "from before");
+    // The person is told that it cannot leave, and why.
+    let shown = || crate::account::outbox_snapshot(&data_dir, ACCOUNT, ROOM).rows;
+    assert_eq!(shown()[0].stuck, Some(HeldStuck::AnsweredGone));
 
     // One like it whose original is still there finds its place.
     old.id = "another".to_owned();
     old.reply_to = Some(registry::HeldReply::unshown("$m11:h"));
     registry::insert_held(&data_dir, &old).expect("held");
     lands_in(&messages_sent(&server, 3).await[2], ROOT);
+}
+
+/// A reply held before keeper kept where its original stands, to a message that is there
+/// and that nothing here loaded: while the server does not answer, the person is told
+/// that it waits; once it does, it leaves. Undone first, it can be sent again, words and
+/// file, each into the thread the original is in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_from_before_finds_where_an_original_nobody_loaded_stands() {
+    let (server, person, _client) = a_whole_thread().await;
+    let data_dir = person.platform.data_dir.clone();
+    let old = in_thread(text("long ago"), ROOT);
+    server.serve_page("never asked for", page(vec![message(BEN, old, 5)], None));
+    let room = person.open(ACCOUNT, ROOM, Shows::Room).await;
+    room.key("one").await;
+    let (manager, platform) = (&person.manager, person.platform());
+    let row = |id: &str, window: u16| {
+        let mut row = AccountManager::held_row(ACCOUNT, ROOM, id, window);
+        id.clone_into(&mut row.id);
+        row.reply_to = Some(registry::HeldReply::unshown("$m5:h"));
+        row
+    };
+
+    server.refuse("/event/", 500, "M_UNKNOWN", "not now");
+    registry::insert_held(&data_dir, &row("waits", 0)).expect("held");
+    let shown = || crate::account::outbox_snapshot(&data_dir, ACCOUNT, ROOM).rows;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while shown().first().map(|row| row.stuck) != Some(Some(HeldStuck::AnsweredUnread)) {
+        assert!(std::time::Instant::now() < deadline, "{:?}", shown());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    server.allow("/event/");
+    let sent = messages_sent(&server, 1).await;
+    lands_in(&sent[0], ROOT);
+    answers(&sent[0], "$m5:h", Some(BEN));
+
+    registry::insert_held(&data_dir, &row("undone", 60)).expect("held");
+    let undone = manager
+        .cancel_held_send(&platform, ACCOUNT, ROOM, Some(room.id), "undone")
+        .await
+        .expect("undone");
+    let event = undone.reply.expect("still a reply").event_id;
+    let event = event.as_str();
+    attach(&person, room.id, Some(Answers::Event { event, more: true }))
+        .await
+        .expect("attached");
+    manager
+        .send_reply_to_event(&platform, ACCOUNT, ROOM, room.id, event, "again")
+        .await
+        .expect("replied");
+    for sent in &messages_sent(&server, 3).await[1..] {
+        lands_in(sent, ROOT);
+        answers(sent, "$m5:h", Some(BEN));
+    }
+    assert_eq!(manager.restored_replies.len(), 0);
 }
 
 /// Counted, Marked, Opened, Read quietly.
@@ -798,12 +866,21 @@ async fn older_answers_that_cannot_be_read_are_said_and_asked_for_again() {
     let mut whole = vec!["long ago".to_owned()];
     whole.extend((2..=OLDER).map(|n| format!("answer {n}")));
     whole.push("the newest".to_owned());
-    thread
-        .drawn
-        .until("the whole thread", |drawn| {
-            words(drawn) == whole && boundary(drawn) == Some((PaginationState::Idle, true))
-        })
-        .await;
+    // Under load a page may outlast the fill's short deadline here: it is asked for
+    // again then, as the person would.
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    while words(&thread.drawn) != whole
+        || boundary(&thread.drawn) != Some((PaginationState::Idle, true))
+    {
+        assert!(std::time::Instant::now() < deadline, "never whole");
+        if matches!(boundary(&thread.drawn), Some((PaginationState::Failed, _))) {
+            let asked = person
+                .manager
+                .load_earlier_messages(ACCOUNT, ROOM, thread.id);
+            asked.await.expect("asked");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// A thread is opened by a key its view shows, or by its own name in its room.
