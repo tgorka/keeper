@@ -94,9 +94,12 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
   given.current = options;
   const key = question === null ? "" : JSON.stringify(question);
 
-  /** Read a page: the next one, or the first with as many after it as hold `held` hits. */
+  /**
+   * Read a page: the next one, or the first with as many after it as hold `held` hits. Behind what
+   * is on screen, `whole`, a part is no news.
+   */
   const read = useCallback(
-    async (input: Q, page: number, held = 0) => {
+    async (input: Q, page: number, held = 0, whole = false) => {
       if (ask === null) return;
       pending.current = true;
       const { idOf } = given.current;
@@ -116,8 +119,7 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
         });
       };
       try {
-        // Behind what is on screen, whole, a part is no news.
-        const first = await ask(input, input.after == null && held === 0 ? soFar : undefined);
+        const first = await ask(input, input.after == null && !whole ? soFar : undefined);
         let output = first;
         const read = [...first.hits];
         while (read.length < held && output.next !== null && generation.current === page) {
@@ -201,7 +203,8 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
       }));
     }
     const { pause } = given.current;
-    const start = () => void read(question, page, again ? shown.hits.length : 0);
+    const start = () =>
+      void read(question, page, again ? shown.hits.length : 0, again && shown.slow.length === 0);
     if (pause > 0 && !again) timer.current = setTimeout(start, pause);
     else start();
   };

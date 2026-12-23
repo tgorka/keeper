@@ -253,6 +253,8 @@ export interface Tops {
   beside<T>(drive: DomainVm, answer: Promise<T>): Promise<T>;
   /** When the answers of all of `asked` can be laid. */
   laid(asked: readonly DomainVm[]): Promise<void>;
+  /** When the drives were waited for together long enough. */
+  moment: Promise<void>;
 }
 
 export interface AtlasFound extends AskedOf {
@@ -402,12 +404,12 @@ export async function each<I extends { drive: DomainVm }, T>(
   items: readonly I[],
   failed: Set<string>,
   make: (item: I) => Promise<T>,
-  soFar?: (answers: readonly T[], slow: string[]) => void,
+  soFar?: { moment: Promise<void>; tell(answers: readonly T[], slow: string[]): void },
 ): Promise<T[]> {
   const asked = items.map(make);
   if (soFar !== undefined) {
-    meanwhile(asked, (answers, slow) =>
-      soFar(
+    meanwhile(asked, soFar.moment, (answers, slow) =>
+      soFar.tell(
         answers,
         slow.map((at) => items[at].drive.domain),
       ),
@@ -428,18 +430,19 @@ export async function each<I extends { drive: DomainVm }, T>(
   return out;
 }
 
-/** How long all drives are waited for, before what some of them found is shown. */
+/** How long all drives are waited for from the asking, before what some of them found is shown. */
 export const TOGETHER_MS = 300;
 
 const later = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
- * While some of `asked` take longer than {@link TOGETHER_MS}: `tell` what the others answered by now
- * and which are on their way, by their places, and again whenever one more is done. Never once all
- * are: the caller has everything then.
+ * While some of `asked` take longer than `moment`: `tell` what the others answered by now and which
+ * are on their way, by their places, and again whenever one more is done. Never once all are: the
+ * caller has everything then.
  */
 function meanwhile<T>(
   asked: readonly Promise<T>[],
+  moment: Promise<void>,
   tell: (there: readonly T[], slow: readonly number[]) => void,
 ): void {
   const there = new Map<number, T>();
@@ -450,13 +453,14 @@ function meanwhile<T>(
     const inOrder = [...there].sort(([a], [b]) => a - b).map(([, answer]) => answer);
     tell(inOrder, [...slow]);
   };
-  const timer = setTimeout(() => {
-    late = true;
-    say();
-  }, TOGETHER_MS);
+  moment
+    .then(() => {
+      late = true;
+      say();
+    })
+    .catch(logPart);
   const over = (at: number) => {
     slow.delete(at);
-    if (slow.size === 0) clearTimeout(timer);
     say();
   };
   asked.forEach((one, at) => {
@@ -593,16 +597,19 @@ export class Atlas {
     });
   }
 
-  /** Drop what was read of `drive`, or of every drive. */
+  /**
+   * Drop what was read of `drive`, or of every drive. Which folders were one stone stands until they
+   * are listed again: nobody waits for a slow drive to say so of the others' ({@link topFor}).
+   */
   forget(drive?: DomainVm): void {
     if (drive === undefined) {
       this.known.clear();
       this.absent.clear();
+      this.groups = new Map();
     } else {
       this.known.delete(driveKey(drive));
       this.absent.delete(driveKey(drive));
     }
-    this.groups = new Map();
   }
 
   // ── What one drive answers ───────────────────────────────────────────────────────────────
@@ -1458,7 +1465,10 @@ export class Atlas {
       /** The drives that could not even be asked: named on every page, as one that fails is. */
       unsaid?: readonly string[];
       /** Told what is found while some drives take long, of a first page alone. */
-      soFar?: (found: { hits: H[]; count: number; holding: DomainVm[]; slow: string[] }) => void;
+      soFar?: {
+        moment: Promise<void>;
+        tell(found: { hits: H[]; count: number; holding: DomainVm[]; slow: string[] }): void;
+      };
       /** Waited for before the answers of all are laid. */
       ready?(): Promise<void>;
     },
@@ -1498,7 +1508,7 @@ export class Atlas {
     const asked = open.map(read);
     const { soFar } = how;
     if (soFar !== undefined && page.after == null) {
-      meanwhile(asked, (there, slow) => {
+      meanwhile(asked, soFar.moment, (there, slow) => {
         // On a cursor of its own: all of it is laid from the start once the last drive is there.
         const cursor: Cursor = { parts: {}, dropped: 0 };
         const pages = there.map(({ ask, output }) => {
@@ -1509,7 +1519,12 @@ export class Atlas {
         const { hits, count } = this.lay(pages, cursor, limit, how);
         if (hits.length === 0) return;
         const domains = new Set(slow.map((at) => open[at].drive.domain));
-        soFar({ hits, count, holding: holding(pages.map(({ ask }) => ask)), slow: [...domains] });
+        soFar.tell({
+          hits,
+          count,
+          holding: holding(pages.map(({ ask }) => ask)),
+          slow: [...domains],
+        });
       });
     }
     const settled = await Promise.allSettled(asked);
@@ -1740,7 +1755,8 @@ export class Atlas {
 
   /** When what {@link readTop} reads of `drive` is there, or cannot be. */
   private async ownTop(drive: DomainVm): Promise<void> {
-    if (!this.several) return;
+    // One that said before that it has none is not asked again for every question.
+    if (!this.several || this.absent.has(driveKey(drive))) return;
     try {
       const { root } = await this.trunkOf(drive);
       const feet = this.feetOf({ id: root.id, members: [{ drive, node: root }], root: true });
@@ -1757,15 +1773,15 @@ export class Atlas {
    * say what `under` is, it is waited for.
    */
   async topFor({ under }: AskedWhere, soFar: SoFar<never> | undefined): Promise<Tops> {
+    const moment = later(TOGETHER_MS);
     const all = this.readTop();
     if (soFar === undefined || (under !== null && this.rootGroup === null)) {
       await all;
-      return { beside: (_, answer) => answer, laid: () => all };
+      return { beside: (_, answer) => answer, laid: () => all, moment };
     }
-    // Whoever lays the whole answer hears of a failure.
-    all.catch(() => {});
-    await Promise.race([all, later(TOGETHER_MS)]);
+    await Promise.race([all, moment]);
     return {
+      moment,
       beside: async (drive, answer) => {
         const top = this.ownTop(drive);
         try {
@@ -1877,9 +1893,9 @@ export class Atlas {
         whole: true,
         unsaid,
         ready: () => tops.laid(asks.map(({ drive }) => drive)),
-        soFar:
-          soFar &&
-          (({ holding, ...found }) =>
+        soFar: soFar && {
+          moment: tops.moment,
+          tell: ({ holding, ...found }) =>
             soFar({
               ...found,
               ...said(holding),
@@ -1887,7 +1903,8 @@ export class Atlas {
               failed: unsaid,
               away: scope.away,
               underGone: false,
-            })),
+            }),
+        },
       },
     );
     return {

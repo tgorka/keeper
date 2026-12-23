@@ -354,13 +354,16 @@ export function useSearch(
 
   /** When the drives were last asked anything. */
   const askedAt = useRef(Number.NEGATIVE_INFINITY);
+  /** The question asked in the place of one that named a gone folder: its answer stands already. */
+  const instead = useRef<SearchQuestion | null>(null);
   const ask = useMemo(
     () =>
       atlas === null
         ? null
         : (input: Asked, soFar?: SoFar<AnswerPage>) => {
             askedAt.current = performance.now();
-            return (input.question.how === "cypher" ? askCypher : askWords)(atlas, input, soFar);
+            const some = input.question === instead.current ? undefined : soFar;
+            return (input.question.how === "cypher" ? askCypher : askWords)(atlas, input, some);
           },
     [atlas],
   );
@@ -586,9 +589,10 @@ export function useSearch(
     const { question } = latest.current;
     // The person may have named another in the meantime.
     if (question.under?.id === asked.under.id) setQuestion({ ...question, under: null });
-    const instead = { ...asked, under: null };
-    setLost({ asked: instead, under: asked.under });
-    setAsked((now) => (now === asked ? instead : now));
+    const everywhere = { ...asked, under: null };
+    instead.current = everywhere;
+    setLost({ asked: everywhere, under: asked.under });
+    setAsked((now) => (now === asked ? everywhere : now));
   }, [underGone, asked, setQuestion]);
 
   const standing = asked !== null;

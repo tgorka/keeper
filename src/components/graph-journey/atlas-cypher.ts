@@ -146,15 +146,17 @@ export async function cypherAll(
       }
     },
     // What is wrong where, if anything, is said once every drive was heard.
-    soFar &&
-      ((answers, slow) =>
+    soFar && {
+      moment: tops.moment,
+      tell: (answers, slow) =>
         soFar({
           ...told(answers.filter(itRan)),
           apart: [],
           problem: null,
           failed: [...failed],
           slow,
-        })),
+        }),
+    },
   );
   await tops.laid(drives);
   const said = answers.filter((one) => one !== null);

@@ -49,7 +49,7 @@ import {
   riverTransport,
 } from "../../../dev/river-transport";
 import { withRangeRects } from "../../test/layout";
-import { Atlas, driveKey, TOGETHER_MS } from "./atlas";
+import { Atlas, type AtlasFound, driveKey, type SoFar, TOGETHER_MS } from "./atlas";
 import { RIVER_MENU, SEARCH_ANSWER } from "./pressed";
 import { RECENT_KEY } from "./recent-searches";
 import RiverView, { resetFollowedLinksForTest } from "./river-view";
@@ -1441,6 +1441,7 @@ describe("a drive that takes long holds up no other (E05-REQ-23)", () => {
     expect(found().getByText("Found so far")).toBeInTheDocument();
     expect(found().getByText("24 in 2 drives")).toBeInTheDocument();
     expect(screen.getByText("Searching…")).toBeInTheDocument();
+    expect(screen.getByText("24 found so far in 2 drives")).toHaveAttribute("aria-live", "polite");
     expect(found().queryByRole("alert")).toBeNull();
     const some = ids();
     expect(some.length).toBeGreaterThan(0);
@@ -1557,6 +1558,159 @@ describe("a drive that takes long holds up no other (E05-REQ-23)", () => {
     await letGo();
   });
 
+  it("takes no row from a table of numbers either", async () => {
+    const { t, held, waiting, letGo } = slowRig(NEURA.domain, ["graph.cypher"], (operation) => {
+      if (operation !== "graph.cypher") return undefined;
+      const cell = { kind: "number", text: "7", nodes: [], truncated: false };
+      return { columns: ["count(n)"], rows: [[cell]], truncated: false, elapsed_ms: 1 };
+    });
+    held.on = false;
+    await opened();
+    fireEvent.click(bar());
+    fireEvent.change(bar(), { target: { value: "MATCH (n) RETURN count(n)" } });
+    run(await editor());
+    await waitFor(() => expect(stone()).not.toBeNull());
+    await waitFor(() => expect(found().getByText("3 rows")).toBeInTheDocument());
+    held.on = true;
+    act(() => t.emit([]));
+    await waitFor(() => expect(waiting).toHaveLength(1), { timeout: 2000 });
+    await act(() => new Promise((then) => setTimeout(then, TOGETHER_MS + 100)));
+    expect(found().getByText("3 rows")).toBeInTheDocument();
+    expect(found().queryByText(STILL)).toBeNull();
+    await letGo();
+  });
+
+  describe("the whole answer", () => {
+    const QUESTION = {
+      text: "harbor",
+      mode: "best" as const,
+      drives: null,
+      hidden: [] as string[],
+      under: null,
+      kind: null,
+      priorities: [],
+      tags: [],
+      properties: [],
+      limit: 100,
+    };
+    const said = ({ hits, count, drives, failed, away }: AtlasFound) => ({
+      hits: hits.map(({ id }) => id),
+      count,
+      drives,
+      failed,
+      away,
+    });
+    const atlasOf = (t: RiverTransport) => new Atlas(createCoreClient(t), RIVER_DRIVES);
+
+    /** `many` files of one drive off the map, better and worse ones in turns with the others'. */
+    const files = (input: GraphSearchInput, many: number, first: number) => {
+      const from = Number(input.after ?? 0);
+      const all = Array.from({ length: many }, (_, at) => ({
+        score: 10_000 - at * 10 - first,
+        reasons: ["words"],
+        title: [{ text: `File ${at}`, hit: false }],
+        passage: [],
+        placed: null,
+        file: {
+          entry: `e${at}`,
+          folder: "",
+          link: `keeper://d/${input.target.domain}/file/e${at}`,
+        },
+      }));
+      const to = from + (input.limit ?? 100);
+      return {
+        ...searchNodes({ ...input, text: "zzzz", after: undefined }),
+        hits: all.slice(from, to),
+        count: many,
+        next: to < many ? String(to) : null,
+      };
+    };
+
+    it("is page by page what it is with no slow drive", async () => {
+      const answer = (operation: string, input: unknown) => {
+        if (operation !== "graph.search") return undefined;
+        const { domain } = (input as GraphSearchInput).target;
+        const at = RIVER_DRIVES.findIndex((drive) => drive.domain === domain);
+        return files(input as GraphSearchInput, domain === TG.domain ? 230 : 120, at);
+      };
+      const { t, held, waiting, letGo } = slowRig(NEURA.domain, ["graph.search"], answer);
+      const all = async (atlas: Atlas, soFar?: SoFar<AtlasFound>) => {
+        const pages: AtlasFound[] = [];
+        let after: string | null = null;
+        do {
+          const page: AtlasFound = await atlas.searchAll({ ...QUESTION, after }, soFar);
+          pages.push(page);
+          after = page.next;
+        } while (after !== null);
+        return pages;
+      };
+      held.on = false;
+      const plain = await all(atlasOf(t));
+      expect(plain.length).toBeGreaterThan(3);
+      held.on = true;
+      const parts: AtlasFound[] = [];
+      const slow = all(atlasOf(t), (part) => parts.push(part));
+      await waitFor(() => expect(parts).toHaveLength(1));
+      expect(waiting).toHaveLength(1);
+      expect(parts[0]).toMatchObject({ slow: [NEURA.domain], next: null });
+      expect(parts[0].hits).toHaveLength(100);
+      await letGo();
+      const whole = await slow;
+      expect(whole.map(said)).toEqual(plain.map(said));
+      expect(whole.map(({ next }) => next)).toEqual(plain.map(({ next }) => next));
+      // Of a first page alone, and never of what is whole.
+      expect(parts).toHaveLength(1);
+    });
+
+    it("has a folder of two drives once, though the part could not know", async () => {
+      const { t, held, letGo } = slowRig(NEURA.domain, ["graph.river", "graph.find"]);
+      const records = { ...QUESTION, text: "session records", mode: "words" as const };
+      held.on = false;
+      const plain = said(await atlasOf(t).searchAll(records));
+      held.on = true;
+      const parts: AtlasFound[] = [];
+      const slow = atlasOf(t).searchAll(records, (part) => parts.push(part));
+      await waitFor(() => expect(parts).not.toHaveLength(0));
+      expect(parts[0].hits.every(({ id }) => !id.includes("+"))).toBe(true);
+      await letGo();
+      const whole = said(await slow);
+      expect(whole).toEqual(plain);
+      expect(whole.hits.some((id) => id.includes("+"))).toBe(true);
+    });
+
+    it("keeps such a folder one while a drive that is not asked is slow", async () => {
+      const { t, held, letGo } = slowRig(HOME_DOMAIN.domain, ["graph.river", "graph.find"]);
+      const atlas = atlasOf(t);
+      const records = {
+        ...QUESTION,
+        text: "session records",
+        mode: "words" as const,
+        hidden: [driveKey(HOME_DOMAIN)],
+      };
+      held.on = false;
+      const plain = said(await atlas.searchAll(records));
+      held.on = true;
+      atlas.forget(HOME_DOMAIN);
+      expect(said(await atlas.searchAll(records, () => {}))).toEqual(plain);
+      await letGo();
+    });
+
+    it("does not ask a drive for its top again that had none", async () => {
+      const asked: string[] = [];
+      const t = rig({
+        answer: (operation, input) => {
+          if (operation !== "graph.river") return undefined;
+          if ((input as GraphSearchInput).target.domain !== NEURA.domain) return undefined;
+          asked.push(operation);
+          throw { code: "INTERNAL", reason: "storage", message: "no", retryable: true };
+        },
+      });
+      const atlas = atlasOf(t);
+      for (let i = 0; i < 3; i += 1) await atlas.searchAll(QUESTION, () => {});
+      expect(asked).toHaveLength(1);
+    });
+  });
+
   it("holds up no other's rows of a query, and says what is wrong once all were heard", async () => {
     const node = (domain: string) =>
       searchNodes({ target: domain === TG.domain ? TG : NEURA, text: "harbor", mode: "words" })
@@ -1572,7 +1726,7 @@ describe("a drive that takes long holds up no other (E05-REQ-23)", () => {
       }
       return {
         ...none,
-        rows: [[{ kind: "node", text: ["it"], nodes: [node(target.domain)], truncated: false }]],
+        rows: [[{ kind: "node", text: "it", nodes: [node(target.domain)], truncated: false }]],
       };
     });
     await opened();
