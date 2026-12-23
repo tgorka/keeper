@@ -39,6 +39,8 @@
 //! - [`sync_view`]: the Sync view of the drives this device holds (each
 //!   domain's link, its waiting puts, each drive's holdings and write-back),
 //!   and what *Sync now* did.
+//! - [`mirror`]: a folder that follows something outside (graph-modules E11):
+//!   a change list with staged bytes becomes the folder's content.
 //! - [`organise`]: a writable drive from the Files pane: an upload planned
 //!   then run, rename, delete, a new folder, a file brought here to open.
 //! - [`Files`]: one domain of one server, as one device holds it.
@@ -57,6 +59,7 @@ mod keep;
 mod live_tree;
 pub mod local;
 pub mod log;
+pub mod mirror;
 /// The module of keeper's runtime (story 123.7), behind the `module` feature.
 #[cfg(feature = "module")]
 pub mod module;

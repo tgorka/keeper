@@ -2,7 +2,9 @@
 //! domain `keeper-cli serve` may list (`serve.rs`, and `mcp_common`): it
 //! answers `GET /databases` and syncs each domain's directory, so the domain's
 //! kind and its one person are known here. Every other unit is answered
-//! empty.
+//! empty, unless a test keeps rows of it ([`StandInServer::put_row`]). It
+//! answers operations a test handles ([`StandInServer::handle`]) and, when
+//! asked to, takes a replica's socket ([`StandInServer::take_sockets`]).
 
 #![allow(dead_code)]
 
@@ -10,10 +12,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use ssp2::decode::WIRE_VERSION;
 use ssp2::model::{Change, Frame, LiveStatus, Message, MsgKind, Op, SubStatus};
 use ssp2::primitives::{RawJson, Writer};
@@ -31,9 +33,19 @@ pub struct DomainSpec {
     kind: String,
     actors: Vec<String>,
     commit_seq: i64,
-    live_commits: Vec<(i64, &'static str, Change)>,
+    live_commits: Vec<(i64, String, Change)>,
     config: Vec<(String, String)>,
+    /// Rows of any table, by table and primary key.
+    rows: BTreeMap<(String, String), KeptRow>,
+    /// Units the server refuses, as `(variable, value)`.
+    refused: BTreeSet<(String, String)>,
+    /// Units whose first rows are never sent, as `(variable, value)`.
+    withheld: BTreeSet<(String, String)>,
+    /// What `GET /<name>/connections` answers; `None`: no such route.
+    pub connections: Option<Value>,
     unit_scopes: HashMap<String, Vec<(String, String)>>,
+    /// The units each replica registered, by its registration's digest.
+    registered: HashMap<[u8; 32], BTreeSet<Vec<(String, String)>>>,
     seen_units: BTreeSet<Vec<(String, String)>>,
     seen_digests: Vec<[u8; 32]>,
     sync_requests: usize,
@@ -47,7 +59,12 @@ impl DomainSpec {
             commit_seq: 1,
             live_commits: Vec::new(),
             config: Vec::new(),
+            rows: BTreeMap::new(),
+            refused: BTreeSet::new(),
+            withheld: BTreeSet::new(),
+            connections: None,
             unit_scopes: HashMap::new(),
+            registered: HashMap::new(),
             seen_units: BTreeSet::new(),
             seen_digests: Vec::new(),
             sync_requests: 0,
@@ -55,8 +72,21 @@ impl DomainSpec {
     }
 }
 
+#[derive(Clone)]
+struct KeptRow {
+    scope: (String, String),
+    values: Map<String, Value>,
+    version: i64,
+}
+
+/// Answers one operation of the database it names, as the server decodes it;
+/// `None` is no answer at all.
+type Handler = Arc<dyn Fn(&str, &Value) -> Option<Value> + Send + Sync>;
+
 pub struct Shared {
     pub domains: BTreeMap<String, DomainSpec>,
+    handler: Option<Handler>,
+    sockets: bool,
     pub discovery_requests: usize,
     pub operations: Vec<Value>,
     pub replies: std::collections::VecDeque<Value>,
@@ -89,6 +119,8 @@ impl StandInServer {
         }
         let shared = Arc::new(Mutex::new(Shared {
             domains: map,
+            handler: None,
+            sockets: false,
             discovery_requests: 0,
             operations: Vec::new(),
             replies: Default::default(),
@@ -162,9 +194,11 @@ impl StandInServer {
         domain.commit_seq += 1;
         let seq = domain.commit_seq;
         domain.actors.push(actor_id.to_owned());
-        domain
-            .live_commits
-            .push((seq, "actors", encode_actor_change(db, actor_id, seq)));
+        domain.live_commits.push((
+            seq,
+            "actors".to_owned(),
+            encode_actor_change(db, actor_id, seq),
+        ));
     }
 
     /// From now on `db`'s files are `kept`'s: its store is announced, and its
@@ -179,6 +213,112 @@ impl StandInServer {
         guard.files.insert(db.to_owned(), files);
     }
 
+    /// From now on a replica's socket is taken, and its rounds answered on it.
+    pub fn take_sockets(&self) {
+        self.shared.lock().unwrap().sockets = true;
+    }
+
+    /// From now on `handler` answers every operation.
+    pub fn handle(&self, handler: impl Fn(&str, &Value) -> Option<Value> + Send + Sync + 'static) {
+        self.shared.lock().unwrap().handler = Some(Arc::new(handler));
+    }
+
+    /// The server refuses `db`'s unit `value` of `variable`.
+    pub fn refuse_unit(&self, db: &str, variable: &str, value: &str) {
+        let mut guard = self.shared.lock().unwrap();
+        let domain = guard.domains.get_mut(db).expect("known domain");
+        domain
+            .refused
+            .insert((variable.to_owned(), value.to_owned()));
+    }
+
+    /// The first rows of `db`'s unit `value` of `variable` stay on their way.
+    pub fn withhold_unit(&self, db: &str, variable: &str, value: &str) {
+        let mut guard = self.shared.lock().unwrap();
+        let domain = guard.domains.get_mut(db).expect("known domain");
+        domain
+            .withheld
+            .insert((variable.to_owned(), value.to_owned()));
+    }
+
+    /// The server gives every unit of `db` again.
+    pub fn allow_units(&self, db: &str) {
+        let mut guard = self.shared.lock().unwrap();
+        let domain = guard.domains.get_mut(db).expect("known domain");
+        domain.refused.clear();
+        domain.withheld.clear();
+    }
+
+    /// What `GET /<db>/connections` answers from now on.
+    pub fn tell_connections(&self, db: &str, answer: Value) {
+        let mut guard = self.shared.lock().unwrap();
+        guard.domains.get_mut(db).expect("known domain").connections = Some(answer);
+    }
+
+    /// The server writes `db`'s row `values` of `table`: whoever holds the
+    /// unit it is in gets it, and a row that moved leaves its old unit.
+    pub fn put_row(&self, db: &str, table: &str, values: &Map<String, Value>) {
+        let contract = table_of(table);
+        let id = values[contract["primaryKey"].as_str().expect("a key")]
+            .as_str()
+            .expect("an id")
+            .to_owned();
+        let scope = &contract["scopes"][0];
+        let value = values[scope["column"].as_str().expect("a column")]
+            .as_str()
+            .expect("a scope value")
+            .to_owned();
+        let scope = (
+            scope["variable"].as_str().expect("variable").to_owned(),
+            value,
+        );
+        let mut guard = self.shared.lock().unwrap();
+        let domain = guard.domains.get_mut(db).expect("known domain");
+        let key = (table.to_owned(), id.clone());
+        let before = domain.rows.get(&key).cloned();
+        if before.as_ref().is_some_and(|b| b.values == *values) {
+            return;
+        }
+        if let Some(before) = before.filter(|before| before.scope != scope) {
+            domain.commit_seq += 1;
+            let change = Change {
+                table_index: 0,
+                row_id: id.clone(),
+                op: Op::Delete,
+                row_version: domain.commit_seq,
+                scopes: vec![before.scope],
+                row: None,
+            };
+            let commit = (domain.commit_seq, table.to_owned(), change);
+            domain.live_commits.push(commit);
+        }
+        domain.commit_seq += 1;
+        let version = domain.commit_seq;
+        let row = KeptRow {
+            scope,
+            values: values.clone(),
+            version,
+        };
+        let mut writer = Writer::new();
+        encode_row(
+            &mut writer,
+            &columns_of(&contract),
+            &encoded(&contract, values),
+        );
+        let change = Change {
+            table_index: 0,
+            row_id: id,
+            op: Op::Upsert,
+            row_version: version,
+            scopes: vec![row.scope.clone()],
+            row: Some(writer.into_bytes()),
+        };
+        domain
+            .live_commits
+            .push((version, table.to_owned(), change));
+        domain.rows.insert(key, row);
+    }
+
     /// The server writes `db`'s `config_values` row of `key`.
     pub fn put_config(&self, db: &str, key: &str, text: &str) {
         let mut guard = self.shared.lock().unwrap();
@@ -189,7 +329,7 @@ impl StandInServer {
         domain.config.push((key.to_owned(), text.to_owned()));
         domain.live_commits.push((
             seq,
-            "config_values",
+            "config_values".to_owned(),
             encode_config_change(db, key, text, seq),
         ));
     }
@@ -361,6 +501,127 @@ fn encode_config_change(db: &str, key: &str, text: &str, row_version: i64) -> Ch
     }
 }
 
+/// The contract's `table`, from the schema both sides load.
+fn table_of(table: &str) -> Value {
+    static CONTRACT: LazyLock<Value> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../../../../syncular/syncular.ir.json"))
+            .expect("the contract's schema")
+    });
+    let tables = CONTRACT["tables"].as_array().expect("tables");
+    let found = tables.iter().find(|t| t["name"] == table);
+    found.unwrap_or_else(|| panic!("no table {table}")).clone()
+}
+
+fn columns_of(contract: &Value) -> Vec<Column> {
+    let columns = contract["columns"].as_array().expect("columns").iter();
+    columns
+        .map(|column| Column {
+            name: column["name"].as_str().expect("name").to_owned(),
+            ty: match column["type"].as_str().expect("type") {
+                "string" => ColumnType::String,
+                "integer" => ColumnType::Integer,
+                "boolean" => ColumnType::Boolean,
+                "json" => ColumnType::Json,
+                "blob_ref" => ColumnType::BlobRef,
+                other => panic!("no fixture writes {other}"),
+            },
+            nullable: column["nullable"] == true,
+        })
+        .collect()
+}
+
+fn encoded(contract: &Value, values: &Map<String, Value>) -> Vec<Option<ColumnValue>> {
+    let columns = contract["columns"].as_array().expect("columns").iter();
+    columns
+        .map(|column| {
+            let name = column["name"].as_str().expect("name");
+            let value = values.get(name).filter(|value| !value.is_null())?;
+            Some(match column["type"].as_str().expect("type") {
+                "string" => ColumnValue::String(value.as_str().expect(name).to_owned()),
+                "integer" => ColumnValue::Integer(value.as_i64().expect(name)),
+                "boolean" => ColumnValue::Boolean(value.as_bool().expect(name)),
+                "json" => ColumnValue::Json(RawJson(value.to_string())),
+                other => panic!("no fixture writes {other}"),
+            })
+        })
+        .collect()
+}
+
+/// A segment for each table that has rows in the unit `scopes`.
+fn kept_segments(domain: &DomainSpec, schema: i32, scopes: &[(String, String)]) -> Vec<Vec<u8>> {
+    let mut tables: BTreeMap<&str, Vec<SegmentRow>> = BTreeMap::new();
+    for ((table, _), row) in &domain.rows {
+        if [row.scope.clone()] == scopes {
+            tables.entry(table).or_default().push(SegmentRow {
+                server_version: row.version,
+                values: encoded(&table_of(table), &row.values),
+            });
+        }
+    }
+    tables
+        .into_iter()
+        .map(|(table, rows)| {
+            encode_rows_segment(&RowsSegment {
+                table: table.to_owned(),
+                schema_version: schema,
+                columns: columns_of(&table_of(table)),
+                blocks: vec![rows],
+            })
+        })
+        .collect()
+}
+
+/// A replica's socket: each round it sends is answered as one posted would be.
+fn serve_socket(stream: TcpStream, shared: &Arc<Mutex<Shared>>, db: &str) {
+    use tungstenite::Message as Frame;
+    /// The tag of a round on the socket, both ways.
+    const ROUND: u8 = 0x01;
+    let Ok(mut socket) = tungstenite::accept(stream) else {
+        return;
+    };
+    while let Ok(message) = socket.read() {
+        let Frame::Binary(bytes) = message else {
+            continue;
+        };
+        let Some((&ROUND, request)) = bytes.split_first() else {
+            continue;
+        };
+        let answer = decode_message(request)
+            .ok()
+            .and_then(|request| sync_answer(shared, db, &request));
+        let Some(answer) = answer else { return };
+        let mut framed = vec![ROUND];
+        framed.extend(answer);
+        if socket.send(Frame::Binary(framed.into())).is_err() {
+            return;
+        }
+    }
+}
+
+/// The database a replica opens its socket on, when `stream` asks for one;
+/// nothing is read off it.
+fn socket_of(stream: &TcpStream) -> Option<String> {
+    let mut head = [0_u8; 4096];
+    for _ in 0..100 {
+        let read = stream.peek(&mut head).ok()?;
+        let text = String::from_utf8_lossy(&head[..read]).to_ascii_lowercase();
+        if read == 0 {
+            return None;
+        }
+        if text.contains("\r\n\r\n") {
+            let path = text.split_whitespace().nth(1)?.to_owned();
+            return text.contains("upgrade: websocket").then(|| {
+                path.trim_start_matches('/')
+                    .split('/')
+                    .next()
+                    .map(str::to_owned)
+            })?;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    None
+}
+
 fn write_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -386,7 +647,139 @@ fn forward(stream: &mut TcpStream, files: &KeptFiles, path: &str, body: &[u8]) {
     let _ = stream.flush();
 }
 
+/// The answer to one round, posted or on a socket; `None` for a database this
+/// server does not have.
+fn sync_answer(shared: &Mutex<Shared>, db: &str, req: &Message) -> Option<Vec<u8>> {
+    let mut guard = shared.lock().unwrap();
+    let domain = guard.domains.get_mut(db)?;
+    domain.sync_requests += 1;
+
+    let mut schema_version = 19i32;
+    let mut pull_cursor = -1i64;
+    let mut progress_ids = Vec::new();
+    let mut replica = [0; 32];
+    let mut units = BTreeSet::new();
+    for frame in &req.frames {
+        match frame {
+            Frame::ReqHeader {
+                schema_version: v, ..
+            } => schema_version = *v,
+            Frame::PullHeader {
+                cursor,
+                registration_digest: digest,
+                ..
+            } => {
+                pull_cursor = *cursor;
+                domain.seen_digests.push(*digest);
+                replica = *digest;
+            }
+            Frame::Unit { scopes } => {
+                domain.seen_units.insert(scopes.clone());
+                units.insert(scopes.clone());
+                let id = unit_id(scopes);
+                domain.unit_scopes.insert(id, scopes.clone());
+            }
+            Frame::Progress { id, .. } => {
+                progress_ids.push(id.clone());
+            }
+            _ => {}
+        }
+    }
+
+    let mut frames = vec![Frame::RespHeader {
+        required_schema_version: None,
+        latest_schema_version: None,
+        log_epoch: "standin-epoch".to_owned(),
+        reset_required: false,
+    }];
+    for id in progress_ids {
+        let scopes = domain.unit_scopes.get(&id).cloned().unwrap_or_default();
+        if scopes.iter().any(|scope| domain.withheld.contains(scope)) {
+            continue;
+        }
+        if scopes.iter().any(|scope| domain.refused.contains(scope)) {
+            frames.push(Frame::SubStart {
+                id,
+                status: SubStatus::Revoked,
+                reason_code: "sync.scope_revoked".to_owned(),
+                bootstrap: false,
+                fenced: Vec::new(),
+            });
+            frames.push(Frame::SubEnd {
+                next_cursor: domain.commit_seq,
+                bootstrap_state: None,
+            });
+            continue;
+        }
+        frames.push(Frame::SubStart {
+            id: id.clone(),
+            status: SubStatus::Active,
+            reason_code: String::new(),
+            bootstrap: true,
+            fenced: Vec::new(),
+        });
+        if domain
+            .unit_scopes
+            .get(&id)
+            .is_some_and(|s| s.as_slice() == [("dir".to_owned(), db.to_owned())])
+        {
+            frames.push(Frame::SegmentInline {
+                payload: encode_actors_segment(schema_version, db, &domain.actors),
+            });
+            if !domain.config.is_empty() {
+                frames.push(Frame::SegmentInline {
+                    payload: encode_config_segment(schema_version, db, &domain.config),
+                });
+            }
+        }
+        for payload in kept_segments(domain, schema_version, &scopes) {
+            frames.push(Frame::SegmentInline { payload });
+        }
+        frames.push(Frame::SubEnd {
+            next_cursor: domain.commit_seq,
+            bootstrap_state: None,
+        });
+    }
+    if !units.is_empty() {
+        domain.registered.insert(replica, units);
+    }
+    let held = domain.registered.get(&replica).cloned();
+    let held = held.unwrap_or_default();
+    frames.push(Frame::LiveStart {
+        status: LiveStatus::Active,
+        reason_code: String::new(),
+    });
+    if pull_cursor >= 0 {
+        for (seq, table, change) in &domain.live_commits {
+            if *seq > pull_cursor && held.contains(&change.scopes) {
+                frames.push(Frame::Commit {
+                    commit_seq: *seq,
+                    created_at_ms: 2,
+                    actor_id: "server".to_owned(),
+                    tables: vec![table.clone()],
+                    changes: vec![change.clone()],
+                });
+            }
+        }
+    }
+    frames.push(Frame::LiveEnd {
+        through_seq: domain.commit_seq,
+        echo_digest: Some(ECHO_DIGEST),
+    });
+    Some(encode_message(&Message {
+        wire_version: WIRE_VERSION,
+        msg_kind: MsgKind::Response,
+        frames,
+    }))
+}
+
 fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>) {
+    if shared.lock().unwrap().sockets {
+        if let Some(db) = socket_of(&stream) {
+            serve_socket(stream, shared, &db);
+            return;
+        }
+    }
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let head_end = loop {
@@ -473,12 +866,43 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>) {
         return;
     }
 
+    if method == "GET" {
+        let db = path.strip_prefix('/');
+        let told = db
+            .and_then(|path| path.strip_suffix("/connections"))
+            .and_then(|db| shared.lock().unwrap().domains.get(db)?.connections.clone());
+        if let Some(told) = told {
+            let body = told.to_string();
+            write_http(&mut stream, "200 OK", "application/json", body.as_bytes());
+            return;
+        }
+    }
+
     if method == "POST" {
         let db = path.strip_prefix('/');
-        let db = db.and_then(|path| path.strip_suffix("/files/download-grant"));
+        let db = db.and_then(|path| {
+            path.strip_suffix("/files/download-grant")
+                .or_else(|| path.strip_suffix("/files/upload-grant"))
+        });
         let files = db.and_then(|db| shared.lock().unwrap().files.get(db).cloned());
         if let Some(files) = files {
             forward(&mut stream, &files, path, body);
+            return;
+        }
+        let handler = shared.lock().unwrap().handler.clone();
+        let asked = path.strip_prefix('/');
+        let asked = asked.and_then(|path| path.strip_suffix("/operations"));
+        if let (Some(handler), Some(db)) = (handler, asked) {
+            let request = untagged(&serde_json::from_slice(body).unwrap());
+            shared.lock().unwrap().operations.push(request.clone());
+            if let Some(reply) = handler(db, &request) {
+                write_http(
+                    &mut stream,
+                    "200 OK",
+                    "application/vnd.syncular.operations.v1+json",
+                    &serde_json::to_vec(&tagged(&reply)).unwrap(),
+                );
+            }
             return;
         }
         if path == "/mine/operations" {
@@ -499,101 +923,9 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>) {
                 write_http(&mut stream, "400 Bad Request", "application/json", b"{}");
                 return;
             };
-            let response = {
-                let mut guard = shared.lock().unwrap();
-                let Some(domain) = guard.domains.get_mut(db) else {
-                    write_http(&mut stream, "404 Not Found", "application/json", b"{}");
-                    return;
-                };
-                domain.sync_requests += 1;
-
-                let mut schema_version = 19i32;
-                let mut pull_cursor = -1i64;
-                let mut progress_ids = Vec::new();
-                for frame in &req.frames {
-                    match frame {
-                        Frame::ReqHeader {
-                            schema_version: v, ..
-                        } => schema_version = *v,
-                        Frame::PullHeader {
-                            cursor,
-                            registration_digest: digest,
-                            ..
-                        } => {
-                            pull_cursor = *cursor;
-                            domain.seen_digests.push(*digest);
-                        }
-                        Frame::Unit { scopes } => {
-                            domain.seen_units.insert(scopes.clone());
-                            let id = unit_id(scopes);
-                            domain.unit_scopes.insert(id, scopes.clone());
-                        }
-                        Frame::Progress { id, .. } => {
-                            progress_ids.push(id.clone());
-                        }
-                        _ => {}
-                    }
-                }
-
-                let mut frames = vec![Frame::RespHeader {
-                    required_schema_version: None,
-                    latest_schema_version: None,
-                    log_epoch: "standin-epoch".to_owned(),
-                    reset_required: false,
-                }];
-                for id in progress_ids {
-                    frames.push(Frame::SubStart {
-                        id: id.clone(),
-                        status: SubStatus::Active,
-                        reason_code: String::new(),
-                        bootstrap: true,
-                        fenced: Vec::new(),
-                    });
-                    if domain
-                        .unit_scopes
-                        .get(&id)
-                        .is_some_and(|s| s.as_slice() == [("dir".to_owned(), db.to_owned())])
-                    {
-                        frames.push(Frame::SegmentInline {
-                            payload: encode_actors_segment(schema_version, db, &domain.actors),
-                        });
-                        if !domain.config.is_empty() {
-                            frames.push(Frame::SegmentInline {
-                                payload: encode_config_segment(schema_version, db, &domain.config),
-                            });
-                        }
-                    }
-                    frames.push(Frame::SubEnd {
-                        next_cursor: domain.commit_seq,
-                        bootstrap_state: None,
-                    });
-                }
-                frames.push(Frame::LiveStart {
-                    status: LiveStatus::Active,
-                    reason_code: String::new(),
-                });
-                if pull_cursor >= 0 {
-                    for (seq, table, change) in &domain.live_commits {
-                        if *seq > pull_cursor {
-                            frames.push(Frame::Commit {
-                                commit_seq: *seq,
-                                created_at_ms: 2,
-                                actor_id: "server".to_owned(),
-                                tables: vec![(*table).to_owned()],
-                                changes: vec![change.clone()],
-                            });
-                        }
-                    }
-                }
-                frames.push(Frame::LiveEnd {
-                    through_seq: domain.commit_seq,
-                    echo_digest: Some(ECHO_DIGEST),
-                });
-                encode_message(&Message {
-                    wire_version: WIRE_VERSION,
-                    msg_kind: MsgKind::Response,
-                    frames,
-                })
+            let Some(response) = sync_answer(shared, db, &req) else {
+                write_http(&mut stream, "404 Not Found", "application/json", b"{}");
+                return;
             };
             write_http(
                 &mut stream,
@@ -618,5 +950,29 @@ pub fn tagged(value: &Value) -> Value {
         Value::Array(a) => json!({"t":"array","v":a.iter().map(tagged).collect::<Vec<_>>()}),
         Value::Object(o) => json!({"t":"object","v":o.iter()
             .map(|(k,v)| json!([k,tagged(v)])).collect::<Vec<_>>()}),
+    }
+}
+
+/// [`tagged`], read back.
+pub fn untagged(value: &Value) -> Value {
+    match (value["t"].as_str(), &value["v"]) {
+        (Some("array"), Value::Array(items)) => items.iter().map(untagged).collect(),
+        (Some("object"), Value::Array(fields)) => fields
+            .iter()
+            .map(|field| {
+                (
+                    field[0].as_str().expect("a key").to_owned(),
+                    untagged(&field[1]),
+                )
+            })
+            .collect::<Map<_, _>>()
+            .into(),
+        // A number travels as a float; the server's whole ones are integers.
+        (Some("number"), Value::Number(number)) => match number.as_f64() {
+            Some(float) if float.fract() == 0.0 => json!(float as i64),
+            _ => value["v"].clone(),
+        },
+        (Some("null"), _) => Value::Null,
+        (_, plain) => plain.clone(),
     }
 }

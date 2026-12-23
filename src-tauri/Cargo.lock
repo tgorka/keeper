@@ -4379,6 +4379,8 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "tungstenite",
+ "ulid 1.2.1",
 ]
 
 [[package]]

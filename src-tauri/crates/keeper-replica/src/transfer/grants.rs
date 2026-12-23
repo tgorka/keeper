@@ -230,6 +230,29 @@ pub fn discovery_body(
     decode_json_response(agent.get(&url).header("authorization", &auth).call())
 }
 
+/// The body of `GET <server_url>/<database>/connections` for `token`: the
+/// connections a runner's own credential reads. `None` when the server knows
+/// no such route for it, as an older server and any other credential are
+/// answered; every other answer is as [`discovery_body`]'s.
+pub fn connections_body(
+    server_url: &str,
+    database: &str,
+    token: &str,
+    timeout: Duration,
+) -> Result<Option<Value>, ReplicaError> {
+    let base = normalize_http_base(server_url, "server url")?;
+    let url = format!("{base}/{database}/connections");
+    let auth = format!("Bearer {token}");
+    let answer = build_agent(timeout)
+        .get(&url)
+        .header("authorization", &auth)
+        .call();
+    if answer.as_ref().is_ok_and(|a| a.status().as_u16() == 404) {
+        return Ok(None);
+    }
+    decode_json_response(answer).map(Some)
+}
+
 fn build_agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(timeout))

@@ -528,7 +528,7 @@ pub struct Resolved {
 /// otherwise text that is not TOML could end its statement here and go on
 /// nesting in the parser, which builds what it can of such text too. For the
 /// same reason the dots between two brackets add up, siblings' too.
-fn too_deep(text: &str) -> bool {
+pub(crate) fn too_deep(text: &str) -> bool {
     let mut open = Vec::new();
     let mut depth = 0;
     for token in Source::new(text).lex() {
