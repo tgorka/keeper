@@ -1145,12 +1145,19 @@ impl<'a> Run<'a> {
             names(&found[0]),
             in_group.clone(),
         );
-        // Opened again and again, as long as keeper may be reading.
+        // Opened again and again while keeper reads: one room, a pause, the next.
+        let both = [portal, quiet];
+        let read_by_itself = |run: &Self| {
+            let (_, lists) = but_members(run.server.asked(joined, &ana));
+            both.iter()
+                .all(|room| lists.iter().any(|read| read == room))
+        };
         let mut opened = 1;
-        while begun.elapsed() < READING && names(&found[1]) != in_channel {
+        while begun.elapsed() < READING && !(names(&found[1]) == in_channel && read_by_itself(self))
+        {
             self.report.quietly(
                 "what is not known of Dee's address is counted, never told as none",
-                found[1].rooms.is_empty() && found[1].unread > 0,
+                names(&found[1]) == in_channel || found[1].unread > 0,
                 &found[1],
             );
             std::thread::sleep(Duration::from_millis(100));
@@ -1167,7 +1174,6 @@ impl<'a> Run<'a> {
             asked.is_empty(),
             asked,
         );
-        let both = [portal, quiet];
         self.report.holds(
             "keeper read by itself who is in both channels, also the one of no note",
             both.iter()
