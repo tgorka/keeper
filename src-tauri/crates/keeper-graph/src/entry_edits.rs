@@ -77,7 +77,7 @@ pub struct DocumentLink {
 }
 
 /// The relations a document's own text gives.
-const DOCUMENT_RELATIONS: [&str; 3] = ["okf:links_to", "sources", SUPERSEDED_BY];
+pub(super) const DOCUMENT_RELATIONS: [&str; 3] = ["okf:links_to", "sources", SUPERSEDED_BY];
 
 /// What a document is read against.
 #[derive(Clone, Debug, Default, PartialEq)]
