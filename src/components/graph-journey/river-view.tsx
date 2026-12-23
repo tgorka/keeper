@@ -4006,6 +4006,8 @@ export default function RiverView({
                       {placeHere === null && replaceFlag}
                       {feature !== null && places.inFolder !== null && (
                         <feature.PlaceStrip
+                          // Of other drives it is another strip: what an act there was refused goes with it.
+                          key={[places.inFolder.id, ...shown.hidden].join()}
                           place={places.inFolder}
                           pin={null}
                           onTarget={(target) => goTarget(target)}

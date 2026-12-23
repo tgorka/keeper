@@ -73,20 +73,37 @@ const row = ({ domain, job, atMs }: ListedJob, said: Pick<PlaceRow, "detail" | "
   ...said,
 });
 
-/** The drives out of reach: what this device knows of their jobs is as old as it says. */
-const lost = (value: JobsVm | null) =>
-  (value?.domains ?? []).filter(({ freshness }) => freshness === "offline");
-
-function noteOf(value: JobsVm | null, nowMs: number): string | null {
-  const said = lost(value).map(({ domain, asOfMs }) =>
-    asOfMs === null
-      ? `${domain} is out of reach, and what its jobs do is not known.`
-      : `${domain} is out of reach: its jobs are as they were ${ago(nowMs - asOfMs)}.`,
-  );
-  return said.join(" ") || null;
+/** A drive whose jobs are not known as they are now, and since when; `null`: they never were. */
+interface Lost {
+  domain: string;
+  asOfMs: number | null;
 }
 
-function reading({ value, failed }: Heard<JobsVm>, nowMs: number): PlaceReading {
+/**
+ * The drives out of reach, and those of `of` the answer does not have: keeper leaves out a drive whose jobs it
+ * did not open or could not read, and that is not one without jobs.
+ */
+function lostOf(value: JobsVm | null, of: readonly string[]): Lost[] {
+  if (value === null) return [];
+  const unread = of.filter((one) => !value.domains.some(({ domain }) => domain === one));
+  return [
+    ...value.domains.filter(({ freshness }) => freshness === "offline"),
+    ...unread.map((domain) => ({ domain, asOfMs: null })),
+  ];
+}
+
+const lostWords = (lost: readonly Lost[], nowMs: number): string[] =>
+  lost.map(({ domain, asOfMs }) =>
+    asOfMs === null
+      ? `What the jobs of ${domain} do is not known on this device now.`
+      : `${domain} is out of reach: its jobs are as they were ${ago(nowMs - asOfMs)}.`,
+  );
+
+function reading(
+  { value, failed }: Heard<JobsVm>,
+  lost: readonly Lost[],
+  nowMs: number,
+): PlaceReading {
   const recent = failedJobs(value, nowMs).filter(({ atMs }) => nowMs - atMs < FAILED_SAID_MS);
   if (recent.length > 0) {
     return { tone: "warn", text: `${jobs(recent.length)} failed`, icon: "warning" };
@@ -97,38 +114,44 @@ function reading({ value, failed }: Heard<JobsVm>, nowMs: number): PlaceReading 
   const waiting = now(waitingJobs(value)) + askedHere(value).length;
   if (waiting > 0) return { tone: "quiet", text: `${jobs(waiting)} waiting`, icon: "job" };
   if (failed !== null) return { tone: "warn", text: "Not checked", icon: "warning" };
-  if (value === null) return { tone: "quiet", text: "Checking", icon: "job" };
-  const away = lost(value);
-  if (away.length === 0) return { tone: "quiet", text: "None running", icon: "job" };
-  if (away.length < value.domains.length) {
-    return { tone: "quiet", text: "None running in reach", icon: "job" };
+  if (value === null) return { tone: "quiet", text: "Checking", icon: "job", unknown: "yet" };
+  if (lost.length === 0) return { tone: "quiet", text: "None running", icon: "job" };
+  const said = (text: string): PlaceReading => {
+    return { tone: "quiet", text, icon: "job", unknown: "now" };
+  };
+  if (value.domains.some(({ freshness }) => freshness !== "offline")) {
+    return said("None running in reach");
   }
   // The one that was heard of the longest ago speaks for all of them.
-  const heard = away.map(({ asOfMs }) => asOfMs).filter((atMs) => atMs !== null);
-  const text =
-    heard.length < away.length ? "Not known" : `Last heard ${ago(nowMs - Math.min(...heard))}`;
-  return { tone: "quiet", text, icon: "job" };
+  const heard = lost.flatMap(({ asOfMs }) => asOfMs ?? []);
+  return said(
+    heard.length < lost.length ? "Not known" : `Last heard ${ago(nowMs - Math.min(...heard))}`,
+  );
 }
 
 export interface JobsState {
   jobs: Heard<JobsVm>;
   nowMs: number;
   at?: readonly NodeAt[];
+  /** The drives it is said of, also one the answer does not have; those with a node when all are meant. */
+  of?: readonly string[];
 }
 
 /** What Jobs is on the map now; `null` where this device holds no drive that could have one. */
-export function jobsVm({ jobs: heard, nowMs, at = [] }: JobsState): PlaceVm | null {
+export function jobsVm({ jobs: heard, nowMs, at = [], of }: JobsState): PlaceVm | null {
   const { value, failed } = heard;
-  if (value !== null && value.domains.length === 0 && at.length === 0) return null;
+  const lost = lostOf(value, of ?? at.map(({ domain }) => domain));
+  if (of === undefined && value?.domains.length === 0 && at.length === 0) return null;
   const ended = failedJobs(value, nowMs);
   const waits = waitingJobs(value);
   const more = waits.length - WAITING_LISTED;
   return {
     ...JOBS_SIGN,
     folders: stonesOf(at, []),
-    reading: reading(heard, nowMs),
+    reading: reading(heard, lost, nowMs),
     face: {
-      lead: failed,
+      // Said beside the reading, on a drive's node too: what failed there may have been long over.
+      lead: failed ?? (lostWords(lost, nowMs).join(" ") || null),
       acts: [{ id: "all", label: "Open Jobs", icon: "arrow", run: openSettings }],
       rows: [
         ...runningJobs(value).map((job) =>
@@ -166,7 +189,7 @@ export function jobsVm({ jobs: heard, nowMs, at = [] }: JobsState): PlaceVm | nu
           ? "What runs is not known."
           : value === null
             ? "Reading your jobs."
-            : lost(value).length > 0
+            : lost.length > 0
               ? "No job is known to run or wait."
               : "No job runs or waits.",
       links:
@@ -181,13 +204,9 @@ export function jobsVm({ jobs: heard, nowMs, at = [] }: JobsState): PlaceVm | nu
                 target: { to: "place", id: "notifications" },
               },
             ],
-      note: noteOf(value, nowMs),
     },
     ties: [],
-    within(domains) {
-      const its = jobsIn(heard, domains);
-      return its.value?.domains.length === 0 ? null : jobsVm({ jobs: its, nowMs, at });
-    },
+    within: (domains) => jobsVm({ jobs: jobsIn(heard, domains), nowMs, at, of: domains }),
   };
 }
 
@@ -205,7 +224,10 @@ function useMinutes(seen: boolean): number {
 
 export function JobsPlace({ at }: Pick<NodeSlotProps, "at">) {
   const heard = useSignal(jobsSignal);
-  const minute = useMinutes(useSeen(ID));
+  // Activity says of a failure what stands here, for as long.
+  const here = useSeen(ID);
+  const summed = useSeen("activity");
+  const minute = useMinutes(here || summed);
   // An answer may be newer than the last minute that was told.
   const vm = useMemo(
     () => jobsVm({ jobs: heard, nowMs: Math.max(minute, Date.now()), at }),

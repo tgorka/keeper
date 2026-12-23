@@ -174,11 +174,15 @@ export function usePlaces(ask: PlacesAsk): Places {
       const [first] = paths;
       if (first === undefined || paths.some((path) => path.length !== first.length)) return null;
       if (!first.every((_, at) => areOne(paths.map((path) => path[at])))) return null;
-      const domains = found.map(({ drive }) => drive.domain);
-      const there = placeIn(place, domains);
+      // A drive that is off the map says nothing there, so what the flag says of it is not there either.
+      const seen = found.filter(({ drive }) => !hidden.includes(driveKey(drive)));
+      const there = placeIn(
+        place,
+        seen.map(({ drive }) => drive.domain),
+      );
       return there?.reading.text === place.reading.text ? found[0] : null;
     },
-    [links],
+    [links, hidden],
   );
 
   const slotOf = useCallback(

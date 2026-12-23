@@ -3693,8 +3693,8 @@ stand on a stone of their own where no drive has the node. How it looks: [river.
 - **A flag leads to the node only when that says what the flag says.** A flag is for all drives. One that says `1 conflict` and
   led to a node that says `Up to date`, because the drive of the conflict has no such node, would send the person away.
 - **The strip has a line for each part.** A strip leaves a feature's rows to its own stone, and the modules of Activity are what
-  a person came to its node for. On a drive's node a line leads to the module's node there, which says the same. A strip
-  always says its reading too, where that is these drives' own.
+  a person came to its node for. On a drive's node a line leads to the module's node there when that says the same, else to the
+  module's own stone, as a flag does. A strip always says its reading too, where that is these drives' own.
 - **Settings:** for Sync what this device keeps of each drive, for Notifications its switches, for Devices the name. The folder,
   what is pinned, the release and the name are only said here: the first two are chosen in Files, the name in Settings, where Rust
   says why one is refused, and for the release keeper has no switch anywhere. **Jobs and Activity have no fill of settings:**
@@ -3703,7 +3703,9 @@ stand on a stone of their own where no drive has the node. How it looks: [river.
   for that window alone. Notices are worked out in the window from the person's own agents, approvals and drafts besides the
   drive's jobs and files, which other members of the drive must not hear of; what is the drive's in them, jobs and sync say.
 - **An age, or not known, never a zero.** A figure keeps its age in the flag too. With every drive out of reach Jobs says when it
-  last heard, and with some of them `None running in reach`. Sync says `Not checked`.
+  last heard, and with some of them `None running in reach`. Keeper leaves a drive whose jobs it did not open out of its
+  answer, so Jobs compares that with the drives it stands on and says `Not known`. Sync says `Not checked`. A reading that is not
+  known says so as data (`PlaceReading.unknown`), so that Activity does not call the sum of it quiet.
 - **Nothing is written.** A test lets every feed read for an hour and holds that no operation that changes something is called.
   This device is read only while its line or its stone is in sight.
 - **Refused:** a place for each drive, whose pins would have another id for each; filtering the rows on the map, which cannot

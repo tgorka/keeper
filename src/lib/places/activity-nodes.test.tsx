@@ -41,7 +41,7 @@ import { resetCoreClientForTest } from "@/lib/core";
 import { deviceFacts, filesSyncOverview, type JobVm, jobsSubscribe } from "@/lib/ipc/client";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { domainFixture, driveFixture, overviewFixture } from "@/test/drives-sync-fixture";
-import { flags, goHome, goTo, NO_PINS, rig, river, settle, shellWith } from "@/test/river-map-rig";
+import { flags, goHome, goTo, NO_PINS, rig, river, shellWith } from "@/test/river-map-rig";
 import { growRiver, TOPIC_DRIVES, topicRiver } from "../../../dev/river-fixture";
 import { placesPort } from "../../../dev/river-places-fixture";
 import { ModuleViews } from "./feeds";
@@ -177,11 +177,17 @@ describe("what keeper does, on the drives' nodes", () => {
   });
 
   it("stands on a stone of its own where no drive has the node (E05-REQ-02)", async () => {
-    await open();
-    for (const module of MODULES) expect(place(module)?.folders).toEqual([]);
-    await walk("wiki");
-    await settle();
-    expect(strip()).toBeNull();
+    await open({ ...NO_PINS, pins: MODULES.map((id) => ({ kind: "place", id })) });
+    for (const module of MODULES) {
+      expect(place(module)?.folders).toEqual([]);
+      goTo(place(module)?.title ?? "");
+      await waitFor(() => expect(stone()?.dataset.placeStone).toBe(module));
+      expect(stone()).toHaveTextContent("On this device");
+    }
+    // Each says there what it says of both drives.
+    goTo("Sync");
+    await waitFor(() => expect(stone()?.dataset.placeStone).toBe("sync"));
+    expect(stone()).toHaveTextContent(/alpha.*Up to date.*beta.*Up to date/);
   });
 
   it("says in one line each what the modules below activity say (E05-REQ-03)", async () => {
@@ -231,6 +237,27 @@ describe("what keeper does, on the drives' nodes", () => {
     await waitFor(() => expect(stone()?.dataset.placeStone).toBe("sync"));
     expect(stone()).toHaveTextContent("beta");
     expect(stone()).toHaveTextContent("1 conflict");
+  });
+
+  it("lets a drive go that the person takes off the map, from the lines and from the flag's way", async () => {
+    shape("alpha", NODES);
+    shape("beta", { activity: "Doings", sync: "Copies" });
+    vi.mocked(filesSyncOverview).mockResolvedValue(
+      overviewFixture(
+        domainFixture("alpha"),
+        domainFixture("beta", { drives: [driveFixture("main", { conflicts: CONFLICTS })] }),
+      ),
+    );
+    await open({ ...NO_PINS, pins: [{ kind: "place", id: "sync" }] });
+    await waitFor(() => expect(place("sync")?.folders).toHaveLength(2));
+    await walk("What runs");
+    await waitFor(() => expect(lines(strip())[0]).toEqual(["Sync", "1 conflict"]));
+    fireEvent.click(within(river()).getByRole("button", { name: "beta" }));
+    await waitFor(() => expect(lines(strip())[0]).toEqual(["Sync", "Up to date"]));
+    // The flag is for every drive: what it says is not on the node that is left.
+    expect(flags()).toHaveTextContent("1 conflict");
+    goTo("Sync");
+    await waitFor(() => expect(stone()?.dataset.placeStone).toBe("sync"));
   });
 
   it("leads from its flag to the node that says what the flag says, else to its own stone", async () => {

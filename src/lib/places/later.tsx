@@ -73,7 +73,7 @@ const bare = (sign: PlaceSign): Omit<PlaceVm, "reading"> => ({
 /** The place while nobody knows yet what it holds. */
 export const loadingPlace = (sign: PlaceSign): PlaceVm => ({
   ...bare(sign),
-  reading: { tone: "quiet", text: "Loading" },
+  reading: { tone: "quiet", text: "Loading", unknown: "yet" },
 });
 
 const unloadedPlace = (sign: PlaceSign, again: () => null): PlaceVm => ({

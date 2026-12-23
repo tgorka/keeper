@@ -155,6 +155,8 @@ export interface PlaceReading {
   act?: PlaceAct;
   /** Opens the stone on its fresh rows alone. */
   onlyFresh?: boolean;
+  /** What is so now is not known: `yet` while nobody answered, `now` where nobody can. A sum of it is not quiet. */
+  unknown?: "yet" | "now";
 }
 
 export interface PlaceRow {

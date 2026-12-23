@@ -19,11 +19,12 @@ import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { countLabel } from "@/lib/count-label";
 import type { AgentSessionRowVm } from "@/lib/ipc/client";
 import { nodeLink } from "@/lib/links/keeper-link";
+import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { ACTIVITY_SIGN } from "./later";
 import { leadTo } from "./leads";
 import { type NodeAt, stonesOf } from "./module-nodes";
 import { publishedStore, publishPlace } from "./published";
-import { type Heard, useAgentsRead } from "./signals";
+import { type Heard, syncSignal, useAgentsRead, useSignal } from "./signals";
 import { heardIn } from "./within";
 import { sessionName } from "./work";
 
@@ -47,11 +48,13 @@ type Part = Pick<PlaceVm, "id" | "title" | "icon" | "reading"> & { target: Place
 export interface ActivityRead {
   agents: Heard<readonly AgentSessionRowVm[]>;
   parts: readonly PlaceVm[];
+  /** Sync has no place before its first answer, and so no line: until then nobody knows that it is quiet. */
+  waits?: boolean;
   at?: readonly NodeAt[];
 }
 
 function reading(
-  { agents }: Pick<ActivityRead, "agents">,
+  { agents, waits }: Pick<ActivityRead, "agents" | "waits">,
   parts: readonly Part[],
   working: number,
 ): PlaceReading {
@@ -67,14 +70,14 @@ function reading(
   if (live !== undefined) return { tone: "live", text: live.text, icon: live.icon };
   if (agents.failed !== null) return { tone: "warn", text: "Not checked", icon: "warning" };
   // While one of them has not answered nobody knows that it is quiet.
-  if (agents.value === null || summed.some((part) => NOT_YET.includes(part.reading.text))) {
-    return { tone: "quiet", text: "Checking", icon: "pulse" };
+  const unknown = (when: PlaceReading["unknown"]) =>
+    summed.find((part) => part.reading.unknown === when)?.reading;
+  if (waits || agents.value === null || unknown("yet") !== undefined) {
+    return { tone: "quiet", text: "Checking", icon: "pulse", unknown: "yet" };
   }
-  return { tone: "quiet", text: "Quiet", icon: "pulse" };
+  // Nor where one cannot be known: how old it is, it says itself.
+  return unknown("now") ?? { tone: "quiet", text: "Quiet", icon: "pulse" };
 }
-
-/** What a place says before it knows (`later.tsx`, `jobs.tsx`). */
-const NOT_YET: readonly string[] = ["Loading", "Checking"];
 
 const partRow = ({ id, title, icon, reading: { text, tone }, target }: Part): PlaceRow => ({
   id: `part:${id}`,
@@ -89,20 +92,21 @@ const partRow = ({ id, title, icon, reading: { text, tone }, target }: Part): Pl
 /** What `place` says of all, on its own stone or where its flag leads. */
 const whole = (place: PlaceVm): Part => ({ ...place, target: { to: "place", id: place.id } });
 
-/** What it says of `domains`, on its node in one of them: there the same is said. */
+/**
+ * What it says of `domains`. It leads to the module's node among them where that says the same, and else to
+ * the module's own stone: the drive it speaks of may have no such node.
+ */
 function partIn(place: PlaceVm, domains: readonly string[]): Part[] {
-  const said = place.within === undefined ? place : place.within(domains);
+  const of = (some: readonly string[]) => (place.within === undefined ? place : place.within(some));
+  const said = of(domains);
   if (said === null) return [];
-  const node = place.folders.find((link) =>
-    domains.some((domain) => link.startsWith(nodeLink(domain, ""))),
-  );
-  return [
-    {
-      ...whole(place),
-      reading: said.reading,
-      ...(node !== undefined && { target: { to: "node", link: node } }),
-    },
-  ];
+  const { id, folders } = place;
+  const node = (domain: string) => folders.find((link) => link.startsWith(nodeLink(domain, "")));
+  const there = domains.filter((domain) => node(domain) !== undefined);
+  const link = there.length === 0 ? undefined : node(there[0]);
+  const same = link !== undefined && of(there)?.reading.text === said.reading.text;
+  const target: PlaceTarget = same ? { to: "node", link } : { to: "place", id, own: true };
+  return [{ ...whole(place), reading: said.reading, target }];
 }
 
 const agentRow = (session: AgentSessionRowVm): PlaceRow => ({
@@ -116,12 +120,15 @@ const agentRow = (session: AgentSessionRowVm): PlaceRow => ({
   target: leadTo({ to: "session", database: session.database, sessionId: session.sessionId }),
 });
 
-function said(agents: ActivityRead["agents"], parts: readonly Part[]): PlaceSaid {
+function said(
+  { agents, waits }: Pick<ActivityRead, "agents" | "waits">,
+  parts: readonly Part[],
+): PlaceSaid {
   const working = (agents.value ?? [])
     .filter(({ attention }) => attention === "working")
     .sort((a, b) => b.lastActivityMs - a.lastActivityMs);
   return {
-    reading: reading({ agents }, parts, working.length),
+    reading: reading({ agents, waits }, parts, working.length),
     face: {
       // What could not be read is said; the rest is listed all the same.
       lead: agents.failed,
@@ -144,15 +151,15 @@ function said(agents: ActivityRead["agents"], parts: readonly Part[]): PlaceSaid
   };
 }
 
-export function activityVm({ agents, parts, at = [] }: ActivityRead): PlaceVm {
+export function activityVm({ agents, parts, waits = false, at = [] }: ActivityRead): PlaceVm {
   return {
     ...ACTIVITY_SIGN,
     folders: stonesOf(at, []),
-    ...said(agents, parts.map(whole)),
+    ...said({ agents, waits }, parts.map(whole)),
     ties: [],
     within: (domains) =>
       said(
-        heardIn(agents, ({ database }) => database, domains),
+        { agents: heardIn(agents, ({ database }) => database, domains), waits },
         parts.flatMap((part) => partIn(part, domains)),
       ),
   };
@@ -167,7 +174,10 @@ export function ActivityPlace({ at }: Pick<NodeSlotProps, "at">) {
       PARTS.flatMap((id) => places.find((place) => place.id === id) ?? []),
     ),
   );
-  const vm = useMemo(() => activityVm({ agents, parts, at }), [agents, parts, at]);
+  const sync = useSignal(syncSignal);
+  const hidden = useHiddenViews().includes("sync");
+  const waits = !hidden && sync.vm === null && sync.failed === null;
+  const vm = useMemo(() => activityVm({ agents, parts, waits, at }), [agents, parts, waits, at]);
   useEffect(() => publishPlace(ID, vm), [vm]);
   useEffect(() => () => publishPlace(ID, null), []);
   return null;

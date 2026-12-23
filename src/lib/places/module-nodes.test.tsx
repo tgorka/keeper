@@ -727,6 +727,10 @@ describe("the feeds of the map (E03-REQ-07)", () => {
       "files_roles",
       "files_sync_overview",
     ]);
+    // Nor does any other command have a name that changes something: what was seen is kept by a press alone.
+    const writes =
+      /_(set|put|change|add|remove|delete|create|save|write|send|edit|apply|enqueue|now)$/;
+    expect(commands.filter((command) => writes.test(command))).toEqual([]);
     await close();
   });
 });

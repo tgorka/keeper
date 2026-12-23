@@ -150,7 +150,8 @@ settings is given, and in `opened` what a person opened, which only a fill of `n
    A feature whose readings are the drives' gives its `PlaceVm` a `within(domains)`: the same, made of what it read of those
    drives alone (`within.ts`), or `null` where it knows nothing of them. The map asks for it on the stone of their nodes, also
    when that is every drive on the map: this device may hold one that is not there. Take the others out of what was read, not
-   out of the rows: one row or one count may be of several.
+   out of the rows: one row or one count may be of several. A drive the answer lacks is not one with nothing: say that it is
+   not known, and give such a reading its `unknown`.
 3. Bind it in `src/lib/contributions/nodes.tsx`, behind `laterFeed` as in step 3 above; one that is nothing without a node
    says so there (`({ at }) => at.length > 0`), or its place says "Loading" where no drive has it. It goes into no list
    of `feeds.tsx`, and nothing under `src/components/graph-journey/` is edited.

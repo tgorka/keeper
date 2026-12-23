@@ -132,9 +132,19 @@ describe("activityVm", () => {
     expect(vm.face.lead).toBe("The agents could not be read.");
     expect(vmOf({ parts: [part("jobs", "Not checked", "warn")] }).reading.text).toBe("Not checked");
     expect(vmOf({ agents: { value: null, failed: null } }).reading.text).toBe("Checking");
-    for (const text of ["Loading", "Checking"]) {
-      expect(vmOf({ parts: [part("jobs", text)] }).reading.text).toBe("Checking");
-    }
+    const asJobs = (reading: Partial<PlaceReading>) => {
+      const jobs = part("jobs", "Loading");
+      return vmOf({ parts: [{ ...jobs, reading: { ...jobs.reading, ...reading } }] }).reading;
+    };
+    expect(asJobs({ unknown: "yet" }).text).toBe("Checking");
+    // Sync has no line before its first answer: that it is missing is not that it is in step.
+    expect(vmOf({ parts: [part("jobs", "None running")], waits: true }).reading.text).toBe(
+      "Checking",
+    );
+    // What nobody can know now is told with its age, not as quiet (E05-REQ-06).
+    expect(asJobs({ text: "Last heard 2 hours ago", unknown: "now" }).text).toBe(
+      "Last heard 2 hours ago",
+    );
   });
 
   it("says on one drive's node what each says of that drive (E05-REQ-07)", () => {
@@ -152,7 +162,7 @@ describe("activityVm", () => {
     expect(vm.reading.text).toBe("1 conflict");
     const alone = vm.within?.(["alpha"]) as PlaceSaid;
     // Alpha has no node of it, so its line leads where the feature stands.
-    expect(alone.face.rows[0].target).toEqual({ to: "place", id: "sync" });
+    expect(alone.face.rows[0].target).toEqual({ to: "place", id: "sync", own: true });
     expect(lines(alone)).toEqual([
       ["Sync", "Up to date"],
       ["Robin", "Working on Harbor plan"],
@@ -160,6 +170,20 @@ describe("activityVm", () => {
     expect(alone.reading.text).toBe("1 agent working");
     expect(JSON.stringify(alone)).not.toContain("beta");
   });
+});
+
+it("leads to the module's own stone where its node does not say what the line says", () => {
+  const folders = ["keeper://d/alpha/node/a-sync"];
+  const conflict = part("sync", "1 conflict", "warn", (domains) =>
+    domains.includes("beta")
+      ? { tone: "warn", text: "1 conflict" }
+      : { tone: "quiet", text: "Up to date" },
+  );
+  const vm = vmOf({ parts: [{ ...conflict, folders }] });
+  const target = (...domains: string[]) => vm.within?.(domains)?.face.rows[0].target;
+  // Beta has the conflict and no node of Sync: alpha's would say that all is well.
+  expect(target("alpha", "beta")).toEqual({ to: "place", id: "sync", own: true });
+  expect(target("alpha")).toEqual({ to: "node", link: folders[0] });
 });
 
 it("leads from a drive's node to the module's node there, which says the same", () => {

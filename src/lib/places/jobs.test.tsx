@@ -108,7 +108,7 @@ describe("jobsVm", () => {
     });
     const idle = vmOf(jobs(job("j", "succeeded")));
     expect(idle.reading).toMatchObject({ tone: "quiet", text: "None running" });
-    expect(idle.face).toMatchObject({ rows: [], empty: "No job runs or waits.", note: null });
+    expect(idle.face).toMatchObject({ rows: [], empty: "No job runs or waits.", lead: null });
   });
 
   it("counts what was asked for here and is not listed yet, once, as graph.level does", () => {
@@ -147,17 +147,42 @@ describe("jobsVm", () => {
     const offline = (asOfMs: number | null, ...all: JobVm[]) =>
       domain("alpha", all, { freshness: "offline", asOfMs });
     const old = vmOf({ domains: [offline(NOW - 2 * HOUR, job("j", "claimed"))] });
-    expect(old.reading).toMatchObject({ tone: "quiet", text: "Last heard 2 hours ago" });
+    expect(old.reading).toMatchObject({ text: "Last heard 2 hours ago", unknown: "now" });
     expect(detail(old, "job:j")).toBe("Was running when its domain was last in reach");
-    expect(old.face.note).toBe("alpha is out of reach: its jobs are as they were 2 hours ago.");
+    // On a drive's node the lead is what stands beside the reading.
+    expect(old.face.lead).toBe("alpha is out of reach: its jobs are as they were 2 hours ago.");
     expect(vmOf({ domains: [offline(NOW)] }).face.empty).toBe("No job is known to run or wait.");
 
     const never = vmOf({ domains: [offline(null)] });
     expect(never.reading.text).toBe("Not known");
-    expect(never.face.note).toBe("alpha is out of reach, and what its jobs do is not known.");
+    expect(never.face.lead).toBe("What the jobs of alpha do is not known on this device now.");
 
     const partly = vmOf({ domains: [offline(NOW - HOUR), domain("beta", [])] });
-    expect(partly.reading.text).toBe("None running in reach");
+    expect(partly.reading).toMatchObject({ text: "None running in reach", unknown: "now" });
+
+    // A failure of a drive out of reach is told with how old that is.
+    const failed = vmOf({ domains: [offline(NOW - 2 * HOUR, job("j", "failed"))] });
+    expect(failed.within?.(["alpha"])).toMatchObject({
+      reading: { text: "1 job failed" },
+      face: { lead: "alpha is out of reach: its jobs are as they were 2 hours ago." },
+    });
+  });
+
+  it("does not call a drive idle whose jobs were not read: the answer leaves it out (E05-REQ-06)", () => {
+    // As keeper answers when it starts out of reach of its server.
+    const none = { value: { domains: [] }, failed: null };
+    const vm = jobsVm({ jobs: none, nowMs: NOW, at: AT }) as PlaceVm;
+    expect(vm.reading).toMatchObject({ text: "Not known", unknown: "now" });
+    expect(vm.face).toMatchObject({
+      lead: "What the jobs of alpha do is not known on this device now.",
+      empty: "No job is known to run or wait.",
+    });
+    expect(vm.within?.(["alpha"])?.reading.text).toBe("Not known");
+    // One of two is missing: the other's answer does not speak for it.
+    const half = vmOf({ domains: [domain("beta", [])] });
+    expect(half.within?.(["alpha", "beta"])?.reading.text).toBe("None running in reach");
+    expect(half.within?.(["alpha"])?.reading.text).toBe("Not known");
+    expect(half.within?.(["beta"])?.reading.text).toBe("None running");
   });
 
   it("is never quiet about what it could not read", () => {
@@ -192,7 +217,6 @@ describe("jobsVm", () => {
     expect(alone?.face.rows.map(({ id }) => id)).toEqual(["job:j1"]);
     expect(JSON.stringify(alone)).not.toContain("beta");
     expect(vm.within?.(["alpha", "beta"])?.reading).toEqual(vm.reading);
-    expect(vm.within?.(["gamma"])).toBeNull();
   });
 
   it("names a job's kind as a person would", () => {
@@ -234,6 +258,16 @@ describe("JobsPlace", () => {
     unmount();
     expect(place()).toBeUndefined();
     expect(jobsUnsubscribe).toHaveBeenCalledWith("jobs");
+  });
+
+  it("lets a failure go after its day while only Activity's flag is in sight", async () => {
+    showPlaces(["activity"]);
+    render(<JobsPlace at={AT} />);
+    await later(0);
+    act(() => hear(jobs(job("j", "failed", { endedAtMs: Date.now() - DAY + 3 * MINUTE }))));
+    expect(place()?.reading.text).toBe("1 job failed");
+    await later(4 * MINUTE);
+    expect(place()?.reading.text).toBe("None running");
   });
 
   it("asks again for a stream that did not open", async () => {
