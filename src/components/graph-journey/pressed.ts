@@ -1,16 +1,19 @@
 /**
  * What only a press opens is loaded by that press (RJ/AD-13; `check:journey-chunks`): a feature's
  * stone, the inspector, the dialog that creates, renames and deletes, the note about a relationship,
- * a menu, the stone a search is answered on, and what groups a topic's list. Nobody who only walks the
- * river waits for them, and nothing loads them ahead of the press.
+ * a menu, the stone a search is answered on, what groups a topic's list, what makes a topic, and what
+ * unfolds an overview. Nobody who only walks the river waits for them, and nothing loads them ahead of
+ * the press.
  *
  * Not `React.lazy`: what opens such a part has the rest of the view to answer to. The view renders
  * again when the part has come, so its effects can place the focus in it and the map can see how much
  * the inspector covers; and while it is on its way it can be taken back.
  */
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { type ComponentType, useEffect, useRef, useSyncExternalStore } from "react";
 import { logFailure } from "@/lib/failure";
 import { isTyping } from "./layout";
+import type { Opened } from "./places/contract";
+import type { JourneyShell, NodeOpenProps } from "./shell-port";
 
 /** A part of the view in a chunk of its own, loaded once and kept for as long as the window is open. */
 export interface PressedPart<T> {
@@ -77,6 +80,29 @@ export const SEARCH_ANSWER = pressedPart("the answer", () => import("./search-st
 export const TOPIC_LIST = pressedPart("this topic's groups", () =>
   import("./topic-list").then((module) => module.TopicList),
 );
+
+/** What a menu says of topics, and what those acts ask (D-71). */
+export const TOPIC_ENTRIES = pressedPart("the topics", () =>
+  import("./topic-entries").then((module) => module.topicEntries),
+);
+export const TOPIC_DIALOG = pressedPart("this dialog", () =>
+  import("./topic-dialog").then((module) => module.TopicDialog),
+);
+
+/** An opened stone's overview, with what unfolds it: the first stone that has one loads it. */
+export const STONE_OVERVIEW = pressedPart("the whole overview", () =>
+  import("./stone-overview").then((module) => module.StoneOverview),
+);
+
+/** What opens `opened`, as keeper's shell brings it for its module (D-77). */
+export const openerOf = (
+  shell: JourneyShell | undefined,
+  opened: Opened | null,
+): PressedPart<ComponentType<NodeOpenProps>> =>
+  pressedPart(`“${opened?.title ?? ""}”`, async () => {
+    if (shell?.nodeOpen === undefined || opened === null) throw new Error("nothing opens it here");
+    return shell.nodeOpen(opened.module);
+  });
 
 const logPart = logFailure("journey.pressedPart");
 

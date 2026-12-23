@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::GraphValueKind;
+use crate::{GraphNodeTextVm, GraphValueKind};
 
 /// The contract's bounds, `syncular/limits.json`, compiled in.
 const LIMITS_JSON: &str = include_str!("../../../../syncular/limits.json");
@@ -222,6 +222,16 @@ pub struct GraphRiverStoneVm {
     /// no edge joins the two.
     #[serde(default)]
     pub tagged: bool,
+    /// What it is, in a sentence: its level 0, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GraphNodeTextVm")]
+    #[ts(optional)]
+    pub sentence: Option<GraphNodeTextVm>,
+    /// What is in it: the current stone's level 1, when somebody wrote one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GraphNodeTextVm")]
+    #[ts(optional)]
+    pub overview: Option<GraphNodeTextVm>,
     pub view: GraphStoneViewVm,
     /// Its member collections.
     pub collections: u32,
@@ -369,6 +379,12 @@ pub struct GraphViewNodeVm {
     pub revision: String,
     pub node: GraphRiverNodeVm,
     pub description: Option<String>,
+    /// The description as its stone says it: whose text it is, and whether it
+    /// still holds. None on a node only an edit waiting to sync creates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GraphNodeTextVm")]
+    #[ts(optional)]
+    pub sentence: Option<GraphNodeTextVm>,
     /// `active` or `archived`.
     pub lifecycle: String,
     /// The node's accepted revision (`None` for a node only an edit waiting
@@ -378,6 +394,11 @@ pub struct GraphViewNodeVm {
     pub parent: Option<GraphRiverNodeVm>,
     pub properties: Vec<GraphInspectorPropertyVm>,
     pub tags: Vec<String>,
+    /// Those of `tags` that an edit of this device takes away and that is still
+    /// waiting to sync.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<String>>")]
+    pub tags_removing: Vec<String>,
     pub locator: Option<GraphLocatorVm>,
     /// Its incoming links (`contains` aside), the first
     /// [`GraphViewNodeVm::incoming_total`] of them at most a page.

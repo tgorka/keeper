@@ -27,6 +27,8 @@
 
 /// The jobs module of keeper's runtime (story 123.7), behind the `module` feature.
 #[cfg(feature = "module")]
+mod live;
+#[cfg(feature = "module")]
 pub mod module;
 pub mod queue;
 pub mod vm;
@@ -224,14 +226,7 @@ impl Jobs {
     pub fn view(&self, now_ms: u64) -> Result<DomainJobsVm, JobsError> {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         let mut kept = self.kept()?;
-        let link = self.source.replica.state().link;
-        let freshness = match link {
-            LinkState::Connected => JobsFreshness::Current,
-            LinkState::Local => JobsFreshness::Local,
-            LinkState::Connecting | LinkState::Offline | LinkState::Refused | LinkState::Closed => {
-                JobsFreshness::Offline
-            }
-        };
+        let freshness = self.freshness();
         if freshness == JobsFreshness::Current
             && kept
                 .as_of_ms
@@ -240,6 +235,32 @@ impl Jobs {
             kept.as_of_ms = Some(now_ms);
             self.queue.save(&kept)?;
         }
+        self.listed(&kept, freshness, now_ms)
+    }
+
+    /// [`Jobs::view`] for a reading that writes nothing: the queue's file stays
+    /// as it is, so `as_of_ms` is the time of the last view, or none.
+    #[cfg(feature = "module")]
+    pub(crate) fn look(&self, now_ms: u64) -> Result<DomainJobsVm, JobsError> {
+        self.listed(&self.kept()?, self.freshness(), now_ms)
+    }
+
+    fn freshness(&self) -> JobsFreshness {
+        match self.source.replica.state().link {
+            LinkState::Connected => JobsFreshness::Current,
+            LinkState::Local => JobsFreshness::Local,
+            LinkState::Connecting | LinkState::Offline | LinkState::Refused | LinkState::Closed => {
+                JobsFreshness::Offline
+            }
+        }
+    }
+
+    fn listed(
+        &self,
+        kept: &Kept,
+        freshness: JobsFreshness,
+        now_ms: u64,
+    ) -> Result<DomainJobsVm, JobsError> {
         let as_of_ms = match freshness {
             JobsFreshness::Current => Some(now_ms),
             JobsFreshness::Offline | JobsFreshness::Local => kept.as_of_ms,

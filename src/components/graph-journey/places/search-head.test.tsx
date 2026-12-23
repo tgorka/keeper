@@ -4,7 +4,7 @@
  * so this holds what stands on which line and the order the keys reach it in.
  */
 import { render, screen, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { SearchHit } from "../atlas";
 import { NO_QUESTION, type SearchQuestion } from "../search-question";
 import { SearchStone } from "../search-stone";
@@ -15,7 +15,13 @@ import { KeepSearch } from "./keep-search";
 const HQ = "https://hq.example";
 const nothing = () => {};
 
-function stand(asked: Partial<SearchQuestion> = {}, fresh = 3) {
+function stand(
+  asked: Partial<SearchQuestion> = {},
+  fresh = 3,
+  more: Partial<SearchAnswer> = {},
+  reveal: string | null = null,
+  onRevealed = nothing,
+) {
   const question: SearchQuestion = { ...NO_QUESTION, text: "harbor", ...asked };
   const answer: SearchAnswer = {
     question,
@@ -33,11 +39,13 @@ function stand(asked: Partial<SearchQuestion> = {}, fresh = 3) {
     problem: null,
     error: null,
     partial: null,
+    slow: [],
     away: [],
     nowhere: false,
     gone: null,
     more: false,
     rest: false,
+    ...more,
   };
   const news: FreshHits = {
     shown: answer,
@@ -68,8 +76,8 @@ function stand(asked: Partial<SearchQuestion> = {}, fresh = 3) {
         onMore={nothing}
         onRetry={nothing}
         onLeaveTop={nothing}
-        reveal={null}
-        onRevealed={nothing}
+        reveal={reveal}
+        onRevealed={onRevealed}
         onAsk={nothing}
         onButtonMenu={nothing}
         menuOpen={null}
@@ -118,5 +126,34 @@ describe("the head of the search stone", () => {
     expect(count).toHaveTextContent(/^Answer\s*·\s*24 rows/);
     expect(screen.queryByRole("combobox")).toBeNull();
     expect(head.children).toHaveLength(1);
+  });
+});
+
+describe("an answer while a drive is still searched (E05-REQ-23)", () => {
+  const hit: SearchHit = {
+    id: "file e1",
+    drive: { domain: "tgdrive", server: HQ },
+    placed: null,
+    file: { entry: "e1", folder: "", link: "keeper://d/tgdrive/file/e1" } as SearchHit["file"],
+    score: 1,
+    reasons: ["words"],
+    title: [{ text: "Harbor", hit: false }],
+    passage: [],
+  };
+
+  it("waits for the row to go back to, and gives up on it once all is there", () => {
+    const onRevealed = vi.fn();
+    const slow = { hits: [hit], count: 1, slow: ["neuradrive"] };
+    stand({}, 0, slow, "file elsewhere", onRevealed);
+    expect(onRevealed).not.toHaveBeenCalled();
+    stand({}, 0, { ...slow, slow: [] }, "file elsewhere", onRevealed);
+    expect(onRevealed).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not say that there is nothing", () => {
+    stand({}, 0, { count: 0, drives: [], slow: ["neuradrive"] });
+    expect(screen.getByText("nothing yet")).toBeInTheDocument();
+    expect(screen.queryByText("Nothing says or means this.")).toBeNull();
+    expect(screen.getByRole("region", { name: "“harbor”" })).toHaveAttribute("aria-busy", "true");
   });
 });

@@ -53,7 +53,7 @@ import {
   TRIAGE_TITLE,
 } from "@/components/a2ui/fixtures";
 import { CATALOGUE_DIGEST, type CoreFrame } from "@/lib/core";
-import type { CalendarDaysInput, Cypher } from "@/lib/core/gen/operations";
+import type { Cypher } from "@/lib/core/gen/operations";
 import type {
   AccountDeviceVm,
   AccountOffersVm,
@@ -98,6 +98,7 @@ import type {
   ChatInlinePreviewVm,
   ChatInlineRowVm,
   ChoiceVm,
+  ConfigLayersVm,
   DefaultAgentVm,
   DeviceNameVm,
   DocumentVm,
@@ -188,7 +189,7 @@ import SHELL_REGISTRY_SNAPSHOT from "../catalogue/shell-registry.json";
 // docs rather than holding a third copy.
 import ANDROID_DOC from "../docs/android.md?raw";
 import IOS_DOC from "../docs/ios.md?raw";
-import { calendarDays } from "./calendar-fixture";
+import { calendarCall } from "./calendar-fixture";
 import { companionFake } from "./companion-fixture";
 import photoFixture from "./fixtures/agent-photo.png";
 import photoThumbnail from "./fixtures/agent-photo-thumbnail.png";
@@ -212,17 +213,25 @@ import {
   MOCK_NIX,
 } from "./mock-desktop";
 import { graphMockHandlers } from "./mock-graph";
-import { mockWindowOpened, placesMockHandlers } from "./mock-places";
+import { filesOfRecording, mockWindowOpened, placesMockHandlers, talkOnDisk } from "./mock-places";
 import { MOCK_OWN_NAME, RECORDING_MOCK_PROFILES, recordingMockHandlers } from "./recording-fixture";
+import {
+  bytesOfRecording,
+  fetchOfRecording,
+  isOfRecording,
+  textOfRecording,
+} from "./recording-open-fixture";
 import { stopped } from "./river-cypher-fixture";
 import {
+  growRiver,
+  MODULE_IDS,
   RIVER_DOMAIN,
   RIVER_DRIVES,
   riverLeafText,
   shapeRiver,
+  studyRiver,
   TEAM_DOMAIN,
   TOPIC_DRIVES,
-  topicRiver,
 } from "./river-fixture";
 import { inboxCall, shapeInbox } from "./river-inbox-fixture";
 import { growSearch } from "./river-search-fixture";
@@ -1608,7 +1617,6 @@ const ANSWERS: Record<string, unknown> = {
     })),
     notices: [],
   },
-  config_layers: { overrides: [], faults: [], mainFolder: null },
   notes_capture_windows: [],
   // Sessions. Until now this whole feature fell through to `fallback`, which
   // answers `null` for `sessions_detail` and blanks the pane — so the one
@@ -10318,7 +10326,7 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  * `graph.view_node`, `graph.find`, `graph.edit` and the `graph.watch` stream. An edit kept in the
  * queue is accepted 1.5 s later with a watch tick, as the server's answer would land.
  * `?river=drives` holds its three drives, one map of them; `?river=modules` two drives of modules
- * that each name in their own way, with an agenda each (`dev/calendar-fixture.ts`), `?river=unnumbered` the same without a priority, `?river=inbox` the same with things waiting in their inboxes; `?river=topics` two with a topic; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
+ * that each name in their own way, with an agenda each (`dev/calendar-fixture.ts`), `?river=unnumbered` the same without a priority, `?river=inbox` the same with things waiting in their inboxes; `?river=topics` two with topics, one of an older profile with `?profile=2`; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
  * this device does; `?door=web` answers every edit as a proposal (E02-REQ-31).
  *
  * The search bar's `graph.search` answers over it too (`dev/river-search-fixture.ts`):
@@ -10340,6 +10348,7 @@ const RIVER_OPERATIONS = [
   "graph.edit",
   "files.drives",
   "files.ls",
+  "files.get",
   "files.put",
   "files.move",
 ];
@@ -10387,9 +10396,15 @@ const riverFake = riverTransport({
             : [RIVER_DOMAIN],
 });
 if (riverParam === "inbox") shapeInbox();
-else if (modulesParam) shapeRiver(riverParam === "modules");
-else if (riverParam === "topics") topicRiver();
-else growSearch();
+else if (modulesParam) {
+  shapeRiver(riverParam === "modules");
+  // What the calendar's fixture says was recorded during its Planning.
+  if (riverParam === "modules") growRiver.folder("mt-talk", "planning-talk", MODULE_IDS.calls);
+} else if (riverParam === "topics") {
+  // `?profile=2` has the second drive at an older profile, which has no topics.
+  const beta = new URLSearchParams(window.location.search).get("profile");
+  studyRiver(beta === null ? {} : { beta: Number(beta) });
+} else growSearch();
 function riverCall(operation: string, input: unknown): Promise<unknown> {
   if (operation === "link.resolve") {
     // `link.resolve` stands in for the Rust grammar here: the TypeScript twin of it, plus the
@@ -10451,8 +10466,8 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     if (operation.startsWith("companion.")) {
       return companionCall(operation, payload.input);
     }
-    if (operation === "calendar.days") {
-      return calendarDays(payload.input as CalendarDaysInput) ?? Promise.reject(unknownOperation());
+    if (operation.startsWith("calendar.")) {
+      return calendarCall(operation, payload.input) ?? Promise.reject(unknownOperation());
     }
     if (operation.startsWith("messages.")) {
       return messagesCall(operation, payload.input) ?? Promise.reject(unknownOperation());
@@ -10557,6 +10572,7 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     return true;
   },
   files_readonly_text: (payload) => {
+    if (isOfRecording(String(payload.entryId))) return textOfRecording(String(payload.entryId));
     const text = riverLeafText(String(payload.entryId ?? ""));
     if (text === null) {
       return Promise.reject({
@@ -10998,12 +11014,17 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   //
   // Two sessions: one already transcribed (Show transcript), one with media and
   // no transcript yet (Transcribe, whose job the transcription mock drives); and
-  // two another program made. All are in a plain folder: a search in one drive finds none.
+  // two another program made. All are in a plain folder: a search in one drive finds none, but the
+  // talk of the drives shaped by modules, which is of a meeting.
   search_recordings: (payload) => {
-    if ((payload.filter as { profileId?: string | null } | undefined)?.profileId) {
-      return { rows: [], total: 0 } satisfies RecordingSearchVm;
+    const profileId =
+      (payload.filter as { profileId?: string | null } | undefined)?.profileId ?? null;
+    const talk = riverParam === "modules" ? talkOnDisk(profileId) : [];
+    if (profileId !== null) {
+      return { rows: talk, total: talk.length } satisfies RecordingSearchVm;
     }
     const rows: RecordingSearchVm["rows"] = [
+      ...talk,
       {
         sessionId: "01JREC0000000000000000KELLY",
         relativePath: "2026/kelly-sync",
@@ -11051,8 +11072,12 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
           tags: [],
           playablePath: here ? `/Users/alice/Movies/keeper/${folder}/audio.mp3` : null,
           transcript: null,
-          transcribable: false,
+          transcribable: here,
           outside: { source, device: "Omi", timeUncertain: !here, revision: 1, here },
+          // `?arrivalFailed`: this Mac tried it twice by itself.
+          ...(here && new URLSearchParams(window.location.search).has("arrivalFailed")
+            ? { transcriptionFailed: "audio.mp3 could not be decoded." }
+            : {}),
         };
       }),
     ].filter((row) => !removedRecordings.has(row.sessionId));
@@ -11089,6 +11114,25 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // `?failure=recordingRead` refuses the read (the controls say it in place of
   // the fields), `?failure=recordingWrite` refuses every write (the control that
   // reverted says why) — R410.
+  //
+  // `?layers=file` has a settings file decide the size of a part (graph-modules E03 S4).
+  config_layers: (): ConfigLayersVm => ({
+    overrides:
+      new URLSearchParams(window.location.search).get("layers") === "file"
+        ? [
+            {
+              key: "recording.segment_mb",
+              tier: "userGlobal",
+              path: "/Users/ada/.keeper/keeper.toml",
+              folder: null,
+              source: "your settings file, for every machine and folder",
+            },
+          ]
+        : [],
+    faults: [],
+    mainFolder: null,
+    summary: "",
+  }),
   recording_settings_get: () => {
     if (failureParam.includes("recordingRead")) {
       throw {
@@ -11817,6 +11861,8 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       : [mockReadOnlyRoot(), mockOpenRoot(), ...(MOCK_EMPTY_HELD.held ? [mockEmptyRoot()] : [])],
   files_readonly_list: (payload): ReadOnlyListingVm => {
     const path = String(payload.path ?? "");
+    const recorded = filesOfRecording(path);
+    if (recorded) return { ...mockOpenListing(path), entries: recorded };
     if (payload.domain === MOCK_OPEN.domain) return mockOpenListing(path);
     if (payload.domain === MOCK_EMPTY.domain) return mockEmptyListing(path);
     const entries = mockReadOnlyEntries(path);
@@ -11897,7 +11943,9 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       deleteDrive: false,
     };
   },
-  files_readonly_get: (): null => null,
+  files_readonly_get: ({ entryId }) =>
+    isOfRecording(String(entryId)) ? fetchOfRecording(String(entryId)) : null,
+  files_readonly_bytes: () => bytesOfRecording(),
   files_set_folder: (payload): null => {
     if (payload.domain === MOCK_OPEN.domain) {
       MOCK_OPEN_FOLDER.folder = String(payload.folder ?? "");

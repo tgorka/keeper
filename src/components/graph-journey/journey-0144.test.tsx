@@ -208,7 +208,7 @@ describe("0.14.4 create file, create folder (stone), rename and delete from Rive
 
     // Rename & Delete are exposed right on the waterline inspector for non-root nodes.
     fireEvent.keyDown(screen.getByRole("button", { name: "Notes" }), { key: "i" });
-    const inspector = screen.getByRole("complementary", { name: "Inspector" });
+    const inspector = await screen.findByRole("complementary", { name: "Inspector" });
     fireEvent.click(await within(inspector).findByRole("button", { name: "Rename" }));
     const renameDialog = await screen.findByTestId("journey-action-dialog");
     fireEvent.change(within(renameDialog).getByLabelText("New name"), {

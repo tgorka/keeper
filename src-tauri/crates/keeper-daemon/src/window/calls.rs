@@ -43,7 +43,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{hq_refusal, refusal, DeviceDirectory, WindowHost};
+use super::{arrivals, hq_refusal, refusal, DeviceDirectory, WindowHost};
 use crate::drive_readers::{self, DriveAt};
 use crate::ports;
 
@@ -115,6 +115,8 @@ pub const COMMANDS: &[&str] = &[
     "drive_readers_agree",
     "files_readonly_list",
     "recordings_in_drives",
+    "arrivals_read",
+    "arrivals_say",
     "files_readonly_get",
     "files_rename",
     "files_delete_plan",
@@ -203,6 +205,11 @@ macro_rules! args {
 }
 
 args!(NoArgs {});
+args!(ArrivalsSay {
+    device: String,
+    drive: String,
+    transcribes: bool
+});
 args!(Agree { at: DriveAt, readers_seen: Vec<String> });
 args!(Url { url: String });
 args!(ClientId { client_id: String });
@@ -1063,6 +1070,26 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
             })
             .await
         }
+        "arrivals_read" => {
+            let ask: arrivals::ArrivalsAsk = read_args(args)?;
+            blocking_with(host, move |hq| {
+                arrivals::read(&hq, |domain| read_here(&hq, domain), &ask).map_err(retry)
+            })
+            .await
+        }
+        "arrivals_say" => {
+            let ArrivalsSay {
+                device,
+                drive,
+                transcribes,
+            } = read_args(args)?;
+            blocking_with(host, move |hq| {
+                let now = i64::try_from(keeper_runtime::system_now_ms()).unwrap_or(i64::MAX);
+                let open = |domain: &str| read_here(&hq, domain);
+                arrivals::say(&hq, open, &device, &drive, transcribes, now).map_err(retry)
+            })
+            .await
+        }
         "recordings_in_drives" => {
             read_args::<NoArgs>(args)?;
             blocking_with(host, move |hq| Ok(recordings_in_drives(&hq))).await
@@ -1529,11 +1556,14 @@ fn recordings_in_drives(hq: &Hq) -> Vec<RecordingsInDriveVm> {
         .filter(|entry| entry.files_writes.is_some())
         .map(|entry| entry.name.clone())
         .collect();
-    recordings::in_domains(&domains, |domain| {
-        // Before the server was reached the rows are on this disk all the same.
-        ports::open_files_with(hq, domain, false, true)
-            .or_else(|error| ports::open_files_here(hq, domain).map_err(|_| error))
-    })
+    recordings::in_domains(&domains, |domain| read_here(hq, domain))
+}
+
+/// `domain` to be read from its rows alone. Before the server was reached they are on
+/// this disk all the same.
+fn read_here(hq: &Hq, domain: &str) -> Result<Files, String> {
+    ports::open_files_with(hq, domain, false, true)
+        .or_else(|error| ports::open_files_here(hq, domain).map_err(|_| error))
 }
 
 /// The wire's view of keeperd's held domains, for Settings' proposal

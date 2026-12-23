@@ -95,7 +95,14 @@ import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
 import { LIGHT_LABEL, type Light } from "./ambience.ts";
 import { Lanterns, LightOverlay, RiverRipples, WaterLayer } from "./ambience.tsx";
 import { artSources, preloadArt } from "./art";
-import { ALL_DRIVES, type Atlas, driveKey, type Place, type SearchHit } from "./atlas";
+import {
+  ALL_DRIVES,
+  type Atlas,
+  type AtlasFrame,
+  driveKey,
+  type Place,
+  type SearchHit,
+} from "./atlas";
 import { Breadcrumb, pathLabel } from "./breadcrumb";
 import {
   menuPoint,
@@ -129,7 +136,7 @@ import {
 } from "./layout";
 import { canOpenWindow, openFileWindow, openNodeWindow } from "./new-window";
 import { Pager } from "./pager";
-import type { Pin, PlaceTarget, PlaceVm, SavedSearch } from "./places/contract";
+import type { Opened, Pin, PlaceTarget, PlaceVm, SavedSearch } from "./places/contract";
 import { type Flag, PinButton, PlaceFlags, ReplaceFlag } from "./places/flags";
 import { FreshSwitch, useFreshHits } from "./places/fresh-hits";
 import { PlaceGlyph } from "./places/icons";
@@ -167,9 +174,12 @@ import {
   came,
   FEATURE_STONE,
   LEAVE_OUT,
+  openerOf,
   RELATION_NOTE,
   RIVER_MENU,
   SEARCH_ANSWER,
+  TOPIC_DIALOG,
+  TOPIC_ENTRIES,
   usePressed,
   WATER_INSPECTOR,
 } from "./pressed";
@@ -190,6 +200,7 @@ import { useBarRoom } from "./search-room";
 import type { JourneyShell } from "./shell-port";
 import { LaterSpike } from "./spike-later";
 import { Stone, type StonePlace } from "./stone";
+import type { TopicAsk, TopicState } from "./topics";
 import { type Ambience, useAmbience } from "./use-ambience";
 import { type Finder, type FinderHit, useFinder } from "./use-finder";
 import type { Inspector } from "./use-inspector";
@@ -258,7 +269,7 @@ function Absent({
 }
 
 interface MapProps {
-  frame: GraphRiverOutput;
+  frame: AtlasFrame;
   selectedRow: string | null;
   onActivate(id: string, place: StonePlace): void;
   onSelectRow(id: string, stone: string, node?: GraphRiverNodeVm): void;
@@ -779,7 +790,7 @@ function JourneyMap(
     finder.searching ||
     filterOpen ||
     (currentRiverStone !== undefined &&
-      currentRiverStone.entries + currentRiverStone.collections > 0);
+      currentRiverStone.entries + currentRiverStone.collections + frame.overviews.length > 0);
 
   // Only this map knows the filtered, scrolled bank and the entries on the expanded face.
   const { onSelectionRows } = props;
@@ -1041,6 +1052,7 @@ function JourneyMap(
                 key={stone.node.id}
                 atlas={atlas}
                 stone={stone}
+                overviews={frame.overviews}
                 bounds={bounds.get(stone.node.id) ?? { left: 0, top: 0, width: 0, height: 0 }}
                 measure={measure}
                 cutout={landscape.recordsCutout}
@@ -1444,6 +1456,14 @@ export default function RiverView({
     path: readonly GraphRiverNodeVm[];
     returnTo: HTMLElement | null;
   } | null>(null);
+  /** What its module opens itself (D-77), from a row of a feature's stone. */
+  const [opened, setOpened] = useState<Opened | null>(null);
+  const opener = useMemo(() => openerOf(shell, opened), [shell, opened]);
+  const NodeOpen = usePressed(opener, opened !== null, {
+    close: () => setOpened(null),
+    refuse: (sentence) => setRefusal(sentence),
+    until: "press",
+  });
   const [actionDialog, setActionDialog] = useState<JourneyActionRequest | null>(null);
   const [journeyRows, setJourneyRows] = useState<SelectionRow[]>([]);
   const updateJourneyRows = useCallback((rows: SelectionRow[]) => {
@@ -1460,7 +1480,18 @@ export default function RiverView({
     refuse: (sentence) => setRefusal(sentence),
     until: "press",
   });
-  const modalOpen = openLeaf !== null || (actionDialog !== null && ActionDialog !== null);
+  /** What was asked of topics, and then what became of it, which is said above the map. */
+  const [topics, setTopics] = useState<TopicState | null>(null);
+  const TopicDialog = usePressed(TOPIC_DIALOG, topics !== null, {
+    close: () => setTopics(null),
+    refuse: (sentence) => setRefusal(sentence),
+    until: "press",
+  });
+  const modalOpen =
+    openLeaf !== null ||
+    (opened !== null && NodeOpen !== null) ||
+    (actionDialog !== null && ActionDialog !== null) ||
+    (topics !== null && topics.act !== "done" && TopicDialog !== null);
   const [contextMenu, setContextMenu] = useState<RiverMenuState | null>(null);
   const RiverMenu = usePressed(RIVER_MENU, contextMenu !== null, {
     close: () => setContextMenu(null),
@@ -1621,6 +1652,11 @@ export default function RiverView({
     if (cells.current.of !== of) cells.current = { of, at: new Map() };
     const { row, at } = (target instanceof Element ? rowAt(target) : null)?.dataset ?? {};
     if (row !== undefined && at !== undefined) cells.current.at.set(row, at);
+  };
+
+  /** Whoever goes on while a drive is still searched is not brought to the row it may hold. */
+  const wentOn = () => {
+    if (found !== null && found.slow.length > 0) setRevealFound(null);
   };
 
   // Closing the inspector or the filter unmounts the control pressed: focus moves to what takes its
@@ -2158,10 +2194,15 @@ export default function RiverView({
         void goLink(target.link, through);
         return;
       case "place":
-        void goPlace(target.id, { through });
+        target.first?.();
+        void goPlace(target.id, { through, own: target.own });
         return;
       case "search":
         goSearch(target.id, through);
+        return;
+      case "open":
+        setRefusal(null);
+        setOpened(target.what);
         return;
       case "elsewhere":
         target.run();
@@ -2169,6 +2210,12 @@ export default function RiverView({
   };
   /** The row picked on a feature's stone: what a target there is left through. */
   const placeRow = useRef<string | null>(null);
+  /** Back on the row it was opened from: the list and its filter stood under it all the while. */
+  const closeOpened = () => {
+    setOpened(null);
+    const row = `[data-place-row="${CSS.escape(placeRow.current ?? "")}"]`;
+    focusAfter.current = viewRef.current?.querySelector(row) == null ? RIVER_HOME : row;
+  };
 
   const goFlag = (slot: number, onlyFresh = false) => {
     const pin = places.doc?.pins[slot] ?? null;
@@ -3311,6 +3358,17 @@ export default function RiverView({
       },
     ];
   };
+  /** What can be done there with topics, which its drives are asked: last, so that nothing moves. */
+  const topicEntry = (node: GraphRiverNodeVm): RiverMenuEntry => ({
+    kind: "later",
+    id: "topics",
+    async load() {
+      await TOPIC_ENTRIES.load();
+      const places = atlas === null || atlas.isRoot(node.id) ? [] : onMap(atlas.placesOf(node.id));
+      const ask = (asked: TopicAsk) => setTopics({ ...asked, from: beforeMenu.current });
+      return (await TOPIC_ENTRIES.get()?.(client, places, node, ask)) ?? [];
+    },
+  });
   const changeEntries = (id: string, node: GraphRiverNodeVm): RiverMenuEntry[] =>
     frame?.path[0]?.id === node.id
       ? []
@@ -3401,6 +3459,7 @@ export default function RiverView({
       ...createEntries("", stone.node),
       ...changeEntries("stone", stone.node),
       ...copyEntries(stone.node),
+      topicEntry(stone.node),
     );
     setContextMenu({ x, y, label: `${stone.node.title} actions`, entries });
   };
@@ -3464,6 +3523,7 @@ export default function RiverView({
       ...(isCollection ? createEntries("row-", node) : []),
       ...changeEntries("row", node),
       ...copyEntries(node),
+      topicEntry(node),
     );
     setContextMenu({ x, y, label: `${node.title} actions`, entries });
   };
@@ -3686,6 +3746,8 @@ export default function RiverView({
         data-motion={ambience.motion ? "full" : "reduce"}
         data-light={ambience.light}
         data-ambient={ambience.ambient}
+        onKeyDownCapture={wentOn}
+        onPointerDownCapture={wentOn}
         onKeyDown={onViewKeyDown}
         onMouseUp={(event) => {
           const step = modalOpen ? null : pointerStep(event.nativeEvent);
@@ -3733,6 +3795,15 @@ export default function RiverView({
               Retry
             </button>
           </div>
+        )}
+        {TopicDialog !== null && topics !== null && (
+          <TopicDialog
+            state={topics}
+            client={client}
+            onState={setTopics}
+            onChanged={refresh}
+            onRefused={setRefusal}
+          />
         )}
         <div className="journey-body" inert={modalOpen}>
           <div className="journey-map-shell">
@@ -4066,6 +4137,9 @@ export default function RiverView({
               if (!left) refresh();
             }}
           />
+        )}
+        {opened !== null && NodeOpen !== null && (
+          <NodeOpen key={opened.id} opened={opened} onClose={closeOpened} />
         )}
         {openLeaf !== null && atlas !== null && shell !== undefined && (
           <Suspense fallback={null}>

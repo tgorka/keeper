@@ -165,12 +165,19 @@ struct Kept {
     /// Every event the server ever said, by its id.
     events: HashMap<String, Value>,
     /// What the room list's sliding syncs are answered with, in turn; `None`
-    /// while the server has no sliding sync.
-    slides: Option<VecDeque<Value>>,
+    /// while the server has no sliding sync. Each stays: who asks from a position gets
+    /// what came after it, again and again, and who names none begins anew.
+    slides: Option<Vec<Value>>,
+    /// How many of them were given out.
+    slid: usize,
     /// The room list's sliding syncs bring nothing while they are held.
     slides_held: bool,
     /// The bytes of each picture and upload, by its name.
     pictures: HashMap<String, String>,
+    /// Each room's account data and state as it stands now, for who asks: by the room
+    /// and the kind.
+    data: HashMap<(String, String), Value>,
+    states: HashMap<(String, String), Value>,
     /// How many files were uploaded.
     uploads: usize,
     /// How many rooms were made here.
@@ -283,9 +290,14 @@ impl Homeserver {
             }
         }
         let slides = &mut kept.slides;
-        slides.get_or_insert_default().push_back(json!({
+        slides.get_or_insert_default().push(json!({
             "lists": { "all_rooms": { "count": count } }, "rooms": rooms,
         }));
+    }
+
+    /// How many of what [`Homeserver::slide`] was given were given out.
+    pub(crate) fn slid(&self) -> usize {
+        self.kept().slid
     }
 
     /// `event` is so in `room`, and no sync says it: only who asks hears of it.
@@ -382,6 +394,24 @@ impl Homeserver {
         kept.pictures.insert(name.to_owned(), bytes.to_owned());
     }
 
+    /// `room`'s account data of `kind` is `content` now, whatever a sync said.
+    pub(crate) fn holds_data(&self, room: &str, kind: &str, content: Value) {
+        let at = (room.to_owned(), kind.to_owned());
+        self.kept().data.insert(at, content);
+    }
+
+    /// What `room`'s account data of `kind` is now.
+    pub(crate) fn data(&self, room: &str, kind: &str) -> Option<Value> {
+        let at = (room.to_owned(), kind.to_owned());
+        self.kept().data.get(&at).cloned()
+    }
+
+    /// `room`'s state of `kind` is `content` now, whatever a sync said.
+    pub(crate) fn holds_state(&self, room: &str, kind: &str, content: Value) {
+        let at = (room.to_owned(), kind.to_owned());
+        self.kept().states.insert(at, content);
+    }
+
     /// Every request so far.
     pub(crate) fn requests(&self) -> Vec<Seen> {
         self.fake.requests()
@@ -460,6 +490,8 @@ fn slid(kept: &Mutex<Kept>, seen: &Seen) -> Reply {
     let said = seen.json();
     let connection = said["conn_id"].as_str().unwrap_or_default();
     let room_list = connection.starts_with("room-list");
+    let from = seen.query.get("pos").and_then(|pos| pos.strip_prefix('p'));
+    let from: usize = from.and_then(|pos| pos.parse().ok()).unwrap_or(0);
     let next = {
         let mut kept = kept.lock().expect("homeserver");
         let refused = kept.refused.iter().find(|(part, ..)| part == connection);
@@ -467,21 +499,22 @@ fn slid(kept: &Mutex<Kept>, seen: &Seen) -> Reply {
             return Reply::json(*status, said);
         }
         let held = kept.slides_held;
-        let Some(slides) = kept.slides.as_mut() else {
+        let Some(slides) = kept.slides.as_ref() else {
             return Reply::json(404, r#"{"errcode":"M_UNRECOGNIZED","error":"no"}"#);
         };
-        if room_list && !held {
-            slides.pop_front()
-        } else {
-            None
+        let next = slides.get(from).filter(|_| room_list && !held).cloned();
+        if next.is_some() {
+            kept.slid = kept.slid.max(from + 1);
         }
+        next
     };
+    let to = from + usize::from(next.is_some());
     let mut body = next.unwrap_or_else(|| {
         // Nothing new: a server lets the request wait.
         std::thread::sleep(Duration::from_millis(100));
         json!({})
     });
-    body["pos"] = json!("p");
+    body["pos"] = json!(format!("p{to}"));
     ok(&body)
 }
 
@@ -620,6 +653,19 @@ fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
         ("PUT", ["send", _, txn]) => ok(&json!({ "event_id": format!("$sent-{txn}:h") })),
         ("PUT", ["redact", ..]) => ok(&json!({ "event_id": "$redaction:h" })),
         ("PUT", ["state", ..]) => ok(&json!({ "event_id": "$state:h" })),
+        ("PUT", ["account_data", kind]) => {
+            let at = (room.clone(), (*kind).to_owned());
+            kept.data.insert(at, seen.json());
+            ok(&json!({}))
+        }
+        ("GET", ["account_data", kind]) => {
+            let at = (room.clone(), (*kind).to_owned());
+            kept.data.get(&at).map_or_else(not_found, ok)
+        }
+        ("GET", ["state", kind, ..]) => {
+            let at = (room.clone(), (*kind).to_owned());
+            kept.states.get(&at).map_or_else(not_found, ok)
+        }
         ("PUT", ["typing", _]) | ("POST", ["receipt", ..] | ["read_markers"]) => ok(&json!({})),
         ("POST", ["join"]) => {
             kept.move_member(&room, ME, ME, "join");
@@ -690,7 +736,9 @@ pub(crate) async fn bring(server: &Homeserver, client: &Client, body: Value) {
     sync_once(client).await;
     for (room, ids) in carried.into_iter().filter(|(_, ids)| !ids.is_empty()) {
         let room = client.get_room(&room).expect("the synced room");
-        let (cache, _handles) = room.event_cache().await.expect("room cache");
+        let (cache, _handles) = crate::timeline::room_cache(&room)
+            .await
+            .expect("room cache");
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let held = cache.events().await.expect("cached events");

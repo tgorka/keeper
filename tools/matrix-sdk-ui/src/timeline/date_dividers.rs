@@ -17,7 +17,7 @@
 
 use std::{fmt::Display, sync::Arc};
 
-use chrono::{Datelike, Local, TimeZone};
+use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use ruma::MilliSecondsSinceUnixEpoch;
 use tracing::{Level, error, event_enabled, instrument, trace, warn};
 
@@ -28,9 +28,9 @@ use super::{
 
 #[derive(Debug, PartialEq)]
 struct Date {
-    year: i32,
-    month: u32,
-    day: u32,
+    day: i8,
+    month: i8,
+    year: i16,
 }
 
 impl Date {
@@ -41,15 +41,12 @@ impl Date {
 
 /// Converts a timestamp since Unix Epoch to a year, month and day.
 fn timestamp_to_date(ts: MilliSecondsSinceUnixEpoch) -> Date {
-    let datetime = Local
-        .timestamp_millis_opt(ts.0.into())
-        // Only returns `None` if date is after Dec 31, 262143 BCE.
-        .single()
-        // Fallback to the current date to avoid issues with malicious
-        // homeservers.
-        .unwrap_or_else(Local::now);
+    let date = ZonedDateTime::new(
+        Timestamp::from_millisecond(ts.0.into()).unwrap_or_else(|_| Timestamp::now()),
+        TimeZone::system(),
+    );
 
-    Date { year: datetime.year(), month: datetime.month(), day: datetime.day() }
+    Date { month: date.month(), year: date.year(), day: date.day() }
 }
 
 /// Algorithm ensuring that date dividers are adjusted correctly, according to
@@ -91,8 +88,8 @@ impl DateDividerAdjuster {
     pub fn new(mode: DateDividerMode) -> Self {
         Self {
             ops: Default::default(),
-            // The adjuster starts as consumed, and it will be marked no consumed iff it's used
-            // with `mark_used`.
+            // The adjuster starts as consumed, and it will be marked no
+            // consumed iff it's used with `mark_used`.
             consumed: true,
             mode,
         }
@@ -120,11 +117,11 @@ impl DateDividerAdjuster {
         // `Remove(i)` followed by a `Replace((i+1) -1)`, which wouldn't do what
         // we want, if running in reverse order.
         //
-        // Also note that we can remove a few items at position J, then later decide to
-        // replace/remove an item (in `handle_event`) at position I, with I<J. That
-        // would break the above invariant (that operations happen in
-        // non-decreasing order of the indices), so we must record the insert
-        // position for an operation related to the previous item.
+        // Also note that we can remove a few items at position J, then later
+        // decide to replace/remove an item (in `handle_event`) at position I,
+        // with I<J. That would break the above invariant (that operations
+        // happen in non-decreasing order of the indices), so we must record the
+        // insert position for an operation related to the previous item.
 
         let mut prev_item: Option<PrevItemDesc<'_>> = None;
         let mut latest_event_ts = None;
@@ -132,8 +129,8 @@ impl DateDividerAdjuster {
         for (i, item) in items.iter_remotes_and_locals_regions() {
             match item.kind() {
                 TimelineItemKind::Virtual(VirtualTimelineItem::DateDivider(ts)) => {
-                    // Record what the last alive item pair is only if we haven't removed the date
-                    // divider.
+                    // Record what the last alive item pair is only if we
+                    // haven't removed the date divider.
                     if !self.handle_date_divider(i, *ts, prev_item.as_ref().map(|desc| desc.item)) {
                         prev_item = Some(PrevItemDesc {
                             item_index: i,
@@ -160,13 +157,13 @@ impl DateDividerAdjuster {
             }
         }
 
-        // Also chase trailing date dividers explicitly, by iterating from the end to
-        // the start. Since they wouldn't be the prev_item of anything, we
-        // wouldn't analyze them in the previous loop.
+        // Also chase trailing date dividers explicitly, by iterating from the
+        // end to the start. Since they wouldn't be the prev_item of anything,
+        // we wouldn't analyze them in the previous loop.
         for (i, item) in items.iter_remotes_and_locals_regions().rev() {
             if item.is_date_divider() {
-                // The item is a trailing date divider: remove it, if it wasn't already
-                // scheduled for deletion.
+                // The item is a trailing date divider: remove it, if it wasn't
+                // already scheduled for deletion.
                 if !self
                     .ops
                     .iter()
@@ -174,9 +171,9 @@ impl DateDividerAdjuster {
                 {
                     trace!("removing trailing date divider @ {i}");
 
-                    // Find the index at which to insert the removal operation. It must be before
-                    // any other operation on a bigger index, to maintain the
-                    // non-decreasing invariant.
+                    // Find the index at which to insert the removal operation.
+                    // It must be before any other operation on a bigger index,
+                    // to maintain the non-decreasing invariant.
                     let index =
                         self.ops.iter().position(|op| op.index() > i).unwrap_or(self.ops.len());
 
@@ -190,8 +187,8 @@ impl DateDividerAdjuster {
             }
         }
 
-        // Only record the initial state if we've enabled the trace log level, and not
-        // otherwise.
+        // Only record the initial state if we've enabled the trace log level,
+        // and not otherwise.
         let initial_state = if event_enabled!(Level::TRACE) {
             Some(
                 items
@@ -226,8 +223,8 @@ impl DateDividerAdjuster {
         prev_item: Option<&Arc<TimelineItem>>,
     ) -> bool {
         let Some(prev_item) = prev_item else {
-            // No interesting item prior to the date divider: it must be the first one,
-            // nothing to do.
+            // No interesting item prior to the date divider: it must be the
+            // first one, nothing to do.
             return false;
         };
 
@@ -235,8 +232,8 @@ impl DateDividerAdjuster {
             TimelineItemKind::Event(event) => {
                 // This date divider is preceded by an event.
                 if self.is_same_date_divider_group_as(event.timestamp(), ts) {
-                    // The event has the same date as the date divider: remove the current date
-                    // divider.
+                    // The event has the same date as the date divider: remove
+                    // the current date divider.
                     trace!("removing date divider following event with same timestamp @ {i}");
                     self.ops.push(DateDividerOperation::Remove(i));
                     return true;
@@ -245,7 +242,8 @@ impl DateDividerAdjuster {
 
             TimelineItemKind::Virtual(VirtualTimelineItem::DateDivider(_)) => {
                 trace!("removing duplicate date divider @ {i}");
-                // This date divider is preceded by another one: remove the current one.
+                // This date divider is preceded by another one: remove the
+                // current one.
                 self.ops.push(DateDividerOperation::Remove(i));
                 return true;
             }
@@ -268,8 +266,8 @@ impl DateDividerAdjuster {
         latest_event_ts: Option<MilliSecondsSinceUnixEpoch>,
     ) {
         let Some(PrevItemDesc { item_index, insert_op_at, item }) = prev_item_desc else {
-            // The event was the first item, so there wasn't any date divider before it:
-            // insert one.
+            // The event was the first item, so there wasn't any date divider
+            // before it: insert one.
             trace!("inserting the first date divider @ {}", i);
             self.ops.push(DateDividerOperation::Insert(i, ts));
             return;
@@ -277,8 +275,8 @@ impl DateDividerAdjuster {
 
         match item.kind() {
             TimelineItemKind::Event(prev_event) => {
-                // The event is preceded by another event. If they're not the same date,
-                // insert a date divider.
+                // The event is preceded by another event. If they're not the
+                // same date, insert a date divider.
                 let prev_ts = prev_event.timestamp();
 
                 if !self.is_same_date_divider_group_as(prev_ts, ts) {
@@ -295,12 +293,13 @@ impl DateDividerAdjuster {
 
                 // The event is preceded by a date divider.
                 if timestamp_to_date(*prev_ts) != event_date {
-                    // The date divider is wrong. Should we replace it with the correct value, or
-                    // remove it entirely?
+                    // The date divider is wrong. Should we replace it with the
+                    // correct value, or remove it entirely?
                     if let Some(last_event_ts) = latest_event_ts
                         && timestamp_to_date(last_event_ts) == event_date
                     {
-                        // There's a previous event with the same date: remove the divider.
+                        // There's a previous event with the same date: remove
+                        // the divider.
                         trace!(
                             "removed date divider @ {item_index} between two events \
                                  that have the same date"
@@ -309,8 +308,8 @@ impl DateDividerAdjuster {
                         return;
                     }
 
-                    // There's no previous event or there's one with a different date: replace
-                    // the current divider.
+                    // There's no previous event or there's one with a different
+                    // date: replace the current divider.
                     trace!("replacing date divider @ {item_index} with new timestamp from event");
                     self.ops.insert(insert_op_at, DateDividerOperation::Replace(item_index, ts));
                 }
@@ -406,17 +405,21 @@ impl DateDividerAdjuster {
         };
 
         // Assert invariants.
-        // 1. The timeline starts with a date divider, if it's not only virtual items.
+        //
+        // 1. The timeline starts with a date divider, if it's not only virtual
+        //    items.
         {
             let mut i = items.first_remotes_region_index();
             while let Some(item) = items.get(i) {
                 if let Some(virt) = item.as_virtual() {
                     if matches!(virt, VirtualTimelineItem::DateDivider(_)) {
-                        // We found a date divider among the first virtual items: stop here.
+                        // We found a date divider among the first virtual
+                        // items: stop here.
                         break;
                     }
                 } else {
-                    // We found an event, but we didn't have a date divider: report an error.
+                    // We found an event, but we didn't have a date divider:
+                    // report an error.
                     report.errors.push(DateDividerInsertError::FirstItemNotDateDivider);
                     break;
                 }
@@ -464,7 +467,8 @@ impl DateDividerAdjuster {
                         );
                     }
 
-                    // There is a date divider before us, and it's the same date as our timestamp.
+                    // There is a date divider before us, and it's the same date
+                    // as our timestamp.
                     if let Some(prev_ts) = prev_date_divider_ts {
                         if !self.is_same_date_divider_group_as(prev_ts, ts) {
                             report.errors.push(
@@ -496,8 +500,8 @@ impl DateDividerAdjuster {
             }
         }
 
-        // 5. If there was a read marker at the beginning, there should be one at the
-        //    end.
+        // 5. If there was a read marker at the beginning, there should be one
+        //    at the end.
         if let Some(state) = &report.initial_state
             && state.iter().any(|item| item.is_read_marker())
             && !report
@@ -653,11 +657,13 @@ enum DateDividerInsertError {
 
 #[cfg(test)]
 mod tests {
-    use assert_matches2::assert_let;
+    use matrix_sdk::{Client, test_utils::mocks::MatrixMockServer};
+    use matrix_sdk_test::async_test;
     use ruma::{
         MilliSecondsSinceUnixEpoch, owned_event_id, owned_user_id,
         room_version_rules::RoomVersionRules, uint,
     };
+    use strass::assert_let;
 
     use super::{super::controller::ObservableItems, DateDividerAdjuster};
     use crate::timeline::{
@@ -692,16 +698,26 @@ mod tests {
         )
     }
 
-    fn test_metadata() -> TimelineMetadata {
-        TimelineMetadata::new(owned_user_id!("@a:b.c"), RoomVersionRules::V11, None, None, false)
+    fn test_metadata(client: &Client) -> TimelineMetadata {
+        TimelineMetadata::new(
+            client.event_cache().unwrap().clone(),
+            owned_user_id!("@a:b.c"),
+            RoomVersionRules::V11,
+            None,
+            None,
+            false,
+        )
     }
 
-    #[test]
-    fn test_no_trailing_date_divider() {
+    #[async_test]
+    async fn test_no_trailing_date_divider() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
         let mut items = ObservableItems::new();
         let mut txn = items.transaction();
 
-        let mut meta = test_metadata();
+        let mut meta = test_metadata(&client);
 
         let timestamp = MilliSecondsSinceUnixEpoch(uint!(42));
         let timestamp_next_day =
@@ -733,12 +749,15 @@ mod tests {
         assert!(iter.next().is_none());
     }
 
-    #[test]
-    fn test_read_marker_in_between_event_and_date_divider() {
+    #[async_test]
+    async fn test_read_marker_in_between_event_and_date_divider() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
         let mut items = ObservableItems::new();
         let mut txn = items.transaction();
 
-        let mut meta = test_metadata();
+        let mut meta = test_metadata(&client);
 
         let timestamp = MilliSecondsSinceUnixEpoch(uint!(42));
         let timestamp_next_day =
@@ -768,12 +787,15 @@ mod tests {
         assert!(iter.next().is_none());
     }
 
-    #[test]
-    fn test_read_marker_in_between_date_dividers() {
+    #[async_test]
+    async fn test_read_marker_in_between_date_dividers() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
         let mut items = ObservableItems::new();
         let mut txn = items.transaction();
 
-        let mut meta = test_metadata();
+        let mut meta = test_metadata(&client);
 
         let timestamp = MilliSecondsSinceUnixEpoch(uint!(42));
         let timestamp_next_day =
@@ -802,12 +824,15 @@ mod tests {
         assert!(iter.next().is_none());
     }
 
-    #[test]
-    fn test_remove_all_date_dividers() {
+    #[async_test]
+    async fn test_remove_all_date_dividers() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
         let mut items = ObservableItems::new();
         let mut txn = items.transaction();
 
-        let mut meta = test_metadata();
+        let mut meta = test_metadata(&client);
 
         let timestamp = MilliSecondsSinceUnixEpoch(uint!(42));
         let timestamp_next_day =
@@ -832,12 +857,15 @@ mod tests {
         assert!(iter.next().is_none());
     }
 
-    #[test]
-    fn test_event_read_marker_spurious_date_divider() {
+    #[async_test]
+    async fn test_event_read_marker_spurious_date_divider() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
         let mut items = ObservableItems::new();
         let mut txn = items.transaction();
 
-        let mut meta = test_metadata();
+        let mut meta = test_metadata(&client);
 
         let timestamp = MilliSecondsSinceUnixEpoch(uint!(42));
 
@@ -858,12 +886,15 @@ mod tests {
         assert!(iter.next().is_none());
     }
 
-    #[test]
-    fn test_multiple_trailing_date_dividers() {
+    #[async_test]
+    async fn test_multiple_trailing_date_dividers() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
         let mut items = ObservableItems::new();
         let mut txn = items.transaction();
 
-        let mut meta = test_metadata();
+        let mut meta = test_metadata(&client);
 
         let timestamp = MilliSecondsSinceUnixEpoch(uint!(42));
 
@@ -882,12 +913,15 @@ mod tests {
         assert!(iter.next().is_none());
     }
 
-    #[test]
-    fn test_start_with_read_marker() {
+    #[async_test]
+    async fn test_start_with_read_marker() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
         let mut items = ObservableItems::new();
         let mut txn = items.transaction();
 
-        let mut meta = test_metadata();
+        let mut meta = test_metadata(&client);
         let timestamp = MilliSecondsSinceUnixEpoch(uint!(42));
 
         txn.push_back(meta.new_timeline_item(VirtualTimelineItem::ReadMarker), None);
@@ -906,12 +940,15 @@ mod tests {
         assert!(iter.next().is_none());
     }
 
-    #[test]
-    fn test_daily_divider_mode() {
+    #[async_test]
+    async fn test_daily_divider_mode() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
         let mut items = ObservableItems::new();
         let mut txn = items.transaction();
 
-        let mut meta = test_metadata();
+        let mut meta = test_metadata(&client);
 
         txn.push_back(
             meta.new_timeline_item(event_with_ts(MilliSecondsSinceUnixEpoch(uint!(0)))),
@@ -942,16 +979,19 @@ mod tests {
         assert!(iter.next().is_none());
     }
 
-    #[test]
-    fn test_monthly_divider_mode() {
+    #[async_test]
+    async fn test_monthly_divider_mode() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
         let mut items = ObservableItems::new();
         let mut txn = items.transaction();
 
-        let mut meta = test_metadata();
+        let mut meta = test_metadata(&client);
 
         txn.push_back(
-            // Start one day later than the origin, to make this test pass on all timezones.
-            // Let's call this time T.
+            // Start one day later than the origin, to make this test pass on
+            // all timezones. Let's call this time T.
             meta.new_timeline_item(event_with_ts(MilliSecondsSinceUnixEpoch(uint!(86_400_000)))),
             None,
         );

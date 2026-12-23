@@ -38,6 +38,7 @@ import type {
   GraphInspectorPropertyVm,
   GraphLocatorVm,
   GraphLock,
+  GraphNodeTextVm,
   GraphRiverBankVm,
   GraphRiverEdgeVm,
   GraphRiverInput,
@@ -91,6 +92,10 @@ interface FixtureNode {
   members: string[];
   tags: string[];
   description?: string;
+  /** Its overview: the content its `okf:summary` names. */
+  overview?: string;
+  /** Its texts are a model's: out of date, or not known to be with `null`. */
+  model?: { stale?: boolean | null; conversation?: boolean };
   /** The indexed file may have an extension even when its graph title does not. */
   extension?: string;
   /** Every other property, as the node's `properties` hold it. */
@@ -101,6 +106,8 @@ interface FixtureLink {
   id: string;
   from: string;
   to: string;
+  /** Another relation than a document's link: only `graph.view_node` answers it. */
+  relation?: string;
 }
 
 /** One node's edits waiting in this device's queue. */
@@ -111,10 +118,20 @@ interface Pending {
   tagsRemove: Set<string>;
 }
 
+/** A topic waiting in this device's queue, by the id it was given. */
+interface Made {
+  title: string;
+  parent: string;
+  extra: Partial<Omit<FixtureNode, "id" | "title" | "members">>;
+}
+
 let NODES = new Map<string, FixtureNode>();
 let PARENT = new Map<string, string>();
 let LINKS: FixtureLink[] = [];
 let PENDING = new Map<string, Pending>();
+let MADE = new Map<string, Made>();
+/** The nodes an edit waiting there archives. */
+let GONE = new Set<string>();
 let revision = 0;
 let requests = 0;
 
@@ -155,7 +172,24 @@ export const growRiver = {
   folder: add,
   file,
   move,
+  rename(id: string, title: string): void {
+    const node = NODES.get(id);
+    if (node !== undefined) NODES.set(id, { ...node, title });
+  },
+  /** Take `id` out, with all that is under it. */
+  remove(id: string): void {
+    const holder = NODES.get(PARENT.get(id) ?? "");
+    if (holder !== undefined) holder.members = holder.members.filter((one) => one !== id);
+    for (const member of NODES.get(id)?.members ?? []) growRiver.remove(member);
+    NODES.delete(id);
+    PARENT.delete(id);
+  },
   link: (from: string, to: string) => LINKS.push({ id: `l-${from}-${to}`, from, to }),
+  /** What node `id` says of itself, and how its stone is seen. */
+  say: (
+    id: string,
+    texts: Partial<Pick<FixtureNode, "description" | "overview" | "model" | "view">>,
+  ) => Object.assign(NODES.get(id) ?? {}, texts),
 };
 
 /** A node as the drive's files stand for it (`river-inbox-fixture.ts`). */
@@ -224,6 +258,8 @@ export function resetRiverFixture(): void {
   PARENT = new Map();
   LINKS = [];
   PENDING = new Map();
+  MADE = new Map();
+  GONE = new Set();
   revision = 0;
   requests = 0;
 
@@ -408,16 +444,27 @@ export function shapeRiver(numbered = true): void {
   add("m-loose", "a loose folder", mine);
   module("m-temp", "temp", mine, "temp", 99);
   module("m-settings", "settings", mine, "settings", 80);
+  add("m-settings-recordings", "How recordings are kept", "m-settings");
   module(MODULE_IDS.media, "media", mine, "media", 40);
   module(MODULE_IDS.wiki, "wiki", mine, "wiki", 30);
   module("m-tasks", "tasks", mine, "tasks", 20);
   module("m-calendar", "calendar", mine, "calendar", 10);
   module("m-inbox", "inbox", mine, "inbox", 0);
   add("m-journal", "journal", MODULE_IDS.wiki);
+  file("m-journal", "mf-storm", "The storm", "2026-12-15", { extension: "md" });
+  file("m-journal", "mf-jetty", "Repairs of the jetty", "2026-12-09", { extension: "md" });
+  file("m-journal", "mf-calm", "A calm week", "2026-12-02", { extension: "md" });
   add("m-study", "study", MODULE_IDS.wiki);
+  file("m-study", "mf-tides", "Tides", "2026-11-20", { extension: "md" });
   file(MODULE_IDS.wiki, "mf-harbor", "Harbor notes", "2026-12-18");
   module(MODULE_IDS.recordings, "recordings", MODULE_IDS.media, "recordings", 10);
   file(MODULE_IDS.recordings, "mf-walk", "Harbor walk", "2026-12-17");
+  LINKS.push({
+    id: "l-configures",
+    from: "m-settings-recordings",
+    to: MODULE_IDS.recordings,
+    relation: "keeper:configures",
+  });
 
   add(TEAM_IDS.root, "neuradrive", null);
   const team = add(TEAM_IDS.folder, "neuradrive", TEAM_IDS.root);
@@ -435,6 +482,42 @@ export function shapeRiver(numbered = true): void {
   add(HOME_IDS.folder, "makidrive (dysk)", HOME_IDS.root);
   module(HOME_IDS.settings, "settings", HOME_IDS.folder, "settings", 80);
   if (!numbered) for (const node of NODES.values()) node.priority = undefined;
+  sayRiver();
+}
+
+/** What stones and opened stones say of themselves: a person's texts, a model's, and one of each state. */
+function sayRiver(): void {
+  const { say } = growRiver;
+  say("m-inbox", { description: "What came in and waits for its place." });
+  say("m-calendar", { description: "The days ahead." });
+  say("m-tasks", {
+    description:
+      "Everything that waits for somebody: what I do myself, what I handed to an agent, and what others promised to send back before the end of the month.",
+    model: {},
+  });
+  say(MODULE_IDS.wiki, { description: "What I know and want to find again." });
+  say(MODULE_IDS.teamWiki, { description: "How the team works." });
+  say(MODULE_IDS.recordings, {
+    description: "Talks on the walk, about the pier and its repairs.",
+    model: { conversation: true },
+  });
+  say("m-journal", {
+    description: "A page for every day by the sea, with the weather and the boats.",
+    overview:
+      "The journal has a page for most days since the spring. Each begins with the weather and the tide, then tells what was seen from the pier, who called and what was decided.\n\nRead the pages of the winter for the repairs of the jetty: they name the people, the dates and what each part cost. The pages of the summer are mostly walks.\n\nPhotos and recordings of a day stand in media and are linked from its page. What became a plan was moved to tasks.",
+    model: {},
+  });
+  say("mt-journal", {
+    description: "The team's log, one page a week.",
+    overview: "What the team did each week, and what it decided.",
+    model: { stale: true },
+  });
+  say("m-study", {
+    description: "Courses and languages.",
+    overview: "Notes of two courses, on tides and on knots.",
+    model: { stale: true },
+  });
+  say("mt-product", { description: "What is built and for whom.", model: { stale: true } });
 }
 
 /**
@@ -451,7 +534,8 @@ export function topicRiver(): void {
     add(id, title, parent, { module: name, priority });
   const tags = ["events/hackathons"];
 
-  const alpha = add("a-root", "alpha", null);
+  const profile = () => ({ properties: { "okf:profile_version": 3 } });
+  const alpha = add("a-root", "alpha", null, profile());
   module("a-tasks", "tasks", alpha, "tasks", 20);
   module("a-wiki", "wiki", alpha, "wiki", 30);
   module("a-media", "media", alpha, "media", 40);
@@ -470,7 +554,7 @@ export function topicRiver(): void {
   add("a-posters", "Posters", "a-files", { tags: ["events"] });
   file("a-posters", "af-poster", "Spring poster", "2026-12-02", { extension: "png" });
 
-  const beta = add("b-root", "beta", null);
+  const beta = add("b-root", "beta", null, profile());
   module("b-tasks", "to do", beta, "tasks", 20);
   module("b-wiki", "handbook", beta, "wiki", 30);
   module("b-media", "media", beta, "media", 40);
@@ -483,6 +567,34 @@ export function topicRiver(): void {
   file("b-files", "bf-budget", "Budget", "2026-12-14", { tags, extension: "xlsx" });
   add("b-posters", "Posters", "b-files", { tags: ["events"] });
   file("b-posters", "bf-poster", "Autumn poster", "2026-12-03", { extension: "png" });
+}
+
+/**
+ * {@link topicRiver} with more topics to make and to move between (`?river=topics`; D-71): `study`
+ * with `study/languages`, and `work`, in `alpha`; `work` alone in `beta`, whose profile is version
+ * `beta` (`?profile=2`). Their pages lie in no topic's folder but one.
+ */
+export function studyRiver({ beta = 3 }: { beta?: number } = {}): void {
+  topicRiver();
+  get("b-root").properties["okf:profile_version"] = beta;
+  add("a-study", "Study", "a-wiki", { topic: "study", priority: 20 });
+  add("a-languages", "Languages", "a-study", { topic: "study/languages" });
+  add("a-work", "Work", "a-wiki", { topic: "work", priority: 30 });
+  add("b-work", "Work", "b-wiki", { topic: "work" });
+  file("a-guides", "af-words", "Words to learn", "2026-12-21", {
+    tags: ["study", "ideas"],
+    extension: "md",
+  });
+  file("a-guides", "af-verbs", "Verbs", "2026-12-15", {
+    tags: ["study/languages/polish"],
+    extension: "md",
+  });
+  file("a-guides", "af-both", "Course book", "2026-12-13", {
+    tags: ["study/courses", "study/languages"],
+    extension: "pdf",
+  });
+  file("a-study", "af-inside", "Timetable", "2026-12-10", { extension: "md" });
+  file("b-files", "bf-shift", "Shifts", "2026-12-09", { tags: ["work"], extension: "md" });
 }
 
 resetRiverFixture();
@@ -513,6 +625,18 @@ function nodeVm(node: FixtureNode): GraphRiverNodeVm {
     module: node.module ?? null,
     tag: node.topic ?? null,
     date: node.date ?? null,
+  };
+}
+
+/** `text`, one of `node`'s, as `level.rs` says it. */
+function said(node: FixtureNode, text: string | undefined): GraphNodeTextVm | undefined {
+  if (text === undefined || text.trim() === "") return undefined;
+  const { model } = node;
+  return {
+    text,
+    generated: model !== undefined,
+    ...(model?.stale === null ? {} : { stale: model?.stale ?? false }),
+    conversation: model?.conversation ?? false,
   };
 }
 
@@ -610,8 +734,8 @@ function membersOf(node: FixtureNode, asked?: string | null): FixtureNode[] {
   return ordered(members, comparing(asked ?? node.view?.sort ?? unchosen(node), members));
 }
 
-/** The links of `relation` ending on `id`, sources ordered as `river.rs` reads them. */
-function linksTo(id: string): FixtureLink[] {
+/** The edges of any relation ending on `id`, sources ordered as `river.rs` reads them. */
+function edgesTo(id: string): FixtureLink[] {
   const sources = new Map(LINKS.map((link) => [link.id, get(link.from)]));
   return LINKS.filter((link) => link.to === id).sort((a, b) => {
     const [x, y] = [sources.get(a.id), sources.get(b.id)];
@@ -619,6 +743,9 @@ function linksTo(id: string): FixtureLink[] {
     return byNumber(x, y) || byText(x.title, y.title);
   });
 }
+
+/** The documents' links among them. */
+const linksTo = (id: string) => edgesTo(id).filter(({ relation }) => relation === undefined);
 
 /** The collection holding `id`, if any. */
 function holder(id: string): FixtureNode | undefined {
@@ -725,6 +852,10 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
       role,
       bank,
       tagged: bank !== null && PARENT.get(node.id) !== bank,
+      sentence: said(node, node.description),
+      // A module is told by its members, whatever is stored on it.
+      overview:
+        role === "current" && node.module === undefined ? said(node, node.overview) : undefined,
       view: {
         ...stored,
         mode,
@@ -857,6 +988,7 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
   }
   for (const stone of stones) ownerOf.set(stone.node.id, stone.node.id);
   for (const link of LINKS) {
+    if (link.relation !== undefined) continue;
     const [from, to] = [ownerOf.get(link.from), ownerOf.get(link.to)];
     if (from === undefined || to === undefined) continue;
     edges.push({
@@ -1045,12 +1177,12 @@ export function viewNode(input: ViewNode): GraphViewNodeOutput {
   const tags = [...node.tags];
   for (const tag of waiting?.tagsAdd ?? []) if (!tags.includes(tag)) tags.push(tag);
   const locator = accepted.$locator as Record<string, string> | undefined;
-  const incoming: GraphRiverLinkVm[] = linksTo(node.id).map((link) => {
+  const incoming: GraphRiverLinkVm[] = edgesTo(node.id).map((link) => {
     const source = get(link.from);
     const at = holder(source.id);
     return {
       edge_id: link.id,
-      relation: LINKS_TO,
+      relation: link.relation ?? LINKS_TO,
       source: nodeVm(source),
       collection: at === undefined ? null : nodeVm(at),
     };
@@ -1062,12 +1194,16 @@ export function viewNode(input: ViewNode): GraphViewNodeOutput {
     revision: String(revision),
     node: nodeVm(node),
     description: node.description ?? null,
+    sentence: said(node, node.description),
     lifecycle: "active",
     node_revision: `r${revision}`,
     parent: parent === undefined ? null : nodeVm(parent),
     parent_lock:
       "$locator" in accepted || "okf:directory" in accepted ? "Set by the drive's path." : null,
     tags,
+    ...(waiting !== undefined && waiting.tagsRemove.size > 0
+      ? { tags_removing: tags.filter((tag) => waiting.tagsRemove.has(tag)) }
+      : {}),
     properties,
     locator: locatorOf(node, locator),
     incoming,
@@ -1247,7 +1383,19 @@ function pendingOf(id: string): Pending {
 
 /** The node `edit` names, if it names one. */
 function editedNode(edit: GraphEditVm): string | null {
-  return "node_id" in edit ? edit.node_id : null;
+  return "node_id" in edit ? edit.node_id : edit.kind === "add_topic" ? edit.parent : null;
+}
+
+/** The topics of the drive `node` is in, those waiting too: the tag of each, with its title. */
+function topicsBeside(node: FixtureNode): Map<string, string> {
+  const domain = driveOf(node.id);
+  const made = [...MADE.values()].filter(({ parent }) => driveOf(parent) === domain);
+  return new Map([
+    ...[...NODES.values()]
+      .filter((one) => driveOf(one.id) === domain && !GONE.has(one.id))
+      .map((one) => [one.topic ?? "", one.title] as const),
+    ...made.map(({ extra, title }) => [extra.topic ?? "", title] as const),
+  ]);
 }
 
 /**
@@ -1263,12 +1411,77 @@ export function editNode(
 ): unknown {
   const { edit } = input;
   const refused = (sentence: string) => ({ ok: false, kept: false, sentence, request_id: null });
+  const takenBack = {
+    ok: true,
+    kept: false,
+    request_id: null,
+    sentence: "Taken back before it was sent.",
+    created_node: null,
+  };
   const id = editedNode(edit);
+  if (edit.kind === "archive_node" && id !== null && MADE.delete(id)) return takenBack;
   const node = id === null ? undefined : NODES.get(id);
   if (node === undefined) return refused("This node is not in this drive.");
   const accepted = propertiesOf(node);
   let change: (waiting: Pending) => void;
+  let created: string | null = null;
   switch (edit.kind) {
+    // The rules of `topic_edits.rs`, as far as these drives need them.
+    case "add_topic": {
+      const above = node.topic;
+      if (above === undefined && node.module !== "wiki") {
+        return refused("A topic is made in the wiki or in another topic.");
+      }
+      const tag = normaliseTag(edit.tag ?? [above, edit.title].filter(Boolean).join("/"));
+      if (tag === null) return refused("Not a tag: it needs a letter or a digit.");
+      if (tag.split("/").length > 2) {
+        return refused(
+          "A topic has at most two levels. A third one is a plain tag: write it on the page itself.",
+        );
+      }
+      const has = topicsBeside(node).get(tag);
+      if (has !== undefined) return refused(`“${has}” has the tag “${tag}” already.`);
+      created = `n-made-${requests + 1}`;
+      const made = [
+        created,
+        {
+          title: edit.title.trim(),
+          parent: node.id,
+          extra: {
+            topic: tag,
+            priority: edit.priority ?? undefined,
+            description: edit.description?.trim(),
+          },
+        },
+      ] as const;
+      change = () => void MADE.set(...made);
+      break;
+    }
+    case "move_topic": {
+      const waiting = PENDING.get(node.id);
+      const tags = [
+        ...node.tags.filter((tag) => !waiting?.tagsRemove.has(tag)),
+        ...(waiting?.tagsAdd ?? []),
+      ];
+      if (!tags.includes(edit.from)) return refused(`It has no tag “${edit.from}”.`);
+      if (tags.includes(edit.to)) return refused(`It has the tag “${edit.to}” already.`);
+      const under = (topic: string) => edit.to === topic || edit.to.startsWith(`${topic}/`);
+      if (![...topicsBeside(node).keys()].some((topic) => topic !== "" && under(topic))) {
+        return refused(`No topic of this drive has the tag “${edit.to}”.`);
+      }
+      change = (w) => {
+        if (!w.tagsAdd.delete(edit.from)) w.tagsRemove.add(edit.from);
+        if (!w.tagsRemove.delete(edit.to)) w.tagsAdd.add(edit.to);
+      };
+      if (waiting?.tagsAdd.has(edit.from) && waiting.tagsRemove.has(edit.to)) {
+        change(waiting);
+        return takenBack;
+      }
+      break;
+    }
+    case "archive_node":
+      change = () => void GONE.add(node.id);
+      break;
     case "set_priority":
       if (node.priority !== undefined && band(node) === edit.priority) {
         return refused("It already has that priority.");
@@ -1366,7 +1579,7 @@ export function editNode(
     kept: true,
     request_id: request,
     sentence: "Saved on this device.",
-    created_node: null,
+    created_node: created,
   };
 }
 
@@ -1390,6 +1603,14 @@ export function acceptRiverEdits(): string[] {
     changed.push(id);
   }
   PENDING = new Map();
+  for (const [id, { title, parent, extra }] of MADE) changed.push(add(id, title, parent, extra));
+  MADE = new Map();
+  for (const id of GONE) {
+    const holds = NODES.get(PARENT.get(id) ?? "");
+    if (holds !== undefined) holds.members = holds.members.filter((member) => member !== id);
+    NODES.delete(id);
+  }
+  GONE = new Set();
   if (changed.length > 0) bumpRiverRevision();
   return changed;
 }

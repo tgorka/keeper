@@ -57,6 +57,32 @@ impl notes_nodes::Map for Runs {
     }
 }
 
+/// The files of the drive, by entry, as they lie in its folder.
+struct Disk {
+    drive: PathBuf,
+    server: Arc<GraphServer>,
+}
+
+impl keeper_graph_api::EntryTexts for Disk {
+    fn text(&self, _: &str, _: &str, entry: &str, _: u64) -> keeper_graph_api::EntryText {
+        let (mut names, mut at) = (Vec::new(), entry.to_owned());
+        while at != id(E + DRIVE) {
+            let row = "SELECT parent_id, name FROM files_entries WHERE id = ?1";
+            let row = &json!(self.server.query(row, &[json!(at)]).expect("read"))[0];
+            names.push(row["name"].as_str().expect("a name").to_owned());
+            at = row["parent_id"].as_str().expect("a folder").to_owned();
+        }
+        let path = names
+            .iter()
+            .rev()
+            .fold(self.drive.clone(), |at, name| at.join(name));
+        match std::fs::read_to_string(path) {
+            Ok(text) => keeper_graph_api::EntryText::Text(text),
+            Err(error) => keeper_graph_api::EntryText::Unreadable(error.to_string()),
+        }
+    }
+}
+
 /// What a document says, as far as these tests write one: the composition
 /// root's reader is held to the format by its own tests.
 fn reads(path: &str, text: &str, _: &DocumentRules) -> DocumentFacts {
@@ -94,6 +120,8 @@ struct World {
     /// Entry ids given, by the path in the vault, with each one's revision.
     entries: BTreeMap<String, (u32, u32)>,
     next: u32,
+    /// The folder of the drive the vault is.
+    top: u32,
     /// The events of the drive so far, as `GraphServer` counts the graph's.
     drive: std::sync::atomic::AtomicU32,
     _dir: tempfile::TempDir,
@@ -107,9 +135,19 @@ impl World {
     /// The drive `main` with its vault in `wiki`, both on the map, and `files`
     /// in the vault before keeper is started.
     async fn new(files: &[(&str, &str)]) -> Self {
+        Self::of("wiki", files).await
+    }
+
+    /// The same where the vault is the drive's folder `folder`, or all of it.
+    async fn of(folder: &str, files: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().expect("a folder");
         let home = dir.path().canonicalize().expect("canonical");
-        let root = home.join("main/wiki");
+        std::fs::create_dir_all(home.join("main/wiki")).expect("a drive");
+        let root = home
+            .join("main")
+            .join(folder)
+            .components()
+            .collect::<PathBuf>();
         std::fs::create_dir_all(&root).expect("a vault");
         for (rel, text) in files {
             let file = root.join(rel);
@@ -122,7 +160,7 @@ impl World {
             root,
             local_path: home.join("main"),
             config: VaultConfig {
-                subfolder: "wiki".to_owned(),
+                subfolder: folder.to_owned(),
                 ..VaultConfig::default()
             },
             excludes: Arc::new(keeper_folder::exclude::ExcludeSet::new(&[]).expect("excludes")),
@@ -152,6 +190,7 @@ impl World {
             map,
             entries: BTreeMap::new(),
             next: 100,
+            top: if folder.is_empty() { DRIVE } else { WIKI },
             drive: std::sync::atomic::AtomicU32::new(0),
             _dir: dir,
         };
@@ -169,7 +208,11 @@ impl World {
             actor: "ana".to_owned(),
             client: "dev1".to_owned(),
         };
-        let module = GraphModule::reading(
+        let texts = Arc::new(Disk {
+            drive: state.join("main"),
+            server: Arc::clone(server),
+        });
+        let module = GraphModule::composed(
             GraphConfig {
                 state: state.to_path_buf(),
                 worker: None,
@@ -185,6 +228,8 @@ impl World {
                 source: Ok(source),
             }],
             Some(reads),
+            None,
+            Some(texts),
         );
         let info = keeper_runtime::AppInfo {
             version: "test".into(),
@@ -294,24 +339,9 @@ impl World {
         let at = std::fs::metadata(&file).and_then(|meta| meta.modified());
         let at = at.expect("a time").duration_since(std::time::UNIX_EPOCH);
         let at = i64::try_from(at.expect("a time").as_millis()).expect("a time");
-        let (folder, name) = match rel.rsplit_once('/') {
-            Some((folder, name)) => (Some(folder), name),
-            None => (None, rel),
-        };
+        let (folder, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+        let parent = self.folder(folder, client);
         let mut rows = Vec::new();
-        let parent = folder.map_or(E + WIKI, |folder| {
-            let known = self.entries.len();
-            let (n, _) = *self.entries.entry(folder.to_owned()).or_insert((0, 1));
-            if n != 0 {
-                return n;
-            }
-            let _ = known;
-            self.next += 1;
-            let n = E + self.next;
-            self.entries.insert(folder.to_owned(), (n, 1));
-            rows.push(self.entry(n, E + WIKI, folder, None, 1, client));
-            n
-        });
         let (n, revision) = match self.entries.get(rel) {
             Some((n, revision)) => (*n, revision + 1),
             None => {
@@ -325,11 +355,38 @@ impl World {
         self.replica.mutate(rows).expect("synced");
     }
 
+    /// The entry of the folder `rel` of the vault, made with those above it.
+    fn folder(&mut self, rel: &str, client: &str) -> u32 {
+        if rel.is_empty() {
+            return E + self.top;
+        }
+        if let Some((n, _)) = self.entries.get(rel) {
+            return *n;
+        }
+        let (above, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+        let above = self.folder(above, client);
+        self.next += 1;
+        let n = E + self.next;
+        self.entries.insert(rel.to_owned(), (n, 1));
+        let made = self.entry(n, above, name, None, 1, client);
+        self.replica.mutate(vec![made]).expect("a folder");
+        n
+    }
+
     /// The drive has the file of `from` at `to` now.
     fn moved(&mut self, from: &str, to: &str) {
         let held = self.entries.remove(from).expect("an entry");
         self.entries.insert(to.to_owned(), held);
         self.synced(to);
+    }
+
+    /// The file of `from` lies at `to` now, here and on the drive.
+    async fn carried(&mut self, from: &str, to: &str) {
+        let root = self.vault().root.clone();
+        std::fs::rename(root.join(from), root.join(to)).expect("carried");
+        self.bench.look(&[from, to]).await;
+        self.moved(from, to);
+        self.told().await;
     }
 
     /// As the import makes a node: what the file says of itself, all of it.
@@ -959,6 +1016,107 @@ async fn a_new_note_somebody_wrote_on_keeps_what_was_said_of_it() {
         ("Shopping", &["home".to_owned()][..])
     );
     assert_eq!(w.text(&note.path), "Milk\nBread\n");
+}
+
+/// D-64: a block may be any program's, so telling its node of it never says that
+/// keeper's editor wrote these bytes over the ones that were there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_that_is_told_says_nothing_of_who_wrote_it() {
+    struct Hears<'a>(&'a Runs, Mutex<Vec<Value>>);
+    impl notes_nodes::Map for Hears<'_> {
+        fn call(
+            &self,
+            operation: &'static str,
+            input: Value,
+        ) -> BoxFuture<'_, Result<Value, CoreError>> {
+            self.1.lock().expect("held").push(input["edit"].clone());
+            self.0.call(operation, input)
+        }
+    }
+    let (was, is) = (
+        "---\ntitle: Old\n---\nText.\n",
+        "---\ntitle: New\n---\nText.\n",
+    );
+    let mut w = World::new(&[("a.md", was)]).await;
+    w.imported("a.md").await;
+    w.write("a.md", is).await;
+    w.synced("a.md");
+    w.told().await;
+    notes_nodes::hold_still(w.vault());
+    let hears = Hears(&w.map, Mutex::default());
+    notes_nodes::round(&hears, &w.bench.vault).await;
+    let heard = hears.1.into_inner().expect("held");
+    let told = heard.iter().find(|edit| edit["kind"] == "sync_document");
+    let told = told.expect("told");
+    assert_eq!(told["text"], is);
+    assert_ne!(told["before"], was);
+    w.told().await;
+    assert_eq!(w.bench.note("a.md").title, "New");
+}
+
+/// D-74, D-75: a note of the inbox retitled and tagged in the panel, one with a
+/// block of its own and one captured as its text alone, is filed, put back and
+/// filed again. The person's words stay on the node, the text's come and go beside
+/// them, and not a byte of either file changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_panel_set_outlasts_filing_and_its_undo() {
+    let own = "---\ntitle: Theirs\ntags: [stale]\nmood: calm\n---\n# Theirs\n";
+    let mail = "inbox/new/mail.md";
+    let mut w = World::of("", &[(mail, own), ("10-notes/plan.md", "# Plan\n")]).await;
+    w.imported("10-notes/plan.md").await;
+    w.imported(mail).await;
+    let vault = w.vault().clone();
+    let asked = NoteCreateReq {
+        body: Some("# A thought\nmore\n".to_owned()),
+        ..asked()
+    };
+    let captured = create(&vault, asked, &seed::capture(None)).path;
+    assert!(captured.starts_with("inbox/new/"), "{captured}");
+    w.bench.look(&[&captured]).await;
+    w.synced(&captured);
+    w.settled().await;
+    let (notes, new) = (w.entries["10-notes"].0, w.entries["inbox/new"].0);
+    for (rel, given) in [(mail, vec!["sea", "stale"]), (&captured, vec!["sea"])] {
+        let fields = NoteFieldsReq {
+            title: Some("Tides".to_owned()),
+            add_tags: vec!["sea".to_owned()],
+            ..NoteFieldsReq::default()
+        };
+        w.set(&w.bench.note(rel).id.clone(), fields)
+            .await
+            .expect("set");
+        let bytes = w.text(rel);
+        let there = format!("10-notes/{}", rel.rsplit('/').next().expect("a name"));
+        for _ in 0..2 {
+            w.carried(rel, &there).await;
+            let entry = id(w.entries[&there].0);
+            let filing = json!({"kind": "file_entry", "entry_id": entry, "folder": id(notes)});
+            let filed = w.edit(filing).await;
+            assert_eq!(filed.get("note"), None, "{filed}");
+            w.settled().await;
+            let note = w.bench.note(&there);
+            assert_eq!(
+                (note.title.as_str(), &note.tags),
+                (
+                    "Tides",
+                    &given.iter().map(|tag| (*tag).to_owned()).collect()
+                )
+            );
+            assert_eq!(w.text(&there), bytes);
+
+            w.carried(&there, rel).await;
+            let undo = json!({"kind": "unfile_entry", "entry_id": entry, "folder": id(new),
+                "filed": filed["filed"]});
+            w.edit(undo).await;
+            w.settled().await;
+            let note = w.bench.note(rel);
+            assert_eq!(
+                (note.title.as_str(), &note.tags[..]),
+                ("Tides", &["sea".to_owned()][..])
+            );
+            assert_eq!(w.text(rel), bytes);
+        }
+    }
 }
 
 /// The same while keeper was not running: what was read last is known.

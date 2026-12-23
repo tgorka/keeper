@@ -408,10 +408,6 @@ pub(super) fn set(
     if said.is_empty() {
         return Err(UNCHANGED.to_owned());
     }
-    // A tag taken back before it was ever sent would leave a change of nothing.
-    if set.title.is_none() && set.description.is_none() && overlay.waits_for(node_id) {
-        set.title = Some(shown.title);
-    }
     let mut ops = Vec::new();
     if set.title.is_some() || set.description.is_some() {
         ops.push(op);

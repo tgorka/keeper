@@ -29,6 +29,8 @@ vi.mock("@/lib/ipc/client", () => ({
     });
   },
 }));
+const meetings = vi.hoisted(() => ({ of: new Map<string, { title: string; open(): void }>() }));
+vi.mock("@/hooks/use-recording-meetings", () => ({ useMeetingsOf: () => meetings.of }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(() => Promise.resolve(null)) }));
 // The viewer is its own lane's surface; what the pane owes it is the path.
 vi.mock("@/components/transcription/transcript-viewer", () => ({
@@ -123,6 +125,18 @@ afterEach(() => {
 });
 
 describe("RecordingsPane", () => {
+  it("names the meeting of the recording that is of one", async () => {
+    meetings.of = new Map([["s2", { title: "Planning", open: vi.fn() }]]);
+    searchRecordings.mockResolvedValue(
+      found([hit({ sessionId: "s1", title: "Walk" }), hit({ sessionId: "s2", title: "Talk" })]),
+    );
+    render(<RecordingsPane />);
+    const name = await screen.findByRole("button", { name: /meeting it is of: Planning/ });
+    expect(name.closest("li")).toHaveTextContent("Talk");
+    expect(screen.getAllByRole("button", { name: /meeting it is of/ })).toHaveLength(1);
+    meetings.of = new Map();
+  });
+
   it("names itself as a region so the shell's absence assertion has something to miss", async () => {
     render(<RecordingsPane />);
     expect(screen.getByRole("region", { name: RECORDINGS_PANE_TITLE })).toBeInTheDocument();

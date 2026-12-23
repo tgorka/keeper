@@ -11,13 +11,8 @@ import type {
   CalendarEventVm,
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import type { DriveAt } from "@/lib/meetings";
 import { syncErrorMessage } from "@/lib/stores/sync";
-
-/** A drive, as the operations name it. */
-export interface DriveAt {
-  domain: string;
-  server: string;
-}
 
 /** What to ask for: days Rust named, or the span today is in. */
 export type Asked = Omit<CalendarDaysInput, "target">;

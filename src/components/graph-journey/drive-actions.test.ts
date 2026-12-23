@@ -9,7 +9,18 @@
 import { describe, expect, it, vi } from "vitest";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm, GraphViewNodeOutput } from "@/lib/core/gen/operations";
-import { type InboxItem, inboxOf, workOn } from "@/lib/drive-inbox";
+import {
+  backInTheInbox,
+  canUndo,
+  type FiledItem,
+  type Filing,
+  fileItem,
+  findPlaces,
+  finishFiling,
+  stillWaits,
+  undoFiling,
+} from "@/lib/drive-filing";
+import { type Inbox, type InboxItem, inboxOf, workOn } from "@/lib/drive-inbox";
 import {
   addDriveFiles,
   createDriveFile,
@@ -756,5 +767,365 @@ describe("something new in a drive with an inbox", () => {
     const without = await inboxOf(none.client, DOMAIN, "main");
     if (without === null) throw new Error("no inbox");
     await expect(workOn(none.client, without, item)).rejects.toThrow(/no “progress” folder/);
+  });
+});
+
+// ── filing (graph-modules E04 S4) ──────────────────────────────────────────────────────────
+
+const FILED = {
+  was: { title: "outside content", tags: [], properties: {} },
+  gave: { title: "Plan", tags: ["sea"], properties: {} },
+  targets: ["notes"],
+  made: ["edge-place"],
+  had: [],
+};
+
+/** A drive whose files move: `Plan.md` waits in `inbox/new`, meant for `Notes`. */
+function filingDrive({ inNotes = [] as string[] } = {}) {
+  const dirs: Record<string, { path: string; parent: string }> = {
+    "e-root": { path: "", parent: "e-root" },
+    "e-notes": { path: "Notes", parent: "e-root" },
+    "e-ideas": { path: "Notes/Ideas", parent: "e-notes" },
+    "e-inbox": { path: "inbox", parent: "e-root" },
+    "e-new": { path: "inbox/new", parent: "e-inbox" },
+  };
+  const files = new Map<string, { name: string; folder: string }>([
+    ["e-plan", { name: "Plan.md", folder: "e-new" }],
+    ...inNotes.map((name): [string, { name: string; folder: string }] => [
+      `e-${name}`,
+      { name, folder: "e-notes" },
+    ]),
+  ]);
+  const nodes: Record<string, string> = {
+    main: "e-root",
+    notes: "e-notes",
+    ideas: "e-ideas",
+    "m-inbox": "e-inbox",
+  };
+  const leaf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+  const row = (id: string, path: string, kind: string) => ({
+    id,
+    drive: "main",
+    name: leaf(path),
+    path,
+    kind,
+    size: kind === "file" ? 12 : null,
+  });
+  const calls: { op: string; input: Record<string, unknown> }[] = [];
+  /** What the next call of an operation does instead. */
+  const instead = new Map<string, () => unknown>();
+  const client = stubClient((op, raw) => {
+    const input = raw as Record<string, unknown>;
+    calls.push({ op, input });
+    const other = instead.get(op);
+    if (other !== undefined) return other();
+    switch (op) {
+      case "graph.view_node": {
+        const node = String(input.node);
+        const value = `files:tgdrive/${nodes[node]}`;
+        const properties =
+          nodes[node] === undefined ? [] : [{ key: "okf:directory", display: value, value }];
+        return makeView({
+          node: makeNode({ id: node, kind: "Collection", title: node }),
+          properties: properties as unknown as GraphViewNodeOutput["properties"],
+        });
+      }
+      case "files.ls": {
+        const at = String(input.entry);
+        const { path } = dirs[at];
+        const inside = [
+          ...Object.entries(dirs)
+            .filter(([id, dir]) => dir.parent === at && id !== at)
+            .map(([id, dir]) => row(id, dir.path, "dir")),
+          ...[...files]
+            .filter(([, file]) => file.folder === at)
+            .map(([id, { name }]) => row(id, `${path}/${name}`, "file")),
+        ];
+        return { folder: row(at, path, "dir"), entries: inside };
+      }
+      case "files.get":
+        return { file: "/cache/plan" };
+      case "files.move": {
+        const to = String(input.to);
+        const folder = Object.entries(dirs).find(
+          ([, dir]) => dir.path === to.slice(0, to.lastIndexOf("/")),
+        );
+        files.set(String(input.entry), { name: leaf(to), folder: folder?.[0] ?? "" });
+        return { outcome: "accepted" };
+      }
+      case "graph.edit":
+        return { ok: true, kept: true, request_id: "r", sentence: "Saved.", filed: FILED };
+      default:
+        throw new Error(`unexpected ${op}`);
+    }
+  });
+  const inputs = (op: string) => calls.filter((call) => call.op === op).map(({ input }) => input);
+  return {
+    client,
+    files,
+    instead,
+    ops: () => calls.map(({ op }) => op),
+    edits: () => inputs("graph.edit").map(({ edit }) => edit),
+    moves: () => inputs("files.move").map(({ entry, to }) => `${entry} ${to}`),
+  };
+}
+
+const folderAt = (name: string, path: string) => ({ entryId: `e-${name}`, drive: "main", path });
+const INBOX: Inbox = {
+  ...folderAt("inbox", "inbox"),
+  lists: { new: folderAt("new", "inbox/new") },
+};
+const PLAN: InboxItem = {
+  ...folderAt("plan", "inbox/new/Plan.md"),
+  ...DOMAIN,
+  list: "new",
+  name: "Plan.md",
+  nodeId: "n-plan",
+  title: "outside content",
+  folder: false,
+  atMs: 1,
+  target: { nodeId: "notes", title: "Notes" },
+};
+const NOTES_PLACE = { nodeId: "notes", title: "Notes" };
+const filedOf = (came: Filing): FiledItem => {
+  if (came.kind !== "filed") throw new Error(`not filed: ${JSON.stringify(came)}`);
+  return came.item;
+};
+
+describe("filing an item of the inbox", () => {
+  it("moves the same entry, then sends one change of the graph, and nothing of its bytes", async () => {
+    const drive = filingDrive();
+    const came = await fileItem(drive.client, INBOX, PLAN, NOTES_PLACE);
+    expect(came).toMatchObject({ kind: "filed", said: null });
+    expect(drive.moves()).toEqual(["e-plan Notes/Plan.md"]);
+    expect(drive.edits()).toEqual([{ kind: "file_entry", entry_id: "e-plan", folder: "e-notes" }]);
+    // Its words are on this device before it moves; nothing is ever written.
+    const ops = drive.ops();
+    expect(ops.indexOf("files.get")).toBeLessThan(ops.indexOf("files.move"));
+    expect(ops.indexOf("files.move")).toBeLessThan(ops.indexOf("graph.edit"));
+    expect(ops).not.toContain("files.put");
+  });
+
+  it("files it in another place when that is chosen", async () => {
+    const drive = filingDrive();
+    await fileItem(drive.client, INBOX, PLAN, { nodeId: "ideas", title: "Ideas" });
+    expect(drive.moves()).toEqual(["e-plan Notes/Ideas/Plan.md"]);
+    expect(drive.edits()).toEqual([{ kind: "file_entry", entry_id: "e-plan", folder: "e-ideas" }]);
+  });
+
+  it("asks for another name where the folder has it in another case, and moves nothing", async () => {
+    const drive = filingDrive({ inNotes: ["plan.md", "Cafe\u0301.md"] });
+    const came = await fileItem(drive.client, INBOX, PLAN, NOTES_PLACE);
+    expect(came).toEqual({ kind: "taken", name: "plan.md" });
+    const cafe = await fileItem(drive.client, INBOX, PLAN, NOTES_PLACE, "Caf\u00e9.md");
+    expect(cafe).toEqual({ kind: "taken", name: "Cafe\u0301.md" });
+    expect(drive.moves()).toEqual([]);
+    expect(drive.edits()).toEqual([]);
+    // Another name it is, and the map is told what it was called: that was nobody's title.
+    await fileItem(drive.client, INBOX, PLAN, NOTES_PLACE, " Plan 2.md ");
+    expect(drive.moves()).toEqual(["e-plan Notes/Plan 2.md"]);
+    expect(drive.edits()[0]).toMatchObject({ named: "Plan.md" });
+    await expect(fileItem(drive.client, INBOX, PLAN, NOTES_PLACE, "a/b.md")).rejects.toThrow(
+      /slashes/,
+    );
+  });
+
+  it.each([
+    [
+      "throws",
+      () => {
+        throw { code: "CONFLICT", reason: "conflict", message: "It changed elsewhere first." };
+      },
+    ],
+    ["answers so", () => ({ outcome: "conflict", refused: "It changed elsewhere first." })],
+  ])("leaves the graph alone where the drive refuses the move and %s", async (_, answer) => {
+    const drive = filingDrive();
+    drive.instead.set("files.move", answer);
+    await expect(fileItem(drive.client, INBOX, PLAN, NOTES_PLACE)).rejects.toMatchObject({
+      message: "It changed elsewhere first.",
+    });
+    expect(drive.edits()).toEqual([]);
+    expect(drive.files.get("e-plan")?.folder).toBe("e-new");
+  });
+
+  it("says that the map follows, or why it did not take it, once the file lies there", async () => {
+    const drive = filingDrive();
+    const note = "The map follows as soon as keeper reaches the server.";
+    drive.instead.set("graph.edit", () => ({ ok: true, kept: true, note, filed: FILED }));
+    expect(await fileItem(drive.client, INBOX, PLAN, NOTES_PLACE)).toMatchObject({ said: note });
+
+    const refusing = filingDrive();
+    refusing.instead.set("graph.edit", () => ({ ok: false, kept: false, sentence: "Not yours." }));
+    const came = await fileItem(refusing.client, INBOX, PLAN, NOTES_PLACE);
+    expect(came).toMatchObject({
+      said: "It is in Notes on the drive, but the map did not take it: Not yours.",
+      item: { filed: null },
+    });
+    // Taken back, the map is asked too: it may have followed by itself meanwhile.
+    refusing.instead.clear();
+    expect(await undoFiling(refusing.client, filedOf(came))).toEqual({ undone: true, said: null });
+    expect(refusing.files.get("e-plan")?.folder).toBe("e-new");
+    expect(refusing.edits()[1]).toEqual({
+      kind: "unfile_entry",
+      entry_id: "e-plan",
+      folder: "e-new",
+    });
+  });
+
+  it("files nothing in the inbox, a drive's top, or a collection without a folder", async () => {
+    for (const nodeId of ["m-inbox", "main", "nowhere"]) {
+      const drive = filingDrive();
+      const place = { nodeId, title: "There" };
+      await expect(fileItem(drive.client, INBOX, PLAN, place)).rejects.toThrow(/another place/);
+      expect(drive.moves()).toEqual([]);
+    }
+  });
+
+  it("asks for no graph change of a move that waits for a review", async () => {
+    const drive = filingDrive();
+    drive.instead.set("files.move", () => ({ outcome: "proposed" }));
+    expect(await fileItem(drive.client, INBOX, PLAN, NOTES_PLACE)).toMatchObject({ kind: "waits" });
+    expect(drive.edits()).toEqual([]);
+  });
+
+  it("takes it back under the name it had, with what the map changed for it", async () => {
+    const drive = filingDrive();
+    const item = filedOf(await fileItem(drive.client, INBOX, PLAN, NOTES_PLACE, "Plan 2.md"));
+    expect(await canUndo(drive.client, item)).toBe(true);
+    expect(await undoFiling(drive.client, item)).toEqual({ undone: true, said: null });
+    expect(drive.moves()[1]).toBe("e-plan inbox/new/Plan.md");
+    expect(drive.edits()[1]).toEqual({
+      kind: "unfile_entry",
+      entry_id: "e-plan",
+      folder: "e-new",
+      filed: FILED,
+    });
+    // Its words, a later save's among them, are here before it moves; nothing is written.
+    const ops = drive.ops();
+    expect(ops.lastIndexOf("files.get")).toBeLessThan(ops.lastIndexOf("files.move"));
+    expect(ops).not.toContain("files.put");
+  });
+
+  it("takes back a file that was saved again meanwhile: the same entry, as it is now", async () => {
+    const drive = filingDrive();
+    const item = filedOf(await fileItem(drive.client, INBOX, PLAN, NOTES_PLACE));
+    drive.instead.set("files.put", () => ({ outcome: "accepted", entry_id: "e-plan" }));
+    await saveFileText(drive.client, DOMAIN, "e-plan", "# Later\n");
+    expect(await canUndo(drive.client, item)).toBe(true);
+    expect((await undoFiling(drive.client, item)).undone).toBe(true);
+    expect(drive.files.get("e-plan")).toEqual({ name: "Plan.md", folder: "e-new" });
+    // The one write is the save's own.
+    expect(drive.ops().filter((op) => op === "files.put")).toHaveLength(1);
+  });
+
+  it("files nothing that another device moved or renamed since the list was read", async () => {
+    for (const now of [
+      { name: "Plan.md", folder: "e-ideas" },
+      { name: "Renamed.md", folder: "e-new" },
+    ]) {
+      const drive = filingDrive();
+      drive.files.set("e-plan", now);
+      await expect(fileItem(drive.client, INBOX, PLAN, NOTES_PLACE)).rejects.toThrow(/meanwhile/);
+      expect(drive.moves()).toEqual([]);
+    }
+  });
+
+  it("lets the map follow a file that is back in the inbox, though nobody knows what changed", async () => {
+    const drive = filingDrive();
+    expect(await backInTheInbox(drive.client, INBOX, PLAN)).toBeNull();
+    expect(drive.edits()).toEqual([{ kind: "unfile_entry", entry_id: "e-plan", folder: "e-new" }]);
+    expect(drive.moves()).toEqual([]);
+  });
+
+  it("knows whether the map's change still waits on this device", async () => {
+    const drive = filingDrive();
+    const item = filedOf(await fileItem(drive.client, INBOX, PLAN, NOTES_PLACE));
+    const states = async (state: string | null) => {
+      const entries = state === null ? [] : [{ request_id: "r", state }];
+      drive.instead.set("graph.pending", () => ({ ok: true, entries }));
+      return stillWaits(drive.client, item);
+    };
+    expect(await states("queued")).toBe(true);
+    expect(await states("conflict")).toBe(false);
+    expect(await states(null)).toBe(false);
+    drive.instead.set("graph.pending", () => {
+      throw new Error("locked");
+    });
+    expect(await stillWaits(drive.client, item)).toBeNull();
+    expect(await stillWaits(drive.client, { ...item, requestId: null })).toBe(false);
+  });
+
+  it("goes on where an undo stopped after the file was back", async () => {
+    const drive = filingDrive();
+    const item = filedOf(await fileItem(drive.client, INBOX, PLAN, NOTES_PLACE));
+    drive.instead.set("graph.edit", () => ({ ok: false, kept: false, sentence: "Not now." }));
+    expect(await undoFiling(drive.client, item)).toMatchObject({
+      undone: false,
+      said: expect.stringContaining("Not now."),
+    });
+    drive.instead.clear();
+    expect(await canUndo(drive.client, item)).toBe(true);
+    expect((await undoFiling(drive.client, item)).undone).toBe(true);
+    expect(drive.moves()).toHaveLength(2);
+  });
+
+  it("undoes nothing of an item that was changed since, or whose name is taken there", async () => {
+    const drive = filingDrive();
+    const item = filedOf(await fileItem(drive.client, INBOX, PLAN, NOTES_PLACE));
+    drive.files.set("e-other", { name: "PLAN.md", folder: "e-new" });
+    await expect(undoFiling(drive.client, item)).rejects.toThrow(/Another “PLAN.md” waits/);
+    drive.files.set("e-plan", { name: "Renamed.md", folder: "e-notes" });
+    expect(await canUndo(drive.client, item)).toBe(false);
+    await expect(undoFiling(drive.client, item)).rejects.toThrow(/since/);
+    expect(drive.moves()).toHaveLength(1);
+    expect(drive.edits()).toHaveLength(1);
+  });
+
+  it("lets the map follow a file by its entry alone, after keeper stopped in between", async () => {
+    const drive = filingDrive();
+    const locator = { entry_id: "e-plan" } as GraphViewNodeOutput["locator"];
+    drive.instead.set("graph.view_node", () => makeView({ locator }));
+    expect(await finishFiling(drive.client, DOMAIN, "n-plan")).toEqual({ item: null, said: null });
+    expect(drive.edits()).toEqual([{ kind: "file_entry", entry_id: "e-plan" }]);
+    expect(drive.moves()).toEqual([]);
+  });
+
+  it("adds what the map changes later to what a filing changed first", async () => {
+    const drive = filingDrive();
+    const first = { ...FILED, gave: { tags: [], properties: {} }, targets: ["notes"] };
+    drive.instead.set("graph.edit", () => ({ ok: true, kept: true, unread: true, filed: first }));
+    const was = filedOf(await fileItem(drive.client, INBOX, PLAN, NOTES_PLACE, "Plan 2.md"));
+    expect(was.unread).toBe(true);
+    const next = { ...FILED, was: FILED.gave, targets: [], made: ["edge-link"], had: ["x"] };
+    drive.instead.set("graph.edit", () => ({ ok: true, kept: true, filed: next }));
+    const { item } = await finishFiling(drive.client, DOMAIN, "n-plan", was);
+    expect(drive.edits()[1]).toEqual({ kind: "file_entry", entry_id: "e-plan", named: "Plan.md" });
+    expect(item).toMatchObject({
+      unread: false,
+      filed: { was: FILED.was, targets: ["notes"], made: ["edge-place", "edge-link"], had: [] },
+    });
+    expect(item?.filed?.gave.tags).toEqual(["sea"]);
+  });
+
+  it("finds places by their name, none of them in the inbox or the domain's own", async () => {
+    const node = (id: string) => makeNode({ id, kind: "Collection", title: id });
+    const group = (collection: string | null, path: string[], ...hits: string[]) => ({
+      collection: collection === null ? null : node(collection),
+      path: path.map(node),
+      hits: hits.map((id) => ({ node: node(id), incoming: 0 })),
+    });
+    const client = stubClient(() => ({
+      ok: true,
+      groups: [
+        group(null, [], "root"),
+        group("root", ["root"], "notes", "m-inbox"),
+        group("m-inbox", ["root", "m-inbox"], "new"),
+        group("new", ["root", "m-inbox", "new"], "notes of an upload"),
+      ],
+    }));
+    expect(await findPlaces(client, DOMAIN, "m-inbox", " no ")).toEqual([
+      { nodeId: "notes", title: "notes", within: "root" },
+    ]);
+    expect(await findPlaces(client, DOMAIN, "m-inbox", "  ")).toEqual([]);
   });
 });

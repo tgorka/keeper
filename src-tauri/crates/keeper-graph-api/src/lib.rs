@@ -23,6 +23,7 @@ mod gate;
 mod inputs;
 mod journey_vm;
 mod level_vm;
+pub mod live;
 mod notes_vm;
 mod river_vm;
 pub mod schemas;
@@ -51,11 +52,11 @@ pub use river_vm::{
 pub use search_vm::*;
 pub use ui_vm::{
     GraphCollectionItemVm, GraphCollectionsVm, GraphConnectionVm, GraphDomainVm, GraphDomainsVm,
-    GraphEditResultVm, GraphEditVm, GraphFileVm, GraphIntentVm, GraphNeighbourhoodVm,
-    GraphNodeAnswerVm, GraphNodeRefVm, GraphNodeVm, GraphPendingVm, GraphPropertyVm, GraphSaidVm,
-    GraphStructureEdgeVm, GraphStructureNodeVm, GraphSuggestField, GraphSuggestionsVm,
-    GraphSyncLineVm, GraphTagSuggestionVm, GraphTagVm, GraphTargetVm, GraphValueInput,
-    GraphValueKind,
+    GraphEditResultVm, GraphEditVm, GraphFileVm, GraphFiledVm, GraphIntentVm, GraphNeighbourhoodVm,
+    GraphNodeAnswerVm, GraphNodeRefVm, GraphNodeVm, GraphNoteSaidVm, GraphPendingVm,
+    GraphPropertyVm, GraphSaidVm, GraphStructureEdgeVm, GraphStructureNodeVm, GraphSuggestField,
+    GraphSuggestionsVm, GraphSyncLineVm, GraphTagSuggestionVm, GraphTagVm, GraphTargetVm,
+    GraphValueInput, GraphValueKind,
 };
 pub use wire_vm::{
     WireDecisionVm, WireKindCountVm, WireNameVm, WireOperationVm, WireProposalStatus,
@@ -186,8 +187,10 @@ fn strip(value: &mut serde_json::Value) {
 
 /// Remove what says nothing a caller acts on, at any depth: an integer's
 /// Rust `format` (`uint32`, `uint8`, …) with the `minimum: 0` and `u8`
-/// `maximum: 255` it brings, and `default: null`; and write a `oneOf` of
-/// string constants as the `enum` it is. Every value admitted before is
+/// `maximum: 255` it brings, `default: null`, and the `type` beside a constant
+/// text, which is of that type; and write a `oneOf` of
+/// string constants as the `enum` it is, and the `type` of one whose every
+/// branch is an object once, beside it. Every value admitted before is
 /// admitted after, and no other.
 fn plain(value: &mut serde_json::Value) {
     keywords(value, &mut |object| {
@@ -207,6 +210,12 @@ fn plain(value: &mut serde_json::Value) {
         if object.get("default") == Some(&serde_json::Value::Null) {
             object.remove("default");
         }
+        if object
+            .get("const")
+            .is_some_and(serde_json::Value::is_string)
+        {
+            object.remove("type");
+        }
         let constants: Option<Vec<serde_json::Value>> = object
             .get("oneOf")
             .and_then(serde_json::Value::as_array)
@@ -225,6 +234,16 @@ fn plain(value: &mut serde_json::Value) {
             object.remove("oneOf");
             object.insert("type".to_owned(), serde_json::json!("string"));
             object.insert("enum".to_owned(), serde_json::Value::Array(constants));
+        }
+        let object_too = |branch: &serde_json::Value| branch.get("type") == Some(&"object".into());
+        let untyped = !object.contains_key("type");
+        if let Some(serde_json::Value::Array(branches)) = object.get_mut("oneOf") {
+            if untyped && branches.len() > 1 && branches.iter().all(object_too) {
+                for branch in branches.iter_mut().filter_map(|b| b.as_object_mut()) {
+                    branch.remove("type");
+                }
+                object.insert("type".to_owned(), serde_json::json!("object"));
+            }
         }
     });
 }

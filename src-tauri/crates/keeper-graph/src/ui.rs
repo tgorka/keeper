@@ -30,7 +30,7 @@ use std::future::Future;
 
 use keeper_graph_api::{
     GraphCollectionItemVm, GraphCollectionsVm, GraphConnectionVm, GraphDomainVm, GraphEditResultVm,
-    GraphEditVm, GraphFileVm, GraphIntentVm, GraphNeighbourhoodVm, GraphNodeAnswerVm,
+    GraphEditVm, GraphFileVm, GraphFiledVm, GraphIntentVm, GraphNeighbourhoodVm, GraphNodeAnswerVm,
     GraphNodeRefVm, GraphNodeVm, GraphPendingVm, GraphPropertyVm, GraphRiverPriority,
     GraphStoneMode, GraphStructureEdgeVm, GraphStructureNodeVm, GraphSuggestField,
     GraphSuggestionsVm, GraphSyncLineVm, GraphTagSuggestionVm, GraphTagVm, GraphTargetVm,
@@ -55,10 +55,15 @@ use crate::queue::{Intent, State, Written};
 
 #[path = "entry_edits.rs"]
 pub(crate) mod entry_edits;
-pub(crate) use entry_edits::content_of;
+pub(crate) use entry_edits::{content_of, Item};
 pub use entry_edits::{DocumentFacts, DocumentLink, DocumentReader, DocumentRules, UNCHANGED};
 #[path = "notes.rs"]
 pub(crate) mod notes;
+#[path = "topic_edits.rs"]
+mod topic_edits;
+pub use topic_edits::PLAIN_TAG;
+#[path = "ties.rs"]
+pub mod ties;
 
 /// The most nodes the structure view draws; beyond it the view says so.
 pub const MAX_STRUCTURE_NODES: usize = 300;
@@ -98,6 +103,8 @@ pub const ACCOUNT_CHANGED: &str = "This device's account in this domain changed 
 /// would lock the domain's graph on this device (a credential fence).
 pub const REFUSED_DEVICE: &str = "The server refused this device: the edit was not kept. \
      Edits are kept again once the server accepts this device.";
+/// Said of an edit that undoes a waiting one: nothing is left to send.
+pub const TAKEN_BACK: &str = "Taken back before it was sent.";
 
 /// The unit holding a domain's graph rows: the one `keeper-files` holds for
 /// every domain it opens (a listing's node marks). Holding it again changes
@@ -281,6 +288,8 @@ pub struct Graph<'a> {
     /// ([`admits_mark`](crate::protocol::okf::admits_mark)); without them no
     /// node is marked.
     person: Option<Sender>,
+    /// What the drive holds of the item an edit files or takes back.
+    item: Option<entry_edits::Item>,
 }
 
 /// Why a read could not be made.
@@ -314,7 +323,15 @@ impl<'a> Graph<'a> {
             documents: None,
             freeing: false,
             person: None,
+            item: None,
         }
+    }
+
+    /// With what the drive holds of the item an edit files or takes back.
+    #[must_use]
+    pub(crate) fn with_item(mut self, item: Option<entry_edits::Item>) -> Self {
+        self.item = item;
+        self
     }
 
     /// With the person whose own edit this is, made at keeper's own window: a
@@ -884,6 +901,17 @@ impl Overlay {
             .collect()
     }
 
+    /// The edges an edit waiting to sync takes up again.
+    fn restored_edges(&self) -> BTreeSet<&str> {
+        self.open_changes()
+            .flat_map(Change::ops)
+            .filter_map(|op| match op {
+                ChangeOp::UnarchiveEdge { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn open_changes(&self) -> impl Iterator<Item = &Change> {
         self.pending
             .iter()
@@ -976,6 +1004,16 @@ impl Overlay {
             change.ops().iter().any(
                 |op| matches!(op, ChangeOp::ArchiveNode { id: archived, .. } if archived == id),
             )
+        })
+    }
+
+    /// Whether an edit of node `id` is being sent: what it leaves is not known
+    /// yet, so nothing is planned from it.
+    fn sending(&self, id: &str) -> bool {
+        self.pending.iter().any(|p| {
+            waiting(p.intent.state)
+                && !p.intent.state.never_sent()
+                && p.moves.nodes.contains_key(id)
         })
     }
 
@@ -2241,6 +2279,16 @@ pub struct Planned {
     /// The node it makes with the mark `keeper:written`, if one, and what its
     /// file holds: kept beside the change, or the mark is never sent.
     pub written: Vec<Written>,
+    /// What it changed of an item it files.
+    pub filed: Option<GraphFiledVm>,
+    /// What a person should know of it, though it is kept.
+    pub note: Option<String>,
+    /// Filing could not read all it needed of an item.
+    pub unread: bool,
+    /// The edit undoes the waiting ones it `replaces` and nothing is left of
+    /// them: they are withdrawn, and `change`, the first of them, is not kept
+    /// again.
+    pub takes_back: bool,
 }
 
 /// A waiting edit a planned change holds as well.
@@ -2328,6 +2376,9 @@ pub fn plan(
     }
     let mut created_node = None;
     let mut written = Vec::new();
+    let mut filed = None;
+    let mut note = None;
+    let mut unread = false;
     let (ops, summary) = match edit {
         GraphEditVm::SetTitle { node_id, title } => {
             let now = current(graph, overlay, node_id)?;
@@ -2638,7 +2689,8 @@ pub fn plan(
         GraphEditVm::ArchiveNode { node_id } | GraphEditVm::RestoreNode { node_id } => {
             let archive = matches!(edit, GraphEditVm::ArchiveNode { .. });
             let now = current(graph, overlay, node_id)?;
-            if now.node.pending {
+            // One only a waiting edit creates is taken back with that edit.
+            if now.node.pending && !archive {
                 return Err("This node is not on the server yet: wait for it to sync.".to_owned());
             }
             if now.node.merged_into.is_some() {
@@ -2719,6 +2771,33 @@ pub fn plan(
             (added.ops, added.summary)
         }
         GraphEditVm::HoldEntry { node_id } => entry_edits::hold(graph, overlay, node_id, mint)?,
+        GraphEditVm::FileEntry {
+            entry_id,
+            folder,
+            named,
+        } => {
+            let asked = entry_edits::Filing {
+                entry: entry_id,
+                folder: folder.as_deref(),
+                named: named.as_deref(),
+            };
+            let done = entry_edits::file(graph, overlay, &asked, mint)?;
+            created_node = done.node;
+            filed = Some(done.filed);
+            note = done.note.map(str::to_owned);
+            unread = note.is_some();
+            (done.ops, done.summary)
+        }
+        GraphEditVm::UnfileEntry {
+            entry_id,
+            folder,
+            filed,
+        } => {
+            let (ops, summary, said) =
+                entry_edits::unfile(graph, overlay, (entry_id, folder), filed.as_deref(), mint)?;
+            note = (!said.is_empty()).then(|| said.join(" "));
+            (ops, summary)
+        }
         GraphEditVm::SyncDocument {
             node_id,
             before,
@@ -2795,7 +2874,61 @@ pub fn plan(
             }
             (vec![op], "Change the view".to_owned())
         }
+        GraphEditVm::AddTopic { .. } => {
+            let (made, ops, summary) = topic_edits::add(graph, overlay, edit, mint)?;
+            created_node = Some(made);
+            (ops, summary)
+        }
+        GraphEditVm::MoveTopic { node_id, from, to } => {
+            topic_edits::move_page(graph, overlay, node_id, from, to)?
+        }
     };
+    let made = (created_node, written);
+    let files = matches!(
+        edit,
+        GraphEditVm::FileEntry { .. }
+            | GraphEditVm::UnfileEntry { .. }
+            | GraphEditVm::SetFields { .. }
+    );
+    Ok(Planned {
+        filed,
+        note,
+        unread,
+        ..planned(graph, overlay, ops, summary, made, files)?
+    })
+}
+
+/// The change `tie` is, as [`plan`] says an edit's; [`UNCHANGED`] when the two are
+/// tied already.
+pub fn plan_tie(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    tie: &ties::Tie,
+    mint: &mut dyn FnMut() -> String,
+) -> Result<Planned, String> {
+    if let Some(sentence) = &overlay.unreadable {
+        return Err(sentence.clone());
+    }
+    let (ops, summary, created_node) = ties::plan(graph, overlay, tie, mint)?;
+    // A marked node of a waiting edit it joins is kept beside the queue already.
+    let made = (created_node, Vec::new());
+    planned(graph, overlay, ops, summary, made, false)
+}
+
+/// `ops` as one change over the waiting edits it joins; `summary` words it,
+/// `created_node` is the node it makes, when it makes one, and `written` what the
+/// file of that one holds, when it is marked. Of one that `files` an item, or
+/// takes that back, or sets the fields of a note, what the node says already is
+/// left out once it is joined: an undo of a filing never sent sets back what was
+/// never changed, and so does a title typed back.
+fn planned(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    ops: Vec<ChangeOp>,
+    summary: String,
+    (created_node, written): (Option<String>, Vec<Written>),
+    files: bool,
+) -> Result<Planned, String> {
     let lifecycle = |id: &str| {
         current(graph, overlay, id)
             .ok()
@@ -2825,8 +2958,12 @@ pub fn plan(
             summaries.extend(pending.summary.clone());
         }
         summaries.push(summary);
+        let mut ops = fold(joined, ops)?;
+        if files {
+            ops.retain_mut(|op| !says_nothing_new(graph, op));
+        }
         (
-            fold(joined, ops)?,
+            ops,
             summaries.join("; "),
             under
                 .iter()
@@ -2839,6 +2976,20 @@ pub fn plan(
                 .collect(),
         )
     };
+    if let (true, Some(first)) = (ops.is_empty(), replaces.first()) {
+        return Ok(Planned {
+            change: first.change.clone(),
+            summary,
+            moves: Moves::default(),
+            created_node: None,
+            replaces,
+            written: Vec::new(),
+            filed: None,
+            note: None,
+            unread: false,
+            takes_back: true,
+        });
+    }
     let change = Change::new(ops, None, None, normalise).map_err(refused)?;
     let mut moved = moves(graph, change.ops(), &lifecycle);
     // The new node of a connection is named too; an edge archived or
@@ -2853,7 +3004,43 @@ pub fn plan(
         created_node,
         replaces,
         written,
+        filed: None,
+        note: None,
+        unread: false,
+        takes_back: false,
     })
+}
+
+/// Take out of `op`, an update of a node, what the node holds already, as the
+/// server has it: whether nothing is left of it. Where the server's own row is
+/// not here yet, nobody can say.
+fn says_nothing_new(graph: &Graph<'_>, op: &mut ChangeOp) -> bool {
+    let ChangeOp::UpdateNode {
+        id,
+        expected_revision,
+        set,
+        set_properties,
+        remove_properties,
+    } = op
+    else {
+        return false;
+    };
+    let Ok(Some(node)) = graph.node(id) else {
+        return false;
+    };
+    if node.revision != *expected_revision {
+        return false;
+    }
+    if set.title.as_ref() == Some(&node.title) {
+        set.title = None;
+    }
+    // A description made by a machine is a person's once a person sets it.
+    if set.description.as_ref() == Some(&node.description) && node.description_source_id.is_none() {
+        set.description = None;
+    }
+    set_properties.retain(|key, value| node.properties.get(key) != Some(value));
+    remove_properties.retain(|key| node.properties.contains_key(key));
+    *set == NodeFields::default() && set_properties.is_empty() && remove_properties.is_empty()
 }
 
 /// The `create_node` of folder entry `entry_id`'s `Collection` node `id` in
@@ -2955,9 +3142,10 @@ const NOT_JOINED: &str = "This edit cannot join the edit of this node still wait
 /// `later` joined to `ops` (one change sent instead of two, as if made at
 /// once): an update of a node `ops` creates goes into its creation, one of
 /// a node `ops` updates into that update, a tag or archive `later` undoes
-/// drops both, and every precondition `later` names for what `ops` names
-/// is the one `ops` named (a node created there is named `null`). `Err`:
-/// they cannot be one change, or `later` asks again for what waits.
+/// drops both, archiving a node `ops` creates drops all that `ops` say of it,
+/// and every precondition `later` names for what `ops` names is the one `ops`
+/// named (a node created there is named `null`). `Err`: they cannot be one
+/// change, or `later` asks again for what waits.
 fn fold(mut ops: Vec<ChangeOp>, later: Vec<ChangeOp>) -> Result<Vec<ChangeOp>, String> {
     for op in later {
         let created = |ops: &[ChangeOp], id: &str| {
@@ -3075,6 +3263,24 @@ fn fold(mut ops: Vec<ChangeOp>, later: Vec<ChangeOp>) -> Result<Vec<ChangeOp>, S
                         ChangeOp::UnarchiveNode { .. } if archive => {
                             ops.remove(at);
                         }
+                        ChangeOp::CreateNode { .. } if archive => {
+                            // What waits here inside it would be left nowhere.
+                            let holds = |o: &ChangeOp| {
+                                matches!(o, ChangeOp::CreateEdge { from_id, to_id, edge_type, .. }
+                                    if *from_id == id && edge_type == CONTAINS
+                                        && created(&ops, to_id))
+                            };
+                            if ops.iter().any(holds) {
+                                return Err(NOT_JOINED.to_owned());
+                            }
+                            let tied = ties::tied_stands(&ops);
+                            ops.retain(|op| !says_of(op, &id));
+                            // What was made only to be tied to it is made no more.
+                            let left = ties::tied_stands(&ops);
+                            for alone in tied.difference(&left) {
+                                ops.retain(|op| !says_of(op, alone));
+                            }
+                        }
                         _ => return Err(NOT_JOINED.to_owned()),
                     },
                     None => {
@@ -3179,6 +3385,14 @@ fn fold(mut ops: Vec<ChangeOp>, later: Vec<ChangeOp>) -> Result<Vec<ChangeOp>, S
             }
             ChangeOp::ArchiveEdge { ref id, .. } | ChangeOp::UnarchiveEdge { ref id, .. } => {
                 let archive = matches!(op, ChangeOp::ArchiveEdge { .. });
+                // One that was never made is not made and archived: neither.
+                let making = ops
+                    .iter()
+                    .position(|o| matches!(o, ChangeOp::CreateEdge { id: made, .. } if made == id));
+                if let (true, Some(at)) = (archive, making) {
+                    ops.remove(at);
+                    continue;
+                }
                 let same = ops.iter().position(|o| {
                     matches!(o, ChangeOp::ArchiveEdge { id: e, .. }
                         | ChangeOp::UnarchiveEdge { id: e, .. } if e == id)
@@ -3197,6 +3411,26 @@ fn fold(mut ops: Vec<ChangeOp>, later: Vec<ChangeOp>) -> Result<Vec<ChangeOp>, S
         }
     }
     Ok(ops)
+}
+
+/// Whether `op`, of a change that creates node `id`, creates it or says
+/// something of it.
+fn says_of(op: &ChangeOp, id: &str) -> bool {
+    match op {
+        ChangeOp::CreateNode { id: node, .. }
+        | ChangeOp::AddTag { node_id: node, .. }
+        | ChangeOp::RemoveTag { node_id: node, .. }
+        | ChangeOp::CreateContent {
+            owner_node_id: node,
+            ..
+        }
+        | ChangeOp::UpdateContent {
+            owner_node_id: node,
+            ..
+        } => node == id,
+        ChangeOp::CreateEdge { from_id, to_id, .. } => from_id == id || to_id == id,
+        _ => false,
+    }
 }
 
 fn refused(refusal: Refusal) -> String {
@@ -3288,10 +3522,20 @@ where
             json!({"target": target, "request_id": request_id}),
         )
     };
-    let vm = kept(&enqueue(&planned.change).await, planned);
-    let Some(own) = vm.request_id.clone().filter(|_| vm.kept) else {
-        return vm;
+    let vm = if planned.takes_back {
+        GraphEditResultVm {
+            kept: true,
+            request_id: None,
+            sentence: TAKEN_BACK.to_owned(),
+            created_node: None,
+        }
+    } else {
+        kept(&enqueue(&planned.change).await, planned)
     };
+    let own = vm.request_id.clone().filter(|_| vm.kept);
+    if own.is_none() && !planned.takes_back {
+        return vm;
+    }
     let mut withdrawn: Vec<&Joined> = Vec::new();
     let mut changed = None;
     for joined in &planned.replaces {
@@ -3325,10 +3569,12 @@ where
             return beside();
         }
     }
-    if let Err(error) = discard(&own).await {
-        tracing::warn!(request_id = %own, reason = %error.reason,
-            "graph: the joining edit was taken too; at most one of them is accepted");
-        return beside();
+    if let Some(own) = own {
+        if let Err(error) = discard(&own).await {
+            tracing::warn!(request_id = %own, reason = %error.reason,
+                "graph: the joining edit was taken too; at most one of them is accepted");
+            return beside();
+        }
     }
     not_kept(sentence)
 }

@@ -2,7 +2,7 @@
 
 /**
  * Why a held send whose window has passed is still held (D-53): keeper cannot tell
- * where the reply belongs, and sends nothing to the room on a guess. The person may
- * always undo it.
+ * where the reply belongs, and sends nothing to the room on a guess, or the server
+ * could read it where it must not. The person may always undo it.
  */
-export type HeldStuck = "answeredGone" | "answeredUnread";
+export type HeldStuck = "answeredGone" | "answeredUnread" | "notEncrypted" | "notSure";

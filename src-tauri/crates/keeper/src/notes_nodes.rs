@@ -1264,8 +1264,11 @@ async fn block(map: &dyn Map, vault: &Vault, rel: &str) -> bool {
     };
     let mut done = Ok(());
     for told in before.iter().filter(|told| *told != now) {
+        // Not the very bytes that were there, by the last line end: to the mark
+        // `keeper:written` those would say that keeper's editor wrote these over
+        // them (D-64), and any program may have.
         let said = json!({"kind": "sync_document", "node_id": node,
-            "before": format!("{told}{body}"), "text": text});
+            "before": format!("{told}{body}\n"), "text": text});
         done = edit(map, vault, &said).await;
         if done.is_err() {
             break;

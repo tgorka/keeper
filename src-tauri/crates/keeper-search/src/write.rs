@@ -17,8 +17,8 @@ use sha2::{Digest, Sha256};
 
 use crate::cut::{self, Piece};
 use crate::drive::{signed, unsigned, Change, Drive, Known, Progress};
-use crate::fold::{each_word, folded};
-use crate::kind::{junk, Kind};
+use crate::fold::{each_word, folded, folded_parts};
+use crate::kind::{extension, junk, minified, vendored, Kind};
 use crate::lead::Parts;
 use crate::left::{self, Left};
 use crate::store::{self, row_of, rows_of, Trouble, MOST_PLACES};
@@ -89,6 +89,8 @@ pub enum State {
     NotText = 4,
     /// It took too long, and is tried again when nothing else is to be read.
     Slow = 5,
+    /// It is source code, and there is no room for more ([`room`]).
+    Full = 6,
 }
 
 impl State {
@@ -98,6 +100,7 @@ impl State {
             3 => Self::Missing,
             4 => Self::NotText,
             5 => Self::Slow,
+            6 => Self::Full,
             _ => Self::Due,
         }
     }
@@ -257,13 +260,13 @@ pub struct Places {
 }
 
 /// Compares every row of `halves` with what is held and takes only what
-/// differs, of what `rules` leave in. `before` is of the last pass, if that
-/// came to its end by the same rules.
+/// differs, of what `rules` leave in, and whether they are `known` to be the
+/// drive's. `before` is of the last pass, if that came to its end by the same.
 pub fn pass(
     drive: &Drive,
     db: &mut Connection,
     mut halves: Halves,
-    rules: &SearchDoc,
+    (rules, known): (&SearchDoc, bool),
     before: Option<Places>,
     stopping: Stopping<'_>,
 ) -> Result<(Moved, Places), Trouble> {
@@ -284,6 +287,7 @@ pub fn pass(
     }
     if halves.files {
         moved.add(files(drive, db, rules, &folders, &left, stopping)?);
+        moved.add(room(drive, db, known, stopping)?);
     }
     moved.any |= homes(drive, db, stopping)?;
     // Last: a lead is made of what all of these wrote.
@@ -332,6 +336,9 @@ fn left_of(mark: &str, reach: Reach) -> String {
 
 /// How the mark of what only its name is left of ends.
 const NAME: &str = "!name";
+
+/// Stands in the mark of a file in a folder of somebody else's code.
+const VENDORED: &str = "!vendored";
 
 /// Lists `record` of every live entry of `kind`, a page at a time, in the
 /// order of their ids. A page is one text with `between` between its records:
@@ -566,9 +573,34 @@ pub enum Place {
     Junk(Reach),
     /// `temp`, or under it: not even a node there is indexed.
     Temp,
-    /// A folder's number, 0 at a drive's root, and what is left of what is in
-    /// it.
-    At(i64, Reach),
+    At(At),
+}
+
+/// A folder whose files are indexed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct At {
+    /// Its number, 0 at a drive's root.
+    folder: i64,
+    /// What is left of what is in it.
+    reach: Reach,
+    /// It is a folder of somebody else's code, or in one.
+    vendored: bool,
+}
+
+impl At {
+    const ROOT: Self = Self {
+        folder: 0,
+        reach: Reach::Meaning,
+        vendored: false,
+    };
+
+    /// The mark of a file that is here.
+    fn mark(self, mark: &str) -> String {
+        match self.vendored {
+            true => left_of(&format!("{mark}{VENDORED}"), self.reach),
+            false => left_of(mark, self.reach),
+        }
+    }
 }
 
 impl Place {
@@ -576,7 +608,7 @@ impl Place {
     pub fn reach(self) -> Reach {
         match self {
             Self::Temp => Reach::Nothing,
-            Self::Junk(reach) | Self::At(_, reach) => reach,
+            Self::Junk(reach) | Self::At(At { reach, .. }) => reach,
         }
     }
 }
@@ -617,16 +649,16 @@ fn folders(
         }
     }
     let mut found = Folders::with_capacity(paths.len());
-    let mut changed: Vec<(String, String, Reach)> = Vec::new();
+    let mut changed: Vec<(String, String, At)> = Vec::new();
     for (entry, folder) in paths {
         let place = match folder {
             Folder::Junk(reach) => Place::Junk(reach),
             Folder::Temp => Place::Temp,
-            Folder::At(path, reach) if path.is_empty() => Place::At(0, reach),
-            Folder::At(path, reach) => match held.remove(&entry) {
-                Some((id, held)) if held == path => Place::At(id, reach),
+            Folder::At(path, at) if path.is_empty() => Place::At(at),
+            Folder::At(path, at) => match held.remove(&entry) {
+                Some((folder, held)) if held == path => Place::At(At { folder, ..at }),
                 _ => {
-                    changed.push((entry, path, reach));
+                    changed.push((entry, path, at));
                     continue;
                 }
             },
@@ -637,18 +669,18 @@ fn folders(
     for part in changed.chunks(ROWS) {
         stopping()?;
         batch(drive, db, |tx, _| {
-            for (entry, path, reach) in part {
+            for (entry, path, at) in part {
                 tx.prepare_cached(
                     "INSERT INTO folders (entry, path) VALUES (?1, ?2) \
                      ON CONFLICT (entry) DO UPDATE SET path = excluded.path",
                 )?
                 .execute([entry, path])?;
-                let id: i64 = tx
+                let folder: i64 = tx
                     .prepare_cached("SELECT id FROM folders WHERE entry = ?1")?
                     .query_row([entry], |row| row.get(0))?;
                 tx.prepare_cached("INSERT OR REPLACE INTO places (rowid, path) VALUES (?1, ?2)")?
-                    .execute(params![id, folded(path)])?;
-                found.insert(entry.clone(), Place::At(id, *reach));
+                    .execute(params![folder, folded(path)])?;
+                found.insert(entry.clone(), Place::At(At { folder, ..*at }));
             }
             Ok(())
         })?;
@@ -668,17 +700,17 @@ fn folders(
     Ok(found)
 }
 
-/// A folder by its path from its drive's root ([`PATH`]).
+/// A folder by its path from its drive's root ([`PATH`]). It has no number yet.
 #[derive(Clone)]
 enum Folder {
     Junk(Reach),
     Temp,
-    At(String, Reach),
+    At(String, At),
 }
 
 impl Folder {
     fn root() -> Self {
-        Self::At(String::new(), Reach::Meaning)
+        Self::At(String::new(), At::ROOT)
     }
 
     /// The folder `name` in this one. Its reach is this one's or less: the path
@@ -686,15 +718,19 @@ impl Folder {
     /// any path that is cut.
     fn child(self, name: &str, rules: &SearchDoc) -> Self {
         match self {
-            Self::At(_, above) if junk(name) => Self::Junk(above),
+            Self::At(_, above) if junk(name) => Self::Junk(above.reach),
             Self::At(path, _) if path.is_empty() && is_temp(name) => Self::Temp,
             Self::At(path, above) => {
                 let path = match path.as_str() {
                     "" => name.to_owned(),
                     path => nearest(format!("{path}/{name}")),
                 };
-                let reach = above.min(rules.just(&path));
-                Self::At(path, reach)
+                let at = At {
+                    reach: above.reach.min(rules.just(&path)),
+                    vendored: above.vendored || vendored(name),
+                    ..above
+                };
+                Self::At(path, at)
             }
             out => out,
         }
@@ -756,9 +792,11 @@ fn files(
     left: &Left,
     stopping: Stopping<'_>,
 ) -> Result<Moved, Trouble> {
-    let mut changed: Vec<(String, Reach)> = Vec::new();
+    let mut changed: Vec<(String, At)> = Vec::new();
     let mut gone: Vec<i64> = Vec::new();
     let mut out: Vec<i64> = Vec::new();
+    // The files whose text is wanted no more.
+    let mut let_go: Vec<String> = Vec::new();
     {
         // Both lists are in the order of the entries' ids, so one walk along
         // the two finds every difference and holds neither.
@@ -811,22 +849,26 @@ fn files(
                         gone.push(before.thing);
                     }
                     let held = next(&|entry| entry == id)?;
-                    let (folder, reach) = match place {
-                        Some(Place::At(folder, reach)) => (folder, reach),
+                    let at = match place {
+                        Some(Place::At(at)) => at,
                         Some(Place::Temp) => {
-                            out.extend(held.map(|held| held.thing));
+                            if let Some(held) = held {
+                                out.push(held.thing);
+                                let_go.push(held.entry);
+                            }
                             continue;
                         }
-                        _ => (0, Reach::Meaning),
+                        _ => At::ROOT,
                     };
-                    let reach = reach
+                    let reach = at
+                        .reach
                         .min(rules.size(size.parse().unwrap_or_default()))
                         .min(left.files.get(id).copied().unwrap_or(Reach::Meaning));
-                    let same = held.is_some_and(|held| {
-                        held.mark == left_of(mark, reach) && held.folder == folder
-                    });
+                    let at = At { reach, ..at };
+                    let same = held
+                        .is_some_and(|held| held.mark == at.mark(mark) && held.folder == at.folder);
                     if !same {
-                        changed.push((id.to_owned(), reach));
+                        changed.push((id.to_owned(), at));
                     }
                 }
                 Ok(())
@@ -838,13 +880,11 @@ fn files(
     }
     drop_things(drive, db, &gone, false, stopping)?;
     drop_things(drive, db, &out, true, stopping)?;
+    drive.let_go(&let_go);
     let mut less = false;
     for part in changed.chunks(ROWS) {
         stopping()?;
-        let part: HashMap<&str, Reach> = part
-            .iter()
-            .map(|(id, reach)| (id.as_str(), *reach))
-            .collect();
+        let part: HashMap<&str, At> = part.iter().map(|(id, at)| (id.as_str(), *at)).collect();
         let ids: Vec<&&str> = part.keys().collect();
         let page = rows(
             &drive.source,
@@ -856,20 +896,28 @@ fn files(
             ),
             &[json!(drive.source.database), json!(json!(ids).to_string())],
         )?;
+        let_go.clear();
         batch(drive, db, |tx, changes| {
             for row in &page {
-                let folder = match folders.get(text(row, "parent_id")) {
-                    Some(Place::At(folder, _)) => *folder,
+                let id = text(row, "id");
+                let at = match folders.get(text(row, "parent_id")) {
+                    Some(Place::At(at)) => *at,
                     // Moved since the listing: the next pass sees it.
                     Some(Place::Junk(_) | Place::Temp) => continue,
-                    None => 0,
+                    None => At::ROOT,
                 };
-                if let Some(reach) = part.get(text(row, "id")) {
-                    less |= take_file(tx, row, folder, *reach, changes)?;
+                let Some(At { reach, .. }) = part.get(id).copied() else {
+                    continue;
+                };
+                let taken = take_file(tx, row, At { reach, ..at }, changes)?;
+                if taken != Taken::In {
+                    let_go.push(id.to_owned());
                 }
+                less |= taken == Taken::LeftOut;
             }
             Ok(())
         })?;
+        drive.let_go(&let_go);
     }
     Ok(Moved {
         any: !gone.is_empty() || !out.is_empty() || !changed.is_empty(),
@@ -877,21 +925,32 @@ fn files(
     })
 }
 
-/// Takes in a file's row. Whether words went that the drive leaves out now.
+/// What became of a file's text as its row was taken in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    /// It belongs, or never did.
+    In,
+    /// It did, and is no text to be read any more.
+    Out,
+    /// It did, and the drive leaves it out now.
+    LeftOut,
+}
+
+/// Takes in the row of a file that is `at` a folder, and what is left of it.
 fn take_file(
     tx: &Transaction<'_>,
     row: &Map<String, Value>,
-    folder: i64,
-    reach: Reach,
+    at: At,
     changes: &mut Vec<Change>,
-) -> Result<bool, Trouble> {
+) -> Result<Taken, Trouble> {
+    let At { folder, reach, .. } = at;
     let (entry, name) = (text(row, "id"), text(row, "name"));
     let changed = number(row, "mtime_ms").unwrap_or_else(|| made(text(row, "updated_event_id")));
     let held: Option<(i64, String, i64)> = tx
         .prepare_cached("SELECT id, title, home FROM things WHERE entry = ?1")?
         .query_row([entry], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .optional()?;
-    let mark = left_of(text(row, "mark"), reach);
+    let mark = at.mark(text(row, "mark"));
 
     let thing = match &held {
         Some((thing, ..)) => {
@@ -916,46 +975,59 @@ fn take_file(
             .execute(params![row_of(thing, 0), folded(name)])?;
     }
     let home = held.as_ref().map_or(0, |(.., home)| *home);
-    changes.push(Change::Thing {
-        thing,
-        known: Known::new(folder, home, changed, false, name),
-    });
 
     // Its text: whether it belongs, and whether it is to be read (again).
     let size = number(row, "size").unwrap_or_default();
     let media = row.get("media_type").and_then(Value::as_str);
     let content = Some(text(row, "content_id")).filter(|content| !content.is_empty());
-    let wanted = content.zip(Kind::of(name, media, bytes(size)));
-    let known: Option<(Option<Kind>, String, bool)> = tx
-        .prepare_cached("SELECT media, size, content, meant FROM texts WHERE thing = ?1")?
+    let kind = Kind::of(name, media, bytes(size));
+    // A source file in a folder of somebody else's is found by its name alone.
+    let kind = kind.filter(|kind| *kind != Kind::Code || !at.vendored);
+    let wanted = content.zip(kind).filter(|_| reach >= Reach::Words);
+    let code = wanted.is_some_and(|(_, kind)| kind == Kind::Code);
+    changes.push(Change::Thing {
+        thing,
+        known: Known::new(folder, home, changed, false, name).of_code(code),
+    });
+    let known: Option<(Option<Kind>, String, bool, bool)> = tx
+        .prepare_cached("SELECT media, size, content, meant, code FROM texts WHERE thing = ?1")?
         .query_row([thing], |row| {
             let media: Option<String> = row.get(0)?;
             let kind = Kind::of(was.unwrap_or(name), media.as_deref(), bytes(row.get(1)?));
-            Ok((kind, row.get(2)?, row.get(3)?))
+            Ok((kind, row.get(2)?, row.get(3)?, row.get(4)?))
         })
         .optional()?;
     let meant = reach == Reach::Meaning;
     if !meant && known.is_some() {
         forget_now(tx, thing, false)?;
     }
-    let Some((content, kind)) = wanted.filter(|_| reach >= Reach::Words) else {
-        if known.is_some() {
-            drop_text(tx, thing, changes)?;
-            tx.prepare_cached("DELETE FROM texts WHERE thing = ?1")?
-                .execute([thing])?;
+    let Some((content, kind)) = wanted else {
+        if known.is_none() {
+            return Ok(Taken::In);
         }
-        let less = known.is_some() && reach < Reach::Words;
+        let less = reach < Reach::Words;
         if less {
-            store::set(tx, SWEEP, "1")?;
+            sweep_later(tx, thing)?;
         }
-        return Ok(less);
+        drop_text(tx, thing, changes)?;
+        tx.prepare_cached("DELETE FROM texts WHERE thing = ?1")?
+            .execute([thing])?;
+        return Ok(if less { Taken::LeftOut } else { Taken::Out });
     };
+    // Its words are kept in another place from now on.
+    if known.as_ref().is_some_and(|(.., was)| *was != code) {
+        drop_text(tx, thing, changes)?;
+    }
     // Read another way, what is held of it no longer counts.
-    let alike = known.as_ref().is_some_and(|(was, ..)| *was == Some(kind));
+    let alike = known
+        .as_ref()
+        .is_some_and(|(kind_was, .., was)| *kind_was == Some(kind) && *was == code);
     // The same bytes read the same way are not read again: a file that
-    // moved, or whose name alone changed.
-    let same = alike && known.as_ref().is_some_and(|(_, held, _)| held == content);
-    let was_meant = known.is_none_or(|(.., meant)| meant);
+    // moved, or whose name alone changed. Whether a tool made source code small
+    // is told by its extension too.
+    let alike = alike && (!code || extension(was.unwrap_or(name)) == extension(name));
+    let same = alike && known.as_ref().is_some_and(|(_, held, ..)| held == content);
+    let was_meant = known.is_none_or(|(_, _, meant, _)| meant);
     if was_meant && !meant {
         unsay(tx, thing, false, changes)?;
         tx.prepare_cached("UPDATE texts SET lead = NULL WHERE thing = ?1")?
@@ -967,13 +1039,13 @@ fn take_file(
             .execute([thing])?;
     }
     tx.prepare_cached(
-        "INSERT INTO texts (thing, state, changed, size, media, content, meant) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?9) ON CONFLICT (thing) DO UPDATE SET \
+        "INSERT INTO texts (thing, state, changed, size, media, content, meant, code) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?9, ?10) ON CONFLICT (thing) DO UPDATE SET \
          state = CASE WHEN ?7 THEN state ELSE excluded.state END, \
          slow = CASE WHEN ?7 THEN slow ELSE 0 END, \
          held = CASE WHEN ?8 THEN held END, changed = excluded.changed, \
          size = excluded.size, media = excluded.media, content = excluded.content, \
-         meant = excluded.meant",
+         meant = excluded.meant, code = excluded.code",
     )?
     .execute(params![
         thing,
@@ -984,9 +1056,10 @@ fn take_file(
         content,
         same,
         alike,
-        meant
+        meant,
+        code
     ])?;
-    Ok(false)
+    Ok(Taken::In)
 }
 
 /// A size as the file keeps it.
@@ -1130,8 +1203,8 @@ fn drop_things(
     for part in gone.chunks(ROWS) {
         stopping()?;
         batch(drive, db, |tx, changes| {
-            store::set(tx, SWEEP, "1")?;
             for thing in part {
+                sweep_later(tx, *thing)?;
                 if out {
                     forget_now(tx, *thing, false)?;
                     forget_now(tx, *thing, true)?;
@@ -1153,6 +1226,86 @@ fn drop_things(
         })?;
     }
     Ok(())
+}
+
+/// Gives the drive's source code the room there is ([`crate::room`]): what does
+/// not fit is found by its name and not asked for, and what does now is read.
+/// There is none before the drive's rules are `known`, which may leave it out: a
+/// gigabyte is not fetched for nothing.
+pub fn room(
+    drive: &Drive,
+    db: &mut Connection,
+    known: bool,
+    stopping: Stopping<'_>,
+) -> Result<Moved, Trouble> {
+    let (mut out, mut let_go, mut back) = (Vec::new(), Vec::new(), Vec::new());
+    drive.room.share(drive.at, |left| -> Result<u64, Trouble> {
+        let left = if known { left } else { 0 };
+        let mut texts = db.prepare_cached(
+            "SELECT x.thing, x.size, x.state, t.entry FROM texts x JOIN things t ON t.id = x.thing \
+             WHERE x.code <> 0 AND x.state <> ?1 ORDER BY x.changed DESC, x.thing DESC",
+        )?;
+        let mut rows = texts.query([State::NotText as i64])?;
+        let (mut held, mut full) = (0, false);
+        while let Some(row) = rows.next()? {
+            let (thing, size): (i64, u64) = (row.get(0)?, bytes(row.get(1)?));
+            let state = State::of(row.get(2)?);
+            // Once one does not fit none after it does, however small.
+            full |= held + size > left;
+            if full && state != State::Full {
+                out.push(thing);
+                let_go.push(row.get(3)?);
+            } else if !full {
+                held += size;
+                if state == State::Full {
+                    back.push(thing);
+                }
+            }
+        }
+        Ok(held)
+    })?;
+    if known && !out.is_empty() {
+        tracing::info!(
+            domain = %drive.source.database, files = out.len(),
+            "search: there is no room for so much source code, and these are found by their names"
+        );
+    }
+    drive.let_go(&let_go);
+    for part in out.chunks(ROWS) {
+        stopping()?;
+        batch(drive, db, |tx, changes| {
+            for thing in part {
+                sweep_later(tx, *thing)?;
+                drop_text(tx, *thing, changes)?;
+                tx.prepare_cached(
+                    "UPDATE texts SET state = ?2, held = NULL, lent = 0 WHERE thing = ?1",
+                )?
+                .execute(params![thing, State::Full as i64])?;
+            }
+            Ok(())
+        })?;
+    }
+    for part in back.chunks(ROWS) {
+        stopping()?;
+        batch(drive, db, |tx, _| {
+            tx.execute(
+                "UPDATE texts SET state = ?1 WHERE thing IN (SELECT value FROM json_each(?2))",
+                params![State::Due as i64, json!(part).to_string()],
+            )?;
+            Ok(())
+        })?;
+    }
+    Ok(Moved {
+        any: !out.is_empty() || !back.is_empty(),
+        gone: !out.is_empty(),
+    })
+}
+
+/// The bytes of source code the index holds or asks for.
+pub fn held_code(db: &Connection) -> Result<u64, Trouble> {
+    let sql = "SELECT coalesce(sum(size), 0) FROM texts WHERE code <> 0 AND state NOT IN (?1, ?2)";
+    let asked = [State::NotText as i64, State::Full as i64];
+    Ok(bytes(db.query_row(sql, asked, |row| row.get(0))?))
 }
 
 // ── Texts ─────────────────────────────────────────────────────────────────
@@ -1181,14 +1334,16 @@ pub struct Took {
     pub left: Vec<i64>,
     /// A text that was lent went.
     pub gone: bool,
+    /// Source code came to nothing, and leaves its room to other.
+    pub roomier: bool,
 }
 
-/// Reads one batch of the texts that are due, the most recently changed
-/// first.
+/// Reads one batch of the texts that are due: source code after all others, and
+/// of both the most recently changed first.
 pub fn texts(drive: &Drive, db: &mut Connection, stopping: Stopping<'_>) -> Result<Took, Trouble> {
     let wanted = wanted(
         db,
-        "x.state = ?1 ORDER BY x.changed DESC LIMIT ?2",
+        "x.state = ?1 ORDER BY x.code, x.changed DESC LIMIT ?2",
         [State::Due as i64, TEXTS],
     )?;
     take(drive, db, wanted, stopping)
@@ -1287,8 +1442,8 @@ pub fn unlend(
     for part in things.chunks(ROWS) {
         stopping()?;
         batch(drive, db, |tx, changes| {
-            store::set(tx, SWEEP, "1")?;
             for thing in part {
+                sweep_later(tx, *thing)?;
                 drop_text(tx, *thing, changes)?;
                 tx.prepare_cached(
                     "UPDATE texts SET state = ?2, held = NULL, lent = 0 WHERE thing = ?1",
@@ -1411,6 +1566,7 @@ fn take(
                 }
                 took.missing.push(wanted.thing);
             }
+            Prepared::NotText => took.roomier |= wanted.entry.is_code(),
             _ => {}
         }
         // Still not here: nothing to write, however many they are.
@@ -1493,6 +1649,9 @@ fn prepared(entry: &Entry, answer: Read, go_on: Stopping<'_>) -> Result<Prepared
     let Some(kind) = Kind::of(&entry.name, entry.media_type.as_deref(), entry.size) else {
         return Ok(Prepared::NotText);
     };
+    if kind == Kind::Code && minified(&entry.name, &text) {
+        return Ok(Prepared::NotText);
+    }
     go_on()?;
     // A page's markup is not its text.
     let text = match kind {
@@ -1571,6 +1730,11 @@ fn take_text(
         let part = text.get(piece.start..piece.end).unwrap_or_default();
         tx.prepare_cached("INSERT INTO passages (id, heading, text) VALUES (?1, ?2, ?3)")?
             .execute(params![row, piece.heading, part])?;
+        if kind == Kind::Code {
+            tx.prepare_cached("INSERT INTO code (rowid, text, parts) VALUES (?1, ?2, ?3)")?
+                .execute(params![row, folded(part), folded_parts(part)])?;
+            continue;
+        }
         let heading = folded(&piece.heading);
         tx.prepare_cached("INSERT INTO words (rowid, headings, text) VALUES (?1, ?2, ?3)")?
             .execute(params![row, heading, folded(part)])?;
@@ -1597,13 +1761,16 @@ fn drop_text(tx: &Transaction<'_>, thing: i64, changes: &mut Vec<Change>) -> Res
         .query_map([range.start(), range.end()], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
     if !rows.is_empty() {
-        let mut words = tx.prepare_cached("DELETE FROM words WHERE rowid = ?1")?;
-        let mut headings = tx.prepare_cached("DELETE FROM headings WHERE rowid = ?1")?;
-        for row in rows {
-            words.execute([row])?;
-            headings.execute([row])?;
+        let tables: &[&str] = match is_code(tx, thing)? {
+            true => &["code"],
+            false => &["words", "headings"],
+        };
+        for table in tables {
+            let mut words = tx.prepare_cached(&format!("DELETE FROM {table} WHERE rowid = ?1"))?;
+            for row in &rows {
+                words.execute([row])?;
+            }
         }
-
         tx.prepare_cached("DELETE FROM passages WHERE id BETWEEN ?1 AND ?2")?
             .execute([range.start(), range.end()])?;
     }
@@ -1611,6 +1778,15 @@ fn drop_text(tx: &Transaction<'_>, thing: i64, changes: &mut Vec<Change>) -> Res
     tx.prepare_cached("UPDATE texts SET lead = NULL WHERE thing = ?1 AND lead IS NOT NULL")?
         .execute([thing])?;
     unsay(tx, thing, false, changes)
+}
+
+/// Whether the words of `thing`'s text are with those of source code.
+fn is_code(tx: &Transaction<'_>, thing: i64) -> Result<bool, Trouble> {
+    let code = tx
+        .prepare_cached("SELECT code FROM texts WHERE thing = ?1")?
+        .query_row([thing], |row| row.get(0))
+        .optional()?;
+    Ok(code.unwrap_or_default())
 }
 
 fn nul(bytes: &[u8]) -> bool {
@@ -1879,38 +2055,78 @@ pub fn forget(drive: &Drive, db: &mut Connection) -> Result<bool, Trouble> {
     Ok(true)
 }
 
-/// Set while words of things that went may be left in the word index.
-pub const SWEEP: &str = "sweep";
+/// Set while words of things that went may be left in `words`, and in `code`.
+const SWEEP: &str = "sweep";
+const SWEEP_CODE: &str = "sweep code";
+
+/// Whether something is to be swept.
+pub fn to_sweep(db: &Connection) -> Result<bool, Trouble> {
+    Ok(store::get(db, SWEEP)?.is_some() || store::get(db, SWEEP_CODE)?.is_some())
+}
+
+/// What `thing` says is about to go, its name too, and is swept from the disk.
+fn sweep_later(tx: &Transaction<'_>, thing: i64) -> Result<(), Trouble> {
+    store::set(tx, SWEEP, "1")?;
+    match is_code(tx, thing)? {
+        true => store::set(tx, SWEEP_CODE, "1"),
+        false => Ok(()),
+    }
+}
 
 /// Rewrites the word index without the words of what was deleted, a little
 /// at a time: FTS5 only marks a row as gone, and its words, with their
-/// places, stay on the disk until the piece they are in is merged. `begin`
-/// takes every piece in, later calls go on; `more` keeps it to be done again.
-/// Whether it is done.
-pub fn sweep(db: &Connection, begin: bool, more: bool) -> Result<bool, Trouble> {
-    let began = Instant::now();
-    let merge = |pages: i64| -> Result<bool, Trouble> {
-        let before = db.total_changes();
-        db.prepare_cached("INSERT INTO words (words, rank) VALUES ('merge', ?1)")?
-            .execute([pages])?;
-        // As FTS5 tells it: under two changes, there was nothing to merge.
-        Ok(db.total_changes() - before < 2)
-    };
-    if begin {
-        merge(-SWEPT)?;
-    }
-    while !merge(SWEPT)? {
-        if began.elapsed() >= SWEEP_TIME {
-            return Ok(false);
+/// places, stay on the disk until the piece they are in is merged.
+pub struct Sweep {
+    /// The tables to be done, the last one first, and what says so.
+    left: Vec<(&'static str, &'static str)>,
+    /// Every piece of that one was taken in.
+    begun: bool,
+}
+
+impl Sweep {
+    pub fn new(db: &Connection) -> Result<Self, Trouble> {
+        let mut left = Vec::new();
+        for (table, key) in [("code", SWEEP_CODE), ("words", SWEEP)] {
+            if store::get(db, key)?.is_some() {
+                left.push((table, key));
+            }
         }
+        Ok(Self { left, begun: false })
     }
-    db.execute_batch(
-        "INSERT INTO headings (headings) VALUES ('optimize');
-         INSERT INTO places (places) VALUES ('optimize');",
-    )?;
-    if !more {
-        db.prepare_cached("DELETE FROM meta WHERE key = ?1")?
-            .execute([SWEEP])?;
+
+    /// Goes on with it; `more` keeps it to be done again. Whether it is done.
+    pub fn go_on(&mut self, db: &Connection, more: bool) -> Result<bool, Trouble> {
+        let began = Instant::now();
+        while let Some((table, key)) = self.left.last().copied() {
+            let merge = |pages: i64| -> Result<bool, Trouble> {
+                let sql = format!("INSERT INTO {table} ({table}, rank) VALUES ('merge', ?1)");
+                let before = db.total_changes();
+                db.prepare_cached(&sql)?.execute([pages])?;
+                // As FTS5 tells it: under two changes, there was nothing to merge.
+                Ok(db.total_changes() - before < 2)
+            };
+            if !self.begun {
+                merge(-SWEPT)?;
+                self.begun = true;
+            }
+            while !merge(SWEPT)? {
+                if began.elapsed() >= SWEEP_TIME {
+                    return Ok(false);
+                }
+            }
+            if table == "words" {
+                db.execute_batch(
+                    "INSERT INTO headings (headings) VALUES ('optimize');
+                     INSERT INTO places (places) VALUES ('optimize');",
+                )?;
+            }
+            if !more {
+                db.prepare_cached("DELETE FROM meta WHERE key = ?1")?
+                    .execute([key])?;
+            }
+            self.left.pop();
+            self.begun = false;
+        }
+        Ok(true)
     }
-    Ok(true)
 }

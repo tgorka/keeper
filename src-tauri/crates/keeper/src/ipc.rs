@@ -1529,6 +1529,7 @@ pub(crate) fn to_ipc_error(err: CoreError) -> IpcError {
             SendError::RoomNotFound
             | SendError::NoOpenTimeline
             | SendError::EchoNotFound
+            | SendError::NotSure
             | SendError::Dispatch(_)
             | SendError::Upload(_),
         ) => (IpcErrorCode::SendFailed, true),
@@ -1538,7 +1539,10 @@ pub(crate) fn to_ipc_error(err: CoreError) -> IpcError {
         // Same `SendFailed` code, `false`. The empty-body guard exists so the
         // frontend's catch retains the draft rather than clearing unsent text.
         CoreError::Send(
-            SendError::TargetNotFound | SendError::NotEditable | SendError::EmptyBody,
+            SendError::TargetNotFound
+            | SendError::NotEditable
+            | SendError::EmptyBody
+            | SendError::NotEncrypted,
         ) => (IpcErrorCode::SendFailed, false),
         // Any verification failure (crypto not ready / flow not found / SDK action
         // failure) is retriable: the user can restart verification.
@@ -2691,7 +2695,7 @@ pub async fn load_remote_draft(
 ) -> Result<Option<RemoteDraftVm>, IpcError> {
     state
         .accounts
-        .load_remote_draft(&account_id, &room_id)
+        .load_remote_draft(&state.platform, &account_id, &room_id)
         .await
         .map_err(to_ipc_error)
 }
@@ -2819,7 +2823,9 @@ pub fn search_recordings(
 ) -> Result<RecordingSearchVm, IpcError> {
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
     let roots = followed_recordings_roots(&data_dir, &state.platform);
-    search_recordings_in(&data_dir, &roots, filter)
+    let mut found = search_recordings_in(&data_dir, &roots, filter)?;
+    crate::transcribe_arrivals::mark(&data_dir, &roots, &mut found.rows);
+    Ok(found)
 }
 
 /// Every recordings root keeper follows right now, the effective destination's first:
@@ -3174,6 +3180,11 @@ fn claim_for_removal(
             account_id: None,
             retriable: false,
         });
+    }
+    if crate::transcribe_ipc::arrival_holds(folder) {
+        return Err(crate::transcribe_ipc::refused(
+            "keeper was transcribing this recording by itself and is stopping. Try again in a moment.",
+        ));
     }
     if crate::transcribe_ipc::job_touches(folder) {
         return Err(crate::transcribe_ipc::refused(
@@ -7983,6 +7994,11 @@ pub(crate) fn stop_active_recording(state: &AppState) {
     }
 }
 
+/// Whether a recording session is live. Nothing on disk is asked.
+pub(crate) fn is_recording(state: &AppState) -> bool {
+    live_snapshot(&state.recording_run).is_some_and(|(snapshot, ..)| snapshot.state.is_live())
+}
+
 /// Read (clone) the current recording-session status snapshot (Story 16.6 +
 /// 18.1) — the single authoritative figure the tray's ~1 Hz tick, the quit gate
 /// and the tray's Reveal item render from. No session yet this app lifetime ⇒
@@ -9178,8 +9194,6 @@ fn run_recordings_index_rebuild(handles: &RecordingsIndexHandles, trigger: Recor
 /// and in [`RECONCILE_CLOCK`] for this one; either way tell the webview, as a
 /// forget or the roots that did rebuild may have changed the index.
 fn recordings_index_reconciled(platform: &Arc<dyn Platform>, reconciled: Option<i64>) {
-    use tauri::Emitter;
-
     if let Some(now) = reconciled {
         stamp_recordings_reconcile(platform, now);
     } else {
@@ -9187,6 +9201,13 @@ fn recordings_index_reconciled(platform: &Arc<dyn Platform>, reconciled: Option<
             "archive rebuild: not every recordings root was rebuilt, so the daily reconcile is not counted"
         );
     }
+    tell_recordings_changed();
+}
+
+/// Have the Recordings pane read its list again.
+pub(crate) fn tell_recordings_changed() {
+    use tauri::Emitter;
+
     let Some(app) = RECORDINGS_INDEX_APP.get() else {
         return;
     };

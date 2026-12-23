@@ -22,6 +22,8 @@
 //! - [`left_out`]: what a drive leaves out of the search, with how many files
 //!   each line leaves out, and a change of it written to its domain's
 //!   `config_values` row.
+//! - `live` (feature `module`): what is set for a drive, as the graph's levels
+//!   say it (D-78).
 //! - [`publish`]: a home document a person saved in their own drive, written
 //!   to its domain's `config_values` row, or why it is not.
 //! - [`models`]: the organisation's model set, published as `config_values`
@@ -36,6 +38,8 @@
 //!   existing `sync.db` id read-only before minting a new ULID.
 //! - [`retire`]: the device side of git sync's retirement notice and
 //!   acknowledgement.
+//! - [`transcriber`]: which one of the person's devices transcribes what arrives in a
+//!   drive, said in each device's own record of that drive's roles.
 //!
 //! An implementation (DF/AD-2/3): it depends on the settings contract, the
 //! ports and the path leaf only. What only the shell can see — the device's
@@ -53,6 +57,8 @@ pub mod home;
 pub mod identity;
 pub mod journey_places;
 pub mod left_out;
+#[cfg(feature = "module")]
+pub mod live;
 pub mod models;
 pub mod move_once;
 pub mod moved;
@@ -62,6 +68,7 @@ pub mod restore;
 pub mod retire;
 pub mod seed;
 pub mod stack;
+pub mod transcriber;
 
 pub use records::Settings;
 

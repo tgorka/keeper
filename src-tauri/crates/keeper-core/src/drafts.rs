@@ -4,7 +4,14 @@
 //! `keeper.db`, the single source of truth). This module projects each local
 //! draft to the account as **per-room Matrix account data** under the custom type
 //! `dev.keeper.draft` (synced), plus a best-effort `Room::save_composer_draft`
-//! (Element-family interop) — so unsent text follows the user across devices.
+//! (Element-family interop, on this device) — so unsent text follows the user across
+//! devices.
+//!
+//! **Only from a room known to be unencrypted** (companion E05). Account data is never
+//! end-to-end encrypted: whoever runs the server reads it. In an encrypted room, one
+//! this device does not know enough of, or a group keeper made encrypted whatever its
+//! server says, what is not sent stays here, and what an older keeper put there is
+//! taken back ([`unsent`]). One function writes the event ([`put`]), and it decides.
 //!
 //! Everything here is **best-effort**: every account-data / composer-draft error
 //! is returned to the caller (which swallows and logs it at `debug`/`warn`, never
@@ -20,13 +27,21 @@
 //! Draft bodies are never logged (NFR-9).
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use matrix_sdk::ruma::events::macros::EventContent;
 use matrix_sdk::{ComposerDraft, ComposerDraftType, Room};
 use serde::{Deserialize, Serialize};
 
+use crate::account::sealed::{self, Known};
+use crate::account::unsent;
+use crate::error::CoreError;
 pub use crate::vm::{DraftMirrorBatch, RemoteDraftVm};
+
+/// The type of the event.
+pub(crate) const KIND: &str = "dev.keeper.draft";
 
 /// The content of a `dev.keeper.draft` room-account-data event (Story 7.2): the
 /// synced projection of a keeper-local composer draft.
@@ -58,7 +73,7 @@ pub struct KeeperDraftEventContent {
 /// The writing device's Matrix device id, used to stamp [`KeeperDraftEventContent::origin`]
 /// so the observing handler can drop this device's own echoes. Empty when the
 /// client has no device id (never matches a real id → no self-filtering).
-fn own_device_id(room: &Room) -> String {
+pub(crate) fn own_device_id(room: &Room) -> String {
     room.client()
         .device_id()
         .map(|d| d.as_str().to_owned())
@@ -123,41 +138,25 @@ fn forget_mirrored(account_id: &str, room_id: &str) {
     }
 }
 
-/// Mirror `body` for `room` to the account (Story 7.2): write the synced
-/// `dev.keeper.draft` account-data event `{ body, updated_ts: now }` **and** a
-/// best-effort local `Room::save_composer_draft` (Element interop).
+/// Mirror `body` for `room` to the account (Story 7.2), where that may be: the synced
+/// `dev.keeper.draft` account-data event `{ body, updated_ts: now }`, beside the local
+/// `Room::save_composer_draft`, which stays in this device's store.
+///
+/// Account data is never end-to-end encrypted, so only a room known to be unencrypted
+/// has its text there ([`put`]). In any other the text stays on this computer, and the
+/// server is not told that somebody types; what stands there from before is taken back
+/// by the one that does that ([`unsent`]), and never from here: it may be words that are
+/// nowhere else.
 ///
 /// Deduped by last-mirrored body per key: an identical re-mirror is a no-op (no
 /// homeserver round-trip), so an adopt→save→mirror echo does not storm. The
 /// `updated_ts` is generated here at write time — the caller's timestamp is never
-/// trusted. Both writes are best-effort; an error is returned for the caller to
-/// swallow and log (never the body), and a failed account-data write clears the
-/// dedupe entry so the next attempt retries. The body is never logged here.
-pub async fn mirror_draft(
-    account_id: &str,
-    room: &Room,
-    body: &str,
-) -> Result<(), matrix_sdk::Error> {
+/// trusted. Best-effort: an error is returned for the caller to swallow and log (never
+/// the body, nor what the server says), and a failed account-data write clears the
+/// dedupe entry so the next attempt retries.
+pub async fn mirror_draft(account_id: &str, room: &Room, body: &str) -> Result<(), CoreError> {
     let room_id = room.room_id().as_str();
-    if !should_mirror(account_id, room_id, body) {
-        tracing::debug!(account_id = %account_id, room_id = %room_id, "draft mirror deduped (unchanged body)");
-        return Ok(());
-    }
-    // The synced mechanism: per-room account data other devices observe.
-    let content = KeeperDraftEventContent {
-        body: body.to_owned(),
-        updated_ts: now_ms(),
-        origin: own_device_id(room),
-    };
-    if let Err(e) = room.set_account_data(content).await {
-        // The write did not land: drop the dedupe entry so the next attempt is
-        // not skipped as "unchanged".
-        forget_mirrored(account_id, room_id);
-        return Err(e);
-    }
-    // Additive Element-family interop: local SDK-store composer draft (not itself
-    // synced). Best-effort — a failure here must NOT undo or fail the synced write
-    // above (which already landed), so it is swallowed and logged, never returned.
+    unsent::written(room, body).await;
     let draft = ComposerDraft {
         plain_text: body.to_owned(),
         html_text: None,
@@ -165,11 +164,68 @@ pub async fn mirror_draft(
         attachments: Vec::new(),
     };
     if let Err(e) = room.save_composer_draft(draft, None).await {
-        tracing::warn!(account_id = %account_id, room_id = %room_id, error = %e, "save_composer_draft failed (best-effort interop); synced mirror already written");
-    } else {
-        tracing::debug!(account_id = %account_id, room_id = %room_id, "draft mirrored");
+        tracing::warn!(account_id = %account_id, room_id = %room_id, error = %e, "save_composer_draft failed (best-effort interop)");
     }
-    Ok(())
+    if sealed::known(room).await == Known::Sealed {
+        return Ok(());
+    }
+    if !should_mirror(account_id, room_id, body) {
+        tracing::debug!(account_id = %account_id, room_id = %room_id, "draft mirror deduped (unchanged body)");
+        return Ok(());
+    }
+    let written = put(room, body).await;
+    if !matches!(written, Ok(true)) {
+        // The write did not land: drop the dedupe entry so the next attempt is
+        // not skipped as "unchanged".
+        forget_mirrored(account_id, room_id);
+    }
+    written.map(drop)
+}
+
+/// How long the server may take to write a draft down.
+const WRITTEN_IN: Duration = Duration::from_secs(30);
+
+/// The one place that writes a draft where a server can read it: the per-room account
+/// data other devices observe. Text goes there only for a room that is unencrypted by
+/// what this device knows and by the server's word at this moment, whoever asks: a room
+/// may have been encrypted since anybody here heard of it. An empty one, which takes the
+/// text away, goes for any room. Whether it went.
+pub(crate) async fn put(room: &Room, body: &str) -> Result<bool, CoreError> {
+    if !body.is_empty() && !sealed::is_open(room).await {
+        return Ok(false);
+    }
+    let content = KeeperDraftEventContent {
+        body: body.to_owned(),
+        updated_ts: now_ms(),
+        origin: own_device_id(room),
+    };
+    // The SDK asks a server that is in trouble again and again.
+    let written = tokio::time::timeout(WRITTEN_IN, room.set_account_data(content)).await;
+    let written = written.map_err(|_| CoreError::Internal("no answer in time".to_owned()))?;
+    written.map(|_| true).map_err(|e| said(&e))
+}
+
+/// `error`, without a word of the server's: those may be the person's own.
+pub(crate) fn said(error: &matrix_sdk::Error) -> CoreError {
+    let (kind, status) = crate::account::rooms::kind_of(error);
+    let status = status.map(|status| format!(", {status}"));
+    CoreError::Internal(format!("a draft: {kind}{}", status.unwrap_or_default()))
+}
+
+/// The draft `room`'s account data holds, as this device was told of it last.
+pub(crate) async fn held(
+    room: &Room,
+) -> Result<Option<KeeperDraftEventContent>, matrix_sdk::Error> {
+    let raw = room
+        .account_data_static::<KeeperDraftEventContent>()
+        .await?;
+    // A malformed / partially-written mirror event is treated as none rather than
+    // surfacing an error the caller would swallow anyway.
+    let event = raw.map(|raw| raw.deserialize());
+    if matches!(event, Some(Err(_))) {
+        tracing::debug!(room_id = %room.room_id(), "dev.keeper.draft account data unreadable; treating as no remote draft");
+    }
+    Ok(event.and_then(Result::ok).map(|event| event.content))
 }
 
 /// Clear `room`'s draft mirror (Story 7.2): write the tombstone (`body: ""`)
@@ -181,58 +237,45 @@ pub async fn mirror_draft(
 /// and log; a best-effort-failed clear can transiently re-present a cleared draft
 /// cross-device, which is acceptable because it re-*shows* recoverable text and
 /// never destroys it. The dedupe entry is set to the empty body so a subsequent
-/// identical clear is skipped.
-pub async fn clear_draft_mirror(account_id: &str, room: &Room) -> Result<(), matrix_sdk::Error> {
+/// identical clear is skipped. Of a room whose server must hold none it hears nothing.
+pub async fn clear_draft_mirror(account_id: &str, room: &Room) -> Result<(), CoreError> {
     let room_id = room.room_id().as_str();
-    if !should_mirror(account_id, room_id, "") {
-        tracing::debug!(account_id = %account_id, room_id = %room_id, "draft mirror clear deduped (already tombstoned)");
-        // Still best-effort clear the local composer draft (idempotent). Swallowed:
-        // an interop-write failure must not fail an already-tombstoned clear.
-        if let Err(e) = room.clear_composer_draft(None).await {
-            tracing::warn!(account_id = %account_id, room_id = %room_id, error = %e, "clear_composer_draft failed (best-effort interop)");
-        }
+    // Local and best-effort: an interop-write failure must not fail the clear.
+    if let Err(e) = room.clear_composer_draft(None).await {
+        tracing::warn!(account_id = %account_id, room_id = %room_id, error = %e, "clear_composer_draft failed (best-effort interop)");
+    }
+    if sealed::known(room).await != Known::Open {
         return Ok(());
     }
-    let content = KeeperDraftEventContent {
-        body: String::new(),
-        updated_ts: now_ms(),
-        origin: own_device_id(room),
-    };
-    if let Err(e) = room.set_account_data(content).await {
+    if !should_mirror(account_id, room_id, "") {
+        tracing::debug!(account_id = %account_id, room_id = %room_id, "draft mirror clear deduped (already tombstoned)");
+        return Ok(());
+    }
+    if let Err(e) = put(room, "").await {
         forget_mirrored(account_id, room_id);
         return Err(e);
     }
-    // Best-effort interop clear: swallowed so a failure here does not undo the
-    // synced tombstone (which already landed).
-    if let Err(e) = room.clear_composer_draft(None).await {
-        tracing::warn!(account_id = %account_id, room_id = %room_id, error = %e, "clear_composer_draft failed (best-effort interop); synced tombstone already written");
-    } else {
-        tracing::debug!(account_id = %account_id, room_id = %room_id, "draft mirror tombstoned");
-    }
+    tracing::debug!(account_id = %account_id, room_id = %room_id, "draft mirror tombstoned");
     Ok(())
 }
 
 /// Read `room`'s remote draft from the `dev.keeper.draft` account-data mirror
-/// (Story 7.2), or `None` when there is no draft.
+/// (Story 7.2), or what was taken back from there; `None` when there is neither.
 ///
 /// An empty body (a tombstone) maps to `None` — a cleared draft is "no remote
 /// draft". Returned only to *offer* adoption; the local composer text stays
 /// authoritative (local always wins). The body is never logged.
-pub async fn load_remote_draft(room: &Room) -> Result<Option<RemoteDraftVm>, matrix_sdk::Error> {
-    let raw = room
-        .account_data_static::<KeeperDraftEventContent>()
-        .await?;
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    // A malformed / partially-written mirror event is treated as "no remote draft"
-    // (unreadable → absent) rather than surfacing an error the caller would swallow
-    // anyway; local text stays authoritative (local always wins).
-    let Ok(event) = raw.deserialize() else {
-        tracing::debug!(room_id = %room.room_id(), "dev.keeper.draft account data unreadable; treating as no remote draft");
-        return Ok(None);
-    };
-    Ok(resolve_remote_draft(event.content, &own_device_id(room)))
+pub async fn load_remote_draft(
+    room: &Room,
+    account_id: &str,
+    data_dir: &Path,
+) -> Result<Option<RemoteDraftVm>, CoreError> {
+    let held = held(room).await.map_err(|e| said(&e))?;
+    let remote = held.and_then(|held| resolve_remote_draft(held, &own_device_id(room)));
+    match remote {
+        Some(remote) => Ok(Some(remote)),
+        None => unsent::offered(room, account_id, data_dir).await,
+    }
 }
 
 /// Resolve an observed `dev.keeper.draft` content to an adoptable [`RemoteDraftVm`],
@@ -283,6 +326,10 @@ pub fn draft_mirror_batch(
         updated_ts,
     }
 }
+
+#[cfg(test)]
+#[path = "account/tests/unsent.rs"]
+mod unsent_tests;
 
 #[cfg(test)]
 mod tests {

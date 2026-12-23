@@ -44,6 +44,10 @@ export interface OutboxState {
    * at least one held send.
    */
   rooms: ReadonlyMap<string, readonly HeldSendVm[]>;
+  /** The accounts that send nothing at all for now, as each room's snapshot says of its own. */
+  silent: ReadonlySet<string>;
+  /** Whether `accountId` sends nothing at all for now. */
+  setSilent: (accountId: string, silent: boolean) => void;
   /**
    * Replace `(accountId, roomId)`'s held rows with `rows` (Story 8.3). An empty
    * `rows` clears the room's entry entirely. Fed by the outbox subscription's
@@ -74,6 +78,17 @@ const holders = new Map<string, number>();
 /** The vanilla store instance, created once at module load and shared app-wide. */
 export const outboxStore = createStore<OutboxState>()((set) => ({
   rooms: new Map<string, readonly HeldSendVm[]>(),
+  silent: new Set<string>(),
+  setSilent: (accountId, silent) =>
+    set((state) => {
+      if (state.silent.has(accountId) === silent) {
+        return state;
+      }
+      const next = new Set(state.silent);
+      if (silent) next.add(accountId);
+      else next.delete(accountId);
+      return { silent: next };
+    }),
   applySnapshot: (accountId, roomId, rows) =>
     set((state) => {
       const key = roomKey(accountId, roomId);
@@ -130,7 +145,7 @@ export const outboxStore = createStore<OutboxState>()((set) => ({
     holders.clear();
     waiting.clear();
     signedOut.clear();
-    set({ rooms: new Map<string, readonly HeldSendVm[]>() });
+    set({ rooms: new Map<string, readonly HeldSendVm[]>(), silent: new Set<string>() });
   },
 }));
 

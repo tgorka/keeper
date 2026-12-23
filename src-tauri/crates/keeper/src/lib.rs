@@ -151,6 +151,7 @@ mod media_block_ipc;
 // started a session from, and its tags while it records. Every target, so
 // the command list is identical everywhere.
 mod note_recording_ipc;
+mod transcribe_arrivals;
 mod transcribe_ipc;
 #[cfg(target_os = "macos")]
 mod transcribe_macos;
@@ -1165,6 +1166,8 @@ pub fn run_with(mode: Mode) {
                         // The recordings index's daily reconcile, the same
                         // way: a due-check here, the refresh on its own thread.
                         ipc::recordings_reconcile_tick(&handle);
+                        // What another program recorded, on a Mac that transcribes it.
+                        transcribe_arrivals::tick(&handle);
                         // Voice rides the same clock (Story 63.5, FR-421): the
                         // tray's status line and verb follow Rust's own turn —
                         // `voice_snapshot`, not the webview's mirror — so the
@@ -1533,6 +1536,8 @@ pub fn run_with(mode: Mode) {
                 transcribe_ipc::transcription_models_available,
                 transcribe_ipc::transcription_start,
                 transcribe_ipc::transcription_cancel,
+                transcribe_arrivals::transcription_arrivals,
+                transcribe_arrivals::transcription_arrivals_set,
                 transcribe_ipc::transcription_settings_set,
                 transcribe_ipc::transcript_read,
                 transcribe_ipc::transcript_edit_utterance,

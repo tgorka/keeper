@@ -9,7 +9,7 @@ import type { LeftOutPort } from "@/hooks/use-left-out";
 import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
 import type { DrivePictures } from "./drive-icons";
 import type { LeafViewerProps } from "./leaf-viewer";
-import type { PlacesPort } from "./places/contract";
+import type { Opened, PlacesPort } from "./places/contract";
 
 /**
  * keeper's own window's bridges for drive file/folder organisation (`keeper_files::organise`). A
@@ -20,6 +20,12 @@ export interface JourneyFilesShell {
   rename(domain: string, drive: string, path: string, name: string): Promise<string>;
   deletePlan(domain: string, drive: string, path: string): Promise<DeletePlanVm>;
   delete(domain: string, drive: string, path: string): Promise<void>;
+}
+
+/** What draws a thing its module opens (`node/open/v1`, D-77), over the map. */
+export interface NodeOpenProps {
+  opened: Opened;
+  onClose(): void;
 }
 
 export interface JourneyShell {
@@ -56,4 +62,10 @@ export interface JourneyShell {
   openLink?(link: string): Promise<boolean>;
   /** The leaf viewer component (used by standalone file windows, mobile fallback and tests). */
   LeafViewer: ComponentType<LeafViewerProps>;
+  /**
+   * What opens the things of `module`, whole with that module's own code: asked for by the press that
+   * opens one (`pressed.ts`), so the map's chunk holds none of it. Absent in a node's own window and
+   * on the web, where no feature stands. A node that no module opens is the `LeafViewer`'s.
+   */
+  nodeOpen?(module: string): Promise<ComponentType<NodeOpenProps>>;
 }

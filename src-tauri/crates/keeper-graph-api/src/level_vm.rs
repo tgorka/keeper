@@ -99,6 +99,24 @@ pub struct GraphLevelVm {
     pub next: Option<String>,
 }
 
+/// A text the map shows of a node: its level 0, or a stone's level 1. Where a
+/// level has no text there is none of these.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(export)]
+pub struct GraphNodeTextVm {
+    pub text: String,
+    /// A model wrote it.
+    pub generated: bool,
+    /// What it was made from has changed since. Absent when that is not known
+    /// here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    #[ts(optional)]
+    pub stale: Option<bool>,
+    /// A model wrote it from what people said in a conversation.
+    pub conversation: bool,
+}
+
 // ── The port ──────────────────────────────────────────────────────────────
 
 /// What reading an entry's text came to.

@@ -88,6 +88,20 @@ def schema_type(root, node, depth=0):
     return None
 
 
+def same_constant(base_root, base_node, cur_root, cur_node, depth=0):
+    """Whether both are the one constant: that is of its type, said beside it or not."""
+    base_node = resolve_ref(base_root, base_node, depth)
+    cur_node = resolve_ref(cur_root, cur_node, depth)
+    return (
+        isinstance(base_node, dict)
+        and isinstance(cur_node, dict)
+        and "const" in base_node
+        and "const" in cur_node
+        and canonical(base_node["const"]) == canonical(cur_node["const"])
+        and "type" not in cur_node
+    )
+
+
 def collect_enums(root, node, at="", depth=0, out=None):
     if out is None:
         out = {}
@@ -170,7 +184,8 @@ def check_output_schema(op_id, base_root, base_node, cur_root, cur_node, path, i
             cur_prop = cur_props[prop_name]
             base_t = schema_type(base_root, base_prop, depth + 1)
             cur_t = schema_type(cur_root, cur_prop, depth + 1)
-            if base_t is not None and base_t != cur_t:
+            same = same_constant(base_root, base_prop, cur_root, cur_prop, depth + 1)
+            if base_t is not None and base_t != cur_t and not same:
                 issues.append(f"{op_id}: output property {prop_path} type changed: {base_t} -> {cur_t}")
             check_output_schema(op_id, base_root, base_prop, cur_root, cur_prop, prop_path, issues, depth + 1)
     if isinstance(base_node.get("items"), dict) and isinstance(cur_node, dict) and isinstance(cur_node.get("items"), dict):
@@ -200,7 +215,8 @@ def check_input_schema(op_id, base_root, base_node, cur_root, cur_node, path, is
             cur_prop = cur_props[prop_name]
             base_t = schema_type(base_root, base_prop, depth + 1)
             cur_t = schema_type(cur_root, cur_prop, depth + 1)
-            if base_t is not None and base_t != cur_t:
+            same = same_constant(base_root, base_prop, cur_root, cur_prop, depth + 1)
+            if base_t is not None and base_t != cur_t and not same:
                 issues.append(f"{op_id}: input property {prop_path} type changed: {base_t} -> {cur_t}")
             check_input_schema(op_id, base_root, base_prop, cur_root, cur_prop, prop_path, issues, depth + 1)
     if isinstance(base_node.get("items"), dict) and isinstance(cur_node.get("items"), dict):

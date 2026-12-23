@@ -234,3 +234,99 @@ async fn an_agent_reads_one_collection_at_the_three_levels() {
 
     agent.door.close().await;
 }
+
+const ACTIVITY: u32 = 5;
+const SETTINGS: u32 = 6;
+
+/// [`rows`] with a module `activity` and one `settings`, each with a sentence
+/// somebody stored on it.
+fn live_rows(domain: &str) -> Vec<RowOp> {
+    let mut all = rows(domain);
+    for (n, module) in [(ACTIVITY, "activity"), (SETTINGS, "settings")] {
+        let properties = json!({"keeper:module": module});
+        let node = node_row(domain, n, "Collection", module, properties);
+        all.push(about(node, "A stored sentence.".to_owned()));
+        all.push(contains_row(domain, 910 + n, ROOT, n));
+    }
+    all
+}
+
+/// E02-REQ-14 as an agent meets it: the server comes into reach between two readings
+/// of activity, the texts differ, and nothing was written for either.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_reads_activity_and_settings_as_they_are_now() {
+    let serve = Serve::listed(live_rows);
+    let door = McpDoor::start(serve.path(), Mode::Discover).await;
+    let agent = Agent { serve, door };
+    let place = agent.serve.path().display().to_string();
+
+    let replica = agent.serve.path().join(format!("{LISTED}.sqlite"));
+    let graph = || {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let db = rusqlite::Connection::open_with_flags(&replica, flags).unwrap();
+        let sql = "SELECT (SELECT count(*) FROM kg_events), \
+                   (SELECT group_concat(id || revision) FROM kg_nodes), \
+                   (SELECT count(*) FROM kg_contents)";
+        db.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+    };
+    let read = async |agent: &Agent, node: u32, level: u32| {
+        let pages = agent
+            .pages(json!({"node": node_id(node), "level": level}))
+            .await;
+        let answer = &pages[0];
+        assert_eq!(answer["state"], "current", "{answer}");
+        assert_eq!(answer["generated"], false);
+        let text = answer["text"].as_str().unwrap().to_owned();
+        assert!(!text.contains("stored"), "{text}");
+        assert!(!text.contains(&place), "{text}");
+        text
+    };
+    let before: (i64, String, i64) = graph();
+
+    // Settings first: its three levels, whose the value is among them.
+    let sentence = read(&agent, SETTINGS, 0).await;
+    let says = "What is set for this drive: search, only temp left out; connections, none.";
+    assert_eq!(sentence, says);
+    let overview = read(&agent, SETTINGS, 1).await;
+    assert!(overview.contains("by keeper's own rule"), "{overview}");
+    let whole = read(&agent, SETTINGS, 2).await;
+    assert!(whole.contains("temp: never searched"), "{whole}");
+
+    // No replica's socket is taken yet, so the link is not up.
+    let up = ["sync, in step", "sync, connected", "sync, sending"];
+    let is_up = |said: &str| up.iter().any(|word| said.contains(word));
+    let mut first = Vec::new();
+    for level in 0..3 {
+        first.push(read(&agent, ACTIVITY, level).await);
+    }
+    assert!(!is_up(&first[0]), "{}", first[0]);
+    agent.serve.go_online();
+    let began = std::time::Instant::now();
+    loop {
+        let said = read(&agent, ACTIVITY, 0).await;
+        if is_up(&said) {
+            break;
+        }
+        assert!(began.elapsed().as_secs() < 90, "never up: {said}");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    for (level, first) in (0..3).zip(&first) {
+        let second = read(&agent, ACTIVITY, level).await;
+        assert_ne!(&second, first, "level {level}");
+    }
+
+    // Both stand among the root's members with the same words.
+    let root = agent.pages(json!({"level": 1})).await;
+    let members = root[0]["members"].as_array().unwrap();
+    let text_of = |n: u32| {
+        let mut members = members.iter();
+        let member = members.find(|member| member["id"] == node_id(n)).unwrap();
+        member["text"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(text_of(SETTINGS), says);
+    assert!(is_up(&text_of(ACTIVITY)), "{}", text_of(ACTIVITY));
+
+    assert_eq!(graph(), before, "a reading writes nothing");
+    agent.door.close().await;
+}

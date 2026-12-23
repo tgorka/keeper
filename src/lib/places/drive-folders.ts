@@ -36,6 +36,8 @@ export interface DriveFolder extends DriveHere {
  */
 export interface DriveAsked extends DriveHere {
   write: WriteVerdict;
+  /** It could not be read this time: whether it has such a folder is not known. */
+  unread?: boolean;
 }
 
 /** What one read found, and whether a drive kept it from finding all. */
@@ -83,7 +85,12 @@ async function inEvery(
   }
   return {
     folders,
-    drives: roots.map(({ domain, drive, write }) => ({ domain, drive, write })),
+    drives: roots.map(({ domain, drive, write }, at) => ({
+      domain,
+      drive,
+      write,
+      ...(found[at].status === "rejected" && { unread: true }),
+    })),
     domains: [...new Set(roots.map(({ domain }) => domain))],
     whole: found.every(({ status }) => status === "fulfilled"),
   };

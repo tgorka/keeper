@@ -6,7 +6,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use keeper_graph_api::{EntryText, EntryTexts, GraphLevelState, GraphLevelVm};
+use keeper_graph_api::live::{Live, LivePart, LiveReads, LiveSaid};
+use keeper_graph_api::{
+    EntryText, EntryTexts, GraphLevelState, GraphLevelVm, GraphNodeTextVm, GraphRiverFrameVm,
+    GraphViewNodeVm,
+};
 use keeper_ports::{Replica, RowOp, Source};
 use keeper_replica::SyncularReplica;
 use keeper_runtime::LocalDispatcher;
@@ -17,6 +21,7 @@ use tempfile::{tempdir, TempDir};
 use crate::module::{DomainBinding, GraphConfig, GraphModule};
 use crate::protocol::file_ref;
 use crate::protocol::generated::{GENERATOR, GENERATOR_NAME, SOURCE_NAME, SUMMARY};
+use crate::protocol::okf::SOURCE_KIND;
 use crate::river_tests::{edge, id, open, target, unknown, upsert, DB, SERVER};
 
 const OTHER: &str = "quayside";
@@ -334,7 +339,8 @@ fn world() -> World {
     let dir = tempdir().expect("dir");
     let replica = open(dir.path());
     replica.mutate(harbour()).expect("seeded");
-    let d = dispatcher(&replica, Some(Arc::clone(&shelf) as Arc<dyn EntryTexts>));
+    let texts = Arc::clone(&shelf) as Arc<dyn EntryTexts>;
+    let d = dispatcher(&replica, Some(texts), None);
     World {
         _dir: dir,
         replica,
@@ -346,8 +352,9 @@ fn world() -> World {
 fn dispatcher(
     replica: &Arc<SyncularReplica>,
     texts: Option<Arc<dyn EntryTexts>>,
+    live: Option<Live>,
 ) -> LocalDispatcher {
-    let module = GraphModule::composed(
+    let mut module = GraphModule::composed(
         GraphConfig {
             state: std::env::temp_dir(),
             worker: None,
@@ -371,6 +378,9 @@ fn dispatcher(
         None,
         texts,
     );
+    if let Some(live) = live {
+        module = module.telling(live);
+    }
     let info = keeper_runtime::AppInfo {
         version: "test".into(),
         build: "test".into(),
@@ -705,9 +715,423 @@ async fn a_node_of_another_domain_is_an_unknown_one() {
 #[tokio::test]
 async fn without_a_reader_a_file_is_unreadable() {
     let w = world();
-    let d = dispatcher(&w.replica, None);
+    let d = dispatcher(&w.replica, None, None);
     for (node, state) in [(SHORT, State::Unreadable), (HARBOURS, State::Current)] {
         let input = json!({"node": id(node), "level": 1});
         assert_eq!(ask(&d, input).await.expect("an answer").state, state);
     }
+}
+
+// ── What the map shows of the levels (D-72) ─────────────────────────────
+
+/// A text as the map is given it: whether it is out of date, whether a model
+/// wrote it, and whether from a conversation.
+type Told<'a> = (&'a str, Option<bool>, bool, bool);
+
+fn told(text: &Option<GraphNodeTextVm>) -> Option<Told<'_>> {
+    let said = text.as_ref()?;
+    let whose = (said.generated, said.conversation);
+    Some((&said.text, said.stale, whose.0, whose.1))
+}
+
+impl World {
+    async fn frame(&self, focus: u32) -> GraphRiverFrameVm {
+        let input = json!({"target": target(), "focus": id(focus)});
+        let answer = self.d.call("graph.river", input).await.expect("a frame");
+        let text = answer.to_string();
+        // Another domain's texts, and the summary of a node that is not its.
+        for secret in ["Secret", OTHER] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        serde_json::from_value(answer).expect("a frame's shape")
+    }
+
+    /// The sentence and the overview on `node`'s stone, seen from `focus`.
+    async fn stone(&self, focus: u32, node: u32) -> [Option<GraphNodeTextVm>; 2] {
+        let mut stones = self.frame(focus).await.stones;
+        stones.retain(|stone| stone.node.id == id(node));
+        let stone = stones.pop().expect("a stone");
+        [stone.sentence, stone.overview]
+    }
+
+    async fn viewed(&self, node: u32) -> GraphViewNodeVm {
+        let input = json!({"target": target(), "node": id(node)});
+        let answer = self.d.call("graph.view_node", input).await.expect("a node");
+        serde_json::from_value(answer).expect("a node's shape")
+    }
+}
+
+/// E02-REQ-12: every stone of a frame has its sentence, the current one its
+/// overview too; what has no text has none, and no file is opened for them.
+#[tokio::test]
+async fn a_frame_says_what_each_stone_is_and_what_is_in_the_opened_one() {
+    let w = world();
+    let rest = ("Where ships rest.", Some(false), false, false);
+    let short = ("Harbours, in short.", Some(false), false, false);
+    let know = ("What we know.", Some(false), false, false);
+
+    // On the bank of what holds it: its sentence alone.
+    let [sentence, overview] = w.stone(WIKI, HARBOURS).await;
+    assert_eq!((told(&sentence), told(&overview)), (Some(rest), None));
+    // Opened: its overview too. What holds it still says what it is.
+    let [sentence, overview] = w.stone(HARBOURS, HARBOURS).await;
+    assert_eq!(
+        (told(&sentence), told(&overview)),
+        (Some(rest), Some(short))
+    );
+    let [sentence, overview] = w.stone(HARBOURS, WIKI).await;
+    assert_eq!((told(&sentence), told(&overview)), (Some(know), None));
+
+    // A blank description is none, and an overview nobody wrote is not said.
+    for focus in [WIKI, BOATS] {
+        assert_eq!(w.stone(focus, BOATS).await, [None, None]);
+    }
+    // Its reference names another folder's summary: that is none of its own.
+    assert_eq!(w.stone(BORROWED, BORROWED).await, [None, None]);
+    // One a person asked for, on a folder too deep to be given one.
+    let [_, overview] = w.stone(ASKED, ASKED).await;
+    let asked = ("Asked for by a person.", Some(false), false, false);
+    assert_eq!(told(&overview), Some(asked));
+    assert_eq!(w.shelf.read.lock().expect("read").len(), 0, "none opened");
+}
+
+/// AD-4: a module is told by its members, whose sentences stand on its bank,
+/// whatever is stored on it.
+#[tokio::test]
+async fn an_opened_module_has_its_sentence_and_no_overview() {
+    let w = world();
+    for (module, says) in [(ROOT, Some("All there is.")), (WIKI, Some("What we know."))] {
+        let [sentence, overview] = w.stone(module, module).await;
+        assert_eq!(sentence.map(|said| said.text).as_deref(), says);
+        assert_eq!(overview, None, "{module}");
+    }
+    assert_eq!(w.stone(MARKED, MARKED).await, [None, None]);
+}
+
+/// INV-3: a text a model wrote says so, with how it stands, and with a
+/// conversation it was made from; a person's text next to them says nothing.
+#[tokio::test]
+async fn a_text_a_model_wrote_is_marked_on_the_stone_and_in_the_inspector() {
+    let w = world();
+    let cases = [
+        (file(SHORT), "3", Some(false), false),
+        (file(SHORT), "2", Some(true), false),
+        (file(THEIRS), "3", None, false),
+        (file(SHORT), "3", Some(false), true),
+    ];
+    for (entry, revision, stale, conversation) in cases {
+        let mut made = summed(BOATS, directory(&folder(BOATS)), Some((&entry, revision)));
+        if conversation {
+            made[SOURCE_KIND] = json!("conversation");
+        }
+        w.replica
+            .mutate(vec![
+                node(DB, BOATS, "Collection", Some("What floats."), made),
+                content(
+                    DB,
+                    summary(BOATS),
+                    BOATS,
+                    "Boats, in short.",
+                    Some(GENERATOR),
+                ),
+            ])
+            .expect("written");
+        let [sentence, overview] = w.stone(BOATS, BOATS).await;
+        let floats = ("What floats.", stale, true, conversation);
+        assert_eq!(told(&sentence), Some(floats));
+        let short = ("Boats, in short.", stale, true, conversation);
+        assert_eq!(told(&overview), Some(short));
+        let [sentence, _] = w.stone(WIKI, BOATS).await;
+        assert_eq!(told(&sentence), Some(floats), "from its bank");
+        let viewed = w.viewed(BOATS).await;
+        assert_eq!(told(&viewed.sentence), Some(floats));
+        assert_eq!(viewed.description.as_deref(), Some("What floats."));
+    }
+    // Rewritten by a person: the content moved on, and the mark says nothing.
+    let mut rewritten = content(DB, summary(BOATS), BOATS, "My own words.", Some(GENERATOR));
+    if let RowOp::Upsert { values, .. } = &mut rewritten {
+        values.insert("revision".into(), json!("2"));
+    }
+    w.replica.mutate(vec![rewritten]).expect("rewritten");
+    let [_, overview] = w.stone(BOATS, BOATS).await;
+    let own = ("My own words.", Some(false), false, false);
+    assert_eq!(told(&overview), Some(own));
+    let person = w.viewed(HARBOURS).await.sentence;
+    let rest = ("Where ships rest.", Some(false), false, false);
+    assert_eq!(told(&person), Some(rest));
+    assert_eq!(w.viewed(DEEP).await.sentence, None);
+}
+
+/// INV-3: an archived node's description is shown by the inspector, so it says
+/// there too that a model wrote it.
+#[tokio::test]
+async fn an_archived_nodes_description_keeps_its_mark() {
+    let w = world();
+    let made = summed(PIER, json!({}), Some((&file(SHORT), "3")));
+    let mut pier = node(DB, PIER, "Resource", Some("The pier."), made);
+    if let RowOp::Upsert { values, .. } = &mut pier {
+        values.insert("lifecycle".into(), json!("archived"));
+    }
+    let text = content(DB, summary(PIER), PIER, "More of it.", Some(GENERATOR));
+    w.replica.mutate(vec![pier, text]).expect("archived");
+    let viewed = w.viewed(PIER).await;
+    assert_eq!(viewed.lifecycle, "archived");
+    let says = ("The pier.", Some(false), true, false);
+    assert_eq!(told(&viewed.sentence), Some(says));
+}
+
+/// A text goes out of date by a commit of its file alone, which touches no
+/// graph row: the watch names the nodes whose texts were made from that file,
+/// and an open map reads them again. Any other file is no tick.
+#[tokio::test]
+async fn a_new_revision_of_a_texts_file_is_a_tick_of_its_node() {
+    let w = world();
+    let mut stream = w.d.watch("graph.watch", json!({"target": target()}));
+    let moved = |of: &str| {
+        let mut row = entry(DB, of, &id(4_000), Some(4_100), "text/markdown");
+        if let RowOp::Upsert { values, .. } = &mut row {
+            values.insert("revision".into(), json!("4"));
+        }
+        w.replica.mutate(vec![row]).expect("a new revision");
+    };
+    moved(&file(LONG));
+    moved(&file(SHORT));
+    let tick = std::future::poll_fn(|cx| futures_core::Stream::poll_next(stream.as_mut(), cx));
+    let tick = tokio::time::timeout(std::time::Duration::from_secs(20), tick).await;
+    let event = tick.expect("in time").expect("a tick").expect("ok");
+    // Nothing was made from the first file.
+    assert_eq!(event["changed"], json!([id(PIER), id(LIGHT)]));
+}
+
+// ── Live modules (D-78) ───────────────────────────────────────────────────
+
+const ACTIVITY: u32 = 40;
+const JOBS: u32 = 41;
+const SETTINGS: u32 = 42;
+/// A collection only called so, and a page that says it is the module.
+const CALLED: u32 = 43;
+const PAGE: u32 = 44;
+
+/// A reading of the device's, and how often it was made.
+#[derive(Default)]
+struct Gauge {
+    running: Mutex<Option<usize>>,
+    read: Mutex<usize>,
+}
+
+impl Gauge {
+    fn shows(&self, running: Option<usize>) {
+        *self.running.lock().expect("a reading") = running;
+    }
+}
+
+impl LiveReads for Gauge {
+    fn now(&self, server: &str, domain: &str) -> Result<LiveSaid, String> {
+        assert_eq!((server, domain), (SERVER, DB));
+        *self.read.lock().expect("read") += 1;
+        let running = self.running.lock().expect("a reading");
+        let running = running.ok_or("they are not on this device yet")?;
+        Ok(LiveSaid {
+            brief: format!("{running} running"),
+            sentence: format!("{running} jobs are running."),
+            lines: (0..running).map(|n| format!("job {n}")).collect(),
+        })
+    }
+}
+
+/// `harbour` with a module `activity`, `jobs` in it and `settings`, each with
+/// texts somebody stored on it, and what the jobs read.
+fn live_world() -> (World, Arc<Gauge>) {
+    let w = world();
+    let module = |id: &str| json!({"keeper:module": id});
+    let stored = |n, id| {
+        let about = Some("A stored sentence.");
+        [
+            node(DB, n, "Collection", about, summed(n, module(id), None)),
+            content(DB, summary(n), n, "A stored overview.", None),
+        ]
+    };
+    let mut rows = Vec::new();
+    rows.extend(stored(ACTIVITY, "activity"));
+    rows.extend(stored(JOBS, "jobs"));
+    rows.extend(stored(SETTINGS, "settings"));
+    rows.push(content(DB, 8_040, ACTIVITY, "Look here on Mondays.", None));
+    let mut called = node(DB, CALLED, "Collection", Some("My sport."), json!({}));
+    if let RowOp::Upsert { values, .. } = &mut called {
+        values.insert("title".into(), json!("activity"));
+    }
+    rows.push(called);
+    rows.push(node(
+        DB,
+        PAGE,
+        "Concept",
+        Some("A page."),
+        module("activity"),
+    ));
+    for (n, (from, to)) in (300_000..).zip([
+        (DRIVE, ACTIVITY),
+        (ACTIVITY, JOBS),
+        (DRIVE, SETTINGS),
+        (DRIVE, CALLED),
+        (DRIVE, PAGE),
+    ]) {
+        rows.push(edge(n, "contains", from, to, json!({})));
+    }
+    w.replica.mutate(rows).expect("seeded");
+    let gauge = Arc::new(Gauge::default());
+    let jobs = LivePart {
+        module: "jobs",
+        title: "Jobs",
+        reads: Arc::clone(&gauge) as Arc<dyn LiveReads>,
+    };
+    let live = Live {
+        activity: vec![jobs],
+        settings: Vec::new(),
+    };
+    let texts = Arc::clone(&w.shelf) as Arc<dyn EntryTexts>;
+    let d = dispatcher(&w.replica, Some(texts), Some(live));
+    (World { d, ..w }, gauge)
+}
+
+/// E02-REQ-14, and the story's `verify`: a reading that changed is another text,
+/// and neither reading wrote anything.
+#[tokio::test]
+async fn activity_read_twice_with_a_changed_reading_is_two_texts_and_no_event() {
+    let (w, gauge) = live_world();
+    let events = || {
+        let sql = "SELECT (SELECT count(*) FROM kg_events) AS events, \
+                   (SELECT group_concat(id || revision) FROM kg_nodes) AS nodes, \
+                   (SELECT group_concat(id || revision) FROM kg_contents) AS contents";
+        w.replica.query(sql, &[]).expect("counted")
+    };
+    let (before, state) = (events(), w.replica.state());
+    for level in [0, 1, 2] {
+        gauge.shows(Some(1));
+        let first = w.at(ACTIVITY, level).await;
+        gauge.shows(Some(2));
+        let second = w.at(ACTIVITY, level).await;
+        for (answer, says) in [(&first, "1 "), (&second, "2 ")] {
+            assert_eq!(answer.state, State::Current);
+            assert!(!answer.generated, "a rule made it, no model");
+            assert_eq!(answer.note, None);
+            let text = answer.text.as_deref().expect("a text");
+            assert!(text.contains(says), "{text}");
+            assert!(!text.contains("stored"), "nothing stored is read: {text}");
+        }
+        assert_ne!(first.text, second.text, "level {level}");
+    }
+    assert_eq!(events(), before);
+    let after = w.replica.state();
+    assert_eq!((after.rows, after.outbox), (state.rows, state.outbox));
+}
+
+#[tokio::test]
+async fn each_level_of_activity_holds_more_than_the_one_before() {
+    let (w, gauge) = live_world();
+    gauge.shows(Some(2));
+    let text = |answer: GraphLevelVm| answer.text.expect("a text");
+    assert_eq!(
+        text(w.at(ACTIVITY, 0).await),
+        "What keeper does here now: jobs, 2 running."
+    );
+    assert_eq!(text(w.at(ACTIVITY, 1).await), "Jobs: 2 jobs are running.");
+    // What a person wrote on it comes after, and is not lost.
+    assert_eq!(
+        text(w.at(ACTIVITY, 2).await),
+        "Jobs: 2 jobs are running.\n- job 0\n- job 1\n\nLook here on Mondays."
+    );
+    // The part, on the node that is its own.
+    assert_eq!(text(w.at(JOBS, 0).await), "2 jobs are running.");
+    assert_eq!(
+        text(w.at(JOBS, 1).await),
+        "2 jobs are running.\n- job 0\n- job 1"
+    );
+}
+
+#[tokio::test]
+async fn a_members_sentence_is_the_live_one_too() {
+    let (w, gauge) = live_world();
+    gauge.shows(Some(3));
+    let drive = w.at(DRIVE, 1).await;
+    let member = |n: u32| {
+        let mut members = drive.members.iter();
+        let member = members.find(|member| member.id == id(n)).expect("a member");
+        (member.state, member.text.as_deref(), member.generated)
+    };
+    let says = Some("What keeper does here now: jobs, 3 running.");
+    assert_eq!(member(ACTIVITY), (State::Current, says, false));
+    assert_eq!(member(SETTINGS), (State::Unreadable, None, false));
+    // The module decides, not a name; and only a collection is one.
+    assert_eq!(member(CALLED), (State::Current, Some("My sport."), false));
+    assert_eq!(member(PAGE), (State::Current, Some("A page."), false));
+    let reads = *gauge.read.lock().expect("read");
+    assert_eq!(reads, 1, "read once for the page");
+}
+
+#[tokio::test]
+async fn what_cannot_be_read_is_said_and_never_filled_with_a_stored_text() {
+    let (w, _) = live_world();
+    for (n, why) in [
+        (ACTIVITY, "they are not on this device yet"),
+        (JOBS, "they are not on this device yet"),
+        // No part of the settings is here at all.
+        (SETTINGS, "nothing in this program reads it"),
+    ] {
+        for level in [0, 1, 2] {
+            let answer = w.at(n, level).await;
+            let mut note = format!("What it says now could not be read here: {why}.");
+            // What a person wrote on it is there all the same.
+            let notes = (n == ACTIVITY && level == 2).then_some("Look here on Mondays.");
+            if notes.is_some() {
+                note.push_str(" The text is what a person wrote on it.");
+            }
+            assert_eq!(shown(&answer), (State::Unreadable, notes, false));
+            assert_eq!(answer.note, Some(note));
+        }
+    }
+    // A program that hands the module nothing says the same of both.
+    let d = dispatcher(&w.replica, None, None);
+    for n in [ACTIVITY, SETTINGS] {
+        let answer = ask(&d, json!({"node": id(n), "level": 0})).await;
+        assert_eq!(answer.expect("an answer").state, State::Unreadable);
+    }
+    // There a part's own node is an ordinary one: nobody says it is live.
+    let jobs = ask(&d, json!({"node": id(JOBS), "level": 0})).await;
+    assert_eq!(
+        jobs.expect("an answer").text.as_deref(),
+        Some("A stored sentence.")
+    );
+}
+
+/// The next page is another reading: a text that has become shorter is no wrong
+/// cursor, and the members follow.
+#[tokio::test]
+async fn a_text_that_became_shorter_between_two_pages_ends_there() {
+    let (w, gauge) = live_world();
+    gauge.shows(Some(40));
+    let page = json!({"node": id(ACTIVITY), "level": 2, "chars": 200});
+    let first = ask(&w.d, page.clone()).await.expect("a page");
+    assert_eq!(first.next.as_deref(), Some("text:200"));
+    gauge.shows(Some(0));
+    let mut next = page;
+    next["after"] = json!("text:200");
+    let second = ask(&w.d, next).await.expect("no wrong cursor");
+    assert_eq!((second.state, second.text), (State::Current, None));
+    let note = "What it says has changed since the page before.";
+    assert_eq!(second.note.as_deref(), Some(note));
+    assert_eq!(second.members.len(), 1, "jobs");
+}
+
+/// The map's frame stands while it is open, so no reading is in it (D-78).
+#[tokio::test]
+async fn a_frame_of_the_map_makes_no_reading() {
+    let (w, gauge) = live_world();
+    gauge.shows(Some(1));
+    let [sentence, _] = w.stone(DRIVE, ACTIVITY).await;
+    assert_eq!(
+        sentence.map(|said| said.text).as_deref(),
+        Some("A stored sentence.")
+    );
+    assert_eq!(w.stone(ACTIVITY, ACTIVITY).await[1], None);
+    assert_eq!(*gauge.read.lock().expect("read"), 0);
 }

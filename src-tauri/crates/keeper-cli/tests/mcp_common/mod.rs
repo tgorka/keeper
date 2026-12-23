@@ -422,6 +422,12 @@ impl Serve {
         self.state.path()
     }
 
+    /// The server takes the replicas' sockets from now on, so a link comes up.
+    pub fn go_online(&self) {
+        let standin = self.standin.as_ref().expect("a stand-in server");
+        standin.take_sockets();
+    }
+
     /// The server is not reached any more: what this device holds answers.
     pub fn go_offline(&mut self) {
         self.standin = None;
@@ -556,7 +562,7 @@ impl AppStart {
         let child = std::process::Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
             .args(["--json", "debug", "app-start", "--data"])
             .arg(data.path())
-            .args(["--database", "a", "--for-ms", "60000"])
+            .args(["--database", "a", "--for-ms", "300000"])
             .env_remove("KEEPER_WIRE_DEBUG_ON")
             .stdout(Stdio::null())
             .stderr(Stdio::null())

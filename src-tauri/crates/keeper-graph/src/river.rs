@@ -27,6 +27,10 @@
 //! **A row says the module it lies in** (D-63, [`Reader::modules`]): the
 //! nearest collection above it, by `contains`, that has a `keeper:module`.
 //!
+//! **A stone says what it is** (D-72): its level 0, and the current stone its
+//! level 1, each with whose text it is, as [`crate::level`] reads them. A stone
+//! without a text has none, and no other level stands in for it.
+//!
 //! **A stone's view** (RJ/AD-5) is its `okf:extra.keeper.view`: `mode`
 //! (`title`, `names`, `records`), `rows` (clamped to 1..=`graphRiverMaxRows`)
 //! and `sort` (`order`, `title`, `date` or a property key); each field absent
@@ -52,6 +56,7 @@ use keeper_ports::Source;
 use serde_json::{json, Map, Value};
 use tracing::field::Empty;
 
+use crate::level;
 use crate::protocol::file_ref::{self, PROFILE_VERSION};
 use crate::protocol::locator;
 use crate::protocol::okf::{
@@ -436,7 +441,7 @@ fn lock(key: &str) -> GraphLock {
 
 /// The tag a collection's `keeper:tag` defines: `value` as every tag is read,
 /// of at most [`MAX_TAG_LEVELS`] levels. `None`: an ordinary collection.
-fn defined_tag(value: &str) -> Option<String> {
+pub(crate) fn defined_tag(value: &str) -> Option<String> {
     normalise(value).filter(|tag| tag.split('/').count() <= MAX_TAG_LEVELS)
 }
 
@@ -1613,6 +1618,7 @@ fn compute(
     let counts = reader.counts(&owners, threshold)?;
     let incoming = reader.links_in(&row_ids)?;
     let modules = reader.modules(&row_ids)?;
+    let texts = level::on_stones(reader, &stone_ids, Some(at.focus.id()))?;
     let out_of = reader.links_out_of(&shown)?;
     let mut hidden_edges_of: HashMap<&str, u32> = HashMap::new();
     for (node, n) in &out_of {
@@ -1643,6 +1649,11 @@ fn compute(
                 role: p.role,
                 bank: p.bank.clone(),
                 tagged: p.bank.as_ref().is_some_and(|bank| !held(bank)),
+                sentence: texts.sentences.get(p.item.id()).cloned(),
+                overview: match p.role {
+                    GraphRiverRole::Current => texts.overview.clone(),
+                    _ => None,
+                },
                 view: p.view.clone(),
                 collections: c.collections,
                 entries: c.entries,
@@ -1847,6 +1858,11 @@ pub fn view_node(
         .map(|p| (p.key.clone(), p.value.clone()))
         .collect();
     let parent_lock = ui::parent_locked(&keys).then(|| ui::PARENT_LOCK.to_owned());
+    // A commit may have landed since the description was read.
+    let sentence = level::on_stones(&reader, std::slice::from_ref(&node.id), None)?
+        .sentences
+        .remove(&node.id)
+        .filter(|said| node.description.as_ref() == Some(&said.text));
     Ok(GraphViewNodeVm {
         ok: true,
         domain: source.database.clone(),
@@ -1864,10 +1880,17 @@ pub fn view_node(
             date,
         },
         description: node.description.clone(),
+        sentence,
         lifecycle: node.lifecycle.clone(),
         node_revision: node.revision.clone(),
         parent,
         tags: node.tags.iter().map(|t| t.text.clone()).collect(),
+        tags_removing: node
+            .tags
+            .iter()
+            .filter(|t| t.pending.as_deref() == Some("removing"))
+            .map(|t| t.text.clone())
+            .collect(),
         properties,
         locator,
         incoming,

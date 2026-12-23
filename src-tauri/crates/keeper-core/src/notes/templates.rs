@@ -750,38 +750,75 @@ pub fn render_journal_note(
     id: &str,
     now: &str,
 ) -> JournalNote {
+    journal_note(template, title, id, now, None)
+}
+
+/// The frontmatter key of the day a page is of.
+const DATE_KEY: &str = "date";
+
+/// The tag of the page of a day (D-69).
+pub const DAY_TAG: &str = "journal/daily";
+
+/// The journal page of `day` (`2026-12-23`), whichever day that is (D-69):
+/// [`render_journal_note`], but the template's dates are that day's, and the page
+/// says of itself what it is, by [`DAY_TAG`] and its `date`. The calendar and the
+/// drive's graph know it by these two, wherever it lies.
+pub fn render_day_note(
+    template: Option<(&str, &str)>,
+    day: &str,
+    id: &str,
+    now: &str,
+) -> JournalNote {
+    journal_note(template, day, id, now, Some(day))
+}
+
+fn journal_note(
+    template: Option<(&str, &str)>,
+    title: &str,
+    id: &str,
+    now: &str,
+    day: Option<&str>,
+) -> JournalNote {
+    // The clock of now on the day the page is of.
+    let of_day = day.map(|day| format!("{day}{}", now.get(day.len()..).unwrap_or_default()));
     let applied = template.map(|(rel, source)| {
-        let expanded = expand(
+        let mut expanded = expand(
             source,
             &TemplateCtx {
                 title: title.to_owned(),
                 id: id.to_owned(),
-                now_local: now.to_owned(),
+                now_local: of_day.clone().unwrap_or_else(|| now.to_owned()),
             },
         );
+        if day.is_some() {
+            expanded.properties.retain(|(key, _)| key != DATE_KEY);
+        }
         (rel, expanded)
     });
+    let mut tags = applied
+        .as_ref()
+        .map_or_else(Vec::new, |(_, expanded)| expanded.tags.clone());
+    if day.is_some() && !tags.iter().any(|tag| tag == DAY_TAG) {
+        tags.push(DAY_TAG.to_owned());
+    }
     let mut pairs = vec![
         ("id".to_owned(), FieldValue::Str(id.to_owned())),
         ("created".to_owned(), FieldValue::Str(now.to_owned())),
         ("updated".to_owned(), FieldValue::Str(now.to_owned())),
     ];
+    if let Some(day) = day {
+        pairs.push((DATE_KEY.to_owned(), FieldValue::Str(day.to_owned())));
+    }
     // The journal template's tags and properties reach the entry too. Without
     // this the one note keeper creates on a schedule would be the one note a
     // template could not shape.
+    if !tags.is_empty() {
+        pairs.push((
+            "tags".to_owned(),
+            FieldValue::List(tags.into_iter().map(FieldValue::Str).collect()),
+        ));
+    }
     if let Some((_, expanded)) = &applied {
-        if !expanded.tags.is_empty() {
-            pairs.push((
-                "tags".to_owned(),
-                FieldValue::List(
-                    expanded
-                        .tags
-                        .iter()
-                        .map(|tag| FieldValue::Str(tag.clone()))
-                        .collect(),
-                ),
-            ));
-        }
         pairs.extend(expanded.properties.iter().cloned());
     }
     let provenance = applied.as_ref().map_or_else(Vec::new, |(rel, expanded)| {
@@ -2240,6 +2277,41 @@ space that offered it (Inbox is `is:untagged`) may be the one space the note can
         };
         assert_eq!(journal_template(&spy), None);
         assert_eq!(asked.into_inner(), vec![JOURNAL_REL.to_owned()]);
+    }
+
+    /// D-69: the page of another day has that day's dates, and says by its tag and its
+    /// date which it is, once, whatever the template says of either.
+    #[test]
+    fn the_page_of_another_day_is_dated_and_tagged() {
+        let now = "2026-12-23T10:00:00+01:00";
+        let shipped = template_by_key(JOURNAL_TEMPLATE_KEY).expect("a journal template ships");
+        let plain = render_template_note(shipped, "01TPL", now);
+        let own = "---\nid: 01OWN\ntags: [template, journal/daily, log]\ndate: a day\n\
+                   mood: calm\n---\n\n# {dd}.{mm} at {HH}:{MM}\n";
+        for (template, tags, heading) in [
+            (None, vec!["journal/daily"], "# 2026-12-20"),
+            (
+                Some((JOURNAL_REL, plain.as_str())),
+                vec!["journal/daily"],
+                "# 2026-12-20",
+            ),
+            (
+                Some(("templates/mine.md", own)),
+                vec!["journal/daily", "log"],
+                "# 20.12 at 10:00",
+            ),
+        ] {
+            let note = render_day_note(template, "2026-12-20", "01ENTRY", now);
+            let (front, body) = Frontmatter::parse(&note.text);
+            assert_eq!(front.as_list("tags").unwrap_or_default(), tags);
+            assert_eq!(front.as_string("date"), Some("2026-12-20"));
+            assert_eq!(note.text.matches("date:").count(), 1, "{}", note.text);
+            assert_eq!(front.as_string("created"), Some(now));
+            assert!(note.text[body..].contains(heading), "{}", note.text);
+        }
+        let today = render_journal_note(None, "2026-12-23", "01ENTRY", now);
+        let (front, _) = Frontmatter::parse(&today.text);
+        assert!(front.as_string("date").is_none() && front.as_list("tags").is_none());
     }
 
     /// **The acceptance, asserted on the body.**

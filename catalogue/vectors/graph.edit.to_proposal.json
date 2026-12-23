@@ -126,6 +126,84 @@
       }
     },
     {
+      "id": "add-topic",
+      "input": {
+        "edit": {
+          "kind": "add_topic",
+          "parent": "01JF0000000000000000000002",
+          "title": "Languages",
+          "tag": "study/languages",
+          "priority": 20,
+          "description": "What people speak."
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "expect": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "edit": {
+          "kind": "add_topic",
+          "parent": "01JF0000000000000000000002",
+          "title": "Languages",
+          "tag": "study/languages",
+          "priority": 20,
+          "description": "What people speak."
+        }
+      }
+    },
+    {
+      "id": "move-topic",
+      "input": {
+        "edit": {
+          "kind": "move_topic",
+          "node_id": "01JF0000000000000000000001",
+          "from": "study",
+          "to": "work"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "expect": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "edit": {
+          "kind": "move_topic",
+          "node_id": "01JF0000000000000000000001",
+          "from": "study",
+          "to": "work"
+        }
+      }
+    },
+    {
+      "id": "an-unknown-topic-member-refused",
+      "input": {
+        "edit": {
+          "kind": "add_topic",
+          "parent": "01JF0000000000000000000002",
+          "title": "Languages",
+          "tag": "study/languages",
+          "priority": 20,
+          "colour": "jade"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "expect": {
+        "invalid_argument": "/edit"
+      }
+    },
+    {
       "id": "a-member-beside-the-edit-refused",
       "input": {
         "edit": {

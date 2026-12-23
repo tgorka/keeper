@@ -12,7 +12,7 @@
 // See the License for that specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use ruma::{OwnedRoomId, RoomId};
 
@@ -29,8 +29,8 @@ impl SpaceGraphNode {
     }
 }
 
-/// A graph structure representing a space hierarchy. Contains functionality
-/// for mapping parent-child relationships between rooms, removing cycles and
+/// A graph structure representing a space hierarchy. Contains functionality for
+/// mapping parent-child relationships between rooms, removing cycles and
 /// retrieving top-level parents/roots.
 #[derive(Debug)]
 pub(super) struct SpaceGraph {
@@ -85,6 +85,23 @@ impl SpaceGraph {
         self.nodes.contains_key(node_id)
     }
 
+    /// Returns all the ancestors of the given node, closest first: its
+    /// parents, then their parents, and so on.
+    pub(super) fn ancestors_of(&self, node_id: &RoomId) -> Vec<OwnedRoomId> {
+        let mut queue = VecDeque::from([node_id.to_owned()]);
+        let mut visited = HashSet::from([node_id.to_owned()]);
+        let mut ancestors = Vec::new();
+        while let Some(current) = queue.pop_front() {
+            for parent in self.parents_of(&current) {
+                if visited.insert(parent.to_owned()) {
+                    ancestors.push(parent.to_owned());
+                    queue.push_back(parent.to_owned());
+                }
+            }
+        }
+        ancestors
+    }
+
     /// Adds a directed edge from `parent_id` to `child_id`, creating nodes if
     /// they do not already exist in the graph.
     pub(super) fn add_edge(&mut self, parent_id: OwnedRoomId, child_id: OwnedRoomId) {
@@ -99,8 +116,8 @@ impl SpaceGraph {
 
     /// Returns the subtree of the given node in a bottom-up order.
     ///
-    /// Does a BFS starting from the given node tracking the visited nodes
-    /// and returning them in the reverse order.
+    /// Does a BFS starting from the given node tracking the visited nodes and
+    /// returning them in the reverse order.
     pub(super) fn flattened_bottom_up_subtree(&self, node_id: &RoomId) -> Vec<OwnedRoomId> {
         if !self.has_node(node_id) {
             return Vec::new();

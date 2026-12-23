@@ -13,7 +13,9 @@
 //! replica's rows it reads them again and names every node whose
 //! fingerprint, or an edge's, content's or tag's on it, changed — sorted,
 //! at most [`MAX_CHANGED`], `more` past that. A commit touching no graph row
-//! changes no fingerprint and emits nothing. Decision (journey story 1.2):
+//! changes no fingerprint and emits nothing, but for one: a new revision of the
+//! file a generated text was made from names that text's node, which is out of
+//! date from then on (D-72). Decision (journey story 1.2):
 //! fingerprints, not the graph's event rows, since a device may prune
 //! `kg_events`.
 //!
@@ -38,7 +40,7 @@ use keeper_runtime_api::{BoxStream, ErrorCode, OpError, Reply};
 use serde_json::{json, Map, Value};
 use tokio::sync::watch;
 
-use crate::protocol::generated::revision_text;
+use crate::protocol::generated::{revision_text, SOURCE_NAME};
 
 /// The most node ids one tick names.
 pub const MAX_CHANGED: usize = 1000;
@@ -92,21 +94,41 @@ fn signatures() -> [String; 4] {
     ]
 }
 
+/// `columns` of every node `n` whose text was made from the file `f`. The
+/// properties are parsed only where they name that at all, and `CROSS` keeps
+/// SQLite from starting at every file.
+fn made_from(columns: &str) -> String {
+    format!(
+        "SELECT {columns} FROM kg_nodes n CROSS JOIN files_entries f ON f.domain = n.graph \
+           AND f.id = json_extract(n.properties, '$.\"{SOURCE_NAME}\".entry_id') \
+         WHERE n.graph = ?1 AND instr(n.properties, '{SOURCE_NAME}') > 0"
+    )
+}
+
+/// The rows of `sql` for `source`'s domain; none of a table the replica does
+/// not have yet.
+fn read_rows(source: &Source, sql: &str) -> Result<Vec<Map<String, Value>>, String> {
+    match source.replica.query(sql, &[json!(source.database)]) {
+        Ok(rows) => Ok(rows),
+        Err(error) if error.to_string().contains("no such table") => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// The domain's graph signature, and how many graph rows it holds.
 pub(crate) fn signature(source: &Source) -> Result<(String, u64), String> {
     let mut out = String::new();
     let mut rows = 0u64;
     for sql in signatures() {
-        let found = match source.replica.query(&sql, &[json!(source.database)]) {
-            Ok(found) => found,
-            Err(error) if error.to_string().contains("no such table") => Vec::new(),
-            Err(error) => return Err(error.to_string()),
-        };
-        if let Some(row) = found.first() {
+        if let Some(row) = read_rows(source, &sql)?.first() {
             rows = rows.saturating_add(row.get("n").and_then(Value::as_u64).unwrap_or(0));
             out.push_str(&Value::Object(row.clone()).to_string());
         }
         out.push('|');
+    }
+    let columns = format!("count(*) AS n, SUM(CAST(f.revision AS INTEGER) % {MODULUS}) AS r");
+    if let Some(row) = read_rows(source, &made_from(&columns))?.first() {
+        out.push_str(&Value::Object(row.clone()).to_string());
     }
     Ok((out, rows))
 }
@@ -150,12 +172,7 @@ fn field(row: &Map<String, Value>, key: &str) -> String {
 pub(crate) fn fingerprints(source: &Source) -> Result<Prints, String> {
     let mut prints = Prints::new();
     for (table, sql) in READS {
-        let rows = match source.replica.query(sql, &[json!(source.database)]) {
-            Ok(rows) => rows,
-            Err(error) if error.to_string().contains("no such table") => continue,
-            Err(error) => return Err(error.to_string()),
-        };
-        for row in rows {
+        for row in read_rows(source, sql)? {
             let id = field(&row, "id");
             let print = match table {
                 "kg_nodes" => (
@@ -185,6 +202,11 @@ pub(crate) fn fingerprints(source: &Source) -> Result<Prints, String> {
             };
             prints.insert((table, id), print);
         }
+    }
+    for row in read_rows(source, &made_from("n.id AS id, f.revision AS revision"))? {
+        let node = field(&row, "id");
+        let print = (field(&row, "revision"), vec![node.clone()]);
+        prints.insert(("files_entries", node), print);
     }
     Ok(prints)
 }

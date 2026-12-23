@@ -8,14 +8,21 @@
  *
  * A view, a new action and settings are data: their fills render nothing and publish, as every place
  * does (`src/lib/places/feeds.tsx`, D-49), so the map holds no code of a feature. Only `node/open/v1`
- * draws.
+ * draws, in a viewer of its own over the map (`node-open.tsx`).
  *
  * `src/test/contribution-bindings.test.ts` fails on a fill the registry names that this table does not
  * bind, and on a binding nothing names.
  */
+import type { Opened } from "@/components/graph-journey/places/contract";
 import type { SlotFills } from "@/components/layout/slot";
-import { CALENDAR_SIGN, INBOX_SIGN, laterCreate, laterFeed } from "@/lib/places/later";
-import type { NodeAt } from "@/lib/places/module-nodes";
+import {
+  CALENDAR_SIGN,
+  INBOX_SIGN,
+  laterCreate,
+  laterFeed,
+  laterSettings,
+} from "@/lib/places/later";
+import type { NodeAt, SettingsNode } from "@/lib/places/module-nodes";
 import { RecordingsPlace } from "@/lib/places/recordings";
 
 /** Where a fill stands: a view speaks from its stone, and for the flag and the strip with it. */
@@ -27,12 +34,17 @@ export interface NodeSlotProps {
   module: string;
   space: NodeSpace;
   /**
-   * The nodes that hold this module's settings: those that lead to it by `keeper:configures`. None is
-   * looked for before a module's settings stand on its node (graph-modules 3.4).
+   * The nodes that hold this module's settings: those that lead to it by `keeper:configures`. They are
+   * looked for when somebody opens the settings, and only the fill of those is given them.
    */
-  settings: readonly NodeAt[];
+  settings: readonly SettingsNode[];
   /** Its node in each drive that has one. Empty: no drive is shaped by modules, or none answered yet. */
   at: readonly NodeAt[];
+  /**
+   * What a person opened: only a fill of `node/open/v1` is given it, and draws that. It is given no
+   * nodes, for what it opens may have none.
+   */
+  opened?: Opened;
 }
 
 /** Its code comes once the map has drawn, and only where a drive has the module's node. */
@@ -54,7 +66,13 @@ const LateInboxPlace = laterFeed<NodeSlotProps>(
   ({ at }) => at.length > 0,
 );
 
-/** Slot → fill component id → what is mounted for it. */
+/** A module's settings, mounted while they are open: said by `giveSettings` (`module-settings.ts`). */
+export const NODE_SETTINGS_SLOT = "node/settings/v1";
+
+/**
+ * Slot → fill component id → what is mounted for it beside the map. The fills of `node/open/v1` are bound
+ * where they are drawn (`node-open.tsx`), which a press loads: here they would be the map's own weight.
+ */
 export const NODE_SLOTS: Readonly<Record<string, SlotFills<NodeSlotProps>>> = {
   [NODE_VIEW_SLOT]: {
     "recordings.view": RecordingsPlace,
@@ -68,8 +86,11 @@ export const NODE_SLOTS: Readonly<Record<string, SlotFills<NodeSlotProps>>> = {
       async () => ({ default: (await import("@/lib/places/recordings-create")).RecordingsCreate }),
     ),
   },
-  "node/settings/v1": {},
-  "node/open/v1": {},
+  [NODE_SETTINGS_SLOT]: {
+    "recordings.settings": laterSettings<NodeSlotProps>("recordings", async () => ({
+      default: (await import("@/lib/places/recordings-settings")).RecordingsSettings,
+    })),
+  },
 };
 
 /** The module a fill is of: `recordings` of `recordings.view`. */

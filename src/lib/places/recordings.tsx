@@ -1,7 +1,7 @@
 /**
  * Recordings on the river map (epic-journey-places, E06-REQ-14): pause a recording and go on, finish
- * it, and open what was recorded. What starts one is the module's own fill (`recordings-create.ts`),
- * and stands on this stone beside the rows.
+ * it, and list what was recorded. What starts one is the module's own fill (`recordings-create.ts`),
+ * and stands on this stone beside the rows; what a row opens is another (`recordings-open.tsx`).
  *
  * {@link recordingsVm} is the whole of what the place says, over plain values;
  * {@link RecordingsPlace} reads them and publishes. The live session is Rust's, asked for through
@@ -24,14 +24,13 @@ import {
   useRecordingSession,
 } from "@/hooks/use-recording-session";
 import type { NodeSlotProps } from "@/lib/contributions/nodes";
-import { logFailure, sayFailure } from "@/lib/failure";
+import { logFailure } from "@/lib/failure";
 import { goToView } from "@/lib/go-to-view";
 import {
   type RecordingHitVm,
   type RecordingProfileVm,
   type RecordingStatusVm,
   recordingAcknowledge,
-  recordingOpenPath,
   recordingPause,
   recordingResume,
   recordingSessionMeta,
@@ -49,10 +48,18 @@ import { syncErrorMessage } from "@/lib/stores/sync";
 import { type DriveFolder, findRecordingsFolders, useDriveFolders } from "./drive-folders";
 import { type DriveHere, driveName } from "./drive-name";
 import { type NodeAt, stonesOf } from "./module-nodes";
+import { type SettingsHere, useSettingsHere } from "./module-settings";
 import { createsStore, drawnStore, type NodeCreate, publishPlace } from "./published";
-import { forgetRecordingsHere, readRecordingSetup, recordingsHere } from "./recordings-here";
+import {
+  forgetRecordingsHere,
+  readRecordingSetup,
+  recordingsHere,
+  sentence,
+} from "./recordings-here";
 import type { Following } from "./recordings-saved";
 import { useSeen, useViewsHere } from "./views-here";
+
+export { sentence };
 
 const ID = "recordings";
 
@@ -80,6 +87,12 @@ export interface SavedRecording extends RecordingHitVm {
   domain?: string;
   /** Its drive has it, and its files are not on this device. */
   elsewhere?: boolean;
+  /** Its folder's entry in that drive, where the drive has it. */
+  entry?: string;
+  /** And where that is: the drive, the folder in it, and the entries of its sound and pictures. */
+  inDrive?: { drive: string; folder: string; media: readonly string[] };
+  /** Its meeting, or those it could be of, as rows under its own (D-69). */
+  under?: PlaceRow[];
 }
 
 export interface SavedRecordings {
@@ -96,7 +109,6 @@ export interface RecordingsDo {
   resume(): Promise<string | null>;
   finish(): Promise<string | null>;
   dismiss(): Promise<string | null>;
-  play(path: string): void;
   reveal(path: string): Promise<string | null>;
   openAll(): null;
 }
@@ -128,6 +140,8 @@ export interface RecordingsState {
   saved: SavedRecordings | "failed" | null;
   /** What can be started here, and what that asks; `null` while no fill says it. */
   create: NodeCreate | null;
+  /** The settings of recordings, which an act opens here; none while no fill has them. */
+  settings?: SettingsHere | null;
   /** keeper has its Recordings view on this device: the whole archive, with its search. */
   archive: boolean;
   canReveal: boolean;
@@ -158,14 +172,6 @@ export function lengthOf(ms: number): string {
   if (minutes < 60) return `${minutes} min`;
   const rest = minutes % 60;
   return rest === 0 ? `${minutes / 60} h` : `${Math.floor(minutes / 60)} h ${rest} min`;
-}
-
-/** Rust's own words for what went wrong, as a sentence; keeper's name keeps its small letter. */
-export function sentence(text: string): string {
-  const said = text.trim();
-  if (said === "") return "";
-  const capital = said.startsWith("keeper") ? said : said[0].toUpperCase() + said.slice(1);
-  return /[.!?]$/.test(capital) ? capital : `${capital}.`;
 }
 
 /** `Dec 18, 2:03 PM`, with its year once that is not this one. */
@@ -291,7 +297,8 @@ function savedRow(state: RecordingsState, hit: SavedRecording): PlaceRow {
   const { outside } = hit;
   // Where no drive was read, the disk says whether its sound is here.
   const elsewhere = hit.elsewhere ?? outside?.here === false;
-  const playablePath = elsewhere ? null : hit.playablePath;
+  // The index plays what is here; anything else that its drive has is opened by its entry there.
+  const opens = (!elsewhere && hit.playablePath !== null) || hit.inDrive !== undefined;
   const detail = [
     elsewhere ? "On the server" : null,
     outside?.timeUncertain ? TIME_UNCERTAIN : null,
@@ -304,13 +311,19 @@ function savedRow(state: RecordingsState, hit: SavedRecording): PlaceRow {
     id: hit.sessionId,
     title: listedAs(hit.title, hit.startedTs, hit.relativePath),
     detail,
-    icon: playablePath !== null ? "play" : elsewhere ? "drive" : "mic",
+    icon: elsewhere ? "drive" : opens ? "play" : "mic",
     drive: driveOf(hit.domain ?? driveAt(state, hit.profileId)?.domain),
     atMs: hit.startedTs,
-    target:
-      playablePath === null
-        ? undefined
-        : { to: "elsewhere", run: () => state.do.play(playablePath) },
+    target: opens
+      ? {
+          to: "open",
+          what: {
+            module: ID,
+            id: hit.sessionId,
+            title: titleOf(hit.title, hit.startedTs, hit.relativePath),
+          },
+        }
+      : undefined,
     acts:
       state.canReveal && hit.absolutePath !== ""
         ? [
@@ -335,7 +348,9 @@ function rowsOf(state: RecordingsState): { rows: PlaceRow[]; total: number } {
   const own = hits.find(
     (hit) => isSession(hit, status) && (hit.absolutePath !== "" || hit.domain === into),
   );
-  const others = hits.filter((hit) => hit !== own).map((hit) => savedRow(state, hit));
+  const others = hits
+    .filter((hit) => hit !== own)
+    .flatMap((hit) => [savedRow(state, hit), ...(hit.under ?? [])]);
   if (status.outputPath === null) return { rows: others, total };
   if (isLiveRecording(status)) {
     return { rows: others, total: own === undefined ? total : total - 1 };
@@ -350,7 +365,7 @@ function rowsOf(state: RecordingsState): { rows: PlaceRow[]; total: number } {
       row.detail = `Just saved · ${row.detail}`;
       row.fresh = true;
     }
-    return { rows: [row, ...others], total };
+    return { rows: [row, ...(own.under ?? []), ...others], total };
   }
   if (failed) return { rows: others, total };
   // Saved a moment ago: the archive does not hold it yet, the disk does.
@@ -373,6 +388,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
   const unread = saved === "failed" ? undefined : saved?.unread;
   const failed = status.state === "failed";
   const { rows, total } = rowsOf(state);
+  const listed = rows.filter(({ inset }) => !inset).length;
   // Nothing to record with, and nothing recorded: Recordings is not on this device.
   if (!live && !failed && total === 0) {
     if (setup === null || saved === null) return null;
@@ -437,11 +453,17 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
     };
   }
 
+  // So have the settings, until they are closed.
+  if (state.settings?.face) {
+    return { ...place, reading: resting, face: state.settings.face, ties: [] };
+  }
+
   const acts: PlaceAct[] = create === null ? [] : [create.act];
   if (failed) acts.push({ id: "dismiss", label: "Dismiss", icon: "check", run: state.do.dismiss });
   if (state.archive && total > 0) {
     acts.push({ id: "all", label: "Open Recordings", icon: "arrow", run: state.do.openAll });
   }
+  if (state.settings) acts.push(state.settings.act);
   const kept = failed && (status.segmentsClosed > 0 || status.onDiskBytes > 0);
   const why = failed
     ? [
@@ -463,9 +485,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
       empty,
       links,
       note:
-        total > rows.length && rows.length > 0
-          ? `The ${rows.length} newest of ${total.toLocaleString()}.`
-          : null,
+        total > listed && listed > 0 ? `The ${listed} newest of ${total.toLocaleString()}.` : null,
     },
     ties: [],
   };
@@ -748,12 +768,18 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
 
   // One runs, whoever started it: the choices for another are closed.
   const create = useStore(createsStore, (s) => s[ID] ?? null);
+  const settings = useSettingsHere(ID);
   useEffect(() => {
-    if (live) create?.asks?.cancel?.();
-  }, [live, create]);
+    if (!live) return;
+    create?.asks?.cancel?.();
+    settings?.face?.cancel?.();
+  }, [live, create, settings]);
 
   const { folders, drives } = useDriveFolders(findRecordingsFolders);
   useEffect(() => recordingsHere.setState({ folders, drives }), [folders, drives]);
+  useEffect(() => {
+    if (saved !== null && saved !== "failed") recordingsHere.setState({ listed: saved.rows });
+  }, [saved]);
 
   /** What a press answered is said at once, and the next poll comes soon. */
   const settle = useCallback((next: RecordingStatusVm) => {
@@ -805,11 +831,6 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
           settle,
           refusal("places.recordings.dismiss", "keeper could not dismiss it"),
         ),
-      play: (path) => {
-        recordingOpenPath(path).catch(
-          sayFailure("places.recordings.play", "keeper could not open the recording."),
-        );
-      },
       reveal: (path) =>
         revealPath(path).then(
           () => null,
@@ -844,6 +865,7 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
         setup,
         saved,
         create,
+        settings,
         archive,
         canReveal,
         nowMs: Date.now(),
@@ -863,6 +885,7 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
       setup,
       saved,
       create,
+      settings,
       archive,
       canReveal,
       act,

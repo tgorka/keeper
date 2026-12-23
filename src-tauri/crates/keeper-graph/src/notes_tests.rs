@@ -194,8 +194,8 @@ async fn a_title_and_a_tag_are_one_change() {
     assert_eq!(w.server.changes().len(), 1);
 }
 
-/// E06-REQ-09, offline: the edit waits and is shown as set; a tag taken back
-/// before it was sent leaves a change the server still takes.
+/// E06-REQ-09, offline: the edits wait as one and are shown as set, with what was
+/// taken back in between left out; where all of it was, nothing waits (D-71).
 #[tokio::test(flavor = "current_thread")]
 async fn fields_set_offline_are_shown_as_set() {
     let w = drive();
@@ -216,20 +216,80 @@ async fn fields_set_offline_are_shown_as_set() {
     assert_eq!(node.tags, ["night"]);
     let back = json!({"remove_tags": ["night"], "description": ""});
     assert!(w.edit(set(back)).await.kept);
-    assert!(w.edit(set(json!({"add_tags": ["sea"]}))).await.kept);
     let node = w.note("plan.md").await.node.expect("its node");
-    assert_eq!(
-        (node.description, node.tags),
-        (None, vec!["sea".to_owned()])
-    );
+    assert_eq!((node.description, node.tags.len()), (None, 0));
     assert!(w.server.changes().is_empty());
 
+    let resumed = json!({"target": target()});
+    w.server.set_online(true);
+    w.d.call("graph.resume", resumed.clone())
+        .await
+        .expect("sent");
+    let changes = w.server.changes();
+    assert_eq!((changes.len(), changes[0].len()), (1, 1), "{changes:?}");
+    assert_eq!(ops(&changes[0], "remove_tag")[0]["tag"], "sea");
+
+    w.server.set_online(false);
+    let there = json!({"title": "Tides", "add_tags": ["sea"], "description": "Two"});
+    assert!(w.edit(set(there)).await.kept);
+    let back = json!({"title": "Plan", "remove_tags": ["sea"], "description": " "});
+    let back = w.edit(set(back)).await;
+    assert!(back.ok && !back.kept, "{back:?}");
+    let node = w.note("plan.md").await.node.expect("its node");
+    assert_eq!((node.title.as_str(), node.waiting), ("Plan", false));
+    w.server.set_online(true);
+    w.d.call("graph.resume", resumed).await.expect("sent");
+    assert_eq!(w.server.changes().len(), 1, "nothing was left to send");
+}
+
+/// A page's topic is its tag (D-71), whether it was set in the panel or by a
+/// move on the map: one change each, one way back each, and nothing left to send
+/// where the way back is taken before the way there was sent.
+#[tokio::test(flavor = "current_thread")]
+async fn a_tag_of_the_panel_and_a_topic_are_one_and_the_same() {
+    let w = drive();
+    let mut s = Seed::new();
+    let wiki = json!({"keeper:module": "wiki"});
+    s.member(1, 60, "Collection", "Wiki", wiki, None);
+    for (n, title, tag) in [(61, "Study", "study"), (62, "Work", "work")] {
+        s.member(60, n, "Collection", title, json!({"keeper:tag": tag}), None);
+    }
+    w.replica.mutate(s.ops).expect("a wiki");
+    let tags = |add: &[&str], remove: &[&str]| json!({"kind": "set_fields", "node_id": id(PLAN), "add_tags": add, "remove_tags": remove});
+    let to = |from: &str, to: &str| json!({"kind": "move_topic", "node_id": id(PLAN), "from": from, "to": to});
+    let steps = [
+        (tags(&["Study"], &[]), 1, vec!["sea", "study"]),
+        (to("study", "work"), 2, vec!["sea", "work"]),
+        (tags(&["study"], &["work"]), 2, vec!["sea", "study"]),
+        (to("study", "work"), 2, vec!["sea", "work"]),
+        (to("work", "study"), 2, vec!["sea", "study"]),
+        (tags(&[], &["study"]), 1, vec!["sea"]),
+    ];
+    for (n, (edit, many, left)) in steps.into_iter().enumerate() {
+        let answer = w.edit(edit).await;
+        assert!(answer.ok, "{n}: {answer:?}");
+        let sent = w.server.changes();
+        assert_eq!((sent.len(), sent[n].len()), (n + 1, many), "{n}: {sent:?}");
+        assert_eq!(w.note("plan.md").await.node.expect("its node").tags, left);
+    }
+
+    let sent = w.server.changes().len();
+    w.server.set_online(false);
+    assert!(w.edit(tags(&["study"], &[])).await.kept);
+    assert!(w.edit(to("study", "work")).await.kept);
+    let node = w.note("plan.md").await.node.expect("its node");
+    assert_eq!(
+        (node.tags, node.waiting),
+        (vec!["sea".into(), "work".into()], true)
+    );
+    let back = w.edit(tags(&[], &["work"])).await;
+    assert!(back.ok && !back.kept, "{back:?}");
+    let node = w.note("plan.md").await.node.expect("its node");
+    assert_eq!((node.tags, node.waiting), (vec!["sea".to_owned()], false));
     w.server.set_online(true);
     let resumed = json!({"target": target()});
     w.d.call("graph.resume", resumed).await.expect("sent");
-    assert_eq!(w.server.events().len(), 1, "one change of all of it");
-    let node = w.note("plan.md").await.node.expect("its node");
-    assert_eq!((node.waiting, node.tags), (false, vec!["sea".to_owned()]));
+    assert_eq!(w.server.changes().len(), sent, "nothing was left to send");
 }
 
 /// E06-REQ-10: a bare file's node has what the person said of it, in `inbox`

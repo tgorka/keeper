@@ -50,6 +50,7 @@ import { AgentSlot } from "./agent-slot";
 import { DriveMark } from "./drive-marks";
 import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
 import { LINKS_TO } from "./river-edges";
+import { SaidMark } from "./said";
 import {
   anyPending,
   type Draft,
@@ -287,6 +288,16 @@ function WaterOtherProperty({
   );
 }
 
+/** What the node is, marked as on its stone when a model wrote it (D-72). */
+function Description({ model, compact }: { model: GraphViewNodeOutput; compact?: boolean }) {
+  return (
+    <p className={cn("journey-water-prose", compact && "journey-water-prose-compact")}>
+      {model.sentence != null && <SaidMark said={model.sentence} />}
+      {model.description}
+    </p>
+  );
+}
+
 /** Pick the richest summary detail for the right column of the waterline inspector. */
 function SummaryHighlight({
   model,
@@ -316,7 +327,7 @@ function SummaryHighlight({
           )}
         </div>
         {model.description != null && model.description.trim() !== "" ? (
-          <p className="journey-water-prose journey-water-prose-compact">{model.description}</p>
+          <Description model={model} compact />
         ) : model.locator?.locator != null ? (
           <p className="journey-water-source-line">
             <FileText className="size-3.5" aria-hidden />
@@ -331,7 +342,7 @@ function SummaryHighlight({
     return (
       <div className="journey-water-detail">
         <span className="journey-water-label">Description</span>
-        <p className="journey-water-prose">{model.description}</p>
+        <Description model={model} />
         {firstLink !== undefined && (
           <button
             type="button"
@@ -961,7 +972,7 @@ export function WaterInspector(props: WaterInspectorProps) {
               {model.description != null && model.description.trim() !== "" && (
                 <section className="journey-water-subsec" aria-label="Description">
                   <h4>Description</h4>
-                  <p className="journey-water-prose">{model.description}</p>
+                  <Description model={model} />
                 </section>
               )}
 

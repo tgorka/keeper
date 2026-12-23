@@ -128,14 +128,14 @@ impl Drive for OnServer {
             content_id: &entry.content_id,
             size: entry.size,
         };
-        // One that is a note no more is let be.
+        // One that is no note and no source code any more is let be.
         let still = |row: &keeper_files_api::rows::Entry| {
             let now = Entry {
                 name: row.name.clone(),
                 media_type: row.media_type.clone(),
                 ..entry.clone()
             };
-            now.is_note()
+            now.is_note() || now.is_code()
         };
         match files.bring(sought, still, &token, &self.refusals, || self.link()) {
             Ok(Outcome::Here) => {

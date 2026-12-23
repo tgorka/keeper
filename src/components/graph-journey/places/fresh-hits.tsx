@@ -74,8 +74,11 @@ export function useFreshHits(
       hits,
       about: table === undefined ? hits : hits.filter(isNew),
       table: table?.filter(({ rows }) => rows.length > 0) ?? null,
-      // A table counts its rows, and one new node may stand in several.
-      count: table?.reduce((sum, { rows }) => sum + rows.length, 0) ?? links.size,
+      // A table counts its rows, and one new node may stand in several. Of a drive that is still
+      // searched there is none to see yet.
+      count:
+        table?.reduce((sum, { rows }) => sum + rows.length, 0) ??
+        (answer.slow.length > 0 ? hits.length : links.size),
       drives: [...new Set(hits.map(({ drive }) => drive.domain))],
       more: false,
       rest: false,

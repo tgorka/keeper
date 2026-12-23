@@ -582,6 +582,33 @@ describe("the order of what a stone holds (D-54)", () => {
   });
 });
 
+describe("folders two drives share", () => {
+  it.each([
+    ["renamed", () => growRiver.rename(TEAM_IDS.agents, "Crew"), "Crew", "neuradrive"],
+    ["deleted", () => growRiver.remove(TEAM_IDS.agents), "Agents", "tgdrive"],
+  ])("holds one drive's folders alone once the other's is %s", async (_, move, name, drive) => {
+    const { atlas } = open();
+    const children = async (focus: string | null) =>
+      (await atlas.river({ ...ASK, focus, pageSize: 40, minPriority: "low" })).stones
+        .filter(({ role }) => role === "child")
+        .map(({ node }) => node);
+    const called = (nodes: GraphRiverNodeVm[], title: string) =>
+      nodes.find((node) => node.title === title)?.id as string;
+    const both = called(await children(null), "Agents");
+    expect(domains(atlas, called(await children(both), "Workflows"))).toHaveLength(2);
+
+    move();
+    bumpRiverRevision();
+    atlas.forget(TEAM_DOMAIN);
+    const alone = called(await children(called(await children(null), name)), "Workflows");
+    expect(domains(atlas, alone)).toEqual([drive]);
+    // Opened, it is that drive's too, and not the folder they shared.
+    const frame = await atlas.river({ ...ASK, focus: alone });
+    expect(domains(atlas, frame.focus)).toEqual([drive]);
+    expect(titles(frame.path)).toEqual([ALL_DRIVES, name, "Workflows"]);
+  });
+});
+
 describe("a module of several drives (D-54)", () => {
   beforeEach(() => shapeRiver());
 
@@ -1287,6 +1314,61 @@ describe("where something new goes", () => {
   });
 });
 
+describe("what several drives say of one stone (D-72)", () => {
+  const drives = [RIVER_DOMAIN, TEAM_DOMAIN];
+  beforeEach(() => shapeRiver());
+
+  it("is the first drive's sentence, and every drive's overview once it is opened", async () => {
+    const { atlas, asked } = open(drives);
+    await atlas.river(ASK);
+    const wiki = await atlas.river({ ...ASK, focus: `${MODULE_IDS.wiki}+${MODULE_IDS.teamWiki}` });
+    expect(wiki.overviews).toEqual([]);
+    const journal = wiki.stones.find(({ node }) => node.title === "journal");
+    expect(journal?.sentence?.text).toMatch(/^A page for every day/);
+    const frame = await atlas.river({ ...ASK, focus: journal?.node.id ?? null });
+    expect(frame.overviews.map(({ drive, said }) => [drive.domain, said.stale])).toEqual([
+      ["tgdrive", false],
+      ["neuradrive", true],
+    ]);
+    // Nothing is asked of a drive for it: the stone's own parts say it.
+    expect(asked.some(({ operation }) => operation === "graph.level")).toBe(false);
+  });
+
+  it("asks a drive that cannot answer once for a frame", async () => {
+    const { atlas } = open(drives);
+    await atlas.river(ASK);
+    const wiki = await atlas.river({ ...ASK, focus: `${MODULE_IDS.wiki}+${MODULE_IDS.teamWiki}` });
+    const journal = wiki.stones.find(({ node }) => node.title === "journal")?.node.id ?? null;
+    atlas.forget(TEAM_DOMAIN);
+    const answer = atlas.client.call.bind(atlas.client);
+    let refused = 0;
+    vi.spyOn(atlas.client, "call").mockImplementation((operation, input) => {
+      if (operation !== "graph.river" || (input as GraphRiverInput).focus !== "mt-journal")
+        return answer(operation, input);
+      refused += 1;
+      return Promise.reject(new Error("no"));
+    });
+    const frame = await atlas.river({ ...ASK, focus: journal });
+    expect(frame.failed).toEqual(["neuradrive"]);
+    expect(frame.overviews.map(({ drive }) => drive.domain)).toEqual(["tgdrive"]);
+    expect(refused).toBe(1);
+  });
+
+  it("is nothing on All drives, though one drive alone is on the map", async () => {
+    growRiver.say(RIVER_IDS.root, { description: "All I keep." });
+    const said = async (atlas: Atlas, hidden: readonly string[] = []) => {
+      const frame = await atlas.river({ ...ASK, hidden });
+      const current = frame.stones.find(({ node }) => node.id === frame.focus);
+      return [current?.node.title, current?.sentence?.text];
+    };
+    const { atlas } = open(drives);
+    expect(await said(atlas)).toEqual([ALL_DRIVES, undefined]);
+    expect(await said(atlas, [driveKey(TEAM_DOMAIN)])).toEqual([ALL_DRIVES, undefined]);
+    // The only drive there is says its own.
+    expect(await said(open([RIVER_DOMAIN]).atlas)).toEqual(["tgdrive", "All I keep."]);
+  });
+});
+
 describe("one drive", () => {
   it("passes through as its drive answered", async () => {
     const { atlas, asked } = open([RIVER_DOMAIN]);
@@ -1294,6 +1376,7 @@ describe("one drive", () => {
     const own = riverFrame(asked[0].input);
     expect(frame).toEqual({
       ...own,
+      overviews: [],
       revisions: { [driveKey(RIVER_DOMAIN)]: own.revision },
       failed: [],
     });

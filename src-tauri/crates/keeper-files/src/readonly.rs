@@ -730,6 +730,7 @@ impl Files {
             return Err(FilesError::Row(format!("file {} has no content", entry.id)));
         };
 
+        self.now_theirs(content_id);
         let path = self.cache().path(content_id)?;
         match std::fs::metadata(&path) {
             Ok(meta) if meta.is_file() && meta.len() == size => {}

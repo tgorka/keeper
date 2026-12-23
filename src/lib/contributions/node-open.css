@@ -1,0 +1,18 @@
+/* What a module opens over the map takes the room there is, whatever it still waits for: a player can
+   use the width, and nothing jumps as its parts come. */
+.journey-viewer.node-open {
+  width: min(100%, 80rem);
+  height: 100%;
+}
+
+/* The fill scrolls what is its own, on the page's own ground: what stays on top of a list there, as a
+   player does, is painted with it. */
+.node-open .journey-viewer-body {
+  min-height: 0;
+  background: var(--background);
+  overflow: hidden;
+}
+
+.node-open .journey-viewer-name {
+  font-weight: 600;
+}

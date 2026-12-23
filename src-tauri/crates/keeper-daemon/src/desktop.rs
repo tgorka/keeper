@@ -73,8 +73,8 @@ pub trait Shell: Send + Sync + 'static {
     /// subscription, linked or not: what the search index reads texts from.
     fn open_files_here(&self, hq: &Hq, domain: &str) -> Result<Files, String>;
     /// `domain` with its transfer and no subscription, for a linked one alone:
-    /// what brings the notes and plain texts the search index lacks into the
-    /// file cache.
+    /// what brings the notes, plain texts and source code the search index lacks
+    /// into the file cache.
     fn open_files_to_fetch(&self, hq: &Hq, domain: &str) -> Result<Files, String>;
     /// The notes vaults this process holds (AD-56: vault IO is the
     /// shell's).
@@ -220,7 +220,7 @@ pub struct Composed {
 pub(crate) struct Domains {
     graph: GraphModule,
     accounts: keeper_accounts::module::AccountsConfig,
-    jobs: Vec<keeper_jobs::module::JobsBinding>,
+    jobs: keeper_jobs::module::JobsModule,
     files: keeper_files::module::FilesModule,
     notes: keeper_core_adapter::notes::NotesModule,
     calendar: keeper_calendar::module::CalendarModule,
@@ -252,7 +252,7 @@ impl Domains {
         let mut modules: Vec<Arc<dyn Module>> = vec![
             Arc::new(self.graph),
             Arc::new(keeper_accounts::module::AccountsModule::new(self.accounts)),
-            Arc::new(keeper_jobs::module::JobsModule::new(self.jobs)),
+            Arc::new(self.jobs),
             Arc::new(self.files),
             // Story 123.8: what keeper already holds, by name — the notes of
             // the ticked vaults, and the listed domains' agent sessions over
@@ -398,6 +398,7 @@ fn bind(
             }
         })
         .collect();
+    let jobs = keeper_jobs::module::JobsModule::new(jobs);
     // Story 123.7: the files module over the same domains, each opened with
     // its transfer at every call as the Files view opens it.
     let files: Vec<keeper_files::module::FilesBinding> = hq
@@ -452,9 +453,39 @@ fn bind(
             move || reached_vaults(slot, &relayed, host_vaults.as_ref())
         }),
     );
-    let calendar = crate::calendar::module(shell, hq.as_ref(), &server, &sources);
-    let (info, graph) = graph_searching(&server, state, sources, Some(search), Some(files.texts()));
-    let graph = graph.editing(domain_kinds(data_dir));
+    let (info, graph) = graph_searching(
+        &server,
+        state,
+        sources.clone(),
+        Some(search),
+        Some(files.texts()),
+    );
+    // What `activity` and `settings` say when somebody reads them (D-78). A
+    // reading opens the files as they are here, and asks no server.
+    let here = hq.iter().flat_map(|hq| {
+        sources.iter().map(|source| {
+            let (hq, shell) = (Arc::clone(hq), Arc::clone(shell));
+            let domain = source.database.clone();
+            keeper_files::module::FilesBinding {
+                server: server.clone(),
+                domain: source.database.clone(),
+                open: Arc::new(move || shell.open_files_here(&hq, &domain)),
+            }
+        })
+    });
+    let sync = keeper_files::live::part(here.collect());
+    let organisation = hq.clone();
+    let organisation = move |domain: &str| {
+        let hq = organisation.as_ref();
+        hq.map_or(Ok(None), |hq| hq.organisation_beside(domain))
+    };
+    let live = keeper_graph_api::live::Live {
+        activity: vec![sync, jobs.live()],
+        settings: keeper_settings::live::parts(&server, sources.clone(), Arc::new(organisation)),
+    };
+    let graph = graph.editing(domain_kinds(data_dir)).telling(live);
+    // Its ties are the graph module's changes (D-69).
+    let calendar = crate::calendar::module(shell, hq.as_ref(), &server, &sources, &graph.facade());
     // Story 123.7: the accounts module reads the view keeper-core keeps under
     // the data directory for this device's agents server.
     let accounts = keeper_accounts::module::AccountsConfig {

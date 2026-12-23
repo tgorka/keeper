@@ -149,6 +149,22 @@ pub fn search_index(data_dir: &Path, server: &ServerUrl, database: &str, actor: 
     replica(data_dir, server, database, actor).with_extension("search")
 }
 
+/// What this device knows of the recordings of one database's drive for `actor`
+/// (`keeper-daemon`'s calendar): their titles and times, and which were asked about.
+pub fn recordings_known(
+    data_dir: &Path,
+    server: &ServerUrl,
+    database: &str,
+    actor: &str,
+) -> PathBuf {
+    replica(data_dir, server, database, actor).with_extension("recordings.json")
+}
+
+/// Where the journal page of a day waits until the server of one database has it.
+pub fn days_waiting(data_dir: &Path, server: &ServerUrl, database: &str, actor: &str) -> PathBuf {
+    replica(data_dir, server, database, actor).with_extension("days")
+}
+
 /// The files of the search index `index`. The log first: an index left without
 /// it is only older, where a log left alone would be played back into the next
 /// one.
@@ -175,7 +191,8 @@ pub fn remove_search_index(index: &Path) -> std::io::Result<()> {
 
 /// What else of one database's copy for `actor` lies beside its replica:
 /// the graph's query projection and intent queue, the jobs state directory,
-/// the settings waiting to be published and the search index with its log.
+/// the settings waiting to be published, what is known of its recordings, the
+/// journal pages on their way and the search index with its log.
 /// The replica's own files are the opener's
 /// ([`keeper_ports::Opener::remove`]).
 pub fn beside_replica(
@@ -183,13 +200,15 @@ pub fn beside_replica(
     server: &ServerUrl,
     database: &str,
     actor: &str,
-) -> [PathBuf; 7] {
+) -> [PathBuf; 9] {
     let [log, shared, index] = index_files(search_index(data_dir, server, database, actor));
     [
         projection(data_dir, server, database, actor),
         graph_queue(data_dir, server, database, actor),
         jobs_state(data_dir, server, database, actor),
         settings_waiting(data_dir, server, database, actor),
+        recordings_known(data_dir, server, database, actor),
+        days_waiting(data_dir, server, database, actor),
         log,
         shared,
         index,
@@ -394,6 +413,13 @@ mod tests {
         assert_eq!(jobs_dir.file_name(), Some("ana.jobs".as_ref()));
         assert!(jobs_dir.starts_with(server_dir(data, &a)));
         assert_eq!(beside_replica(data, &a, "alpha", "ana")[2], jobs_dir);
+        // The names of recordings and a page that waits go with it too; the calendar's own
+        // names for these are in `keeper-daemon`.
+        let replica = replica(data, &a, "alpha", "ana");
+        for more in ["recordings.json", "days"] {
+            let path = replica.with_extension(more);
+            assert!(beside_replica(data, &a, "alpha", "ana").contains(&path));
+        }
     }
 
     /// The search index lies beside its replica under names SQLite gives its

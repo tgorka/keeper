@@ -8,12 +8,13 @@
 //!
 //! The index asks for a file's text again and again, and the list has it once.
 //! The thread begins with the first file and ends with the last. It goes in
-//! rounds: each file in its turn, the first asked for first. A domain whose
-//! server does not answer is out of the round, and of the next ones for half a
-//! minute, then twice as long, ten minutes at most, or until its link is live
-//! again. The file that found it goes behind the others: what fails may be that
-//! one file, and one never holds up the rest. A file that is refused leaves the
-//! list, and it is for the [`Drive`] to remember it.
+//! rounds: each file in its turn, the first asked for first, and source code
+//! after all else, of whatever domain. A domain whose server does not answer is
+//! out of the round, and of the next ones for half a minute, then twice as long,
+//! ten minutes at most, or until its link is live again. The file that found it
+//! goes behind the others: what fails may be that one file, and one never holds
+//! up the rest. A file that is refused leaves the list, and it is for the
+//! [`Drive`] to remember it.
 //!
 //! Nothing waits for the thread: an end of the binding only marks the list as
 //! closed, and the thread finds it after the transfer it is in.
@@ -153,18 +154,35 @@ type Key = (String, String);
 #[derive(Default)]
 struct List {
     line: VecDeque<Key>,
-    /// Those in the line, and the one that is being brought.
+    /// The line of the source files, whose turn comes when no other's does.
+    code: VecDeque<Key>,
+    /// Those in the lines, and the one that is being brought.
     wanted: HashMap<Key, (Arc<dyn Drive>, Entry)>,
     fetching: bool,
     closed: bool,
 }
 
 impl List {
+    /// The line `key` stands in, by its name as it is now.
+    fn line_of(&mut self, key: &Key) -> &mut VecDeque<Key> {
+        let wanted = self.wanted.get(key);
+        match wanted.is_some_and(|(_, entry)| entry.is_code()) {
+            true => &mut self.code,
+            false => &mut self.line,
+        }
+    }
+
+    fn next(&mut self) -> Option<Key> {
+        self.line.pop_front().or_else(|| self.code.pop_front())
+    }
+
     /// `key` is done with, as `brought` was: unless its row says another
     /// content since, which then has its own turn.
     fn settle(&mut self, key: Key, brought: &Entry) {
         match self.wanted.get(&key) {
-            Some((_, now)) if now.content_id != brought.content_id => self.line.push_back(key),
+            Some((_, now)) if now.content_id != brought.content_id => {
+                self.line_of(&key).push_back(key);
+            }
             _ => drop(self.wanted.remove(&key)),
         }
     }
@@ -232,7 +250,7 @@ impl Fetcher {
         if known.is_some() {
             return;
         }
-        list.line.push_back(key);
+        list.line_of(&key).push_back(key);
         if list.fetching {
             self.told.notify_one();
             return;
@@ -251,11 +269,29 @@ impl Fetcher {
         }
     }
 
+    /// The files `entries` names of `domain` are not to be brought any more. One
+    /// that is on its way comes.
+    pub fn let_go(&self, domain: &str, entries: &[String]) {
+        let mut list = lock(&self.list);
+        for entry in entries {
+            list.wanted.remove(&(domain.to_owned(), entry.clone()));
+        }
+        let List {
+            line, code, wanted, ..
+        } = &mut *list;
+        // One that is wanted again later has one place, at the end.
+        line.retain(|key| wanted.contains_key(key));
+        code.retain(|key| wanted.contains_key(key));
+        // Whoever rests for the sake of those has nothing to wait for.
+        self.told.notify_one();
+    }
+
     /// No further file is fetched. The one on its way is not waited for.
     pub fn close(&self) {
         let mut list = lock(&self.list);
         list.closed = true;
         list.line.clear();
+        list.code.clear();
         list.wanted.clear();
         self.told.notify_one();
     }
@@ -281,8 +317,6 @@ impl Fetcher {
     /// Gives every file of the list its turn whose domain does not rest. Whether
     /// some are left; without any the thread is over.
     fn round(&self, rests: &mut Rests) -> bool {
-        // The domains whose disk was looked at.
-        let mut roomy: HashSet<String> = HashSet::new();
         // Out of the line until the end, and then before those whose turn did
         // not come.
         let mut kept: Vec<Key> = Vec::new();
@@ -294,7 +328,7 @@ impl Fetcher {
             let _one_at_a_time = lock(&self.common.turn);
             let (key, drive, entry) = {
                 let mut list = lock(&self.list);
-                let Some(key) = list.line.pop_front() else {
+                let Some(key) = list.next() else {
                     break;
                 };
                 let Some((drive, entry)) = list.wanted.get(&key).cloned() else {
@@ -307,11 +341,8 @@ impl Fetcher {
                 kept.push(key);
                 continue;
             }
-            let room =
-                roomy.contains(&key.0) || drive.place().is_some_and(|at| self.common.has_room(&at));
-            if room {
-                roomy.insert(key.0.clone());
-            }
+            // Of every file anew: a drive may want a gigabyte of source code.
+            let room = drive.place().is_some_and(|at| self.common.has_room(&at));
             let brought = match room {
                 true => drive.bring(&entry),
                 false => Brought::Away,
@@ -343,9 +374,9 @@ impl Fetcher {
         let left: Vec<Key> = left.filter(|key| list.wanted.contains_key(key)).collect();
         // Before what came in this moment.
         for key in left.into_iter().rev() {
-            list.line.push_front(key);
+            list.line_of(&key).push_front(key);
         }
-        list.fetching = !list.line.is_empty();
+        list.fetching = !(list.line.is_empty() && list.code.is_empty());
         list.fetching
     }
 
@@ -361,8 +392,8 @@ impl Fetcher {
                 if list.closed {
                     return;
                 }
-                let domains: HashSet<&String> =
-                    list.line.iter().map(|(domain, _)| domain).collect();
+                let lines = list.line.iter().chain(&list.code);
+                let domains: HashSet<&String> = lines.map(|(domain, _)| domain).collect();
                 let pauses = domains.into_iter().filter_map(|of| rests.domains.get(of));
                 let next = pauses.map(|pause| pause.until).chain(rests.awaited).min();
                 next.unwrap_or_else(|| self.common.clock.now())
@@ -523,6 +554,14 @@ mod tests {
         shop: Arc<Shop>,
     }
 
+    /// A file's name by its id: `c-…` is source code, and all others are notes.
+    fn name(file: &str) -> String {
+        match file.starts_with("c-") {
+            true => format!("{file}.rs"),
+            false => format!("{file}.md"),
+        }
+    }
+
     impl World {
         fn new() -> Self {
             let common = Arc::new(Fetching::new(Arc::new(|_| Ok(ROOM))));
@@ -546,7 +585,7 @@ mod tests {
                 content_id: content.to_owned(),
                 size: 1,
                 media_type: None,
-                name: format!("{file}.md"),
+                name: name(file),
             };
             self.fetcher.want(&drive, &entry);
         }
@@ -711,6 +750,54 @@ mod tests {
         w.fetcher.close();
     }
 
+    /// Source code has its turn when no note of any domain waits, also one that
+    /// was asked for later, and after a rest too.
+    #[test]
+    fn source_code_comes_after_the_notes() {
+        let w = World::new();
+        let beta = Shop::new("beta");
+        w.shop.holds.store(true, Ordering::SeqCst);
+        w.want(&["c-1"]);
+        until("it begins", || w.shop.asked().len() == 1);
+        w.want(&["c-2", "a", "c-3", "b"]);
+        w.want_of(&beta, "d", "one");
+        w.shop.answer("c-2", Brought::Away);
+        w.shop.holds.store(false, Ordering::SeqCst);
+        until("a round", || w.shop.asked().len() == 4);
+        assert_eq!(beta.asked(), ["d"]);
+        w.want(&["e"]);
+        w.shop.answer("c-2", HEARD);
+        w.pass(30);
+        until("it ends", || w.threads() == 0);
+        assert_eq!(w.shop.asked(), ["c-1", "a", "b", "c-2", "e", "c-3", "c-2"]);
+    }
+
+    /// What is let go is not brought, and nobody waits for its sake.
+    #[test]
+    fn what_is_let_go_has_no_turn() {
+        let w = World::new();
+        let beta = Shop::new("beta");
+        w.shop.answer("*", Brought::Away);
+        w.shop.holds.store(true, Ordering::SeqCst);
+        w.want(&["c-1"]);
+        until("it begins", || w.shop.asked().len() == 1);
+        w.want(&["c-2", "a", "b"]);
+        w.want_of(&beta, "a", "one");
+        let entries = ["c-1", "c-2", "a", "c-9"].map(str::to_owned);
+        w.fetcher.let_go("alpha", &entries);
+        w.shop.holds.store(false, Ordering::SeqCst);
+        until("beta's own comes", || beta.asked() == ["a"]);
+        assert_eq!(w.settled(), ["c-1"], "the one that was on its way");
+        assert_eq!(w.threads(), 1, "b waits");
+        w.fetcher.let_go("alpha", &["b".to_owned()]);
+        until("it ends", || w.threads() == 0);
+        assert_eq!(w.shop.asked(), ["c-1"]);
+        // Wanted again, it has its turn.
+        w.shop.answer("*", HEARD);
+        w.want(&["a"]);
+        until("a again", || w.shop.asked() == ["c-1", "a"]);
+    }
+
     /// A domain that is over takes its files with it, and no others.
     #[test]
     fn a_domain_that_is_over_takes_its_files_with_it() {
@@ -766,5 +853,22 @@ mod tests {
         w.pass(60);
         until("there is room", || w.threads() == 0);
         assert_eq!(w.shop.asked(), ["a", "b"]);
+    }
+
+    /// Nor when it is another file of the same round that filled it.
+    #[test]
+    fn a_disk_that_fills_up_ends_the_round() {
+        let w = World::new();
+        w.shop.holds.store(true, Ordering::SeqCst);
+        w.want(&["c-1"]);
+        until("it begins", || w.shop.asked().len() == 1);
+        w.want(&["c-2", "c-3"]);
+        w.common.set_free(ROOM - 1);
+        w.shop.holds.store(false, Ordering::SeqCst);
+        assert_eq!(w.settled(), ["c-1"]);
+        w.common.set_free(ROOM);
+        w.pass(30);
+        until("there is room", || w.threads() == 0);
+        assert_eq!(w.shop.asked(), ["c-1", "c-3", "c-2"]);
     }
 }

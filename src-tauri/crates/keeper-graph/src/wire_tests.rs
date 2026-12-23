@@ -916,6 +916,11 @@ async fn no_program_marks_a_note() {
             json!({"kind": "restore_node", "node_id": id(OWN)}),
             json!({"kind": "add_entry", "entry_id": id(931), "text": "t", "written": true}),
             json!({"kind": "hold_entry", "node_id": id(932)}),
+            json!({"kind": "file_entry", "entry_id": id(931), "folder": id(930)}),
+            json!({"kind": "unfile_entry", "entry_id": id(931), "folder": id(930),
+                   "filed": {"was": {"tags": [], "properties": {}},
+                             "gave": {"tags": [], "properties": {"keeper:written": true}},
+                             "archived": [], "made": [], "had": []}}),
         ] {
             for (operation, extra) in [("graph.edit", None), ("graph.propose", Some(()))] {
                 let input = json!({"target": target(), "edit": edit});
@@ -925,7 +930,7 @@ async fn no_program_marks_a_note() {
             }
         }
     }
-    assert_eq!(asked, 63);
+    assert_eq!(asked, 69);
     assert!(
         w.recording.commands().is_empty(),
         "nothing sent or proposed"

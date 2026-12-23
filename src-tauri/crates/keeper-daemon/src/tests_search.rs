@@ -365,6 +365,82 @@ async fn a_file_s_text_is_read_by_level_through_keeperd() {
     drop(w.keeperd.stop().await);
 }
 
+/// `activity` and `settings` are told by the jobs, the files and the settings this
+/// very composition binds, for an agent on the socket (D-78): a value changed
+/// between two readings is another text, and no graph row moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_module_is_read_as_it_is_now_through_keeperd() {
+    let w = World::new().await;
+    let upsert = |table: &str, row: Value| {
+        let Value::Object(values) = row else {
+            panic!("a row is an object");
+        };
+        RowOp::Upsert {
+            table: table.to_owned(),
+            values,
+            base_version: None,
+        }
+    };
+    let module = |id: &str| {
+        let row = json!({
+            "graph": DB, "id": id, "kind": "Collection", "title": id,
+            "description": "A stored sentence.", "description_source_id": null,
+            "properties": json!({"keeper:module": id}).to_string(),
+            "lifecycle": "active", "merged_into_id": null, "revision": "1",
+            "lifecycle_revision": "1", "created_event_id": "e", "updated_event_id": "e",
+            "author_actor": "server", "author_client": "server",
+        });
+        upsert("kg_nodes", row)
+    };
+    let replica = Arc::clone(&w.hq.sources()[0].replica);
+    let rows = vec![module("activity"), module("settings")];
+    replica.mutate(rows).expect("the rows");
+
+    let wire = Client::connect(w.dir.path(), "live-test")
+        .await
+        .expect("connects");
+    let read = async |node: &str, level: u32| {
+        let options = CallOptions {
+            door: Some(Door::Mcp),
+            ..CallOptions::default()
+        };
+        let asked = json!({"target": target(), "node": node, "level": level});
+        let answer = wire.call("graph.level", asked, options).await;
+        let answer = answer.expect("over the wire");
+        assert_eq!(answer["state"], "current", "{answer}");
+        assert_eq!(answer["generated"], false, "{answer}");
+        let text = answer["text"].as_str().expect("a text").to_owned();
+        assert!(!text.contains("stored"), "{text}");
+        text
+    };
+    let graph = || {
+        let sql = "SELECT (SELECT count(*) FROM kg_events) AS events, \
+                   (SELECT group_concat(id || revision) FROM kg_nodes) AS nodes";
+        replica.query(sql, &[]).expect("counted")
+    };
+    let before = graph();
+    let activity = read("activity", 1).await;
+    assert!(activity.contains("Sync: "), "{activity}");
+    assert!(activity.contains("Jobs: "), "{activity}");
+    assert!(!activity.contains("does not follow"), "{activity}");
+    let settings = read("settings", 0).await;
+    let list = json!({
+        "key": "drive/search.toml", "dir": DB,
+        "value": json!("version = 1\n[meaning]\nexclude = [\"tag:tides\"]\n").to_string(),
+        "value_blob": null, "revision": 1, "issuer": "admin", "updated_at_ms": 1,
+        "author_actor": "admin", "author_client": "admin",
+    });
+    // As a sync leaves it there: a change made here waits for the server.
+    let file = index_of(w.dir.path()).with_extension("sqlite");
+    let db = rusqlite::Connection::open(file).expect("the replica");
+    insert(&db, "config_values", &list);
+    let changed = read("settings", 0).await;
+    assert_ne!(settings, changed);
+    assert!(changed.contains("search, 1 tag left out"), "{changed}");
+    assert_eq!(graph(), before, "a reading writes nothing");
+    drop(w.keeperd.stop().await);
+}
+
 /// E05-REQ-08: a file edited in the folder is found by its new words within
 /// 5 s of its row's coming, and no more by the old ones.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
