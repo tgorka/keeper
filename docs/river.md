@@ -74,8 +74,9 @@ keeper's main window. The web page has no flags; Back, Forward and relationships
 
 **Settings** on the Recordings stone are those of recordings: how long and how large a part is, the computer's sound in a
 recording of the screen, the transcript, and each drive's folder, which is chosen in Files. A change shows at once, here and in
-Settings, and counts from the next recording. Beside each stands whose value it is: `this device`, `keeper's own`, or the settings file
-that decides it; such a setting is off here, for a change would not count. What nothing on this device follows is not shown.
+Settings, and counts from the next recording. Beside each stands whose value it is: `all your devices` while
+you are signed in to an account, which carries these settings to every device of yours, else `this device`; `keeper's own`; or the
+settings file that decides it, and such a setting is off here, for a change would not count. A drive's folder is this device's alone. What nothing on this device follows is not shown.
 
 A recording can be paused on Linux. On a Mac it cannot be yet.
 

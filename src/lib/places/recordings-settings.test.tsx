@@ -15,6 +15,7 @@ import {
 import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import type { ConfigLayersVm, RecordingSettingsVm } from "@/lib/ipc/client";
 import type { RecordingAudioSetupVm } from "@/lib/ipc/gen/RecordingAudioSetupVm";
+import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { CONFIG_LAYERS_UNREADABLE, configLayersStore } from "@/lib/stores/config-layers";
 import { resetRecordingAudioForTest, systemAudioEnabled } from "@/lib/stores/recording-audio";
@@ -24,6 +25,7 @@ import {
   resetRecordingSettingsForTest,
 } from "@/lib/stores/recording-settings";
 import { transcriptionStore } from "@/lib/stores/transcription";
+import { accountVm } from "@/test/account-fixture";
 import { areOpen, offerSettings, settingsStore, useSettingsHere } from "./module-settings";
 import { recordingsHere } from "./recordings-here";
 import { RecordingsSettings } from "./recordings-settings";
@@ -227,6 +229,21 @@ describe("the settings of recordings on their stone (E03-REQ-13)", () => {
     expect(device.recordingSettingsSet.mock.calls).toEqual([
       [expect.objectContaining({ durationCapMinutes: 20, segmentMb: 500, fps: 30 })],
     ]);
+  });
+
+  it("say all your devices while an account carries them, and a folder is this device's alone", async () => {
+    accountStore.setState({ vm: accountVm({ state: "ready", revision: 1 }) });
+    try {
+      await open();
+      type(length(), "20");
+      await waitFor(() => expect(row("length")).toHaveTextContent("all your devices"));
+      expect(row("size")).toHaveTextContent("keeper's own");
+      expect(said().settings.find(({ id }) => id === "folder:alpha")?.layer).toBe("this device");
+    } finally {
+      act(() => accountStore.setState({ vm: NO_ACCOUNT }));
+    }
+    // Signed out, they are this device's again.
+    await waitFor(() => expect(row("length")).toHaveTextContent("this device"));
   });
 
   it("show what the Settings section changes", async () => {

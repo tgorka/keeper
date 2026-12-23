@@ -215,7 +215,7 @@ export interface PlaceSetting {
   drive?: { domain: string; server?: string | null } | null;
   /** `null`: it is only said here. */
   control: PlaceControl | null;
-  /** Whose value it is, in words: `this device`, `keeper's own`, or the file that decides it. */
+  /** Whose value it is, in words: `all your devices`, `this device`, `keeper's own`, or the file that decides it. */
   layer: string;
   /** Why it cannot be changed here, as one sentence; its control is drawn disabled with it. */
   off?: string | null;

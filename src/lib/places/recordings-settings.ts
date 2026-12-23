@@ -15,6 +15,7 @@ import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { logFailure } from "@/lib/failure";
 import type { RecordingSettingsVm } from "@/lib/ipc/client";
 import { nodeLink } from "@/lib/links/keeper-link";
+import { useAccountStore } from "@/lib/stores/account";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import {
   CONFIG_LAYERS_UNREADABLE,
@@ -73,6 +74,8 @@ export interface RecordingSettingsState
   /** What this device has: a setting that nothing here follows is not shown. */
   has: { parts: boolean; screen: boolean; transcription: boolean };
   files: ConfigLayersState;
+  /** A person is signed in to an account: these settings go with it to their other devices, the folders do not. */
+  everywhere: boolean;
   /** The module's node in each drive that has one, and the nodes that hold its settings. */
   at: NodeSlotProps["at"];
   configuredBy: NodeSlotProps["settings"];
@@ -131,7 +134,7 @@ function folderRows({ at, setup, folders, drives }: RecordingSettingsState): Pla
 
 /** What the settings of recordings are now. */
 export function recordingSettings(state: RecordingSettingsState): NodeSettings {
-  const { settings, sound, transcribes, has, files, put } = state;
+  const { settings, sound, transcribes, has, files, everywhere, put } = state;
   const rows: PlaceSetting[] = [];
   if (has.parts && settings !== null) {
     const { durationCapMinutes: minutes, segmentMb: mb } = settings;
@@ -152,6 +155,7 @@ export function recordingSettings(state: RecordingSettingsState): NodeSettings {
           files,
           "recording.duration_cap_minutes",
           minutes !== RECORDING_DURATION_CAP_MINUTES_DEFAULT,
+          everywhere,
         ),
       },
       {
@@ -166,7 +170,12 @@ export function recordingSettings(state: RecordingSettingsState): NodeSettings {
           max: RECORDING_SEGMENT_MB_MAX,
           put: (segmentMb) => put.part({ segmentMb }),
         },
-        ...settingLayer(files, "recording.segment_mb", mb !== RECORDING_SEGMENT_MB_DEFAULT),
+        ...settingLayer(
+          files,
+          "recording.segment_mb",
+          mb !== RECORDING_SEGMENT_MB_DEFAULT,
+          everywhere,
+        ),
       },
     );
   }
@@ -177,7 +186,7 @@ export function recordingSettings(state: RecordingSettingsState): NodeSettings {
       label: "Computer sound in screen recordings",
       value: onOff(sound),
       control: { kind: "switch", on: sound, turn: put.sound },
-      ...settingLayer(files, "recording.system_audio", !sound),
+      ...settingLayer(files, "recording.system_audio", !sound, everywhere),
     });
   }
   if (has.transcription && transcribes !== null) {
@@ -187,7 +196,7 @@ export function recordingSettings(state: RecordingSettingsState): NodeSettings {
       label: "Transcribe in drives that keep voices",
       value: onOff(transcribes),
       control: { kind: "switch", on: transcribes, turn: put.transcribes },
-      ...settingLayer(files, "transcription.after_recording", !transcribes),
+      ...settingLayer(files, "transcription.after_recording", !transcribes, everywhere),
     });
   }
   rows.push(...folderRows(state));
@@ -259,6 +268,7 @@ export function RecordingsSettings({ at, settings: configuredBy }: NodeSlotProps
   const heard = useSystemAudioEnabled();
   const status = useStore(transcriptionStore, (s) => s.status);
   const files = useStore(configLayersStore);
+  const everywhere = useAccountStore((s) => s.vm.identity !== null);
   const { setup, folders, drives } = useStore(recordingsHere);
 
   // Nothing is said before all of it was asked: a value is never shown without its layer.
@@ -291,6 +301,7 @@ export function RecordingsSettings({ at, settings: configuredBy }: NodeSlotProps
             // A recording of the screen is kept in parts as one of sound is.
             has: { parts: screen || setup?.available === true, screen, transcription },
             files,
+            everywhere,
             setup,
             folders,
             drives,
@@ -307,6 +318,7 @@ export function RecordingsSettings({ at, settings: configuredBy }: NodeSlotProps
       screen,
       transcription,
       files,
+      everywhere,
       setup,
       folders,
       drives,

@@ -3320,7 +3320,9 @@ graph-modules E03 S4: the settings of recordings stand on the Recordings stone, 
   one value, and what keeper refuses leaves the old one, with the reason on its row.
 - **Whose value it is, is said in words.** A key among the overrides of `config_layers` is its file's, in the file's own
   sentence, and its control is off: a change would be kept and not count. Settings only marks such a control, because there a
-  value may be set for the day the file lets go. Any other value is `this device` or `keeper's own`.
+  value may be set for the day the file lets go. Any other value is `keeper's own`, or the person's: `all your devices` while they
+  are signed in to an account, which carries these four settings to every device (the owner's word, 2026-12-23), else `this
+  device`. A drive's folder is this device's alone.
 - **A switch takes one change at a time, and the numbers are written one after the other**, since their store writes them
   together. A refusal that comes once the settings are closed is said as a notice.
 - **"Set here" means another value than keeper starts with.** The window is not told whether a key is stored, so one set by
