@@ -37,11 +37,11 @@ const SAYS: Record<Unsent, Record<Leaving, { title: string; body: string }>> = {
   thread: {
     window: {
       title: "Close without sending what you wrote in a thread?",
-      body: `${THREAD} keeper does not keep it when this window closes.`,
+      body: `${THREAD} keeper does not keep them when this window closes.`,
     },
     chat: {
       title: "Go to the other chat without sending what you wrote in a thread?",
-      body: `${THREAD} It waits there while this window is open.`,
+      body: `${THREAD} They wait there while this window is open.`,
     },
   },
 };
