@@ -7,7 +7,7 @@
  * deletes a file. Every count and refusal is Rust's (`useLeftOut`).
  */
 import { Loader2, Search, X } from "lucide-react";
-import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from "react";
+import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { filesLabel, LEAVES_LABEL, type LeftOutPort, useLeftOut } from "@/hooks/use-left-out";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import type { SearchLeaves } from "@/lib/ipc/gen/SearchLeaves";
@@ -55,18 +55,15 @@ function Asked({
   const place = drive?.place ?? null;
   const [picked, setPicked] = useState<SearchLeaves | null>(null);
   const cancel = useRef<HTMLButtonElement>(null);
-  const busy = useRef(false);
-  busy.current = left.busy;
-
-  const close = useCallback(() => {
-    if (!busy.current) onClose();
-  }, [onClose]);
+  const open = useRef(true);
 
   // The focus goes back to where it was, as with every dialog of the map.
   useEffect(() => {
     const before = document.activeElement;
     cancel.current?.focus();
+    open.current = true;
     return () => {
+      open.current = false;
       if (before instanceof HTMLElement && before.isConnected) {
         requestAnimationFrame(() => before.focus());
       }
@@ -77,11 +74,12 @@ function Asked({
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
-      close();
+      // Also while the server is asked: the change is kept, whatever is on screen.
+      onClose();
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [close]);
+  }, [onClose]);
 
   const nothing = drive === null ? null : without(place);
   const choice = picked ?? place?.leaves ?? "all";
@@ -96,12 +94,11 @@ function Asked({
       line: place.folder,
       leaves: picked,
     });
+    if (!open.current) return;
     setPicked(null);
-    // What it says is read before the dialog goes.
-    if (after !== null && after.said === null) {
-      busy.current = false;
-      onClose();
-    }
+    // What it says is read before the dialog goes; Save, which had the focus, is off now.
+    if (after !== null && after.said === null) onClose();
+    else cancel.current?.focus();
   };
 
   return (
@@ -123,8 +120,7 @@ function Asked({
             type="button"
             className="journey-action-close"
             aria-label="Cancel"
-            disabled={left.busy}
-            onClick={close}
+            onClick={onClose}
           >
             <X className="size-4" aria-hidden />
           </button>
@@ -204,13 +200,7 @@ function Asked({
             )}
           </div>
           <footer className="journey-action-foot">
-            <button
-              ref={cancel}
-              type="button"
-              className="journey-action-btn"
-              disabled={left.busy}
-              onClick={close}
-            >
+            <button ref={cancel} type="button" className="journey-action-btn" onClick={onClose}>
               Close
             </button>
             <button

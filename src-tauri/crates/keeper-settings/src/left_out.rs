@@ -7,10 +7,10 @@
 //! refused, is as for every document this device publishes
 //! ([`crate::publish`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use keeper_paths::names::name_fold;
-use keeper_ports::{Replica, Source, CONFLICT};
+use keeper_ports::{LinkState, Replica, Source, CONFLICT};
 use keeper_settings_api::search::{is_temp, LeftOut, Reach, SearchDoc, SEARCH_KEY, TEMP};
 use keeper_settings_api::write::DomainKind;
 use keeper_settings_api::Refusal;
@@ -82,7 +82,9 @@ impl From<Reach> for SearchLeaves {
 }
 
 impl SearchLeaves {
-    fn reach(self) -> Reach {
+    /// As the document's rules have it.
+    #[must_use]
+    pub fn reach(self) -> Reach {
         match self {
             Self::Nothing => Reach::Nothing,
             Self::Name => Reach::Name,
@@ -140,7 +142,20 @@ pub type General<'a> = Option<&'a dyn Replica>;
 struct Held {
     doc: SearchDoc,
     from: SearchLeftOutFrom,
-    fault: Option<String>,
+    /// Why `doc` is not what the drive goes by: nothing begins with it then.
+    unsure: Option<String>,
+}
+
+/// Why a list is not changed on this device yet.
+const NOT_HERE: &str =
+    "This drive's settings are not on this device yet. They come with its next sync.";
+
+/// Whether a domain's directory unit, which holds its documents, was pulled:
+/// before that nothing says that it has none.
+#[must_use]
+pub fn is_here(replica: &dyn Replica) -> bool {
+    let granted = replica.granted(TABLE, "dir");
+    granted.is_ok_and(|dirs| !dirs.is_empty())
 }
 
 impl Held {
@@ -155,38 +170,100 @@ impl Held {
             Some(_) => SearchLeftOutFrom::Drive,
             None => SearchLeftOutFrom::General,
         };
-        let Some(text) = own.or_else(|| general.and_then(text_in)) else {
-            return Ok(Self {
+        Ok(match text_of(own, general) {
+            Ok(Some(text)) => {
+                let read = SearchDoc::parse(&text);
+                Self {
+                    unsure: read.as_ref().err().map(|fault| {
+                        format!(
+                            "{fault} keeper follows none of it and changes none of it: what was \
+                             left out before still is."
+                        )
+                    }),
+                    doc: read.unwrap_or_default(),
+                    from,
+                }
+            }
+            missing => Self {
                 doc: SearchDoc::default(),
                 from: SearchLeftOutFrom::Nobody,
-                fault: None,
-            });
-        };
-        let read = SearchDoc::parse(&text);
-        Ok(Self {
-            fault: read.as_ref().err().map(|fault| {
-                format!(
-                    "{fault} It is not followed: what was left out before still is. A change \
-                     here writes a new one."
-                )
-            }),
-            doc: read.unwrap_or_default(),
-            from,
+                unsure: missing.is_err().then(|| NOT_HERE.to_owned()),
+            },
         })
     }
 }
 
-/// The rules `source`'s drive goes by; `None` where its document cannot be read
-/// or followed, and what was left out before still is. The index of the map
-/// reads them so itself; this is for keeper's other one, of a person's notes.
-#[must_use]
-pub fn rules(source: &Source, general: General<'_>) -> Option<SearchDoc> {
-    let own = Row::read(source, SEARCH_KEY).ok()?.text;
-    match own.or_else(|| general.and_then(text_in)) {
-        Some(text) => SearchDoc::parse(&text).ok(),
-        None => Some(SearchDoc::default()),
+/// The document a drive goes by, of whose `own` there is the text; `Err` where
+/// the general domain's is not on this device yet.
+fn text_of(own: Option<String>, general: General<'_>) -> Result<Option<String>, ()> {
+    match (own, general) {
+        (Some(text), _) => Ok(Some(text)),
+        (None, None) => Ok(None),
+        (None, Some(general)) => match text_in(general) {
+            None if !is_here(general) => Err(()),
+            text => Ok(text),
+        },
     }
 }
+
+/// What keeper's index of a drive's notes goes by, which holds a note by its
+/// file and none of the map's tags.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteRules {
+    /// The document.
+    pub document: String,
+    /// The files that a tag of the map leaves out, by their paths in the drive,
+    /// and what it leaves of them.
+    pub tagged: BTreeMap<String, SearchLeaves>,
+}
+
+/// The rules `source`'s drive goes by; `None` where its document cannot be read
+/// or followed or is not settled, and what was left out before still is. The
+/// index of the map reads them so itself; this is for keeper's other one, of a
+/// person's notes.
+#[must_use]
+pub fn rules(source: &Source, general: General<'_>) -> Option<NoteRules> {
+    // The server may not take a change that is on its way to it.
+    let writes = source.replica.row_writes(TABLE, SEARCH_KEY, None).ok()?;
+    if source.replica.state().link != LinkState::Local && !writes.pending.is_empty() {
+        return None;
+    }
+    let own = Row::read(source, SEARCH_KEY).ok()?.text;
+    let doc = match text_of(own, general).ok()? {
+        Some(text) => SearchDoc::parse(&text).ok()?,
+        None => SearchDoc::default(),
+    };
+    let mut tagged: BTreeMap<String, SearchLeaves> = BTreeMap::new();
+    for (line, reach) in doc.lines() {
+        let Some(tag) = line.tag() else { continue };
+        for row in rows(source, TAGGED, &[json!(source.database), json!(tag)]).ok()? {
+            let leaves = tagged
+                .entry(text(&row, "path").to_owned())
+                .or_insert(SearchLeaves::All);
+            *leaves = leaves.reach().min(reach).into();
+        }
+    }
+    Some(NoteRules {
+        document: doc.render(),
+        tagged,
+    })
+}
+
+/// The live files whose node has the tag `?2` or one below it, by their paths
+/// from their drives' roots, which are their own parents.
+const TAGGED: &str = "WITH RECURSIVE above (parent, path, depth) AS ( \
+       SELECT f.parent_id, f.name, 0 FROM files_entries f \
+         WHERE f.domain = ?1 AND f.kind = 'file' AND f.lifecycle = 'live' AND f.id IN \
+         (SELECT r.entry_id FROM kg_node_tags nt JOIN kg_tags t ON t.id = nt.tag_id \
+          JOIN kg_file_refs r ON r.graph = nt.graph AND r.node_id = nt.node_id \
+          WHERE nt.graph = ?1 \
+          AND (t.text = ?2 OR substr(t.text, 1, length(?2) + 1) = ?2 || '/')) \
+       UNION ALL \
+       SELECT p.parent_id, p.name || '/' || a.path, a.depth + 1 FROM above a \
+         JOIN files_entries p ON p.id = a.parent \
+         WHERE p.id <> p.parent_id AND a.depth < 256) \
+     SELECT a.path AS path FROM above a JOIN files_entries p ON p.id = a.parent \
+     WHERE p.id = p.parent_id";
 
 /// The document's text in the general domain's replica.
 fn text_in(replica: &dyn Replica) -> Option<String> {
@@ -229,6 +306,9 @@ pub fn read(
         lines.push(drive.line(target.source, line, reach)?);
     }
     let (said, saving) = said(target)?;
+    let fixed = fixed(target);
+    // Said, where it is fixed for another reason.
+    let said = held.unsure.clone().filter(|_| fixed.is_some()).or(said);
     let place = match node {
         Some(node) => drive.place(target.source, &held.doc, node)?,
         None => None,
@@ -239,8 +319,8 @@ pub fn read(
         from: held.from,
         lines,
         max_mb: held.doc.max_mb(),
-        fixed: fixed(target),
-        said: held.fault.or(said),
+        fixed: fixed.or(held.unsure),
+        said,
         saving,
         place,
     })
@@ -261,7 +341,11 @@ pub fn change(
     if let Some(fixed) = fixed(target) {
         return Ok(Some(fixed));
     }
-    let doc = Held::of(target, general)?.doc;
+    let held = Held::of(target, general)?;
+    if let Some(unsure) = held.unsure {
+        return Ok(Some(unsure));
+    }
+    let doc = held.doc;
     let next = match change {
         SearchLeftOutChange::MaxMb { max_mb } => doc
             .with_max_mb(*max_mb)
@@ -288,6 +372,12 @@ pub fn change(
     }
     save(target, SEARCH_KEY, &text, now_ms)?;
     Ok(None)
+}
+
+/// Whether the last change made here is on its way.
+#[must_use]
+pub fn saving(target: &Target<'_>) -> bool {
+    said(target).is_ok_and(|(_, saving)| saving)
 }
 
 /// Why nobody at this device changes `target`'s document.
@@ -351,6 +441,9 @@ fn sentence(why: &NotPublished) -> &'static str {
     }
 }
 
+/// The folders read at once.
+const PAGE: usize = 4096;
+
 /// The folders of a domain's drives and how many live files each holds itself.
 struct Drive {
     /// Each folder's parent and its name.
@@ -366,18 +459,29 @@ impl Drive {
             children: HashMap::new(),
             files: HashMap::new(),
         };
-        let asked = [json!(source.database)];
+        // A page at a time: the replica has one reader for everybody.
         let folders = "SELECT id, parent_id, name FROM files_entries \
-             WHERE domain = ?1 AND kind = 'dir' AND lifecycle = 'live'";
-        for row in rows(source, folders, &asked)? {
-            let (id, parent) = (text(&row, "id"), text(&row, "parent_id"));
-            if id != parent {
-                let beside = drive.children.entry(parent.to_owned()).or_default();
-                beside.push(id.to_owned());
+             WHERE domain = ?1 AND kind = 'dir' AND lifecycle = 'live' AND id > ?2 \
+             ORDER BY id LIMIT ?3";
+        let mut after = String::new();
+        loop {
+            let asked = [json!(source.database), json!(after), json!(PAGE)];
+            let page = rows(source, folders, &asked)?;
+            for row in &page {
+                let (id, parent) = (text(row, "id"), text(row, "parent_id"));
+                if id != parent {
+                    let beside = drive.children.entry(parent.to_owned()).or_default();
+                    beside.push(id.to_owned());
+                }
+                let place = (parent.to_owned(), text(row, "name").to_owned());
+                drive.folders.insert(id.to_owned(), place);
             }
-            let place = (parent.to_owned(), text(&row, "name").to_owned());
-            drive.folders.insert(id.to_owned(), place);
+            match page.last() {
+                Some(last) if page.len() == PAGE => after = text(last, "id").to_owned(),
+                _ => break,
+            }
         }
+        let asked = [json!(source.database)];
         let files = "SELECT parent_id, count(*) AS files FROM files_entries \
              WHERE domain = ?1 AND kind = 'file' AND lifecycle = 'live' GROUP BY parent_id";
         for row in rows(source, files, &asked)? {

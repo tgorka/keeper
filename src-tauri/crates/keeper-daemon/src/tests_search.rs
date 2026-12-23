@@ -409,16 +409,27 @@ async fn what_the_drive_leaves_out_is_not_found_through_keeperd() {
     let w = World::new().await;
     w.until_built().await;
     let replica = Arc::clone(&w.hq.sources()[0].replica);
+    let server = keeper_ports::server::ServerUrl::parse(TEST_SERVER);
+    let server = server.unwrap().unwrap();
+    let file = keeper_core::hq::databases::replica(w.dir.path(), &server, DB, "ana");
+    // As a sync leaves it there: a change made here counts once the server took
+    // it. A row of the drive then says that something moved.
     let rules = |text: &str| {
-        let Value::Object(values) = json!({
+        let db = rusqlite::Connection::open(&file).expect("the replica");
+        db.busy_timeout(Duration::from_secs(5)).expect("waits");
+        db.execute("DELETE FROM config_values", [])
+            .expect("no other");
+        let row = json!({
             "key": "drive/search.toml", "dir": DB, "value": json!(text).to_string(),
             "value_blob": null, "revision": 1, "issuer": "ana", "updated_at_ms": 1,
             "author_actor": "ana", "author_client": "dev1",
-        }) else {
+        });
+        insert(&db, "config_values", &row);
+        let Value::Object(values) = entry("dir1", "root1", "notes", None) else {
             unreachable!()
         };
         let op = RowOp::Upsert {
-            table: "config_values".to_owned(),
+            table: "files_entries".to_owned(),
             values,
             base_version: None,
         };

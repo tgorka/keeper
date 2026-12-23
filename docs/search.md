@@ -120,18 +120,20 @@ tag, with all below it (`tag:life/health` stands for `life/health/sleep` too), a
   many files it stands for, and takes tags as well. There you also say how large a file may be to have
   its meaning read (16 MB unless you say otherwise; a text over 2 MiB is found by its name in any case).
 - **`temp` is never searched**, on no device and whatever a list says.
-- A tag is one the file has on the map. In your notes it is the note's own too.
+- A tag is one the file has on the map. In your notes it is one the note has itself, too.
 - The list is the drive's, so it holds on every device and for everybody in the drive. Its owner changes
   it. A drive with no list of its own goes by the organisation's.
 - **No file is deleted or moved by it**, and it says nothing of who may read a file.
 
-What was made of a folder goes within seconds of its being left out: its words, its passages and its
-meanings, from the disk too. When you include it again it comes back: where its words were kept, only its
-meaning is read anew, and otherwise its files are read again, those that are on this device or that
-keeper fetches for the search.
+What was made of a folder goes within seconds of your keeper server having taken the change: its words,
+its passages and its meanings. Traces of its words in the index's file are written over within the hour.
+When you include it again it comes back: where its words were kept, only its meaning is read anew, and
+otherwise its files are read again, those that are on this device or that keeper fetches for the search.
 
-The search of your [notes](notes.md#finding-text) goes by the same list. The list of recordings, the
-search of chats and of sessions do not: none of them is a search of a drive's text.
+The search of your [notes](notes.md#finding-text) goes by the same list. What reads the drive itself and
+no index goes by none: the search of everything (`⌘⇧F`), which reads the files, a filter in a stone's own
+list, and the map's search for the moment in which its index opens, or where there is none, by names,
+descriptions and properties. Nor do the searches of recordings, of chats and of sessions.
 
 The list is `drive/search.toml` in the drive's shared configuration, which the organisation's own drive
 holds for everybody else's:
@@ -148,8 +150,10 @@ max_mb = 16                       # a larger file has none
 ```
 
 What `words` leaves out, `meaning` leaves out too. `temp` may stand in either and changes nothing. A key
-or a line keeper does not know has the whole document refused; what was left out before then still is, and
-Settings says why.
+or a line keeper does not know has the whole document refused; what was left out before then still is,
+Settings says why, and keeper changes nothing of such a list. On a device that never could read one, and
+until the list has come to it, no meaning is read of anything. `keeper-cli serve` goes by the
+organisation's list where it is given that drive with `--home`.
 
 ### Which model reads the meanings
 

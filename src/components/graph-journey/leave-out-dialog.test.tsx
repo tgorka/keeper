@@ -84,8 +84,18 @@ describe("a stone's menu", () => {
     fireEvent.click(await it.findByRole("radio", { name: "Found by its name only" }));
     fireEvent.click(it.getByRole("button", { name: "Save" }));
     expect(await it.findByRole("status")).toHaveTextContent(said);
+    await waitFor(() => expect(it.getByRole("button", { name: "Close" })).toHaveFocus());
     expect(it.getByRole("radio", { name: "Searched in full" })).toBeChecked();
     fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("closes while the server is still asked", async () => {
+    port.change.mockReturnValue(new Promise(() => {}));
+    const it = await dialog();
+    fireEvent.click(await it.findByRole("radio", { name: "Found by its name only" }));
+    fireEvent.click(it.getByRole("button", { name: "Save" }));
+    fireEvent.click(it.getByRole("button", { name: "Close" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 

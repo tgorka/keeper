@@ -62,6 +62,7 @@ use keeper_core::notes::vm::{
 use keeper_core::notes::{links, naming, recording_note, tags, templates, NotesError};
 use keeper_core::platform::Platform;
 use keeper_folder::exclude::ExcludeSet;
+use keeper_settings::left_out::{NoteRules, SearchLeaves};
 use keeper_settings_api::search::{Reach, SearchDoc};
 use tauri::{AppHandle, Manager};
 use tokio::sync::{mpsc, watch};
@@ -659,7 +660,7 @@ async fn reconcile(
     let mut rules = Rules::of(&vault).await;
     embedding.lexical_refused = !sync_search(
         &vault,
-        &rules.doc,
+        &rules.now,
         &state,
         &search,
         &search_progress,
@@ -699,7 +700,7 @@ async fn reconcile(
                         embedding.complete = false;
                         embedding.lexical_refused = !sync_search(
                             &vault,
-                            &rules.doc,
+                            &rules.now,
                             &state,
                             &search,
                             &search_progress,
@@ -743,7 +744,7 @@ async fn reconcile(
                 cold_start(&app, &vault, &mut state, &index, &progress).await;
                 embedding.lexical_refused = !sync_search(
                     &vault,
-                    &rules.doc,
+                    &rules.now,
                     &state,
                     &search,
                     &search_progress,
@@ -830,7 +831,7 @@ async fn reconcile(
                     embedding.complete = false;
                     embedding.lexical_refused = !sync_search(
                         &vault,
-                        &rules.doc,
+                        &rules.now,
                         &state,
                         &search,
                         &search_progress,
@@ -930,13 +931,41 @@ type SearchWriter = Arc<Mutex<Option<SearchIndex>>>;
 /// How often it is asked whether the drive leaves out something else now (D-60).
 const RULES: Duration = Duration::from_secs(15);
 
-/// The document last gone by, beside the index it was gone by for: a drive opens
-/// some time after its vault does.
-const RULES_FILE: &str = "left-out.toml";
+/// What was last gone by, beside the index it was gone by for: a drive opens some
+/// time after its vault does.
+const RULES_FILE: &str = "left-out.json";
 
-/// What the vault's drive leaves out of the search.
-struct Rules {
+/// What a drive leaves out of the search, as the index of its notes needs it.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct LeftOut {
     doc: SearchDoc,
+    /// By a tag of the map, which the note itself may not have: the files' paths
+    /// in the drive.
+    tagged: BTreeMap<String, SearchLeaves>,
+}
+
+impl LeftOut {
+    /// `None` for a document nobody can follow.
+    fn of(rules: NoteRules) -> Option<Self> {
+        let doc = SearchDoc::parse(&rules.document).ok()?;
+        let tagged = rules.tagged;
+        Some(Self { doc, tagged })
+    }
+
+    /// What is left of a note, by its folder in the drive, its tags and its size.
+    fn reach(&self, vault: &Vault, entry: &IndexEntry) -> Reach {
+        let path = crate::notes_files::drive_rel(vault, &entry.path);
+        let tags = entry.tags.iter().map(String::as_str);
+        let tagged = self.tagged.get(&path).map(|leaves| leaves.reach());
+        self.doc
+            .file(&path, tags, entry.size)
+            .min(tagged.unwrap_or(Reach::Meaning))
+    }
+}
+
+/// What the vault's drive leaves out of the search, followed.
+struct Rules {
+    now: LeftOut,
     /// The drive said so, now or the last time. Until then no note is given to a
     /// model.
     known: bool,
@@ -945,13 +974,14 @@ struct Rules {
 
 impl Rules {
     async fn of(vault: &Vault) -> Self {
-        let kept = std::fs::read_to_string(vault.keeper_dir().join(RULES_FILE))
+        let kept = std::fs::read(vault.keeper_dir().join(RULES_FILE))
             .ok()
-            .and_then(|text| SearchDoc::parse(&text).ok());
+            .and_then(|kept| serde_json::from_slice(&kept).ok())
+            .and_then(LeftOut::of);
         let mut rules = Self {
             // A vault on no drive has none.
             known: kept.is_some() || !crate::notes_files::is_files_vault(vault),
-            doc: kept.unwrap_or_default(),
+            now: kept.unwrap_or_default(),
             again: Instant::now(),
         };
         rules.moved(vault).await;
@@ -963,7 +993,7 @@ impl Rules {
         if Instant::now() < self.again || !crate::notes_files::is_files_vault(vault) {
             return false;
         }
-        let Some(doc) = Self::told(vault).await else {
+        let Some(told) = Self::told(vault).await else {
             // Not open yet, or a document nobody can follow.
             if self.known {
                 self.again = Instant::now() + RULES;
@@ -971,30 +1001,26 @@ impl Rules {
             return false;
         };
         self.again = Instant::now() + RULES;
-        if self.known && doc == self.doc {
+        let kept = serde_json::to_vec(&told);
+        let Some(now) = LeftOut::of(told).filter(|now| !self.known || *now != self.now) else {
             return false;
-        }
+        };
         let dir = vault.keeper_dir();
-        let kept = std::fs::create_dir_all(&dir)
-            .and_then(|()| std::fs::write(dir.join(RULES_FILE), doc.render()));
+        let kept = kept.map_err(std::io::Error::from).and_then(|kept| {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join(RULES_FILE), kept)
+        });
         if let Err(error) = kept {
             tracing::warn!(vault = %vault.id, %error, "notes: what the drive leaves out is not kept");
         }
         self.known = true;
-        std::mem::replace(&mut self.doc, doc) != self.doc
+        std::mem::replace(&mut self.now, now) != self.now
     }
 
-    async fn told(vault: &Vault) -> Option<SearchDoc> {
+    async fn told(vault: &Vault) -> Option<NoteRules> {
         let held = crate::files_drives::by_id(&vault.id)?;
         crate::left_out_ipc::rules(held.domain).await
     }
-}
-
-/// What `rules` leave of a note, by its folder in the drive, its tags and its
-/// size.
-fn reach_of(vault: &Vault, rules: &SearchDoc, entry: &IndexEntry) -> Reach {
-    let path = crate::notes_files::drive_rel(vault, &entry.path);
-    rules.file(&path, entry.tags.iter().map(String::as_str), entry.size)
 }
 
 /// What a note is known by to be as the index has it: a file's state, and
@@ -1048,7 +1074,7 @@ fn publish_search_stats(index: &SearchIndex, progress: &watch::Sender<NoteSearch
 
 async fn sync_search(
     vault: &Vault,
-    rules: &SearchDoc,
+    rules: &LeftOut,
     state: &ReconcilerState,
     writer: &SearchWriter,
     progress: &watch::Sender<NoteSearchStateVm>,
@@ -1074,7 +1100,7 @@ async fn sync_search(
     };
     let (mut nothing, mut silent) = (HashSet::new(), HashSet::new());
     for entry in state.entries.values() {
-        match reach_of(vault, rules, entry) {
+        match rules.reach(vault, entry) {
             Reach::Nothing => nothing.insert(entry.id.clone()),
             Reach::Name | Reach::Words => silent.insert(entry.id.clone()),
             Reach::Meaning => false,
@@ -1108,7 +1134,7 @@ async fn sync_search(
                 SearchChange::Replace(entry, _) if nothing.contains(&entry.id) => index.remove_note(&entry.id),
                 SearchChange::Replace(entry, text) => {
                     let (_, offset) = Frontmatter::parse(&text);
-                    let reach = reach_of(&vault, &rules, &entry);
+                    let reach = rules.reach(&vault, &entry);
                     let stat = search_stat(&entry, reach);
                     let whole = NoteDoc {
                         id: &entry.id, path: &entry.path, title: &entry.title,
@@ -1130,7 +1156,7 @@ async fn sync_search(
         };
         if cold {
             for (ordinal, entry) in entries.iter().enumerate() {
-                let stat = search_stat(entry, reach_of(&vault, &rules, entry));
+                let stat = search_stat(entry, rules.reach(&vault, entry));
                 if stats.get(&entry.id) != Some(&stat) && !nothing.contains(&entry.id) {
                     if let Some(text) = read_bounded(&vault.root, &entry.path) {
                         failed |= !apply(SearchChange::Replace(Box::new(entry.clone()), text));
@@ -3773,7 +3799,7 @@ mod tests {
     #[tokio::test]
     async fn search_keeps_a_renamed_id_when_the_old_path_removal_arrives_last() {
         let vault = test_vault("search-rename");
-        let all = SearchDoc::default();
+        let all = LeftOut::default();
         let text = "Taxes belong in the body, far from the note title.";
         let mut original = entry("z.md", stat(text.len() as u64, 1, 1));
         original.id = "stable-note".to_owned();
@@ -3901,7 +3927,17 @@ mod tests {
             ids
         };
         let all = ["c.md", "drafts/b.md", "private/a.md"];
-        let none = SearchDoc::default();
+        let none = LeftOut::default();
+        let by = |document: &str, tagged: &[&str]| {
+            let tagged = tagged
+                .iter()
+                .map(|path| ((*path).to_owned(), SearchLeaves::Name));
+            LeftOut::of(NoteRules {
+                document: document.to_owned(),
+                tagged: tagged.collect(),
+            })
+            .expect("rules")
+        };
         assert!(sync_search(&vault, &none, &state, &writer, &progress, None, false).await);
         assert_eq!(
             (found("taxes"), embed()),
@@ -3913,7 +3949,7 @@ mod tests {
 
         let rules = "version = 1\n[words]\nexclude = [\"wiki/private\"]\n\
              [meaning]\nexclude = [\"wiki/drafts\"]\n";
-        let rules = SearchDoc::parse(rules).expect("rules");
+        let rules = by(rules, &[]);
         assert!(sync_search(&vault, &rules, &state, &writer, &progress, None, false).await);
         assert_eq!(found("taxes"), ["c.md", "drafts/b.md"]);
         assert_eq!(found("alder"), ["private/a.md"], "its name still is found");
@@ -3926,10 +3962,11 @@ mod tests {
         assert_eq!((found("taxes").len(), embed().len()), (2, 1));
 
         let tagged = "version = 1\n[words]\nexclude = [\"tag:life\"]\n";
-        let tagged = SearchDoc::parse(tagged).expect("rules");
+        // One by its own tag, one by the map's alone.
+        let tagged = by(tagged, &["wiki/drafts/b.md"]);
         assert!(sync_search(&vault, &tagged, &state, &writer, &progress, None, false).await);
-        assert_eq!(found("taxes"), ["drafts/b.md", "private/a.md"]);
-        assert_eq!(embed(), ["drafts/b.md", "private/a.md"]);
+        assert_eq!(found("taxes"), ["private/a.md"]);
+        assert_eq!(embed(), ["private/a.md"]);
         assert!(vault.join("private/a.md").exists(), "no file goes");
 
         vault.config.subfolder = "temp/wiki".to_owned();

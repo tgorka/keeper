@@ -2957,14 +2957,18 @@ planning tree) built keeper's half; the server's passages, vectors and descripti
   that has none begins with what the general one says, so nothing is let in by surprise. Of the general
   domain nothing else is read, and of any other drive nothing (INV-1).
 - **What cannot be followed changes nothing.** An unknown key is refused, as with a connection (D-56): a
-  misspelt `exclude` must not look as if it counted. The index then keeps to the last list it went by.
+  misspelt `exclude` must not look as if it counted. The index then keeps to the last list it went by, and
+  keeper changes nothing of such a document, since what it left out would be gone from it.
+- **Not known is not "nothing".** A list that has not come to a device yet, the drive's or the general one,
+  is waited for: the last one holds, and with none before it nothing is given to a model. A change made
+  here counts once the server has taken it, since one it refuses would cost hours of reading for nothing.
 - **Taken away at the next pass**, passages, words and vectors, the vectors at once and not after the ten
   minutes a moved file is given; and swept from the disk as what is deleted is. What only lost its meaning
   has it read again from the words that are held, so it comes back also where its bytes are gone.
 - **An index made before is brought up**, not made anew: a first build embeds a large drive for hours.
 - **Keeper's other index goes by it as well**, `search.db` of a drive's notes, which gives passages to the
   model a person chose. The index of recordings holds their titles, people and tags and none of a drive's
-  text, and does not.
+  text, and does not. What reads the drive itself, as `⌘⇧F` does, makes nothing of a file and is not held to it.
 - **Who may change it:** the drive's owner, by the contract's rule for shared configuration. No role reaches
   a device, so keeper offers the change in a personal and a group's drive and says what the server
   answered; the general domain's is the operator's. As with a home document, no operation of the catalogue

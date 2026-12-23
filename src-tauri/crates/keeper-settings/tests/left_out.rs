@@ -5,11 +5,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use keeper_ports::{Rejection, Replica, ReplicaSpec, RowOp, Source};
+use keeper_ports::{Rejection, Replica, ReplicaSpec, RowOp, Source, Unit};
 use keeper_replica::SyncularReplica;
 use keeper_settings::left_out::{
-    change, read, SearchLeaves as Leaves, SearchLeftOutChange as Change, SearchLeftOutFrom as From,
-    SearchLeftOutVm,
+    change, read, rules, SearchLeaves as Leaves, SearchLeftOutChange as Change,
+    SearchLeftOutFrom as From, SearchLeftOutVm,
 };
 use keeper_settings::publish::{send_waiting, Target};
 use keeper_settings_api::search::{SearchDoc, SEARCH_KEY};
@@ -173,6 +173,13 @@ fn each_line_says_how_many_files_it_leaves_out() {
     );
     assert_eq!(own.max_mb, 4);
 
+    // The index of the notes is told the files of a tag of the map, too.
+    let told = rules(&source, None).expect("rules");
+    let doc = SearchDoc::parse(&told.document).expect("a document");
+    assert_eq!(doc.lines().count(), 3);
+    let tagged: Vec<_> = told.tagged.into_iter().collect();
+    assert_eq!(tagged, [("files/Code/13.md".to_owned(), Leaves::Words)]);
+
     // A stone's folder.
     let place = |node: u32| {
         let vm = read(&to, "Mine", None, Some(&id(node))).expect("reads");
@@ -196,8 +203,13 @@ fn each_line_says_how_many_files_it_leaves_out() {
     // One nobody can follow says so, and is not taken for an empty one.
     let row = upsert("config_values", document("own", "version = 1\n[wrds]\n"));
     source.replica.mutate(vec![row]).expect("rows");
+    // It is changed no more than it is followed: nothing would be left of it.
     let broken = read(&to, "Mine", None, None).expect("reads");
-    assert!(broken.said.expect("why").contains("It is not followed"));
+    let fixed = broken.fixed.expect("why");
+    assert!(fixed.contains("follows none of it"), "{fixed}");
+    let more = change(&to, None, &line("files", Leaves::Name), 7).expect("answers");
+    assert_eq!(more, Some(fixed));
+    assert_eq!(rules(&source, None), None);
     source.replica.close();
     source.replica.join();
 }
@@ -214,6 +226,8 @@ struct Device {
 impl Device {
     fn new(hub: &Hub, database: &str, client: &str, kind: DomainKind) -> Self {
         let (source, replica) = hub.source(database, "ana", client);
+        let unit = Unit::of("dir", database);
+        replica.subscribe(unit).expect("a unit");
         let device = Self {
             source,
             replica,
@@ -334,6 +348,24 @@ fn what_may_not_be_changed_says_why_and_writes_nothing() {
     assert!(said.contains("Only the owner of this drive"), "{said}");
     assert_eq!(vm.lines.len(), 1, "the list is as it was");
     assert_eq!(stored(&hub), None);
+}
+
+/// A drive of which nobody knows yet whether the organisation's list holds for it
+/// is not changed: that list would be left behind for good.
+#[test]
+fn nothing_is_changed_before_the_general_list_is_here() {
+    let (hub, everyone) = (Hub::new(), Hub::new());
+    let own = Device::new(&hub, "own", "ana.1", DomainKind::Personal);
+    let (general, _) = everyone.source("makidrive", "ana", "ana.1");
+    let to = target(&own.source, own.kind, own.waiting.path());
+    let general = Some(general.replica.as_ref());
+    let vm = read(&to, "Mine", general, None).expect("reads");
+    let fixed = vm.fixed.expect("why");
+    assert!(fixed.contains("not on this device yet"), "{fixed}");
+    let said = change(&to, general, &line("files", Leaves::Name), 7);
+    assert_eq!(said.expect("answers"), Some(fixed));
+    assert_eq!(rules(&own.source, general), None);
+    assert!(hub.rows("config_values").is_empty());
 }
 
 /// Without a link it waits, and is written once there is one.

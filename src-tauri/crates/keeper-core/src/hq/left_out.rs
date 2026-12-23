@@ -9,10 +9,13 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use keeper_accounts_api::DomainKind;
 use keeper_ports::{Replica, Source};
-use keeper_settings::left_out::{change, read, rules, SearchLeftOutChange, SearchLeftOutVm};
+use keeper_settings::left_out::{
+    change, is_here, read, rules, saving, NoteRules, SearchLeftOutChange, SearchLeftOutVm,
+};
 use keeper_settings::publish::Target;
 
 use crate::hq::home::kind;
@@ -21,6 +24,10 @@ use crate::hq::{lock, sessions, Hq};
 /// Why a drive's list is not changed here yet.
 const NOT_HERE: &str =
     "This drive's settings are not on this device yet. They come with its next sync.";
+
+/// How long a change waits for the server's word on it, and how often it looks.
+const ANSWER: Duration = Duration::from_secs(3);
+const LOOK: Duration = Duration::from_millis(100);
 
 /// One domain this device holds.
 struct Held {
@@ -45,11 +52,9 @@ impl Held {
         })
     }
 
-    /// Whether the domain's directory unit, which holds its documents, was
-    /// pulled: before that, what a write would replace is not known.
+    /// Whether what a write would replace is known.
     fn is_here(&self) -> bool {
-        let granted = self.source.replica.granted("config_values", "dir");
-        granted.is_ok_and(|dirs| dirs.contains(&self.source.database))
+        is_here(self.source.replica.as_ref())
     }
 }
 
@@ -89,14 +94,15 @@ impl Hq {
             .collect()
     }
 
-    /// What `domain` leaves out of the search, as a document, for the index of its
-    /// notes; `None` where it is not known now. Blocking, and quick: it counts
-    /// nothing.
+    /// What `domain` leaves out of the search, for the index of its notes; `None`
+    /// where it is not known now. Blocking, and quick: it counts nothing.
     #[must_use]
-    pub fn search_rules(&self, domain: &str) -> Option<String> {
+    pub fn search_rules(&self, domain: &str) -> Option<NoteRules> {
         let held = self.domains_held(Some(domain)).pop()?;
         let general = self.general_beside(&held);
-        rules(&held.source, general.as_deref()).map(|rules| rules.render())
+        held.is_here()
+            .then(|| rules(&held.source, general.as_deref()))
+            .flatten()
     }
 
     /// The person makes `change` of what `domain` leaves out of the search. How
@@ -120,6 +126,11 @@ impl Hq {
         } else {
             None
         };
+        // Most often the server answers at once, and the files are counted once.
+        let began = Instant::now();
+        while refused.is_none() && held.with(saving) && began.elapsed() < ANSWER {
+            std::thread::sleep(LOOK);
+        }
         let mut vm = self.left_out_of(&held, node)?;
         vm.said = refused.or(vm.said);
         Some(vm)

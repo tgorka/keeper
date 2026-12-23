@@ -36,6 +36,9 @@ const PASS_REST: Duration = Duration::from_secs(1);
 /// what a look may miss is missed no longer.
 const WHOLE: Duration = Duration::from_secs(60 * 60);
 
+/// When it is asked again what became of a change of what the drive leaves out.
+const RULES: Duration = Duration::from_secs(2);
+
 /// When a text that was not here is asked for again once its row changed, whose
 /// bytes come some time later, or once it was told to have come; twice as late
 /// every time, for a minute. Else once an hour: most files of a large drive are
@@ -200,6 +203,10 @@ struct Writer<'a> {
     /// What the drive left out then, and where its folders were.
     rules: Option<SearchDoc>,
     places: Option<Places>,
+    /// That is known: until then nothing is given to the encoder.
+    ruled: bool,
+    /// When it is asked for again though no row moved.
+    rules_at: Option<Instant>,
     /// When the next pass may begin.
     pass_at: Instant,
     missing: Waiting,
@@ -265,6 +272,8 @@ impl<'a> Writer<'a> {
             whole_at: Instant::now(),
             rules: None,
             places: None,
+            ruled: false,
+            rules_at: None,
             pass_at: Instant::now(),
             missing: Waiting::new(MISSING_FIRST, MISSING_FEW, MISSING_LAST),
             caught_up: false,
@@ -508,10 +517,13 @@ impl<'a> Writer<'a> {
             own: state.rows,
             default: default.map(|states| states.borrow_and_update().rows),
         };
-        let changed = self.seen != Some(now);
         let began = Instant::now();
+        let changed = self.seen != Some(now) || self.rules_at.is_some_and(|at| at <= began);
         if changed && began >= self.pass_at {
-            let rules = left::rules(drive, db)?;
+            let told = left::rules(drive, db, self.rules.as_ref())?;
+            self.ruled = told.known;
+            self.rules_at = told.again.then(|| began + RULES);
+            let rules = told.rules;
             let ruled = self.rules.as_ref() != Some(&rules);
             if !ruled && self.seen.is_some_and(|seen| seen.own == now.own) {
                 // A row of the general domain that says nothing of the search.
@@ -540,7 +552,9 @@ impl<'a> Writer<'a> {
                 if moved.any {
                     self.forget_at.get_or_insert(began + FORGET);
                 }
-                if moved.gone {
+                // Also what went with a pass that did not come to its end.
+                let left = self.sweep_at.is_none() && store::get(db, write::SWEEP)?.is_some();
+                if moved.gone || left {
                     self.gone();
                 }
             }
@@ -641,6 +655,7 @@ impl<'a> Writer<'a> {
         }
         let next = [
             changed.then_some(self.pass_at),
+            self.rules_at.map(|at| at.max(self.pass_at)),
             self.missing.next(),
             self.slow.at,
             self.made_at,
@@ -727,6 +742,9 @@ impl<'a> Writer<'a> {
         let (Some(encoder), Some(db)) = (&self.drive.encoder, &self.db) else {
             return Ok(());
         };
+        if !self.ruled {
+            return Ok(());
+        }
         while self.room() {
             if self.line.is_empty() {
                 let again = self.failed_passages.come();

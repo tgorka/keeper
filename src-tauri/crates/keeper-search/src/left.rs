@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use keeper_ports::Replica;
+use keeper_ports::{LinkState, Replica};
 use keeper_settings_api::search::{Reach, SearchDoc, SEARCH_KEY};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -17,35 +17,94 @@ use crate::write::{number, rows, text, Folders, Place, Stopping, PAGE};
 /// The document last gone by, for when the drive's own cannot be read.
 const LAST: &str = "left out";
 
+const TABLE: &str = "config_values";
+
+/// The rules a drive goes by, as they are known now.
+pub struct Told {
+    pub rules: SearchDoc,
+    /// They are the drive's, now or the last time they could be read. Until they
+    /// are nothing is given to the model.
+    pub known: bool,
+    /// A change made here is on its way, and no row need move when the server
+    /// has taken it or not: to be asked again.
+    pub again: bool,
+}
+
 /// The rules `drive` goes by: its own document, else the general domain's, else
-/// none but `temp`. One that cannot be read or followed changes nothing: what
-/// was left out before still is.
-pub fn rules(drive: &Drive, db: &Connection) -> Result<SearchDoc, Trouble> {
-    let found = match document(drive.source.replica.as_ref()) {
-        Ok(None) => drive.default.as_deref().map_or(Ok(None), document),
+/// none but `temp`. While that cannot be told, those of `last` time: what was
+/// left out before still is.
+pub fn rules(drive: &Drive, db: &Connection, last: Option<&SearchDoc>) -> Result<Told, Trouble> {
+    let found = match said(drive.source.replica.as_ref()) {
+        Said::Nothing => drive.default.as_deref().map_or(Said::Nothing, said),
         own => own,
     };
-    let read = found.and_then(|text| match text {
-        Some(text) => SearchDoc::parse(&text).map_err(|fault| fault.to_string()),
-        None => Ok(SearchDoc::default()),
-    });
-    let last = store::get(db, LAST)?;
-    match read {
-        Ok(rules) => {
+    let kept = store::get(db, LAST)?;
+    let (why, again) = match found {
+        Said::Rules(_) | Said::Nothing => {
+            let rules = match found {
+                Said::Rules(rules) => rules,
+                _ => SearchDoc::default(),
+            };
             let now = rules.render();
-            if last.as_deref() != Some(&now) {
+            if kept.as_deref() != Some(&now) {
                 store::set(db, LAST, &now)?;
             }
-            Ok(rules)
+            return Ok(Told {
+                rules,
+                known: true,
+                again: false,
+            });
         }
-        Err(why) => {
-            tracing::debug!(
-                domain = %drive.source.database, %why,
-                "search: what the drive leaves out is not read, and stays as it was"
-            );
-            let last = last.and_then(|last| SearchDoc::parse(&last).ok());
-            Ok(last.unwrap_or_default())
-        }
+        Said::OnItsWay => ("a change of it is on its way".to_owned(), true),
+        Said::Unsure(why) => (why, false),
+    };
+    tracing::debug!(
+        domain = %drive.source.database, %why,
+        "search: what the drive leaves out is not known now, and stays as it was"
+    );
+    // An index made anew has forgotten it, and who writes it may not have.
+    let kept = kept.and_then(|kept| SearchDoc::parse(&kept).ok());
+    let last = kept.or_else(|| last.cloned());
+    Ok(Told {
+        known: last.is_some(),
+        rules: last.unwrap_or_default(),
+        again,
+    })
+}
+
+/// What a domain's replica says of its document.
+#[derive(Debug, PartialEq, Eq)]
+enum Said {
+    Rules(SearchDoc),
+    /// The domain has none.
+    Nothing,
+    /// The server has not taken a change made here yet, and may not: a folder
+    /// left out for a moment would be read anew for hours.
+    OnItsWay,
+    /// It cannot be read or followed, or is not on this device yet.
+    Unsure(String),
+}
+
+fn said(replica: &dyn Replica) -> Said {
+    // One with no link has all it will have, and nobody to take a change.
+    let linked = replica.state().link != LinkState::Local;
+    let writes = replica.row_writes(TABLE, SEARCH_KEY, None);
+    if linked && writes.is_ok_and(|writes| !writes.pending.is_empty()) {
+        return Said::OnItsWay;
+    }
+    match document(replica) {
+        Ok(Some(text)) => match SearchDoc::parse(&text) {
+            Ok(rules) => Said::Rules(rules),
+            Err(fault) => Said::Unsure(fault.to_string()),
+        },
+        Ok(None) => match replica.granted(TABLE, "dir") {
+            Ok(here) if linked && here.is_empty() => {
+                Said::Unsure("it is not on this device yet".to_owned())
+            }
+            Ok(_) => Said::Nothing,
+            Err(error) => Said::Unsure(error.to_string()),
+        },
+        Err(why) => Said::Unsure(why),
     }
 }
 
@@ -176,5 +235,50 @@ fn records(
             return Ok(());
         }
         after = text(page, "last").to_owned();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use keeper_ports::Unit;
+    use keeper_testkit::hub::Hub;
+
+    use super::*;
+    use crate::tests::rules_row;
+
+    const CODE: &str = "version = 1\n[words]\nexclude = [\"files/code\"]\n";
+
+    /// A change counts once the server took it, and one it refuses never did:
+    /// what a moment of it took away would be read anew for hours.
+    #[test]
+    fn a_change_on_its_way_is_not_gone_by() {
+        let hub = Hub::new();
+        let replica = hub.replica("ana.1");
+        replica.subscribe(Unit::of("dir", "own")).expect("a unit");
+        replica.sync_now();
+        assert_eq!(said(replica.as_ref()), Said::Nothing);
+        replica.set_held(true);
+        replica.mutate(vec![rules_row("own", CODE)]).expect("a row");
+        assert_eq!(said(replica.as_ref()), Said::OnItsWay);
+        replica.set_held(false);
+        replica.sync_now();
+        let rules = SearchDoc::parse(CODE).expect("rules");
+        assert_eq!(said(replica.as_ref()), Said::Rules(rules));
+    }
+
+    #[test]
+    fn no_row_says_nothing_before_the_domain_s_documents_are_here() {
+        let hub = Hub::new();
+        let replica = hub.replica("ana.1");
+        replica.sync_now();
+        assert!(matches!(said(replica.as_ref()), Said::Unsure(_)));
+        replica.subscribe(Unit::of("dir", "own")).expect("a unit");
+        replica.sync_now();
+        assert_eq!(said(replica.as_ref()), Said::Nothing);
+        replica
+            .mutate(vec![rules_row("own", "version = 9")])
+            .expect("a row");
+        replica.sync_now();
+        assert!(matches!(said(replica.as_ref()), Said::Unsure(_)));
     }
 }

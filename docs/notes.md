@@ -38,7 +38,7 @@ because the sync engine already stamps every commit with its origin.
     .keeper/                           # keeper's own cache. NEVER synced.
       index.json                       # the index cache — safe to delete
       search.db                        # the search index (Epic 76) — derived, safe to delete
-      left-out.toml                    # what the drive leaves out of it, as last read — derived
+      left-out.json                    # what the drive leaves out of it, as last read — derived
       trash/<id>/<original path>       # deleted notes, recoverable
     .obsidian/                         # yours. keeper never reads or writes it.
 ```

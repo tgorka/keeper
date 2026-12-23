@@ -8,7 +8,7 @@
  * device that holds no drive.
  */
 import { X } from "lucide-react";
-import { type FormEvent, useId, useState } from "react";
+import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -81,6 +81,7 @@ function DriveList({ drive, left }: { drive: SearchLeftOutVm; left: LeftOut }) {
   const [line, setLine] = useState("");
   const [leaves, setLeaves] = useState<SearchLeaves>("words");
   const [size, setSize] = useState<string | null>(null);
+  const field = useRef<HTMLInputElement>(null);
   const off = left.busy || drive.fixed !== null;
 
   const add = async (event: FormEvent) => {
@@ -90,6 +91,11 @@ function DriveList({ drive, left }: { drive: SearchLeftOutVm; left: LeftOut }) {
     const after = await left.change(drive.domain, { kind: "line", line: named, leaves });
     // What was refused stays in the field, to be put right.
     if (after !== null && after.said === null) setLine("");
+  };
+  const searchAgain = async (named: string) => {
+    await left.change(drive.domain, { kind: "line", line: named, leaves: "all" });
+    // The button that had the focus went with its line.
+    field.current?.focus();
   };
   const saveSize = async () => {
     const maxMb = Number(size);
@@ -141,9 +147,7 @@ function DriveList({ drive, left }: { drive: SearchLeftOutVm; left: LeftOut }) {
                   size="icon-sm"
                   aria-label={`Search ${each.line} again`}
                   disabled={off}
-                  onClick={() =>
-                    void left.change(drive.domain, { kind: "line", line: each.line, leaves: "all" })
-                  }
+                  onClick={() => void searchAgain(each.line)}
                 >
                   <X aria-hidden />
                 </Button>
@@ -160,6 +164,7 @@ function DriveList({ drive, left }: { drive: SearchLeftOutVm; left: LeftOut }) {
             </Label>
             <Input
               id={`${id}-line`}
+              ref={field}
               value={line}
               placeholder="files/code"
               autoComplete="off"
@@ -210,12 +215,40 @@ function DriveList({ drive, left }: { drive: SearchLeftOutVm; left: LeftOut }) {
   );
 }
 
+/**
+ * Whether the section was on screen since Settings opened. Every section stays mounted while another
+ * category is shown, and counting the files of every drive is not for nothing.
+ */
+function useSeen(open: boolean) {
+  const at = useRef<HTMLElement>(null);
+  const [seen, setSeen] = useState(false);
+  useEffect(() => {
+    if (!open) setSeen(false);
+    const section = at.current;
+    if (!open || section === null) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setSeen(true);
+      return;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      setSeen(true);
+      observer.disconnect();
+    });
+    observer.observe(section);
+    return () => observer.disconnect();
+  }, [open]);
+  return { at, seen };
+}
+
 export function LeftOutSection({ open }: { open: boolean }) {
   const id = useId();
-  const left = useLeftOut(PORT, open);
+  const { at, seen } = useSeen(open);
+  const left = useLeftOut(PORT, seen);
   if (left.failed === null && left.drives?.length === 0) return null;
   return (
     <section
+      ref={at}
       aria-labelledby={`${id}-title`}
       className="flex min-w-0 flex-col gap-3 border-t pt-4 text-sm"
     >

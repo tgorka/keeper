@@ -3,6 +3,8 @@
 use std::path::Path;
 
 use keeper_graph_api::GraphSearchMode;
+use keeper_ports::Unit;
+use keeper_testkit::hub::Hub;
 use rusqlite::Connection;
 
 use super::meanings::Ideas;
@@ -71,6 +73,19 @@ fn until_meant(asked: &Asked, names: &[&str]) {
 fn count(path: &Path, sql: &str) -> i64 {
     let db = Connection::open(path).expect("the file");
     db.query_row(sql, [], |row| row.get(0)).expect("a count")
+}
+
+/// How often `word` stands in the index's file and its log.
+fn on_disk(world: &World, word: &[u8]) -> usize {
+    let mut found = 0;
+    for suffix in ["", "-wal"] {
+        let mut file = world.index_file().into_os_string();
+        file.push(suffix);
+        let bytes = std::fs::read(file).unwrap_or_default().to_ascii_lowercase();
+        let parts = bytes.windows(word.len());
+        found += parts.filter(|part| *part == word).count();
+    }
+    found
 }
 
 /// Every row of the drive's files.
@@ -148,14 +163,7 @@ fn a_folder_newly_left_out_loses_what_was_made_of_it() {
     assert_eq!(count(&file, "SELECT count(*) FROM meanings"), 2);
     assert_eq!(count(&file, "SELECT count(*) FROM vectors"), 2, "at once");
     until("no word of it is left on the disk", || {
-        let mut left = 0;
-        for suffix in ["", "-wal"] {
-            let mut file = world.index_file().into_os_string();
-            file.push(suffix);
-            let bytes = std::fs::read(file).unwrap_or_default().to_ascii_lowercase();
-            left += bytes.windows(6).filter(|part| *part == b"gawron").count();
-        }
-        left == 0
+        on_disk(&world, b"gawron") == 0
     });
     assert_eq!(files_of(&world), before, "no file is touched");
 
@@ -350,6 +358,75 @@ fn a_drive_without_a_document_goes_by_the_general_domain_s() {
     }
 }
 
+/// Nothing is given to the model before it is known what is left out: not on a
+/// device the general domain's documents have not reached, nor beside one that
+/// cannot be followed and none before it.
+#[test]
+fn what_is_not_known_yet_is_given_to_no_model() {
+    let world = drive();
+    let hub = Hub::new();
+    let general = hub.replica("ana.1");
+    let mut domain = world.domain(Some(Ideas::new("ideas-1")));
+    domain.default = Some(Arc::clone(&general) as Arc<dyn Replica>);
+    let indexes = Arc::new(Indexes::open(vec![domain]));
+    Arc::clone(&indexes).follow();
+    let asked = Asked(indexes);
+    asked.until_words("kruk", &["e.md"]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        meant(&asked).is_empty(),
+        "its words alone, until it is known"
+    );
+    general
+        .subscribe(Unit::of("dir", "general"))
+        .expect("a unit");
+    general
+        .mutate(vec![rules_row("general", EXCLUDED)])
+        .expect("rows");
+    general.sync_now();
+    until_meant(&asked, &["f.md"]);
+    assert_eq!(asked.words("kruk"), ["e.md"]);
+    drop(asked);
+
+    let world = drive();
+    world.rules("version = 1\n[words]\nexclud = []\n");
+    let asked = world.follow(Some(Ideas::new("ideas-1")));
+    asked.until_words("kruk", &["e.md"]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(meant(&asked).is_empty());
+    world.rules("version = 1\n");
+    until_meant(&asked, &["d.md", "e.md", "f.md"]);
+}
+
+/// A folder of what tools build keeps the reach of the one it is in, for the
+/// nodes the map has there; and words that went are swept also where keeper ends
+/// before it comes to it.
+#[test]
+fn nothing_is_left_of_what_is_left_out() {
+    let world = drive();
+    world.folder(10, 6, "target");
+    world.file(28, 10, "h.md", text("wilga"));
+    world.node(50, "Wilga", "Zwrot kaucji opisany przez remiza", json!({}));
+    world.bind(28, 50);
+    let asked = world.built(Some(Ideas::new("ideas-1")));
+    asked.until_words("remiza", &["Wilga"]);
+    world.rules(EXCLUDED);
+    asked.until_words("remiza", &[]);
+    until_meant(&asked, &["f.md"]);
+    assert_eq!(asked.words("wilga"), ["Wilga"]);
+    let swept = "SELECT count(*) FROM meta WHERE key = 'sweep'";
+    assert_eq!(
+        count(&world.index_file(), swept),
+        1,
+        "it is still to be done"
+    );
+    drop(asked);
+    let _asked = world.follow(None);
+    until("no word of it is left on the disk", || {
+        on_disk(&world, b"remiza") == 0
+    });
+}
+
 /// An index of the version before is brought up: nothing is embedded again, and
 /// what it held of `temp` goes.
 #[test]
@@ -359,20 +436,34 @@ fn an_index_of_the_version_before_is_kept() {
     let db = Connection::open(world.index_file()).expect("the file");
     db.execute_batch(
         "ALTER TABLE texts DROP COLUMN meant; UPDATE meta SET value = '4' WHERE key = 'version';
-         INSERT INTO things (entry, mark, title) VALUES ('of temp', '1.x', 'a.md');",
+         DELETE FROM meta WHERE key = 'left out';",
     )
     .expect("as it was");
+    // As the version before had it: a file of `temp`, read and with a meaning.
+    let held = "INSERT INTO things (id, entry, mark, title) VALUES (900, ?1, '1.x', 'a.md')";
+    db.execute(held, [id(20)]).expect("a thing");
+    db.execute_batch(
+        "INSERT INTO passages (id, heading, text) VALUES (900 << 16 | 1, '', 'bocian');
+         INSERT INTO words (rowid, text) VALUES (900 << 16 | 1, 'bocian');
+         INSERT INTO vectors (digest, vector) VALUES (x'aa', zeroblob(6));
+         INSERT INTO meanings (id, stop, digest, due) VALUES (900 << 16 | 1, 6, x'aa', 0);
+         INSERT INTO texts (thing, state, changed, size, content, held)
+           VALUES (900, 2, 1, 6, 'x', 'x');",
+    )
+    .expect("as it was read");
     drop(db);
     let ideas = Ideas::new("ideas-1");
     let read = world.bytes.asked().len();
     let asked = world.built(Some(Arc::clone(&ideas) as Arc<dyn Embedder>));
     assert_eq!(meant(&asked), ["d.md", "e.md", "f.md"]);
-    until("what it held of `temp` is gone", || {
-        count(
-            &world.index_file(),
-            "SELECT count(*) FROM things WHERE entry = 'of temp'",
-        ) == 0
-    });
+    asked.until_words("bocian", &[]);
+    for of_it in [
+        "SELECT count(*) FROM things WHERE id = 900",
+        "SELECT count(*) FROM passages WHERE id >> 16 = 900",
+        "SELECT count(*) FROM vectors WHERE digest = x'aa'",
+    ] {
+        assert_eq!(count(&world.index_file(), of_it), 0, "{of_it}");
+    }
     assert!(ideas.given().is_empty(), "nothing is embedded again");
     assert_eq!(world.bytes.asked().len(), read, "nor read");
 }

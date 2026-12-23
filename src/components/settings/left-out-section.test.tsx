@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { SearchLeftOutVm } from "@/lib/ipc/gen/SearchLeftOutVm";
 import { LEFT_OUT_GENERAL, LEFT_OUT_TITLE, LeftOutSection } from "./left-out-section";
@@ -92,6 +92,29 @@ describe("what the search leaves out, in Settings (E02-REQ-25)", () => {
     fireEvent.click(mine.getByRole("button", { name: "Leave out" }));
     expect(await mine.findByRole("status")).toHaveTextContent(said);
     expect(field).toHaveValue("temp");
+  });
+
+  it("counts nothing until it is on screen", async () => {
+    let show: () => void = () => {};
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(told: (entries: { isIntersecting: boolean }[]) => void) {
+          show = () => told([{ isIntersecting: true }]);
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    try {
+      render(<LeftOutSection open />);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(ipc.searchLeftOut).not.toHaveBeenCalled();
+      act(() => show());
+      expect((await drive()).getAllByRole("listitem")).toHaveLength(3);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("asks again while a change is on its way", async () => {

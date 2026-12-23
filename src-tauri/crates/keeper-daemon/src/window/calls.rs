@@ -1274,7 +1274,7 @@ async fn drive_reads(
             })
             .await
         }
-        // The same as a document, for the window's index of the drive's notes.
+        // The same, for the window's index of the drive's notes.
         "search_rules" => {
             let Domain { domain } = read_args(args)?;
             blocking(host, move |hq| Ok(hq.search_rules(&domain))).await

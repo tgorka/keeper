@@ -326,9 +326,12 @@ fn left_of(mark: &str, reach: Reach) -> String {
     match reach {
         Reach::Meaning => mark.to_owned(),
         Reach::Words => format!("{mark}!words"),
-        Reach::Name | Reach::Nothing => format!("{mark}!name"),
+        Reach::Name | Reach::Nothing => format!("{mark}{NAME}"),
     }
 }
+
+/// How the mark of what only its name is left of ends.
+const NAME: &str = "!name";
 
 /// Lists `record` of every live entry of `kind`, a page at a time, in the
 /// order of their ids. A page is one text with `between` between its records:
@@ -395,7 +398,8 @@ fn nodes(
          AND n.lifecycle = 'active' AND n.merged_into_id IS NULL AND n.id > ?2 \
          ORDER BY n.id LIMIT ?3"
     );
-    let mut changed: Vec<(String, String, Reach)> = Vec::new();
+    // Each with whether it had words that are left out now.
+    let mut changed: Vec<(String, String, Reach, bool)> = Vec::new();
     let mut out: Vec<i64> = Vec::new();
     let mut after = String::new();
     loop {
@@ -414,8 +418,10 @@ fn nodes(
                 continue;
             }
             let mark = left_of(text(row, "mark"), reach);
-            if held.is_none_or(|(_, held)| held != mark) {
-                changed.push((id.to_owned(), mark, reach));
+            let held = held.map(|(_, held)| held);
+            if held.as_ref() != Some(&mark) {
+                let had = held.is_some_and(|held| !held.ends_with(NAME));
+                changed.push((id.to_owned(), mark, reach, had && reach < Reach::Words));
             }
         }
         match page.last() {
@@ -434,17 +440,20 @@ fn nodes(
     );
     for part in changed.chunks(ROWS) {
         stopping()?;
-        let marks: HashMap<&str, (&str, Reach)> = part
+        let marks: HashMap<&str, (&str, Reach, bool)> = part
             .iter()
-            .map(|(id, mark, reach)| (id.as_str(), (mark.as_str(), *reach)))
+            .map(|(id, mark, reach, less)| (id.as_str(), (mark.as_str(), *reach, *less)))
             .collect();
         let ids: Vec<&str> = part.iter().map(|(id, ..)| id.as_str()).collect();
         let ids = json!(ids).to_string();
         let page = rows(source, &sql, &[json!(source.database), json!(ids)])?;
         batch(drive, db, |tx, changes| {
             for row in &page {
-                if let Some((mark, reach)) = marks.get(text(row, "id")) {
-                    less |= *reach < Reach::Words;
+                if let Some((mark, reach, had)) = marks.get(text(row, "id")) {
+                    if *had {
+                        less = true;
+                        store::set(tx, SWEEP, "1")?;
+                    }
                     take_node(tx, row, mark, *reach, changes)?;
                 }
             }
@@ -552,8 +561,9 @@ pub type Folders = HashMap<String, Place>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Place {
-    /// Under a folder nothing is indexed of.
-    Junk,
+    /// Under a folder nothing is indexed of, but what the map says of a node
+    /// there, and what is left of that.
+    Junk(Reach),
     /// `temp`, or under it: not even a node there is indexed.
     Temp,
     /// A folder's number, 0 at a drive's root, and what is left of what is in
@@ -565,9 +575,8 @@ impl Place {
     /// What is left of a node that is here.
     pub fn reach(self) -> Reach {
         match self {
-            Self::Junk => Reach::Meaning,
             Self::Temp => Reach::Nothing,
-            Self::At(_, reach) => reach,
+            Self::Junk(reach) | Self::At(_, reach) => reach,
         }
     }
 }
@@ -611,7 +620,7 @@ fn folders(
     let mut changed: Vec<(String, String, Reach)> = Vec::new();
     for (entry, folder) in paths {
         let place = match folder {
-            Folder::Junk => Place::Junk,
+            Folder::Junk(reach) => Place::Junk(reach),
             Folder::Temp => Place::Temp,
             Folder::At(path, reach) if path.is_empty() => Place::At(0, reach),
             Folder::At(path, reach) => match held.remove(&entry) {
@@ -662,7 +671,7 @@ fn folders(
 /// A folder by its path from its drive's root ([`PATH`]).
 #[derive(Clone)]
 enum Folder {
-    Junk,
+    Junk(Reach),
     Temp,
     At(String, Reach),
 }
@@ -677,7 +686,7 @@ impl Folder {
     /// any path that is cut.
     fn child(self, name: &str, rules: &SearchDoc) -> Self {
         match self {
-            Self::At(..) if junk(name) => Self::Junk,
+            Self::At(_, above) if junk(name) => Self::Junk(above),
             Self::At(path, _) if path.is_empty() && is_temp(name) => Self::Temp,
             Self::At(path, above) => {
                 let path = match path.as_str() {
@@ -795,7 +804,7 @@ fn files(
                         continue;
                     };
                     let place = folders.get(parent).copied();
-                    if place == Some(Place::Junk) {
+                    if matches!(place, Some(Place::Junk(_))) {
                         continue;
                     }
                     while let Some(before) = next(&|entry| entry < id)? {
@@ -852,7 +861,7 @@ fn files(
                 let folder = match folders.get(text(row, "parent_id")) {
                     Some(Place::At(folder, _)) => *folder,
                     // Moved since the listing: the next pass sees it.
-                    Some(Place::Junk | Place::Temp) => continue,
+                    Some(Place::Junk(_) | Place::Temp) => continue,
                     None => 0,
                 };
                 if let Some(reach) = part.get(text(row, "id")) {
@@ -935,7 +944,11 @@ fn take_file(
             tx.prepare_cached("DELETE FROM texts WHERE thing = ?1")?
                 .execute([thing])?;
         }
-        return Ok(known.is_some() && reach < Reach::Words);
+        let less = known.is_some() && reach < Reach::Words;
+        if less {
+            store::set(tx, SWEEP, "1")?;
+        }
+        return Ok(less);
     };
     // Read another way, what is held of it no longer counts.
     let alike = known.as_ref().is_some_and(|(was, ..)| *was == Some(kind));

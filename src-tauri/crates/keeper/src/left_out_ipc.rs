@@ -7,8 +7,7 @@
 //! way in: no operation of the catalogue changes what is searched.
 
 use keeper_core::vm::IpcError;
-use keeper_settings::left_out::{SearchLeftOutChange, SearchLeftOutVm};
-use keeper_settings_api::search::SearchDoc;
+use keeper_settings::left_out::{NoteRules, SearchLeftOutChange, SearchLeftOutVm};
 
 use crate::files_entry_ipc::open_failure;
 use crate::hq_ipc::Relayed;
@@ -60,16 +59,15 @@ pub async fn search_leave_out(
 
 /// What `domain`'s drive leaves out, for the index of its notes; `None` where it
 /// is not known now.
-pub(crate) async fn rules(domain: String) -> Option<SearchDoc> {
+pub(crate) async fn rules(domain: String) -> Option<NoteRules> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if crate::hq_ipc::in_daemon_mode() {
         let args = serde_json::json!({"domain": domain});
-        let text: Option<String> = crate::relay::call_as("search_rules", args).await.ok()?;
-        return SearchDoc::parse(&text?).ok();
+        return crate::relay::call_as("search_rules", args).await.ok()?;
     }
     let hq = crate::hq_ipc::service()?;
-    let text = tauri::async_runtime::spawn_blocking(move || hq.search_rules(&domain));
-    SearchDoc::parse(&text.await.ok()??).ok()
+    let rules = tauri::async_runtime::spawn_blocking(move || hq.search_rules(&domain));
+    rules.await.ok()?
 }
 
 /// Daemon mode: keeperd's answer.
