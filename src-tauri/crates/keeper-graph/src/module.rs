@@ -423,6 +423,7 @@ impl Module for GraphModule {
         bind!(b, f, read, "graph.find", find);
         bind!(b, f, read, "graph.vocabulary", vocabulary);
         bind!(b, f, read, "graph.level", level);
+        bind!(b, f, read, "graph.notes", notes);
         // `graph.search` and `graph.cypher` read who calls: one place among
         // those that run is the person's.
         let facade = Arc::clone(f);
@@ -1503,6 +1504,20 @@ impl GraphFacade {
         .await
     }
 
+    /// `graph.notes`: what the map says of a folder's Markdown files, from the
+    /// domain's replica and with this device's edits waiting to sync.
+    pub async fn notes(&self, _: &Read, input: api::Notes) -> Reply {
+        let (binding, source) = self.bound(&input.target)?;
+        if input.limit == 0 || input.limit > crate::ui::notes::MOST {
+            return Err(OpError::invalid_argument("/limit", "1 to 2000"));
+        }
+        let (state, server) = (self.inner.config.state.clone(), binding.server.clone());
+        reading(move || {
+            crate::ui::notes::notes(&source, &state, &server, &input).map_err(river_error)
+        })
+        .await
+    }
+
     /// `graph.watch` (RJ/AD-3, KD/AD-9): a tick after each commit that
     /// changes the domain's graph rows, from its replica; a domain not
     /// bound here is the stream's one answer.
@@ -1955,6 +1970,7 @@ impl GraphFacade {
             text: Some(text),
             target: None,
             written: None,
+            said: None,
         };
         self.decided(target, Asked::Edit(edit)).await
     }

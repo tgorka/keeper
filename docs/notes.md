@@ -38,6 +38,9 @@ because the sync engine already stamps every commit with its origin.
     .keeper/                           # keeper's own cache. NEVER synced.
       index.json                       # the index cache — safe to delete
       search.db                        # the search index (Epic 76) — derived, safe to delete
+      nodes.json                       # what the drive's map says of the notes, as last read — derived
+      nodes-due.json                   # what the map is still to be told of a file changed here
+      nodes-made.json                  # what was said of a note just made, until the map says it
       left-out.json                    # what the drive leaves out of it, as last read — derived
       trash/<id>/<original path>       # deleted notes, recoverable
     .obsidian/                         # yours. keeper never reads or writes it.
@@ -57,6 +60,9 @@ surprise the feature is built to avoid.
   commit, the pending list or the activity feed.
 - **A write that changes one frontmatter key leaves every other byte identical** — comments,
   key order, quoting style and all. Obsidian reads the file afterwards exactly as before.
+- **In a drive, a title, a tag or a description set in keeper changes no byte of the file** (D-75):
+  it is set on the note's node. A block that is there stays as it is, whatever it says.
+- **No note is rewritten that nobody edited.** Nothing is converted and nothing is cleaned up.
 
 ## Frontmatter
 
@@ -73,11 +79,42 @@ Three tiers, and the tier says who may write a key.
 | | `cssclasses` | Read only so it is preserved. Never interpreted. |
 | yours | anything else | Parsed, indexed, queryable through `field:`, editable in the properties panel, and preserved byte-for-byte by any write that does not target it. |
 
+### In a drive, the title, description, tags and dates live on the note's node
+
+A note in a drive that is on the map has a node, and these four are its node's (D-75). The list, the
+sort, `tag:`, `date:`, `text:` and the search go by what the node says, and the properties panel shows
+that and says nothing of what the file's own block says of the same. Every other key of the table above
+is read from the file and written into it as ever, and the `#tags` in the text stay the note's.
+
+- **Setting one is one change of the graph and writes no file.** Offline it waits in the graph's queue
+  and is shown as set. The file keeps its name; there is a way back, as for every change of the map.
+- **A new note is its text alone**, from the first byte: a new note, one from a template, a journal
+  page and a quick capture. Its node gets the title, the tags, the template it was made from and that
+  it was captured, once the drive has the file and somebody has written in it. Until then this device
+  shows them. Only what no node holds goes into a block: a pin or an archive mark a space asks for, and
+  a template's own keys. Such a file has no `id`: the note goes by the id of its entry in the drive,
+  which a rename keeps, so pins, links and marks follow it.
+- **The title follows the heading** while the two say the same, as before, but on the node: once the
+  heading has held still for three seconds, and in no file.
+- **A save stamps nothing.** The note's last change is the time of its newest version. When it was made
+  is the file's own `created`, as its node keeps it, else the time its entry was made.
+- **An edit in another program still counts.** Where a file's frontmatter was changed on this device,
+  its node is told what the map tells on a save, once the drive has that version: a value is taken
+  where the node still held what the file said before, and one a person set stays. A block another
+  device changed is that device's to tell. A phone knows no graph, so a title or a tag changed there is
+  in the file and not on the note's node. The same goes for one changed in another program while keeper
+  was closed, if another device wrote in the file before keeper was open again.
+- **`private` counts wherever it is said.** A note its file calls private is hidden though its node does
+  not say so, and such a tag comes off in the file alone: keeper writes no file for a tag.
+- **Without a node everything is as before**: a vault in no drive, a drive that is not on the map, a
+  phone, which has no graph, a note the import has not placed yet, and a saved space, whose name and
+  query its own editor writes into its file.
+
 **The block is never in the editor.** The body is what you type in; the frontmatter renders above it
 as the properties panel, with a control per key. So there is no `---` in the buffer to type in front
 of, and the caret at the top of a note is the top of its *text*. keeper re-joins the two on every
 write, which is why editing a property and editing a paragraph are one save and cannot overwrite each
-other.
+other. What a node says is no part of that save.
 
 ## Spaces and the query language
 
@@ -109,7 +146,7 @@ full-text search.
 | `tag:` | `tag:project`, `tag:project/*` | Segment prefix. `tag:project` matches `project/keeper`; `project/*` matches strict descendants only. |
 | `path:` | `path:journal/**` | Glob, vault-relative. |
 | `field:` | `field:status`, `field:priority>=3` | Frontmatter. Bare = present and non-empty. `=` against a list means *contains*. Comparing incompatible types is false, never an error. |
-| `date:` | `date:modified>=-14d`, `date:created<2026-01-01` | `created`, `modified` or `touched`, against `YYYY-MM-DD`, `today`, `yesterday` or a relative `-<n>[dwmy]`. |
+| `date:` | `date:modified>=-14d`, `date:created<2026-01-01` | `created`, `modified` (in a drive, the newest version's time) or `touched`, against `YYYY-MM-DD`, `today`, `yesterday` or a relative `-<n>[dwmy]`. |
 | `origin:` | `origin:agent`, `origin:device:hesperia` | From the last commit that touched the note. |
 | `is:` | `is:pinned`, `is:unread`, `is:orphan` | A closed set: `pinned archived unread conflict journal template space capture orphan untagged`. |
 | `text:` | `text:"two words"` | Case- and diacritic-folded, over title and body. |
@@ -452,7 +489,9 @@ a notes vault*.
 wrong. Delete `<vault>/.keeper/` and restart, or use *Rebuild index* — which also deletes
 `search.db`, so search results and marks come back as the index is rebuilt. A cold scan of
 10 000 notes takes under five seconds; nothing is lost, because everything in the cache is
-derived from the files.
+derived from the files. In a drive, the title and tags of a note come from the map, and there is one
+thing nothing else has: what was said of a note made in the last moments, or since the device went
+offline. Go online first, or such a note is called by its first line again.
 
 **A note cannot be opened by its id.** Its frontmatter `id` is not a ULID — written by another
 tool, or hand-edited. keeper will not overwrite an id it did not write, so the note is indexed

@@ -29,7 +29,7 @@ sink when a function on its path, transitively, is one of:
 
 - `hq`: `hq_ipc::service()` or `HQ.get()` (the window's Hq),
 - `drives`: `files_drives::held`, `::open`, `::sessions_drive`,
-- `notes`: any function of `notes_vault.rs` or `notes_files.rs`,
+- `notes`: any function of `notes_vault.rs`, `notes_files.rs` or `notes_nodes.rs`,
 - `zones`: any function of `sessions_root.rs`,
 - `account`: an `account_ipc.rs` function on the organisation account's `RUNTIME`,
 - `refuses`: `daemon_refusal()`, `pair_refusal()` or `DAEMON_REFUSAL` (it refuses in daemon mode),
@@ -758,7 +758,7 @@ def top_path(text):
 
 # ----------------------------------------------------------------- sinks
 
-SINK_MODULES = {"notes_vault": "notes", "notes_files": "notes", "sessions_root": "zones"}
+SINK_MODULES = {"notes_vault": "notes", "notes_files": "notes", "notes_nodes": "notes", "sessions_root": "zones"}
 SINK_FNS = {
     "hq_ipc::service": "hq",
     "hq_ipc::daemon_refusal": "refuses",

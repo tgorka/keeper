@@ -184,6 +184,7 @@ describe("each window's allowlist", () => {
     for (const command of [
       "notes_open",
       "notes_save",
+      "notes_set_fields",
       "notes_close",
       "notes_capture_draft",
       "notes_vaults",

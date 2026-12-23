@@ -1,6 +1,11 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { NoteWriteVm, RecordingNoteTargetVm } from "@/lib/ipc/client";
+import type {
+  NoteFieldsReq,
+  NoteNodeVm,
+  NoteWriteVm,
+  RecordingNoteTargetVm,
+} from "@/lib/ipc/client";
 
 const notesSave =
   vi.fn<
@@ -44,6 +49,7 @@ import {
   NESTED_ROWS_SHOWN,
   NESTED_VALUE_HINT,
   NESTED_VALUE_LABEL,
+  NODE_WAITING,
   nestedRows,
   PROPERTIES_COLUMN_LABEL,
   PROPERTY_KEY_COLUMN,
@@ -1298,5 +1304,142 @@ describe("nestedRows", () => {
       { depth: 0, path: "", key: "", text: "", item: true },
       { depth: 1, path: "name", key: "name", text: "Bob", item: false },
     ]);
+  });
+});
+
+/**
+ * A note in a drive (graph-modules E06 S3): its title, description, tags and
+ * dates are its node's, and setting one writes no byte of its file.
+ */
+describe("PropertiesPanel — a note whose node says its title and tags", () => {
+  /** What the file goes on saying, which the panel says nothing of. */
+  const OLD = [
+    "---",
+    "title: Old",
+    "tags: [stale]",
+    "updated: 2020-01-01",
+    "mood: calm",
+    "---",
+    "",
+  ];
+  const NODE: NoteNodeVm = {
+    title: "Tides",
+    description: null,
+    tags: ["sea"],
+    createdMs: Date.UTC(2024, 4, 6, 12),
+    changedMs: Date.UTC(2026, 11, 23, 12),
+    waiting: false,
+  };
+  const setFields = vi.fn<(fields: Partial<NoteFieldsReq>) => Promise<void>>();
+
+  function panel(node: NoteNodeVm, frontmatter = OLD.join("\n")) {
+    return (
+      <PropertiesPanel
+        frontmatter={frontmatter}
+        body={BODY}
+        subscriptionId="sub-1"
+        baseRev="rev-1"
+        onSaved={vi.fn()}
+        node={node}
+        setFields={setFields}
+      />
+    );
+  }
+
+  beforeEach(() => {
+    setFields.mockReset();
+    setFields.mockResolvedValue(undefined);
+  });
+
+  it("shows the node's and says nothing of the file's", () => {
+    render(panel(NODE));
+    expect(screen.getByRole("textbox", { name: "title" })).toHaveValue("Tides");
+    expect(screen.getByRole("textbox", { name: "description" })).toHaveValue("");
+    expect(screen.getByRole("button", { name: "Remove sea from tags" })).toBeInTheDocument();
+    expect(screen.queryByText("stale ×")).not.toBeInTheDocument();
+    expect(screen.queryByText("2020-01-01")).not.toBeInTheDocument();
+    expect(screen.getByText(new Date(NODE.changedMs).toLocaleString())).toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "updated" })).not.toBeInTheDocument();
+    // Every other key is the file's as ever.
+    expect(screen.getByRole("textbox", { name: "mood" })).toHaveValue("calm");
+  });
+
+  it("sets the node and writes no file", async () => {
+    render(panel(NODE));
+    const title = screen.getByRole("textbox", { name: "title" });
+    fireEvent.change(title, { target: { value: "High water" } });
+    fireEvent.blur(title);
+    await waitFor(() => expect(setFields).toHaveBeenCalledWith({ title: "High water" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove sea from tags" }));
+    await waitFor(() =>
+      expect(setFields).toHaveBeenLastCalledWith({ addTags: [], removeTags: ["sea"] }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: ADD_NOTE_TAG }));
+    const field = await screen.findByRole("combobox", { name: ADD_NOTE_TAG });
+    fireEvent.change(field, { target: { value: "night" } });
+    fireEvent.click(await screen.findByText(tagComboboxCreate("night")));
+    await waitFor(() =>
+      expect(setFields).toHaveBeenLastCalledWith({ addTags: ["night"], removeTags: [] }),
+    );
+    expect(notesSave).not.toHaveBeenCalled();
+  });
+
+  it("writes a key of the person's own into the file, as ever", async () => {
+    render(panel(NODE));
+    const mood = screen.getByRole("textbox", { name: "mood" });
+    fireEvent.change(mood, { target: { value: "wild" } });
+    fireEvent.blur(mood);
+    await waitFor(() => expect(notesSave).toHaveBeenCalled());
+    expect(notesSave.mock.calls[0]?.[3]).toBe(OLD.join("\n").replace("calm", "wild"));
+    expect(setFields).not.toHaveBeenCalled();
+  });
+
+  it("follows a value set elsewhere, and says when an edit has not left the device", () => {
+    const { rerender } = render(panel(NODE));
+    expect(screen.queryByText(NODE_WAITING)).not.toBeInTheDocument();
+    rerender(panel({ ...NODE, title: "Charts", waiting: true }));
+    expect(screen.getByRole("textbox", { name: "title" })).toHaveValue("Charts");
+    expect(screen.getByText(NODE_WAITING)).toBeInTheDocument();
+  });
+
+  it("keeps what somebody is typing when the title changes under them", async () => {
+    const { rerender } = render(panel(NODE));
+    const title = screen.getByRole("textbox", { name: "title" });
+    title.focus();
+    fireEvent.change(title, { target: { value: "High wa" } });
+    rerender(panel({ ...NODE, title: "Charts" }));
+    expect(screen.getByRole("textbox", { name: "title" })).toBe(title);
+    expect(title).toHaveFocus();
+    expect(title).toHaveValue("High wa");
+    fireEvent.change(title, { target: { value: "High water" } });
+    fireEvent.blur(title);
+    await waitFor(() => expect(setFields).toHaveBeenCalledWith({ title: "High water" }));
+  });
+
+  it("says keeper's own reason when the node did not take it", async () => {
+    setFields.mockRejectedValue({ code: "notesInvalid", message: "A note needs a title." });
+    render(panel(NODE));
+    const title = screen.getByRole("textbox", { name: "title" });
+    fireEvent.change(title, { target: { value: " " } });
+    fireEvent.blur(title);
+    expect(await screen.findByRole("alert")).toHaveTextContent("A note needs a title.");
+    expect(title).toHaveValue("Tides");
+  });
+
+  it("never writes one of the node's keys into the file", async () => {
+    render(panel(NODE));
+    fireEvent.change(screen.getByRole("textbox", { name: "New property name" }), {
+      target: { value: "title" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("“title” is set above");
+    expect(notesSave).not.toHaveBeenCalled();
+  });
+
+  it("offers them over a block it cannot read, and for a note with none", () => {
+    const { rerender } = render(panel(NODE, "---\nanchor: &a 1\n---\n"));
+    expect(screen.getByRole("textbox", { name: "title" })).toHaveValue("Tides");
+    rerender(panel(NODE, ""));
+    expect(screen.getByRole("textbox", { name: "title" })).toHaveValue("Tides");
   });
 });

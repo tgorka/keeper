@@ -15,10 +15,11 @@
  * that two VIEWS of one note are one document rather than two.
  */
 import { beforeEach, describe, expect, it } from "vitest";
-import type { NoteWriteVm } from "@/lib/ipc/client";
+import type { NoteNodeVm, NoteWriteVm } from "@/lib/ipc/client";
 import {
   acceptPending,
   adoptBodySubscription,
+  adoptNode,
   applyBodyBatch,
   documentKey,
   dropNoteDocument,
@@ -305,5 +306,30 @@ describe("a block change keeper made under the editor", () => {
     expect(document.base).toBe("Agenda.\n");
     expect(document.dirty).toBe(true);
     expect(document.pending).toEqual(pending);
+  });
+});
+
+describe("what a note's node says", () => {
+  const NODE: NoteNodeVm = {
+    title: "Tides",
+    description: null,
+    tags: ["sea"],
+    createdMs: 1,
+    changedMs: 2,
+    waiting: false,
+  };
+
+  it("arrives beside the text and touches neither the buffer nor its revision", () => {
+    open(ONE, "body\n");
+    expect(readNoteDocument(VAULT, ONE).node).toBeNull();
+    editBuffer(VAULT, ONE, "body, and more\n");
+    const before = readNoteDocument(VAULT, ONE);
+    applyBodyBatch(VAULT, ONE, { kind: "node", node: NODE });
+    expect(readNoteDocument(VAULT, ONE)).toEqual({ ...before, node: NODE });
+    adoptNode(VAULT, ONE, { ...NODE, title: "Charts" });
+    expect(readNoteDocument(VAULT, ONE).node?.title).toBe("Charts");
+    // A save is of the text: what the node says stays.
+    markSaved(VAULT, ONE, "body, and more\n", WRITE);
+    expect(readNoteDocument(VAULT, ONE).node?.title).toBe("Charts");
   });
 });

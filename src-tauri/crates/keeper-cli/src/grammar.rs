@@ -1092,6 +1092,7 @@ mod tests {
                 "inspect",
                 "level",
                 "neighbours",
+                "notes",
                 "outline",
                 "pending",
                 "preview-reversal",

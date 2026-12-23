@@ -127,7 +127,9 @@ import type {
   NoteAttachTargetVm,
   NoteBodyBatch,
   NoteCreateVm,
+  NoteFieldsReq,
   NoteIntentVm,
+  NoteNodeVm,
   OldAgentRoomsVm,
   OrgAccountVm,
   PaginationStatusBatch,
@@ -321,6 +323,24 @@ const NOTES = [
     ([id, title, body, tags]) => [id, title, body, tags, ago(20), false] as const,
   ),
 ] as const;
+
+/** What the nodes of the drive's notes say, once each was asked for: the media fixtures have none. */
+const NOTE_NODES = new Map<string, NoteNodeVm>();
+
+function noteNode(id: string): NoteNodeVm | null {
+  const row = NOTES.find(([each]) => each === id);
+  if (row === undefined || MEDIA_BLOCK_FRONTMATTER[id] !== undefined) return null;
+  const held = NOTE_NODES.get(id) ?? {
+    title: String(row[1]),
+    description: null,
+    tags: [...row[3]],
+    createdMs: Number(row[4]) - 86_400_000,
+    changedMs: Number(row[4]),
+    waiting: false,
+  };
+  NOTE_NODES.set(id, held);
+  return held;
+}
 
 const noteRows = NOTES.map(([id, title, body, tags, modified, pinned], index) => ({
   id,
@@ -11761,8 +11781,24 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       frontmatter: MEDIA_BLOCK_FRONTMATTER[id] ?? tagBlock,
       text,
       cursor: null,
+      node: noteNode(id) ?? undefined,
     } satisfies NoteBodyBatch);
     return `sub-mock-note-${String(payload.noteId)}`;
+  },
+  // A note of the drive: what is set is its node's, and no block changes.
+  notes_set_fields: (payload) => {
+    const id = String(payload.noteId);
+    const fields = payload.fields as Partial<NoteFieldsReq>;
+    const node = noteNode(id);
+    if (node === null) return null;
+    if (fields.title !== undefined && fields.title !== null) node.title = fields.title.trim();
+    if (fields.description !== undefined && fields.description !== null) {
+      node.description = fields.description.trim() || null;
+    }
+    const gone = fields.removeTags ?? [];
+    node.tags = [...node.tags.filter((tag) => !gone.includes(tag)), ...(fields.addTags ?? [])];
+    node.waiting = true;
+    return { ...node };
   },
   // The page the prewarmed quick-capture window holds. Without it `capture.html`
   // crashed on `resolved.note` and drew nothing, so the window could not be seen.

@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use keeper_files_api::drive_file::{in_a_zone, is_untrusted, DEFAULT_UNTRUSTED, INBOX_ZONES};
 use keeper_files_api::names::fold;
-use keeper_graph_api::{EntryText, GraphFiledVm, GraphSaidVm};
+use keeper_graph_api::{EntryText, GraphFiledVm, GraphNoteSaidVm, GraphSaidVm};
 use serde_json::{json, Map, Value};
 
 use super::{
@@ -142,6 +142,8 @@ pub(super) struct Adding<'a> {
     pub target: Option<&'a str>,
     /// `text` was begun in keeper's own editor, and is all the file holds.
     pub written: bool,
+    /// What the person said of the file, which goes before what `text` says.
+    pub said: Option<&'a GraphNoteSaidVm>,
 }
 
 /// What [`add`] came to.
@@ -778,6 +780,111 @@ fn meant_for(
     })
 }
 
+/// What the person said of a file that does not say it itself, over what its
+/// text gave `node`, in the import's own places: `keeper` in `okf:extra` holds
+/// where the note came from.
+fn as_said(said: &GraphNoteSaidVm, node: &mut ChangeOp) {
+    let ChangeOp::CreateNode {
+        title,
+        description,
+        properties,
+        ..
+    } = node
+    else {
+        return;
+    };
+    if let Some(text) = typed(&said.title) {
+        text.clone_into(title);
+    }
+    if let Some(text) = typed(&said.description) {
+        *description = Some(text.to_owned());
+    }
+    let keeper = origin(said);
+    if keeper.is_empty() {
+        return;
+    }
+    let extra = properties
+        .entry(EXTRA)
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(Value::Object(held)) = extra
+        .as_object_mut()
+        .map(|extra| extra.entry("keeper").or_insert_with(|| json!({})))
+    {
+        held.extend(keeper);
+    }
+}
+
+/// `text` where it says something.
+fn typed(text: &Option<String>) -> Option<&str> {
+    text.as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+/// Where a note came from, as `keeper` in `okf:extra` holds it.
+fn origin(said: &GraphNoteSaidVm) -> Map<String, Value> {
+    let mut keeper = Map::new();
+    if said.captured {
+        keeper.insert("capture".to_owned(), json!(true));
+    }
+    for (key, value) in [
+        ("from_template", &said.from_template),
+        ("from_template_id", &said.from_template_id),
+    ] {
+        if let Some(value) = value {
+            keeper.insert(key.to_owned(), json!(value));
+        }
+    }
+    keeper
+}
+
+/// What the person `said` of a file whose node was made first, by the import or
+/// from another device: told only where that node says no more than the file's
+/// own name and text (`facts`) gave it. A title somebody set there stays.
+fn said_since(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    node_id: &str,
+    (name, facts): (&str, Option<&DocumentFacts>),
+    said: &GraphNoteSaidVm,
+) -> Result<Vec<ChangeOp>, String> {
+    let now = current(graph, overlay, node_id)?;
+    if editable(&now).is_err() {
+        return Ok(Vec::new());
+    }
+    let shown = overlay.waited(now.node.clone(), &mut BTreeSet::new());
+    let untold = shown.title == plain_title(name, false)
+        || facts.is_some_and(|facts| facts.title == shown.title);
+    let bare = shown.description.is_none()
+        || facts.is_some_and(|facts| facts.description == shown.description);
+    let fields = super::notes::Fields {
+        title: typed(&said.title).filter(|_| untold),
+        description: typed(&said.description).filter(|_| bare),
+        add: &said.tags,
+        remove: &[],
+    };
+    let mut ops = match super::notes::set(graph, overlay, node_id, &fields) {
+        Ok((ops, _)) => ops,
+        Err(sentence) if sentence == UNCHANGED => Vec::new(),
+        Err(sentence) => return Err(sentence),
+    };
+    let mut extra = match shown.properties.get(EXTRA) {
+        Some(Value::Object(extra)) => extra.clone(),
+        _ => Map::new(),
+    };
+    let from = origin(said);
+    if !from.is_empty() && !extra.contains_key("keeper") {
+        extra.insert("keeper".to_owned(), Value::Object(from));
+        if !matches!(ops.first(), Some(ChangeOp::UpdateNode { .. })) {
+            ops.insert(0, update(&now));
+        }
+        if let Some(ChangeOp::UpdateNode { set_properties, .. }) = ops.first_mut() {
+            set_properties.insert(EXTRA.to_owned(), Value::Object(extra));
+        }
+    }
+    Ok(ops)
+}
+
 /// Place an entry on the map: its node, a collection for each folder above
 /// it that has none, their `contains` edges, what its text says, and where it
 /// is meant to go.
@@ -807,27 +914,43 @@ pub(super) fn add(
         return Err("It is on the drive; hidden items are not shown on the map.".to_owned());
     }
     let summary = format!("Add {}", quoted(&entry.name));
+    let path = path_of(&lineage);
+    let untrusted = graph.outside(&path);
+    let facts = match (asked.text, graph.documents) {
+        (Some(document), Some(read)) if !untrusted && !entry.dir && markdown(&entry.name) => {
+            let rules = graph.document_rules(overlay, &root.id)?;
+            Some(read(&path, document, &rules))
+        }
+        _ => None,
+    };
     if let Some(node) = graph.bound(overlay, asked.entry)? {
         if node.active() {
             // The import was first. Its node stays as it is, unmarked, and is
-            // told where the item is meant to go.
-            let Some(target) = asked.target else {
-                return Err(UNCHANGED.to_owned());
+            // told what the person said of the item and where it is meant to go.
+            let from = (entry.name.as_str(), facts.as_ref());
+            let mut ops = match asked.said {
+                Some(said) => said_since(graph, overlay, &node.id, from, said)?,
+                None => Vec::new(),
             };
-            let same = |edge: &EdgeRow| {
-                edge.from == node.id && edge.to == target && edge.relation == TARGET
-            };
-            let held = graph
-                .edge_between(&node.id, target, TARGET)
-                .map_err(|e| e.sentence())?;
-            if held || overlay.created_edges().iter().any(same) {
+            if let Some(target) = asked.target {
+                let same = |edge: &EdgeRow| {
+                    edge.from == node.id && edge.to == target && edge.relation == TARGET
+                };
+                let held = graph
+                    .edge_between(&node.id, target, TARGET)
+                    .map_err(|e| e.sentence())?;
+                if !held && !overlay.created_edges().iter().any(same) {
+                    let now = current(graph, overlay, &node.id)?;
+                    let from = (node.id.as_str(), Some(now.lifecycle_revision));
+                    ops.push(meant_for(graph, overlay, from, target, mint)?);
+                }
+            }
+            if ops.is_empty() {
                 return Err(UNCHANGED.to_owned());
             }
-            let now = current(graph, overlay, &node.id)?;
-            let from = (node.id.as_str(), Some(now.lifecycle_revision));
             return Ok(Added {
                 node: None,
-                ops: vec![meant_for(graph, overlay, from, target, mint)?],
+                ops,
                 summary,
                 written: None,
             });
@@ -847,15 +970,6 @@ pub(super) fn add(
 
     // Up to the nearest folder the map already holds.
     let way = way(graph, overlay, folders)?;
-    let path = path_of(&lineage);
-    let untrusted = graph.outside(&path);
-    let facts = match (asked.text, graph.documents) {
-        (Some(document), Some(read)) if !untrusted && !entry.dir && markdown(&entry.name) => {
-            let rules = graph.document_rules(overlay, &root.id)?;
-            Some(read(&path, document, &rules))
-        }
-        _ => None,
-    };
 
     let mut ops = Vec::new();
     let holder = made_folders(graph, &lineage, &way, &mut ops, mint)?;
@@ -885,6 +999,9 @@ pub(super) fn add(
         // What a text says of itself never vouches for it.
         properties.remove(WRITTEN);
     }
+    if let Some(said) = asked.said {
+        as_said(said, &mut node);
+    }
     let written = asked
         .text
         .filter(|_| asked.written)
@@ -894,17 +1011,20 @@ pub(super) fn add(
     if let Some(target) = asked.target {
         ops.push(meant_for(graph, overlay, (&node_id, None), target, mint)?);
     }
-    if let Some(facts) = &facts {
-        for tag in &facts.tags {
-            if ops.len() >= MAX_EDIT {
-                break;
-            }
-            ops.push(ChangeOp::AddTag {
-                node_id: node_id.clone(),
-                tag: tag.clone(),
-                expected_revision: None,
-            });
+    let said = asked.said.into_iter().flat_map(|said| &said.tags);
+    let mut tags: BTreeSet<String> = said.filter_map(|tag| super::normalise(tag)).collect();
+    tags.extend(facts.iter().flat_map(|facts| facts.tags.clone()));
+    for tag in tags {
+        if ops.len() >= MAX_EDIT {
+            break;
         }
+        ops.push(ChangeOp::AddTag {
+            node_id: node_id.clone(),
+            tag,
+            expected_revision: None,
+        });
+    }
+    if let Some(facts) = &facts {
         let made = (node_id.as_str(), None);
         for link in &facts.links {
             if ops.len() >= MAX_EDIT {
@@ -1455,6 +1575,7 @@ pub(super) fn file(
                 text: text.filter(|_| clean),
                 target: None,
                 written: false,
+                said: None,
             },
             mint,
         )?;

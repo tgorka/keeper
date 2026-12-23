@@ -11959,8 +11959,7 @@
               {
                 "properties": {
                   "kind": {
-                    "const": "set_title",
-                    "type": "string"
+                    "const": "set_title"
                   },
                   "node_id": {
                     "type": "string"
@@ -11984,8 +11983,7 @@
                     ]
                   },
                   "kind": {
-                    "const": "set_description",
-                    "type": "string"
+                    "const": "set_description"
                   },
                   "node_id": {
                     "type": "string"
@@ -12002,8 +12000,7 @@
                     "type": "string"
                   },
                   "kind": {
-                    "const": "set_property",
-                    "type": "string"
+                    "const": "set_property"
                   },
                   "node_id": {
                     "type": "string"
@@ -12025,8 +12022,7 @@
                     "type": "string"
                   },
                   "kind": {
-                    "const": "remove_property",
-                    "type": "string"
+                    "const": "remove_property"
                   },
                   "node_id": {
                     "type": "string"
@@ -12041,8 +12037,7 @@
               {
                 "properties": {
                   "kind": {
-                    "const": "add_tag",
-                    "type": "string"
+                    "const": "add_tag"
                   },
                   "node_id": {
                     "type": "string"
@@ -12060,8 +12055,7 @@
               {
                 "properties": {
                   "kind": {
-                    "const": "remove_tag",
-                    "type": "string"
+                    "const": "remove_tag"
                   },
                   "node_id": {
                     "type": "string"
@@ -12079,8 +12073,7 @@
               {
                 "properties": {
                   "kind": {
-                    "const": "connect",
-                    "type": "string"
+                    "const": "connect"
                   },
                   "node_id": {
                     "type": "string"
@@ -12109,8 +12102,7 @@
                     "type": "string"
                   },
                   "kind": {
-                    "const": "archive_connection",
-                    "type": "string"
+                    "const": "archive_connection"
                   }
                 },
                 "required": [
@@ -12124,8 +12116,7 @@
                     "type": "string"
                   },
                   "kind": {
-                    "const": "restore_connection",
-                    "type": "string"
+                    "const": "restore_connection"
                   }
                 },
                 "required": [
@@ -12136,8 +12127,7 @@
               {
                 "properties": {
                   "kind": {
-                    "const": "create_node",
-                    "type": "string"
+                    "const": "create_node"
                   },
                   "node_kind": {
                     "type": "string"
@@ -12155,8 +12145,7 @@
               {
                 "properties": {
                   "kind": {
-                    "const": "archive_node",
-                    "type": "string"
+                    "const": "archive_node"
                   },
                   "node_id": {
                     "type": "string"
@@ -12170,8 +12159,7 @@
               {
                 "properties": {
                   "kind": {
-                    "const": "restore_node",
-                    "type": "string"
+                    "const": "restore_node"
                   },
                   "node_id": {
                     "type": "string"
@@ -12188,8 +12176,7 @@
                     "type": "string"
                   },
                   "kind": {
-                    "const": "create_entry_node",
-                    "type": "string"
+                    "const": "create_entry_node"
                   },
                   "title": {
                     "type": "string"
@@ -12204,8 +12191,7 @@
               {
                 "properties": {
                   "kind": {
-                    "const": "set_priority",
-                    "type": "string"
+                    "const": "set_priority"
                   },
                   "node_id": {
                     "type": "string"
@@ -12223,8 +12209,7 @@
               {
                 "properties": {
                   "kind": {
-                    "const": "set_view",
-                    "type": "string"
+                    "const": "set_view"
                   },
                   "mode": {
                     "anyOf": [
@@ -12263,8 +12248,14 @@
                     "type": "string"
                   },
                   "kind": {
-                    "const": "add_entry",
-                    "type": "string"
+                    "const": "add_entry"
+                  },
+                  "said": {
+                    "additionalProperties": true,
+                    "type": [
+                      "object",
+                      "null"
+                    ]
                   },
                   "target": {
                     "type": [
@@ -12293,8 +12284,7 @@
               {
                 "properties": {
                   "kind": {
-                    "const": "hold_entry",
-                    "type": "string"
+                    "const": "hold_entry"
                   },
                   "node_id": {
                     "type": "string"
@@ -12317,8 +12307,7 @@
                     ]
                   },
                   "kind": {
-                    "const": "file_entry",
-                    "type": "string"
+                    "const": "file_entry"
                   },
                   "named": {
                     "type": [
@@ -12342,8 +12331,7 @@
                     "type": "string"
                   },
                   "kind": {
-                    "const": "unfile_entry",
-                    "type": "string"
+                    "const": "unfile_entry"
                   }
                 },
                 "required": [
@@ -12358,8 +12346,7 @@
                     "type": "string"
                   },
                   "kind": {
-                    "const": "sync_document",
-                    "type": "string"
+                    "const": "sync_document"
                   },
                   "node_id": {
                     "type": "string"
@@ -12377,9 +12364,48 @@
               },
               {
                 "properties": {
+                  "add_tags": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "description": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "kind": {
-                    "const": "archive_tree",
+                    "const": "set_fields"
+                  },
+                  "node_id": {
                     "type": "string"
+                  },
+                  "remove_tags": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "title": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node_id"
+                ]
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "archive_tree"
                   },
                   "node_id": {
                     "type": "string"
@@ -12399,8 +12425,7 @@
                     ]
                   },
                   "kind": {
-                    "const": "add_topic",
-                    "type": "string"
+                    "const": "add_topic"
                   },
                   "parent": {
                     "type": "string"
@@ -12433,8 +12458,7 @@
                     "type": "string"
                   },
                   "kind": {
-                    "const": "move_topic",
-                    "type": "string"
+                    "const": "move_topic"
                   },
                   "node_id": {
                     "type": "string"
@@ -12477,8 +12501,7 @@
                     "type": "string"
                   },
                   "kind": {
-                    "const": "existing",
-                    "type": "string"
+                    "const": "existing"
                   }
                 },
                 "required": [
@@ -12489,8 +12512,7 @@
               {
                 "properties": {
                   "kind": {
-                    "const": "new",
-                    "type": "string"
+                    "const": "new"
                   },
                   "node_kind": {
                     "type": "string"
@@ -12513,8 +12535,7 @@
               {
                 "properties": {
                   "kind": {
-                    "const": "text",
-                    "type": "string"
+                    "const": "text"
                   },
                   "value": {
                     "type": "string"
@@ -12528,8 +12549,7 @@
               {
                 "properties": {
                   "kind": {
-                    "const": "number",
-                    "type": "string"
+                    "const": "number"
                   },
                   "value": {
                     "type": "string"
@@ -12543,8 +12563,7 @@
               {
                 "properties": {
                   "kind": {
-                    "const": "boolean",
-                    "type": "string"
+                    "const": "boolean"
                   },
                   "value": {
                     "type": "boolean"
@@ -12615,6 +12634,7 @@
           "file_entry",
           "unfile_entry",
           "sync_document",
+          "set_fields",
           "archive_tree",
           "add_topic",
           "move_topic"
@@ -14050,28 +14070,22 @@
                 "type": "string"
               },
               {
-                "const": "stale",
-                "type": "string"
+                "const": "stale"
               },
               {
-                "const": "unchecked",
-                "type": "string"
+                "const": "unchecked"
               },
               {
-                "const": "missing",
-                "type": "string"
+                "const": "missing"
               },
               {
-                "const": "members",
-                "type": "string"
+                "const": "members"
               },
               {
-                "const": "none",
-                "type": "string"
+                "const": "none"
               },
               {
-                "const": "unreadable",
-                "type": "string"
+                "const": "unreadable"
               }
             ]
           }
@@ -14286,6 +14300,232 @@
         "domain": "/target"
       },
       "summary": "a node's neighbours, or the nodes carrying a tag (online only)",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/drive"
+        ],
+        "words": [
+          "graph",
+          "notes"
+        ]
+      },
+      "concise": [
+        "/ok"
+      ],
+      "effect": "read",
+      "id": "graph.notes",
+      "input": {
+        "$defs": {
+          "Target": {
+            "additionalProperties": false,
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "`graph.notes`: what the map says of the Markdown files in one folder of a\ndrive and below it, from this device's rows.",
+        "properties": {
+          "after": {
+            "description": "The page cursor the previous page answered (`next`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "drive": {
+            "type": "string"
+          },
+          "folder": {
+            "default": "",
+            "description": "The folder's path in the drive; the drive itself when empty.",
+            "type": "string"
+          },
+          "known": {
+            "description": "The `mark` of an answer held already: where nothing moved since, only\nthat is said.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": 1000,
+            "description": "The most files of a page: 1 to 2000.",
+            "type": "integer"
+          },
+          "target": {
+            "$ref": "#/$defs/Target"
+          }
+        },
+        "required": [
+          "target",
+          "drive"
+        ],
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "GraphNoteNodeVm": {
+            "properties": {
+              "captured": {
+                "type": "boolean"
+              },
+              "created": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from_template": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from_template_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "tags": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "title": {
+                "type": "string"
+              },
+              "waiting": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "tags",
+              "waiting",
+              "captured"
+            ],
+            "type": "object"
+          },
+          "GraphNoteVm": {
+            "properties": {
+              "changed_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "content": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "entry": {
+                "type": "string"
+              },
+              "here": {
+                "type": "boolean"
+              },
+              "node": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/GraphNoteNodeVm"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "entry",
+              "here"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "mark": {
+            "type": "string"
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notes": {
+            "items": {
+              "$ref": "#/$defs/GraphNoteVm"
+            },
+            "type": "array"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "placed": {
+            "type": "boolean"
+          },
+          "unchanged": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "mark",
+          "unchanged",
+          "placed",
+          "notes"
+        ],
+        "type": "object"
+      },
+      "page": {
+        "cursor": "/after",
+        "limit": "/limit",
+        "next": "/next"
+      },
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "what the map says of the Markdown files in one folder of a drive: each file's entry, its newest version and its node's title, description, tags and dates, from this device's replica",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
@@ -16708,12 +16948,10 @@
                 "type": "string"
               },
               {
-                "const": "building",
-                "type": "string"
+                "const": "building"
               },
               {
-                "const": "absent",
-                "type": "string"
+                "const": "absent"
               }
             ]
           }
@@ -17334,8 +17572,7 @@
                 "type": "string"
               },
               {
-                "const": "structured",
-                "type": "string"
+                "const": "structured"
               }
             ]
           }

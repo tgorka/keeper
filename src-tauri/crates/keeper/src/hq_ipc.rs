@@ -1994,6 +1994,14 @@ pub(crate) async fn spoken_heard(
     blocking(move |hq| hq.spoken_heard(&key, metadata)).await
 }
 
+/// A replica of its own in a temporary folder, for another module's tests: no
+/// other file of the shell names what opens one.
+#[cfg(test)]
+pub(crate) fn replica_for_test(spec: keeper_ports::ReplicaSpec) -> Arc<dyn keeper_ports::Replica> {
+    use keeper_ports::Opener as _;
+    SyncularOpener.open(spec).expect("a replica")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

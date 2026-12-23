@@ -57,6 +57,8 @@ use crate::queue::{Intent, State, Written};
 pub(crate) mod entry_edits;
 pub(crate) use entry_edits::{content_of, Item};
 pub use entry_edits::{DocumentFacts, DocumentLink, DocumentReader, DocumentRules, UNCHANGED};
+#[path = "notes.rs"]
+pub(crate) mod notes;
 #[path = "topic_edits.rs"]
 mod topic_edits;
 pub use topic_edits::PLAIN_TAG;
@@ -876,57 +878,16 @@ impl Overlay {
     /// `node` as the edits waiting to sync, never sent, leave it, and the tags
     /// they leave of `tags`: what an edit of a document saved twice offline
     /// compares with, since it joins those edits.
-    fn waited(&self, mut node: NodeRow, tags: &mut BTreeSet<String>) -> NodeRow {
-        for pending in self
-            .pending
-            .iter()
-            .filter(|p| waiting(p.intent.state) && p.intent.state.never_sent())
-        {
-            for op in pending.change.iter().flat_map(Change::ops) {
-                match op {
-                    ChangeOp::UpdateNode {
-                        id,
-                        set,
-                        set_properties,
-                        remove_properties,
-                        ..
-                    } if *id == node.id => {
-                        if let Some(title) = &set.title {
-                            node.title.clone_from(title);
-                        }
-                        if let Some(description) = &set.description {
-                            node.description.clone_from(description);
-                            node.description_source_id = None;
-                        }
-                        node.properties.extend(set_properties.clone());
-                        for key in remove_properties {
-                            node.properties.remove(key);
-                        }
-                    }
-                    ChangeOp::CreateNode {
-                        id,
-                        title,
-                        description,
-                        properties,
-                        ..
-                    } if *id == node.id => {
-                        node.title.clone_from(title);
-                        node.description.clone_from(description);
-                        node.properties.clone_from(properties);
-                    }
-                    ChangeOp::AddTag { node_id, tag, .. } if *node_id == node.id => {
-                        tags.extend(normalise(tag));
-                    }
-                    ChangeOp::RemoveTag { node_id, tag, .. } if *node_id == node.id => {
-                        if let Some(tag) = normalise(tag) {
-                            tags.remove(&tag);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        node
+    fn waited(&self, node: NodeRow, tags: &mut BTreeSet<String>) -> NodeRow {
+        let changes = self.pending.iter();
+        let changes = changes.filter(|p| waiting(p.intent.state) && p.intent.state.never_sent());
+        left(changes.filter_map(|p| p.change.as_ref()), node, tags)
+    }
+
+    /// `node` and `tags` as every edit waiting to sync leaves them, sent or
+    /// not: what a person is shown as set.
+    fn shown_as(&self, node: NodeRow, tags: &mut BTreeSet<String>) -> NodeRow {
+        left(self.open_changes(), node, tags)
     }
 
     /// The edges an edit waiting to sync archives.
@@ -1137,6 +1098,58 @@ impl Overlay {
             })
             .collect()
     }
+}
+
+/// `node` as `changes` leave it, and the tags they leave of `tags`.
+fn left<'c>(
+    changes: impl Iterator<Item = &'c Change>,
+    mut node: NodeRow,
+    tags: &mut BTreeSet<String>,
+) -> NodeRow {
+    for op in changes.flat_map(Change::ops) {
+        match op {
+            ChangeOp::UpdateNode {
+                id,
+                set,
+                set_properties,
+                remove_properties,
+                ..
+            } if *id == node.id => {
+                if let Some(title) = &set.title {
+                    node.title.clone_from(title);
+                }
+                if let Some(description) = &set.description {
+                    node.description.clone_from(description);
+                    node.description_source_id = None;
+                }
+                node.properties.extend(set_properties.clone());
+                for key in remove_properties {
+                    node.properties.remove(key);
+                }
+            }
+            ChangeOp::CreateNode {
+                id,
+                title,
+                description,
+                properties,
+                ..
+            } if *id == node.id => {
+                node.title.clone_from(title);
+                node.description.clone_from(description);
+                node.properties.clone_from(properties);
+            }
+            ChangeOp::AddTag { node_id, tag, .. } if *node_id == node.id => {
+                tags.extend(normalise(tag));
+            }
+            ChangeOp::RemoveTag { node_id, tag, .. } if *node_id == node.id => {
+                if let Some(tag) = normalise(tag) {
+                    tags.remove(&tag);
+                }
+            }
+            _ => {}
+        }
+    }
+    node
 }
 
 fn intent_vm(pending: &Pending) -> GraphIntentVm {
@@ -2743,12 +2756,14 @@ pub fn plan(
             text,
             target,
             written: begun,
+            said,
         } => {
             let asked = entry_edits::Adding {
                 entry: entry_id,
                 text: text.as_deref(),
                 target: target.as_deref(),
                 written: *begun == Some(true),
+                said: said.as_ref(),
             };
             let added = entry_edits::add(graph, overlay, &asked, mint)?;
             created_node = added.node;
@@ -2788,6 +2803,23 @@ pub fn plan(
             before,
             text,
         } => entry_edits::sync(graph, overlay, node_id, before, text, mint)?,
+        GraphEditVm::SetFields {
+            node_id,
+            title,
+            description,
+            add_tags,
+            remove_tags,
+        } => notes::set(
+            graph,
+            overlay,
+            node_id,
+            &notes::Fields {
+                title: title.as_deref(),
+                description: description.as_deref(),
+                add: add_tags,
+                remove: remove_tags,
+            },
+        )?,
         GraphEditVm::ArchiveTree { node_id } => entry_edits::archive_tree(graph, overlay, node_id)?,
         GraphEditVm::SetPriority { node_id, priority } => {
             let now = current(graph, overlay, node_id)?;
@@ -2854,7 +2886,9 @@ pub fn plan(
     let made = (created_node, written);
     let files = matches!(
         edit,
-        GraphEditVm::FileEntry { .. } | GraphEditVm::UnfileEntry { .. }
+        GraphEditVm::FileEntry { .. }
+            | GraphEditVm::UnfileEntry { .. }
+            | GraphEditVm::SetFields { .. }
     );
     Ok(Planned {
         filed,
@@ -2884,8 +2918,9 @@ pub fn plan_tie(
 /// `ops` as one change over the waiting edits it joins; `summary` words it,
 /// `created_node` is the node it makes, when it makes one, and `written` what the
 /// file of that one holds, when it is marked. Of one that `files` an item, or
-/// takes that back, what the node says already is left out once it is joined: an
-/// undo of a filing never sent sets back what was never changed.
+/// takes that back, or sets the fields of a note, what the node says already is
+/// left out once it is joined: an undo of a filing never sent sets back what was
+/// never changed, and so does a title typed back.
 fn planned(
     graph: &Graph<'_>,
     overlay: &Overlay,
