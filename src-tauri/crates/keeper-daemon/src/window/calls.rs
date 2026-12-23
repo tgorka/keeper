@@ -30,6 +30,7 @@ use keeper_core::hq::{Hq, HqError};
 use keeper_daemon_api::window::{WindowCall, WindowCalled, WindowError};
 use keeper_files::organise::OrganiseError;
 use keeper_files::readonly::Writes;
+use keeper_files::recordings::{self, RecordingsInDriveVm};
 use keeper_files::sync_view::{self, LinkFacts, SyncLink};
 use keeper_files::{Files, Target};
 use keeper_files_api::local::{ReleaseMode, Trigger};
@@ -112,6 +113,7 @@ pub const COMMANDS: &[&str] = &[
     "drive_readers",
     "drive_readers_agree",
     "files_readonly_list",
+    "recordings_in_drives",
     "files_readonly_get",
     "files_rename",
     "files_delete_plan",
@@ -1048,6 +1050,10 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
             })
             .await
         }
+        "recordings_in_drives" => {
+            read_args::<NoArgs>(args)?;
+            blocking_with(host, move |hq| Ok(recordings_in_drives(&hq))).await
+        }
         "files_readonly_get" => {
             let EntryGet { domain, entry_id } = read_args(args)?;
             with_files(host, domain, move |files| {
@@ -1473,6 +1479,23 @@ fn readonly_roots(hq: &Hq) -> Vec<keeper_files::readonly::ReadOnlyRootVm> {
         }
     }
     roots
+}
+
+/// The recordings of every held drive (`files_readonly_ipc::recordings_in_drives`).
+fn recordings_in_drives(hq: &Hq) -> Vec<RecordingsInDriveVm> {
+    let domains: Vec<String> = hq
+        .domains()
+        .borrow()
+        .domains
+        .iter()
+        .filter(|entry| entry.files_writes.is_some())
+        .map(|entry| entry.name.clone())
+        .collect();
+    recordings::in_domains(&domains, |domain| {
+        // Before the server was reached the rows are on this disk all the same.
+        ports::open_files_with(hq, domain, false, true)
+            .or_else(|error| ports::open_files_here(hq, domain).map_err(|_| error))
+    })
 }
 
 /// The wire's view of keeperd's held domains, for Settings' proposal

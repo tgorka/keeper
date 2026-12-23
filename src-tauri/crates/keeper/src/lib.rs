@@ -1355,6 +1355,7 @@ pub fn run_with(mode: Mode) {
                 // A fenced drive's read-only root (118.4).
                 files_readonly_ipc::files_readonly_roots,
                 files_readonly_ipc::files_readonly_list,
+                files_readonly_ipc::recordings_in_drives,
                 files_readonly_ipc::files_readonly_get,
                 // The river's leaf viewer (journey E02 S4, 0.14.2 E04): a cached file's
                 // text or binary bytes, for keeper's app window and a journey window only.

@@ -5,9 +5,10 @@
 //! vectors. keeper-hq's server tests read the same two files.
 
 use keeper_graph_protocol::okf::{
-    self, admits_importance, admits_module, admits_name, admits_priority, admits_source_kind,
-    admits_status, admits_tag, between, insert_at, is_name, is_order_key, later_key, seed_keys,
-    shadows_reserved, title, Member, Of, On, Profile,
+    self, admits_importance, admits_mark, admits_module, admits_name, admits_priority,
+    admits_source_kind, admits_status, admits_tag, admits_written, between, insert_at, is_name,
+    is_order_key, later_key, seed_keys, sets_mark, shadows_reserved, title, Member, Of, On,
+    Profile, Sender,
 };
 use keeper_graph_protocol::value::{check_node_properties, digest};
 use keeper_graph_protocol::vocabulary::{check_definition, RESERVED_KINDS, RESERVED_RELATIONS};
@@ -98,6 +99,8 @@ fn the_profile_file_and_the_crate_agree() {
     assert_eq!(p.source_kind.values, [okf::CONVERSATION]);
     assert_eq!(p.tag.property, okf::TAG);
     assert_eq!(p.tag.max_levels, okf::MAX_TAG_LEVELS);
+    assert_eq!(p.written.property, okf::WRITTEN);
+    assert_eq!(p.written.values, [true, false]);
     // The alphabet is in ASCII order, so a key's order is its byte order.
     assert!(okf::ALPHABET.windows(2).all(|pair| pair[0] < pair[1]));
 }
@@ -233,10 +236,10 @@ fn importance_is_an_integer_from_0_to_100() {
     }
 }
 
-/// E01-REQ-01, E02-REQ-21: version 3's nine `keeper:` names, each with what it
-/// defines, where it sits and the kinds that carry or join it.
+/// E01-REQ-01, E02-REQ-21, E04-REQ-11: the ten `keeper:` names, each with what
+/// it defines, where it sits and the kinds that carry or join it.
 #[test]
-fn the_profile_defines_the_nine_keeper_names() {
+fn the_profile_defines_the_ten_keeper_names() {
     type Kinds = Option<&'static [&'static str]>;
     /// Name, what it defines, its place, then its kinds, `from` and `to`.
     type Row = (&'static str, Of, Option<On>, Kinds, Kinds, Kinds);
@@ -244,7 +247,7 @@ fn the_profile_defines_the_nine_keeper_names() {
     const COLLECTION: &[&str] = &["Collection"];
     const RESOURCE: &[&str] = &["Resource"];
     let node = Some(On::Node);
-    let expected: [Row; 9] = [
+    let expected: [Row; 10] = [
         (
             okf::MODULE,
             Of::Property,
@@ -296,9 +299,10 @@ fn the_profile_defines_the_nine_keeper_names() {
             None,
             None,
         ),
+        (okf::WRITTEN, Of::Property, node, Some(RESOURCE), None, None),
     ];
     let p = profile();
-    assert_eq!(p.version, 3);
+    assert_eq!(p.version, 4);
     let keeper: Vec<_> = p
         .names
         .iter()
@@ -332,12 +336,13 @@ fn list<'a>(value: &'a Value, what: &str) -> &'a Vec<Value> {
 fn keeper_values_are_accepted_and_refused_as_the_vectors_say() {
     let v = vectors();
     type Rule = (&'static str, fn(&Value) -> bool);
-    let rules: [Rule; 5] = [
+    let rules: [Rule; 6] = [
         ("priority", admits_priority),
         ("module", admits_module),
         ("status", admits_status),
         ("sourceKind", admits_source_kind),
         ("tag", admits_tag),
+        ("written", admits_written),
     ];
     for (rule, admits) in rules {
         for value in list(&v[rule]["accepted"], rule) {
@@ -386,31 +391,68 @@ fn nodes_and_edges_are_admitted_and_refused_as_the_vectors_say() {
     assert!(admitted > 0 && refused > 0, "edges of one verdict only");
 }
 
-/// A version 2 domain upgrades by comparing definitions: every version 2
-/// name stands first, in its order, and its definition differs in the
+/// E04-REQ-11: the mark `keeper:written` is set by a person's own direct change
+/// alone, in a personal domain its own person's, and only with the node it is
+/// made with, however a change would set it.
+#[test]
+fn only_a_persons_own_change_sets_the_mark() {
+    let v = vectors();
+    let marks = &v["marks"];
+    let node = |name: &Value| {
+        name.as_str().map(|name| {
+            marks["nodes"][name]
+                .as_object()
+                .unwrap_or_else(|| panic!("no node {name}"))
+        })
+    };
+    let (mut admitted, mut refused) = (0, 0);
+    for entry in list(&marks["changes"], "changes") {
+        let sender = marks["senders"][text(&entry["sender"])].clone();
+        let sender: Sender =
+            serde_json::from_value(sender).unwrap_or_else(|e| panic!("{entry}: {e}"));
+        let (before, after) = (node(&entry["before"]), node(&entry["after"]));
+        let after = after.expect("after");
+        let got = admits_mark(before, after, &sender);
+        assert_eq!(got, key(&entry["refusal"]).is_none(), "{entry}");
+        if got {
+            admitted += 1;
+        } else {
+            assert_eq!(key(&entry["refusal"]), Some("forbidden"));
+            assert!(sets_mark(before, after), "{entry}");
+            refused += 1;
+        }
+    }
+    assert!(admitted > 0 && refused > 0, "changes of one verdict only");
+}
+
+/// A domain of an earlier version upgrades by comparing definitions: every
+/// name of it stands first, in its order, and its definition differs in the
 /// schema's version alone.
 #[test]
-fn every_version_2_definition_stays_as_it_was() {
+fn every_earlier_definition_stays_as_it_was() {
     let p = profile();
     let v = vectors();
-    let before = &v["version2"];
-    let names = texts(&before["names"]);
-    assert!(!names.is_empty());
-    let kept = &p.names[..names.len()];
-    assert!(kept.iter().map(|n| n.name.as_str()).eq(names));
-    let definitions: Vec<Value> = kept
-        .iter()
-        .map(|name| {
-            let mut definition = name.definition();
-            assert_eq!(definition["schema"]["version"], okf::VERSION);
-            definition["schema"]["version"] = 2.into();
-            definition
-        })
-        .collect();
-    assert_eq!(
-        digest(&Value::Array(definitions)).expect("digest"),
-        text(&before["definitions"])
-    );
+    for (version, block) in [(2, "version2"), (3, "version3")] {
+        let before = &v[block];
+        let names = texts(&before["names"]);
+        assert!(!names.is_empty());
+        let kept = &p.names[..names.len()];
+        assert!(kept.iter().map(|n| n.name.as_str()).eq(names));
+        let definitions: Vec<Value> = kept
+            .iter()
+            .map(|name| {
+                let mut definition = name.definition();
+                assert_eq!(definition["schema"]["version"], okf::VERSION);
+                definition["schema"]["version"] = version.into();
+                definition
+            })
+            .collect();
+        assert_eq!(
+            digest(&Value::Array(definitions)).expect("digest"),
+            text(&before["definitions"]),
+            "{block}"
+        );
+    }
 }
 
 /// RJ/AD-5's assumption, E01-REQ-04: `okf:extra` admits a nested

@@ -93,7 +93,9 @@ fn every_seeded_file_is_valid_under_its_own_grammar() {
         assert_eq!(decl.untrusted, DEFAULT_UNTRUSTED);
         assert!(
             drive_text.contains(
-                "[integrity]\nuntrusted = [\"00-inbox/**\", \"70-comms/**\", \"recordings/**\"]"
+                "[integrity]\nuntrusted = [\"00-inbox/**\", \"70-comms/**\", \"recordings/**\", \
+                 \"inbox/**\", \"messages/chats/**\", \"messages/contacts/**\", \
+                 \"messages/archive/**\"]"
             ),
             "{drive_text}"
         );

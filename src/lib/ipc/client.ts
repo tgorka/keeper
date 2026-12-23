@@ -741,6 +741,7 @@ export type { RecordingSearchVm } from "./gen/RecordingSearchVm";
 export type { RecordingSettingsVm } from "./gen/RecordingSettingsVm";
 export type { RecordingSourcesVm } from "./gen/RecordingSourcesVm";
 export type { RecordingStatusVm } from "./gen/RecordingStatusVm";
+export type { RecordingsInDriveVm } from "./gen/RecordingsInDriveVm";
 export type { RecordingTargetVm } from "./gen/RecordingTargetVm";
 export type { RecordingUiState } from "./gen/RecordingUiState";
 export type { ReleaseCheckOutcome } from "./gen/ReleaseCheckOutcome";
@@ -969,6 +970,7 @@ import type { RecordingSearchVm } from "./gen/RecordingSearchVm";
 import type { RecordingSettingsVm } from "./gen/RecordingSettingsVm";
 import type { RecordingSourcesVm } from "./gen/RecordingSourcesVm";
 import type { RecordingStatusVm } from "./gen/RecordingStatusVm";
+import type { RecordingsInDriveVm } from "./gen/RecordingsInDriveVm";
 import type { RecordingTargetVm } from "./gen/RecordingTargetVm";
 import type { RemoteDraftVm } from "./gen/RemoteDraftVm";
 import type { ResolveSupportVm } from "./gen/ResolveSupportVm";
@@ -4889,6 +4891,14 @@ export async function syncBrowse(id: string, subpath: string): Promise<FilesList
  */
 export async function filesReadonlyRoots(): Promise<ReadOnlyRootVm[]> {
   return await invoke<ReadOnlyRootVm[]>("files_readonly_roots");
+}
+
+/**
+ * The recordings of every drive on this device, a page of the newest of each, from the drives' rows:
+ * one made elsewhere is among them before its files are here. A drive that could not be read says so.
+ */
+export async function recordingsInDrives(): Promise<RecordingsInDriveVm[]> {
+  return await invoke<RecordingsInDriveVm[]>("recordings_in_drives");
 }
 
 /** One folder of a read-only root; `path` is the drive-relative path Rust listed. */
