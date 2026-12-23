@@ -23,7 +23,7 @@ use crate::caller::Caller;
 use crate::names::fold;
 use crate::outside::fact;
 use crate::refusal::{Code, Refusal};
-use crate::rows::Lifecycle;
+use crate::rows::{Lifecycle, Operation};
 use crate::rules::parse::{check_version, envelope};
 use crate::wire::START_REMOVAL;
 use crate::{ids, RESERVED_DRIVE};
@@ -214,14 +214,72 @@ fn is_media(media_type: &str) -> Option<bool> {
     (!kind.is_empty() && !rest.is_empty()).then_some(matches!(kind, "audio" | "video"))
 }
 
-/// The revisions of its file at which a version stood: from the one that gave
-/// it its bytes to the last before the one that replaced them. A move between
-/// them is a revision too, and a name may point at any of them.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// The revisions of its file at which a version stood ([`stood`]): from the one
+/// that gave the file these bytes to the last before the one that replaced them.
+/// A name may point at any of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Revisions {
     pub first: String,
     pub last: String,
+}
+
+/// One operation on a file, as its event and its row in `files_event_ops` say.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    pub operation: Operation,
+    pub before_revision: Option<String>,
+    pub after_revision: String,
+    pub before_content_id: Option<String>,
+    pub after_content_id: Option<String>,
+    pub recorded_at_ms: i64,
+}
+
+/// One version as its file's history tells it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Stood {
+    pub content_id: String,
+    pub revisions: Revisions,
+    pub replaced_at_ms: i64,
+}
+
+/// The versions of one file, the oldest first, from every operation on it in
+/// the order of its revisions; what it holds now is none of them. Only an
+/// operation that gives the file other bytes ends a version: a move, a deletion,
+/// a restore and a `replace` with the same content (another mode, say) are
+/// revisions within it. `None` when an operation is missing or the file is a
+/// folder.
+#[must_use]
+pub fn stood(steps: &[Step]) -> Option<Vec<Stood>> {
+    let (made, later) = steps.split_first()?;
+    if made.operation != Operation::Create {
+        return None;
+    }
+    let mut versions = Vec::new();
+    let mut content = made.after_content_id.as_ref()?;
+    let (mut first, mut last) = (&made.after_revision, &made.after_revision);
+    for step in later {
+        if step.before_revision.as_ref() != Some(last)
+            || step.before_content_id.as_ref() != Some(content)
+        {
+            return None;
+        }
+        let after = step.after_content_id.as_ref()?;
+        if after != content {
+            versions.push(Stood {
+                content_id: content.clone(),
+                revisions: Revisions {
+                    first: first.clone(),
+                    last: last.clone(),
+                },
+                replaced_at_ms: step.recorded_at_ms,
+            });
+            (content, first) = (after, &step.after_revision);
+        }
+        last = &step.after_revision;
+    }
+    Some(versions)
 }
 
 /// What is known of one version, its file's facts as they are now. Every member
@@ -244,6 +302,9 @@ pub struct Version {
     /// file, whatever the node's lifecycle; `None` when one of those lists
     /// cannot be read or has another shape than the contract's.
     pub named: Option<Vec<String>>,
+    /// Whether `files.unreviewed` lists an event on the file, or on a folder it
+    /// lies in: a change nobody has accepted yet can be taken back.
+    pub unreviewed: Option<bool>,
 }
 
 /// What is known of one content that a file's history names.
@@ -253,10 +314,10 @@ pub struct Content {
     /// Whether an entry of the domain holds it now, live or deleted.
     pub held: Option<bool>,
     /// Whether a proposal names it that is open, or ended less than the sweep's
-    /// grace ago.
+    /// grace ago, or an upload was told less than that ago that it is there.
     pub proposed: Option<bool>,
-    /// When it was removed; `Some(None)` while it is there, also after its
-    /// bytes were uploaded again.
+    /// When it was removed; `Some(None)` while it is there. A time before a
+    /// version was replaced is an old record: its bytes came again since.
     pub removed_at_ms: Option<Option<i64>>,
     /// Every version in the domain that has it, whichever drive its file is in;
     /// `None` when one of them cannot be read.
@@ -273,6 +334,7 @@ impl From<Map<String, Value>> for Version {
             revisions: fact(&of, "revisions"),
             replaced_at_ms: fact(&of, "replaced_at_ms"),
             named: fact(&of, "named"),
+            unreviewed: fact(&of, "unreviewed"),
         }
     }
 }
@@ -307,16 +369,19 @@ pub fn judge(setting: Option<&Setting>, content: &Content, now_ms: i64) -> Answe
     if content.held != Some(false) || content.proposed != Some(false) {
         return Answer::Kept;
     }
-    match content.removed_at_ms {
-        Some(None) => {}
-        Some(Some(_)) => return Answer::Removed,
-        None => return Answer::Kept,
-    }
-    let (Some(setting), Some(versions)) = (setting, content.versions.as_deref()) else {
+    let (Some(removed_at), Some(versions)) = (content.removed_at_ms, content.versions.as_deref())
+    else {
         return Answer::Kept;
     };
-    let due = |version| ended(setting, version, now_ms) == Some(true);
-    if !versions.is_empty() && versions.iter().all(due) {
+    if versions.is_empty() {
+        return Answer::Kept;
+    }
+    let all = |holds: &dyn Fn(&Version) -> Option<bool>| {
+        versions.iter().all(|version| holds(version) == Some(true))
+    };
+    if removed_at.is_some_and(|at| all(&|version| Some(version.replaced_at_ms? <= at))) {
+        Answer::Removed
+    } else if setting.is_some_and(|setting| all(&|version| ended(setting, version, now_ms))) {
         Answer::Due
     } else {
         Answer::Kept
@@ -335,6 +400,7 @@ fn ended(setting: &Setting, version: &Version, now_ms: i64) -> Option<bool> {
                 .iter()
                 .any(|folder| inside(folder, path).is_some())
             && !is_named(version)?
+            && !version.unreviewed?
             && now_ms > due_at,
     )
 }

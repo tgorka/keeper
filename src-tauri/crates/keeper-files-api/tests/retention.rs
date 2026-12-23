@@ -8,8 +8,8 @@ use std::sync::LazyLock;
 use keeper_files_api::caller::Caller;
 use keeper_files_api::refusal::Refusal;
 use keeper_files_api::retention::{
-    judge, parse_old_versions, start, state, still_started, Answer, Content, OldVersionsPage,
-    Setting, State, KEEP_DAYS, KEPT_FOLDERS, OFFERED,
+    judge, parse_old_versions, start, state, still_started, stood, Answer, Content,
+    OldVersionsPage, Setting, State, Step, KEEP_DAYS, KEPT_FOLDERS, OFFERED,
 };
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -139,7 +139,7 @@ fn every_case_is_answered_as_the_vectors_say() {
             );
         }
     }
-    assert!(lines.into_iter().eq(1..=10));
+    assert!(lines.into_iter().eq(1..=11));
 }
 
 /// E09-REQ-08: 0 days keep every row, and so does no setting.
@@ -190,6 +190,16 @@ fn any_fact_that_is_not_known_keeps_it() {
     }
     let nothing = Content::default();
     assert_eq!(judge(Some(&OFFERED), &nothing, i64::MAX), Answer::Kept);
+}
+
+/// E09-REQ-11, E09-REQ-12: the revisions and the times the facts take from a
+/// file's history.
+#[test]
+fn a_history_tells_its_versions() {
+    for case in list(&CORPUS["histories"]) {
+        let steps: Vec<Step> = read(&case["steps"]);
+        assert_eq!(json!(stood(&steps)), case["versions"], "{}", case["why"]);
+    }
 }
 
 /// E09-REQ-07: what is left of a start as the setting changes.

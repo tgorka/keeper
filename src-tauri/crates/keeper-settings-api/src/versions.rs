@@ -12,9 +12,10 @@
 //! one that cannot be read: which versions may go is
 //! [`keeper_files_api::retention`]'s.
 
-use keeper_files_api::retention::{Layer, Scope, Setting};
+use keeper_files_api::retention::{Folder, Layer, Scope, Setting};
 use toml::{Table, Value};
 
+use crate::connections::read_all;
 use crate::Refusal;
 
 /// The key of a drive's document.
@@ -51,17 +52,32 @@ pub fn parse(text: &str) -> Result<Setting, Refusal> {
         .ok_or(refused)
 }
 
-/// The layer that speaks for a domain, and what it says: the domain's own
-/// document wins whole over the general domain's. `None` for the setting beside
-/// a layer is a document that cannot be followed. It is never passed over for
-/// the other: nothing goes until it can. One that is there and cannot be read
-/// is given as an empty text.
+/// The setting a domain goes by, and the layer it is from: the domain's own
+/// document wins whole over the general domain's, and each of its `connections`
+/// (`<name>` of `connections/<name>.toml` and the text) gives its folder days of
+/// its own. A layer without a setting is a document that cannot be followed,
+/// this one or a connection's. None is passed over, for it may be the one that
+/// keeps something: nothing goes until all can be followed. One that is there
+/// and cannot be read is given as an empty text.
 #[must_use]
-pub fn chosen(own: Option<&str>, general: Option<&str>) -> (Option<Layer>, Option<Setting>) {
-    let of = |layer, text: &str| (Some(layer), parse(text).ok());
-    match (own, general) {
-        (Some(own), _) => of(Layer::Drive, own),
-        (None, Some(general)) => of(Layer::General, general),
-        (None, None) => (None, None),
-    }
+pub fn chosen<'a>(
+    own: Option<&str>,
+    general: Option<&str>,
+    connections: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> (Option<Layer>, Option<Setting>) {
+    let layer = own.map(|_| Layer::Drive);
+    let layer = layer.or(general.map(|_| Layer::General));
+    let said = own.or(general).and_then(|text| parse(text).ok());
+    let setting = said.and_then(|said| {
+        let folders = read_all(connections).into_values().map(|read| {
+            read.map(|connection| Folder {
+                path: connection.target,
+                keep_days: connection.keep_days,
+            })
+        });
+        let mut folders = folders.collect::<Result<Vec<_>, _>>().ok()?;
+        folders.sort_by(|one, other| one.path.cmp(&other.path));
+        Setting::new(said.keep_days(), said.scope(), folders)
+    });
+    (layer, setting)
 }

@@ -526,12 +526,16 @@ fn config_writes() {
     }
 }
 
-/// E09-REQ-08: which document speaks for a drive, and what it says.
+/// E09-REQ-08: which document speaks for a drive, and what it says together
+/// with the drive's connections.
 #[test]
 fn versions_layers() {
     let c = corpus();
     for case in entries(&c, "versionsLayers") {
-        let (layer, setting) = chosen(case["own"].as_str(), case["general"].as_str());
+        let connections = case.get("connections").and_then(Value::as_object);
+        let connections = connections.into_iter().flatten();
+        let connections = connections.map(|(name, text)| (&**name, text.as_str().expect("a text")));
+        let (layer, setting) = chosen(case["own"].as_str(), case["general"].as_str(), connections);
         let said = json!({ "layer": layer, "setting": setting });
         let expected = json!({ "layer": case["layer"], "setting": case["setting"] });
         assert_eq!(said, expected, "case {}", case_name(case));

@@ -3278,11 +3278,16 @@ a setting everything is kept, as before.
 - **A name holds on every revision the content stood at.** A file that was only moved has a new revision and the same
   bytes, so a name on either keeps them. Names are read from every node that names the file: `kg_file_refs` leads to
   one, and a name given on a node that was archived since would be lost.
+- **What nobody has accepted yet can be taken back**, so the versions of a file stay while an agent's, a tool's or a
+  job's event on it or on a folder above it waits for a review. The epic's keep list has ten lines and this is an
+  eleventh: without it an agent's change of many files could no longer be undone when its person looks at it after
+  the days are over.
 - **One that is kept keeps the bytes for all.** Contents are stored once, so the rule judges a content with every
   version of the domain that has it.
 - **A connection's days join the same rule** (D-56) as folders with days of their own, and code from GitHub goes after
   7. They count only where the drive's own setting removes something, and they stand in what the owner is shown and
-  starts: a new connection is a wider setting.
+  starts: a new connection is a wider setting. A connection may also say that its folder keeps everything, so a
+  server that does not follow connections removes nothing where there is one.
 - **What was started is the narrowest setting since.** Days that went up and come down again, and a setting switched
   off and on, are listed again before anything goes.
 - **A name for a version** is an entry `{revision, name}` in `keeper:versions`, at most 50 a file. The name of the
@@ -3290,6 +3295,7 @@ a setting everything is kept, as before.
 - **`files.history` keeps its answer.** Installed clients refuse a page with a member they do not know, so a query of
   its own tells what was removed.
 - **Not decided here:** who may take a name away. Whoever may change the node may, an agent with that grant too, and
-  the version may then go.
+  the version may then go. Nor whether the days should start again when a file comes under the rule late, by a move, a
+  new name or a restore: today such a version goes at the next sweep.
 - **Status / owner:** the owner decided the removal, the days and the scope; built 2026-12-23 for the graph-modules
   initiative. No server follows it yet.

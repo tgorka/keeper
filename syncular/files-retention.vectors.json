@@ -1,5 +1,5 @@
 {
-  "about": "Which old versions of a file may go (syncular/README.md, Which old versions may go; D-76). `base` holds the facts of a content that is due: at `now_ms`, 400 days after it was replaced, by `setting`. A case is `base` with the members of `with` put in the place of its own, whole, the members of `version` in the place of those of its one version, and those named in `without` and `version_without` left out; `setting` and `now_ms` stand in the place of the file's. `answer` is `kept`, `due` or `removed`; `line` is the line of the keep list that keeps it, `due_at_ms` the last moment its days keep it. `starts[]`: what is left of the owner's start for `started` (null: none) after the setting became each of `then` in turn (null: none, or one that cannot be read). `start_removal[]`: the command, `present` being the domain's setting, with the refusal's `code` and `detail` where it is refused. `old_versions_params[]` and `old_versions_answers[]`: the read. `refusals[]`: when a refused content was removed, as its refusal says. Hand-written, never generated; every implementation reproduces each entry (keeper's in keeper-files-api, `retention`).",
+  "about": "Which old versions of a file may go (syncular/README.md, Which old versions may go; D-76). `base` holds the facts of a content that is due: at `now_ms`, 400 days after it was replaced, by `setting`. A case is `base` with the members of `with` put in the place of its own, whole, the members of `version` in the place of those of its one version, and those named in `without` and `version_without` left out; `setting` and `now_ms` stand in the place of the file's. `answer` is `kept`, `due` or `removed`; `line` is the line of the keep list that keeps it, `due_at_ms` the last moment its days keep it. `histories[]`: every operation on one file, in the order of its revisions, and the versions they tell of, the oldest first (null: they cannot be told). `starts[]`: what is left of the owner's start for `started` (null: none) after the setting became each of `then` in turn (null: none, or one that cannot be read). `start_removal[]`: the command, `present` being the domain's setting, with the refusal's `code` and `detail` where it is refused. `old_versions_params[]` and `old_versions_answers[]`: the read. `refusals[]`: when a refused content was removed, as its refusal says. Hand-written, never generated; every implementation reproduces each entry (keeper's in keeper-files-api, `retention`).",
   "keep_days": [0, 30, 90, 180, 365],
   "scopes": ["media", "all"],
   "offered": {
@@ -27,7 +27,8 @@
           "last": "3"
         },
         "replaced_at_ms": 1790000000000,
-        "named": []
+        "named": [],
+        "unreviewed": false
       }
     ]
   },
@@ -267,7 +268,8 @@
               "last": "3"
             },
             "replaced_at_ms": 1790000000000,
-            "named": []
+            "named": [],
+            "unreviewed": false
           },
           {
             "drive": "notes",
@@ -279,7 +281,8 @@
               "last": "1"
             },
             "replaced_at_ms": 1823696000000,
-            "named": []
+            "named": [],
+            "unreviewed": false
           }
         ]
       },
@@ -300,7 +303,8 @@
               "last": "1"
             },
             "replaced_at_ms": 1823696000000,
-            "named": []
+            "named": [],
+            "unreviewed": false
           },
           {
             "drive": "notes",
@@ -312,7 +316,8 @@
               "last": "3"
             },
             "replaced_at_ms": 1790000000000,
-            "named": []
+            "named": [],
+            "unreviewed": false
           }
         ]
       },
@@ -333,7 +338,8 @@
               "last": "3"
             },
             "replaced_at_ms": 1790000000000,
-            "named": []
+            "named": [],
+            "unreviewed": false
           },
           {
             "drive": "notes",
@@ -345,7 +351,8 @@
               "last": "1"
             },
             "replaced_at_ms": 1790000000000,
-            "named": []
+            "named": [],
+            "unreviewed": false
           }
         ]
       },
@@ -366,7 +373,8 @@
               "last": "3"
             },
             "replaced_at_ms": 1790000000000,
-            "named": []
+            "named": [],
+            "unreviewed": false
           },
           {
             "drive": "notes",
@@ -378,7 +386,8 @@
               "last": "1"
             },
             "replaced_at_ms": 1790000000000,
-            "named": ["1"]
+            "named": ["1"],
+            "unreviewed": false
           }
         ]
       },
@@ -399,7 +408,8 @@
               "last": "3"
             },
             "replaced_at_ms": 1790000000000,
-            "named": []
+            "named": [],
+            "unreviewed": false
           },
           {
             "drive": "notes",
@@ -411,7 +421,8 @@
               "last": "1"
             },
             "replaced_at_ms": 1790000000000,
-            "named": []
+            "named": [],
+            "unreviewed": false
           }
         ]
       },
@@ -432,7 +443,8 @@
               "last": "3"
             },
             "replaced_at_ms": 1790000000000,
-            "named": []
+            "named": [],
+            "unreviewed": false
           },
           {
             "drive": "notes",
@@ -444,7 +456,8 @@
               "last": "1"
             },
             "replaced_at_ms": 1790000000000,
-            "named": []
+            "named": [],
+            "unreviewed": false
           }
         ]
       },
@@ -465,7 +478,8 @@
               "last": "3"
             },
             "replaced_at_ms": 1790000000000,
-            "named": []
+            "named": [],
+            "unreviewed": false
           },
           {
             "drive": "notes",
@@ -477,7 +491,8 @@
               "last": "1"
             },
             "replaced_at_ms": 1790000000000,
-            "named": []
+            "named": [],
+            "unreviewed": false
           }
         ]
       },
@@ -498,7 +513,8 @@
               "last": "3"
             },
             "replaced_at_ms": 1790000000000,
-            "named": []
+            "named": [],
+            "unreviewed": false
           },
           {
             "drive": "notes",
@@ -510,7 +526,8 @@
               "last": "5"
             },
             "replaced_at_ms": 1790000000000,
-            "named": ["5"]
+            "named": ["5"],
+            "unreviewed": false
           }
         ]
       },
@@ -530,7 +547,8 @@
               "last": "3"
             },
             "replaced_at_ms": 1790000000000,
-            "named": []
+            "named": [],
+            "unreviewed": false
           },
           {
             "drive": "archive",
@@ -542,7 +560,8 @@
               "last": "1"
             },
             "replaced_at_ms": 1790000000000,
-            "named": []
+            "named": [],
+            "unreviewed": false
           }
         ]
       },
@@ -698,6 +717,44 @@
       "answer": "kept"
     },
     {
+      "why": "a change that nobody has accepted yet: it replaced it, or it moved or renamed the file or a folder above it",
+      "line": 11,
+      "version": {
+        "unreviewed": true
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "the same, where the setting says all and 30 days",
+      "line": 11,
+      "setting": {
+        "keep_days": 30,
+        "scope": "all"
+      },
+      "version": {
+        "unreviewed": true
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "the same in a folder with days of its own",
+      "line": 11,
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "media",
+            "keep_days": 7
+          }
+        ]
+      },
+      "version": {
+        "unreviewed": true
+      },
+      "answer": "kept"
+    },
+    {
       "why": "nothing is known of `held`",
       "line": 10,
       "without": ["held"],
@@ -844,6 +901,20 @@
       "answer": "kept"
     },
     {
+      "why": "nothing is known of its `unreviewed`",
+      "line": 10,
+      "version_without": ["unreviewed"],
+      "answer": "kept"
+    },
+    {
+      "why": "its `unreviewed` is null",
+      "line": 10,
+      "version": {
+        "unreviewed": null
+      },
+      "answer": "kept"
+    },
+    {
       "why": "no media type, where the setting says all",
       "line": 10,
       "setting": {
@@ -872,6 +943,26 @@
       },
       "version": {
         "media_type": "video"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a media type with nothing after its `/`",
+      "line": 10,
+      "version": {
+        "media_type": "video/"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a media type with nothing before its `/`, where the setting says all",
+      "line": 10,
+      "setting": {
+        "keep_days": 90,
+        "scope": "all"
+      },
+      "version": {
+        "media_type": "/mp4"
       },
       "answer": "kept"
     },
@@ -1418,6 +1509,82 @@
       "answer": "removed"
     },
     {
+      "why": "removed, and its file lies in a folder that is always kept by now",
+      "with": {
+        "removed_at_ms": 1797862400000
+      },
+      "version": {
+        "path": "files/legal/a.mp4"
+      },
+      "answer": "removed"
+    },
+    {
+      "why": "an old record: the same bytes came again, and were replaced 10 days ago",
+      "line": 1,
+      "with": {
+        "removed_at_ms": 1797862400000
+      },
+      "version": {
+        "replaced_at_ms": 1823696000000
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "an old record: the same bytes came again, and were replaced 100 days ago",
+      "with": {
+        "removed_at_ms": 1797862400000
+      },
+      "version": {
+        "replaced_at_ms": 1815920000000
+      },
+      "answer": "due"
+    },
+    {
+      "why": "an old record, and in another file they were replaced 10 days ago",
+      "line": 6,
+      "with": {
+        "removed_at_ms": 1797862400000,
+        "versions": [
+          {
+            "drive": "notes",
+            "path": "media/talks/a.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "2",
+              "last": "3"
+            },
+            "replaced_at_ms": 1790000000000,
+            "named": [],
+            "unreviewed": false
+          },
+          {
+            "drive": "notes",
+            "path": "media/copy.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1823696000000,
+            "named": [],
+            "unreviewed": false
+          }
+        ]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a record of a removal, and nothing is known of the versions",
+      "line": 10,
+      "with": {
+        "removed_at_ms": 1797862400000,
+        "versions": null
+      },
+      "answer": "kept"
+    },
+    {
       "why": "a record of a removal, but an entry holds the content: its bytes were uploaded again",
       "line": 4,
       "with": {
@@ -1434,6 +1601,412 @@
         "proposed": true
       },
       "answer": "kept"
+    }
+  ],
+  "histories": [
+    {
+      "why": "a file that was only made has no old version",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000
+        }
+      ],
+      "versions": []
+    },
+    {
+      "why": "replaced once",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000
+        }
+      ],
+      "versions": [
+        {
+          "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "revisions": {
+            "first": "1",
+            "last": "1"
+          },
+          "replaced_at_ms": 1790432000000
+        }
+      ]
+    },
+    {
+      "why": "moved, and later replaced: the time is that of the replacement, and the move is a revision of the version",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000
+        },
+        {
+          "operation": "move",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790086400000
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1815920000000
+        }
+      ],
+      "versions": [
+        {
+          "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "revisions": {
+            "first": "1",
+            "last": "2"
+          },
+          "replaced_at_ms": 1815920000000
+        }
+      ]
+    },
+    {
+      "why": "deleted and restored before it was replaced",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000
+        },
+        {
+          "operation": "delete",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790086400000
+        },
+        {
+          "operation": "restore",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790172800000
+        },
+        {
+          "operation": "replace",
+          "before_revision": "3",
+          "after_revision": "4",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790259200000
+        }
+      ],
+      "versions": [
+        {
+          "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "revisions": {
+            "first": "1",
+            "last": "3"
+          },
+          "replaced_at_ms": 1790259200000
+        }
+      ]
+    },
+    {
+      "why": "replaced with the same content, as when only its mode changes: that ends no version",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790086400000
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790259200000
+        }
+      ],
+      "versions": [
+        {
+          "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "revisions": {
+            "first": "1",
+            "last": "2"
+          },
+          "replaced_at_ms": 1790259200000
+        }
+      ]
+    },
+    {
+      "why": "two contents by turns: each time a file held one is a version of its own",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790086400000
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790172800000
+        },
+        {
+          "operation": "replace",
+          "before_revision": "3",
+          "after_revision": "4",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790259200000
+        }
+      ],
+      "versions": [
+        {
+          "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "revisions": {
+            "first": "1",
+            "last": "1"
+          },
+          "replaced_at_ms": 1790086400000
+        },
+        {
+          "content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "revisions": {
+            "first": "2",
+            "last": "2"
+          },
+          "replaced_at_ms": 1790172800000
+        },
+        {
+          "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "revisions": {
+            "first": "3",
+            "last": "3"
+          },
+          "replaced_at_ms": 1790259200000
+        }
+      ]
+    },
+    {
+      "why": "replaced, and the replacement reversed",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790086400000
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790172800000
+        }
+      ],
+      "versions": [
+        {
+          "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "revisions": {
+            "first": "1",
+            "last": "1"
+          },
+          "replaced_at_ms": 1790086400000
+        },
+        {
+          "content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "revisions": {
+            "first": "2",
+            "last": "2"
+          },
+          "replaced_at_ms": 1790172800000
+        }
+      ]
+    },
+    {
+      "why": "what was done after the last replacement ends nothing",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "recorded_at_ms": 1790086400000
+        },
+        {
+          "operation": "move",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "after_content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "recorded_at_ms": 1790777600000
+        },
+        {
+          "operation": "delete",
+          "before_revision": "3",
+          "after_revision": "4",
+          "before_content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "after_content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "recorded_at_ms": 1790864000000
+        }
+      ],
+      "versions": [
+        {
+          "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "revisions": {
+            "first": "1",
+            "last": "1"
+          },
+          "replaced_at_ms": 1790086400000
+        }
+      ]
+    },
+    {
+      "why": "an operation is missing: nothing can be told",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000
+        }
+      ],
+      "versions": null
+    },
+    {
+      "why": "a content is missing between two operations",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000
+        }
+      ],
+      "versions": null
+    },
+    {
+      "why": "the first operation is missing",
+      "steps": [
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000
+        }
+      ],
+      "versions": null
+    },
+    {
+      "why": "a folder has no versions",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": null,
+          "recorded_at_ms": 1790000000000
+        }
+      ],
+      "versions": null
+    },
+    {
+      "why": "no operation at all",
+      "steps": [],
+      "versions": null
     }
   ],
   "starts": [
@@ -2421,6 +2994,47 @@
         "scope": "media"
       },
       "code": "unsupported_version"
+    },
+    {
+      "why": "a payload that names sources",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-owner",
+        "role": "owner"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media",
+          "sources": []
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "code": "reserved_field"
+    },
+    {
+      "why": "the admin path is refused before its payload is read",
+      "caller": {
+        "kind": "admin",
+        "actor_id": "p-operator"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {}
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "code": "forbidden"
     },
     {
       "why": "a person with a context",

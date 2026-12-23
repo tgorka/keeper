@@ -2811,6 +2811,24 @@
       "value": "version = 1\nkeep_days = 91\nscope = \"media\"\n",
       "domains": ["anadrive", "makidrive", "teamdrive"],
       "refusal": "config.malformed"
+    },
+    {
+      "name": "days with a decimal point are no whole number",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = 90.0\nscope = \"media\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    },
+    {
+      "name": "version 1.0 is not 1",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1.0\nkeep_days = 90\nscope = \"media\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
     }
   ],
   "versionsLayers": [
@@ -2883,6 +2901,108 @@
       "general": null,
       "layer": "drive",
       "setting": { "keep_days": 90, "scope": "media" }
+    },
+    {
+      "name": "a connection to GitHub gives its folder 7 days, which it need not say",
+      "own": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "general": null,
+      "connections": {
+        "code": "version = 1\nprovider = \"github\"\naccount = \"ana\"\ninclude = [\"ana/*\"]\nrunner = \"shelf\"\ntarget = \"files/code\"\n"
+      },
+      "layer": "drive",
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [{ "path": "files/code", "keep_days": 7 }]
+      }
+    },
+    {
+      "name": "one that keeps everything",
+      "own": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "general": null,
+      "connections": {
+        "talks": "version = 1\nprovider = \"omi\"\naccount = \"ana\"\nsecret = \"op://shelf/omi\"\ninclude = [\"*\"]\nrunner = \"shelf\"\ntarget = \"media/recordings\"\nkeep_days = 0\n"
+      },
+      "layer": "drive",
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [{ "path": "media/recordings", "keep_days": 0 }]
+      }
+    },
+    {
+      "name": "one that says nothing leaves its folder to the drive's rule",
+      "own": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "general": null,
+      "connections": {
+        "people": "version = 1\nprovider = \"google\"\naccount = \"ana\"\nsecret = \"op://shelf/google\"\ninclude = [\"contacts\"]\nrunner = \"shelf\"\ntarget = \"contacts\"\n"
+      },
+      "layer": "drive",
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [{ "path": "contacts", "keep_days": null }]
+      }
+    },
+    {
+      "name": "several, in the order of their folders, beside the general domain's document",
+      "own": null,
+      "general": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "connections": {
+        "a-talks": "version = 1\nprovider = \"omi\"\naccount = \"ana\"\nsecret = \"op://shelf/omi\"\ninclude = [\"*\"]\nrunner = \"shelf\"\ntarget = \"media/recordings\"\nkeep_days = 0\n",
+        "b-code": "version = 1\nprovider = \"github\"\naccount = \"ana\"\ninclude = [\"ana/*\"]\nrunner = \"shelf\"\ntarget = \"files/code\"\n",
+        "c-people": "version = 1\nprovider = \"google\"\naccount = \"ana\"\nsecret = \"op://shelf/google\"\ninclude = [\"contacts\"]\nrunner = \"shelf\"\ntarget = \"contacts\"\n"
+      },
+      "layer": "general",
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          { "path": "contacts", "keep_days": null },
+          { "path": "files/code", "keep_days": 7 },
+          { "path": "media/recordings", "keep_days": 0 }
+        ]
+      }
+    },
+    {
+      "name": "a connection and no document: there is no setting",
+      "own": null,
+      "general": null,
+      "connections": {
+        "code": "version = 1\nprovider = \"github\"\naccount = \"ana\"\ninclude = [\"ana/*\"]\nrunner = \"shelf\"\ntarget = \"files/code\"\n"
+      },
+      "layer": null,
+      "setting": null
+    },
+    {
+      "name": "a connection's document that cannot be followed may be the one that keeps something",
+      "own": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "general": null,
+      "connections": {
+        "code": "version = 1\nprovider = \"github\"\naccount = \"ana\"\ninclude = [\"ana/*\"]\nrunner = \"shelf\"\ntarget = \"files/code\"\n",
+        "talks": "version = 1\nprovider = \"omi\"\naccount = \"ana\"\nsecret = \"op://shelf/omi\"\ninclude = [\"*\"]\nrunner = \"shelf\"\ntarget = \"media/recordings\"\nkeep_days = \"all\"\n"
+      },
+      "layer": "drive",
+      "setting": null
+    },
+    {
+      "name": "a connection's document that is there and cannot be read",
+      "own": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "general": null,
+      "connections": { "talks": "" },
+      "layer": "drive",
+      "setting": null
+    },
+    {
+      "name": "two connections with one folder",
+      "own": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "general": null,
+      "connections": {
+        "code": "version = 1\nprovider = \"github\"\naccount = \"ana\"\ninclude = [\"ana/*\"]\nrunner = \"shelf\"\ntarget = \"files/code\"\n",
+        "other": "version = 1\nprovider = \"github\"\naccount = \"ana\"\ninclude = [\"ana/*\"]\nrunner = \"shelf\"\ntarget = \"Files/Code\"\n"
+      },
+      "layer": "drive",
+      "setting": null
     }
   ],
   "templateKeys": [
