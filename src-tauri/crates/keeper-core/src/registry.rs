@@ -4349,6 +4349,12 @@ pub fn delete_account(data_dir: &Path, account_id: &str) -> Result<(), CoreError
         rusqlite::params![account_id],
     )
     .map_err(|e| CoreError::Internal(format!("could not delete account drafts: {e}")))?;
+    // Which of its chats were read in Incognito names each of those rooms.
+    conn.execute(
+        "DELETE FROM chat_incognito WHERE account_id = ?1",
+        rusqlite::params![account_id],
+    )
+    .map_err(|e| CoreError::Internal(format!("could not delete account incognito: {e}")))?;
     // Drop any held-send outbox rows the signed-out account owned (Story 8.3): a held
     // send has no meaning once its account is gone. Idempotent — an account with no
     // held sends deletes zero.
@@ -5045,6 +5051,54 @@ mod tests {
             );
         }
         assert!(writers >= 6, "the scan still finds them: {writers}");
+    }
+
+    /// A signed-out account is in no table any more, whichever keeps something by
+    /// account: each one there is gets a row of it, made of the table's own columns.
+    #[test]
+    fn a_signed_out_account_is_in_no_table() {
+        let dir = temp_dir();
+        signed_in(&dir, &["gone", "kept"]);
+        let conn = open(&dir).expect("keeper.db");
+        let names = |sql: &str| -> Vec<String> {
+            let mut asked = conn.prepare(sql).expect("a query");
+            let rows = asked.query_map([], |row| row.get(0)).expect("rows");
+            rows.map(|row| row.expect("a name")).collect()
+        };
+        let mut by_account = names("SELECT name FROM sqlite_master WHERE type = 'table'");
+        by_account.retain(|table| {
+            let columns = names(&format!("SELECT name FROM pragma_table_info('{table}')"));
+            columns.iter().any(|column| column == "account_id")
+        });
+        assert!(by_account.len() >= 6, "{by_account:?}");
+        let count = |table: &str, account: &str| -> i64 {
+            let sql = format!("SELECT COUNT(*) FROM {table} WHERE account_id = ?1");
+            conn.query_row(&sql, [account], |row| row.get(0))
+                .expect("a count")
+        };
+        for table in by_account.iter().filter(|table| *table != "accounts") {
+            let columns = names(&format!("SELECT name FROM pragma_table_info('{table}')"));
+            for account in ["gone", "kept"] {
+                let held = columns.iter().map(|column| match column.as_str() {
+                    "account_id" => format!("'{account}'"),
+                    "id" => format!("'{table}-{account}'"),
+                    _ => "'1'".to_owned(),
+                });
+                let held = held.collect::<Vec<_>>().join(", ");
+                let row = format!(
+                    "INSERT INTO {table}({}) VALUES ({held})",
+                    columns.join(", ")
+                );
+                conn.execute(&row, []).expect("a row");
+            }
+        }
+        delete_account(&dir, "gone").expect("signed out");
+        for table in &by_account {
+            assert_eq!(count(table, "gone"), 0, "{table}");
+            assert_eq!(count(table, "kept"), 1, "{table}");
+        }
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What was deleted is in no file of the folder any more, not even as bytes
