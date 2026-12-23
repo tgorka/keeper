@@ -292,9 +292,11 @@ travel data, generated from the key registry (`keeper-settings-api`) and never e
   max_mb = 16                       # a larger file has none; 1 to 1024
   ```
 
-  - **`temp` and `99-temp` at the top of a drive have nothing made of them**: no words, no passage, no vector, no
-    description, and not a file's name. No document changes that, and naming them says nothing. A folder of that
-    name deeper down is like any other.
+  - **`temp` and `99-temp` at the top of a drive have nothing made of what is in them**: no words, no passage, no
+    vector, no description, and not a file's name. The two folders keep their own names. No document changes that,
+    and naming them says nothing. A folder of that name deeper down is like any other.
+  - **Left out of `words`** is found by its name alone: the title on the map and the file's name. Its description,
+    its properties and its tags are not found either, since a tag may be the very thing a line leaves out.
   - **A line** is a folder of the drive, by its plain path and compared by the fold of its names, or `tag:` and a
     tag in any spelling, compared by its canonical text. Either stands for all below it. A tag leaves out the
     files that have it, not what lies in a folder that has it.
