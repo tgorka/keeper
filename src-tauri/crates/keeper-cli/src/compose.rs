@@ -10,11 +10,13 @@ use keeper_accounts::module::{AccountsConfig, AccountsModule};
 use keeper_app_api::DomainVm;
 use keeper_files::module::{FilesBinding, FilesModule};
 use keeper_graph::module::{DomainBinding, GraphConfig, GraphModule};
+use keeper_graph_api::live::Live;
 use keeper_graph_api::SearchIndex;
 use keeper_jobs::module::{JobsBinding, JobsModule};
 use keeper_ports::Source;
 use keeper_runtime::{AppInfo, HomeProvider, LocalDispatcher, Runtime, StartError, WireDispatcher};
 use keeper_runtime_api::{Module, WireHost};
+use keeper_settings::live::parts;
 use sha2::{Digest as _, Sha256};
 
 /// The one committed catalogue snapshot, embedded at build (SR-20).
@@ -25,11 +27,23 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// What the listener follows beside its modules, for what is so now; a verb that
+/// runs once follows nothing.
+#[derive(Default)]
+struct Followed {
+    /// The domains whose sync it says, opened as they are here.
+    sync: Vec<FilesBinding>,
+    /// The organisation's domain, whose settings hold where a drive has none.
+    organisation: Option<Source>,
+}
+
 /// The modules this binary lists, in order. The accounts module reads the
 /// view kept under the graph's state for `server`; the jobs and files
 /// modules act on the domains `jobs` and `files` opened (story 123.7);
-/// `app.home` answers `home()`; the graph ranks with `search` and reads a
-/// file's text through `files`.
+/// `app.home` answers `home()`; the graph ranks with `search`, reads a
+/// file's text through `files`, and says what is so now from what is `followed`,
+/// `jobs` and the domains' settings (D-78).
+#[allow(clippy::too_many_arguments)]
 fn modules(
     config: GraphConfig,
     server: Option<&str>,
@@ -38,7 +52,17 @@ fn modules(
     jobs: Vec<JobsBinding>,
     files: FilesModule,
     search: Option<Arc<dyn SearchIndex>>,
+    followed: Followed,
 ) -> Vec<Arc<dyn Module>> {
+    let sources = opened(&domains);
+    let mut beside = sources.clone();
+    beside.extend(followed.organisation);
+    let organisation = crate::home::organisation(&config.state, server, beside);
+    let jobs = JobsModule::new(jobs);
+    let live = Live {
+        activity: vec![keeper_files::live::part(followed.sync), jobs.live()],
+        settings: parts(server.unwrap_or_default(), sources, organisation),
+    };
     let accounts = AccountsConfig {
         data_dir: config.state.clone(),
         server: server.map(str::to_owned),
@@ -48,15 +72,11 @@ fn modules(
         // `keeper-cli link resolve` (KD/AD-8): over the runtime's bound
         // domains, one per `--database`.
         keeper_runtime::link_module(),
-        Arc::new(GraphModule::composed(
-            config,
-            domains,
-            None,
-            search,
-            Some(files.texts()),
-        )),
+        Arc::new(
+            GraphModule::composed(config, domains, None, search, Some(files.texts())).telling(live),
+        ),
         Arc::new(AccountsModule::new(accounts)),
-        Arc::new(JobsModule::new(jobs)),
+        Arc::new(jobs),
         Arc::new(files),
     ]
 }
@@ -108,7 +128,16 @@ pub fn build_searching(
     let files = FilesModule::new(files);
     Runtime::build(
         info(&domains),
-        modules(config, server, home, domains, jobs, files, search),
+        modules(
+            config,
+            server,
+            home,
+            domains,
+            jobs,
+            files,
+            search,
+            Followed::default(),
+        ),
     )
 }
 
@@ -135,6 +164,7 @@ pub fn serve(
     host: Arc<dyn WireHost>,
     node_context: bool,
     search: Option<Arc<dyn SearchIndex>>,
+    organisation: Option<Source>,
 ) -> Result<WireDispatcher, StartError> {
     let files = FilesModule::new(files);
     let files = if node_context {
@@ -142,9 +172,22 @@ pub fn serve(
     } else {
         files
     };
+    let followed = Followed {
+        sync: crate::files::bindings_here(&config.state, server, &opened(&domains)),
+        organisation,
+    };
     let (runtime, _) = Runtime::build(
         info(&domains),
-        modules(config, Some(server), home, domains, jobs, files, search),
+        modules(
+            config,
+            Some(server),
+            home,
+            domains,
+            jobs,
+            files,
+            search,
+            followed,
+        ),
     )?;
     let wire = runtime.wire_dispatcher(host);
     Ok(if node_context {
@@ -179,6 +222,7 @@ pub fn linked() -> Vec<&'static keeper_runtime_api::OperationSpec> {
         Vec::new(),
         FilesModule::new(Vec::new()),
         None,
+        Followed::default(),
     )
     .iter()
     .flat_map(|module| module.manifest().operations.iter())
@@ -686,6 +730,7 @@ mod tests {
             Vec::new(),
             FilesModule::new(Vec::new()),
             None,
+            Followed::default(),
         );
         listed.push(Arc::new(keeper_a2ui::A2uiModule::new(Arc::new(store))));
         let runtime = Runtime::build(app, listed)
@@ -786,6 +831,7 @@ mod tests {
             Vec::new(),
             FilesModule::new(Vec::new()),
             None,
+            Followed::default(),
         );
         list.push(Arc::new(Misfiller));
         let Err(error) = Runtime::build(info, list) else {

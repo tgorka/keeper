@@ -715,7 +715,29 @@ in a sentence whenever the state is not `current`.
 | `missing` | this level belongs here and nobody has written it |
 | `members` | a module or a deep folder: its members' sentences are its overview |
 | `none` | this node has no such level; for a file too large or no text, `note` names `files.get` |
-| `unreadable` | the file's text could not be had here now |
+| `unreadable` | the file's text, or what a live module says, could not be had here now |
+
+**`activity` and `settings` say what is so now** ([D-78](decisions.md)). Their three levels are made
+each time you ask, by a rule and no model: `state` is `current`, `generated` is false, and what
+somebody stored on such a node as its description or overview is not read.
+
+| `level` | `activity` | `settings` |
+|---|---|---|
+| 0 | how sync and jobs stand, in a few words each | what the search leaves out, and how many connections there are |
+| 1 | a sentence for each | a sentence for each, with whose value it is |
+| 2 | every file that waits to be sent, and every job that failed in the last day, runs or waits; then the notes a person wrote there | every folder and tag that is left out, with its files, and every connection |
+
+- A part that could not be read says `not known here now` and why, never a zero. `unreadable` means
+  that none could.
+- They hold what belongs to the domain you may read: its jobs, its files that wait, and its shared
+  configuration, which every member of the domain holds. No other operation answers that last one here.
+  Not said are: this device's figures, a person's own settings, a connection's account, secret and
+  machine, the name of a file the server does not have yet, and a worker's own words about a job
+  (`jobs.show` has those).
+- With the server out of reach, jobs are as they were last heard of, with the time that is known for it.
+- The next page of a long level 2 is a new reading. Ask for enough `chars` to have it whole.
+- `keeper-cli graph level` with a `--state` of its own follows neither sync nor jobs, so `activity` is
+  `unreadable` there.
 
 - `generated` is true when a model wrote the text.
 - `members` are in the order the map lists them (D-54), each with its title, its level 0 and that level's own state.

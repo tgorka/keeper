@@ -187,6 +187,9 @@ struct Inner {
     search: Option<Arc<dyn api::SearchIndex>>,
     /// What reads a file's text for `graph.level`.
     texts: Option<Arc<dyn api::EntryTexts>>,
+    /// What says how things are now, for `graph.level`
+    /// ([`GraphModule::telling`]).
+    live: std::sync::OnceLock<api::live::Live>,
     /// Set where this composition serves keeper's own window
     /// ([`GraphModule::editing`]).
     editor: std::sync::OnceLock<DomainKinds>,
@@ -302,6 +305,7 @@ impl GraphModule {
                     documents,
                     search,
                     texts,
+                    live: std::sync::OnceLock::new(),
                     editor: std::sync::OnceLock::new(),
                 }),
             }),
@@ -315,6 +319,15 @@ impl GraphModule {
     #[must_use]
     pub fn editing(self, kinds: DomainKinds) -> Self {
         let _ = self.facade.inner.editor.set(kinds);
+        self
+    }
+
+    /// This composition with what its live modules say (D-78): `graph.level`
+    /// answers `activity`, `settings` and their parts from `live` at each
+    /// reading. Without it nothing here reads them, and it says so.
+    #[must_use]
+    pub fn telling(self, live: api::live::Live) -> Self {
+        let _ = self.facade.inner.live.set(live);
         self
     }
 
@@ -1478,11 +1491,16 @@ impl GraphFacade {
     }
 
     /// `graph.level`: one node at the level named, with its members, from
-    /// the domain's replica; a file's text through the files module's rules.
+    /// the domain's replica; a file's text through the files module's rules,
+    /// and a live module as it is now.
     pub async fn level(&self, _: &Read, input: api::Level) -> Reply {
         let (_, source) = self.bound(&input.target)?;
-        let texts = self.inner.texts.clone();
-        reading(move || crate::level::level(&source, &input, texts.as_deref())).await
+        let inner = Arc::clone(&self.inner);
+        reading(move || {
+            let live = inner.live.get_or_init(api::live::Live::default);
+            crate::level::level(&source, &input, inner.texts.as_deref(), Some(live))
+        })
+        .await
     }
 
     /// `graph.watch` (RJ/AD-3, KD/AD-9): a tick after each commit that

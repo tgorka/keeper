@@ -73,6 +73,27 @@ impl Hq {
         Some(Arc::clone(&db.replica))
     }
 
+    /// The organisation's replica for what `domain`'s drive says of its settings
+    /// (D-78): `None` where there is none beside it.
+    ///
+    /// # Errors
+    ///
+    /// There is one, and this device does not hold it.
+    pub fn organisation_beside(&self, domain: &str) -> Result<Option<Arc<dyn Replica>>, String> {
+        let general = {
+            let inner = lock(&self.inner);
+            let mut domains = inner.domains.domains.iter();
+            let general = domains.find(|domain| domain.kind == DomainKind::General);
+            general.map(|general| general.name.clone())
+        };
+        if general.is_none_or(|general| general == domain) {
+            return Ok(None);
+        }
+        let replica = self.general_replica();
+        let away = || "the organisation's list is not on this device".to_owned();
+        replica.map(Some).ok_or_else(away)
+    }
+
     /// What each drive of this device leaves out of the search, the person's
     /// own first and the general one last; with `domain` that one alone, and
     /// with `node` how the folder of its map stands. Blocking: it counts the

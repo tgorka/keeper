@@ -3452,6 +3452,9 @@ level 2, is what the viewer always showed.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner asked for a minimal
   interface, story 2.4 decided the rest.
 
+- **Amended 2026-12-23 by D-78:** what `activity` and `settings` say at each level is made when `graph.level` reads
+  them, and no frame says it. Their stones say what is stored on them until their feeds stand there (epic graph-activity).
+
 ## D-73 — What another program recorded is transcribed by itself, on one Mac of the person's
 
 graph-modules E13 S2: a recording from elsewhere (D-66) is transcribed once it is in the drive, on the owner's own
@@ -3631,3 +3634,41 @@ graph-modules E03 S5: `node/open/v1` is asked for by the first module, Recording
 - **Refused:** the module a file lies in deciding how the file opens, which would change every file in the recordings folder;
   the recording's files put into the drive's folder by *Fetch*, which is what a pin is for; sound that starts by itself.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-78 — Activity and settings say what is so when they are read, and nothing of it is stored
+
+graph-modules E02 S6: an agent that asks `graph.level` for `activity` or `settings` hears how things are now. AD-4 has their
+levels computed when they are read, since live readings are no graph events.
+
+- **By a rule, and no model.** So such a text has no mark, is never out of date and waits for nobody's approval. A
+  description or an overview stored on such a node is not read there; the notes a person wrote on it follow level 2.
+- **A module is the sum of its parts**, and a part says three things: a few words, a sentence, and its lines. Level 0 is the
+  few words of all of them in one sentence, level 1 a sentence for each, level 2 everything. Parts today: sync and jobs in
+  `activity`, what the search leaves out and the connections in `settings`.
+- **A part answers on a node of its own module as well**, with its sentence and its lines. So epic graph-activity gives a
+  module its levels by adding a part to the two compositions; how is in [river.md](river.md).
+- **The reading is its owner's.** `keeper-files`, `keeper-jobs` and `keeper-settings` make the words of what they own and hand
+  them over a port, as a file's text is handed over. The graph module knows none of them.
+- **Who may read the domain may read this**, and the port does not say who asks. So a part holds only what is the domain's:
+  every member has its jobs, its files and its shared configuration. This device's figures are for keeper's own window
+  alone and are left out, as are a person's own settings.
+- **New to an agent is the shared configuration.** Until now no operation answered it over the local socket. It hears now which
+  folders and tags the search leaves out and which connections there are, of a domain its person listed, and nothing else
+  of a document.
+- **Not said:** a connection's account, where its secret is kept and which machine runs it; a worker's or a server's own
+  sentence; the text of an error; the name of a file no row of the domain has yet. The first may hold a secret, or a path
+  outside the drives.
+- **The organisation's list is said by what it does here.** It holds for a drive that has none, but its text is another
+  domain's (INV-1). So of its lines only those are named that stand for something in this drive, beside the size above
+  which no file here has its meaning read.
+- **What is not known is said to be so**, by each part for itself: rows that were not pulled yet are no "none", and a document that
+  does not read is no missing one, here and for the index of a person's notes. With the server out of reach, jobs are said as they
+  were last heard of. Failures are counted since a time the sentence names, a day at most, and only as far as the pages
+  of their months are here.
+- **A reading writes nothing and asks no server.** It opens a domain's files as this device holds them, with no transfer and no
+  subscription, and leaves the jobs' queue file alone, which `jobs.ls` stamps.
+- **Not on the map.** A frame is read once and stands, so a reading in it would grow old and still be called current. The
+  stones of `activity` get theirs from feeds, which follow it.
+- **Refused:** a text kept for some seconds, which would be a store with an age; levels made by the window, which an agent
+  does not reach; and the features and the channel among the settings, which `app.home` answers for the device as a whole.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner of the levels is AD-4.
