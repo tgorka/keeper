@@ -94,7 +94,9 @@ function declareOnly(fill: string): void {
   const { registry } = shellRegistryStore.getState();
   if (registry === null) throw new Error("no registry");
   const slots = registry.slots.map((slot) =>
-    slot.id === VIEW ? { ...slot, fills: slot.fills.filter(({ id }) => id === fill) } : slot,
+    slot.id === "node/view/v1"
+      ? { ...slot, fills: slot.fills.filter(({ id }) => id === fill) }
+      : slot,
   );
   shellRegistryStore.setState({ registry: { ...registry, slots } });
 }
