@@ -8,8 +8,9 @@ use std::sync::LazyLock;
 use keeper_files_api::caller::Caller;
 use keeper_files_api::refusal::Refusal;
 use keeper_files_api::retention::{
-    judge, parse_old_versions, start, state, still_started, stood, Answer, Content,
-    OldVersionsPage, Setting, State, Step, KEEP_DAYS, KEPT_FOLDERS, OFFERED,
+    due_at_ms, judge, parse_old_versions, past, present, start, state, still_started, Answer,
+    Content, InForce, OldVersionsPage, Setting, State, Step, KEEP_DAYS, KEPT_FOLDERS, OFFERED,
+    RUNNER,
 };
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -71,7 +72,7 @@ fn facts_of(case: &Value) -> Value {
 
 struct Case<'a> {
     why: &'a str,
-    setting: Option<Setting>,
+    settings: Vec<InForce>,
     now_ms: i64,
     facts: Value,
     answer: Answer,
@@ -79,9 +80,38 @@ struct Case<'a> {
 }
 
 impl Case<'_> {
-    fn answered(&self, setting: Option<&Setting>, facts: &Value) -> Answer {
-        judge(setting, &read::<Content>(facts), self.now_ms)
+    fn answered(&self, facts: &Value) -> Answer {
+        judge(&self.settings, &read::<Content>(facts), self.now_ms)
     }
+
+    /// The settings with another for the present one.
+    fn with(&self, setting: Option<Setting>) -> Vec<InForce> {
+        let mut settings = self.settings.clone();
+        if let Some(last) = settings.last_mut() {
+            last.setting = setting;
+        }
+        settings
+    }
+}
+
+/// The settings a case goes by: its own or the file's, with its `setting` for
+/// the present one.
+fn settings_of(case: &Value) -> Vec<InForce> {
+    let written = case.get("settings").unwrap_or(&CORPUS["settings"]);
+    let mut settings: Vec<InForce> = written
+        .as_array()
+        .expect("settings")
+        .iter()
+        .map(|one| InForce {
+            from_ms: one["from_ms"].as_i64().expect("from_ms"),
+            setting: setting(&one["setting"]),
+        })
+        .collect();
+    if let Some(present) = case.get("setting") {
+        assert!(case.get("settings").is_none(), "{case}: two settings");
+        settings.last_mut().expect("a setting").setting = setting(present);
+    }
+    settings
 }
 
 fn cases() -> Vec<Case<'static>> {
@@ -90,7 +120,7 @@ fn cases() -> Vec<Case<'static>> {
         .iter()
         .map(|case| Case {
             why: case["why"].as_str().expect("why"),
-            setting: setting(own(case, "setting")),
+            settings: settings_of(case),
             now_ms: own(case, "now_ms").as_i64().expect("now_ms"),
             facts: facts_of(case),
             answer: read(&case["answer"]),
@@ -103,6 +133,7 @@ fn cases() -> Vec<Case<'static>> {
 fn both_sides_have_the_same_words() {
     assert_eq!(CORPUS["keep_days"], json!(KEEP_DAYS));
     assert_eq!(CORPUS["kept_folders"], json!(KEPT_FOLDERS));
+    assert_eq!(CORPUS["runner"], json!(RUNNER));
     assert_eq!(CORPUS["offered"], json!(OFFERED));
     assert_eq!(read::<Setting>(&CORPUS["offered"]), OFFERED);
     for days in 0..=400 {
@@ -113,44 +144,63 @@ fn both_sides_have_the_same_words() {
     }
 }
 
-/// E09-REQ-11, E09-REQ-12 and the story's verify line: every row's answer, and
-/// a row for every line of the keep list.
+/// E09-REQ-11, E09-REQ-12 and the story's verify line: every row's answer, the
+/// moment its days are over, and a row for every line of the keep list.
 #[test]
 fn every_case_is_answered_as_the_vectors_say() {
     let mut whys = BTreeSet::new();
     let mut lines = BTreeSet::new();
     for case in cases() {
         assert!(whys.insert(case.why), "{} twice", case.why);
-        let answer = case.answered(case.setting.as_ref(), &case.facts);
+        let answer = case.answered(&case.facts);
         assert_eq!(answer, case.answer, "{}", case.why);
         if let Some(line) = case.of.get("line") {
             assert_eq!(answer, Answer::Kept, "{}", case.why);
             lines.insert(line.as_u64().expect("line"));
         }
-        if let Some(due_at) = case.of.get("due_at_ms") {
-            let content: Content = read(&case.facts);
-            let versions = content.versions.expect("versions");
-            let setting = case.setting.as_ref().expect("a setting");
-            assert_eq!(
-                json!(setting.due_at_ms(&versions[0])),
-                *due_at,
-                "{}",
-                case.why
-            );
+        let due_at = due_at_ms(&case.settings, &read::<Content>(&case.facts));
+        if answer != Answer::Removed {
+            assert_eq!(json!(due_at), case.of["due_at_ms"], "{}", case.why);
         }
     }
     assert!(lines.into_iter().eq(1..=11));
 }
 
-/// E09-REQ-08: 0 days keep every row, and so does no setting.
+/// D-76: a version goes no sooner than all its days after its file came under
+/// the rule, and is listed with that moment until then.
+#[test]
+fn whatever_is_due_was_listed_for_all_its_days() {
+    let there = |case: &Case| case.answer != Answer::Removed;
+    for case in cases().into_iter().filter(there) {
+        let content: Content = read(&case.facts);
+        let Some(due_at) = due_at_ms(&case.settings, &content) else {
+            continue;
+        };
+        let at = |ms| judge(&case.settings, &content, ms);
+        assert_eq!(at(due_at), Answer::Kept, "{}", case.why);
+        assert_eq!(at(due_at + 1), Answer::Due, "{}", case.why);
+        for version in content.versions.expect("versions") {
+            for since in [version.replaced_at_ms, version.placed_at_ms] {
+                let days = (due_at - since.expect("a time")) / 86_400_000;
+                assert!(days >= 7, "{}: {days} days", case.why);
+            }
+        }
+    }
+}
+
+/// E09-REQ-08: 0 days keep every row, and so do no setting and no record of one.
 #[test]
 fn without_days_nothing_is_due() {
     let nothing = ["media", "all"].map(|scope| setting(&json!({ "keep_days": 0, "scope": scope })));
     assert!(nothing.iter().all(Option::is_some));
     for case in cases() {
-        for setting in nothing.iter().map(Option::as_ref).chain([None]) {
-            let answer = case.answered(setting, &case.facts);
-            assert_ne!(answer, Answer::Due, "{} {setting:?}", case.why);
+        let content: Content = read(&case.facts);
+        let mut never = vec![Vec::new(), case.with(None)];
+        never.extend(nothing.iter().map(|setting| case.with(setting.clone())));
+        for settings in never {
+            let answer = judge(&settings, &content, i64::MAX);
+            assert_ne!(answer, Answer::Due, "{} {settings:?}", case.why);
+            assert_eq!(due_at_ms(&settings, &content), None, "{}", case.why);
         }
     }
 }
@@ -164,12 +214,12 @@ fn any_fact_that_is_not_known_keeps_it() {
         .filter(|case| case.answer == Answer::Due)
         .collect();
     assert!(!due.is_empty());
+    let mut asked = 0;
     for case in due {
         let kept = |change: &dyn Fn(&mut Value)| {
             let mut facts = case.facts.clone();
             change(&mut facts);
-            let answer = case.answered(case.setting.as_ref(), &facts);
-            assert_eq!(answer, Answer::Kept, "{}: {facts}", case.why);
+            assert_eq!(case.answered(&facts), Answer::Kept, "{}: {facts}", case.why);
         };
         let remove = |of: &mut Value, member: &str| {
             of.as_object_mut().expect("facts").remove(member);
@@ -181,24 +231,45 @@ fn any_fact_that_is_not_known_keeps_it() {
                 kept(&|facts| facts[member] = Value::Null);
             }
         }
+        // Who wrote it is asked only in a folder with days of its own.
+        let setting = present(&case.settings).expect("a setting");
+        let has_days = |path: &str| {
+            let path = path.to_lowercase();
+            let mut own = setting.folders().iter();
+            own.any(|own| {
+                own.keep_days.is_some()
+                    && path.starts_with(&format!("{}/", own.path.to_lowercase()))
+            })
+        };
         for (n, version) in list(&case.facts["versions"]).iter().enumerate() {
+            let in_one = has_days(version["path"].as_str().expect("path"));
             for member in version.as_object().expect("a version").keys() {
+                if member == "brought" && !in_one {
+                    continue;
+                }
+                asked += usize::from(member == "brought");
                 kept(&|facts| remove(&mut facts["versions"][n], member));
                 kept(&|facts| facts["versions"][n][member] = Value::Null);
             }
         }
     }
+    assert!(asked > 0);
     let nothing = Content::default();
-    assert_eq!(judge(Some(&OFFERED), &nothing, i64::MAX), Answer::Kept);
+    let settings = [InForce {
+        from_ms: 1,
+        setting: Some(OFFERED),
+    }];
+    assert_eq!(judge(&settings, &nothing, i64::MAX), Answer::Kept);
 }
 
-/// E09-REQ-11, E09-REQ-12: the revisions and the times the facts take from a
-/// file's history.
+/// E09-REQ-11, E09-REQ-12: the revisions, the times and who wrote it, as the
+/// facts take them from a file's history.
 #[test]
 fn a_history_tells_its_versions() {
     for case in list(&CORPUS["histories"]) {
         let steps: Vec<Step> = read(&case["steps"]);
-        assert_eq!(json!(stood(&steps)), case["versions"], "{}", case["why"]);
+        let above: Vec<Option<i64>> = read(&case["above"]);
+        assert_eq!(json!(past(&steps, &above)), case["past"], "{}", case["why"]);
     }
 }
 

@@ -19,6 +19,7 @@
 //!   themselves. When a text must carry [`SOURCE_KIND`] is
 //!   [`crate::generated::admit_describe`]'s;
 //! - who may set [`WRITTEN`] (version 4, D-59): [`admits_mark`];
+//! - who may take a version's name away ([`VERSIONS`], D-76): [`admits_names`];
 //! - what a page of OKF 0.3 says beside version 4's names (version 5, D-67):
 //!   [`SUPERSEDED_BY`], [`STALE_AFTER`] and [`RESOURCE`], whose text the
 //!   grammar of a `$locator` admits ([`admits_resource`]).
@@ -533,13 +534,15 @@ pub fn admits_versions(value: &Value) -> bool {
                     && is_revision(revision)
                     && is_version_name(name)
                     && revisions.insert(revision)
-                    && names.insert(
-                        name.chars()
-                            .flat_map(char::to_lowercase)
-                            .collect::<String>(),
-                    )
+                    && names.insert(lower(name))
             })
     })
+}
+
+/// A version's name as it is compared, each character put in lower case by
+/// itself.
+fn lower(name: &str) -> String {
+    name.chars().flat_map(char::to_lowercase).collect()
 }
 
 fn is_revision(text: &str) -> bool {
@@ -597,8 +600,14 @@ impl Sender {
     /// Whether this is a person's own direct change; in a personal domain,
     /// its own person's. Anything else, an unknown word included, is not.
     fn is_the_person(&self) -> bool {
+        self.basis == "direct" && self.is_a_persons_act()
+    }
+
+    /// Whether a person sent the change, directly or as the decision on a
+    /// proposal; in a personal domain, its own person.
+    fn is_a_persons_act(&self) -> bool {
         self.origin_class == "human"
-            && self.basis == "direct"
+            && matches!(self.basis.as_str(), "direct" | "proposal")
             && match self.domain_kind.as_str() {
                 "personal" => self.domain_person.as_deref() == Some(self.actor_id.as_str()),
                 "group" | "general" => true,
@@ -652,6 +661,61 @@ pub fn admits_mark(
     };
     sender.is_the_person()
         && (marked(after) == Some(&json!(false)) || before.is_none_or(comes_back))
+}
+
+// ---------------------------------------------------------------------------
+// The names of versions
+// ---------------------------------------------------------------------------
+
+/// The value of [`VERSIONS`] on a node image.
+fn versions(node: &Map<String, Value>) -> Option<&Value> {
+    node.get("properties")?.get(VERSIONS)
+}
+
+/// The names of a [`VERSIONS`] value, each with its revision, in the one form
+/// they are compared in; `None` for a value of another shape.
+fn names(value: &Value) -> Option<BTreeSet<(&str, String)>> {
+    let list = value.as_array().filter(|_| admits_versions(value))?.iter();
+    list.map(|entry| Some((entry["revision"].as_str()?, lower(entry["name"].as_str()?))))
+        .collect()
+}
+
+/// Whether a change that takes a node from the image `before` (none when it
+/// creates it) to `after` takes the name of a version away: a name is gone, or
+/// stands at another revision, or the node with its names points at another
+/// file. So does any change of a value whose names nobody can read: while it
+/// stands it keeps every version of the file.
+#[must_use]
+pub fn takes_name(before: Option<&Map<String, Value>>, after: &Map<String, Value>) -> bool {
+    let Some((before, value)) = before.and_then(|node| Some((node, versions(node)?))) else {
+        return false;
+    };
+    let same_file = file_ref::named(before) == file_ref::named(after);
+    if same_file && versions(after) == Some(value) {
+        return false;
+    }
+    let Some(names_before) = names(value) else {
+        return true;
+    };
+    let names_after = versions(after).and_then(names).unwrap_or_default();
+    !names_before.is_empty() && !(same_file && names_before.is_subset(&names_after))
+}
+
+/// Whether `sender` may bring a node from `before` to `after` as far as the
+/// names of [`VERSIONS`] go; a server refuses `forbidden` what this does not
+/// admit.
+///
+/// A name keeps its version for ever, so taking one away ([`takes_name`]) is a
+/// person's act alone, in a personal domain its own person's: their own direct
+/// change, or their approval of what an agent, a tool or a job proposed. Giving
+/// a name is anyone's who may change the node.
+#[must_use]
+pub fn admits_names(
+    before: Option<&Map<String, Value>>,
+    after: &Map<String, Value>,
+    sender: &Sender,
+) -> bool {
+    !takes_name(before, after) || sender.is_a_persons_act()
 }
 
 // ---------------------------------------------------------------------------

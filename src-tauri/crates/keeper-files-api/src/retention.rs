@@ -8,6 +8,10 @@
 //! know keeps the version. A caller that cannot read a fact leaves it out, and
 //! never guesses it.
 //!
+//! The days of a version run from the moment its file came under the rule, or
+//! later: a file that is moved, renamed or restored, and a setting that comes to
+//! cover more, never have a version go that was not listed for all its days.
+//!
 //! The removal waits for the domain's owner, who starts it for the setting they
 //! were shown ([`start`]); a setting that covers more afterwards ends the start
 //! ([`still_started`]). The server removes and records; this module reads and
@@ -23,12 +27,13 @@ use crate::caller::Caller;
 use crate::names::fold;
 use crate::outside::fact;
 use crate::refusal::{Code, Refusal};
-use crate::rows::{Lifecycle, Operation};
+use crate::rows::{Lifecycle, Operation, OriginClass};
 use crate::rules::parse::{check_version, envelope};
 use crate::wire::START_REMOVAL;
 use crate::{ids, RESERVED_DRIVE};
 
-/// The read's name: what is due in a domain, and what was removed of a file.
+/// The read's name: what is due in a domain or will be when its days are over,
+/// and what was removed of a file.
 pub const OLD_VERSIONS: &str = "files.old_versions";
 
 /// The days a setting may keep a replaced version; 0 keeps every one.
@@ -44,6 +49,9 @@ pub const KEPT_FOLDERS: [&str; 4] = ["files/legal", "files/records", "20-legal",
 /// The most versions one page of [`OLD_VERSIONS`] holds.
 pub const PAGE_MAX: u32 = 100;
 
+/// The kind of the tool identity that is a connection's runner.
+pub const RUNNER: &str = "connection";
+
 /// The conflict precondition of [`start`]: the setting is another by now.
 pub const PRECONDITION: &str = "setting";
 
@@ -58,7 +66,9 @@ pub enum Scope {
     All,
 }
 
-/// A folder with days of its own, for every kind of file.
+/// A folder with days of its own, for every kind of file that a connection's
+/// runner brought there. For what anybody else wrote it can only add days to the
+/// drive's own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Folder {
@@ -142,50 +152,88 @@ impl Setting {
         &self.folders
     }
 
-    /// The days a replaced version of the file at `path` stays; `None` for
-    /// ever. The deepest folder of the list decides.
-    fn days(&self, path: &str, media: bool) -> Option<u32> {
+    /// The days of the deepest folder that holds `path`; `None` where none has
+    /// days of its own.
+    fn folder_days(&self, path: &str) -> Option<u32> {
+        let folders = self.folders.iter();
+        let holding =
+            folders.filter_map(|folder| Some((inside(&folder.path, path)?, folder.keep_days)));
+        holding.max_by_key(|(depth, _)| *depth)?.1
+    }
+
+    /// The days a replaced version of the file at `path` stays, `None` for ever:
+    /// one that a connection's runner `brought`, or one that somebody else wrote.
+    fn days(&self, path: &str, media: bool, brought: bool) -> Option<u32> {
         if self.keep_days == 0 {
             return None;
         }
-        let folder = self
-            .folders
-            .iter()
-            .filter_map(|folder| Some((inside(&folder.path, path)?, folder.keep_days)))
-            .max_by_key(|(depth, _)| *depth);
-        match folder.and_then(|(_, days)| days) {
-            Some(days) => (days > 0).then_some(days),
-            None => (media || self.scope == Scope::All).then_some(self.keep_days),
+        let own = (media || self.scope == Scope::All).then_some(self.keep_days);
+        match self.folder_days(path) {
+            None => own,
+            Some(0) => None,
+            Some(days) if brought => Some(days),
+            Some(days) => own.map(|own| own.max(days)),
         }
     }
 
     /// Whether nothing is due by this setting that is not due by `other`.
     fn covers_no_more_than(&self, other: &Self) -> bool {
         // Below no folder of either list, and at each of them: between two of
-        // them neither setting changes its answer.
+        // them neither setting changes its answer. And of what a runner brought
+        // alone, since for the rest a folder never has fewer days than the drive.
         let folders = self.folders.iter().chain(&other.folders);
         let paths = folders.map(|folder| folder.path.as_str()).chain([""]);
         paths
             .flat_map(|path| [(path, true), (path, false)])
             .all(|(path, media)| {
-                let (Some(mine), theirs) = (self.days(path, media), other.days(path, media)) else {
+                let Some(mine) = self.days(path, media, true) else {
                     return true;
                 };
+                let theirs = other.days(path, media, true);
                 theirs.is_some_and(|theirs| mine >= theirs)
             })
     }
+}
 
-    /// The last moment `version` stays for its days alone: it is due after it.
-    /// `None` when no day ends it, or a fact this needs is missing.
-    #[must_use]
-    pub fn due_at_ms(&self, version: &Version) -> Option<i64> {
-        let path = version.path.as_deref().filter(|path| is_path(path))?;
-        let media = is_media(version.media_type.as_deref()?)?;
-        let days = self.days(path, media)?;
-        // A time that was never set is no time: 1970 would be long ago.
-        let replaced = version.replaced_at_ms.filter(|ms| *ms > 0)?;
-        replaced.checked_add(i64::from(days) * DAY_MS)
+/// A setting a domain went by, and since when, as the server wrote it down.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InForce {
+    pub from_ms: i64,
+    /// `None` when there was no setting to go by.
+    pub setting: Option<Setting>,
+}
+
+/// The setting a domain goes by now: the last of `settings`, which are in the
+/// order of their time.
+#[must_use]
+pub fn present(settings: &[InForce]) -> Option<&Setting> {
+    settings.last()?.setting.as_ref()
+}
+
+/// Since when `settings` cover such a version as far as the present one does,
+/// which keeps it `days`, or further. `None` when their times cannot be right.
+fn covered_since(
+    settings: &[InForce],
+    days: u32,
+    of: impl Fn(&Setting) -> Option<u32>,
+) -> Option<i64> {
+    if !settings
+        .windows(2)
+        .all(|two| two[0].from_ms < two[1].from_ms)
+    {
+        return None;
     }
+    let as_far = |then: &&InForce| {
+        let then = then.setting.as_ref().and_then(&of);
+        then.is_some_and(|then| then <= days)
+    };
+    let first = settings.iter().rev().take_while(as_far).last()?;
+    time(first.from_ms)
+}
+
+/// A time that was never set is no time: 1970 would be long ago.
+fn time(ms: i64) -> Option<i64> {
+    (ms > 0).then_some(ms)
 }
 
 /// How deep `folder` lies when `path` is it or stands below it, names compared
@@ -214,7 +262,7 @@ fn is_media(media_type: &str) -> Option<bool> {
     (!kind.is_empty() && !rest.is_empty()).then_some(matches!(kind, "audio" | "video"))
 }
 
-/// The revisions of its file at which a version stood ([`stood`]): from the one
+/// The revisions of its file at which a version stood ([`past`]): from the one
 /// that gave the file these bytes to the last before the one that replaced them.
 /// A name may point at any of them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +282,29 @@ pub struct Step {
     pub before_content_id: Option<String>,
     pub after_content_id: Option<String>,
     pub recorded_at_ms: i64,
+    pub origin_class: OriginClass,
+    /// The kind of the tool identity the event's `actor_id` names; `None` for
+    /// one that is not known any more, and for any other sender.
+    pub tool_kind: Option<String>,
+}
+
+impl Step {
+    /// Whether a connection's runner sent it; `None` where nobody can tell.
+    fn is_a_runners(&self) -> Option<bool> {
+        match self.origin_class {
+            OriginClass::Tool => Some(self.tool_kind.as_deref()? == RUNNER),
+            _ => Some(false),
+        }
+    }
+
+    /// Whether it may have changed where the file lies, its name, or whether it
+    /// is there.
+    const fn places(&self) -> bool {
+        matches!(
+            self.operation,
+            Operation::Create | Operation::Move | Operation::Restore
+        )
+    }
 }
 
 /// One version as its file's history tells it.
@@ -242,25 +313,39 @@ pub struct Stood {
     pub content_id: String,
     pub revisions: Revisions,
     pub replaced_at_ms: i64,
+    /// [`Version::brought`].
+    pub brought: Option<bool>,
 }
 
-/// The versions of one file, the oldest first, from every operation on it in
-/// the order of its revisions; what it holds now is none of them. Only an
-/// operation that gives the file other bytes ends a version: a move, a deletion,
-/// a restore and a `replace` with the same content (another mode, say) are
-/// revisions within it. `None` when an operation is missing or the file is a
-/// folder.
+/// What a file's history tells the rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Past {
+    /// [`Version::placed_at_ms`] of each of its versions.
+    pub placed_at_ms: i64,
+    /// Its old versions, the oldest first; what it holds now is none of them.
+    pub versions: Vec<Stood>,
+}
+
+/// Reads a file's history: every operation on it, in the order of its
+/// revisions, and for each folder it lies in now, up to the drive's root, the
+/// `recorded_at_ms` of the event that folder's `updated_event_id` names (`None`
+/// where it cannot be read).
+///
+/// Only an operation that gives the file other bytes ends a version: a move, a
+/// deletion, a restore and a `replace` with the same content (another mode, say)
+/// are revisions within it. A version is its first operation's, whoever ended
+/// it. `None` when something is missing, or the file is a folder.
 #[must_use]
-pub fn stood(steps: &[Step]) -> Option<Vec<Stood>> {
+pub fn past(steps: &[Step], above: &[Option<i64>]) -> Option<Past> {
     let (made, later) = steps.split_first()?;
     if made.operation != Operation::Create {
         return None;
     }
     let mut versions = Vec::new();
     let mut content = made.after_content_id.as_ref()?;
-    let (mut first, mut last) = (&made.after_revision, &made.after_revision);
+    let (mut first, mut last) = (made, made);
     for step in later {
-        if step.before_revision.as_ref() != Some(last)
+        if step.before_revision.as_ref() != Some(&last.after_revision)
             || step.before_content_id.as_ref() != Some(content)
         {
             return None;
@@ -270,16 +355,23 @@ pub fn stood(steps: &[Step]) -> Option<Vec<Stood>> {
             versions.push(Stood {
                 content_id: content.clone(),
                 revisions: Revisions {
-                    first: first.clone(),
-                    last: last.clone(),
+                    first: first.after_revision.clone(),
+                    last: last.after_revision.clone(),
                 },
                 replaced_at_ms: step.recorded_at_ms,
+                brought: first.is_a_runners(),
             });
-            (content, first) = (after, &step.after_revision);
+            (content, first) = (after, step);
         }
-        last = &step.after_revision;
+        last = step;
     }
-    Some(versions)
+    let placed = steps.iter().filter(|step| step.places());
+    let placed = placed.map(|step| Some(step.recorded_at_ms));
+    let placed: Vec<i64> = placed.chain(above.iter().copied()).collect::<Option<_>>()?;
+    Some(Past {
+        placed_at_ms: placed.into_iter().max()?,
+        versions,
+    })
 }
 
 /// What is known of one version, its file's facts as they are now. Every member
@@ -298,6 +390,13 @@ pub struct Version {
     pub revisions: Option<Revisions>,
     /// `recorded_at_ms` of the event that replaced it.
     pub replaced_at_ms: Option<i64>,
+    /// Since when the file lies where it does, under the name it has: the last
+    /// time it was made, moved or restored, or a folder above it was changed
+    /// ([`past`]).
+    pub placed_at_ms: Option<i64>,
+    /// Whether a connection's runner brought its bytes. Needed only in a folder
+    /// with days of its own.
+    pub brought: Option<bool>,
     /// The revisions named by `keeper:versions` of every node that names the
     /// file, whatever the node's lifecycle; `None` when one of those lists
     /// cannot be read or has another shape than the contract's.
@@ -333,6 +432,8 @@ impl From<Map<String, Value>> for Version {
             lifecycle: fact(&of, "lifecycle"),
             revisions: fact(&of, "revisions"),
             replaced_at_ms: fact(&of, "replaced_at_ms"),
+            placed_at_ms: fact(&of, "placed_at_ms"),
+            brought: fact(&of, "brought"),
             named: fact(&of, "named"),
             unreviewed: fact(&of, "unreviewed"),
         }
@@ -360,49 +461,77 @@ pub enum Answer {
     Removed,
 }
 
-/// What `setting` says at `now_ms` of every version that has `content`: they
-/// share one content, so one of them that is kept keeps them all. `None` for
-/// `setting` when there is none, or it could not be read.
+/// What the rule says at `now_ms` of every version that has `content`: they
+/// share one content, so one of them that is kept keeps them all. `settings` are
+/// those the domain went by, the present one last; empty when they cannot be
+/// read.
 #[must_use]
-pub fn judge(setting: Option<&Setting>, content: &Content, now_ms: i64) -> Answer {
+pub fn judge(settings: &[InForce], content: &Content, now_ms: i64) -> Answer {
     // What an entry or a proposal names is there, whatever a record says.
-    if content.held != Some(false) || content.proposed != Some(false) {
-        return Answer::Kept;
-    }
-    let (Some(removed_at), Some(versions)) = (content.removed_at_ms, content.versions.as_deref())
+    let free = content.held == Some(false) && content.proposed == Some(false);
+    let (true, Some(removed_at), Some(versions)) =
+        (free, content.removed_at_ms, content.versions.as_deref())
     else {
         return Answer::Kept;
     };
-    if versions.is_empty() {
-        return Answer::Kept;
-    }
-    let all = |holds: &dyn Fn(&Version) -> Option<bool>| {
-        versions.iter().all(|version| holds(version) == Some(true))
+    let gone = |at: i64| {
+        let mut versions = versions.iter();
+        versions.all(|version| version.replaced_at_ms.is_some_and(|ms| ms <= at))
     };
-    if removed_at.is_some_and(|at| all(&|version| Some(version.replaced_at_ms? <= at))) {
+    if !versions.is_empty() && removed_at.is_some_and(gone) {
         Answer::Removed
-    } else if setting.is_some_and(|setting| all(&|version| ended(setting, version, now_ms))) {
+    } else if due_at_ms(settings, content).is_some_and(|at| now_ms > at) {
         Answer::Due
     } else {
         Answer::Kept
     }
 }
 
-/// Whether nothing of `version`'s own keeps it; `None` where a fact is missing.
-fn ended(setting: &Setting, version: &Version, now_ms: i64) -> Option<bool> {
+/// The last moment `content` stays for its days alone, those of the version that
+/// stays longest: it is due after it. `None` when another line of the keep list
+/// holds, when no day ends it, and when a fact is missing. A content that has
+/// such a moment is listed until then.
+#[must_use]
+pub fn due_at_ms(settings: &[InForce], content: &Content) -> Option<i64> {
+    if content.held? || content.proposed? || content.removed_at_ms.is_none() {
+        return None;
+    }
+    let versions = content.versions.as_deref()?.iter();
+    let ends: Vec<i64> = versions
+        .map(|version| ends_at_ms(settings, version))
+        .collect::<Option<_>>()?;
+    ends.into_iter().max()
+}
+
+/// The last moment of `version`'s days; `None` where something else of its own
+/// keeps it, or a fact is missing.
+fn ends_at_ms(settings: &[InForce], version: &Version) -> Option<i64> {
     let drive = version.drive.as_deref().filter(|name| !name.is_empty())?;
-    let path = version.path.as_deref()?;
-    let due_at = setting.due_at_ms(version)?;
-    Some(
-        version.lifecycle? == Lifecycle::Live
-            && fold(drive) != RESERVED_DRIVE
-            && !KEPT_FOLDERS
-                .iter()
-                .any(|folder| inside(folder, path).is_some())
-            && !is_named(version)?
-            && !version.unreviewed?
-            && now_ms > due_at,
-    )
+    let path = version.path.as_deref().filter(|path| is_path(path))?;
+    let media = is_media(version.media_type.as_deref()?)?;
+    let free = version.lifecycle? == Lifecycle::Live
+        && fold(drive) != RESERVED_DRIVE
+        && !KEPT_FOLDERS
+            .iter()
+            .any(|folder| inside(folder, path).is_some())
+        && !is_named(version)?
+        && !version.unreviewed?;
+    if !free {
+        return None;
+    }
+    let setting = present(settings)?;
+    let brought = match setting.folder_days(path) {
+        Some(_) => version.brought?,
+        // The drive's own days hold for either. A setting before this one may
+        // have had a folder here, and what is not known to be brought stays.
+        None => version.brought.unwrap_or(false),
+    };
+    let of = |setting: &Setting| setting.days(path, media, brought);
+    let days = of(setting)?;
+    let since = time(version.replaced_at_ms?)?
+        .max(time(version.placed_at_ms?)?)
+        .max(covered_since(settings, days, of)?);
+    since.checked_add(i64::from(days) * DAY_MS)
 }
 
 /// Whether one of its file's names points at `version`.
@@ -511,8 +640,9 @@ const fn invalid() -> Refusal {
     Refusal::new(Code::InvalidChange)
 }
 
-/// [`OLD_VERSIONS`]' params: the due versions of the domain, or with
-/// `entity_id` the due and the removed ones of one file, at most `limit`
+/// [`OLD_VERSIONS`]' params: the versions of the domain that are due or that
+/// nothing but their days keeps, or with `entity_id` those and the removed ones
+/// of one file, at most `limit`
 /// (1–[`PAGE_MAX`]) after the page whose `next` is `after`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -549,16 +679,16 @@ pub fn parse_old_versions(caller: &Caller, params: &Value) -> Result<OldVersions
     }
 }
 
-/// How many versions are due, and the bytes their removal frees: a content that
+/// A number of versions, and the bytes their removal frees: a content that
 /// several of them have is counted once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Due {
+pub struct Sum {
     pub count: u64,
     pub bytes: u64,
 }
 
-/// One version that is due or removed.
+/// One version that is due, will be when its days are over, or is removed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OldVersion {
@@ -568,7 +698,8 @@ pub struct OldVersion {
     pub content_id: String,
     pub size: u64,
     pub replaced_at_ms: i64,
-    /// [`Setting::due_at_ms`]; `None` for a removed one no present day ends.
+    /// [`due_at_ms`]: the version is due when [`OldVersionsPage::now_ms`] is
+    /// later. `None` for a removed one.
     pub due_at_ms: Option<i64>,
     /// `None` while its content is there.
     pub removed_at_ms: Option<i64>,
@@ -582,8 +713,12 @@ pub struct OldVersionsPage {
     pub setting: Option<Setting>,
     pub layer: Option<Layer>,
     pub state: State,
-    /// Of the whole domain, or with `entity_id` of the one file.
-    pub due: Due,
+    /// The server's time, by which it judged.
+    pub now_ms: i64,
+    /// What is due, of the whole domain or with `entity_id` of the one file.
+    pub due: Sum,
+    /// What nothing but its days keeps, counted alike.
+    pub waiting: Sum,
     pub versions: Vec<OldVersion>,
     /// Where the next page starts; `None` on the last.
     pub next: Option<String>,

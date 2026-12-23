@@ -3284,18 +3284,29 @@ a setting everything is kept, as before.
   the days are over.
 - **One that is kept keeps the bytes for all.** Contents are stored once, so the rule judges a content with every
   version of the domain that has it.
+- **A file that comes under the rule late has all its days from then on**, and is listed for all of them: one that is
+  moved, renamed or restored, and one that a setting comes to cover or to keep for fewer days. So the first setting of
+  an old drive removes nothing before its days are over. The moments are the file's last `create`, `move` or `restore`,
+  the last event on each folder above it, and what the server writes down of the settings, because `config_values`
+  holds no history. Any move begins the days again, also one within the scope: that keeps more, and what a path was
+  long ago need not be worked out.
 - **A connection's days join the same rule** (D-56) as folders with days of their own, and code from GitHub goes after
   7. They count only where the drive's own setting removes something, and they stand in what the owner is shown and
   starts: a new connection is a wider setting. A connection may also say that its folder keeps everything, so a
   server that does not follow connections removes nothing where there is one.
+- **A folder's days are for what its connection brought.** The source has the history of that and not of a person's own
+  edit, so what a person or an agent wrote there goes by the drive's own setting. Where the folder keeps more than the
+  drive it keeps theirs as long. Who wrote a version is the sender of its first event, and where nobody can tell it is
+  kept.
+- **Only a person takes a version's name away**, or moves it to another version: by their own change, or by approving
+  what an agent, a tool or a job proposed (`okf::admits_names`). A name is what keeps a version for ever, so an agent
+  with a grant for the node must not be able to end it.
 - **What was started is the narrowest setting since.** Days that went up and come down again, and a setting switched
   off and on, are listed again before anything goes.
 - **A name for a version** is an entry `{revision, name}` in `keeper:versions`, at most 50 a file. The name of the
   property and its meaning stay, so the profile stays version 5.
 - **`files.history` keeps its answer.** Installed clients refuse a page with a member they do not know, so a query of
   its own tells what was removed.
-- **Not decided here:** who may take a name away. Whoever may change the node may, an agent with that grant too, and
-  the version may then go. Nor whether the days should start again when a file comes under the rule late, by a move, a
-  new name or a restore: today such a version goes at the next sweep.
-- **Status / owner:** the owner decided the removal, the days and the scope; built 2026-12-23 for the graph-modules
-  initiative. No server follows it yet.
+- **Status / owner:** the owner decided the removal, the days and the scope, and on the same day to go on by the
+  recommendations for late arrivals, names and a person's edits in a connection's folder, each answered so that less
+  is removed; built 2026-12-23 for the graph-modules initiative. No server follows it yet.

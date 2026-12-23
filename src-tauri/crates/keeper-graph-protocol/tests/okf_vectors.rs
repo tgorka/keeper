@@ -5,10 +5,10 @@
 //! vectors. keeper-hq's server tests read the same two files.
 
 use keeper_graph_protocol::okf::{
-    self, admits_importance, admits_mark, admits_module, admits_name, admits_priority,
-    admits_resource, admits_source_kind, admits_status, admits_tag, admits_versions,
-    admits_written, between, insert_at, is_name, is_order_key, later_key, seed_keys, sets_mark,
-    shadows_reserved, title, Member, Of, On, Profile, Sender,
+    self, admits_importance, admits_mark, admits_module, admits_name, admits_names,
+    admits_priority, admits_resource, admits_source_kind, admits_status, admits_tag,
+    admits_versions, admits_written, between, insert_at, is_name, is_order_key, later_key,
+    seed_keys, sets_mark, shadows_reserved, takes_name, title, Member, Of, On, Profile, Sender,
 };
 use keeper_graph_protocol::value::{check_node_properties, digest};
 use keeper_graph_protocol::vocabulary::{check_definition, RESERVED_KINDS, RESERVED_RELATIONS};
@@ -417,38 +417,56 @@ fn nodes_and_edges_are_admitted_and_refused_as_the_vectors_say() {
     assert!(admitted > 0 && refused > 0, "edges of one verdict only");
 }
 
-/// E04-REQ-11: the mark `keeper:written` is set by a person's own direct change
-/// alone, in a personal domain its own person's, and only with the node it is
-/// made with, however a change would set it.
-#[test]
-fn only_a_persons_own_change_sets_the_mark() {
+type Image = serde_json::Map<String, Value>;
+
+/// Each change of `section` as `admits` judges it; what is refused is `touched`.
+fn judge_changes(
+    section: &str,
+    admits: fn(Option<&Image>, &Image, &Sender) -> bool,
+    touched: fn(Option<&Image>, &Image) -> bool,
+) {
     let v = vectors();
-    let marks = &v["marks"];
+    let changes = &v[section];
     let node = |name: &Value| {
         name.as_str().map(|name| {
-            marks["nodes"][name]
+            changes["nodes"][name]
                 .as_object()
                 .unwrap_or_else(|| panic!("no node {name}"))
         })
     };
     let (mut admitted, mut refused) = (0, 0);
-    for entry in list(&marks["changes"], "changes") {
-        let sender = marks["senders"][text(&entry["sender"])].clone();
+    for entry in list(&changes["changes"], "changes") {
+        let sender = v["marks"]["senders"][text(&entry["sender"])].clone();
         let sender: Sender =
             serde_json::from_value(sender).unwrap_or_else(|e| panic!("{entry}: {e}"));
         let (before, after) = (node(&entry["before"]), node(&entry["after"]));
         let after = after.expect("after");
-        let got = admits_mark(before, after, &sender);
+        let got = admits(before, after, &sender);
         assert_eq!(got, key(&entry["refusal"]).is_none(), "{entry}");
         if got {
             admitted += 1;
         } else {
             assert_eq!(key(&entry["refusal"]), Some("forbidden"));
-            assert!(sets_mark(before, after), "{entry}");
+            assert!(touched(before, after), "{entry}");
             refused += 1;
         }
     }
     assert!(admitted > 0 && refused > 0, "changes of one verdict only");
+}
+
+/// E04-REQ-11: the mark `keeper:written` is set by a person's own direct change
+/// alone, in a personal domain its own person's, and only with the node it is
+/// made with, however a change would set it.
+#[test]
+fn only_a_persons_own_change_sets_the_mark() {
+    judge_changes("marks", admits_mark, sets_mark);
+}
+
+/// D-76: a version's name is taken away, or moved to another version, by a
+/// person alone, whichever way a change would do it.
+#[test]
+fn only_a_person_takes_a_versions_name_away() {
+    judge_changes("versionNames", admits_names, takes_name);
 }
 
 /// A domain of an earlier version upgrades by comparing definitions: every

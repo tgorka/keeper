@@ -2654,6 +2654,48 @@
         "actor_id": "runner",
         "domain_kind": "personal",
         "domain_person": "ana"
+      },
+      "ben_approves_in_a_group": {
+        "origin_class": "human",
+        "basis": "proposal",
+        "actor_id": "ben",
+        "domain_kind": "group",
+        "domain_person": null
+      },
+      "ben_approves_in_anas": {
+        "origin_class": "human",
+        "basis": "proposal",
+        "actor_id": "ben",
+        "domain_kind": "personal",
+        "domain_person": "ana"
+      },
+      "agent_in_a_group": {
+        "origin_class": "agent",
+        "basis": "grant",
+        "actor_id": "helper",
+        "domain_kind": "group",
+        "domain_person": null
+      },
+      "runner": {
+        "origin_class": "tool",
+        "basis": "grant",
+        "actor_id": "runner",
+        "domain_kind": "personal",
+        "domain_person": "ana"
+      },
+      "job": {
+        "origin_class": "job",
+        "basis": "grant",
+        "actor_id": "runner",
+        "domain_kind": "personal",
+        "domain_person": "ana"
+      },
+      "unknown_basis": {
+        "origin_class": "human",
+        "basis": "release",
+        "actor_id": "ana",
+        "domain_kind": "personal",
+        "domain_person": "ana"
       }
     },
     "nodes": {
@@ -2944,6 +2986,401 @@
         "sender": "agent",
         "before": "plain_archived",
         "after": "plain"
+      }
+    ]
+  },
+  "versionNames": {
+    "about": "Who may take the name of a version away (`keeper:versions`, D-76): a node's image before a change (null when it creates the node) and after it, by its name in `nodes`, and who sends it, by their name in `marks.senders`. Without a `refusal` the names do not stand in the change's way.",
+    "nodes": {
+      "sent": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": { "kind": "internal", "locator": "files:tg/01JF0000000000000000000001" },
+          "keeper:versions": [{ "revision": "3", "name": "sent" }]
+        }
+      },
+      "sent_and_priority": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": { "kind": "internal", "locator": "files:tg/01JF0000000000000000000001" },
+          "keeper:versions": [{ "revision": "3", "name": "sent" }],
+          "keeper:priority": 7
+        }
+      },
+      "sent_in_capitals": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": { "kind": "internal", "locator": "files:tg/01JF0000000000000000000001" },
+          "keeper:versions": [{ "revision": "3", "name": "Sent" }]
+        }
+      },
+      "sent_elsewhere": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": { "kind": "internal", "locator": "files:tg/01JF0000000000000000000001" },
+          "keeper:versions": [{ "revision": "4", "name": "sent" }]
+        }
+      },
+      "signed": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": { "kind": "internal", "locator": "files:tg/01JF0000000000000000000001" },
+          "keeper:versions": [{ "revision": "3", "name": "signed" }]
+        }
+      },
+      "two": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": { "kind": "internal", "locator": "files:tg/01JF0000000000000000000001" },
+          "keeper:versions": [
+            { "revision": "3", "name": "sent" },
+            { "revision": "7", "name": "signed" }
+          ]
+        }
+      },
+      "two_turned": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": { "kind": "internal", "locator": "files:tg/01JF0000000000000000000001" },
+          "keeper:versions": [
+            { "revision": "7", "name": "signed" },
+            { "revision": "3", "name": "sent" }
+          ]
+        }
+      },
+      "swapped": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": { "kind": "internal", "locator": "files:tg/01JF0000000000000000000001" },
+          "keeper:versions": [
+            { "revision": "3", "name": "signed" },
+            { "revision": "7", "name": "sent" }
+          ]
+        }
+      },
+      "none": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": { "kind": "internal", "locator": "files:tg/01JF0000000000000000000001" },
+          "keeper:versions": []
+        }
+      },
+      "none_other_file": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": { "kind": "internal", "locator": "files:tg/01JF0000000000000000000002" },
+          "keeper:versions": []
+        }
+      },
+      "plain": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": { "kind": "internal", "locator": "files:tg/01JF0000000000000000000001" }
+        }
+      },
+      "sent_archived": {
+        "kind": "Resource",
+        "lifecycle": "archived",
+        "properties": {
+          "$locator": { "kind": "internal", "locator": "files:tg/01JF0000000000000000000001" },
+          "keeper:versions": [{ "revision": "3", "name": "sent" }]
+        }
+      },
+      "sent_other_file": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": { "kind": "internal", "locator": "files:tg/01JF0000000000000000000002" },
+          "keeper:versions": [{ "revision": "3", "name": "sent" }]
+        }
+      },
+      "sent_no_file": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": { "keeper:versions": [{ "revision": "3", "name": "sent" }] }
+      },
+      "unreadable": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": { "kind": "internal", "locator": "files:tg/01JF0000000000000000000001" },
+          "keeper:versions": { "sent": "3" }
+        }
+      },
+      "unreadable_and_priority": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": { "kind": "internal", "locator": "files:tg/01JF0000000000000000000001" },
+          "keeper:versions": { "sent": "3" },
+          "keeper:priority": 7
+        }
+      }
+    },
+    "changes": [
+      { "why": "a person takes a name away", "sender": "ana", "before": "sent", "after": "none" },
+      {
+        "why": "a person takes one of two names away",
+        "sender": "ana",
+        "before": "two",
+        "after": "sent"
+      },
+      {
+        "why": "a person takes the whole list away",
+        "sender": "ana",
+        "before": "sent",
+        "after": "plain"
+      },
+      {
+        "why": "a person moves a name to another version",
+        "sender": "ana",
+        "before": "sent",
+        "after": "sent_elsewhere"
+      },
+      {
+        "why": "a person gives a version another name",
+        "sender": "ana",
+        "before": "sent",
+        "after": "signed"
+      },
+      {
+        "why": "a person points the node with its names at another file",
+        "sender": "ana",
+        "before": "sent",
+        "after": "sent_other_file"
+      },
+      {
+        "why": "a person approves what somebody proposed",
+        "sender": "approved_proposal",
+        "before": "sent",
+        "after": "none"
+      },
+      {
+        "why": "a member of a group takes a name away",
+        "sender": "ben_in_a_group",
+        "before": "sent",
+        "after": "none"
+      },
+      {
+        "why": "a member of a group approves it",
+        "sender": "ben_approves_in_a_group",
+        "before": "sent",
+        "after": "none"
+      },
+      {
+        "why": "a person of the general domain takes a name away",
+        "sender": "ben_in_the_general",
+        "before": "sent",
+        "after": "none"
+      },
+      {
+        "why": "an agent, with a person's approval of the call",
+        "sender": "agent",
+        "before": "sent",
+        "after": "none",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "an agent, by its grant",
+        "sender": "agent_in_a_group",
+        "before": "sent",
+        "after": "none",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "a tool",
+        "sender": "runner",
+        "before": "sent",
+        "after": "none",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "a job",
+        "sender": "job",
+        "before": "sent",
+        "after": "none",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "an agent takes one of two names away",
+        "sender": "agent",
+        "before": "two",
+        "after": "sent",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "an agent takes the whole list away",
+        "sender": "agent",
+        "before": "sent",
+        "after": "plain",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "an agent moves a name to another version",
+        "sender": "agent",
+        "before": "sent",
+        "after": "sent_elsewhere",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "an agent gives a version another name in the place of its own",
+        "sender": "agent",
+        "before": "sent",
+        "after": "signed",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "an agent has two names change places",
+        "sender": "agent",
+        "before": "two",
+        "after": "swapped",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "an agent points the node with its names at another file",
+        "sender": "agent",
+        "before": "sent",
+        "after": "sent_other_file",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "an agent takes the file from the node with its names",
+        "sender": "agent",
+        "before": "sent",
+        "after": "sent_no_file",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "an agent puts a list in the place of one that nobody can read, which keeps every version",
+        "sender": "agent",
+        "before": "unreadable",
+        "after": "sent",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "an agent takes a list away that nobody can read",
+        "sender": "agent",
+        "before": "unreadable",
+        "after": "plain",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "a person puts a list in its place",
+        "sender": "ana",
+        "before": "unreadable",
+        "after": "sent"
+      },
+      {
+        "why": "another member of a personal domain",
+        "sender": "ben_in_anas",
+        "before": "sent",
+        "after": "none",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "another member of a personal domain approves it",
+        "sender": "ben_approves_in_anas",
+        "before": "sent",
+        "after": "none",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "a personal domain whose person is not known",
+        "sender": "nobody_named",
+        "before": "sent",
+        "after": "none",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "a kind of domain no build knows",
+        "sender": "unknown_domain",
+        "before": "sent",
+        "after": "none",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "a basis that is neither",
+        "sender": "unknown_basis",
+        "before": "sent",
+        "after": "none",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "an agent gives a first name",
+        "sender": "agent",
+        "before": "plain",
+        "after": "sent"
+      },
+      {
+        "why": "an agent gives a second name",
+        "sender": "agent",
+        "before": "sent",
+        "after": "two"
+      },
+      {
+        "why": "an agent makes a node with a name",
+        "sender": "agent",
+        "before": null,
+        "after": "sent"
+      },
+      {
+        "why": "an agent changes something else",
+        "sender": "agent",
+        "before": "sent",
+        "after": "sent_and_priority"
+      },
+      {
+        "why": "an agent changes something else where nobody can read the list",
+        "sender": "agent",
+        "before": "unreadable",
+        "after": "unreadable_and_priority"
+      },
+      {
+        "why": "an agent puts the names in another order",
+        "sender": "agent",
+        "before": "two",
+        "after": "two_turned"
+      },
+      {
+        "why": "an agent writes a name in other case: it is the same name",
+        "sender": "agent",
+        "before": "sent",
+        "after": "sent_in_capitals"
+      },
+      {
+        "why": "an agent archives the node: its names go on holding",
+        "sender": "agent",
+        "before": "sent",
+        "after": "sent_archived"
+      },
+      {
+        "why": "an agent brings it back",
+        "sender": "agent",
+        "before": "sent_archived",
+        "after": "sent"
+      },
+      {
+        "why": "an agent takes an empty list away",
+        "sender": "agent",
+        "before": "none",
+        "after": "plain"
+      },
+      {
+        "why": "an agent points a node without a name at another file",
+        "sender": "agent",
+        "before": "none",
+        "after": "none_other_file"
       }
     ]
   },
