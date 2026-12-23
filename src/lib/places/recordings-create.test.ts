@@ -48,13 +48,16 @@ const drive = (domain: string, reason: string | null = null, name = "main"): Dri
   drive: name,
   write: { writable: reason === null, reason },
 });
-const kept = (domain: string, name = "main"): DriveFolder => ({
+/** `here`: the drive has a folder on this device, so its listing gives an id to write by. */
+const kept = (domain: string, here = true): DriveFolder => ({
   domain,
-  drive: name,
+  drive: "main",
   path: "media/recordings",
   link: `keeper://d/${domain}/node/kept`,
-  profileId: null,
+  profileId: here ? `files-${domain}` : null,
 });
+const NO_FOLDER =
+  "beta has no recordings folder here that keeper can write into. Give it one in Files.";
 const ASK: RecordingAsk = { title: "", profileId: null, sourceId: null, systemAudio: false };
 
 function create(parts: Partial<NewRecordingState>) {
@@ -147,9 +150,7 @@ describe("a recording that cannot be started (E03-REQ-12)", () => {
     expect(why({ destinations: [] }, { at: [] })).toBe(
       "No drive here keeps recordings. Give one a recordings folder in Files.",
     );
-    expect(why({ destinations: [] }, { at: [node("beta")] })).toBe(
-      "beta has no recordings folder. Give it one in Files.",
-    );
+    expect(why({ destinations: [] }, { at: [node("beta")] })).toBe(NO_FOLDER);
     expect(why({ sources: [] })).toBe("No microphone is connected.");
     expect(why({ available: false, sentence: "no sound server answers" })).toBe(
       "No sound server answers.",
@@ -167,9 +168,17 @@ describe("a recording that cannot be started (E03-REQ-12)", () => {
       drives: [drive("alpha", "This drive is a read-only copy."), drive("beta")],
     });
     expect(act.off).toBe(
-      "No drive here can take a recording now. alpha: This drive is a read-only copy. " +
-        "beta has no recordings folder. Give it one in Files.",
+      `No drive here can take a recording now. alpha: This drive is a read-only copy. ${NO_FOLDER}`,
     );
+  });
+
+  it("names the domain alone where several of its drives are here and none takes a recording", () => {
+    const { act } = create({
+      at: [node("beta")],
+      setup: { ...SETUP, destinations: [] },
+      drives: [drive("beta", "This drive is a read-only copy.", "logs"), drive("beta")],
+    });
+    expect(act.off).toBe(NO_FOLDER);
   });
 
   it("waits for this device's answer, and then the act says no more", () => {
@@ -198,14 +207,24 @@ describe("a recording that cannot be started (E03-REQ-12)", () => {
       { drives: [drive("alpha"), drive("beta", "This drive is a read-only copy.")] },
       "beta: This drive is a read-only copy.",
     ],
-    ["has no recordings folder", {}, "beta has no recordings folder. Give it one in Files."],
+    ["has no recordings folder", {}, NO_FOLDER],
+    [
+      "keeps its files on the server alone",
+      { folders: [kept("beta", false)] },
+      "beta keeps no files on this device. Choose a folder for it in Files.",
+    ],
     [
       "has a folder this device cannot write",
       { folders: [kept("beta")] },
       "keeper cannot write into the recordings folder of beta on this device.",
     ],
-    ["is not on this device", { drives: [drive("alpha")] }, "beta is not on this device."],
-    ["was not read yet", { drives: [] }, "beta is still being read."],
+    [
+      "keeper does not know here",
+      { drives: [drive("alpha")] },
+      "keeper has not found beta on this device.",
+    ],
+    // Also while the drives are being read: the sentence is true then too.
+    ["was not read yet", { drives: [] }, "keeper has not found beta on this device."],
   ])("lists a drive that %s, off, with its reason, and takes the other", (_, parts, off) => {
     const setup = { ...SETUP, destinations: [takes("alpha")], lastProfileId: null };
     expect(asked({ setup, ...parts })).toMatchObject({
@@ -313,6 +332,59 @@ describe("the fill recordings.create", () => {
     expect(device.recordingAudioSetup).toHaveBeenCalledTimes(before);
     await press("new");
     expect(device.recordingAudioSetup).toHaveBeenCalledTimes(before + 1);
+  });
+
+  it("asks again when the drives come after the answer, so no reason outlives its cause", async () => {
+    device.recordingAudioSetup.mockResolvedValue({ ...SETUP, destinations: [takes("alpha")] });
+    await mount();
+    await act(async () => showPlaces(["recordings"]));
+    const before = device.recordingAudioSetup.mock.calls.length;
+    device.recordingAudioSetup.mockResolvedValue(SETUP);
+    await act(async () => recordingsHere.setState({ folders: [kept("alpha"), kept("beta")] }));
+    expect(device.recordingAudioSetup).toHaveBeenCalledTimes(before + 1);
+    await press("new");
+    expect(said().asks?.choices?.[0].options.map(({ off }) => off)).toEqual([null, null]);
+    // All of them can: other drives are no reason to ask any more.
+    const then = device.recordingAudioSetup.mock.calls.length;
+    await act(async () => recordingsHere.setState({ folders: [kept("alpha")] }));
+    expect(device.recordingAudioSetup).toHaveBeenCalledTimes(then);
+  });
+
+  it("never moves the first choice to another drive while the question is open", async () => {
+    const gamma = { ...SETUP, destinations: [takes("gamma"), takes("alpha")] };
+    device.recordingAudioSetup.mockResolvedValue({ ...gamma, lastProfileId: "files-gamma" });
+    recordingsHere.setState({ drives: [drive("alpha"), drive("gamma")] });
+    // No node is known yet, so any drive may be offered.
+    const { rerender } = render(createElement(RecordingsCreate, { at: [] }));
+    await act(async () => readRecordingSetup());
+    await press("new");
+    expect(said().asks?.lead).toBe("It goes into gamma › media › recordings.");
+    rerender(createElement(RecordingsCreate, { at: [node("alpha")] }));
+    expect(said().asks?.lead).toBe("Choose where it goes.");
+    expect(await press("start")).toBe("Choose where it goes.");
+    expect(device.recordingAudioStart).not.toHaveBeenCalled();
+  });
+
+  it("forgets the question when Recordings leave the map", async () => {
+    await mount();
+    await press("new");
+    await act(async () => forgetRecordingsHere());
+    await act(async () => readRecordingSetup());
+    expect(said().act.off).toBeNull();
+    expect(said().asks).toBeNull();
+  });
+
+  it("goes by the newest answer, whichever comes last", async () => {
+    await mount();
+    const answers: ((setup: RecordingAudioSetupVm) => void)[] = [];
+    device.recordingAudioSetup.mockImplementation(
+      () => new Promise((resolve) => void answers.push(resolve)),
+    );
+    readRecordingSetup();
+    readRecordingSetup();
+    await act(async () => answers[1](SETUP));
+    await act(async () => answers[0]({ ...SETUP, sources: [] }));
+    expect(said().act.off).toBeNull();
   });
 
   it("goes with the map, and an answer that comes later says nothing", async () => {

@@ -12,7 +12,7 @@ import type { DriveAsked, DriveFolder } from "./drive-folders";
 export interface RecordingsHere {
   /** Each drive's recordings folder, where it has one. */
   folders: readonly DriveFolder[];
-  /** Every drive on this device; empty until they were read. */
+  /** Every drive keeper knows here, also one with no folder on this device; empty until they were read. */
   drives: readonly DriveAsked[];
   /** What this device can record; `null` until it answered. */
   setup: RecordingAudioSetupVm | null;
@@ -24,25 +24,31 @@ const NOTHING: RecordingsHere = { setup: null, folders: [], drives: [], started:
 
 export const recordingsHere = createStore<RecordingsHere>(() => NOTHING);
 
-/** Which opening of the map an answer belongs to: one that comes after it was closed says nothing. */
-let opening = 0;
+/** The questions asked, and the newest one answered: an older answer that comes later says nothing. */
+let asked = 0;
+let answered = 0;
 
+/** The map was closed: what is still being asked says nothing either. */
 export function forgetRecordingsHere(): void {
-  opening += 1;
+  asked += 1;
+  answered = asked;
   recordingsHere.setState(NOTHING, true);
 }
 
 /** Ask this device what it can record, and into which drives. */
 export function readRecordingSetup(): void {
-  const mine = opening;
+  asked += 1;
+  const turn = asked;
   recordingAudioSetup().then(
     (setup) => {
-      if (mine === opening) recordingsHere.setState({ setup });
+      if (turn < answered) return;
+      answered = turn;
+      recordingsHere.setState({ setup });
     },
     (raw: unknown) => {
       logFailure("places.recordings.setup")(raw);
       // What it said before stands; a device that never answered cannot record from here.
-      if (mine !== opening || recordingsHere.getState().setup !== null) return;
+      if (turn < answered || recordingsHere.getState().setup !== null) return;
       recordingsHere.setState({
         setup: {
           available: false,

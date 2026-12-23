@@ -30,7 +30,10 @@ export interface DriveFolder extends DriveHere {
   profileId: string | null;
 }
 
-/** A drive that was asked, and whether anything can be written into it, in Rust's words. */
+/**
+ * A drive that was asked, and whether its domain lets anything be written into it, in Rust's words. It
+ * may have no folder on this device.
+ */
 export interface DriveAsked extends DriveHere {
   write: WriteVerdict;
 }

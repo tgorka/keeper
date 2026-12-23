@@ -345,9 +345,24 @@ describe("what Recordings says", () => {
   it("shows and finishes the one that runs, also where it goes into no drive of the stone", () => {
     const does = deeds();
     const at = [{ domain: "alpha", server: "https://hq.example", node: "audio" }];
-    const place = here({ at, folders: [], status: LIVE, do: does });
+    const root = "/home/ada/beta/media/recordings";
+    const beta = { id: "files-beta", name: "main", subfolder: "media/recordings" };
+    const setup = {
+      ...SETUP,
+      destinations: [
+        { profileId: beta.id, domain: "beta", drive: "main", name: "main", folder: beta.subfolder },
+      ],
+    };
+    const place = here({
+      at,
+      folders: [],
+      setup,
+      profiles: [{ ...beta, recordingsRoot: root }],
+      status: status({ ...LIVE, outputPath: `${root}/2026/harbor-call` }),
+      do: does,
+    });
     expect(place.folders).toEqual(["keeper://d/alpha/node/audio"]);
-    expect(place.face.lead).toBe("Into tgdrive › 40-media › recordings");
+    expect(place.face.lead).toBe("Into beta › media › recordings");
     expect(acts(place)).toEqual(["pause", "finish*"]);
     void place.face.acts[1].run();
     expect(does.finish).toHaveBeenCalledOnce();
@@ -975,6 +990,21 @@ describe("the Recordings feed", () => {
     await pass(IDLE_POLL_MS);
     expect(place()?.reading.tone).toBe("live");
     stop();
+  });
+
+  it("closes the question when one is started elsewhere, and it stays closed after that one", async () => {
+    render(<Fills />);
+    await pass(0);
+    await press("new");
+    expect(place()?.face.choices).toHaveLength(3);
+    session = LIVE;
+    await pass(IDLE_POLL_MS);
+    expect(place()?.reading.tone).toBe("live");
+    expect(place()?.face.choices).toBeUndefined();
+    session = status({ ...LIVE, state: "finalized", clock: undefined });
+    await pass(1_000);
+    expect(place()?.reading.text).toBe("1 saved");
+    expect(place()?.face.choices).toBeUndefined();
   });
 
   it("asks again until the archive has the one that ended, though each answer is the same", async () => {

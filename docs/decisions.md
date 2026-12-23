@@ -3033,10 +3033,14 @@ graph-modules E03 S3: the start of a recording left the Recordings feed for a fi
   sentence; where the code did not come it offers to try again.
 - **A stone offers its own drives and no other:** those with a node of the module, and those it has by their
   recordings folder. While no drive has such a node it offers every drive this device can record into, as before.
+  A drive that keeps recordings at its very top has no stone of them, so once another drive has a node it needs one
+  too to be recorded into from here.
 - **A drive that can take none is listed, off, with its reason:** Rust's own word where the drive can only be read,
-  else that it has no recordings folder, cannot be written here, is not on this device or was not read yet.
-- **The drive recorded into last is chosen only where it stands on the stone**, else the stone's first. One the person
-  chose is never swapped for another: if it goes away meanwhile, Start is off until they choose again.
+  else that it keeps no files on this device, has no recordings folder here, cannot be written or was not found.
+  What this device can record is asked again when the drives change, so no reason outlives its cause.
+- **The drive recorded into last is chosen only where it stands on the stone**, else the stone's first. What is
+  chosen, by keeper or by the person, is never swapped for another drive: if it goes away while the question is open,
+  Start is off until they choose again.
 - **No microphone** turns the act off, unless the computer's own sound can be recorded: then Start waits for that choice.
 - **Refused:** a drive of the device that is not on the stone, offered "because it could"; the start in the view with
   only its data moved, which would keep every later module's action in the map's opening code.
