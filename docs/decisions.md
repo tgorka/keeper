@@ -2964,7 +2964,7 @@ function both repositories are held to (`keeper-files-api::outside`). No reader 
   path alone, so there everything in `inbox` is marked.
 - **What is told of the rest:** an id, a kind and the words `outside content`; not even a title a person gave.
   A folder below `inbox` says no more, since an upload names its folders. A download grant for an agent says
-  `outside_content`, and only a plain `false` clears a file. There `Inbox/` is the inbox too, which the
+  `outside_content`, and in a zone only a plain `false` clears a file. `Inbox/` is the inbox too, which the
   globs, read literally, would miss.
 - **Refused:** a person's own notes in a group's inbox, until a group has a reason; judging a file by its last
   save alone, since what stood in it before may still stand in it.

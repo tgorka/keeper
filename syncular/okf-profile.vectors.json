@@ -2546,14 +2546,7 @@
         "after": "marked"
       },
       {
-        "why": "the person marks a node that stands",
-        "sender": "ana",
-        "before": "plain",
-        "after": "marked",
-        "refusal": "forbidden"
-      },
-      {
-        "why": "the person undoes the taking away of a mark, after other bytes came",
+        "why": "the person marks a node that stands, or undoes the taking away of its mark",
         "sender": "ana",
         "before": "plain",
         "after": "marked",

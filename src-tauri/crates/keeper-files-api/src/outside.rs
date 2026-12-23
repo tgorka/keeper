@@ -204,9 +204,10 @@ pub fn outside_for_an_agent(facts: &Facts) -> bool {
     (in_a_zone(path) || is_untrusted(own, path)) && judge(facts) == Verdict::Outside
 }
 
-/// Whether the file a download grant answers for is outside content, for a
-/// reader of that answer: only [`GRANT_MEMBER`] `false` says it is not. Absent
-/// (an older server's answer), null or anything else says that it is.
+/// Whether a file in a zone ([`in_a_zone`]) is outside content, for a reader of
+/// a download grant's `answer`: only [`GRANT_MEMBER`] `false` says it is not.
+/// Absent (an older server's answer), null or anything else says that it is.
+/// In any other folder a reader without an answer goes by the drive's globs.
 #[must_use]
 pub fn granted_outside(answer: &Value) -> bool {
     answer.get(GRANT_MEMBER) != Some(&Value::Bool(false))
