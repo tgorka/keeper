@@ -110,7 +110,7 @@ fn rows(domain: &str) -> Vec<RowOp> {
     for n in 0..30 {
         let kind = if n < 3 { "Collection" } else { "Resource" };
         // A low priority hides a member from the map, never from a card.
-        let low = json!({"okf:importance": 10});
+        let low = json!({"keeper:priority": 90});
         let title = format!("Boat {:02}", n + 1);
         rows.push(node(100 + n, kind, &title, low));
         rows.push(contains_row(domain, 2_000 + n, 2, 100 + n));
@@ -253,7 +253,8 @@ fn target(input: &Value) -> Value {
 
 fn vm(id: &str, kind: &str, title: &str) -> Value {
     json!({"id": id, "kind": kind, "title": title, "link": node_link(LISTED, id),
-        "priority": "normal", "importance": null, "date": null})
+        "priority": "normal", "priority_number": null, "importance": null, "module": null,
+        "date": null})
 }
 
 /// A stone of a frame: `node` with the members `rows`.
@@ -263,7 +264,7 @@ fn framed(node: Value, entries: usize, rows: &[Value]) -> Value {
         .map(|row| json!({"node": row, "incoming": 0, "selected": false}))
         .collect();
     json!({"node": node, "role": "current", "bank": null,
-        "view": {"mode": "names", "rows": 8, "sort": "order", "stored": false},
+        "view": {"mode": "names", "rows": 8, "sort": "title", "stored": false},
         "collections": 0, "entries": entries, "rows": rows, "hidden_nodes": 0,
         "below_priority": 0, "hidden_edges": 0, "unfolded": false})
 }

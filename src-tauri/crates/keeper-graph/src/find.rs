@@ -8,15 +8,13 @@
 //! letters fold, SQLite's `LIKE`) of a node's title, description or any
 //! text value of its properties; under `collection`, among its active
 //! `contains` descendants (at most 64 levels down), else among the domain's
-//! active nodes. Without `text`, `collection`'s own active members, in its
-//! order. Every filter given narrows it further: the kind, every tag held,
+//! active nodes. Without `text`, `collection`'s own active members. Every filter given narrows it further: the kind, every tag held,
 //! a priority band among those asked for ([`crate::river::band_sql`]), an
 //! active edge of each incoming and outgoing type, and each property read
 //! as text.
 //!
-//! **Order and pages.** Band (high first), then the sort (`order` when
-//! listing, `title` when searching, unless asked), then title, then id;
-//! a page is at most `graphFindPage` hits, and `next` is the offset of the
+//! **Order and pages.** Priority (lower first, none last), then the sort
+//! (`title` unless asked), then title, then id; a page is at most `graphFindPage` hits, and `next` is the offset of the
 //! following one. Hits are grouped by the collection holding them, in the
 //! order of each group's first hit, each with its path from the root.
 //!
@@ -36,7 +34,7 @@ use serde_json::{json, Value};
 
 use crate::protocol::tag::normalise;
 use crate::protocol::value::property_key;
-use crate::river::{self, Item, Reader, RiverError, Sort, ACTIVE, NODE};
+use crate::river::{self, Item, Reader, RiverError, Sort, ACTIVE, BY_NUMBER, NODE};
 use crate::ui::{self, Graph};
 
 /// The longest text searched for, in characters, once trimmed.
@@ -124,9 +122,7 @@ pub fn parse(input: &Find) -> Result<Parsed, OpError> {
         return Err(OpError::invalid_argument("/limit", format!("1 to {page}")));
     }
     let direct = input.collection.is_some() && input.direct.unwrap_or(text.is_none());
-    let listing = input.collection.is_some() && text.is_none() && direct;
     let sort = match input.sort.as_deref() {
-        None if listing => Sort::Order,
         None => Sort::Title,
         Some(sort) => Sort::parse(sort).ok_or_else(|| {
             OpError::invalid_argument("/sort", "order, title, date or a property key")
@@ -329,19 +325,18 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
     let revision = source.replica.state().rows.to_string();
     let scope = scope(&reader, parsed)?;
     let (with, from) = body(parsed, &source.database);
-    let band = river::band_sql();
     let (key, direction, path) = parsed.sort.key_sql("?");
     let mut page = Sql::default();
     page.push(&with.text, with.params.iter().cloned());
     page.push(
-        &format!("SELECT {NODE}, {band} AS band, MIN({key}) AS sort_key"),
+        &format!("SELECT {NODE}, MIN({key}) AS sort_key"),
         path.map(Value::String),
     );
     page.push(&from.text, from.params.iter().cloned());
     page.push(
         &format!(
-            " GROUP BY n.id ORDER BY band, sort_key IS NULL, sort_key {direction}, n.title, n.id \
-             LIMIT ? OFFSET ?"
+            " GROUP BY n.id ORDER BY {BY_NUMBER}, sort_key IS NULL, sort_key {direction}, \
+             n.title, n.id LIMIT ? OFFSET ?"
         ),
         [
             river::limit(parsed.limit.saturating_add(1)),

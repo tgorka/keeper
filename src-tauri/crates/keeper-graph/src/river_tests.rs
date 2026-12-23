@@ -133,8 +133,8 @@ const CLIENT_CALL: u32 = 601;
 const FESTIVAL: u32 = 602;
 const BIG: u32 = 700;
 
-fn importance(i: u8) -> Value {
-    json!({"okf:importance": i})
+fn numbered(n: u8) -> Value {
+    json!({"keeper:priority": n})
 }
 
 /// The brief-shaped graph.
@@ -147,24 +147,17 @@ fn seeded(replica: &SyncularReplica) {
         json!({"okf:profile_version": 2}),
     );
     // 15 root collections: Notes and Agents high, four low, nine normal.
-    s.member(
-        ROOT,
-        NOTES,
-        "Collection",
-        "Notes",
-        importance(90),
-        Some("a0"),
-    );
+    s.member(ROOT, NOTES, "Collection", "Notes", numbered(10), Some("a0"));
     s.member(
         ROOT,
         AGENTS,
         "Collection",
         "Agents",
-        importance(80),
+        numbered(20),
         Some("a1"),
     );
     for i in 0..13u32 {
-        let props = if i < 4 { importance(10) } else { json!({}) };
+        let props = if i < 4 { numbered(90) } else { json!({}) };
         let key = format!("b{i:02}");
         s.member(
             ROOT,
@@ -182,25 +175,18 @@ fn seeded(replica: &SyncularReplica) {
         JOURNAL,
         "Collection",
         "Journal",
-        json!({"okf:importance": 90,
+        json!({"keeper:priority": 10,
                "okf:extra": {"keeper": {"view": {"mode": "fancy", "rows": "x", "sort": 7}}}}),
         Some("a1"),
     );
-    s.member(
-        NOTES,
-        WORK,
-        "Collection",
-        "Work",
-        importance(75),
-        Some("a0"),
-    );
+    s.member(NOTES, WORK, "Collection", "Work", numbered(25), Some("a0"));
     s.member(NOTES, STUDY, "Collection", "Study", json!({}), Some("b0"));
     s.member(
         NOTES,
         EVENTS,
         "Collection",
         "Events",
-        importance(50),
+        numbered(50),
         Some("b1"),
     );
     s.member(
@@ -212,7 +198,7 @@ fn seeded(replica: &SyncularReplica) {
         Some("c0"),
     );
     s.member(NOTES, TRAVEL, "Collection", "Travel", json!({}), Some("c1"));
-    // No order key: last among the normal ones.
+    // No order key: last in the drive's order.
     s.member(NOTES, INBOX, "Collection", "Inbox", json!({}), None);
     for i in 0..4u32 {
         // Low, though first in the drive's order.
@@ -221,7 +207,7 @@ fn seeded(replica: &SyncularReplica) {
             33 + i,
             "Collection",
             &format!("Old {i}"),
-            importance(5),
+            numbered(95),
             Some("0"),
         );
     }
@@ -275,7 +261,9 @@ fn seeded(replica: &SyncularReplica) {
     for (n, title, date) in named {
         let mut props = obj(json!({"okf:extra": {"date": date}, "okf:status": "draft"}));
         if n == HARBOR {
-            props.insert("okf:importance".into(), json!(50));
+            props.insert("keeper:priority".into(), json!(50));
+            // Replaced by the priority: a value like any other.
+            props.insert("okf:importance".into(), json!(90));
             props.insert(MODEL_NAME.into(), json!("m1"));
             props.insert(assertion::MEMBER.into(), json!({"status": "unverified"}));
             props.insert(
@@ -533,8 +521,9 @@ async fn no_focus_is_the_roots_frame_without_a_parent() {
 
 // ── E01-REQ-02, E01-REQ-03 ─────────────────────────────────────────────
 
-/// E01-REQ-02, E01-REQ-03: four child stones by band, then the owner's
-/// sort, title and id; the other seven counted, the low four by priority.
+/// E01-REQ-02, E01-REQ-03 as amended by D-54: four child stones by priority,
+/// lower first, those without one after them by title; the other seven
+/// counted, the low four by priority.
 #[tokio::test(flavor = "current_thread")]
 async fn a_bank_orders_by_priority_then_sort_and_counts_the_hidden() {
     let w = world();
@@ -545,38 +534,38 @@ async fn a_bank_orders_by_priority_then_sort_and_counts_the_hidden() {
     assert_eq!(bank.owner, id(NOTES));
     assert_eq!(
         titles(bank.stones.clone(), &frame),
-        ["Work", "Journal", "Study", "Events"]
+        ["Journal", "Work", "Events", "Inbox"]
     );
     assert_eq!(bank.hidden_nodes, 7);
     assert_eq!(bank.below_priority, 4);
     assert_eq!((bank.total, bank.first), (11, 0));
     assert_eq!(stone(&frame, WORK).node.priority, GraphRiverPriority::High);
-    assert_eq!(
-        stone(&frame, STUDY).node.priority,
-        GraphRiverPriority::Normal
-    );
-    assert_eq!(stone(&frame, STUDY).bank, Some(id(NOTES)));
+    assert_eq!(stone(&frame, WORK).node.priority_number, Some(25));
+    let inbox = &stone(&frame, INBOX).node;
+    assert_eq!(inbox.priority, GraphRiverPriority::Normal);
+    assert_eq!(inbox.priority_number, None);
+    assert_eq!(stone(&frame, INBOX).bank, Some(id(NOTES)));
     assert!(frame.stones.len() <= 9);
-    // The next page: the normal ones, the one without an order key last.
+    // The next page: the rest of those without a priority, by title.
     let next = w.frame(json!({"focus": id(NOTES), "page": 1})).await;
     assert_eq!(
         titles(next.banks[0].stones.clone(), &next),
-        ["Recipes", "Travel", "Inbox"]
+        ["Recipes", "Study", "Travel"]
     );
     assert_eq!(next.banks[0].first, 4);
-    // Low shown too: they come after every normal one.
+    // Low shown too: a high number is still before none.
     let all = w
         .frame(json!({"focus": id(NOTES), "page": 1, "min_priority": "low"}))
         .await;
     assert_eq!(
         titles(all.banks[0].stones.clone(), &all),
-        ["Recipes", "Travel", "Inbox", "Old 0"]
+        ["Old 1", "Old 2", "Old 3", "Inbox"]
     );
     assert_eq!(all.banks[0].below_priority, 0);
     assert_eq!(
         all.stones
             .iter()
-            .find(|s| s.node.title == "Old 0")
+            .find(|s| s.node.title == "Old 1")
             .map(|s| s.node.priority),
         Some(GraphRiverPriority::Low)
     );
@@ -614,7 +603,7 @@ async fn a_records_stone_lists_its_newest_rows() {
     assert_eq!(journal.view.mode, GraphStoneMode::Names);
     assert_eq!(
         (journal.view.rows, journal.view.sort.as_str()),
-        (2, "order")
+        (2, "title")
     );
     assert!(journal.view.stored);
     assert_eq!(journal.rows.len(), 2);
@@ -705,7 +694,7 @@ async fn a_frame_mode_overrides_every_stones_view() {
         .stones
         .iter()
         .all(|s| s.view.mode == GraphStoneMode::Names));
-    assert_eq!(row_titles(&names, NOTES), ["Work", "Journal"]);
+    assert_eq!(row_titles(&names, NOTES), ["Journal", "Work"]);
     assert!(!stone(&names, ROOT).rows.is_empty());
     let records = w
         .frame(json!({"layout": "chart", "budget": 16, "mode": "records", "rows_per_stone": 4}))
@@ -887,7 +876,9 @@ async fn the_inspector_reads_locks_locator_and_incoming_links() {
     let answer = w.view(&id(HARBOR)).await.expect("a node");
     let vm: GraphViewNodeVm = serde_json::from_value(answer).expect("shape");
     assert_eq!(vm.node.title, "Harbor walk");
-    assert_eq!(vm.node.importance, Some(50));
+    assert_eq!(vm.node.priority_number, Some(50));
+    assert_eq!(vm.node.priority, GraphRiverPriority::Normal);
+    assert_eq!(vm.node.importance, None);
     assert_eq!(vm.node.date.as_deref(), Some("2026-12-18"));
     assert_eq!(vm.parent.as_ref().map(|p| p.title.as_str()), Some("2026"));
     let property = |key: &str| {
@@ -904,7 +895,8 @@ async fn the_inspector_reads_locks_locator_and_incoming_links() {
     assert!(locator.reason.is_some() && !locator.editable);
     assert_eq!(property(MODEL_NAME).lock, GraphLock::Derived);
     assert_eq!(property(assertion::MEMBER).lock, GraphLock::Server);
-    assert_eq!(property("okf:importance").value, json!(50));
+    assert_eq!(property("keeper:priority").value, json!(50));
+    assert_eq!(property("okf:importance").value, json!(90));
     let located = vm.locator.as_ref().expect("a locator");
     assert_eq!(located.entry_id, Some(id(5000)));
     assert_eq!(located.kind.as_deref(), Some("internal"));
@@ -1118,29 +1110,33 @@ async fn the_frame_span_records_its_counts_within_the_budget() {
     assert!(p95 <= 40_000, "p95 {p95} µs");
 }
 
-/// RJ/AD-4 as amended: the integer bands in their Rust form, absent read
-/// as normal (the SQL form: `the_bands_order_and_filter_at_their_edges`).
+/// D-54: the bands in their Rust form, absent read as normal (the SQL form:
+/// `the_bands_order_and_filter_at_their_edges`).
 #[test]
-fn importance_bands_are_67_and_33() {
-    use crate::river::{priority, HIGH_AT, LOW_AT};
+fn priority_bands_are_33_and_67() {
+    use crate::river::{number_of, priority, HIGH_AT, LOW_AT};
     use keeper_graph_api::GraphRiverPriority::{High, Low, Normal};
-    assert_eq!((HIGH_AT, LOW_AT), (67, 33));
-    for (importance, band) in [
+    assert_eq!((HIGH_AT, LOW_AT), (33, 67));
+    for (number, band) in [
         (None, Normal),
-        (Some(0), Low),
-        (Some(20), Low),
-        (Some(33), Low),
+        (Some(0), High),
+        (Some(20), High),
+        (Some(33), High),
         (Some(34), Normal),
         (Some(50), Normal),
         (Some(66), Normal),
-        (Some(67), High),
-        (Some(80), High),
-        (Some(100), High),
-        // Not an importance: normal, as the SQL form reads it.
-        (Some(101), Normal),
+        (Some(67), Low),
+        (Some(80), Low),
+        (Some(99), Low),
+        // No priority: normal, as the SQL form reads it.
+        (Some(100), Normal),
         (Some(255), Normal),
     ] {
-        assert_eq!(priority(importance), band, "{importance:?}");
+        assert_eq!(priority(number), band, "{number:?}");
+    }
+    // What a band writes is read as that band.
+    for band in [High, Normal, Low] {
+        assert_eq!(priority(Some(number_of(band))), band);
     }
 }
 
@@ -1174,8 +1170,8 @@ fn row_titles(frame: &GraphRiverFrameVm, n: u32) -> Vec<String> {
         .collect()
 }
 
-/// RJ/AD-4 at its edges, in SQL: 67 high, 34 and 66 normal, 33 low — ordered
-/// and filtered as the node's own `priority` names it.
+/// The bands at their edges, in SQL: 33 high, 34 and 66 normal, 67 low —
+/// ordered by the number and filtered as the node's own `priority` names it.
 #[tokio::test(flavor = "current_thread")]
 async fn the_bands_order_and_filter_at_their_edges() {
     let w = world_with(|s| {
@@ -1185,7 +1181,7 @@ async fn the_bands_order_and_filter_at_their_edges() {
                 n,
                 "Collection",
                 &format!("I{i}"),
-                importance(i),
+                numbered(i),
                 Some("k"),
             );
         }
@@ -1193,17 +1189,17 @@ async fn the_bands_order_and_filter_at_their_edges() {
     let all = w
         .frame(json!({"focus": id(RECIPES), "min_priority": "low"}))
         .await;
-    assert_eq!(stone_titles(&all, 0), ["I67", "I34", "I66", "I33"]);
+    assert_eq!(stone_titles(&all, 0), ["I33", "I34", "I66", "I67"]);
     for (n, band) in [
-        (650, GraphRiverPriority::Low),
+        (650, GraphRiverPriority::High),
         (651, GraphRiverPriority::Normal),
         (652, GraphRiverPriority::Normal),
-        (653, GraphRiverPriority::High),
+        (653, GraphRiverPriority::Low),
     ] {
         assert_eq!(stone(&all, n).node.priority, band, "{n}");
     }
     let normal = w.frame(json!({"focus": id(RECIPES)})).await;
-    assert_eq!(stone_titles(&normal, 0), ["I67", "I34", "I66"]);
+    assert_eq!(stone_titles(&normal, 0), ["I33", "I34", "I66"]);
     assert_eq!(normal.banks[0].below_priority, 1);
 }
 
@@ -1232,7 +1228,7 @@ async fn a_root_of_profile_version_2_or_3_gives_the_same_frame() {
     assert_eq!(frames[0], frames[1]);
 }
 
-/// E01-REQ-02: within a band and a sort key, title before id.
+/// E01-REQ-02: within a priority and a sort key, title before id.
 #[tokio::test(flavor = "current_thread")]
 async fn equal_keys_order_by_title_then_id() {
     let w = world_with(|s| {
@@ -1309,7 +1305,7 @@ async fn a_bank_counts_the_links_of_its_hidden_members() {
     let first = w.frame(json!({"focus": id(NOTES)})).await;
     assert_eq!(first.banks[0].hidden_edges, 1);
     let drawn = w
-        .frame(json!({"focus": id(NOTES), "page": 1, "min_priority": "low"}))
+        .frame(json!({"focus": id(NOTES), "min_priority": "low"}))
         .await;
     assert!(drawn.banks[0].stones.contains(&id(33)));
     assert_eq!(drawn.banks[0].hidden_edges, 0);
@@ -1571,7 +1567,7 @@ async fn parallel_contains_edges_draw_and_count_each_node_once() {
     let journey = w.frame(json!({"focus": id(NOTES)})).await;
     assert_eq!(
         titles(journey.banks[0].stones.clone(), &journey),
-        ["Work", "Journal", "Study", "Events"]
+        ["Journal", "Work", "Events", "Inbox"]
     );
     assert_eq!(
         (journey.banks[0].total, journey.banks[0].hidden_nodes),
@@ -1594,21 +1590,23 @@ async fn parallel_contains_edges_draw_and_count_each_node_once() {
     assert_eq!(rows.iter().filter(|r| **r == id(HARBOR)).count(), 1);
 }
 
-/// LOW 7: the SQL band reads only an integer 0..=100: absent, -1, 101, 1.5,
-/// "80", true and null are normal, beside a high 67 and a low 33.
+/// LOW 7: the SQL reads only a whole number 0..=99: absent, -1, 100, 1.5,
+/// "20", true, null and any importance are none, beside a high 33.0 and a
+/// low 67.
 #[tokio::test(flavor = "current_thread")]
-async fn only_an_importance_from_0_to_100_moves_a_band() {
+async fn only_a_priority_from_0_to_99_moves_a_member() {
     let w = world_with(|s| {
         for (n, title, props) in [
             (7001u32, "abs", json!({})),
-            (7002, "neg", json!({"okf:importance": -1})),
-            (7003, "big", json!({"okf:importance": 101})),
-            (7004, "frac", json!({"okf:importance": 1.5})),
-            (7005, "text", json!({"okf:importance": "80"})),
-            (7006, "yes", json!({"okf:importance": true})),
-            (7007, "nil", json!({"okf:importance": null})),
-            (7008, "hi", json!({"okf:importance": 67})),
-            (7009, "lo", json!({"okf:importance": 33})),
+            (7002, "neg", json!({"keeper:priority": -1})),
+            (7003, "big", json!({"keeper:priority": 100})),
+            (7004, "frac", json!({"keeper:priority": 1.5})),
+            (7005, "text", json!({"keeper:priority": "20"})),
+            (7006, "yes", json!({"keeper:priority": true})),
+            (7007, "nil", json!({"keeper:priority": null})),
+            (7008, "hi", json!({"keeper:priority": 33.0})),
+            (7009, "lo", json!({"keeper:priority": 67})),
+            (7010, "old", json!({"okf:importance": 100})),
         ] {
             s.member(RECIPES, n, "Collection", title, props, Some("k"));
         }
@@ -1618,7 +1616,7 @@ async fn only_an_importance_from_0_to_100_moves_a_band() {
         .await;
     assert_eq!(
         titles(frame.banks[0].stones.clone(), &frame),
-        ["hi", "abs", "big", "frac", "neg", "nil", "text", "yes"]
+        ["hi", "abs", "big", "frac", "neg", "nil", "old", "text", "yes"]
     );
     for s in &frame.stones {
         if s.bank.as_deref() == Some(id(RECIPES).as_str()) && s.node.title != "hi" {
@@ -1628,10 +1626,75 @@ async fn only_an_importance_from_0_to_100_moves_a_band() {
                 "{}",
                 s.node.title
             );
-            assert_eq!(s.node.importance, None, "{}", s.node.title);
+            assert_eq!(s.node.priority_number, None, "{}", s.node.title);
         }
     }
     assert_eq!(frame.banks[0].below_priority, 1);
+    let whole = frame.stones.iter().find(|s| s.node.title == "hi");
+    assert_eq!(whole.and_then(|s| s.node.priority_number), Some(33));
+}
+
+/// D-54: a stone with no sort of its own lists every member, collection or
+/// not, by priority, those without one last and by title; under a sort of
+/// its own the priority still comes first.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stone_lists_its_members_by_priority_then_title() {
+    let w = world_with(|s| {
+        for (n, kind, title, props, key) in [
+            (640, "Resource", "beta", json!({}), "a"),
+            (641, "Collection", "alpha", json!({}), "b"),
+            (642, "Resource", "last", numbered(99), "c"),
+            (643, "Collection", "first", numbered(0), "d"),
+            (644, "Resource", "next", numbered(5), "e"),
+        ] {
+            s.member(RECIPES, n, kind, title, props, Some(key));
+        }
+    });
+    let rows = |sort: Option<&str>| {
+        let mut input = json!({"focus": id(RECIPES), "rows_per_stone": 8, "min_priority": "low"});
+        if let Some(sort) = sort {
+            input["sort"] = json!(sort);
+        }
+        input
+    };
+    let frame = w.frame(rows(None)).await;
+    assert_eq!(
+        row_titles(&frame, RECIPES),
+        ["first", "next", "last", "alpha", "beta"]
+    );
+    let frame = w.frame(rows(Some("order"))).await;
+    assert_eq!(
+        row_titles(&frame, RECIPES),
+        ["first", "next", "last", "beta", "alpha"]
+    );
+}
+
+/// D-54: a collection names its module, in the frame and in the inspector;
+/// a value that is no module id, and a module on another kind, are none.
+#[tokio::test(flavor = "current_thread")]
+async fn a_collection_names_its_module() {
+    let w = world_with(|s| {
+        for (n, kind, title, module) in [
+            (645, "Collection", "A", json!("wiki")),
+            (646, "Collection", "B", json!("Not a module")),
+            (647, "Collection", "C", json!(7)),
+            (648, "Resource", "D", json!("wiki")),
+        ] {
+            let props = json!({"keeper:module": module});
+            s.member(RECIPES, n, kind, title, props, None);
+        }
+    });
+    let frame = w
+        .frame(json!({"focus": id(RECIPES), "rows_per_stone": 8}))
+        .await;
+    let rows = &stone(&frame, RECIPES).rows;
+    let modules: Vec<_> = rows.iter().map(|r| r.node.module.as_deref()).collect();
+    assert_eq!(modules, [Some("wiki"), None, None, None]);
+    for (n, module) in [(645, Some("wiki")), (646, None), (647, None), (648, None)] {
+        let vm: GraphViewNodeVm =
+            serde_json::from_value(w.view(&id(n)).await.expect("a node")).expect("shape");
+        assert_eq!(vm.node.module.as_deref(), module, "{n}");
+    }
 }
 
 /// LOW 6, LOW 7: an archived or merged node is never a focus, a selected

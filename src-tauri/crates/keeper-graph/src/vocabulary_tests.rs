@@ -101,12 +101,18 @@ fn harbour() -> Vec<RowOp> {
         "Harbour",
         json!({"okf:profile_version": 2}),
     );
-    s.node(NOTES, folder, "Notes", json!({"okf:importance": 90}));
+    s.node(
+        NOTES,
+        folder,
+        "Notes",
+        json!({"okf:importance": 90, "keeper:priority": 10}),
+    );
     s.node(
         TIDES,
         document,
         "Tide table",
         json!({"okf:type": "note", "okf:status": "draft", "okf:importance": 10,
+               "keeper:priority": 90,
                "okf:generated_at": "2026-12-18T10:30:00Z",
                "okf:extra": {"date": "2026-12-18", "mood": "calm"},
                "my:empty": null,
@@ -374,6 +380,16 @@ fn every_list_is_exact_and_most_used_first() {
                 ["Tag"],
                 [],
                 ["'sea'", "'work/harbour'"]
+            ],
+            // Beside the band, which keeps the short name.
+            [
+                "`keeper:priority`",
+                "priority",
+                "number",
+                2,
+                ["Collection", "Resource"],
+                [],
+                ["10", "90"]
             ],
             [
                 "extra",

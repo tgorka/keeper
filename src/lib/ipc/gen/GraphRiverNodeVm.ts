@@ -10,9 +10,18 @@ export type GraphRiverNodeVm = { id: string, kind: string, title: string,
  */
 link: string, priority: GraphRiverPriority, 
 /**
- * Its `okf:importance`, when that is a valid importance (0 to 100).
+ * Its `keeper:priority`, lower first, when that is valid (0 to 99).
+ */
+priority_number: number | null, 
+/**
+ * Always null: `keeper:priority` replaced `okf:importance` (D-54). An
+ * answer keeps its members (XR-6).
  */
 importance: number | null, 
+/**
+ * A collection's `keeper:module`, when that is a valid module id.
+ */
+module: string | null, 
 /**
  * Its `okf:extra.date`, as written.
  */

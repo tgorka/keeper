@@ -7,18 +7,18 @@
 //! fence. The order is SQLite's (`json_extract` over the node's
 //! properties), so a page of a 97-entry collection is never read whole.
 //!
-//! **Priority** (RJ/AD-4) is a band of `okf:importance`, an integer 0–100:
-//! high at [`HIGH_AT`] or more, low at [`LOW_AT`] or less, normal otherwise,
-//! absent or not a valid importance. A bank's stones and a stone's rows are
-//! ordered by band, then the owner stone's sort, then title, then id;
-//! anything below the frame's `min_priority`, or beyond the budget, is
-//! counted, never dropped silently.
+//! **Priority** (D-54) is `keeper:priority`, a whole number 0–99, lower first.
+//! A bank's stones and a stone's rows are ordered by it, those without one
+//! last, then by the owner stone's sort, then title, then id. Its band is
+//! high at [`HIGH_AT`] or less, low at [`LOW_AT`] or more, normal otherwise,
+//! absent or not a valid priority. Anything below the frame's
+//! `min_priority`, or beyond the budget, is counted, never dropped silently.
 //!
 //! **A stone's view** (RJ/AD-5) is its `okf:extra.keeper.view`: `mode`
 //! (`title`, `names`, `records`), `rows` (clamped to 1..=`graphRiverMaxRows`)
 //! and `sort` (`order`, `title`, `date` or a property key); each field absent
 //! or not valid reads as the layout's default (Journey `names` with 2 rows,
-//! Chart `title`; sort `order`, the drive's own order).
+//! Chart `title`; sort `title`).
 //!
 //! **Unknown is unknown** (E01-REQ-13): a focus, selected or inspected node
 //! that is not here answers [`RiverError::Unknown`], which the module words
@@ -41,6 +41,7 @@ use tracing::field::Empty;
 
 use crate::protocol::file_ref::{self, PROFILE_VERSION};
 use crate::protocol::locator;
+use crate::protocol::okf::{admits_module, admits_priority, MODULE, PRIORITY, PRIORITY_MAX};
 use crate::protocol::value::property_key;
 use crate::queue::{Binding, GraphQueue};
 use crate::ui::{self, Graph, Overlay, ReadError, NOT_HERE};
@@ -57,16 +58,15 @@ pub const JOURNEY_MAX_PAGE: u32 = 5;
 pub const MAX_SOURCES: usize = 3;
 /// The most incoming links `graph.view_node` lists.
 pub const MAX_LINKS: usize = 100;
-/// `okf:importance` at or above this is high priority.
-pub const HIGH_AT: u8 = 67;
-/// `okf:importance` at or below this is low priority.
-pub const LOW_AT: u8 = 33;
-/// The `okf:importance` setting a priority writes (RJ/AD-4): one value per
-/// band, inside it.
+/// `keeper:priority` at or below this is high priority.
+pub const HIGH_AT: u8 = 33;
+/// `keeper:priority` at or above this is low priority.
+pub const LOW_AT: u8 = 67;
+/// The `keeper:priority` a band writes: one number per band, inside it.
 pub const WRITES: [(GraphRiverPriority, u8); 3] = [
-    (GraphRiverPriority::High, 80),
+    (GraphRiverPriority::High, 20),
     (GraphRiverPriority::Normal, 50),
-    (GraphRiverPriority::Low, 20),
+    (GraphRiverPriority::Low, 80),
 ];
 /// The rows a stone without a stored `rows` lists.
 const DEFAULT_ROWS: u32 = 2;
@@ -111,33 +111,46 @@ type Ends = (String, String, String);
 
 // ── SQL ────────────────────────────────────────────────────────────────
 
-/// A node's columns as the river reads them (`n`): its importance only
-/// when it is an integer, its date only when it is text or a number, its
-/// view only when it is an object.
-pub(crate) const NODE: &str = "n.id AS id, n.kind AS kind, n.title AS title, \
-     CASE WHEN json_type(n.properties, '$.\"okf:importance\"') = 'integer' \
-       THEN json_extract(n.properties, '$.\"okf:importance\"') END AS importance, \
+/// The priority of node `n`: [`number`]'s rule in SQL.
+macro_rules! number_sql {
+    () => {
+        "(CASE WHEN json_type(n.properties, '$.\"keeper:priority\"') IN ('integer', 'real') \
+           AND json_extract(n.properties, '$.\"keeper:priority\"') BETWEEN 0 AND 99 \
+           AND json_extract(n.properties, '$.\"keeper:priority\"') \
+             = CAST(json_extract(n.properties, '$.\"keeper:priority\"') AS INTEGER) \
+         THEN CAST(json_extract(n.properties, '$.\"keeper:priority\"') AS INTEGER) END)"
+    };
+}
+const NUMBER: &str = number_sql!();
+
+/// A node's columns as the river reads them (`n`): its number only when it
+/// is a valid priority, its module only when it is a collection's text, its
+/// date only when it is text or a number, its view only when it is an object.
+pub(crate) const NODE: &str = concat!(
+    "n.id AS id, n.kind AS kind, n.title AS title, ",
+    number_sql!(),
+    " AS number, \
+     CASE WHEN n.kind = 'Collection' \
+       AND json_type(n.properties, '$.\"keeper:module\"') = 'text' \
+       THEN json_extract(n.properties, '$.\"keeper:module\"') END AS module, \
      CASE WHEN json_type(n.properties, '$.\"okf:extra\".date') IN ('text', 'integer', 'real') \
        THEN CAST(json_extract(n.properties, '$.\"okf:extra\".date') AS TEXT) END AS date, \
      CASE WHEN json_type(n.properties, '$.\"okf:extra\".keeper.view') = 'object' \
-       THEN json_extract(n.properties, '$.\"okf:extra\".keeper.view') END AS view";
+       THEN json_extract(n.properties, '$.\"okf:extra\".keeper.view') END AS view"
+);
+
+/// The first keys of every order over [`NODE`]'s columns: lower first, and
+/// what has no priority after what has one.
+pub(crate) const BY_NUMBER: &str = "number IS NULL, number";
 
 /// Node `n` is active and not merged away.
 pub(crate) const ACTIVE: &str = "n.lifecycle = 'active' AND n.merged_into_id IS NULL";
 
 /// The band of node `n` as a rank: 0 high, 1 normal, 2 low — [`priority`]'s
 /// rule in SQL, over the same [`HIGH_AT`] and [`LOW_AT`]: the one band rule
-/// a journey read orders and filters by (story 1.2's search reuses it).
+/// a journey read filters by (story 1.2's search reuses it).
 pub(crate) fn band_sql() -> String {
-    format!(
-        "(CASE WHEN json_type(n.properties, '$.\"okf:importance\"') = 'integer' \
-           AND json_extract(n.properties, '$.\"okf:importance\"') BETWEEN {HIGH_AT} AND 100 \
-           THEN 0 \
-         WHEN json_type(n.properties, '$.\"okf:importance\"') = 'integer' \
-           AND json_extract(n.properties, '$.\"okf:importance\"') BETWEEN 0 AND {LOW_AT} \
-           THEN 2 \
-         ELSE 1 END)"
-    )
+    format!("(CASE WHEN {NUMBER} <= {HIGH_AT} THEN 0 WHEN {NUMBER} >= {LOW_AT} THEN 2 ELSE 1 END)")
 }
 
 pub(crate) fn placeholders(count: usize) -> String {
@@ -169,23 +182,22 @@ pub(crate) fn limit(n: usize) -> Value {
 
 // ── priority, views, sorts ─────────────────────────────────────────────
 
-/// The band of an importance (RJ/AD-4 as amended): high at [`HIGH_AT`] or
-/// more, low at [`LOW_AT`] or less, normal from 34 to 66, when absent and
-/// when no importance (past 100). The one band rule; [`band_sql`] is its SQL
-/// form.
+/// The band of a node's number (D-54): high at [`HIGH_AT`] or less, low at
+/// [`LOW_AT`] or more, normal from 34 to 66, when absent and when no
+/// priority (past 99). The one band rule; [`band_sql`] is its SQL form.
 #[must_use]
-pub fn priority(importance: Option<u8>) -> GraphRiverPriority {
-    match importance {
-        Some(i) if i > 100 => GraphRiverPriority::Normal,
-        Some(i) if i >= HIGH_AT => GraphRiverPriority::High,
-        Some(i) if i <= LOW_AT => GraphRiverPriority::Low,
+pub fn priority(number: Option<u8>) -> GraphRiverPriority {
+    match number {
+        Some(n) if i64::from(n) > PRIORITY_MAX => GraphRiverPriority::Normal,
+        Some(n) if n <= HIGH_AT => GraphRiverPriority::High,
+        Some(n) if n >= LOW_AT => GraphRiverPriority::Low,
         _ => GraphRiverPriority::Normal,
     }
 }
 
-/// The `okf:importance` setting `priority` writes ([`WRITES`]).
+/// The `keeper:priority` that `priority` writes ([`WRITES`]).
 #[must_use]
-pub fn importance_of(priority: GraphRiverPriority) -> u8 {
+pub fn number_of(priority: GraphRiverPriority) -> u8 {
     WRITES
         .iter()
         .find(|(band, _)| *band == priority)
@@ -204,12 +216,13 @@ pub(crate) fn rank(priority: GraphRiverPriority) -> i64 {
 /// Every band shown.
 const ALL: i64 = 2;
 
-/// A valid importance: an integer 0 to 100.
-fn importance(value: &Value) -> Option<u8> {
+/// A valid `keeper:priority`: a whole number 0 to 99, `50.0` being 50.
+pub(crate) fn number(value: &Value) -> Option<u8> {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Whole, and 0 to 99.
     value
-        .as_u64()
-        .and_then(|i| u8::try_from(i).ok())
-        .filter(|i| *i <= 100)
+        .as_f64()
+        .filter(|_| admits_priority(value))
+        .map(|n| n as u8)
 }
 
 /// How a stone orders its rows and its bank (design note of story 1.1).
@@ -217,6 +230,7 @@ fn importance(value: &Value) -> Option<u8> {
 pub(crate) enum Sort {
     /// The `contains` edge's `order_key`: the drive's own order.
     Order,
+    /// What a collection is sorted by where nobody chose.
     Title,
     /// `okf:extra.date`, newest first.
     Date,
@@ -307,7 +321,7 @@ fn view_of(
         GraphRiverLayout::Chart => GraphStoneMode::Title,
     };
     let mut rows = DEFAULT_ROWS;
-    let mut sort = Sort::Order;
+    let mut sort = Sort::Title;
     let stored = stored.and_then(Value::as_object);
     if let Some(view) = stored {
         match view.get("mode").and_then(Value::as_str) {
@@ -371,14 +385,19 @@ pub(crate) struct Item {
 impl Item {
     pub(crate) fn of(row: &Map<String, Value>, domain: &str) -> Option<Self> {
         let id = text(row, "id")?;
-        let importance = row.get("importance").and_then(importance);
+        let number = row.get("number").and_then(number);
         Some(Self {
             node: GraphRiverNodeVm {
                 link: keeper_graph_api::node_link(domain, &id),
                 kind: text(row, "kind")?,
                 title: text(row, "title").unwrap_or_default(),
-                priority: priority(importance),
-                importance,
+                priority: priority(number),
+                priority_number: number,
+                importance: None,
+                module: row
+                    .get("module")
+                    .filter(|module| admits_module(module))
+                    .and(text(row, "module")),
                 date: text(row, "date"),
                 id,
             },
@@ -573,7 +592,7 @@ impl Reader<'_> {
 
     /// `owner`'s active members of `which` kind at or above `threshold`,
     /// each once however many `contains` edges hold it (the earliest order
-    /// key of them), in the owner's order: band, `sort`, title, id.
+    /// key of them), in the owner's order: priority, `sort`, title, id.
     fn members(
         &self,
         owner: &str,
@@ -589,12 +608,12 @@ impl Reader<'_> {
         let band = band_sql();
         let (key, direction, path) = sort.sql();
         let sql = format!(
-            "SELECT {NODE}, {band} AS band, MIN({key}) AS sort_key FROM kg_edges e \
+            "SELECT {NODE}, MIN({key}) AS sort_key FROM kg_edges e \
                JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
              WHERE e.graph = ?1 AND e.from_id = ?2 AND e.type = 'contains' \
              AND e.lifecycle = 'active' AND {ACTIVE}{} AND {band} <= ?3 \
              GROUP BY n.id \
-             ORDER BY band, sort_key IS NULL, sort_key {direction}, n.title, n.id \
+             ORDER BY {BY_NUMBER}, sort_key IS NULL, sort_key {direction}, n.title, n.id \
              LIMIT ?4 OFFSET ?5",
             which.filter()
         );
@@ -685,7 +704,6 @@ impl Reader<'_> {
         relation: Option<&str>,
         most: usize,
     ) -> Result<Vec<(String, String, Item)>, ReadError> {
-        let band = band_sql();
         let only = if relation.is_some() {
             "e.type = ?4"
         } else {
@@ -695,7 +713,7 @@ impl Reader<'_> {
             "SELECT e.id AS edge_id, e.type AS relation, {NODE} FROM kg_edges e JOIN kg_nodes n \
                ON n.graph = e.graph AND n.id = e.from_id \
              WHERE e.graph = ?1 AND e.to_id = ?2 AND {only} AND e.lifecycle = 'active' \
-             AND {ACTIVE} ORDER BY e.type, {band}, n.title, n.id LIMIT ?3"
+             AND {ACTIVE} ORDER BY e.type, {BY_NUMBER}, n.title, n.id LIMIT ?3"
         );
         let mut params = vec![json!(self.domain), json!(id), limit(most)];
         params.extend(relation.map(|r| json!(r)));
@@ -1553,7 +1571,11 @@ pub fn view_node(
         .map(|p| inspector_property(p, node.read_only_reason.as_ref()))
         .collect();
     let value_of = |key: &str| properties.iter().find(|p| p.key == key).map(|p| &p.value);
-    let importance = value_of("okf:importance").and_then(importance);
+    let number = value_of(PRIORITY).and_then(number);
+    let module = value_of(MODULE)
+        .filter(|module| node.kind == "Collection" && admits_module(module))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let extra = value_of("okf:extra");
     let date = extra.and_then(|e| e.get("date")).and_then(|d| match d {
         Value::String(text) => Some(text.clone()),
@@ -1598,8 +1620,10 @@ pub fn view_node(
             id: node.id.clone(),
             kind: node.kind.clone(),
             title: node.title.clone(),
-            priority: priority(importance),
-            importance,
+            priority: priority(number),
+            priority_number: number,
+            importance: None,
+            module,
             date,
         },
         description: node.description.clone(),

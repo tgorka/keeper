@@ -44,6 +44,7 @@ use crate::annotation::resource_node;
 use crate::protocol::change::{Change, ChangeOp, NodeFields};
 use crate::protocol::file_ref::{self, EntryKind, SUMMARY};
 use crate::protocol::generated::{read_node, revision_text, GENERATED_TITLE};
+use crate::protocol::okf::PRIORITY;
 use crate::protocol::scope::GRAPH_VARIABLE;
 use crate::protocol::tag::normalise;
 use crate::protocol::value::{property_key, RESERVED_MEMBERS};
@@ -2670,13 +2671,25 @@ pub fn plan(
         GraphEditVm::SetPriority { node_id, priority } => {
             let now = current(graph, overlay, node_id)?;
             editable(&now)?;
-            let value = json!(crate::river::importance_of(*priority));
-            if now.node.properties.get(IMPORTANCE) == Some(&value) {
+            // A number inside the band is a place someone gave it: kept, and
+            // given back when a waiting edit never sent had moved it.
+            let inside = |value: Option<&Value>| {
+                let number = value.and_then(crate::river::number);
+                number.filter(|_| crate::river::priority(number) == *priority)
+            };
+            let accepted = inside(now.node.properties.get(PRIORITY));
+            let waiting = overlay.waiting_property(node_id, PRIORITY);
+            let has = match &waiting {
+                Some(value) => inside(value.as_ref()),
+                None => accepted,
+            };
+            if has.is_some() {
                 return Err("It already has that priority.".to_owned());
             }
+            let value = json!(accepted.unwrap_or(crate::river::number_of(*priority)));
             let mut op = update(&now);
             if let ChangeOp::UpdateNode { set_properties, .. } = &mut op {
-                set_properties.insert(IMPORTANCE.to_owned(), value);
+                set_properties.insert(PRIORITY.to_owned(), value);
             }
             let band = match priority {
                 GraphRiverPriority::High => "high",
@@ -2787,8 +2800,6 @@ fn collection_node(id: &str, domain: &str, entry_id: &str, title: &str) -> Chang
 
 /// The relation a collection holds its members by.
 const CONTAINS: &str = "contains";
-/// A node's priority (RJ/AD-4).
-const IMPORTANCE: &str = "okf:importance";
 /// Where a collection's view lives: `okf:extra.keeper.view` (RJ/AD-5).
 const EXTRA: &str = "okf:extra";
 

@@ -15,7 +15,7 @@
 import { useMemo, useRef, useState } from "react";
 import type { GraphRiverPriority, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import type { Atlas, AtlasQuestion, FinderHit } from "./atlas";
+import { type Atlas, type AtlasQuestion, BY_TITLE, type FinderHit } from "./atlas";
 import { type Added, characters, MAX_TEXT, withNamedProperty, withTag } from "./find-rules";
 import { LINKS_TO } from "./river-edges";
 import { type Results, usePages } from "./use-pages";
@@ -115,12 +115,12 @@ export function useFinder(
   const [picked, setScope] = useState<SearchScope | null>(null);
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
   const [searchSort, setSearchSort] = useState("title");
-  const [order, setOrder] = useState({ key: "", value: "order" });
+  const [order, setOrder] = useState({ key: "", value: BY_TITLE });
   const [notice, setNotice] = useState<string | null>(null);
   const latest = useRef(filters.properties);
   latest.current = filters.properties;
   const orderKey = JSON.stringify([stone?.node.id, stone?.view.sort]);
-  const entriesSort = order.key === orderKey ? order.value : (stone?.view.sort ?? "order");
+  const entriesSort = order.key === orderKey ? order.value : (stone?.view.sort ?? BY_TITLE);
   const root = stone === null || atlas === null || atlas.isRoot(stone.node.id);
   const scope = picked ?? (root ? "drive" : "collection");
   const trimmed = text.trim();
