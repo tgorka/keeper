@@ -8,6 +8,7 @@ use matrix_sdk::Client;
 use serde_json::{json, Value};
 
 use super::*;
+use crate::account::members::read_all;
 use crate::account::tests::homeserver::{
     bridge_state, member, room_state, state, sync, Homeserver, Person, BEN, ME,
 };
@@ -16,8 +17,8 @@ const ACCOUNT: &str = "acct";
 const SLACK: &str = "@slack_t0abc-u0def:h";
 const DISCORD: &str = "@discord_123:h";
 
-/// One room of a sync: its state, how many the server says are in it and, as a
-/// server does, the first five of the others by name.
+/// One room of a sync: its state, how many the server says are in it, and the first
+/// five of the others, whom the server names only where the room has no name.
 fn room(id: &str, state: Vec<Value>, joined: u64) -> (String, Value) {
     let there = state.iter().filter(|event| {
         event["type"] == "m.room.member" && event["content"]["membership"] == "join"
@@ -36,10 +37,13 @@ fn room(id: &str, state: Vec<Value>, joined: u64) -> (String, Value) {
     (id.to_owned(), said)
 }
 
-/// The state of a room called `name`, of the person, Ben as its maker, and `others`.
+/// The state of a room called `name`, or without one, of the person, Ben as its
+/// maker, and `others`.
 fn held(name: &str, others: &[&str]) -> Vec<Value> {
     let mut held = room_state(BEN);
-    held.push(state("m.room.name", "", BEN, json!({ "name": name }), 5));
+    if !name.is_empty() {
+        held.push(state("m.room.name", "", BEN, json!({ "name": name }), 5));
+    }
     for (n, user) in (10..).zip(others) {
         held.push(member(user, user, "join", n));
     }
@@ -62,7 +66,15 @@ fn brings(rooms: Vec<(String, Value)>, direct: Value) -> Value {
     })
 }
 
+/// The person, whose small rooms were read in the background already.
 async fn with(server: &Homeserver, first: Value) -> (Person, Client) {
+    let (person, client) = unread(server, first).await;
+    read_all(&client).await;
+    (person, client)
+}
+
+/// The person right after the sync, before any room was read.
+async fn unread(server: &Homeserver, first: Value) -> (Person, Client) {
     Person::with_rooms(server, ACCOUNT, first).await
 }
 
@@ -176,7 +188,10 @@ fn who_may_stand_for_an_id() {
     let me = id("@discord_123:h");
     let bridge = Bridged::By(crate::account::bridged::Bridge {
         network: "discord".to_owned(),
-        own: Some(false),
+        own: Some(crate::account::bridged::Own {
+            self_hosted: false,
+            bot: id("@discordbot:h"),
+        }),
     });
     let found = |id| stands_in(("discord", id), &bridge, &people, Some(&me), &me);
     assert_eq!(found("123"), None);
@@ -298,7 +313,8 @@ async fn every_rooms_bridge_comes_with_the_sync() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert_eq!(named, "Slack");
-    person.live(ACCOUNT).await;
+    let client = person.live(ACCOUNT).await;
+    read_all(&client).await;
     let read = ask(&server, &person, &["slack:T0ABC/U0DEF"]).await;
     assert_eq!(ids(&read[0]), [("!slack:h", false)]);
 }
@@ -313,7 +329,6 @@ async fn a_large_room_is_nobodys_and_a_stale_direct_chat_no_longer_theirs() {
     let first = brings(
         vec![
             room("!cy:h", mine("A Cy", &[cy]), 2),
-            room("!bot:h", mine("B bridged", &[cy, "@slackbot:h"]), 3),
             room("!gone:h", mine("C gone", &[]), 1),
             room("!grown:h", mine("Grown", &[cy, dot]), 3),
             room("!two:h", mine("Two", &[cy, dot]), 3),
@@ -323,7 +338,7 @@ async fn a_large_room_is_nobodys_and_a_stale_direct_chat_no_longer_theirs() {
             room("!stale:h", mine("Stale", &[dot]), 2),
         ],
         json!({
-            cy: ["!cy:h", "!bot:h", "!gone:h", "!grown:h", "!huge:h", "!left:h", "!stale:h", "!two:h"],
+            cy: ["!cy:h", "!gone:h", "!grown:h", "!huge:h", "!left:h", "!stale:h", "!two:h"],
             dot: ["!two:h"],
         }),
     );
@@ -333,7 +348,6 @@ async fn a_large_room_is_nobodys_and_a_stale_direct_chat_no_longer_theirs() {
         ids(&read[0]),
         [
             ("!cy:h", true),
-            ("!bot:h", true),
             ("!gone:h", true),
             ("!grown:h", false),
             ("!twenty:h", false),
@@ -341,6 +355,83 @@ async fn a_large_room_is_nobodys_and_a_stale_direct_chat_no_longer_theirs() {
         ]
     );
     assert_eq!(unsure(&read[0]), (0, 0));
+}
+
+/// Anybody may be called `@slackbot` where no bridge is. A third one in a chat
+/// counts, whatever they are called, unless this device knows that a bridge made the
+/// room and that they are that bridge's own bot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bots_name_alone_leaves_nobody_out_of_a_chat() {
+    let server = Homeserver::new();
+    let (cy, bot) = ("@cy:h", "@slackbot:h");
+    let with_state = |name: &str, others: &[&str], events: &[Value]| {
+        let mut held = mine(name, others);
+        held.extend(events.iter().cloned());
+        held
+    };
+    let slack = bridge_state("slack", "Slack", 30);
+    let content = |bot: &str| json!({ "bridgebot": bot, "protocol": { "id": "slackgo", "displayname": "Slack" } });
+    let said = |sender: &str, bot: &str| state("m.bridge", "b", sender, content(bot), 30);
+    // As an account held it before the room list asked for bridges: not known yet.
+    let mut before = mine("Before", &[cy, bot]);
+    before.retain(|event| event["type"] != "m.room.create");
+    let chats = [
+        (
+            "!bridged:h",
+            with_state("A bridged", &[cy, bot], std::slice::from_ref(&slack)),
+        ),
+        // The bridge's bot brought the room, a stand-in wrote its state.
+        (
+            "!stand-in:h",
+            with_state("B stand-in", &[cy, bot], &[said(SLACK, bot)]),
+        ),
+        ("!plain:h", mine("Plain", &[cy, bot])),
+        ("!before:h", before),
+        // Another network's bridge, and another bridge of the same one.
+        (
+            "!discord:h",
+            with_state(
+                "Discord",
+                &[cy, bot],
+                &[bridge_state("discord", "Discord", 30)],
+            ),
+        ),
+        (
+            "!run:h",
+            with_state(
+                "Run",
+                &[cy, bot],
+                &[said("@sh-slackbot:h", "@sh-slackbot:h")],
+            ),
+        ),
+        // Somebody names a bridge there, and the bot of another server.
+        (
+            "!claimed:h",
+            with_state("Claimed", &[cy, bot], &[said(cy, bot)]),
+        ),
+        (
+            "!far:h",
+            with_state("Far", &[cy, "@slackbot:far"], std::slice::from_ref(&slack)),
+        ),
+        // Whom a bridge stands in for is somebody, though they wrote its state.
+        (
+            "!third:h",
+            with_state("Third", &[cy, SLACK], &[said(SLACK, bot)]),
+        ),
+    ];
+    let direct: Vec<&str> = chats.iter().map(|(id, _)| *id).collect();
+    let direct = json!({ cy: direct });
+    let rooms = chats.into_iter().map(|(id, held)| room(id, held, 3));
+    let (person, _client) = with(&server, brings(rooms.collect(), direct)).await;
+    let read = ask(&server, &person, &[cy]).await;
+    let alone = read[0].rooms.iter().filter(|room| room.direct);
+    let alone: Vec<&str> = alone.map(|room| room.room_id.as_str()).collect();
+    assert_eq!(alone, ["!bridged:h", "!stand-in:h"]);
+    assert_eq!(
+        read[0].rooms.len(),
+        9,
+        "each is a room of theirs all the same"
+    );
 }
 
 /// The person's own address is in every room of theirs: it finds none.
@@ -363,12 +454,12 @@ async fn a_room_known_in_part_is_said_and_never_asked_about() {
     let seven = ["@a:h", "@b:h", "@c:h", "@d:h", "@e:h", cy];
     let first = brings(
         vec![
-            room("!quiet:h", held("Quiet", &seven), 8),
-            room("!cy:h", mine("Cy", &[cy]), 2),
+            room("!quiet:h", held("", &seven), 8),
+            room("!cy:h", mine("", &[cy]), 2),
         ],
         json!({}),
     );
-    let (person, _client) = with(&server, first).await;
+    let (person, _client) = unread(&server, first).await;
     let handles = [cy, "@a:h", "slack:T/U", "cy@example.org"];
     let read = ask(&server, &person, &handles).await;
     assert_eq!(
@@ -389,8 +480,8 @@ async fn a_room_known_in_part_is_said_and_never_asked_about() {
 async fn who_left_unseen_is_not_there() {
     let server = Homeserver::new();
     let (cy, dot) = ("@cy:h", "@dot:h");
-    let first = brings(vec![room("!crew:h", mine("Crew", &[cy]), 2)], json!({}));
-    let (person, client) = with(&server, first).await;
+    let first = brings(vec![room("!crew:h", mine("", &[cy]), 2)], json!({}));
+    let (person, client) = unread(&server, first).await;
     let mut later = brings(vec![room("!crew:h", Vec::new(), 2)], json!({}));
     later["next_batch"] = json!("s2");
     later["rooms"]["join"]["!crew:h"]["summary"]["m.heroes"] = json!([dot]);
@@ -416,12 +507,12 @@ async fn who_was_only_asked_is_not_in_a_room() {
     };
     let first = brings(
         vec![
-            ("!chat:h".to_owned(), asked("Chat")),
-            ("!crew:h".to_owned(), asked("Crew")),
+            ("!chat:h".to_owned(), asked("")),
+            ("!crew:h".to_owned(), asked("")),
         ],
         json!({ cy: ["!chat:h"] }),
     );
-    let (person, _client) = with(&server, first).await;
+    let (person, _client) = unread(&server, first).await;
     let read = ask(&server, &person, &[cy]).await;
     assert_eq!(ids(&read[0]), [("!chat:h", true)]);
 }
@@ -445,23 +536,25 @@ async fn one_who_is_in_a_room_stays_in_it_when_another_is_asked() {
         vec![
             (
                 "!known:h".to_owned(),
-                asked("Known", &[member(eve, ME, "invite", 40)]),
+                asked("", &[member(eve, ME, "invite", 40)]),
             ),
             (
                 "!unknown:h".to_owned(),
-                asked("Unknown", &[member(dot, dot, "join", 41)]),
+                asked("", &[member(dot, dot, "join", 41)]),
             ),
         ],
         json!({}),
     );
-    let (person, _client) = with(&server, first).await;
+    let (person, _client) = unread(&server, first).await;
     let read = ask(&server, &person, &[cy, dot, eve]).await;
     assert_eq!(
         (ids(&read[0]), unsure(&read[0])),
         (vec![("!known:h", false)], (1, 0))
     );
-    let both = vec![("!known:h", false), ("!unknown:h", false)];
-    assert_eq!((ids(&read[1]), unsure(&read[1])), (both, (0, 0)));
+    let mut both = ids(&read[1]);
+    both.sort_unstable();
+    assert_eq!(both, [("!known:h", false), ("!unknown:h", false)]);
+    assert_eq!(unsure(&read[1]), (0, 0));
     assert_eq!((ids(&read[2]), unsure(&read[2])), (Vec::new(), (1, 0)));
 }
 
@@ -516,7 +609,7 @@ async fn each_room_is_of_the_account_that_is_in_it() {
     own.push(made(bot));
     let mut foreign = held("Away foreign", &[SLACK]);
     foreign.push(made(bot));
-    let mut second = brings(
+    let second = brings(
         vec![
             room("!slack:o", own, 2),
             room("!foreign:o", foreign, 2),
@@ -524,15 +617,8 @@ async fn each_room_is_of_the_account_that_is_in_it() {
         ],
         json!({}),
     );
-    for said in second["rooms"]["join"]
-        .as_object_mut()
-        .expect("rooms")
-        .values_mut()
-    {
-        let heroes = said["summary"]["m.heroes"].as_array_mut().expect("heroes");
-        heroes.retain(|user| user != me);
-    }
     crate::account::tests::homeserver::bring(&away, &client, second).await;
+    read_all(&client).await;
 
     let before = away.requests().len();
     let read = ask(&home, &person, &["slack:T0ABC/U0DEF", cy, ME]).await;
@@ -600,11 +686,11 @@ async fn many_rooms_and_people_are_answered_within_a_second() {
         let small = n % 2 == 0;
         room(
             &format!("!r{n}:h"),
-            mine(&format!("Room {n}"), &[&user]),
+            mine("", &[&user]),
             if small { 2 } else { 500 },
         )
     });
-    let (person, _client) = with(&server, brings(rooms.collect(), json!({}))).await;
+    let (person, _client) = unread(&server, brings(rooms.collect(), json!({}))).await;
     let handles: Vec<String> = (0..100).map(|n| format!("@p{n}:h")).collect();
     let began = Instant::now();
     let platform = person.platform();

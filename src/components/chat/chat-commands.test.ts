@@ -66,6 +66,8 @@ describe("chatCommandHost", () => {
       "The server refused it.",
     );
     expect((await refused("internal", "room not found"))?.message).toBe(CHAT_TOPIC_FAILED);
+    const logged = vi.mocked(reportFrontendError).mock.calls.map(([, error]) => error as Error);
+    expect(logged.map(({ message }) => message)).toEqual(["unsupported", "sendFailed", "internal"]);
   });
 
   it("only asks before leaving", async () => {

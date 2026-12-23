@@ -269,7 +269,7 @@ mod messages_window;
 mod people_ipc;
 mod rooms_ipc;
 mod session_links_ipc;
-// D-52: who reads a drive, and the person's yes to write a room or a person there.
+// D-53: who reads a drive, and the person's yes to write a room or a person there.
 mod drive_readers_ipc;
 mod threads_ipc;
 // What the river map keeps for the person on this device: its flags, kept

@@ -85,3 +85,31 @@ async fn one_person_is_refused_where_another_is_invited() {
     invite(CY).await.expect("cy is invited");
     assert_eq!(server.membership(ROOM, CY).as_deref(), Some("invite"));
 }
+
+/// A span writes its fields into every line logged below it: none of an account's
+/// carries which room, so a line about anything else does not say it either.
+#[test]
+fn no_span_of_an_account_names_a_room() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = vec![src.join("account.rs")];
+    for entry in std::fs::read_dir(src.join("account")).expect("the account's files") {
+        let path = entry.expect("a file").path();
+        files.extend(
+            path.extension()
+                .is_some_and(|end| end == "rs")
+                .then_some(path),
+        );
+    }
+    let mut spans = 0;
+    for file in files {
+        let source = std::fs::read_to_string(&file).expect("read");
+        for (at, _) in source.match_indices("span!(") {
+            let fields = &source[at..];
+            let fields = &fields[..fields.find(')').unwrap_or(fields.len())];
+            let names_one = fields.contains("room_id") || fields.contains("room =");
+            assert!(!names_one, "{}: {fields}", file.display());
+            spans += 1;
+        }
+    }
+    assert!(spans > 5, "the scan found the spans");
+}

@@ -181,15 +181,23 @@ on a message nobody answered begins one. A bridged Slack channel's threads are M
   by its name as well.
 - **What is written there lands there.** The composer's one gate sends it with the thread's root, which keeper writes itself,
   for words and files alike (`in_thread` in `send.rs`): left to the SDK, an answer after a deleted one can begin a thread of
-  its own. What answers no message in particular says so (`is_falling_back`) and mentions nobody. The outbox row keeps the
+  its own. What answers no message in particular says so (`is_falling_back`) and mentions nobody. The held row keeps the
   root (`thread_root`), so Undo Send and a restart change nothing.
+- **What needs a thread is held apart**, in `thread_outbox`, with its files under `thread-files/`. A keeper from before
+  threads reads `outbox` alone and would send it to the whole room: it does not see it, so after a step back it waits, and
+  goes on once keeper is newer again. Signing out deletes both (`account::forget_held`).
+- **A held send is in one hand at a time** (`account/in_hand.rs`): the scheduler takes the row before it sends and looks
+  whether it is still there, and Undo takes it before it gives it back. Of an original that is gone the server is asked
+  once; one it fails to give is asked for again.
 - **In the room, Reply on a marked message goes to that message's thread**, and keeper says so before it is sent. Files sent
   under a reply answer the same message, each of them (`replyToKey`, `replyToEvent` of the two attachment commands). A held
   reply keeps where its original stood (`ReplyWithin`): deleted meanwhile, the reply still goes to the thread, and one whose
   place nobody can tell stays held rather than go to the room, and says why (`HeldSendVm.stuck`), with Undo as the way out. On a message that is in no thread, Reply is a plain reply; the
   Slack bridge makes a thread of that too, so no word in keeper promises otherwise.
 - **An undone answer goes back to its thread's composer.** While the thread is closed its held answer shows in the room, and
-  Undo there opens the thread.
+  Undo there opens the thread. During an edit it waits for the edit's end, then stands before what was typed. Its row keeps
+  it, taken back, until something is sent from the thread: after a restart the first batch of the thread's first view
+  brings it (`givenBack`). An undone reply says whether it goes to a thread (`intoThread`), loaded or not.
 - **Its unsent text is not the room's draft.** It is neither saved nor mirrored. When the thread closes, in whatever way, the
   page keeps text and files for its next opening (`keepUnsent` in `src/lib/stores/outbox.ts`); quitting keeper drops them, and so does
   signing the account out, for whatever comes back later too.
@@ -201,7 +209,9 @@ on a message nobody answered begins one. A bridged Slack channel's threads are M
 
 matrix-sdk 0.19 leaves gaps that keeper closes, and some it does not. With two threads in memory it gives a deletion to
 whichever it finds first; `timeline/deleted.rs` asks the room instead, so an open thread draws the message as deleted and the
-room counts one answer less. Others' edits of a thread's first message, and reactions to it, come to the room's view alone;
+room counts one answer less. Where the SDK does bring the deletion, it takes the message out of the thread: `timeline/kept.rs`
+keeps its row, as deleted, while the thread is open. Opened later, the thread is without it: a deleted message says no
+thread any more. Others' edits of a thread's first message, and reactions to it, come to the room's view alone;
 the page draws them in the thread from there. What stays: the count is of the answers this device has read, and is made anew
 only when a sync brings one, so it can lag after a gap in the sync or a deletion while the room was closed; and when the
 server refuses the first message, the SDK drops the older answers that came with it, and Retry fails the same way.
@@ -230,8 +240,11 @@ operation for any of it.
   SDK by itself asks a failing server again for a quarter of an hour.
 - **The details of a room** show its name, its topic and its people: `room_people` answers the first 200 (admins,
   moderators, members, then the invited), how many there are, and what this account may do by the room's power
-  levels, right by right: the name and the topic are two, `canRename` and `canSetTopic`. Only that is offered. It is no subscription: the page asks this device first and, with `ask`, the server
-  once after, and again when the timeline shows an item that is no message.
+  levels, right by right: the name and the topic are two, `canRename` and `canSetTopic`. Only that is offered. It is no subscription: the page reads this device, and again when the timeline
+  shows an item that is no message. With `ask` it asks the server, only for whom this device does not know: at first,
+  after an act, and once somebody came or went. While the window is hidden it reads and asks nothing.
+- **The log names nobody.** Of an act that failed keeper.log has the kind and the status (`kind_of`, `logCode`): no room,
+  no address, nothing typed and nothing a server said. The page says all of it.
 - **A bridge's room** shows the same people and offers no change; a removal or a new name is refused in
   Rust too, naming the network where it is done. Whose room it is has three answers, read from this device alone (`account/bridged.rs`): a
   network's, Matrix's own, or not known yet. What is not known is not changed: the details offer nothing, say why (`settled`) and can be read again. A group made here is known at once.
@@ -303,12 +316,15 @@ what this device holds. It asks no server: that would say which room, and so who
 - `bridged(room, me)` answers one of three: `No`; `By(bridge)` with its network; `NotKnown`, which is no "no". The room
   list asks for `m.bridge` and `uk.half-shot.bridge` of every room (`tools/matrix-sdk-ui`, D-39). Rooms an account had
   before that are not known until the room list, over a connection of a new name, was sent each of them once more: the
-  arrival of a room's creation makes it one of the told, which are written once for each answer of the server.
+  arrival of a room's creation makes it one of the told, which are written once for each answer of the server. A store
+  that refuses is tried again with every answer after it.
 - `bridge.own` says that the bridge itself wrote that state. Anybody who may write state in a room can name a bridge
-  there: such a room is `By` it all the same, and nobody in it is then known to be a stand-in.
+  there: such a room is `By` it all the same, and nobody in it is then known to be a stand-in, or a bridge's bot.
 - `stand_in(user, me)` is the one rule of names: a bot of `known-bots.json`, or `<network>_<id>` by the network's id, one
   of its aliases (`slackgo`) or its bot's name, each with `sh-` before it or not, on the account's own server. Never
-  `matrix`, and never the account itself.
+  `matrix`, and never the account itself. It is a rule of names alone: where no bridge is, `@slackbot` is somebody. So
+  a bot is left out of who is in a chat only by `is_own_bot`: the room is known to be bridged, and it is the very bot
+  that bridge calls its own. Whoever may not be invited is refused only where a room shows that bridge to be there.
 
 ## People
 
@@ -325,10 +341,18 @@ met. Its `handles`, one or a list, are read in Rust alone (`keeper-core/src/acco
 - `people_rooms {handles}` answers for each handle its kind, its address and its rooms, in the order given. **It asks no
   server.** Any room of more than 20 people is left out by its count, a direct chat too, before a member of it is read.
   A direct chat (`m.direct`) others are in and they are not is no longer theirs; `direct` says that nobody else is in it.
+- An account that signs out takes its rooms out of what the place read, and the session links are read again.
 - What this device cannot tell it counts and never calls "none": `unread`, the rooms it does not know all people of, or
-  whose bridge is not known; `unproven`, the rooms with somebody only called as the stand-in is. A sync names the first
-  five others of a room, so one of seven to twenty people is known in full once keeper has read its people, as it does
-  when something is sent in an encrypted one.
+  whose bridge is not known; `unproven`, the rooms with somebody only called as the stand-in is.
+- **What a server is asked, and why.** A sync names a few of a room's people only where the room has no name, for it to
+  be called after them; of a named room, as every channel of Slack or Discord is, it names nobody. So keeper reads who is
+  in small rooms by itself (`keeper-core/src/account/members.rs`, `GET /rooms/{room}/members` by the SDK's own call into
+  its own store): rooms of at most 20 people whose people this device does not hold, the one something happened in last
+  first, once the sync has settled and again when a room came or its people may have changed. One at a time, a second
+  apart, at most 300 a day for an account, a room at most once a minute, and not while the server cannot be reached; a
+  keeper that starts again goes on where it stopped. The server learns that keeper reads small rooms, which it sees of
+  any client, and nothing of whom the person looks up: no note, search or place has a part in which rooms are read, in
+  what order or when. Until a room was read, the note says that it is not known yet.
 - The answer is refused only while no account is up. One that is not up is not looked through; the page names it.
 - A note may lie, so its name never stands without the address (`src/lib/places/people.tsx`). An address is drawn letter
   by letter: any but a plain one by its number, so no two look alike, and the whole of a long one stands under the row
