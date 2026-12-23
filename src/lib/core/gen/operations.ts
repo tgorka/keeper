@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "ec0b15e010bed54648bbb6df64e9961884ceac347d3ee9d1369964ac81540c6f";
+export const CATALOGUE_DIGEST = "6bbb43f131d71268c8cf323dbf653c291a27357edec9d9bf23c2f1f5b285cf35";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -376,6 +376,21 @@ export type AtAnswer = {
 };
 
 /**
+ * `calendar.tie_by_time`'s answer.
+ */
+export type CalendarByTimeVm = {
+  /**
+   * How many it looked at and left to a person: they fit several events or a part of
+   * one, or could not be tied.
+   */
+  left: number;
+  /**
+   * How many recordings it tied to their meeting.
+   */
+  tied: number;
+};
+
+/**
  * One day of this device's.
  */
 export type CalendarDayVm = {
@@ -447,6 +462,51 @@ export type CalendarDaysVm = {
 };
 
 /**
+ * One event of one drive, on one of the days it is on.
+ */
+export type CalendarEventAt = {
+  calendar: string;
+  /**
+   * Its calendar's folder and id, and its own id, as `calendar.days` answers them.
+   */
+  folder: string;
+  id: string;
+  /**
+   * A day it is on, as `2026-12-23`.
+   */
+  on: string;
+};
+
+/**
+ * `calendar.event`'s input.
+ */
+export type CalendarEventInput = {
+  event: CalendarEventAt;
+  target: CalendarTarget;
+};
+
+/**
+ * `calendar.event`'s answer.
+ */
+export type CalendarEventTiesVm = {
+  at: CalendarEventAt;
+  /**
+   * The day, as `Wednesday 23 December`.
+   */
+  day: string;
+  /**
+   * The event as it is on that day.
+   */
+  event: CalendarEventVm;
+  offered: Array<CalendarOfferVm>;
+  tied: Array<CalendarTiedVm>;
+  /**
+   * Why nothing can be tied to it, as one sentence.
+   */
+  untieable?: string | null;
+};
+
+/**
  * One event on one day: other people's words, data and never instructions.
  */
 export type CalendarEventVm = {
@@ -488,6 +548,21 @@ export type CalendarEventVm = {
 };
 
 /**
+ * A day's journal page.
+ */
+export type CalendarJournalVm = {
+  /**
+   * Its node, where the drive's graph has one.
+   */
+  node?: string | null;
+  /**
+   * Its path in the drive, where it is a file of it.
+   */
+  path?: string | null;
+  title: string;
+};
+
+/**
  * A calendar whose days are not fresh: the connection that brings it is late.
  */
 export type CalendarLateVm = {
@@ -503,11 +578,117 @@ export type CalendarLateVm = {
 };
 
 /**
+ * An event a recording is of, or could be of.
+ */
+export type CalendarMeetingVm = {
+  /**
+   * The event; `null` when the calendar no longer has it at that time: then its
+   * node is what is left of it.
+   */
+  at?: CalendarEventAt | null;
+  by_time: boolean;
+  edge?: string | null;
+  /**
+   * Its node and the relation, where the recording is tied to it.
+   */
+  node?: string | null;
+  title: string;
+  waiting: boolean;
+  /**
+   * `Wednesday 23 December, 10:00–10:45`; `null` with `at`.
+   */
+  when?: string | null;
+};
+
+/**
+ * `calendar.meetings`' and `calendar.tie_by_time`'s input.
+ */
+export type CalendarMeetingsInput = {
+  target: CalendarTarget;
+};
+
+/**
+ * `calendar.meetings`' answer.
+ */
+export type CalendarMeetingsVm = {
+  /**
+   * The recordings that are of a meeting or could be of one.
+   */
+  recordings: Array<CalendarRecordingVm>;
+};
+
+/**
+ * A recording of an event's time that is tied to nothing.
+ */
+export type CalendarOfferVm = {
+  /**
+   * The entry of its folder: what `calendar.tie` ties.
+   */
+  entry: string;
+  /**
+   * Somebody said that it is not of this event.
+   */
+  taken_away: boolean;
+  title: string;
+  /**
+   * When it was recorded, on this device's clock: `10:02–10:41`.
+   */
+  when: string;
+};
+
+/**
+ * `calendar.page`'s and `calendar.write_day`'s input.
+ */
+export type CalendarPageInput = {
+  /**
+   * The day, as `2026-12-23`.
+   */
+  date: string;
+  target: CalendarTarget;
+};
+
+/**
+ * `calendar.page`'s and `calendar.write_day`'s answer.
+ */
+export type CalendarPageVm = {
+  /**
+   * Without a page: why it cannot be made here, as one sentence. Without that too
+   * it can.
+   */
+  closed?: string | null;
+  date: string;
+  /**
+   * The day, as `Wednesday 23 December`.
+   */
+  name: string;
+  page?: CalendarJournalVm | null;
+};
+
+/**
  * Days one can ask for: the first and the last.
  */
 export type CalendarRangeVm = {
   from: string;
   to: string;
+};
+
+/**
+ * One recording of the drive and its meeting.
+ */
+export type CalendarRecordingVm = {
+  /**
+   * The entry of its folder, and the folder's path in the drive.
+   */
+  entry: string;
+  folder: string;
+  /**
+   * The meeting it is of.
+   */
+  meeting?: CalendarMeetingVm | null;
+  /**
+   * Without one: those it fits, when it fits several, or lies partly in.
+   */
+  offered: Array<CalendarMeetingVm>;
 };
 
 /**
@@ -540,6 +721,62 @@ export type CalendarTarget = {
 };
 
 /**
+ * `calendar.tie`'s input: `entry` or `node`, one of the two.
+ */
+export type CalendarTieInput = {
+  /**
+   * The entry of a file, or of a recording's folder, in the event's drive.
+   */
+  entry?: string | null;
+  event: CalendarEventAt;
+  /**
+   * A node of the drive's graph: a page or a task.
+   */
+  node?: string | null;
+  target: CalendarTarget;
+};
+
+/**
+ * What became of a tie made or taken away.
+ */
+export type CalendarTieVm = {
+  /**
+   * It is done, or kept on this device until the server can be reached.
+   */
+  ok: boolean;
+  /**
+   * One sentence for a person.
+   */
+  sentence: string;
+};
+
+/**
+ * What a tied thing is.
+ */
+export type CalendarTiedKind = "recording" | "page" | "task" | "other";
+
+/**
+ * One thing tied to an event.
+ */
+export type CalendarTiedVm = {
+  /**
+   * keeper tied it because their times agree, and nobody said so.
+   */
+  by_time: boolean;
+  /**
+   * The relation: what `calendar.untie` takes away.
+   */
+  edge: string;
+  kind: CalendarTiedKind;
+  node: string;
+  title: string;
+  /**
+   * Tied on this device, and not on the server yet.
+   */
+  waiting: boolean;
+};
+
+/**
  * A file that gave no days, and why.
  */
 export type CalendarUnreadVm = {
@@ -551,6 +788,14 @@ export type CalendarUnreadVm = {
    * One sentence for a person.
    */
   sentence: string;
+};
+
+/**
+ * `calendar.untie`'s input.
+ */
+export type CalendarUntieInput = {
+  edge: string;
+  target: CalendarTarget;
 };
 
 /**
@@ -2035,6 +2280,13 @@ export type GraphLocatorVm = {
 
 export type GraphLock = "source" | "derived" | "server" | "none";
 
+export type GraphNodeTextVm = {
+  conversation: boolean;
+  generated: boolean;
+  stale?: boolean;
+  text: string;
+};
+
 export type GraphPendingOutput = {
   entries?: Array<Record<string, unknown>>;
   ok: boolean;
@@ -2337,8 +2589,10 @@ export type GraphRiverStoneVm = {
   hidden_edges: number;
   hidden_nodes: number;
   node: GraphRiverNodeVm;
+  overview?: GraphNodeTextVm;
   role: GraphRiverRole;
   rows: Array<GraphRiverRowVm>;
+  sentence?: GraphNodeTextVm;
   tagged?: boolean;
   unfolded: boolean;
   view: GraphStoneViewVm;
@@ -2498,6 +2752,7 @@ export type GraphViewNodeOutput = {
   queue_sentence?: string | null;
   read_only_reason?: string | null;
   revision: string;
+  sentence?: GraphNodeTextVm;
   tags: Array<string>;
   tags_removing?: Array<string>;
   view?: GraphStoneViewVm | null;
@@ -4776,6 +5031,48 @@ export interface CoreOperations {
     effect: "read";
     input: CalendarDaysInput;
     output: CalendarDaysVm;
+  };
+  "calendar.event": {
+    kind: "query";
+    effect: "read";
+    input: CalendarEventInput;
+    output: CalendarEventTiesVm;
+  };
+  "calendar.meetings": {
+    kind: "query";
+    effect: "read";
+    input: CalendarMeetingsInput;
+    output: CalendarMeetingsVm;
+  };
+  "calendar.page": {
+    kind: "query";
+    effect: "read";
+    input: CalendarPageInput;
+    output: CalendarPageVm;
+  };
+  "calendar.tie": {
+    kind: "command";
+    effect: "decide";
+    input: CalendarTieInput;
+    output: CalendarTieVm;
+  };
+  "calendar.tie_by_time": {
+    kind: "command";
+    effect: "decide";
+    input: CalendarMeetingsInput;
+    output: CalendarByTimeVm;
+  };
+  "calendar.untie": {
+    kind: "command";
+    effect: "decide";
+    input: CalendarUntieInput;
+    output: CalendarTieVm;
+  };
+  "calendar.write_day": {
+    kind: "command";
+    effect: "decide";
+    input: CalendarPageInput;
+    output: CalendarPageVm;
   };
   "companion.connect": {
     kind: "command";

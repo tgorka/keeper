@@ -869,6 +869,27 @@ async fn unknown_is_unknown_for_find_and_watch() {
 
 // ── E01-REQ-14 ─────────────────────────────────────────────────────────
 
+/// D-72: while an edit of a description waits the inspector shows the accepted
+/// text, and that text's mark with it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_description_keeps_its_mark_while_an_edit_of_it_waits() {
+    let w = world();
+    let viewed = || async {
+        let input = json!({"target": target(), "node": id(PILOT)});
+        let node = w.d.call("graph.view_node", input).await.expect("a node");
+        (node["description"].clone(), node["sentence"].clone())
+    };
+    let (description, sentence) = viewed().await;
+    assert_eq!(description, "Near the HARBOR mouth");
+    let mark = json!({"text": "Near the HARBOR mouth", "stale": false,
+                      "generated": false, "conversation": false});
+    assert_eq!(sentence, mark);
+    let edit = json!({"kind": "set_description", "node_id": id(PILOT),
+                      "description": "My own words."});
+    assert!(w.edit(edit).await.kept);
+    assert_eq!(viewed().await, (description, mark));
+}
+
 /// E01-REQ-14: a person's edit is planned and kept in the queue (the
 /// replica unchanged, `graph.pending` listing it); a plan refused answers
 /// `ok: false` with its sentence.
@@ -1188,13 +1209,18 @@ async fn the_drives_path_locks_a_files_collection() {
 
 // ── E01-REQ-15, E01-REQ-20 ─────────────────────────────────────────────
 
+/// What a server does with a command, and what it answers a question with.
+pub(crate) type Serve = Box<dyn Fn(&SyncularReplica, &Value) + Send + Sync>;
+pub(crate) type Answers = Box<dyn Fn(&str, &Value) -> Vec<Map<String, Value>> + Send + Sync>;
+
 /// The replica a wire test runs over: the real one, with a link said to be
 /// `link`, and every server call recorded instead of made.
 pub(crate) struct Recording {
     inner: Arc<SyncularReplica>,
     pub(crate) link: Mutex<LinkState>,
-    /// What a server does with a command, for a test whose edits are answered.
-    pub(crate) serve: Option<fn(&SyncularReplica, &Value)>,
+    /// For a test whose edits and questions are answered.
+    pub(crate) serve: Option<Serve>,
+    pub(crate) answers: Option<Answers>,
     /// A server with a graph of its own, for a test of who is behind whom.
     pub(crate) hq: Option<Arc<crate::written::tests::Hq>>,
     /// The directories granted beside the replica's own.
@@ -1211,6 +1237,7 @@ impl Recording {
             inner,
             link: Mutex::new(link),
             serve: None,
+            answers: None,
             hq: None,
             directories: Vec::new(),
             graphs: Vec::new(),
@@ -1328,9 +1355,10 @@ impl Replica for Recording {
         params: Value,
     ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
         self.queries.fetch_add(1, Ordering::SeqCst);
-        match &self.hq {
-            Some(hq) => hq.query(operation, &params),
-            None => Ok(Vec::new()),
+        match (&self.hq, &self.answers) {
+            (Some(hq), _) => hq.query(operation, &params),
+            (None, Some(answers)) => Ok(answers(operation, &params)),
+            (None, None) => Ok(Vec::new()),
         }
     }
     fn remote_command(
@@ -1339,7 +1367,7 @@ impl Replica for Recording {
         request_id: &str,
         params: Value,
     ) -> Result<CommandResult, ReplicaError> {
-        if let Some(serve) = self.serve {
+        if let Some(serve) = &self.serve {
             serve(&self.inner, &params);
         }
         self.commands

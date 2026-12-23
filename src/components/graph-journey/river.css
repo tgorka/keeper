@@ -664,6 +664,43 @@
   white-space: nowrap;
 }
 
+/* A text of the graph (`said.tsx`): a stone's sentence, cut with an ellipsis on its last line. */
+.journey-said {
+  margin: 0.2em 0 0;
+  overflow-wrap: anywhere;
+  /* No word alone on its last line. */
+  text-wrap: pretty;
+  white-space: pre-line;
+}
+
+.journey-said[data-cut] {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  white-space: normal;
+}
+
+.journey-said-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3em;
+  margin-right: 0.4em;
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  white-space: nowrap;
+}
+
+.journey-said-mark svg {
+  width: 1em;
+  height: 1em;
+  flex-shrink: 0;
+}
+
+.journey-said .journey-drive-mark {
+  margin-right: 0.35em;
+  vertical-align: middle;
+}
+
 /* ── Edges ───────────────────────────────────────────────────────────────────────────────── */
 
 .journey-edge-layer {
@@ -1573,7 +1610,9 @@
   .journey-plane .journey-calico,
   .journey-plane .journey-kind,
   .journey-plane .journey-chip,
-  .journey-plane [data-place="right"] :is(.journey-counts, .journey-names, .journey-rows) {
+  .journey-plane
+    [data-place="right"]
+    :is(.journey-counts, .journey-names, .journey-rows, .journey-said) {
     display: none;
   }
   .journey-plane .journey-label {
@@ -1718,6 +1757,20 @@
     color-mix(in srgb, var(--river-edge-contains) 20%, transparent) 86%,
     transparent
   );
+}
+
+/* Under an opened stone's name: its overview or its sentence, with room at its end for what unfolds it. */
+.journey-overview {
+  position: relative;
+  flex-shrink: 0;
+  padding: 2px 30px 5px var(--face-side);
+  font-size: clamp(12px, 2.5cqw, 14.5px);
+  line-height: 1.38;
+}
+
+.journey-overview .journey-said {
+  margin: 0;
+  pointer-events: auto;
 }
 
 .journey-face-location {

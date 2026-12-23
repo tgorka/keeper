@@ -21,12 +21,16 @@ import {
 import {
   RECORDINGS_COPIED_LABEL,
   RECORDINGS_COPY_ID_LABEL,
+  RECORDINGS_MEETING_LABEL,
+  RECORDINGS_NOT_TRANSCRIBED,
   RECORDINGS_ON_SERVER_LABEL,
   RECORDINGS_PLAY_LABEL,
   RECORDINGS_REVEAL_LABEL,
   RECORDINGS_ROW_DURABILITY_TESTID,
   RECORDINGS_SHOW_TRANSCRIPT_LABEL,
   RECORDINGS_TRANSCRIBE_LABEL,
+  RECORDINGS_TRY_AGAIN_LABEL,
+  type RecordingMeeting,
   RecordingRow,
 } from "@/components/recordings/recording-row";
 import {
@@ -58,6 +62,7 @@ function hit(p: Partial<RecordingHitVm> & Pick<RecordingHitVm, "sessionId">): Re
     transcript: p.transcript === undefined ? null : p.transcript,
     transcribable: p.transcribable ?? true,
     outside: p.outside,
+    transcriptionFailed: p.transcriptionFailed,
   };
 }
 
@@ -87,6 +92,7 @@ function renderRow(
     onTranscribe?: () => void;
     onShowTranscript?: (path: string) => void;
     onRemove?: (hit: RecordingHitVm) => void;
+    meeting?: RecordingMeeting;
   } = {},
 ) {
   // The job strip under the row reads the store, as it does in the pane.
@@ -98,6 +104,7 @@ function renderRow(
     <ul>
       <RecordingRow
         hit={vm}
+        meeting={overrides.meeting}
         canReveal={overrides.canReveal ?? true}
         onReveal={overrides.onReveal ?? vi.fn()}
         onPlay={overrides.onPlay ?? vi.fn()}
@@ -126,6 +133,18 @@ describe("RecordingRow", () => {
     expect(screen.getByText(`${dateLabel} · standup-2026-07-19`)).toBeInTheDocument();
     // And the date is not then repeated on the meta line beneath it.
     expect(screen.getByText(`1:00 · 412 MB`)).toBeInTheDocument();
+  });
+
+  it("names the meeting it is of, and the name leads back to it (D-69)", () => {
+    const meeting = { title: "Planning", open: vi.fn() };
+    const { unmount } = renderRow(hit({ sessionId: "s1", title: "Standup" }), { meeting });
+    const name = screen.getByRole("button", { name: `${RECORDINGS_MEETING_LABEL}: Planning` });
+    expect(name).toHaveTextContent("Planning");
+    fireEvent.click(name);
+    expect(meeting.open).toHaveBeenCalledOnce();
+    unmount();
+    renderRow(hit({ sessionId: "s1", title: "Standup" }));
+    expect(screen.queryByRole("button", { name: new RegExp(RECORDINGS_MEETING_LABEL) })).toBeNull();
   });
 
   it("keeps a titled session's date on the meta line beside its duration and size", () => {
@@ -373,6 +392,40 @@ describe("RecordingRow", () => {
         }),
       );
       expect(onTranscribe).toHaveBeenCalledWith(vm, true);
+    });
+
+    // E13-REQ-04: an engine that failed twice.
+    describe("a recording keeper gave up on by itself", () => {
+      const why = "audio.mp3 could not be decoded.";
+      const failed = hit({ sessionId: "s1", title: "Standup", transcriptionFailed: why });
+      const again = `${RECORDINGS_TRY_AGAIN_LABEL}: Standup`;
+
+      it("says so and why, with one way to try again", () => {
+        const onTranscribe = vi.fn();
+        renderRow(failed, { onTranscribe });
+        expect(screen.getByRole("status")).toHaveTextContent(
+          `${RECORDINGS_NOT_TRANSCRIBED} ${why}`,
+        );
+        expect(
+          screen.queryByRole("button", { name: `${RECORDINGS_TRANSCRIBE_LABEL}: Standup` }),
+        ).not.toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: again }));
+        expect(onTranscribe).toHaveBeenCalledExactlyOnceWith(failed, false);
+      });
+
+      it("gives way to the job a person started, and to a transcript", () => {
+        const { unmount } = renderRow(failed, { job: job({}) });
+        expect(screen.queryByRole("button", { name: again })).not.toBeInTheDocument();
+        unmount();
+        renderRow({ ...failed, transcript: "/t/transcript.json" });
+        expect(screen.queryByText(why, { exact: false })).not.toBeInTheDocument();
+      });
+
+      it("offers nothing where this device cannot transcribe", () => {
+        renderRow(failed, { canTranscribe: false });
+        expect(screen.queryByText(why, { exact: false })).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: again })).not.toBeInTheDocument();
+      });
     });
 
     it("keeps a failure's sentence and Try again under the row, and no second Transcribe", () => {

@@ -10,8 +10,8 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 
 | Place | Lives on | On its flag | On its stone |
 | --- | --- | --- | --- |
-| Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose one of the stone's drives, start, pause, finish; a drive that can take none is listed with the reason; the recordings of every drive, also those whose files are only on the server; its settings, each with whose value it is |
-| Calendar | the drives' module `calendar` | how many events are today | the days of every drive's calendars: a day, a week or a month, and the way from them; an event opens its page. Only where a drive has the module ([calendar.md](calendar.md)) |
+| Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose one of the stone's drives, start, pause, finish; a drive that can take none is listed with the reason; the recordings of every drive, also those whose files are only on the server, each with its meeting under it ([calendar.md](calendar.md)); its settings, each with whose value it is |
+| Calendar | the drives' module `calendar` | how many events are today | the days of every drive's calendars: a day, a week or a month, and the way from them; a day opens with its journal, an event with what is tied to it. Only where a drive has the module ([calendar.md](calendar.md)) |
 | Inbox | the drives' module `inbox`, whatever each calls it | how many wait, or are to be reviewed | what is new, in progress and to review in every drive, newest first, each with its drive and the place it is meant for; `Work on it` moves one to progress. Only where a drive has an `inbox` |
 | Messages | a stone of its own | unread, or who needs an answer | chats and agent conversations; each opens where it is read |
 | Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
@@ -29,6 +29,10 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   nothing in a folder has a priority, a drive's things stand in that drive's own order, until you choose a sort.
 - **One module is one stone.** Folders that say they are the same module (`keeper:module`) stand as one, whatever each
   drive calls them; so do folders of one name. The stone has the first drive's title and the lowest number.
+- **The map says more as you come closer.** A stone says in a sentence what it is. An opened stone says what is in it, a
+  few lines under its name; the arrow at their end shows all of it, of each drive the stone is in. A file shows itself in
+  the viewer. A small spark before a text says that a model wrote it, and `Out of date` that what it was made from has
+  changed since; point at the spark for more. What nobody described says nothing.
 - **A topic lists what carries its tag.** A folder with `keeper:tag` stands for that tag: beside what it contains, its
   stone lists every folder and file of its drive tagged so, or with a tag below it, once each. `product` lists what is
   tagged `product/benchmarks`, never what is tagged `products`, nor the folder the topic lies in. Nothing moves: a page
@@ -74,8 +78,9 @@ keeper's main window. The web page has no flags; Back, Forward and relationships
 
 **Settings** on the Recordings stone are those of recordings: how long and how large a part is, the computer's sound in a
 recording of the screen, the transcript, and each drive's folder, which is chosen in Files. A change shows at once, here and in
-Settings, and counts from the next recording. Beside each stands whose value it is: `this device`, `keeper's own`, or the settings file
-that decides it; such a setting is off here, for a change would not count. What nothing on this device follows is not shown.
+Settings, and counts from the next recording. Beside each stands whose value it is: `all your devices` while
+you are signed in to an account, which carries these settings to every device of yours, else `this device`; `keeper's own`; or the
+settings file that decides it, and such a setting is off here, for a change would not count. A drive's folder is this device's alone. What nothing on this device follows is not shown.
 
 A recording can be paused on Linux. On a Mac it cannot be yet.
 

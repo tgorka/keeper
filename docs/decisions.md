@@ -3265,6 +3265,8 @@ rules are in `syncular/README.md` (*What a page says*) and `syncular/okf-format.
 - **Kept beside the format:** a bare text among the `sources` is read as its entry's `resource`. And `user:` stays a
   person in a drive before 0.3 and where the version is not known, as in what a model is told; from 0.3 on only
   `human:` is one.
+
+- **Not here:** transcribing it on arrival (E13 S2, D-73).
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
 
 ## D-68 — Source code is found by its words, in a table of its own and up to 1 GB a computer
@@ -3306,6 +3308,51 @@ drive: some 77 of them, 640 MB together.
 - **Status / owner:** decided and built 2026-12-23; the owner decided words without vectors and the 1 GB, story 11.6 the
   rest.
 
+## D-69 — An event has a node once something is tied to it, and a tie is one change every device makes alike
+
+AD-13 of graph-modules, 2026-12-23: a day leads to its journal page and an event to what came of it, and events are no
+nodes of the graph. E10 S3 fixes what a tie is and who makes one: [calendar.md](calendar.md).
+
+- **One operation of the graph for it.** `keeper-graph` plans a tie as it plans an edit (`ui::ties`): the event's node when it
+  has none, the recording's when it has none, and the relation, in one change over what waits. `calendar.tie` is the way to it;
+  nothing was added to `graph.edit`, and no name to the profile: the relation is `okf:links_to`, the start stands where the
+  map reads a node's date (`okf:extra.date`), and a relation the rule by time made says so in `okf:predicate`.
+- **Ids are derived, and a conflict is planned again.** The server refuses a node that is there, so the slower of two devices
+  gets a conflict. For an ordinary edit its person makes it again; a tie holds nothing to decide again, so what is left of it
+  is planned over what the server has then and sent under a new id, before the conflict is let go of. A change that also edits
+  something that was changed elsewhere stays a conflict.
+- **The relation says that a tie was taken away.** An archived relation of the rule is in the graph of every device, so the
+  rule finds it, also on a device that was never asked or that forgot. A person's tie is another relation between the same
+  two, so they may tie them again; where there is one, or was, the rule makes none. What a device remembers of its
+  recordings (`<replica>.recordings.json`: when each was made, and that the rule was asked) only spares it to ask again.
+- **The rule is a pure function** of one drive's recordings and events (`keeper_calendar::ties::fit`), and asking it is an
+  operation of its own, `calendar.tie_by_time`. The app's window asks as it opens and every five minutes. No feed of the map
+  does, since E03-REQ-07 lets what is drawn, read or refreshed write no graph event, nor does the window ask because the
+  recordings were read anew, which the map may have asked for. The feeds read `calendar.meetings`, which offers what is not
+  tied yet, and read it again when something was. The rule waits while an agenda could not be read: the one event it knows
+  of may not be the only one. The manifest, or another program's `recording.json` (D-66), is read for the times, which the
+  rows do not say (D-61): one small file for each recording, once.
+- **What D-66 says of a recording holds for its ties.** Its document is read by the same rule, and which of two folders
+  counts is asked of the drive's list and not decided again. A time nobody vouches for is offered. The two folders share
+  what was said of them, so a tie by time moves to the folder that counts, and is never made again where it was taken away.
+- **What is left of a tie goes the way of every edit** (D-64). It is kept in the same queue and looked at like the rest before
+  it is sent, in the same pass, because it may hold a marked note that was begun with it. An event's node that a waiting edit
+  would make goes with its last tie, so an edit taken back leaves none (D-71). The page of a day is written from a template,
+  so it takes no mark.
+- **Only a person changes something.** What ties, takes away and writes has the effect `decide`, so no program reaches it;
+  `calendar.event`, `calendar.meetings` and `calendar.page` are reads.
+- **An event stands on the calendar's own stone**, in the place of its days, and a day with its journal among its rows. Both are
+  data in `src/lib/places` (D-57, D-62), so there is no `src/components/calendar`. For the way from a recording a row may lead
+  to a feature's own stone and say first what it should show.
+- **The journal's page is found by what it says, not by where it lies**, and written where *Today's journal* writes, so that
+  both lead to one page. It is written through the drive's files, not into a vault's folder, so a drive that is only on the
+  server has a journal too; offline it is not written. Of two devices the first one's page is the page: the other's is never
+  put over it, and is removed again when the server kept it beside it, since it says no more than the template.
+- **Refused:** a tie for each time an event is opened; an id minted for each device and nodes merged later; the rule asked
+  by whatever lists the recordings, which would make showing them a change of the graph; the rule asked by the server, which
+  reads no agenda; matching events by their title; offering what lies in another drive of the domain.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
 ## D-70 — A module's settings are rows of data on its stone, each with whose value it is
 
 graph-modules E03 S4: the settings of recordings stand on the Recordings stone, and the next module's on its own.
@@ -3320,7 +3367,9 @@ graph-modules E03 S4: the settings of recordings stand on the Recordings stone, 
   one value, and what keeper refuses leaves the old one, with the reason on its row.
 - **Whose value it is, is said in words.** A key among the overrides of `config_layers` is its file's, in the file's own
   sentence, and its control is off: a change would be kept and not count. Settings only marks such a control, because there a
-  value may be set for the day the file lets go. Any other value is `this device` or `keeper's own`.
+  value may be set for the day the file lets go. Any other value is `keeper's own`, or the person's: `all your devices` while they
+  are signed in to an account, which carries these four settings to every device (the owner's word, 2026-12-23), else `this
+  device`. A drive's folder is this device's alone.
 - **A switch takes one change at a time, and the numbers are written one after the other**, since their store writes them
   together. A refusal that comes once the settings are closed is said as a notice.
 - **"Set here" means another value than keeper starts with.** The window is not told whether a key is stored, so one set by
@@ -3370,3 +3419,72 @@ in the domain's own queue like every edit, so both work offline.
   call; dropping every tag a page has below the topic it leaves, which one edit could not bring back; and the topics' tags in
   every answer of `graph.river`, for a menu few people open.
 - **Status / owner:** decided and built 2026-12-23; the owner decided the topics, story 8.3 the rest.
+
+## D-72 — A stone says what it is, and an opened one what is in it
+
+The map shows level 0 and level 1 of the graph (graph-modules, story 2.4 of `epic-graph-levels`); a file's own content,
+level 2, is what the viewer always showed.
+
+- **The frame says it.** `graph.river` gives every stone its `sentence` (level 0) and the current stone its `overview`
+  (level 1), read as `graph.level` reads them. So a text is there with its stone and never comes after it. A level
+  nobody wrote is absent: the map leaves no place for it, and does not say that it is missing.
+- **On a stone** the sentence stands where the names or the count of what it holds stood. A stone set to list records
+  keeps its row, and the parent its count. It has two lines, or one where the rock is low, and ends in an ellipsis; the
+  whole is there on hover and for a screen reader. A result of the search, a place and a folder that a stone's filter
+  finds beyond its bank show what they showed.
+- **On the opened stone** the overview stands under the name, three lines of it, fewer on a low map, and unfolds in place
+  when something is cut. A stone without an overview goes on saying its sentence there: it says what the stone is, and
+  is no overview. A module has none, whatever is stored on it: the sentences on its bank are its overview (AD-4). While
+  the stone is filtered, its results have that room.
+- **What a model wrote is marked** before the text, where no cut takes the mark away, and one that is out of date says so
+  in words. The mark tells in full whether it still fits and whether it was made from a conversation. The Inspector marks
+  the description the same way. `generated::read_node` alone decides, as everywhere.
+- **A map that is open learns that a text went out of date.** That takes a commit of a file alone, which touches no graph
+  row; `graph.watch` names the nodes whose texts were made from that file. No other file is a tick.
+- **In several drives** a stone says the sentence of the first drive that has one, as its title is the first drive's. The
+  opened stone unfolds to every drive's overview, each under its drive's name. `All drives` is no node and says nothing.
+  The stone of a drive whose root only holds the drive's own folder says that folder's sentence.
+- **Written as it is.** An overview is plain text on the map: no Markdown is drawn, and no link in it is one.
+- **Refused:** asking `graph.level` for each stone, which would bring the texts after the stones; a line that says a text
+  is missing; and a second line on the rows of an opened stone, whose files say more by their names and dates.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner asked for a minimal
+  interface, story 2.4 decided the rest.
+
+## D-73 — What another program recorded is transcribed by itself, on one Mac of the person's
+
+graph-modules E13 S2: a recording from elsewhere (D-66) is transcribed once it is in the drive, on the owner's own
+Mac with the engine it has (D-29). The rule is `keeper_core::transcription::arrivals`; the shell reads, fetches and
+starts the job. What a person sees of it is in [transcription.md](transcription.md), *Recordings that arrive*.
+
+- **Which Mac is a word in each device's own record of the drive's roles**, `roles:drive:files:<server>/<domain>/<drive>`
+  in the person's settings: `{"transcribes", "at_ms"}`. Only the device writes its own, all of the person's devices read
+  all of them, and the newest counts. A *no* is written too, not a record removed: else turning one Mac off would
+  hand the drive back to the one that had it before. A word is always newer than those before it, whichever clock is
+  ahead. The server needs no change.
+- **Only the drives of the person's own domain.** No record exists that two people's devices both read and each may
+  write, so two people could both turn it on for a drive they share, and each transcript would be a conflict of the
+  other. Refused: letting them, and trusting the transcript's own arrival to stop the second.
+- **The sync that brings a device's other roles into line leaves this word.** It removes what is not gathered from
+  the device, and this is not.
+- **What is due is asked of the drive's rows and not of the index:** the rows know of a transcript made on another
+  device and of audio that is still on the server.
+- **A recording with a transcript is never due again,** also in a new revision: what a person may have corrected is
+  not written over unasked. A source that raises a revision before there is a transcript has the newest heard; one that
+  writes another audio while it is heard has that try thrown away.
+- **Two failures, and a person.** What keeper did not outlive is a failure, what gave way is none, and neither is a
+  server that is away. It is counted on this Mac in a file beside its other data: no setting, and nobody else's.
+- **Who removes the transcript of a recording its source took back:** the Mac that wrote it, which kept what it wrote
+  (`sha256` of each file). It goes when the rows and the disk show nothing else in the folder and both files have those
+  very bytes. The source cannot tell keeper's text from a person's correction of it, and another device cannot either.
+  Refused: a mark in the transcript that says who wrote it, which would outlive the correction.
+- **Its speakers are named from its own domain's voices only** (INV-1), and a person who names one in the transcript
+  teaches only those. For keeper's own recordings and for a file a person picks, the first drive that keeps voices still
+  serves where their own has none, as before.
+- **Before it writes, a job asks once more who transcribes for the drive.** Another Mac chosen meanwhile has begun the
+  same recording by then, and one transcript would be the conflict of the other.
+- **Any job a person starts goes first,** and a recording a person removes is let go of. A step of the engine cannot be
+  cut short, so this happens at the end of one.
+- **It can be transcribed by hand now** wherever a session can: Recordings, Files, a note's block. Heard by hand or by
+  itself, it is one file, its tracks mixed, and dated by `recorded_at`.
+- **Not here:** the phone, Linux and Windows, which have no engine, and Ogg Opus, which the engine cannot read.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.

@@ -22,12 +22,14 @@ import {
   LABEL_MAX_WIDTH,
   LANDSCAPES,
   landscapeFor,
+  overviewLines,
   pagerCopy,
   pageSizeFor,
   pathTo,
   type Rect,
   rowOf,
   type Slot,
+  sentenceLines,
   shortDate,
   stoneDepth,
   stoneOfRow,
@@ -155,6 +157,28 @@ describe("copy and geometry", () => {
       { x: 280, y: 10 },
       { x: 110, y: 50 },
     ]);
+  });
+});
+
+describe("the lines a stone has for its sentence (D-72)", () => {
+  const box = (width: number, height: number): Rect => ({ left: 0, top: 0, width, height });
+
+  it("are two where the rock is high enough, one where it is low", () => {
+    // The bank of a map of 1280, 1000 and 1920 pixels, the last a low one.
+    expect(sentenceLines(box(218, 105), 17, 0)).toBe(2);
+    expect(sentenceLines(box(184, 88), 17, 0)).toBe(2);
+    expect(sentenceLines(box(300, 77), 17, 0)).toBe(1);
+  });
+
+  it("are fewer for an overview as the opened stone is lower, and none on the lowest", () => {
+    expect([540, 360, 359, 299, 249].map(overviewLines)).toEqual([3, 3, 2, 1, 0]);
+  });
+
+  it("are fewer beside a row, and none where only the name has room", () => {
+    expect(sentenceLines(box(184, 88), 17, 1)).toBe(1);
+    expect(sentenceLines(box(300, 77), 17, 1)).toBe(0);
+    expect(sentenceLines(box(180, 146), 17, 2)).toBe(2);
+    expect(sentenceLines(box(180, 56), 17, 2)).toBe(0);
   });
 });
 

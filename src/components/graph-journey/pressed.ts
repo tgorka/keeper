@@ -1,8 +1,9 @@
 /**
  * What only a press opens is loaded by that press (RJ/AD-13; `check:journey-chunks`): a feature's
  * stone, the inspector, the dialog that creates, renames and deletes, the note about a relationship,
- * a menu, the stone a search is answered on, what groups a topic's list, and what makes a topic. Nobody
- * who only walks the river waits for them, and nothing loads them ahead of the press.
+ * a menu, the stone a search is answered on, what groups a topic's list, what makes a topic, and what
+ * unfolds an overview. Nobody who only walks the river waits for them, and nothing loads them ahead of
+ * the press.
  *
  * Not `React.lazy`: what opens such a part has the rest of the view to answer to. The view renders
  * again when the part has come, so its effects can place the focus in it and the map can see how much
@@ -84,6 +85,11 @@ export const TOPIC_ENTRIES = pressedPart("the topics", () =>
 );
 export const TOPIC_DIALOG = pressedPart("this dialog", () =>
   import("./topic-dialog").then((module) => module.TopicDialog),
+);
+
+/** An opened stone's overview, with what unfolds it: the first stone that has one loads it. */
+export const STONE_OVERVIEW = pressedPart("the whole overview", () =>
+  import("./stone-overview").then((module) => module.StoneOverview),
 );
 
 const logPart = logFailure("journey.pressedPart");

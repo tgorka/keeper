@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 
 use keeper_graph_api::{
     node_link, EntryText, EntryTexts, GraphLevelMemberVm, GraphLevelNodeVm, GraphLevelState,
-    GraphLevelVm, Level, LEVEL_LIMITS,
+    GraphLevelVm, GraphNodeTextVm, Level, LEVEL_LIMITS,
 };
 use keeper_ports::Source;
 use keeper_runtime_api::OpError;
@@ -86,6 +86,8 @@ struct Said {
     state: GraphLevelState,
     text: Option<String>,
     generated: bool,
+    /// Generated, and from what people said.
+    conversation: bool,
     note: Option<String>,
 }
 
@@ -95,6 +97,7 @@ impl Said {
             state: GraphLevelState::Current,
             text: Some(text),
             generated: false,
+            conversation: false,
             note: None,
         }
     }
@@ -105,6 +108,7 @@ impl Said {
             state,
             text: None,
             generated: false,
+            conversation: false,
             note: Some(note.to_owned()),
         }
     }
@@ -127,8 +131,25 @@ impl Said {
             state,
             text: Some(text),
             generated,
+            conversation: generated && reading.conversation,
             note: note.map(str::to_owned),
         }
+    }
+
+    /// The text as the map shows it, when there is one.
+    fn shown(self) -> Option<GraphNodeTextVm> {
+        let stale = match self.state {
+            GraphLevelState::Current => Some(false),
+            GraphLevelState::Stale => Some(true),
+            _ => None,
+        };
+        let (generated, conversation) = (self.generated, self.conversation);
+        self.text.map(|text| GraphNodeTextVm {
+            text,
+            generated,
+            stale,
+            conversation,
+        })
     }
 
     fn unreadable(why: &str) -> Self {
@@ -272,6 +293,53 @@ pub fn level(
         members,
         count,
         next,
+    })
+}
+
+/// What the map writes on stones.
+#[derive(Default)]
+pub(crate) struct OnStones {
+    /// Level 0 of each node that has one, by its id.
+    pub(crate) sentences: HashMap<String, GraphNodeTextVm>,
+    /// Level 1 of the stone somebody opened, when it has one of its own.
+    pub(crate) overview: Option<GraphNodeTextVm>,
+}
+
+/// The texts on the stones `ids`, `opened` the one of them somebody opened. One
+/// statement reads the nodes; more are asked only of those that have a text.
+pub(crate) fn on_stones(
+    reader: &Reader<'_>,
+    ids: &[String],
+    opened: Option<&str>,
+) -> Result<OnStones, RiverError> {
+    let levels = Levels {
+        reader: Reader {
+            graph: reader.graph,
+            domain: reader.domain,
+        },
+        server: "",
+        // A collection's texts are rows: no file is opened for them.
+        texts: None,
+    };
+    // Archived and merged ones too: the Inspector shows those.
+    let images: Vec<Row> = levels.nodes(ids, "")?.into_values().collect();
+    let readings = levels.readings(&images)?;
+    let said = images.iter().zip(&readings).filter_map(|(node, reading)| {
+        let text = sentence(node, reading).shown()?;
+        Some((text_of(node, "id"), text))
+    });
+    let sentences = said.collect();
+    let overview = match images
+        .iter()
+        .find(|node| Some(text_of(node, "id").as_str()) == opened)
+        .filter(|node| collection(node) && summary_ref(node).is_some())
+    {
+        Some(node) => levels.overview(node)?.shown(),
+        None => None,
+    };
+    Ok(OnStones {
+        sentences,
+        overview,
     })
 }
 
@@ -445,11 +513,16 @@ impl Levels<'_> {
 
     /// The images of those of `ids` that are active nodes, by id.
     fn images(&self, ids: &[String]) -> Result<HashMap<String, Row>, ReadError> {
+        self.nodes(ids, &format!("AND {ACTIVE}"))
+    }
+
+    /// The images of those of `ids` that are nodes `n` of which `only` holds.
+    fn nodes(&self, ids: &[String], only: &str) -> Result<HashMap<String, Row>, ReadError> {
         let sql = format!(
             "SELECT n.id AS id, n.kind AS kind, n.title AS title, \
                n.description AS description, n.description_source_id AS description_source_id, \
                n.properties AS properties FROM kg_nodes n \
-             WHERE n.graph = ?1 AND {ACTIVE} AND n.id IN (SELECT value FROM json_each(?2))"
+             WHERE n.graph = ?1 {only} AND n.id IN (SELECT value FROM json_each(?2))"
         );
         let rows = self.rows(&sql, ids)?.into_iter();
         Ok(rows

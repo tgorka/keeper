@@ -14,6 +14,7 @@ import type { AgentCommandResultVm } from "./gen/AgentCommandResultVm";
 import type { AgentSettingsChange } from "./gen/AgentSettingsChange";
 import type { AgentSettingsChangedVm } from "./gen/AgentSettingsChangedVm";
 import type { AgentSettingsPick } from "./gen/AgentSettingsPick";
+import type { ArrivalsVm } from "./gen/ArrivalsVm";
 import type { AutoUpdateRestartVm } from "./gen/AutoUpdateRestartVm";
 import type { AutoUpdateVm } from "./gen/AutoUpdateVm";
 import type { ChatNotifyMode } from "./gen/ChatNotifyMode";
@@ -102,6 +103,7 @@ import type { UploadProgressVm } from "./gen/UploadProgressVm";
 import type { UploadRunVm } from "./gen/UploadRunVm";
 
 export type {
+  ArrivalsVm,
   CorrectionResultVm,
   DictionaryTermVm,
   LineEditVm,
@@ -148,6 +150,13 @@ export function transcriptionStart(
 }
 export function transcriptionCancel(jobId: string): Promise<void> {
   return invoke("transcription_cancel", { jobId });
+}
+/** The person's own drives, and which of their devices transcribes what arrives in each (D-73). */
+export function transcriptionArrivals(): Promise<ArrivalsVm> {
+  return invoke("transcription_arrivals");
+}
+export function transcriptionArrivalsSet(profileId: string, here: boolean): Promise<ArrivalsVm> {
+  return invoke("transcription_arrivals_set", { profileId, here });
 }
 export function transcriptRead(path: string): Promise<TranscriptVm> {
   return invoke("transcript_read", { path });

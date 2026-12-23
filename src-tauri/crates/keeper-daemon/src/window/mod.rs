@@ -20,6 +20,7 @@
 //! `wire/state.db` and fed to keeper-core through its account-layer slot;
 //! no command here writes `keeper.db`.
 
+pub mod arrivals;
 pub mod calls;
 pub mod drives;
 pub mod streams;

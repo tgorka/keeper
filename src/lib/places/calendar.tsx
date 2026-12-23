@@ -1,13 +1,16 @@
 /**
  * The calendar on the river map (D-62, graph-modules E10 S1): the events of every drive's calendars
- * by day, each with its drive's mark, on the drives' module `calendar`.
+ * by day, each with its drive's mark, on the drives' module `calendar`. A day leads to its journal
+ * page (`calendar-day.ts`), and an event to what came of it (`calendar-event.ts`), which stands in the
+ * place of the days while it is open (D-69).
  *
  * {@link calendarVm} is the whole of what the place says, over plain values. {@link CalendarPlace}
- * asks for the days, and only while a person can see the place. An event that is only shown is no
- * node of the graph: nothing here writes, and no graph is asked.
+ * asks for the days, and only while a person can see the place. An event that is only looked at is no
+ * node of the graph: what a person presses to write or to tie is all that changes something here.
  */
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useStore } from "zustand";
 import type {
   PlaceAct,
   PlaceLink,
@@ -17,6 +20,8 @@ import type {
 import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import type { CalendarResponse, CalendarSpan } from "@/lib/core/gen/operations";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { openKeeperLink } from "@/lib/links/open-link";
+import { type DrivePage, type PageGo, pageRows, usePages } from "./calendar-day";
 import {
   type Asked,
   askDrives,
@@ -25,6 +30,8 @@ import {
   type JoinedEvent,
   joinDays,
 } from "./calendar-days";
+import { type EventGo, type EventState, eventFace, useEvent } from "./calendar-event";
+import { type EventHere, openEvent, openedEventStore } from "./calendar-open";
 import { CALENDAR_SIGN, loadingPlace } from "./later";
 import { type NodeAt, stonesOf } from "./module-nodes";
 import { publishPlace } from "./published";
@@ -32,11 +39,13 @@ import { useSeen } from "./views-here";
 
 const ID = CALENDAR_SIGN.id;
 
-export interface CalendarGo {
+export interface CalendarGo extends PageGo {
   show(asked: Asked): Promise<null>;
   /** Ask for the same days again. */
   again(): Promise<null>;
   open(url: string): void;
+  /** Stand an event up in the place of the days. */
+  event(of: EventHere): void;
 }
 
 export interface CalendarState {
@@ -46,6 +55,10 @@ export interface CalendarState {
   shown: readonly DriveDays[];
   /** What each says of today: `shown`, or the last answers that had it. */
   today: readonly DriveDays[];
+  /** The journal's page of the day shown in each drive, where one day is shown. */
+  pages?: readonly DrivePage[];
+  /** The event that stands in the place of the days. */
+  event?: { state: EventState; go: EventGo } | null;
   go: CalendarGo;
 }
 
@@ -81,7 +94,7 @@ function saysOf({ status, when, place, response, of }: JoinedEvent): string {
 }
 
 function eventRow(event: JoinedEvent, date: string, go: CalendarGo): PlaceRow {
-  const { at, folder, calendar, id, title, url } = event;
+  const { at, folder, calendar, id, title } = event;
   return {
     // The same event is on several days, and several drives may give one id to theirs.
     id: `event:${date}/${at.domain}/${calendarKey(folder, calendar)}/${id}`,
@@ -89,12 +102,22 @@ function eventRow(event: JoinedEvent, date: string, go: CalendarGo): PlaceRow {
     detail: saysOf(event),
     inset: true,
     drive: at,
-    target: url == null ? undefined : { to: "elsewhere", run: () => go.open(url) },
+    target: {
+      to: "elsewhere",
+      run: () => go.event({ at, event: { folder, calendar, id, on: date } }),
+    },
   };
 }
 
-/** The days, each with its events under it. Today says so in words, with an icon and in its own light. */
-function dayRows(shown: readonly DriveDays[], go: CalendarGo): PlaceRow[] {
+/**
+ * The days, each with its events under it. Today says so in words, with an icon and in its own light.
+ * One of several opens by itself; one alone has its journal before its events.
+ */
+function dayRows(
+  shown: readonly DriveDays[],
+  pages: readonly DrivePage[],
+  go: CalendarGo,
+): PlaceRow[] {
   const days = joinDays(shown);
   const listed = days.filter(
     ({ events, today }) => days.length <= WEEK || events.length > 0 || today,
@@ -105,7 +128,11 @@ function dayRows(shown: readonly DriveDays[], go: CalendarGo): PlaceRow[] {
       title: today ? `Today, ${name}` : name,
       detail: events.length === 0 ? "No events" : counted(events.length),
       ...(today ? { icon: "clock", tone: "live" } : {}),
+      ...(days.length > 1
+        ? { target: { to: "elsewhere", run: () => void go.show({ from: date }) } }
+        : {}),
     },
+    ...(days.length > 1 ? [] : pageRows(pages, go).map((row) => ({ ...row, inset: true }))),
     ...events.map((event) => eventRow(event, date, go)),
   ]);
 }
@@ -177,7 +204,7 @@ function readingOf(today: readonly DriveDays[]): PlaceVm["reading"] {
 }
 
 /** What the calendar is on the map now. */
-export function calendarVm({ at, shown, today, go }: CalendarState): PlaceVm {
+export function calendarVm({ at, shown, today, pages, event, go }: CalendarState): PlaceVm {
   // Every drive was asked for the same days, so any answer names them and the way from them.
   const days = shown.find((drive) => drive.days !== null)?.days ?? null;
   const unread = unreadRows(shown);
@@ -188,6 +215,7 @@ export function calendarVm({ at, shown, today, go }: CalendarState): PlaceVm {
     reading: readingOf(today),
     ties: [],
   };
+  if (event != null) return { ...place, face: eventFace(event.state, event.go) };
   if (days === null) {
     return {
       ...place,
@@ -225,7 +253,7 @@ export function calendarVm({ at, shown, today, go }: CalendarState): PlaceVm {
         { id: "later", label: "Later", run: () => go.show(ways.later) },
         ...(unread.length > 0 ? [again] : []),
       ],
-      rows: [...lateRows(shown), ...dayRows(shown, go), ...unread],
+      rows: [...lateRows(shown), ...dayRows(shown, pages ?? [], go), ...unread],
       links: linksOf(shown, go),
       empty: "No events in these days.",
     },
@@ -246,6 +274,17 @@ const PHONE = 768;
 const open = (url: string) =>
   void openUrl(url).catch(sayFailure("calendar.open", "keeper couldn't open the event."));
 
+const NOT_LISTED = "The page is not in this drive's files here yet.";
+const follow = (link: string) =>
+  void openKeeperLink(link).then((opened) => {
+    if (!opened) sayFailure("calendar.page", NOT_LISTED)(new Error(NOT_LISTED));
+  });
+
+const back = () => {
+  openEvent(null);
+  return null;
+};
+
 const hasToday = (drives: readonly DriveDays[]) =>
   drives.some(({ days }) => days?.days.some(({ today }) => today));
 
@@ -253,6 +292,8 @@ const hasToday = (drives: readonly DriveDays[]) =>
 function useDays(seen: boolean) {
   const [shown, setShown] = useState<readonly DriveDays[] | null>(null);
   const [today, setToday] = useState<readonly DriveDays[]>([]);
+  /** Moves with each answer: what stands beside the days is read again with them. */
+  const [read, setRead] = useState(0);
   const asked = useRef<Asked>({ span: window.innerWidth < PHONE ? "day" : "week" });
   const turn = useRef(0);
   const askedAt = useRef(Number.NEGATIVE_INFINITY);
@@ -270,6 +311,7 @@ function useDays(seen: boolean) {
     // Another span was asked for meanwhile, or the map is gone.
     if (mine !== turn.current) return null;
     setShown(answers);
+    setRead((n) => n + 1);
     if (hasToday(answers)) {
       setToday(answers);
       return null;
@@ -310,20 +352,32 @@ function useDays(seen: boolean) {
     return () => clearTimeout(timer);
   }, [seen, ends, again]);
 
-  return { shown, today, show, again };
+  return { shown, today, read, show, again };
 }
+
+const OPENS = { back, open };
 
 /** Publishes the calendar while the map is on screen and a drive here has a node of its module. */
 export function CalendarPlace({ at }: Pick<NodeSlotProps, "at">) {
   // Its code stays once it came, and its nodes are looked for anew each time the map is opened.
   const here = at.length > 0;
   const seen = useSeen(ID);
-  const { shown, today, show, again } = useDays(here && seen);
+  const { shown, today, read, show, again } = useDays(here && seen);
+  const of = useStore(openedEventStore, (s) => s.of);
+  const days = useMemo(() => joinDays(shown ?? []), [shown]);
+  const events = useMemo(() => days.flatMap((day) => day.events), [days]);
+  const event = useEvent(of, events, read, OPENS);
+  // One day alone has its journal. A drive that gave no days is asked for its page all the same.
+  const drives = useMemo(() => (shown ?? []).map((drive) => drive.at), [shown]);
+  const { pages, write } = usePages(days.length === 1 ? days[0].date : null, drives, read);
   const vm = useMemo(() => {
     if (!here) return null;
-    if (shown === null) return { ...loadingPlace(CALENDAR_SIGN), folders: stonesOf(at, []) };
-    return calendarVm({ at, shown, today, go: { show, again, open } });
-  }, [at, here, shown, today, show, again]);
+    if (shown === null && event === null) {
+      return { ...loadingPlace(CALENDAR_SIGN), folders: stonesOf(at, []) };
+    }
+    const go = { show, again, open, follow, write, event: openEvent };
+    return calendarVm({ at, shown: shown ?? [], today, pages, event, go });
+  }, [at, here, shown, today, pages, event, show, again, write]);
   useEffect(() => publishPlace(ID, vm), [vm]);
   useEffect(() => () => publishPlace(ID, null), []);
   return null;

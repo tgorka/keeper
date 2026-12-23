@@ -3,17 +3,34 @@
  * viewing aid. Which day an event is on, what is left out and where one can go from a week are
  * Rust's (`keeper-calendar`); where the two disagree, this file is wrong.
  *
+ * What is tied is this page's until it is loaded again (D-69): the talk recorded during Planning is
+ * tied to it by time, Monday's walk is offered to Swimming, the first drive's journal has a page of
+ * today and none of any other day, and the second's has none at all.
+ *
  * `?calendar=late` has the company's calendar late since Monday; `?calendar=unread` has one file that
  * is damaged and one that is not on this device; `?calendar=failed` cannot read the second drive.
  */
 import type {
+  CalendarByTimeVm,
   CalendarDaysInput,
   CalendarDaysVm,
+  CalendarEventAt,
+  CalendarEventInput,
+  CalendarEventTiesVm,
   CalendarEventVm,
+  CalendarMeetingsInput,
+  CalendarMeetingsVm,
+  CalendarMeetingVm,
+  CalendarPageInput,
+  CalendarPageVm,
   CalendarRangeVm,
   CalendarSpan,
+  CalendarTiedVm,
+  CalendarTieInput,
+  CalendarTieVm,
+  CalendarUntieInput,
 } from "@/lib/core/gen/operations";
-import { RIVER_DOMAIN, TEAM_DOMAIN } from "./river-fixture";
+import { MODULE_IDS, RIVER_DOMAIN, TEAM_DOMAIN } from "./river-fixture";
 
 const DAY = 24 * 60 * 60_000;
 const param = () => new URLSearchParams(window.location.search).get("calendar");
@@ -201,4 +218,214 @@ export function calendarDays({
       month: vm(spanAround("month", on)),
     },
   };
+}
+
+// ── What is tied, and a day's journal (D-69) ───────────────────────────────────────────────────
+
+/** A recording of a drive, made at a time of this week. */
+export interface MockRecording {
+  entry: string;
+  title: string;
+  /** Its folder on the map. */
+  node: string;
+  /** Days after this week's Monday, and its times. */
+  on: number;
+  time: string;
+}
+
+/** The recordings the calendar knows, by drive; `dev/mock-places.ts` lists them too. */
+export const TALKS: Record<string, MockRecording[]> = {
+  [RIVER_DOMAIN.domain]: [
+    {
+      entry: "recording-harbor-walk",
+      title: "harbor-walk",
+      node: "mf-walk",
+      on: 0,
+      time: "17:20–18:25",
+    },
+  ],
+  [TEAM_DOMAIN.domain]: [
+    {
+      entry: "recording-planning-talk",
+      title: "planning-talk",
+      node: "mt-talk",
+      on: 2,
+      time: "10:02–10:41",
+    },
+  ],
+};
+export const talkDate = (on: number) => dateOf(spanAround("week", todayMs())[0] + on * DAY);
+
+interface MockTie extends CalendarTiedVm {
+  domain: string;
+  event: string;
+  entry: string | null;
+}
+const planning: MockTie = {
+  domain: TEAM_DOMAIN.domain,
+  event: "plan",
+  entry: "recording-planning-talk",
+  edge: "tie-planning",
+  node: "mt-talk",
+  title: "planning-talk",
+  kind: "recording",
+  by_time: true,
+  waiting: false,
+};
+/** The rule by time ties the first of them: `calendar.tie_by_time`, which keeper asks as it opens. */
+let ties: MockTie[] = [];
+let taken = new Set<string>();
+let written = new Set<string>();
+/** Each test begins with these: the rule was asked. */
+export function resetCalendarTies(): void {
+  ties = [planning];
+  taken = new Set();
+  written = new Set();
+}
+
+const eventOf = (domain: string, at: CalendarEventAt) =>
+  eventsOn(domain, msOf(at.on)).find(({ id }) => id === at.id);
+
+function tiesOf({ target, event: at }: CalendarEventInput): CalendarEventTiesVm | undefined {
+  const event = eventOf(target.domain, at);
+  if (event === undefined) return undefined;
+  const near = TALKS[target.domain].filter(({ on, entry, time }) => {
+    const [from, to] = time.split("–");
+    const [begins, ends] = event.when.split("–");
+    const meets = !event.all_day && talkDate(on) === at.on && from < ends && to > begins;
+    return meets && !ties.some((tie) => tie.entry === entry);
+  });
+  return {
+    at,
+    event,
+    day: words(msOf(at.on), { weekday: "long", day: "numeric", month: "long" }),
+    tied: ties
+      .filter((tie) => tie.domain === target.domain && tie.event === at.id)
+      .map(({ domain: _, event: _of, entry: _entry, ...tie }) => tie),
+    offered: near.map(({ entry, title, time }) => ({
+      entry,
+      title,
+      when: time,
+      taken_away: taken.has(`${entry}/${at.id}`),
+    })),
+    untieable: null,
+  };
+}
+
+function meetingsOf({ target: { domain } }: CalendarMeetingsInput): CalendarMeetingsVm {
+  const meeting = (id: string, on: string, tie?: MockTie): CalendarMeetingVm => {
+    const { folder, id: calendar, events } = CALENDARS[domain];
+    const { title = id, time = "" } = events.find((event) => event.id === id) ?? {};
+    const day = words(msOf(on), { weekday: "long", day: "numeric", month: "long" });
+    return {
+      at: { folder, calendar, id, on },
+      title,
+      when: `${day}, ${time}`,
+      node: tie === undefined ? null : `event-${id}`,
+      edge: tie?.edge ?? null,
+      by_time: tie?.by_time ?? false,
+      waiting: false,
+    };
+  };
+  const recordings = (TALKS[domain] ?? []).map(({ entry, title, on }) => {
+    const date = talkDate(on);
+    const tie = ties.find((one) => one.entry === entry);
+    const near = eventsOn(domain, msOf(date)).filter(
+      ({ id }) =>
+        tie === undefined &&
+        !taken.has(`${entry}/${id}`) &&
+        tiesOf({
+          target: { server: RIVER_DOMAIN.server, domain },
+          event: { folder: "", calendar: "", id, on: date },
+        })?.offered.some((offer) => offer.entry === entry),
+    );
+    return {
+      entry,
+      folder: `media/recordings/${title}`,
+      meeting: tie === undefined ? null : meeting(tie.event, date, tie),
+      offered: near.map(({ id }) => meeting(id, date)),
+    };
+  });
+  return { recordings: recordings.filter((one) => one.meeting !== null || one.offered.length > 0) };
+}
+
+function tie({ target: { domain }, event, entry, node }: CalendarTieInput): CalendarTieVm {
+  const talk = TALKS[domain].find((one) => one.entry === entry);
+  ties = [
+    ...ties,
+    {
+      domain,
+      event: event.id,
+      entry: entry ?? null,
+      edge: `tie-${ties.length}-${event.id}`,
+      node: talk?.node ?? node ?? "",
+      title: talk?.title ?? "Harbor notes",
+      kind: talk === undefined ? "page" : "recording",
+      by_time: false,
+      waiting: false,
+    },
+  ];
+  return { ok: true, sentence: "Saved." };
+}
+
+function tieByTime({ target: { domain } }: CalendarMeetingsInput): CalendarByTimeVm {
+  const { entry, event } = planning;
+  const free = !ties.some((tie) => tie.entry === entry) && !taken.has(`${entry}/${event}`);
+  if (domain !== planning.domain || !free) return { tied: 0, left: 0 };
+  ties = [...ties, planning];
+  return { tied: 1, left: 0 };
+}
+
+function untie({ edge }: CalendarUntieInput): CalendarTieVm {
+  for (const one of ties) if (one.edge === edge) taken.add(`${one.entry}/${one.event}`);
+  ties = ties.filter((one) => one.edge !== edge);
+  return { ok: true, sentence: "Saved." };
+}
+
+function pageOf({ target: { domain }, date }: CalendarPageInput): CalendarPageVm {
+  const name = words(msOf(date), { weekday: "long", day: "numeric", month: "long" });
+  const here = dateOf(todayMs()) === date && domain === RIVER_DOMAIN.domain;
+  const notes = domain === RIVER_DOMAIN.domain || written.has(`${domain}/${date}`);
+  const page =
+    here || written.has(`${domain}/${date}`)
+      ? { title: date, node: MODULE_IDS.wiki, path: `wiki/journal/${date}.md` }
+      : null;
+  return {
+    date,
+    name,
+    page,
+    closed:
+      page === null && !notes
+        ? "This drive keeps no notes. Give it a notes folder in Files."
+        : null,
+  };
+}
+
+function writeDay(input: CalendarPageInput): CalendarPageVm {
+  written.add(`${input.target.domain}/${input.date}`);
+  return pageOf(input);
+}
+
+/** What the calendar answers `operation`; `undefined` for what it does not know. */
+export function calendarCall(operation: string, input: unknown): unknown {
+  switch (operation) {
+    case "calendar.days":
+      return calendarDays(input as CalendarDaysInput);
+    case "calendar.event":
+      return tiesOf(input as CalendarEventInput);
+    case "calendar.meetings":
+      return meetingsOf(input as CalendarMeetingsInput);
+    case "calendar.tie_by_time":
+      return tieByTime(input as CalendarMeetingsInput);
+    case "calendar.tie":
+      return tie(input as CalendarTieInput);
+    case "calendar.untie":
+      return untie(input as CalendarUntieInput);
+    case "calendar.page":
+      return pageOf(input as CalendarPageInput);
+    case "calendar.write_day":
+      return writeDay(input as CalendarPageInput);
+    default:
+      return undefined;
+  }
 }

@@ -15,9 +15,11 @@ import type { DriveRecordingVm } from "@/lib/ipc/gen/DriveRecordingVm";
 import type { JourneyPlacesVm } from "@/lib/ipc/gen/JourneyPlacesVm";
 import type { KeeperWindowVm } from "@/lib/ipc/gen/KeeperWindowVm";
 import type { RecordingAudioDestinationVm } from "@/lib/ipc/gen/RecordingAudioDestinationVm";
+import type { RecordingHitVm } from "@/lib/ipc/gen/RecordingHitVm";
 import type { RecordingsInDriveVm } from "@/lib/ipc/gen/RecordingsInDriveVm";
 import { applied } from "@/lib/places/kept";
-import { DESTINATIONS } from "./recording-fixture";
+import { TALKS, talkDate } from "./calendar-fixture";
+import { DESTINATIONS, RECORDING_MOCK_PROFILES } from "./recording-fixture";
 
 const KEPT_KEY = "keeper.mock.journey-places";
 /** Rust's bounds, those a person can meet. */
@@ -108,9 +110,9 @@ function facts(): DeviceFactsVm {
 
 /**
  * What the drives' rows name (`keeper_files::recordings`): two recordings of one drive and one of the
- * other, of which one alone is not on this device, and beside them what another program made: one that
- * is here, and one that is not and whose time is uncertain. `?recordings=unread`: the other drive cannot
- * be read.
+ * other, of which one alone is not on this device, this week's that the calendar knows among them; and
+ * beside them what another program made: one that is here, and one that is not and whose time is
+ * uncertain. `?recordings=unread`: the other drive cannot be read.
  */
 function recordingsInDrives(): RecordingsInDriveVm[] {
   const [mine, others] = DESTINATIONS;
@@ -159,10 +161,17 @@ function recordingsInDrives(): RecordingsInDriveVm[] {
     total: drive.total + 1,
   });
   const review = { name: "2026-12-20 1400", title: "weekly-review", here: true };
+  const talks = ({ domain }: RecordingAudioDestinationVm) =>
+    TALKS[domain].map(({ title, on, time }) => ({
+      name: `${talkDate(on)} ${time.slice(0, 5).replace(":", "")}`,
+      title,
+      here: true,
+      sizeBytes: 46_000_000,
+    }));
   return [
     withHeard(
       recorded(mine, [
-        { name: "2026-12-21 0905", title: "harbor-walk", here: true, sizeBytes: 46_000_000 },
+        ...talks(mine),
         { name: "2026-12-19 1730", title: "ferry-office", here: false, sizeBytes: 29_000_000 },
       ]),
       heard(mine, "omi", "2026-12-22T14:03:07.480+02:00", true),
@@ -170,10 +179,38 @@ function recordingsInDrives(): RecordingsInDriveVm[] {
     new URLSearchParams(window.location.search).get("recordings") === "unread"
       ? { ...recorded(others, []), unread: true }
       : withHeard(
-          recorded(others, [{ ...review, sizeBytes: 61_000_000 }]),
+          recorded(others, [...talks(others), { ...review, sizeBytes: 61_000_000 }]),
           heard(others, "omi-cloud", "2026-12-21T12:30:00.000+00:00", false),
         ),
   ];
+}
+
+/** The talk of the second drive as this disk's index has it, for the search of `profileId` or of all. */
+export function talkOnDisk(profileId: string | null): RecordingHitVm[] {
+  const { id, recordingsRoot } = RECORDING_MOCK_PROFILES[1];
+  if (profileId !== null && profileId !== id) return [];
+  const { recordings } = recordingsInDrives()[1];
+  return recordings.slice(0, 1).map(({ folder, title, sizeBytes }) => {
+    const relativePath = folder.slice(DESTINATIONS[1].folder.length + 1);
+    const absolutePath = `${recordingsRoot}/${relativePath}`;
+    const startedTs = Date.parse(`${relativePath.slice(5, 15)}T10:02`);
+    const durationMs = 39 * 60_000;
+    return {
+      sessionId: "01JREC000000000000000000TALK",
+      relativePath,
+      absolutePath,
+      title,
+      startedTs,
+      endedTs: startedTs + durationMs,
+      durationMs,
+      totalBytes: sizeBytes,
+      durability: "pushed",
+      tags: [],
+      playablePath: `${absolutePath}/audio-0000.m4a`,
+      transcript: null,
+      transcribable: true,
+    };
+  });
 }
 
 export function placesMockHandlers(): Record<

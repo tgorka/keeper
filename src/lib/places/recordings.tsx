@@ -81,6 +81,10 @@ export interface SavedRecording extends RecordingHitVm {
   domain?: string;
   /** Its drive has it, and its files are not on this device. */
   elsewhere?: boolean;
+  /** Its folder's entry in that drive, where the drive has it. */
+  entry?: string;
+  /** Its meeting, or those it could be of, as rows under its own (D-69). */
+  under?: PlaceRow[];
 }
 
 export interface SavedRecordings {
@@ -338,7 +342,9 @@ function rowsOf(state: RecordingsState): { rows: PlaceRow[]; total: number } {
   const own = hits.find(
     (hit) => isSession(hit, status) && (hit.absolutePath !== "" || hit.domain === into),
   );
-  const others = hits.filter((hit) => hit !== own).map((hit) => savedRow(state, hit));
+  const others = hits
+    .filter((hit) => hit !== own)
+    .flatMap((hit) => [savedRow(state, hit), ...(hit.under ?? [])]);
   if (status.outputPath === null) return { rows: others, total };
   if (isLiveRecording(status)) {
     return { rows: others, total: own === undefined ? total : total - 1 };
@@ -353,7 +359,7 @@ function rowsOf(state: RecordingsState): { rows: PlaceRow[]; total: number } {
       row.detail = `Just saved · ${row.detail}`;
       row.fresh = true;
     }
-    return { rows: [row, ...others], total };
+    return { rows: [row, ...(own.under ?? []), ...others], total };
   }
   if (failed) return { rows: others, total };
   // Saved a moment ago: the archive does not hold it yet, the disk does.
@@ -376,6 +382,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
   const unread = saved === "failed" ? undefined : saved?.unread;
   const failed = status.state === "failed";
   const { rows, total } = rowsOf(state);
+  const listed = rows.filter(({ inset }) => !inset).length;
   // Nothing to record with, and nothing recorded: Recordings is not on this device.
   if (!live && !failed && total === 0) {
     if (setup === null || saved === null) return null;
@@ -472,9 +479,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
       empty,
       links,
       note:
-        total > rows.length && rows.length > 0
-          ? `The ${rows.length} newest of ${total.toLocaleString()}.`
-          : null,
+        total > listed && listed > 0 ? `The ${listed} newest of ${total.toLocaleString()}.` : null,
     },
     ties: [],
   };

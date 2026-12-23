@@ -84,7 +84,7 @@ fn over(link: LinkState, seed: Seed) -> World {
     let replica = open(dir.path());
     replica.mutate(seed.ops).expect("seeded");
     let mut recording = Recording::new(Arc::clone(&replica), link);
-    recording.serve = Some(serve);
+    recording.serve = Some(Box::new(serve));
     let recording = Arc::new(recording);
     let config = GraphConfig {
         state: dir.path().to_path_buf(),

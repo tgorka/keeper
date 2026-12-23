@@ -1,6 +1,6 @@
 //! The days of agenda files in several zones, over a drive told in the test.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use chrono::{
@@ -11,10 +11,12 @@ use keeper_calendar_api::{
     CalendarDaysInput, CalendarDaysVm, CalendarResponse, CalendarSpan, CalendarStatus,
     CalendarTarget,
 };
-use keeper_runtime_api::ErrorCode;
+use keeper_runtime_api::{Decide, ErrorCode};
 use serde_json::{json, Value};
 
-use crate::{days, Connection, Drive, Found};
+use crate::journal::{Note, Place};
+use crate::ties::{Recording, Tie};
+use crate::{days, Connection, Drive, Found, Hand};
 
 /// San Francisco's clocks by the rule of the United States since 2007: eight hours
 /// behind, seven from the second Sunday of March to the first of November, both at
@@ -86,7 +88,7 @@ fn warsaw() -> FixedOffset {
 }
 
 /// 23 December 2026, noon in San Francisco.
-fn now() -> DateTime<Utc> {
+pub(crate) fn now() -> DateTime<Utc> {
     "2026-12-23T20:00:00Z".parse().expect("a time")
 }
 
@@ -122,10 +124,30 @@ impl Drive for Told {
     fn connections(&self, _: i64) -> Vec<Connection> {
         self.connections.clone()
     }
+
+    fn recordings(&self, _: bool) -> Result<Vec<Recording>, String> {
+        Ok(Vec::new())
+    }
+    fn decide(&self, _: &[String]) {}
+    fn ties_of(&self, _: &[String]) -> Result<Vec<Tie>, String> {
+        Ok(Vec::new())
+    }
+    fn meetings_of(&self, _: &[String]) -> Result<BTreeMap<String, Vec<Tie>>, String> {
+        Ok(BTreeMap::new())
+    }
+    fn notes_of(&self, _: NaiveDate) -> Result<Vec<Note>, String> {
+        Ok(Vec::new())
+    }
+    fn place_of(&self, _: NaiveDate) -> Result<Place, String> {
+        Ok(Place::Free)
+    }
+    fn hand<'a>(&'a self, _: &'a Decide) -> Box<dyn Hand + 'a> {
+        unreachable!("the days are only read")
+    }
 }
 
 /// The document of `calendar` for `month`.
-fn document(calendar: &str, month: &str, events: &[Value]) -> String {
+pub(crate) fn document(calendar: &str, month: &str, events: &[Value]) -> String {
     json!({
         "schema": "keeper.agenda.v1",
         "calendar": {
@@ -139,7 +161,7 @@ fn document(calendar: &str, month: &str, events: &[Value]) -> String {
     .to_string()
 }
 
-fn event(id: &str, start: &str, end: &str) -> Value {
+pub(crate) fn event(id: &str, start: &str, end: &str) -> Value {
     json!({
         "id": id, "title": format!("Event {id}"), "status": "confirmed",
         "start": start, "end": end, "all_day": start.len() == 10, "place": "Room 2",

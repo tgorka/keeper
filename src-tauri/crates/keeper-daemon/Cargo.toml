@@ -54,8 +54,10 @@ keeper-companion-api = { path = "../keeper-companion-api" }
 # computer leave. Never on a phone.
 keeper-messages = { path = "../keeper-messages" }
 keeper-messages-api = { path = "../keeper-messages-api" }
-# The calendar module (D-62, `src/calendar.rs`): a drive's agenda files by day, and
-# the documents that say which connection brings them. Never on a phone.
+# The calendar module (D-62, D-69, `src/calendar.rs`): a drive's agenda files by day,
+# the documents that say which connection brings them, and where a day's page lies in
+# the drive's folder. Never on a phone.
+keeper-paths = { path = "../keeper-paths" }
 keeper-calendar = { path = "../keeper-calendar" }
 keeper-calendar-api = { path = "../keeper-calendar-api" }
 keeper-settings-api = { path = "../keeper-settings-api" }

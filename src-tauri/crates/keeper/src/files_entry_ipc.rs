@@ -337,7 +337,7 @@ fn files_listing_vm(
 /// present, and any existing transcript path.
 fn transcription_facts(absolute: &Path, name: &str, is_dir: bool) -> (bool, bool, Option<String>) {
     use keeper_core::transcription::plan;
-    let session_folder = is_dir && absolute.join("manifest.json").is_file();
+    let session_folder = is_dir && plan::is_session_folder(absolute);
     if session_folder {
         let (media_here, transcript) = plan::session_facts(absolute);
         let transcript = transcript.map(|json| json.to_string_lossy().into_owned());

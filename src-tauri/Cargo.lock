@@ -4360,10 +4360,14 @@ name = "keeper-calendar"
 version = "0.14.4"
 dependencies = [
  "chrono",
+ "keeper-app-api",
  "keeper-calendar-api",
+ "keeper-runtime",
  "keeper-runtime-api",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
+ "ulid 1.2.1",
 ]
 
 [[package]]
@@ -4606,6 +4610,7 @@ dependencies = [
  "keeper-messages",
  "keeper-messages-api",
  "keeper-notes-api",
+ "keeper-paths",
  "keeper-ported",
  "keeper-ports",
  "keeper-replica",

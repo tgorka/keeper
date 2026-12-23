@@ -31,6 +31,29 @@ pub struct TranscriptionStatusVm {
     pub voices_drives: Vec<VoicesDriveVm>,
 }
 
+/// Settings: which of the person's drives this Mac transcribes for by itself (D-73).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ArrivalsVm {
+    pub drives: Vec<ArrivalsDriveVm>,
+    /// Why it cannot be said now, as a sentence.
+    pub refusal: Option<String>,
+}
+
+/// One drive another program's recordings may arrive in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ArrivalsDriveVm {
+    pub profile_id: String,
+    pub name: String,
+    /// This Mac transcribes what arrives there.
+    pub here: bool,
+    /// The name of the person's other device that does.
+    pub elsewhere: Option<String>,
+}
+
 /// The models Settings may pick for each role: the directories under the
 /// hydrated models holding that role's files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -27,6 +27,16 @@ describe("whose value a setting has (E03-REQ-14, E03-REQ-15)", () => {
     expect(settingLayer(files(), KEY, false)).toEqual({ layer: "keeper's own", off: null });
   });
 
+  it("is all the person's devices' where their account carries it, and keeper's own as before", () => {
+    expect(settingLayer(files(), KEY, true, true)).toEqual({
+      layer: "all your devices",
+      off: null,
+    });
+    expect(settingLayer(files(), KEY, false, true).layer).toBe("keeper's own");
+    // A file on this device still decides over the account.
+    expect(settingLayer(files(KEY), KEY, true, true).off).not.toBeNull();
+  });
+
   it("is the file's that decides it, in the file's own sentence, and cannot be changed here", () => {
     for (const set of [true, false]) {
       expect(settingLayer(files(KEY), KEY, set)).toEqual({

@@ -31,6 +31,8 @@ leaves it for this, there is no transcription server, no NAS option and no cloud
   (`transcription.after_recording`, on by default); *Speech model* and *Speaker model* (see
   *Choosing the models*); for each drive that keeps voices, its people (rename, mark as me,
   merge, delete) and its dictionary; and *Transcribe a file…*.
+- **Settings › Transcription › Transcribe recordings that arrive:** one switch for each of your
+  own drives (*Recordings that arrive*, below). Off until you turn it on.
 - **Recording › Transcribe a File…** in the menu bar, the ⌘K palette and the ⌘? cheat sheet
   (registry id `transcription-transcribe-file`): the same native file picker as Settings ›
   Transcription, for any media file on this Mac. It exists only where transcription runs (the
@@ -53,7 +55,8 @@ leaves it for this, there is no transcription server, no NAS option and no cloud
   and the microphone track as you.
 - **Recordings:** each session row offers *Transcribe* when its audio is all on this Mac and it
   has stopped recording, and *Show transcript* when it has one; the pane header and the
-  Recording pane offer *Transcribe a file…*.
+  Recording pane offer *Transcribe a file…*. A recording another program made is offered like any
+  other, and one keeper gave up on by itself says why, with *Try again*.
 - **Progress:** a running job reports a determinate bar — every second, the share of the job
   done (an estimate, never going backwards) and the time it has run — wherever it was started:
   the job strip, the *Transcribe a file…* toast, the Files row and the Recordings row. The
@@ -134,6 +137,46 @@ leaves it for this, there is no transcription server, no NAS option and no cloud
     case: matches are marked, a count reads "N matches", "2 of 7" or "No matches", Enter and
     Shift+Enter (or the ↑/↓ buttons) go to the next and previous match and wrap, and a jump
     seeks the player when Follow is on.
+
+## Recordings that arrive
+
+A recording another program made (`docs/recording.md` § *A recording made by another program*)
+comes into a drive whether you are at a computer or not. One Mac of yours can transcribe it by
+itself (D-73). keeper's own recordings are none of this: *Transcribe after recording* and
+*Transcribe* are as before.
+
+- **One Mac for a drive.** The switch in Settings › Transcription says that this Mac does it for
+  that drive. It is off until a person turns it on, and the last Mac it was turned on at has it:
+  the others name that Mac. Turning it off there leaves the drive with none.
+- **Your own drives only.** Which Mac it is, is kept with your settings, which only your own
+  devices read. Two people could not agree on one Mac that way, so a drive you share with others
+  has no switch.
+- **What is due:** a recording heard in the last 30 days that has no transcript, neither
+  `transcript.json` nor one of its audio file alone, made on any device. One that has a transcript
+  is not transcribed again by itself, also when its source writes a new `revision` of it; use
+  *Transcribe again…*. Nor is one whose transcript this Mac wrote and somebody deleted.
+- **When:** every five minutes keeper looks; it takes one at a time, the newest first, while nothing
+  is being recorded or transcribed, the models are ready and the Mac is on mains power. Audio that is
+  on the server is fetched first. A job under way gives way at its next step (reading the audio,
+  hearing it, telling the speakers apart) when a recording begins, when the Mac goes on battery, when
+  the switch is turned off or another Mac is chosen, and to any job a person starts. The recording is
+  then due as before.
+- **Where:** `transcript.json` and `transcript.md` in the recording's own folder, dated by
+  `recorded_at`. Speakers are named only from the voices of drives of the same domain, and naming one
+  in the transcript teaches only those; without such a drive they stay numbered.
+- **After two failures it waits for a person.** The row in Recordings says why and offers *Try
+  again*. A try that keeper itself did not outlive counts as one, so a file that takes keeper down
+  is not begun at every start. Audio that could not be fetched counts as none. A new `revision`
+  begins anew.
+- **When the source takes a recording back,** its document and audio go and the transcript would
+  stay. The Mac that wrote the transcript removes it, whether it still has the switch on or not. It
+  does so only when the drive's folder and the one on this disk hold nothing but the files it wrote,
+  byte for byte; the folder goes with them once it is empty. One corrected line, a note or any other
+  file, and all of it stays. A transcript written on another device, or before the Mac was set up
+  anew, is not removed.
+
+What was tried and what was written is in `transcription-arrivals.json` in keeper's data
+directory. Nothing leaves the Mac for any of this but the transcript, which syncs with its folder.
 
 ## Models live in the organisation's general domain
 
@@ -402,8 +445,8 @@ confirmed." Then the job runs with `replace` (`transcription_start`'s argument, 
 default) and skips both checks: the old `.json` and `.md` are deleted right before the new ones
 are written, not when the job starts, so a job that fails or is cancelled keeps the old
 transcript. Nothing in the voices bank is touched. The viewer finds what to transcribe from the
-transcript's own name (`TranscriptVm.sourcePath`: the session folder beside `manifest.json`, or
-the media file); when that is gone, or this Mac cannot transcribe, the header does not offer
+transcript's own name (`TranscriptVm.sourcePath`: the session folder beside `manifest.json` or
+`recording.json`, or the media file); when that is gone, or this Mac cannot transcribe, the header does not offer
 *Transcribe again…*.
 
 The JSON (camelCase, pretty-printed, `version` 1; a file from a newer keeper is refused):
@@ -411,7 +454,8 @@ The JSON (camelCase, pretty-printed, `version` 1; a file from a newer keeper is 
 - `source` — `kind` (`recording` | `file`), `files` (relative to the transcript), and `parts`:
   per file its `offset` on the timeline, `duration`, and which audio `tracks` were heard as
   what (`system`, `microphone`, `mixed`; `track: null` for all tracks mixed);
-- `createdAt`, `engine` (`asr`, `diarizer`, `embedding` ids), `language`, `duration` (s);
+- `createdAt` (of a recording another program made, when it was heard), `engine` (`asr`,
+  `diarizer`, `embedding` ids), `language`, `duration` (s);
 - `speakers` — `S1`, `S2`… for diarized voices and `ME` for the microphone, each with `origin`,
   `personId`/`name`, `status` (`auto`, `suggested`, `confirmed`, `unknown`, `self`), `score`, up
   to three `candidates`, its `embedding`, and its best `clip`;
@@ -530,8 +574,10 @@ leaves `ME` to the `self` flag as before.
   has no embeddings (DW-331).
 - The dictionary is applied after recognition; it does not bias it (DW-332).
 - Thresholds are uncalibrated (DW-333).
-- A session that ended while keeper was quitting, or before the models arrived, is not
-  transcribed later by itself; use *Transcribe* in Files (DW-334).
+- A session of keeper's own that ended while keeper was quitting, or before the models arrived, is
+  not transcribed later by itself; use *Transcribe* in Files (DW-334).
+- A recording that arrives as Ogg or Opus cannot be read by the engine: its row says so after two
+  tries.
 - Apple Silicon with macOS 15 or later only (DW-335).
 - Nothing is transcribed live, during a recording (DW-336).
 - No summaries (DW-337).
