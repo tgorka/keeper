@@ -120,7 +120,8 @@ export function useFinder(
   const [notice, setNotice] = useState<string | null>(null);
   const latest = useRef(filters.properties);
   latest.current = filters.properties;
-  const orderKey = JSON.stringify([stone?.node.id, stone?.view.sort]);
+  // A sort saved on the stone replaces the one picked; one nobody chose may change under it.
+  const orderKey = JSON.stringify([stone?.node.id, stone?.view.sort_chosen && stone.view.sort]);
   // Until one is picked here, the stone's: its drives list their members by it.
   const chosen = order[orderKey];
   const root = stone === null || atlas === null || atlas.isRoot(stone.node.id);

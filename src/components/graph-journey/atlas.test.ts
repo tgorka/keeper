@@ -351,8 +351,8 @@ describe("the order of what a stone holds (D-54)", () => {
       ["a", a],
       ["b", b],
     ] as const) {
-      growRiver.folder(`${drive}-z`, `${drive} zulu`, `${drive}-pile`);
-      growRiver.folder(`${drive}-y`, "yankee", `${drive}-pile`);
+      growRiver.folder(`${drive}-z`, "zulu", `${drive}-pile`);
+      growRiver.folder(`${drive}-y`, `${drive} yankee`, `${drive}-pile`);
       for (let i = 0; i < 130; i += 1)
         growRiver.file(`${drive}-pile`, `${drive}-${i}`, `${drive} ${129 - i + 100}`, undefined, {
           priority: i === 129 ? priority : undefined,
@@ -389,7 +389,7 @@ describe("the order of what a stone holds (D-54)", () => {
 
   it("is each drive's own while none of its members there has a priority", async () => {
     pile();
-    const folders = ["a zulu", "b zulu", "yankee"];
+    const folders = ["zulu", "a yankee", "b yankee"];
     expect(await piled()).toEqual({
       list: [...folders, ...run("a", 229, 100), ...run("b", 229, 100)],
       rows: folders.slice(0, 2),
@@ -400,41 +400,98 @@ describe("the order of what a stone holds (D-54)", () => {
   it("keeps the own order of a drive without one beside a drive that has one", async () => {
     // The second drive's last file is numbered: it goes by that, and then by title.
     pile(undefined, 40);
-    const folders = ["a zulu", "b zulu", "yankee"];
+    const folders = ["b yankee", "zulu", "a yankee"];
     expect(await piled()).toEqual({
       list: ["b 100", ...folders, ...run("a", 229, 100), ...run("b", 101, 229)],
-      rows: ["b 100", "a zulu"],
+      rows: ["b 100", "b yankee"],
       bank: folders,
     });
   });
 
   it("is by title over both drives once each has a priority, low as it may be", async () => {
     pile(99, 40);
-    const all = [...run("a", 101, 229), "a zulu", ...run("b", 101, 229), "b zulu", "yankee"];
+    const all = [...run("a", 101, 229), "a yankee", ...run("b", 101, 229), "b yankee", "zulu"];
     expect(await piled()).toEqual({
       list: ["b 100", "a 100", ...all],
       rows: ["b 100", "a 101"],
-      bank: ["a zulu", "b zulu", "yankee"],
+      bank: ["a yankee", "b yankee", "zulu"],
     });
   });
 
   it("stays a sort that was saved, and not one that a saved view does not name", async () => {
     pile(undefined, undefined, { rows: 2, sort: "title" });
-    const all = [...run("a", 100, 229), "a zulu", ...run("b", 100, 229), "b zulu", "yankee"];
-    expect((await piled()).list).toEqual(all);
+    expect(await piled()).toEqual({
+      list: [...run("a", 100, 229), "a yankee", ...run("b", 100, 229), "b yankee", "zulu"],
+      rows: ["a 100", "a 101"],
+      bank: ["a yankee", "b yankee", "zulu"],
+    });
     resetRiverFixture();
     pile(5, 40, { sort: "order" });
-    expect((await piled()).list.slice(0, 6)).toEqual([
-      "a 100",
-      "b 100",
-      "a zulu",
-      "b zulu",
-      "yankee",
-      "a 229",
-    ]);
+    const ordered = await piled();
+    expect(ordered.list.slice(0, 5)).toEqual(["a 100", "b 100", "zulu", "a yankee", "b yankee"]);
+    expect(ordered.list.slice(5, 7)).toEqual(["a 229", "a 228"]);
+    expect(ordered.rows).toEqual(["a 100", "b 100"]);
+    expect(ordered.bank).toEqual(["zulu", "a yankee", "b yankee"]);
     resetRiverFixture();
     pile(undefined, undefined, { rows: 2 });
-    expect((await piled()).list.slice(0, 4)).toEqual(["a zulu", "b zulu", "yankee", "a 229"]);
+    const unnamed = await piled();
+    expect(unnamed.list.slice(0, 4)).toEqual(["zulu", "a yankee", "b yankee", "a 229"]);
+    expect(unnamed.rows).toEqual(["zulu", "a yankee"]);
+  });
+
+  it("shows a stone's first rows by the sort saved on it, whichever drive has them", async () => {
+    growRiver.folder("a-few", "Few", RIVER_IDS.root, { view: { rows: 3, sort: "title" } });
+    growRiver.folder("b-few", "Few", TEAM_IDS.folder);
+    for (const title of ["m two", "m one"]) growRiver.file("a-few", `a-${title}`, title);
+    for (const title of ["z", "y", "x", "b", "a"]) growRiver.file("b-few", `b-${title}`, title);
+    const { atlas } = open([RIVER_DOMAIN, TEAM_DOMAIN]);
+    const { focus, stones } = await atlas.river({
+      ...ASK,
+      focus: atlas.idOf(RIVER_DOMAIN, "a-few"),
+    });
+    const { titles: list } = await everyHit(atlas, { collection: focus, direct: true });
+    expect(list).toEqual(["a", "b", "m one", "m two", "x", "y", "z"]);
+    expect(titles(stones[0].rows.map(({ node }) => node))).toEqual(list.slice(0, 3));
+  });
+
+  it("is that of the drives on the map alone", async () => {
+    growRiver.folder("a-set", "Set", RIVER_IDS.root);
+    growRiver.folder("b-set", "Set", TEAM_IDS.folder);
+    for (const title of ["one", "two", "three"]) growRiver.folder(`a-${title}`, title, "a-set");
+    for (const title of ["three", "two", "one"]) growRiver.folder(`b-${title}`, title, "b-set");
+    const { atlas } = open([RIVER_DOMAIN, TEAM_DOMAIN]);
+    const focus = (await atlas.river({ ...ASK, focus: atlas.idOf(RIVER_DOMAIN, "a-set") })).focus;
+    const both = await children(atlas, { focus });
+    expect(titles(both)).toEqual(["one", "two", "three"]);
+    const hidden = [driveKey(RIVER_DOMAIN)];
+    const left = await children(atlas, { focus, hidden });
+    expect(titles(left)).toEqual(["three", "two", "one"]);
+    // The stones are the same ones.
+    expect(left.map(({ id }) => id).sort()).toEqual(both.map(({ id }) => id).sort());
+    const { hits } = await atlas.search({ collection: focus, direct: true, hidden });
+    expect(titles(hits.map(({ node }) => node))).toEqual(["three", "two", "one"]);
+  });
+
+  it("is the first page's on every page, though a drive with a saved sort comes back", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    pile(undefined, undefined, { sort: "title" });
+    const broken: string[] = [];
+    const { atlas } = open([RIVER_DOMAIN, TEAM_DOMAIN], broken);
+    const { focus } = await atlas.river({ ...ASK, focus: atlas.idOf(RIVER_DOMAIN, "a-pile") });
+    atlas.forget(RIVER_DOMAIN);
+    broken.push("tgdrive");
+    const ask = { collection: focus, direct: true, limit: 100 };
+    const first = await atlas.search(ask);
+    expect(first.failed).toEqual(["tgdrive"]);
+    broken.length = 0;
+    const given = first.hits.map((hit) => hit.node.id);
+    for (let after = first.next; after !== null; ) {
+      const page: AtlasAnswer = await atlas.search({ ...ask, after });
+      given.push(...page.hits.map((hit) => hit.node.id));
+      after = page.next;
+    }
+    const theirs = given.filter((id) => /^b-\d+$/.test(id));
+    expect([theirs.length, new Set(theirs).size]).toEqual([130, 130]);
   });
 
   it("follows a date over folders and files of every drive, and a property in each drive", async () => {

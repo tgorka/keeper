@@ -457,24 +457,37 @@ describe("edit (E02-REQ-25, E02-REQ-31)", () => {
 
   it("saves a view without the sort nobody touched, which goes on following the priorities", async () => {
     const t = rig();
-    await at2026();
-    fireEvent.click(button(RIVER_IDS.y2026));
+    render(<RiverView />);
+    await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+    await travel(RIVER_IDS.agents);
+    fireEvent.click(button(RIVER_IDS.agents));
     await allProperties();
     await waitFor(() =>
       expect(within(panel()).getByRole("region", { name: "View" })).toBeInTheDocument(),
     );
     fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
     const view = within(panel()).getByRole("region", { name: "View" });
+    expect(within(view).getByRole("combobox", { name: "Sort" })).toHaveValue("order");
     fireEvent.change(within(view).getByRole("combobox", { name: "Rows" }), {
       target: { value: "3" },
     });
+    // A member's first priority changes how it is listed; nobody changed the view.
+    await act(async () => {
+      await t.call("graph.edit", {
+        target: TARGET,
+        edit: { kind: "set_priority", node_id: "n-templates", priority: "high" },
+      });
+      t.accept();
+    });
+    await waitFor(() => expect(stoneOf(RIVER_IDS.agents)?.dataset.viewSort).toBe("title"));
+    expect(within(view).queryByText(/Changed elsewhere/)).toBeNull();
     fireEvent.click(within(panel()).getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(called(t, "graph.edit")).toHaveLength(1));
-    const { edit } = called(t, "graph.edit")[0] as GraphEditInput;
+    await waitFor(() => expect(called(t, "graph.edit")).toHaveLength(2));
+    const { edit } = called(t, "graph.edit")[1] as GraphEditInput;
     expect(JSON.parse(JSON.stringify(edit))).toEqual({
       kind: "set_view",
-      node_id: RIVER_IDS.y2026,
-      mode: "records",
+      node_id: RIVER_IDS.agents,
+      mode: "names",
       rows: 3,
     });
   });

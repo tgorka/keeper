@@ -595,7 +595,12 @@ export function useInspector(
     changedElsewhere: (field) => {
       if (!state.editing || state.model === null || state.base === null) return null;
       if (state.saved[field] !== undefined) return null;
-      const now = fieldValue(draftOf(state.model), field);
+      const model = draftOf(state.model);
+      // A sort nobody chose may follow a member's new priority: that is no change of the view.
+      if (model.view && state.base.view && !state.model.view?.sort_chosen) {
+        model.view.sort = state.base.view.sort;
+      }
+      const now = fieldValue(model, field);
       return same(now, fieldValue(state.base, field)) ? null : now;
     },
     retry: () => {

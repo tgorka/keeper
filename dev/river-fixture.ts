@@ -507,9 +507,9 @@ function unchosen(node: FixtureNode): string {
 }
 
 /** A collection's members in its own order: priority, then its view's sort. */
-function membersOf(node: FixtureNode): FixtureNode[] {
+function membersOf(node: FixtureNode, asked?: string | null): FixtureNode[] {
   const members = node.members.map(get);
-  return ordered(members, comparing(node.view?.sort ?? unchosen(node), members));
+  return ordered(members, comparing(asked ?? node.view?.sort ?? unchosen(node), members));
 }
 
 /** The links of `relation` ending on `id`, sources ordered as `river.rs` reads them. */
@@ -557,7 +557,8 @@ function viewOf(node: FixtureNode, layout: "journey" | "chart" = "journey"): Gra
   };
 }
 
-const collectionsOf = (node: FixtureNode) => membersOf(node).filter((member) => member.collection);
+const collectionsOf = (node: FixtureNode, asked?: string | null) =>
+  membersOf(node, asked).filter((member) => member.collection);
 
 /** One frame of the fixture drive, as `graph.river` answers it. */
 export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
@@ -615,7 +616,7 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
     const stored = viewOf(node, layout);
     const mode: GraphStoneMode = input.mode ?? stored.mode;
     const rows = input.rows_per_stone ?? stored.rows;
-    const members = membersOf(node);
+    const members = membersOf(node, input.sort);
     const collections = members.filter((member) => member.collection);
     const files = members.filter((member) => !member.collection);
     const listed = mode === "records" ? files : mode === "names" ? members : ([] as FixtureNode[]);
@@ -625,7 +626,12 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
       node: nodeVm(node),
       role,
       bank,
-      view: { ...stored, mode, rows },
+      view: {
+        ...stored,
+        mode,
+        rows,
+        ...(input.sort == null ? {} : { sort: input.sort, sort_chosen: true }),
+      },
       collections: collections.length,
       entries: files.length,
       rows: [],
@@ -654,7 +660,7 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
   }
 
   const bankFor = (owner: FixtureNode, drawn: FixtureNode[], first: number): GraphRiverBankVm => {
-    const all = collectionsOf(owner);
+    const all = collectionsOf(owner, input.sort);
     const below = all.filter((member) => !shown(member)).length;
     const drawnBelow = drawn.filter((member) => !shown(member)).length;
     return {
@@ -670,7 +676,7 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
 
   if (layout === "journey") {
     const size = Math.min(input.page_size ?? 4, Math.max(room, 0));
-    const reachable = collectionsOf(focus).filter(shown);
+    const reachable = collectionsOf(focus, input.sort).filter(shown);
     const drawn = reachable.slice(page * size, page * size + size);
     for (const child of drawn) {
       stoneOf(child, "child", focus.id);
@@ -679,8 +685,8 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
     banks.push(bankFor(focus, drawn, page * size));
   } else {
     // The children bank and each unfolded child's bank, filled round-robin within the room.
-    const owners = [focus, ...collectionsOf(focus).filter((c) => unfold.has(c.id))];
-    const queues = owners.map((owner) => collectionsOf(owner).filter(shown));
+    const owners = [focus, ...collectionsOf(focus, input.sort).filter((c) => unfold.has(c.id))];
+    const queues = owners.map((owner) => collectionsOf(owner, input.sort).filter(shown));
     const drawn: FixtureNode[][] = owners.map(() => []);
     let progressed = true;
     while (room > 0 && progressed) {

@@ -333,6 +333,27 @@ describe("Entries (E02-REQ-29)", () => {
     expect(within(list).getAllByRole("listitem").length).toBeLessThanOrEqual(MAX_MOUNTED);
   });
 
+  it("keeps the sort picked here when the first priority changes how the stone is listed", async () => {
+    const t = rig();
+    await opened();
+    await travel(RIVER_IDS.agents);
+    const sort = () => screen.getByRole("combobox", { name: "Sort files" });
+    expect(sort()).toHaveValue("order");
+    fireEvent.change(sort(), { target: { value: "date" } });
+    await act(async () => {
+      await t.call("graph.edit", {
+        target: RIVER_DOMAIN,
+        edit: { kind: "set_priority", node_id: "n-templates", priority: "high" },
+      });
+      t.accept();
+    });
+    const stone = () =>
+      document.querySelector<HTMLElement>(`[data-stone="${RIVER_IDS.agents}"]`)?.dataset;
+    await waitFor(() => expect(stone()?.viewSort).toBe("title"));
+    expect(sort()).toHaveValue("date");
+    expect(finds(t)[finds(t).length - 1]).toMatchObject({ sort: "date" });
+  });
+
   it("fetches the next page by `after` as the list nears the end of what is loaded", async () => {
     const t = rig({
       answer: (operation, input) =>

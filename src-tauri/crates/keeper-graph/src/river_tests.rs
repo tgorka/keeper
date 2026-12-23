@@ -1225,7 +1225,12 @@ async fn a_root_of_profile_version_2_or_3_gives_the_same_frame() {
         let root = w.frame(json!({})).await;
         assert_eq!(root.focus, id(ROOT));
         assert!(!root.banks[0].stones.is_empty());
-        frames.push([root, w.frame(json!({"focus": id(NOTES)})).await]);
+        let mut both = [root, w.frame(json!({"focus": id(NOTES)})).await];
+        for frame in &mut both {
+            // Commits drained together count as one: no part of the frame.
+            frame.revision.clear();
+        }
+        frames.push(both);
     }
     assert_eq!(frames[0], frames[1]);
 }
@@ -1672,8 +1677,8 @@ async fn a_stone_lists_its_members_by_priority_then_title() {
 }
 
 /// A collection of 130 members, every fifth a folder, whose titles run
-/// against the drive's own order; `number` is the last one's priority, a
-/// file far past every first page.
+/// against the drive's own order; `number` is the last but one's priority,
+/// a file far past every first page and not the first by title.
 const HEAP: u32 = 7_100;
 fn heap(view: Value, number: Option<u8>) -> World {
     world_with(|s| {
@@ -1681,7 +1686,7 @@ fn heap(view: Value, number: Option<u8>) -> World {
         for i in 0..130u32 {
             let kind = if i % 5 == 0 { "Collection" } else { "Resource" };
             let props = match number {
-                Some(n) if i == 129 => numbered(n),
+                Some(n) if i == 128 => numbered(n),
                 _ => json!({}),
             };
             s.member(
@@ -1774,9 +1779,22 @@ async fn a_collection_keeps_the_drives_order_until_one_member_has_a_number() {
     let view = &stone(&frame, HEAP).view;
     assert_eq!((view.sort.as_str(), view.sort_chosen), ("order", false));
 
-    // The last in the drive's own order: "T000". Hidden as low, it counts.
+    // An archived member's priority is none of the collection's.
+    let mut gone = raw_node(HEAP + 200, DB, "Resource", "Gone", numbered(1));
+    gone.insert("lifecycle".into(), json!("archived"));
+    w._replica
+        .mutate(vec![
+            row("kg_nodes", gone),
+            edge(399_998, "contains", HEAP, HEAP + 200, json!({})),
+        ])
+        .expect("an archived member");
+    assert_eq!(read_heap(&w).await, of(&own));
+
+    // The last but one in the drive's own order: "T001". Hidden as low, it
+    // counts, and it stands first.
     for number in [99, 5] {
-        let by_title: Vec<String> = (0..130).map(title).collect();
+        let rest = (0..130).filter(|i| *i != 1);
+        let by_title: Vec<String> = std::iter::once(1).chain(rest).map(title).collect();
         let w = heap(json!({}), Some(number));
         assert_eq!(read_heap(&w).await, of(&by_title), "{number}");
         let frame = w.frame(json!({"focus": id(HEAP)})).await;
@@ -1819,7 +1837,8 @@ async fn a_chosen_sort_is_not_the_guards() {
     };
     let own = vec!["T129".to_owned(), "T128".to_owned()];
     let by_title = vec!["T000".to_owned(), "T001".to_owned()];
-    let numbered_first = vec!["T000".to_owned(), "T129".to_owned()];
+    let numbered_first = vec!["T001".to_owned(), "T129".to_owned()];
+    let numbered_then_title = vec!["T001".to_owned(), "T000".to_owned()];
     for (view, number, asked, expected) in [
         (
             json!({"sort": "title"}),
@@ -1839,7 +1858,7 @@ async fn a_chosen_sort_is_not_the_guards() {
             json!({"rows": 2}),
             Some(5),
             None,
-            ("title", false, &by_title),
+            ("title", false, &numbered_then_title),
         ),
         (json!({}), None, Some("title"), ("title", true, &by_title)),
         (
