@@ -5,7 +5,7 @@
 //! else it refuses ([`world::World::enter`]). Each step says what it saw, and
 //! the first thing that is not so ends the run and says what was there instead.
 //!
-//!     messages_e2e --synapse <its folder> --port <port>
+//!     messages_e2e --synapse <its folder> --port <port> [--strict] [--answers <times>]
 //!
 //! What stands in for something: a bridge ([`homeserver::Homeserver::by_hand`]
 //! writes its state and speaks for its people, as a bridge does through the same
@@ -33,22 +33,27 @@ mod world;
 
 #[cfg(target_os = "linux")]
 fn main() {
-    let (mut synapse, mut port) = (std::path::PathBuf::new(), 0);
+    let mut asked = steps::Asked::default();
     let mut given = std::env::args().skip(1).peekable();
     if given.next_if(|first| first == "--window").is_some() && given.peek().is_none() {
         // keeperd started this as keeper's window.
         return window::run();
     }
     while let Some(name) = given.next() {
+        if name == "--strict" {
+            asked.strict = true;
+            continue;
+        }
         let value = given.next().unwrap_or_default();
         match name.as_str() {
-            "--synapse" => synapse = value.into(),
-            "--port" => port = value.parse().unwrap_or(0),
+            "--synapse" => asked.synapse = value.into(),
+            "--port" => asked.port = value.parse().unwrap_or(0),
+            "--answers" => asked.answers = value.parse().unwrap_or(0),
             _ => refuse(&format!("unknown argument: {name}")),
         }
     }
     match world::World::enter() {
-        Ok(world) => steps::run(&world, &synapse, port),
+        Ok(world) => steps::run(&world, &asked),
         Err(why) => refuse(&why),
     }
 }

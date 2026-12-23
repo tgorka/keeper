@@ -151,6 +151,8 @@ pub struct Report {
     steps: Vec<Step>,
     /// What is known not to hold yet, and did not.
     faults: Vec<String>,
+    /// Whether a known fault ends the run like any other.
+    strict: bool,
 }
 
 struct Step {
@@ -165,13 +167,14 @@ fn ms(took: Duration) -> u64 {
 }
 
 impl Report {
-    pub fn new(world: &World) -> Self {
+    pub fn new(world: &World, strict: bool) -> Self {
         let log = world.logs.join("messages-e2e.log");
         Self {
             log: std::fs::File::create(log).expect("the log"),
             at: world.logs.join("report.json"),
             steps: Vec::new(),
             faults: Vec::new(),
+            strict,
         }
     }
 
@@ -230,12 +233,17 @@ impl Report {
     }
 
     /// `what` should hold and is known not to, until `until` is done: the run goes on
-    /// and says so, with what was `seen`, here and at its end.
+    /// and says so, with what was `seen`, here and at its end. A strict run ends here.
+    #[track_caller]
     pub fn should_hold(&mut self, what: &str, until: &str, held: bool, seen: impl std::fmt::Debug) {
         if held {
             self.say(&format!("  ok  {what} (known not to: that can go)"));
             return;
         }
+        assert!(
+            !self.strict,
+            "WRONG, until {until}: {what}\n  seen: {seen:#?}"
+        );
         self.say(&format!(
             "  !!  KNOWN FAULT, until {until}: not so: {what}\n{seen:#?}"
         ));

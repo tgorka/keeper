@@ -416,7 +416,8 @@ the timings (`report.json`) stay in `src-tauri/target/messages-e2e/`. It is no p
 | Logs | `keeper.log` as a person has it, and at `keeper_core=trace`: no message, no name or topic of a room, no person's or file's name, no password, token or recovery key. Ids of accounts, rooms and events are there |
 
 A line `KNOWN FAULT` says what keeper should do and does not yet, with the events, and what will mend it. It does not end
-the run; anything else that is not so does.
+the run, but with `--strict` it does; anything else that is not so always does. `--answers 100` only answers invitations, a
+hundred times two: a sync that crosses the join shows itself once in a while.
 
 ## For whoever builds a part
 
