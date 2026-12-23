@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "4c9d7fe8cd8a2f0ecfc219b5bf26d25f406cea4362ffe7cd3225a9fd41d2a6ee";
+export const CATALOGUE_DIGEST = "89562243a95ba2114cd59e9d8d53c105d2dd8b45926c3899d21f982805e08ad9";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -1736,7 +1736,7 @@ export type GraphEditInput = {
 
 export type GraphEditOutput = {
   created_node?: string | null;
-  filed?: GraphFiledVm | null;
+  filed?: unknown;
   kept: boolean;
   note?: string | null;
   ok: boolean;
@@ -1827,7 +1827,7 @@ export type GraphEditVm = {
   named?: string | null;
 } | {
   entry_id: string;
-  filed?: GraphFiledVm | null;
+  filed?: unknown;
   folder: string;
   kind: "unfile_entry";
 } | {
@@ -1838,14 +1838,6 @@ export type GraphEditVm = {
 } | {
   kind: "archive_tree";
   node_id: string;
-};
-
-export type GraphFiledVm = {
-  gave: GraphSaidVm;
-  had: Array<string>;
-  made: Array<string>;
-  targets: Array<string>;
-  was: GraphSaidVm;
 };
 
 export type GraphFindGroupVm = {
@@ -2351,13 +2343,6 @@ export type GraphRiverStoneVm = {
   tagged?: boolean;
   unfolded: boolean;
   view: GraphStoneViewVm;
-};
-
-export type GraphSaidVm = {
-  description?: string | null;
-  properties: Record<string, unknown>;
-  tags: Array<string>;
-  title?: string | null;
 };
 
 export type GraphSearchFileVm = {

@@ -352,6 +352,30 @@ async fn a_filing_that_could_not_read_is_asked_again() {
     assert_eq!(w.row("kg_nodes", &id(WAITS))["title"], "Ferry times");
 }
 
+/// Planned by somebody who read nothing of the drive, a filing clears nothing:
+/// the app's graph panel plans by itself.
+#[tokio::test(flavor = "current_thread")]
+async fn a_filing_planned_without_the_drive_clears_nothing() {
+    let w = window("personal", &["ana"]);
+    moved(&w, OUTSIDE_TITLE, json!({}), SAYS);
+    let edit = keeper_graph_api::GraphEditVm::strict(&filing(E + NOTES)).expect("an edit");
+    let graph = crate::ui::Graph::new(w.replica.as_ref(), DB).reading(Some(reads));
+    let mut n = 90_000;
+    let mut mint = || {
+        n += 1;
+        id(n)
+    };
+    let overlay = crate::ui::Overlay::empty();
+    let planned = crate::ui::plan(&graph, &overlay, &edit, &|_| None, &mut mint).expect("planned");
+    let all = planned.change.payload()["ops"]
+        .as_array()
+        .cloned()
+        .expect("operations");
+    assert_eq!(ops(&all, "archive_edge").len(), 2);
+    assert!(ops(&all, "update_node").is_empty(), "{all:?}");
+    assert!(planned.unread);
+}
+
 /// The zones every drive has clear nothing either, whatever case their folders
 /// are written in; nor does a folder the map marks, as an untrusted
 /// connection's is.

@@ -3,7 +3,8 @@ import type { GraphSaidVm } from "./GraphSaidVm";
 
 /**
  * What filing an item changed of its node: kept by whoever may take it back,
- * until then, and nowhere else.
+ * until then, and nowhere else. The catalogue says no more of it than that it
+ * is there (B3): it is handed back as it came, and by keeper's window alone.
  */
 export type GraphFiledVm = { 
 /**

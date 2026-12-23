@@ -10,12 +10,7 @@
  * Whether an item is its person's own text (`keeper:written`, D-59) is no business of anything here.
  */
 import type { CoreClient } from "@/lib/core";
-import type {
-  DomainVm,
-  GraphEditOutput,
-  GraphEditVm,
-  GraphFiledVm,
-} from "@/lib/core/gen/operations";
+import type { DomainVm, GraphEditVm } from "@/lib/core/gen/operations";
 import {
   directoryEntry,
   entryOf,
@@ -29,6 +24,8 @@ import {
   textOf,
 } from "@/lib/drive-inbox";
 import { logFailure } from "@/lib/failure";
+import type { GraphEditAnswerVm } from "@/lib/ipc/gen/GraphEditAnswerVm";
+import type { GraphFiledVm } from "@/lib/ipc/gen/GraphFiledVm";
 
 /** Where an item can be filed: a collection of its own domain. */
 export interface Place {
@@ -82,13 +79,13 @@ async function edit(
   client: CoreClient,
   at: DomainVm,
   change: GraphEditVm,
-): Promise<{ answer: Partial<GraphEditOutput>; refused: string | null }> {
+): Promise<{ answer: Partial<GraphEditAnswerVm>; refused: string | null }> {
   try {
     const raw: unknown = await client.call("graph.edit", {
       target: { server: at.server, domain: at.domain },
       edit: change,
     });
-    const answer = isRecord(raw) ? (raw as Partial<GraphEditOutput>) : {};
+    const answer = isRecord(raw) ? (raw as Partial<GraphEditAnswerVm>) : {};
     const refused = answer.ok === true ? null : (answer.sentence ?? "keeper did not say why.");
     return { answer, refused };
   } catch (raw) {
@@ -99,7 +96,7 @@ async function edit(
 }
 
 /** The change `answer` keeps, while nobody has said what became of it. */
-const requestOf = ({ kept, request_id }: Partial<GraphEditOutput>) =>
+const requestOf = ({ kept, request_id }: Partial<GraphEditAnswerVm>) =>
   kept === true ? (request_id ?? null) : null;
 
 /**

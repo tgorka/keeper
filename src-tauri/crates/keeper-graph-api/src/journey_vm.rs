@@ -107,6 +107,7 @@ pub struct GraphEditAnswerVm {
     pub unread: Option<bool>,
     /// What filing an item changed: `unfile_entry` takes it back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "serde_json::Value")]
     #[ts(optional)]
     pub filed: Option<crate::GraphFiledVm>,
 }

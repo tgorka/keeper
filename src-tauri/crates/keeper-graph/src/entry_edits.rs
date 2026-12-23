@@ -1304,12 +1304,12 @@ pub(super) fn file(
         return Err("This item still lies in the inbox.".to_owned());
     }
     let summary = format!("File {}", quoted(&item.name));
-    let clean = !graph.outside(&path) && !in_a_marked_folder(graph, overlay, folders)?;
+    // A caller that read nothing of the drive clears nothing either.
+    let zones = graph.item.as_ref().is_some_and(|item| item.zones.is_some());
+    let clean = zones && !graph.outside(&path) && !in_a_marked_folder(graph, overlay, folders)?;
     let says = words(graph, item, &path).filter(|_| clean);
     let note = match (clean, &says) {
-        (false, _) if !graph.item.as_ref().is_some_and(|item| item.zones.is_some()) => {
-            Some(ZONES_UNREAD)
-        }
+        (false, _) if !zones => Some(ZONES_UNREAD),
         (true, None) if !item.dir && markdown(&item.name) => Some(WORDS_UNREAD),
         _ => None,
     };

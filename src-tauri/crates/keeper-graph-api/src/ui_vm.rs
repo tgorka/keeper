@@ -322,7 +322,8 @@ pub struct GraphSaidVm {
 }
 
 /// What filing an item changed of its node: kept by whoever may take it back,
-/// until then, and nowhere else.
+/// until then, and nowhere else. The catalogue says no more of it than that it
+/// is there (B3): it is handed back as it came, and by keeper's window alone.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(export)]
 pub struct GraphFiledVm {
@@ -476,6 +477,7 @@ pub enum GraphEditVm {
         entry_id: String,
         folder: String,
         #[serde(default)]
+        #[schemars(with = "serde_json::Value")]
         #[ts(optional)]
         filed: Option<Box<GraphFiledVm>>,
     },

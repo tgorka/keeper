@@ -8,6 +8,7 @@
  * It is a fixture: the contract is `keeper-files`' `module.rs` and `keeper-graph`'s `entry_edits.rs`.
  */
 import type { GraphCypherCellVm, GraphEditVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import type { GraphFiledVm } from "@/lib/ipc/gen/GraphFiledVm";
 import {
   findNodes,
   growRiver,
@@ -158,10 +159,11 @@ function edit(change: GraphEditVm, domain: string): unknown {
     if (node === undefined || held === undefined) return undefined;
     growRiver.move(id, held.parent);
     if (change.kind === "unfile_entry") {
-      const [target] = change.filed?.targets ?? [];
+      const filed = change.filed as GraphFiledVm | undefined;
+      const [target] = filed?.targets ?? [];
       if (target !== undefined) TARGETS.set(id, target);
-      node.title = change.filed?.was.title ?? node.title;
-      node.tags = change.filed?.was.tags ?? [];
+      node.title = filed?.was.title ?? node.title;
+      node.tags = filed?.was.tags ?? [];
       return { ...kept, created_node: null };
     }
     const target = TARGETS.get(id);
