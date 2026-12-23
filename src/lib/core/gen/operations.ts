@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "6bbb43f131d71268c8cf323dbf653c291a27357edec9d9bf23c2f1f5b285cf35";
+export const CATALOGUE_DIGEST = "cd1781e76b98ec79788c54d08e98072afdc85959b1e32c82bbccf1325e26f15b";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -1966,14 +1966,12 @@ export type GraphDiscardOutput = {
 };
 
 /**
- * `graph.edit` (RJ/AD-3): one edit a person asks for, planned over the
- * domain's replica; kept in this device's queue, or proposed from a door
- * that writes only proposals.
+ * One edit, kept in this device's queue, or proposed from a door that
+ * writes only proposals.
  */
 export type GraphEditInput = {
   /**
-   * The edit, as JSON on the command line (`--edit`); decoded strictly
-   * ([`GraphEditVm::strict`]).
+   * The edit, as JSON on the command line (`--edit`).
    */
   edit: GraphEditVm;
   target: GraphEditTarget;
@@ -1981,10 +1979,13 @@ export type GraphEditInput = {
 
 export type GraphEditOutput = {
   created_node?: string | null;
+  filed?: unknown;
   kept: boolean;
+  note?: string | null;
   ok: boolean;
   request_id?: string | null;
   sentence: string;
+  unread?: boolean | null;
 };
 
 export type GraphEditTarget = {
@@ -2062,6 +2063,16 @@ export type GraphEditVm = {
 } | {
   kind: "hold_entry";
   node_id: string;
+} | {
+  entry_id: string;
+  folder?: string | null;
+  kind: "file_entry";
+  named?: string | null;
+} | {
+  entry_id: string;
+  filed?: unknown;
+  folder: string;
+  kind: "unfile_entry";
 } | {
   before: string;
   kind: "sync_document";

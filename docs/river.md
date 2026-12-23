@@ -10,9 +10,9 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 
 | Place | Lives on | On its flag | On its stone |
 | --- | --- | --- | --- |
-| Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose one of the stone's drives, start, pause, finish; a drive that can take none is listed with the reason; the recordings of every drive, also those whose files are only on the server, each with its meeting under it ([calendar.md](calendar.md)); its settings, each with whose value it is |
+| Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose one of the stone's drives, start, pause, finish; a drive that can take none is listed with the reason; the recordings of every drive, also those whose files are only on the server, each with its meeting under it ([calendar.md](calendar.md)); one opens in keeper's player beside its transcript; its settings, each with whose value it is |
 | Calendar | the drives' module `calendar` | how many events are today | the days of every drive's calendars: a day, a week or a month, and the way from them; a day opens with its journal, an event with what is tied to it. Only where a drive has the module ([calendar.md](calendar.md)) |
-| Inbox | the drives' module `inbox`, whatever each calls it | how many wait, or are to be reviewed | what is new, in progress and to review in every drive, newest first, each with its drive and the place it is meant for; `Work on it` moves one to progress. Only where a drive has an `inbox` |
+| Inbox | the drives' module `inbox`, whatever each calls it | how many wait, or are to be reviewed | what is new, in progress and to review in every drive, newest first, each with its drive and the place it is meant for; `Work on it` moves one to progress, `File` puts it into its place, and `Undo` takes that back. Only where a drive has an `inbox` |
 | Messages | a stone of its own | unread, or who needs an answer | chats and agent conversations; each opens where it is read |
 | Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
@@ -58,8 +58,18 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   its place; the next one waits again. Made on All drives, a drive's top or the inbox itself, it waits without a place. In
   a drive without an `inbox` everything goes where it always went, and a new folder always does. Files up to 2.9 MB are
   added from the map; larger ones in Files.
+- **`File` gives an item its place.** One press on the inbox's stone moves its file into the folder it is meant for, the
+  same file with its history, and the map follows. `Another place` asks for a folder by its name, as `File` does for an
+  item without a place. Where the folder has a file of that name, keeper asks for another one and moves nothing. A filed
+  document says what it is: its title, description, tags, properties and links come from its text, and a title or tag you
+  gave it stays. In a folder that holds outside content itself, it stays marked as that and its text is not read.
+- **`Undo` takes a filing back** into the list it came from, with the place it was meant for; what you saved in the file
+  meanwhile stays. It is offered until keeper's window closes or the file is moved, renamed or deleted; after that you
+  move it like any file. If keeper stopped between the file and the map, or a file was moved in or out of the inbox by
+  hand, the stone says that the map has it somewhere else, and `Let the map follow` puts that right. A server out of
+  reach is no such case: the change waits on this device and goes by itself.
 - **An agent may read a note you began in keeper** while it waits there (D-59), and nothing you uploaded. Once another
-  program or an upload changes that note, it counts as uploaded.
+  program or an upload changes that note, it counts as uploaded. Filing and its undo change nothing of that.
 - **Pin** what stands in the river with the control at its head or `P`, a file from its menu. Five flags fit. A slot keeps
   its place when another empties; right click a flag to move it or take it down.
 - **Back and Forward** are the arrows before the path, `Alt ←` and `Alt →`, `[` and `]`, or the mouse's own buttons. They
@@ -81,6 +91,13 @@ recording of the screen, the transcript, and each drive's folder, which is chose
 Settings, and counts from the next recording. Beside each stands whose value it is: `all your devices` while
 you are signed in to an account, which carries these settings to every device of yours, else `this device`; `keeper's own`; or the
 settings file that decides it, and such a setting is off here, for a change would not count. A drive's folder is this device's alone. What nothing on this device follows is not shown.
+
+**A recording opens over the map**, in keeper's own player beside its transcript, where a line leads to its moment; without a
+transcript it says `No transcript yet`. It opens paused. One whose sound is only on the server says how large it is and offers
+`Fetch`; its transcript can be read before that, and is corrected where keeper's index has the recording, as in the Recordings view. `Stop` asks for no
+further file, while the one on its way still comes. What was fetched stays in keeper's cache on this device and is not asked
+about again while it is there; the row goes on saying `On the server`, for the drive's folder does not have it. Closing leads
+back to the row, in the list as it was. For another player, `Reveal` on the row shows the recording's folder.
 
 A recording can be paused on Linux. On a Mac it cannot be yet.
 
@@ -110,9 +127,9 @@ registry, called after the module:
 | `node/settings/v1` | `<module>.settings` | its settings, each with whose value it is; as data, which its view puts on the stone |
 | `node/open/v1` | `<module>.open` | how it opens a node; the only one that draws |
 
-Views, new actions and settings are mounted today: Recordings has all three, the Calendar and the Inbox a view; `node/open/v1` is declared, and nothing
-asks for its fills yet. All four hand a fill the same `NodeSlotProps`: the `module`, the `space` it stands in, in `at` its node in each drive that
-has one, and in `settings` the nodes that say they configure it (`keeper:configures`), which only the fill of its settings is given. To add a module:
+Recordings has all four, the Calendar and the Inbox a view. All four hand a fill the same `NodeSlotProps`: the `module`, the `space` it stands in,
+in `at` its node in each drive that has one (none in `node/open/v1`, since what is opened may have no node), in `settings` the nodes that say they configure it (`keeper:configures`), which only the fill of its
+settings is given, and in `opened` what a person opened, which only a fill of `node/open/v1` is given. To add a module:
 
 1. Declare its fills in `keeper-app-api` (`contributions.rs`), then write the registry's snapshot with
    `KEEPER_WRITE_CATALOGUE=1 cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-cli the_registry_snapshot_is_the_composition`.
@@ -132,9 +149,51 @@ has one, and in `settings` the nodes that say they configure it (`keeper:configu
    on its stone. Bind it behind `laterSettings` (`later.tsx`) and name its file in the check's `PRESSED_PLACES`: nothing of it is
    loaded, read or looked for before a person opens the settings. `recordings-settings.ts` is one.
 
+6. If it opens its own things, give their rows the target `{ to: "open", what: { module, id, title } }`: the map hands `what` back and
+   looks only at its module and its title. Write what draws it as a component that takes `opened`, finds the thing by its `id`, and fills
+   the frame it stands in (`src/lib/contributions/node-open.tsx`). The frame is the same for every module: the title, `Back to river`,
+   Escape, and the map under it as it was, with the focus back on the row. Where the component needs Escape itself, it calls
+   `preventDefault`. Bind it in `NODE_OPENERS` there, behind `pressedFill`, not in `nodes.tsx`, and name its file in `PRESSED_PLACES`:
+   frame and fill come with the press, and until both are here the press can be taken back. Whatever has to be fetched says its size
+   first and waits for a press. `recordings-open.tsx` is one.
+
+What no fill opens is opened as ever: a folder is walked into, and a file has the viewer it has (`LeafViewer`, or its own window on a
+desktop), also in a folder of a module with such a fill. A node says `keeper:module` only when it is a folder, so a row of the map
+itself never asks for a fill. A story that wants one to, for a web page or another source, decides it in `openViewer` of
+`river-view.tsx`, before a file's window is opened, and sets the same `opened`.
+
 keeper asks each drive's graph for the nodes when the map is opened, without holding it up, and again when that graph moves.
 A graph with several nodes of one module gives the first in the map's order. A module no fill is called after is a plain list that keeps its
 properties, and so is every module on the web page and in a node's own window, which mount no fill.
+
+### A module that says what is so now
+
+`activity` and `settings` have no text of their own in the graph: `graph.level` makes their three levels when somebody
+reads them ([D-78](decisions.md), [local-api.md](local-api.md#reading-by-level-graphlevel)). Each is the sum of its
+**parts**, and a part answers on the node of its own module too, so `jobs` in `activity` has levels as soon as a drive
+has that node. To give a module below `activity` or `settings` its levels:
+
+1. Write a `LiveReads` (`keeper_graph_api::live`) in the crate that owns the reading, as `keeper-jobs/src/live.rs` does.
+   It gives a `LiveSaid`: `brief`, a few words for the sum's one sentence; `sentence`, which stands alone; and `lines`,
+   what there is to it, what matters most first. The bounds and the levels are made of these for every part alike
+   (`keeper-graph/src/live.rs`).
+2. Name it in a `LivePart` with the module's id and its title, and add that to `Live` in both compositions:
+   `keeper-daemon/src/desktop.rs` and `keeper-cli/src/compose.rs`. Nothing else is edited.
+3. Keep the making of the words in a pure function, and test it over every state.
+
+What a part may say:
+
+- **Only what belongs to the domain and every member of it may read.** An agent on the local socket hears the same as the
+  person, and a part is not told who asks. What is for keeper's own window alone, as this device's figures are, is no part: its
+  stone says it.
+- **No secret and no reference to one, no account, no path outside the drives, nothing of another domain.** Do not pass on
+  an error's own text or a sentence somebody else wrote: both may hold any of these.
+- **What is not known is an error with its reason, never a zero.** A time is written out (`utc_minute`), since the text may
+  be read later.
+- **Nothing is written for a reading, and no server is asked**: no graph event, no row, no file, no subscription.
+
+The map does not ask for these levels. A frame stands while the map is open, so a reading in it would grow old unseen; a
+stone gets its reading from its feed, which follows it.
 
 ### What the map makes of it
 

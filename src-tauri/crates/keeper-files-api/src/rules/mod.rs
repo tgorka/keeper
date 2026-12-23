@@ -15,7 +15,7 @@ mod commit;
 mod decide;
 mod helpers;
 mod history;
-mod parse;
+pub(crate) mod parse;
 mod propose;
 mod reads;
 mod reversal;

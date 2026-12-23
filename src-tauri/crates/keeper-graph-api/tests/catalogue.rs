@@ -393,6 +393,41 @@ impl Facts for CaseFacts {
     }
 }
 
+/// What every kind of edit has in common is said once in the schema (B3), and it
+/// admits the same as before: an edit of a kind it has, never a word, a list or
+/// nothing in its place.
+#[test]
+fn the_edit_schema_says_once_that_an_edit_is_an_object() {
+    let input = (op("graph.edit").input)();
+    let edit = &input.as_value()["$defs"]["GraphEditVm"];
+    let kinds = edit["oneOf"].as_array().expect("the kinds");
+    assert_eq!(edit["type"], "object");
+    assert!(kinds.len() > 20 && kinds.iter().all(|kind| kind.get("type").is_none()));
+    let edit = validator("graph.edit");
+    let asked = |edit: Value| json!({"target": target(), "edit": edit});
+    let entry = "01JENTRY000000000000000001";
+    for taken in [
+        json!({"kind": "file_entry", "entry_id": entry}),
+        json!({"kind": "unfile_entry", "entry_id": entry, "folder": entry, "filed": {}}),
+        json!({"kind": "move_topic", "node_id": entry, "from": "a", "to": "b"}),
+        json!({"kind": "set_property", "node_id": entry, "key": "k",
+               "value": {"kind": "text", "value": "v"}}),
+    ] {
+        assert!(edit.is_valid(&asked(taken.clone())), "{taken}");
+    }
+    for refused in [
+        json!("file_entry"),
+        json!(null),
+        json!([]),
+        json!(1),
+        json!({}),
+        json!({"kind": "file_entry"}),
+        json!({"kind": "set_property", "node_id": entry, "key": "k", "value": "v"}),
+    ] {
+        assert!(!edit.is_valid(&asked(refused.clone())), "{refused}");
+    }
+}
+
 fn expected(gate: &Gate) -> Value {
     match gate {
         Gate::Pass => json!("pass"),

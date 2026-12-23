@@ -7,7 +7,8 @@
  * `stone=companion` is the companion's own feed over `companion-fixture.ts`; `companion` names its
  * state (`on`, `down`, `readers`…) and `shelf` its shelf. `stone=people` is the People place over
  * `messenger/people-place.ts`. `stone=inbox` is the inbox over the two drives of
- * `river-inbox-fixture.ts`; `away` names one that is not reached.
+ * `river-inbox-fixture.ts`, where `File` and `Undo` do their work; `away` names one that is not reached,
+ * and `asks` shows the question of a place.
  */
 import "@/index.css";
 import "@/components/graph-journey/river.css";
@@ -24,12 +25,13 @@ import { PlaceBank, PlaceStone } from "@/components/graph-journey/places/place-s
 import { placesLayout } from "@/components/graph-journey/places/slots";
 import { VisitControls } from "@/components/graph-journey/places/visit-controls";
 import type { CoreClient } from "@/lib/core";
-import { readInbox, workOn } from "@/lib/drive-inbox";
+import { type FiledItem, fileItem, undoFiling } from "@/lib/drive-filing";
+import { type Inbox, type InboxItem, readInbox, workOn } from "@/lib/drive-inbox";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { Shelf } from "@/lib/ipc/gen/Shelf";
 import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
 import { companionVm } from "@/lib/places/companion";
-import { type InboxRead, inboxVm } from "@/lib/places/inbox";
+import { type FilingState, type InboxRead, inboxVm } from "@/lib/places/inbox";
 import { companionFake } from "./companion-fixture";
 import { usePeoplePlace } from "./messenger/people-place";
 import { RIVER_DOMAIN, TEAM_DOMAIN } from "./river-fixture";
@@ -107,6 +109,7 @@ shapeInbox();
 function useInboxPlace() {
   const [read, setRead] = useState<InboxRead[] | null>(null);
   const [asked, setAsked] = useState(0);
+  const [filed, setFiled] = useState<FiledItem[]>([]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: `asked` is the ask to read again.
   useEffect(() => {
     const at = [
@@ -120,11 +123,52 @@ function useInboxPlace() {
     void Promise.all(at.map(one)).then(setRead);
   }, [asked]);
   if (read === null) return null;
-  return inboxVm(read, async (inbox, item) => {
+  const again = () => setAsked((n) => n + 1);
+  const held = read[0].held;
+  const nothing = () => null;
+  const filing: FilingState = {
+    filed,
+    ask:
+      params.has("asks") && held !== null
+        ? {
+            kind: "place",
+            inbox: held.inbox,
+            item: held.items[0],
+            words: "jo",
+            found: [{ nodeId: "m-journal", title: "journal", within: "wiki" }],
+            chosen: null,
+          }
+        : null,
+    do: {
+      async file(inbox, item) {
+        if (item.target === null) return "The map asks where it goes.";
+        const came = await fileItem(drives, inbox, item, item.target);
+        if (came.kind === "filed") setFiled((was) => [came.item, ...was]);
+        again();
+        return null;
+      },
+      async undo(item) {
+        const { said } = await undoFiling(drives, item);
+        setFiled((was) => was.filter((one) => one !== item));
+        again();
+        return said;
+      },
+      elsewhere: nothing,
+      words: nothing,
+      choose: nothing,
+      name: nothing,
+      cancel: nothing,
+      answer: async () => null,
+      finish: async () => null,
+      follow: async () => null,
+    },
+  };
+  const work = async (inbox: Inbox, item: InboxItem) => {
     const said = await workOn(drives, inbox, item);
-    setAsked((n) => n + 1);
+    again();
     return said;
-  });
+  };
+  return inboxVm(read, work, filing);
 }
 
 function Study() {

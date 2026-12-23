@@ -1,14 +1,18 @@
 /**
- * The drives' inboxes on the river map (graph-modules E04 S3): what is new, what is worked on and what
- * waits for the person's look, of every drive that has an `inbox`, newest first, each with the place it
- * is meant for.
+ * The drives' inboxes on the river map (graph-modules E04 S3, S4): what is new, what is worked on and
+ * what waits for the person's look, of every drive that has an `inbox`, newest first, each with the
+ * place it is meant for. `File` gives an item its place, that one or another, and `Undo` takes it back
+ * for as long as this window is open and the item is where it was filed.
  *
  * {@link inboxVm} is the whole of what the place says, over plain values; {@link InboxPlace} reads the
  * drives and publishes. A drive that is not reached is named, and leaves the others theirs.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useStore } from "zustand";
+import { createStore } from "zustand/vanilla";
 import type {
   PlaceAct,
+  PlaceFace,
   PlaceReading,
   PlaceRow,
   PlaceVm,
@@ -17,10 +21,24 @@ import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { type CoreWatch, coreClient } from "@/lib/core";
 import { countLabel } from "@/lib/count-label";
 import {
+  backInTheInbox,
+  canUndo,
+  type FiledItem,
+  type FoundPlace,
+  fileItem,
+  findPlaces,
+  finishFiling,
+  nameRefusal,
+  type Place,
+  stillWaits,
+  undoFiling,
+} from "@/lib/drive-filing";
+import {
   INBOX_LISTS,
   type Inbox,
   type InboxItem,
   type InboxList,
+  type LeftBehind,
   readInbox,
   workOn,
 } from "@/lib/drive-inbox";
@@ -44,7 +62,7 @@ const LISTS: Record<InboxList, string> = {
 export interface InboxRead {
   at: NodeAt;
   /** `null` until it was read once. */
-  held: { inbox: Inbox; items: InboxItem[] } | null;
+  held: { inbox: Inbox; items: InboxItem[]; left?: LeftBehind[] } | null;
   /** The last read did not reach it. */
   failed: boolean;
 }
@@ -52,21 +70,90 @@ export interface InboxRead {
 /** Mark `item` as worked on; a sentence is why the map or the drive did not take it. */
 type Work = (inbox: Inbox, item: InboxItem) => Promise<string | null>;
 
+/** What is asked before an item is filed: where it goes, or what it is called there. */
+export type FilingAsk = { inbox: Inbox; item: InboxItem } & (
+  | { kind: "place"; words: string; found: FoundPlace[] | null; chosen: Place | null }
+  | { kind: "name"; place: Place; taken: string; name: string }
+);
+
+/** Filing as the stone offers it. */
+export interface FilingState {
+  /** What was filed from this window and can be taken back, the last first. */
+  filed: readonly FiledItem[];
+  ask: FilingAsk | null;
+  do: {
+    /** File it where it is meant to go, or ask where. */
+    file(inbox: Inbox, item: InboxItem): Promise<string | null>;
+    /** Ask for another place than the one it is meant for. */
+    elsewhere(inbox: Inbox, item: InboxItem): null;
+    words(words: string): void;
+    choose(place: Place): void;
+    name(name: string): void;
+    /** File it as it was answered. */
+    answer(): Promise<string | null>;
+    cancel(): void;
+    undo(item: FiledItem): Promise<string | null>;
+    /** Let the map follow a file that left the inbox. */
+    finish(item: Pick<LeftBehind, "domain" | "server" | "nodeId">): Promise<string | null>;
+    /** Let the map follow a file that is in the inbox. */
+    follow(inbox: Inbox, item: InboxItem): Promise<string | null>;
+  };
+}
+
+const FOLLOW = "Let the map follow";
+
 const things = (count: number) => countLabel(count, { one: "item", many: "items" });
 
-function itemRow(item: InboxItem, inbox: Inbox, work: Work): PlaceRow {
-  const act: PlaceAct = {
-    id: "work",
-    label: "Work on it",
-    icon: "arrow",
-    run: () => work(inbox, item),
-  };
+function itemRow(
+  item: InboxItem,
+  inbox: Inbox,
+  work: Work,
+  filing: FilingState | undefined,
+): PlaceRow {
+  const acts: PlaceAct[] = [];
+  const astray = filing !== undefined && item.astray === true;
+  if (filing !== undefined) {
+    if (astray) {
+      acts.push({
+        id: "follow",
+        label: FOLLOW,
+        icon: "arrow",
+        run: () => filing.do.follow(inbox, item),
+      });
+    }
+    acts.push({
+      id: "file",
+      label: "File",
+      icon: "check",
+      run: () => filing.do.file(inbox, item),
+    });
+    if (item.target !== null && !astray) {
+      acts.push({
+        id: "elsewhere",
+        label: "Another place",
+        icon: "folder",
+        run: () => filing.do.elsewhere(inbox, item),
+      });
+    }
+  }
+  if (!astray && item.list !== "progress" && inbox.lists.progress !== undefined) {
+    acts.push({
+      id: "work",
+      label: "Work on it",
+      icon: "play",
+      run: () => work(inbox, item),
+    });
+  }
   const folder = item.path.slice(0, Math.max(0, item.path.lastIndexOf("/")));
   const { domain, server, drive, entryId, nodeId } = item;
   return {
     id: `item:${server} ${domain} ${entryId}`,
     title: item.title,
-    detail: item.target === null ? "No place yet" : `For ${item.target.title}`,
+    detail: astray
+      ? "The map has it somewhere else"
+      : item.target === null
+        ? "No place yet"
+        : `For ${item.target.title}`,
     icon: item.folder ? "folder" : "file",
     drive: { domain, server },
     atMs: item.atMs,
@@ -75,7 +162,120 @@ function itemRow(item: InboxItem, inbox: Inbox, work: Work): PlaceRow {
       nodeId === null
         ? leadTo({ to: "files", domain, drive, folder, entryId })
         : { to: "node", link: nodeLink(domain, nodeId) },
-    acts: item.list === "progress" || inbox.lists.progress === undefined ? [] : [act],
+    acts,
+  };
+}
+
+/** What was filed and can be taken back, and what the map has not followed yet. */
+function doneRows(filing: FilingState | undefined, left: readonly LeftBehind[]): PlaceRow[] {
+  if (filing === undefined) return [];
+  const { filed } = filing;
+  // One whose change still waits on this device follows by itself.
+  const its = new Set(filed.flatMap((item) => (item.requestId === null ? [] : [item.nodeId])));
+  const behind = left.filter(({ nodeId }) => !its.has(nodeId));
+  const rows: PlaceRow[] = [];
+  if (filed.length > 0) {
+    rows.push({ id: "list:filed", title: "Filed", detail: things(filed.length) });
+  }
+  for (const item of filed) {
+    const { domain, server, entryId, nodeId, into } = item;
+    const acts: PlaceAct[] = [{ id: "undo", label: "Undo", run: () => filing.do.undo(item) }];
+    if (item.unread && nodeId !== null) {
+      acts.unshift({
+        id: "again",
+        label: "Read it again",
+        run: () => filing.do.finish({ domain, server, nodeId }),
+      });
+    }
+    rows.push({
+      id: `filed:${server} ${domain} ${entryId}`,
+      title: into.name.replace(/\.md$/i, ""),
+      detail: `In ${into.title}`,
+      icon: item.folder ? "folder" : "file",
+      drive: { domain, server },
+      inset: true,
+      target:
+        nodeId === null
+          ? leadTo({ to: "files", domain, drive: into.drive, folder: into.path, entryId })
+          : { to: "node", link: nodeLink(domain, nodeId) },
+      acts,
+    });
+  }
+  if (behind.length > 0) {
+    rows.push({ id: "list:left", title: "Not on the map yet", detail: things(behind.length) });
+  }
+  for (const item of behind) {
+    const { domain, server, nodeId, title } = item;
+    rows.push({
+      id: `left:${server} ${domain} ${nodeId}`,
+      title,
+      detail: "Its file left the inbox, and the map still has it here",
+      icon: "warning",
+      drive: { domain, server },
+      inset: true,
+      target: { to: "node", link: nodeLink(domain, nodeId) },
+      acts: [{ id: "finish", label: FOLLOW, run: () => filing.do.finish(item) }],
+    });
+  }
+  return rows;
+}
+
+const PLACE_WORDS = "Type a part of the folder's name.";
+
+/** What the stone asks before an item is filed; it has the stone to itself. */
+function asking(
+  ask: FilingAsk,
+  { answer, cancel, choose, name, words }: FilingState["do"],
+): Omit<PlaceFace, "rows" | "links" | "empty"> {
+  const file = (off: string | null): PlaceAct => ({
+    id: "file",
+    label: "File",
+    icon: "check",
+    main: true,
+    off,
+    run: answer,
+  });
+  if (ask.kind === "name") {
+    return {
+      lead: `“${ask.taken}” is in ${ask.place.title} already. Give this one another name.`,
+      fields: [{ id: "name", label: "Name", value: ask.name, change: name }],
+      cancel,
+      acts: [file(nameRefusal(ask.name))],
+    };
+  }
+  const { found, chosen } = ask;
+  const nothing = ask.words.trim() === "" ? PLACE_WORDS : "No folder of this drive is called so.";
+  return {
+    lead: found !== null && found.length === 0 ? nothing : `Where does “${ask.item.title}” go?`,
+    fields: [
+      {
+        id: "place",
+        label: "Folder",
+        value: ask.words,
+        placeholder: "A part of its name",
+        change: words,
+      },
+    ],
+    choices:
+      found === null || found.length === 0
+        ? []
+        : [
+            {
+              id: "places",
+              label: "Put it in",
+              value: chosen?.nodeId ?? null,
+              options: found.map(({ nodeId, title, within }) => ({
+                id: nodeId,
+                label: within === null ? title : `${within} › ${title}`,
+              })),
+              choose: (id) => {
+                const place = found.find(({ nodeId }) => nodeId === id);
+                if (place !== undefined) choose(place);
+              },
+            },
+          ],
+    cancel,
+    acts: [file(chosen === null ? "Choose where it goes." : null)],
   };
 }
 
@@ -108,7 +308,7 @@ function noteOf(drives: readonly InboxRead[]): string | null {
   );
 }
 
-export function inboxVm(drives: readonly InboxRead[], work: Work): PlaceVm {
+export function inboxVm(drives: readonly InboxRead[], work: Work, filing?: FilingState): PlaceVm {
   const waiting = drives.flatMap(({ held }) =>
     (held?.items ?? []).map((item) => ({ item, inbox: held?.inbox as Inbox })),
   );
@@ -122,8 +322,12 @@ export function inboxVm(drives: readonly InboxRead[], work: Work): PlaceVm {
       title: LISTS[list],
       detail: items.length === 0 ? "Nothing" : things(items.length),
     };
-    return [head, ...items.map(({ item, inbox }) => itemRow(item, inbox, work))];
+    return [head, ...items.map(({ item, inbox }) => itemRow(item, inbox, work, filing))];
   });
+  const done = doneRows(
+    filing,
+    drives.flatMap(({ held }) => held?.left ?? []),
+  );
   const read = drives.some(({ held }) => held !== null);
   return {
     ...INBOX_SIGN,
@@ -134,14 +338,52 @@ export function inboxVm(drives: readonly InboxRead[], work: Work): PlaceVm {
     reading: readingOf(drives, (list) => of(list).length),
     face: {
       acts: [],
-      rows: waiting.length === 0 ? [] : rows,
       total: waiting.length,
       empty: read ? "Nothing waits in the inbox." : "The inbox was not read yet.",
       links: [],
       note: noteOf(drives),
+      ...(filing?.ask == null ? {} : { ...asking(filing.ask, filing.do), empty: "" }),
+      rows: filing?.ask != null ? [] : [...done, ...(waiting.length === 0 ? [] : rows)],
     },
     ties: [],
   };
+}
+
+/** What this window filed and can take back: it outlives the map, not the window. */
+export const filedStore = createStore<{ items: readonly FiledItem[] }>(() => ({ items: [] }));
+
+const sameItem = (a: FiledItem, b: FiledItem) =>
+  a.entryId === b.entryId && a.domain === b.domain && a.server === b.server;
+
+const forget = (gone: readonly FiledItem[]) => {
+  if (gone.length === 0) return;
+  filedStore.setState(({ items }) => ({
+    items: items.filter((item) => !gone.some((one) => sameItem(one, item))),
+  }));
+};
+
+/** Put `next` in the place of the filed item it is. */
+const again = (next: FiledItem) =>
+  filedStore.setState(({ items }) => ({
+    items: items.map((item) => (sameItem(item, next) ? next : item)),
+  }));
+
+/**
+ * Undo is offered while an item is where it was filed: one moved, renamed or deleted since is let go. And
+ * a change of the map that waited is asked after: one that was refused did not take the item along.
+ */
+async function letGo({ domain, server }: NodeAt): Promise<void> {
+  const its = filedStore
+    .getState()
+    .items.filter((item) => item.domain === domain && item.server === server);
+  const stands = await Promise.all(
+    // One that cannot be looked at now is asked about the next time.
+    its.map((item) => canUndo(coreClient(), item).catch(() => true)),
+  );
+  forget(its.filter((_, n) => !stands[n]));
+  for (const item of its.filter((one, n) => stands[n] && one.requestId !== null)) {
+    if ((await stillWaits(coreClient(), item)) === false) again({ ...item, requestId: null });
+  }
 }
 
 /** A drive's graph says it moved: a burst of changes is one read, this long after its first. */
@@ -179,6 +421,7 @@ function useInboxes(at: readonly NodeAt[]): { drives: InboxRead[]; readAgain(at:
       timers.delete(one.node);
       try {
         const held = await readInbox(coreClient(), one, one.node);
+        await letGo(one);
         say(one, (was) => ({ ...was, held, failed: false }));
       } catch (raw) {
         logFailure("places.inbox")(raw);
@@ -211,6 +454,126 @@ function useInboxes(at: readonly NodeAt[]): { drives: InboxRead[]; readAgain(at:
   return { drives, readAgain };
 }
 
+const PLACE_WAIT_MS = 250;
+
+/** What filing asks and does, over the drives at `at`; `readAgain` reads one anew. */
+function useFiling(at: readonly NodeAt[], readAgain: (at: NodeAt) => void): FilingState {
+  const filed = useStore(filedStore, ({ items }) => items);
+  const [ask, setAsk] = useState<FilingAsk | null>(null);
+  // A press answers what was asked last, though the stone was not drawn again since.
+  const asked = useRef(ask);
+  const put = useCallback((next: FilingAsk | null) => {
+    asked.current = next;
+    setAsk(next);
+  }, []);
+  const looking = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(looking.current), []);
+  const stands = useRef(at);
+  stands.current = at;
+
+  const acts = useMemo<FilingState["do"]>(() => {
+    const nodeOf = (item: Pick<InboxItem, "domain" | "server">) =>
+      stands.current.find(({ domain, server }) => domain === item.domain && server === item.server);
+    /** `run`, its failure as a sentence, and the drive read again whatever came of it. */
+    const doing = async (
+      item: Pick<InboxItem, "domain" | "server">,
+      failed: string,
+      run: () => Promise<string | null>,
+    ): Promise<string | null> => {
+      try {
+        return await run();
+      } catch (raw) {
+        logFailure("places.inbox.file")(raw);
+        return syncErrorMessage(raw, failed);
+      } finally {
+        const one = nodeOf(item);
+        if (one !== undefined) readAgain(one);
+      }
+    };
+    const file = (inbox: Inbox, item: InboxItem, place: Place, name?: string) =>
+      doing(item, "This item could not be filed.", async () => {
+        const came = await fileItem(coreClient(), inbox, item, place, name);
+        if (came.kind === "taken") {
+          put({ kind: "name", inbox, item, place, taken: came.name, name: name ?? item.name });
+          return null;
+        }
+        put(null);
+        if (came.kind === "filed") {
+          forget([came.item]);
+          filedStore.setState(({ items }) => ({ items: [came.item, ...items] }));
+        }
+        return came.said;
+      });
+    const askWhere = (inbox: Inbox, item: InboxItem) => {
+      put({ kind: "place", inbox, item, words: "", found: null, chosen: null });
+      return null;
+    };
+    return {
+      file: async (inbox, item) =>
+        item.target === null ? askWhere(inbox, item) : file(inbox, item, item.target),
+      elsewhere: askWhere,
+      words(words) {
+        const was = asked.current;
+        if (was?.kind !== "place") return;
+        put({ ...was, words, chosen: null });
+        clearTimeout(looking.current);
+        looking.current = setTimeout(async () => {
+          const inboxNode = nodeOf(was.item)?.node ?? "";
+          const found = await findPlaces(coreClient(), was.item, inboxNode, words).catch((raw) => {
+            logFailure("places.inbox.places")(raw);
+            return [];
+          });
+          const now = asked.current;
+          // Typed on since, or taken back: this answer is to another question.
+          if (now?.kind === "place" && now.words === words && now.item === was.item) {
+            put({ ...now, found });
+          }
+        }, PLACE_WAIT_MS);
+      },
+      choose(place) {
+        if (asked.current?.kind === "place") put({ ...asked.current, chosen: place });
+      },
+      name(name) {
+        if (asked.current?.kind === "name") put({ ...asked.current, name });
+      },
+      async answer() {
+        const now = asked.current;
+        if (now === null) return null;
+        if (now.kind === "name") return file(now.inbox, now.item, now.place, now.name);
+        return now.chosen === null ? null : file(now.inbox, now.item, now.chosen);
+      },
+      cancel: () => put(null),
+      undo: (item) =>
+        doing(item, "This item could not be taken back.", async () => {
+          const { undone, said } = await undoFiling(coreClient(), item);
+          if (undone) forget([item]);
+          return said;
+        }),
+      finish: (item) =>
+        doing(item, "The map could not follow this item.", async () => {
+          // One filed from this window is taken back with all the map changed for it.
+          const was = filedStore
+            .getState()
+            .items.find((one) => one.nodeId === item.nodeId && one.domain === item.domain);
+          const { item: now, said } = await finishFiling(coreClient(), item, item.nodeId, was);
+          if (now !== null) again(now);
+          return said;
+        }),
+      follow: (inbox, item) =>
+        doing(item, "The map could not follow this item.", () =>
+          backInTheInbox(coreClient(), inbox, item),
+        ),
+    };
+  }, [readAgain, put]);
+
+  // The drive of the question went: so does the question.
+  const gone = ask !== null && !at.some(({ domain }) => domain === ask.item.domain);
+  useEffect(() => {
+    if (gone) put(null);
+  }, [gone, put]);
+  return useMemo(() => ({ filed, ask, do: acts }), [filed, ask, acts]);
+}
+
 /** Publishes the inbox while the map is on screen: the view of the module `inbox`, on its nodes `at`. */
 export function InboxPlace({ at }: Pick<NodeSlotProps, "at">) {
   const { drives, readAgain } = useInboxes(at);
@@ -230,7 +593,8 @@ export function InboxPlace({ at }: Pick<NodeSlotProps, "at">) {
     },
     [at, readAgain],
   );
-  const vm = useMemo(() => inboxVm(drives, work), [drives, work]);
+  const filing = useFiling(at, readAgain);
+  const vm = useMemo(() => inboxVm(drives, work, filing), [drives, work, filing]);
   useEffect(() => publishPlace(INBOX_SIGN.id, vm), [vm]);
   useEffect(() => () => publishPlace(INBOX_SIGN.id, null), []);
   return null;

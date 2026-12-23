@@ -20,12 +20,19 @@
 //! `keeper:written`, by the contract's rules and only with the node it is
 //! made with (D-59, D-64: [`marked`]).
 //!
+//! Filing gives such an item its place ([`file`]) and can be taken back
+//! ([`unfile`]), D-74. Neither has a word in `keeper:written`: the mark says
+//! whose bytes a file holds, a move changes none, and once taken away it never
+//! comes back ([`admits_mark`]).
+//!
 //! The manifest is read from the same replica (`files_entries`), never from
 //! the caller.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use keeper_files_api::drive_file::{is_untrusted, DEFAULT_UNTRUSTED};
+use keeper_files_api::drive_file::{in_a_zone, is_untrusted, DEFAULT_UNTRUSTED, INBOX_ZONES};
+use keeper_files_api::names::fold;
+use keeper_graph_api::{EntryText, GraphFiledVm, GraphSaidVm};
 use serde_json::{json, Map, Value};
 
 use super::{
@@ -33,10 +40,11 @@ use super::{
     NodeRow, Overlay, CONTAINS, EXTRA, PROFILE_NODES,
 };
 use crate::annotation::resource_node;
-use crate::protocol::change::ChangeOp;
+use crate::protocol::change::{ChangeOp, NodeFields};
 use crate::protocol::generated::revision_text;
 use crate::protocol::okf::{
-    admits_mark, later_key, title as okf_title, Member, SUPERSEDED_BY, TARGET, WRITTEN,
+    admits_mark, later_key, title as okf_title, Member, RESOURCE, STALE_AFTER, SUPERSEDED_BY,
+    TARGET, WRITTEN,
 };
 use crate::protocol::{file_ref, is_ulid, locator};
 use crate::queue::Written;
@@ -87,6 +95,13 @@ pub type DocumentReader = fn(&str, &str, &DocumentRules) -> DocumentFacts;
 /// Said of an edit that would change nothing: the graph is right already.
 pub const UNCHANGED: &str = "The map already says what this file says.";
 
+const ZONES_UNREAD: &str = "Which folders of this drive hold outside content could not be read \
+     here, so it stays marked as that.";
+const WORDS_UNREAD: &str = "Its text could not be read here, so the map does not say yet what is \
+     in it.";
+const WORDS_LEFT: &str = "Its text could not be read here, so words of it may still stand on the \
+     map.";
+const PLACE_GONE: &str = "The place it was meant for is not there any more.";
 const NOT_HERE_YET: &str =
     "This item is not in this device's copy of the drive yet: try again in a moment.";
 /// The longest chain of folders walked: two operations each, inside
@@ -102,6 +117,10 @@ const UNTRUSTED: &str = "untrusted";
 const PROFILE_VERSION: &str = "okf:profile_version";
 const DRIVE_OKF_VERSION: &str = "okf:drive_okf_version";
 const ORDER_KEY: &str = "order_key";
+/// The title the import gives a node made from outside content.
+const OUTSIDE_TITLE: &str = "outside content";
+/// Where a drive says which of its folders hold outside content too.
+const DRIVE_FILE: &str = "_drive.toml";
 
 /// One row of the drive's manifest.
 struct Entry {
@@ -132,6 +151,36 @@ pub(super) struct Added {
     pub summary: String,
     /// Set where the node carries the mark.
     pub written: Option<Written>,
+}
+
+/// What the drive holds of an item being filed or taken back, read before the
+/// change is planned: the caller is never asked what a file says.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Item {
+    /// The words of a Markdown document, where they could be read.
+    pub text: Option<String>,
+    /// The folders the drive itself calls outside content, beside the zones
+    /// every drive has. `None`: that cannot be read, so every folder is one.
+    pub zones: Option<Vec<String>>,
+}
+
+/// What a caller asks of [`file`].
+pub(super) struct Filing<'a> {
+    pub entry: &'a str,
+    /// The folder its file was moved into, by entry; `None`: wherever it lies.
+    pub folder: Option<&'a str>,
+    /// The name it had before, where it was given another.
+    pub named: Option<&'a str>,
+}
+
+/// What [`file`] came to.
+pub(super) struct Filed {
+    pub node: Option<String>,
+    pub ops: Vec<ChangeOp>,
+    pub summary: String,
+    pub filed: GraphFiledVm,
+    /// What a person should know of it, though it is done.
+    pub note: Option<&'static str>,
 }
 
 /// An edge a document gave, with its properties.
@@ -174,6 +223,145 @@ impl Graph<'_> {
                 .iter()
                 .any(|entry| matches!(self.entry(entry), Ok(Some(entry)) if entry.live))
         })
+    }
+
+    /// Whether `entry` is live in the folder `folder`, both by entry, in this
+    /// device's copy of the drive.
+    pub(crate) fn lies_in(&self, entry: &str, folder: &str) -> bool {
+        matches!(self.entry(entry), Ok(Some(entry))
+            if entry.live && entry.parent.as_deref() == Some(folder))
+    }
+
+    /// Whether this device holds every one of `edges`, whatever became of it.
+    pub(crate) fn knows(&self, edges: &[String]) -> bool {
+        edges
+            .iter()
+            .all(|id| matches!(self.edge(id), Ok(Some(_)) | Err(_)))
+    }
+
+    /// The edges archived here that an edit waiting to sync takes up again.
+    fn coming_back(&self, overlay: &Overlay) -> Result<Vec<EdgeRow>, String> {
+        let mut edges = Vec::new();
+        for id in overlay.restored_edges() {
+            edges.extend(self.edge(id).map_err(|e| e.sentence())?);
+        }
+        edges.retain(|edge| edge.lifecycle != "active");
+        Ok(edges)
+    }
+
+    /// The edges `relation` from `from`, to `to` where one is named, that are
+    /// archived or in `leaving`: the last made first.
+    fn edges_left(
+        &self,
+        (from, to): (&str, Option<&str>),
+        relation: &str,
+        leaving: &BTreeSet<&str>,
+    ) -> Result<Vec<EdgeRow>, String> {
+        let mut edges: Vec<EdgeRow> = self
+            .query(
+                "SELECT id, from_id, to_id, type, lifecycle, revision FROM kg_edges \
+                 WHERE graph = ?1 AND from_id = ?2 AND type = ?3 AND (?4 IS NULL OR to_id = ?4) \
+                 ORDER BY id DESC",
+                &[json!(self.domain), json!(from), json!(relation), json!(to)],
+            )
+            .map_err(|e| e.sentence())?
+            .iter()
+            .filter_map(EdgeRow::of)
+            .collect();
+        edges.retain(|edge| edge.lifecycle != "active" || leaving.contains(edge.id.as_str()));
+        Ok(edges)
+    }
+
+    /// `entry` and the folders above it, once this device knows that it lies in
+    /// `folder`, where one is named: a change planned on where it lay before
+    /// would leave the map as it is and say that it is right.
+    fn lying_in(&self, entry: &str, folder: Option<&str>) -> Result<Vec<Entry>, String> {
+        let lineage = self.lineage(entry)?;
+        if lineage.iter().any(|entry| !entry.live) {
+            return Err("This item is no longer on the drive.".to_owned());
+        }
+        let lies = lineage.get(1).map(|parent| parent.id.as_str());
+        if folder.is_some() && lies != folder {
+            return Err(NOT_HERE_YET.to_owned());
+        }
+        Ok(lineage)
+    }
+
+    /// The live file in which the drive of the root `root` declares its rules:
+    /// at its top or in a folder directly below, as the import looks for it.
+    /// `Err` where that cannot be told, or where there are more than one.
+    fn declaration(&self, root: &str) -> Result<Option<String>, String> {
+        let found = self
+            .query(
+                "SELECT e.id AS id FROM files_entries e JOIN files_entries p ON p.id = e.parent_id \
+                 WHERE e.domain = ?1 AND e.name = ?2 AND e.kind = 'file' AND e.lifecycle = 'live' \
+                 AND p.lifecycle = 'live' AND (p.id = ?3 OR p.parent_id = ?3) LIMIT 2",
+                &[json!(self.domain), json!(DRIVE_FILE), json!(root)],
+            )
+            .map_err(|e| e.sentence())?;
+        match found.as_slice() {
+            [] => Ok(None),
+            [one] => Ok(text(one, "id")),
+            _ => Err("This drive declares its rules twice.".to_owned()),
+        }
+    }
+
+    /// Reads through `text` what filing `entry` needs of its drive.
+    pub(crate) fn item(&self, entry: &str, text: &dyn Fn(&str) -> EntryText) -> Item {
+        let Ok(lineage) = self.lineage(entry) else {
+            return Item::default();
+        };
+        let read = |entry: &str| match text(entry) {
+            EntryText::Text(text) => Some(text),
+            _ => None,
+        };
+        let zones = lineage
+            .last()
+            .and_then(|root| self.declaration(&root.id).ok())
+            .and_then(|found| match found {
+                None => Some(Vec::new()),
+                Some(rules) => {
+                    let rules = keeper_files_api::drive_file::read(&read(&rules)?).ok()?;
+                    Some(rules.untrusted)
+                }
+            });
+        let document = lineage
+            .first()
+            .is_some_and(|entry| !entry.dir && markdown(&entry.name));
+        Item {
+            text: document.then(|| read(entry)).flatten(),
+            zones,
+        }
+    }
+
+    /// Whether `path` lies in outside content: in a zone every drive has, and
+    /// for an item being filed ([`Item`]) in one of the drive's own too. A
+    /// drive's own list only adds zones; elsewhere the import marks what lies in
+    /// those.
+    fn outside(&self, path: &str) -> bool {
+        outside(path)
+            || self.item.as_ref().is_some_and(|item| {
+                in_a_zone(path)
+                    || item
+                        .zones
+                        .as_ref()
+                        .is_none_or(|zones| is_untrusted(zones, path))
+            })
+    }
+
+    /// `from`'s active `keeper:target` edges.
+    fn target_edges(&self, from: &str) -> Result<Vec<EdgeRow>, String> {
+        Ok(self
+            .query(
+                "SELECT id, from_id, to_id, type, lifecycle, revision FROM kg_edges \
+                 WHERE graph = ?1 AND from_id = ?2 AND type = ?3 AND lifecycle = 'active' \
+                 ORDER BY id",
+                &[json!(self.domain), json!(from), json!(TARGET)],
+            )
+            .map_err(|e| e.sentence())?
+            .iter()
+            .filter_map(EdgeRow::of)
+            .collect())
     }
 
     /// Whether this domain's graph declares `name`, as this device holds it: a
@@ -378,14 +566,22 @@ fn path_of(lineage: &[Entry]) -> String {
     names.join("/")
 }
 
-/// Whether `path` lies in an outside-content zone every drive has. A drive's
-/// own list only adds zones; the import marks what lies in those.
+/// Whether `path` lies in an outside-content zone every drive has.
 fn outside(path: &str) -> bool {
     let globs: Vec<String> = DEFAULT_UNTRUSTED
         .iter()
         .map(|glob| (*glob).to_owned())
         .collect();
     is_untrusted(&globs, path)
+}
+
+/// Whether `path` lies in the inbox, under either of its names.
+fn in_the_inbox(path: &str) -> bool {
+    path.split_once('/').is_some_and(|(top, _)| {
+        INBOX_ZONES
+            .iter()
+            .any(|zone| zone.strip_suffix("/**") == Some(fold(top).as_str()))
+    })
 }
 
 fn markdown(name: &str) -> bool {
@@ -450,7 +646,7 @@ fn holds(
     };
     let siblings: Vec<&str> = siblings.iter().map(String::as_str).collect();
     let mut properties = Map::new();
-    if !outside(path) {
+    if !graph.outside(path) {
         if let Some(key) = later_key(&item.name, &siblings) {
             properties.insert(ORDER_KEY.to_owned(), json!(key));
         }
@@ -487,7 +683,7 @@ fn made_folders(
         let id = mint();
         let path = path_in(lineage, item);
         let mut node = collection_node(&id, graph.domain, &item.id, &plain_title(&item.name, true));
-        distrust(&mut node, &path);
+        distrust(graph, &mut node, &path);
         ops.push(node);
         ops.push(holds(graph, holder, item, &path, (&id, None), mint)?);
         holder = (id, None);
@@ -496,9 +692,9 @@ fn made_folders(
 }
 
 /// What a node made for something at `path` says of a zone it lies in.
-fn distrust(node: &mut ChangeOp, path: &str) {
+fn distrust(graph: &Graph<'_>, node: &mut ChangeOp, path: &str) {
     if let ChangeOp::CreateNode { properties, .. } = node {
-        if outside(path) {
+        if graph.outside(path) {
             properties.insert(INTEGRITY.to_owned(), json!(UNTRUSTED));
         }
     }
@@ -652,7 +848,7 @@ pub(super) fn add(
     // Up to the nearest folder the map already holds.
     let way = way(graph, overlay, folders)?;
     let path = path_of(&lineage);
-    let untrusted = outside(&path);
+    let untrusted = graph.outside(&path);
     let facts = match (asked.text, graph.documents) {
         (Some(document), Some(read)) if !untrusted && !entry.dir && markdown(&entry.name) => {
             let rules = graph.document_rules(overlay, &root.id)?;
@@ -674,7 +870,7 @@ pub(super) fn add(
     } else {
         resource_node(&node_id, graph.domain, &entry.id, &title)
     };
-    distrust(&mut node, &path);
+    distrust(graph, &mut node, &path);
     if let (
         ChangeOp::CreateNode {
             description,
@@ -751,42 +947,116 @@ pub(super) fn hold(
     if folders.is_empty() || lineage.iter().any(|e| !e.live) {
         return Err("This item is no longer on the drive.".to_owned());
     }
-    let way = way(graph, overlay, folders)?;
-    let leaving = overlay.archived_edges();
-    let mut held = false;
-    let mut ops = Vec::new();
-    for edge in graph.folder_edges(node_id)? {
-        if leaving.contains(edge.id.as_str()) {
-            continue;
-        }
-        if way.missing.is_empty() && edge.from == way.holder.node.id && !held {
-            held = true;
-            continue;
-        }
-        let from = current(graph, overlay, &edge.from)?;
-        ops.push(ChangeOp::ArchiveEdge {
-            expected_revision: super::latest(
-                &edge.revision,
-                overlay.accepted(|m| &m.edges, &edge.id),
-            ),
-            id: edge.id,
-            from_lifecycle_revision: from.lifecycle_revision,
-            to_lifecycle_revision: now.lifecycle_revision.clone(),
-        });
-    }
-    let waits = overlay.created_edges().iter().any(|edge| {
-        edge.to == node_id && edge.relation == CONTAINS && edge.from == way.holder.node.id
-    });
-    if !held && !waits {
-        let holder = made_folders(graph, &lineage, &way, &mut ops, mint)?;
-        let path = path_of(&lineage);
-        let member = (node_id, Some(now.lifecycle_revision.clone()));
-        ops.push(holds(graph, holder, item, &path, member, mint)?);
-    }
+    let place = (item, folders, lineage.as_slice());
+    let ops = placed(graph, overlay, &now, place, Before::Left, mint)?;
     if ops.is_empty() {
         return Err(UNCHANGED.to_owned());
     }
     Ok((ops, format!("Move {}", quoted(&now.node.title))))
+}
+
+/// Which edge that held a node in a folder before holds it there again.
+#[derive(Clone, Copy, PartialEq)]
+enum Before {
+    /// None: it is held by a new one.
+    Left,
+    /// One that only an edit waiting to sync takes away.
+    Leaving,
+    /// Whichever did.
+    Any,
+}
+
+/// What puts `now` into the collection of the folder its entry `item` lies in,
+/// and out of every other folder's.
+fn placed(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    now: &Current,
+    (item, folders, lineage): (&Entry, &[Entry], &[Entry]),
+    before: Before,
+    mint: &mut dyn FnMut() -> String,
+) -> Result<Vec<ChangeOp>, String> {
+    let node_id = now.node.id.as_str();
+    let way = way(graph, overlay, folders)?;
+    let holder = &way.holder.node.id;
+    let leaving = overlay.archived_edges();
+    let mut held = false;
+    let mut ops = Vec::new();
+    let mut edges = graph.folder_edges(node_id)?;
+    for edge in graph.coming_back(overlay)? {
+        let folders = graph.entries_of(&edge.from).map_err(|e| e.sentence())?;
+        if edge.to == node_id && edge.relation == CONTAINS && !folders.is_empty() {
+            edges.push(edge);
+        }
+    }
+    for edge in edges {
+        if leaving.contains(edge.id.as_str()) {
+            continue;
+        }
+        if way.missing.is_empty() && edge.from == *holder && !held {
+            held = true;
+            continue;
+        }
+        ops.push(archived(graph, overlay, &edge)?);
+    }
+    for edge in overlay.created_edges() {
+        if edge.to != node_id || edge.relation != CONTAINS {
+            continue;
+        }
+        if way.missing.is_empty() && edge.from == *holder && !held {
+            held = true;
+        } else {
+            ops.push(archived(graph, overlay, &edge)?);
+        }
+    }
+    if held {
+        return Ok(ops);
+    }
+    if before != Before::Left && way.missing.is_empty() {
+        let mut left = graph.edges_left((holder, Some(node_id)), CONTAINS, &leaving)?;
+        left.retain(|edge| before == Before::Any || leaving.contains(edge.id.as_str()));
+        if let Some(edge) = left.first() {
+            ops.push(restored(graph, overlay, edge)?);
+            return Ok(ops);
+        }
+    }
+    let holder = made_folders(graph, lineage, &way, &mut ops, mint)?;
+    let member = (node_id, Some(now.lifecycle_revision.clone()));
+    ops.push(holds(graph, holder, item, &path_of(lineage), member, mint)?);
+    Ok(ops)
+}
+
+/// The archive of `edge`; of one still waiting to be sent, joined with what
+/// makes it, neither is left.
+fn archived(graph: &Graph<'_>, overlay: &Overlay, edge: &EdgeRow) -> Result<ChangeOp, String> {
+    let (from, to) = (
+        current(graph, overlay, &edge.from)?,
+        current(graph, overlay, &edge.to)?,
+    );
+    Ok(ChangeOp::ArchiveEdge {
+        expected_revision: super::latest(&edge.revision, overlay.accepted(|m| &m.edges, &edge.id)),
+        id: edge.id.clone(),
+        from_lifecycle_revision: from.lifecycle_revision,
+        to_lifecycle_revision: to.lifecycle_revision,
+    })
+}
+
+/// `edge` active again, between two nodes that are.
+fn restored(graph: &Graph<'_>, overlay: &Overlay, edge: &EdgeRow) -> Result<ChangeOp, String> {
+    let (from, to) = (
+        current(graph, overlay, &edge.from)?,
+        current(graph, overlay, &edge.to)?,
+    );
+    for end in [&from, &to] {
+        editable(end)?;
+        connectable(overlay, end)?;
+    }
+    Ok(ChangeOp::UnarchiveEdge {
+        expected_revision: super::latest(&edge.revision, overlay.accepted(|m| &m.edges, &edge.id)),
+        id: edge.id.clone(),
+        from_lifecycle_revision: from.lifecycle_revision,
+        to_lifecycle_revision: to.lifecycle_revision,
+    })
 }
 
 /// The edge `link` gives from node `from`, or none where its path names no
@@ -891,13 +1161,51 @@ pub(super) fn sync(
     };
     let path = path_of(&lineage);
     let held = &now.node.properties;
-    if !markdown(&file.name) || outside(&path) || held.get(INTEGRITY) == Some(&json!(UNTRUSTED)) {
+    if !markdown(&file.name)
+        || graph.outside(&path)
+        || held.get(INTEGRITY) == Some(&json!(UNTRUSTED))
+    {
         return Err(UNCHANGED.to_owned());
     }
     let rules = graph.document_rules(overlay, &root.id)?;
     let (was, is) = (read(&path, before, &rules), read(&path, after, &rules));
 
-    let mut op = update(&now);
+    let op = update(&now);
+    let mut ops = Vec::new();
+    let said = (&was, &is);
+    rewrite(
+        graph,
+        overlay,
+        (&now, &tags),
+        &root.id,
+        said,
+        op,
+        &mut ops,
+        mint,
+    )?;
+    if ops.is_empty() {
+        return Err(UNCHANGED.to_owned());
+    }
+    Ok((ops, "Update from the file".to_owned()))
+}
+
+/// Add to `ops` what a document that said `was` and says `is` changes of its
+/// node `now`, in `op`, an update of it that may say something already, and
+/// after it: a field moves only where the node still holds what the file said
+/// before.
+#[allow(clippy::too_many_arguments)]
+fn rewrite(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    (now, tags): (&Current, &BTreeSet<String>),
+    root: &str,
+    (was, is): (&DocumentFacts, &DocumentFacts),
+    mut op: ChangeOp,
+    ops: &mut Vec<ChangeOp>,
+    mint: &mut dyn FnMut() -> String,
+) -> Result<(), String> {
+    let node_id = now.node.id.as_str();
+    let held = &now.node.properties;
     let mut changed = false;
     if let ChangeOp::UpdateNode {
         set,
@@ -908,7 +1216,6 @@ pub(super) fn sync(
     {
         if was.title != is.title && now.node.title == was.title && !is.title.trim().is_empty() {
             set.title = Some(is.title.clone());
-            changed = true;
         }
         let generated = now.node.description_source_id.is_some();
         if was.description != is.description
@@ -916,7 +1223,6 @@ pub(super) fn sync(
             && now.node.description != is.description
         {
             set.description = Some(is.description.clone());
-            changed = true;
         }
         let keys: BTreeSet<&String> = was
             .properties
@@ -934,24 +1240,21 @@ pub(super) fn sync(
                     } else {
                         set_properties.insert(key.clone(), Value::Object(extra));
                     }
-                    changed = true;
                 }
                 continue;
             }
             match moved(old, new, held.get(key)) {
                 Some(Some(value)) => {
                     set_properties.insert(key.clone(), value.clone());
-                    changed = true;
                 }
-                Some(None) => {
-                    remove_properties.push(key.clone());
-                    changed = true;
-                }
+                Some(None) => remove_properties.push(key.clone()),
                 None => {}
             }
         }
+        changed = *set != NodeFields::default()
+            || !set_properties.is_empty()
+            || !remove_properties.is_empty();
     }
-    let mut ops = Vec::new();
     if changed {
         ops.push(op);
     }
@@ -988,7 +1291,7 @@ pub(super) fn sync(
         if ops.len() >= MAX_EDIT {
             break;
         }
-        let Some(to) = target_of(graph, overlay, &root.id, link)? else {
+        let Some(to) = target_of(graph, overlay, root, link)? else {
             continue;
         };
         let waits = joining
@@ -998,11 +1301,11 @@ pub(super) fn sync(
             continue;
         }
         let from = (node_id, Some(now.lifecycle_revision.as_str()));
-        let op = link_op(graph, overlay, &root.id, from, link, mint)?;
+        let op = link_op(graph, overlay, root, from, link, mint)?;
         ops.extend(op.filter(|op| !ops.iter().any(|made| same_edge(made, op))));
     }
     for link in was.links.iter().filter(|link| !is.links.contains(link)) {
-        let Some(to) = target_of(graph, overlay, &root.id, link)? else {
+        let Some(to) = target_of(graph, overlay, root, link)? else {
             continue;
         };
         // Another path of the file's may still lead there.
@@ -1010,7 +1313,7 @@ pub(super) fn sync(
         for other in &is.links {
             kept |= other.relation == link.relation
                 && other.properties == link.properties
-                && target_of(graph, overlay, &root.id, other)?.as_ref() == Some(&to);
+                && target_of(graph, overlay, root, other)?.as_ref() == Some(&to);
         }
         if kept {
             continue;
@@ -1021,22 +1324,554 @@ pub(super) fn sync(
             }
             let gone =
                 |op: &ChangeOp| matches!(op, ChangeOp::ArchiveEdge { id, .. } if *id == edge.id);
-            if ops.iter().any(gone) {
-                continue;
+            if !ops.iter().any(gone) {
+                ops.push(archived(graph, overlay, edge)?);
             }
-            let end = current(graph, overlay, &to)?;
-            ops.push(ChangeOp::ArchiveEdge {
-                id: edge.id.clone(),
-                expected_revision: edge.revision.clone(),
-                from_lifecycle_revision: now.lifecycle_revision.clone(),
-                to_lifecycle_revision: end.lifecycle_revision,
-            });
         }
     }
+    Ok(())
+}
+
+/// The properties a text gives. No other is filing's to write or to take back,
+/// whatever a text or a caller names: the mark of outside content follows the
+/// folder, and `keeper:written` is set with the node it is made with alone.
+fn of_the_text(key: &str) -> bool {
+    key == EXTRA
+        || [
+            "okf:type",
+            "okf:status",
+            "okf:verified",
+            "okf:generated_by",
+            "okf:generated_at",
+            STALE_AFTER,
+            RESOURCE,
+        ]
+        .contains(&key)
+}
+
+/// What `item`'s own words say, where they were read and count for something.
+fn words(
+    graph: &Graph<'_>,
+    item: &Entry,
+    path: &str,
+    rules: &DocumentRules,
+) -> Option<DocumentFacts> {
+    let text = graph.item.as_ref()?.text.as_deref()?;
+    if item.dir || !markdown(&item.name) {
+        return None;
+    }
+    let mut facts = graph.documents?(path, text, rules);
+    facts.properties.retain(|key, _| of_the_text(key));
+    Some(facts)
+}
+
+/// Whether one of `folders` is marked as outside content on the map: what a
+/// connection that is not trusted brings lies in such a folder, though no zone
+/// names it.
+fn in_a_marked_folder(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    folders: &[Entry],
+) -> Result<bool, String> {
+    for folder in folders {
+        let node = graph.bound(overlay, &folder.id)?;
+        if node.is_some_and(|node| node.properties.get(INTEGRITY) == Some(&json!(UNTRUSTED))) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The title of `item` where its text gives none: a document's as the import
+/// reads it.
+fn names_title(graph: &Graph<'_>, item: &Entry, rules: &DocumentRules) -> String {
+    graph
+        .documents
+        .filter(|_| !item.dir && markdown(&item.name))
+        .map(|read| read(&item.name, "", rules).title)
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| plain_title(&item.name, item.dir))
+}
+
+/// Whether `title` is nobody's word for the item but what its name gives, or the
+/// import's for something it does not read.
+fn is_the_names(
+    graph: &Graph<'_>,
+    rules: &DocumentRules,
+    title: &str,
+    names: &[&str],
+    dir: bool,
+) -> bool {
+    let title = title.trim();
+    title.is_empty()
+        || title == OUTSIDE_TITLE
+        || names.iter().any(|name| {
+            title == *name
+                || title == plain_title(name, dir)
+                // A document with no title of its own, as the OKF reader calls it.
+                || (!dir
+                    && markdown(name)
+                    && graph
+                        .documents
+                        .is_some_and(|read| read(name, "", rules).title == title))
+        })
+}
+
+/// An item of `inbox` whose file was moved into its place: its node held there,
+/// meant for nowhere any more, and what its text says of it, never over what a
+/// person gave it (E04-REQ-07, E04-REQ-10). An item without a node gets one.
+pub(super) fn file(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    asked: &Filing<'_>,
+    mint: &mut dyn FnMut() -> String,
+) -> Result<Filed, String> {
+    let lineage = graph.lying_in(asked.entry, asked.folder)?;
+    let ([item, folders @ ..], Some(root)) = (lineage.as_slice(), lineage.last()) else {
+        return Err(NOT_HERE_YET.to_owned());
+    };
+    let path = path_of(&lineage);
+    if in_the_inbox(&path) {
+        return Err("This item still lies in the inbox.".to_owned());
+    }
+    let summary = format!("File {}", quoted(&item.name));
+    // A caller that read nothing of the drive clears nothing either.
+    let zones = graph.item.as_ref().is_some_and(|item| item.zones.is_some());
+    let clean = zones && !graph.outside(&path) && !in_a_marked_folder(graph, overlay, folders)?;
+    let rules = graph.document_rules(overlay, &root.id)?;
+    let says = words(graph, item, &path, &rules).filter(|_| clean);
+    let note = match (clean, &says) {
+        (false, _) if !zones => Some(ZONES_UNREAD),
+        (true, None) if !item.dir && markdown(&item.name) => Some(WORDS_UNREAD),
+        _ => None,
+    };
+    let Some(node) = graph.bound(overlay, asked.entry)? else {
+        let text = graph.item.as_ref().and_then(|item| item.text.as_deref());
+        let mut added = add(
+            graph,
+            overlay,
+            &Adding {
+                entry: asked.entry,
+                text: text.filter(|_| clean),
+                target: None,
+                written: false,
+            },
+            mint,
+        )?;
+        if !clean {
+            for op in &mut added.ops {
+                if let ChangeOp::CreateNode { id, properties, .. } = op {
+                    if Some(&*id) == added.node.as_ref() {
+                        properties.insert(INTEGRITY.to_owned(), json!(UNTRUSTED));
+                    }
+                }
+            }
+        }
+        let gave = says.map(|says| GraphSaidVm {
+            title: Some(says.title),
+            description: says.description,
+            tags: says.tags.into_iter().collect(),
+            properties: says.properties,
+        });
+        let made = edges_of(&added.ops);
+        return Ok(Filed {
+            node: added.node,
+            ops: added.ops,
+            summary,
+            filed: GraphFiledVm {
+                gave: gave.unwrap_or_default(),
+                made,
+                ..GraphFiledVm::default()
+            },
+            note,
+        });
+    };
+    let mut tags = tags_here(graph, &node)?;
+    let mut now = current(graph, overlay, &node.id)?;
+    editable(&now)?;
+    connectable(overlay, &now)?;
+    now.node = overlay.waited(now.node, &mut tags);
+
+    let place = (item, folders, lineage.as_slice());
+    let mut ops = placed(graph, overlay, &now, place, Before::Leaving, mint)?;
+    let leaving = overlay.archived_edges();
+    let mut waits = overlay.created_edges();
+    waits.extend(graph.coming_back(overlay)?);
+    let targets = graph.target_edges(&node.id)?.into_iter().chain(
+        waits
+            .into_iter()
+            .filter(|edge| edge.from == node.id && edge.relation == TARGET),
+    );
+    let mut meant = Vec::new();
+    for edge in targets.filter(|edge| !leaving.contains(edge.id.as_str())) {
+        ops.push(archived(graph, overlay, &edge)?);
+        meant.push(edge.to);
+    }
+
+    let mut op = update(&now);
+    let held = &now.node.properties;
+    if let (
+        true,
+        ChangeOp::UpdateNode {
+            remove_properties, ..
+        },
+    ) = (clean, &mut op)
+    {
+        if held.contains_key(INTEGRITY) {
+            remove_properties.push(INTEGRITY.to_owned());
+        }
+    }
+    let mut is = says.unwrap_or_default();
+    if is.title.trim().is_empty() {
+        is.title = names_title(graph, item, &rules);
+    }
+    let names: Vec<&str> = std::iter::once(item.name.as_str())
+        .chain(asked.named)
+        .collect();
+    // What was said before is nothing; a title that is only the name's gives way.
+    let was = DocumentFacts {
+        title: if clean && is_the_names(graph, &rules, &now.node.title, &names, item.dir) {
+            now.node.title.clone()
+        } else {
+            is.title.clone()
+        },
+        ..DocumentFacts::default()
+    };
+    let had = links_from(graph, overlay, &node.id)?
+        .into_iter()
+        .map(|edge| edge.id)
+        .collect();
+    let moved = ops.len();
+    let said = (&was, &is);
+    rewrite(
+        graph,
+        overlay,
+        (&now, &tags),
+        &root.id,
+        said,
+        op,
+        &mut ops,
+        mint,
+    )?;
+    let written = &ops[moved..];
+    let filed = GraphFiledVm {
+        was: GraphSaidVm {
+            title: Some(now.node.title.clone()),
+            description: now.node.description.clone(),
+            tags: tags.iter().cloned().collect(),
+            properties: held
+                .iter()
+                .filter(|(key, _)| of_the_text(key))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        },
+        gave: given(written, &is),
+        targets: meant,
+        made: edges_of(&ops),
+        had,
+    };
     if ops.is_empty() {
         return Err(UNCHANGED.to_owned());
     }
-    Ok((ops, "Update from the file".to_owned()))
+    Ok(Filed {
+        node: None,
+        ops,
+        summary,
+        filed,
+        note,
+    })
+}
+
+/// What `ops`, made of a document that says `is`, give its node.
+fn given(ops: &[ChangeOp], is: &DocumentFacts) -> GraphSaidVm {
+    let mut gave = GraphSaidVm::default();
+    for op in ops {
+        match op {
+            ChangeOp::UpdateNode {
+                set,
+                set_properties,
+                ..
+            } => {
+                gave.title.clone_from(&set.title);
+                gave.description = set.description.clone().flatten();
+                // The file's own keys, not those a person keeps beside them.
+                gave.properties = set_properties
+                    .keys()
+                    .filter_map(|key| Some((key.clone(), is.properties.get(key)?.clone())))
+                    .collect();
+            }
+            ChangeOp::AddTag { tag, .. } => gave.tags.push(tag.clone()),
+            _ => {}
+        }
+    }
+    gave
+}
+
+/// The edges `ops` make.
+fn edges_of(ops: &[ChangeOp]) -> Vec<String> {
+    ops.iter()
+        .filter_map(|op| match op {
+            ChangeOp::CreateEdge { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `node`'s tags as this device holds them; one still waiting to be made has
+/// those of the edit that makes it.
+fn tags_here(graph: &Graph<'_>, node: &NodeRow) -> Result<BTreeSet<String>, String> {
+    if node.pending {
+        return Ok(BTreeSet::new());
+    }
+    Ok(graph
+        .tags_of(&node.id)
+        .map_err(|e| e.sentence())?
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect())
+}
+
+/// The links from `node` as the edits waiting to sync leave them.
+fn links_from(graph: &Graph<'_>, overlay: &Overlay, node: &str) -> Result<Vec<EdgeRow>, String> {
+    let leaving = overlay.archived_edges();
+    let waits = overlay
+        .created_edges()
+        .into_iter()
+        .filter(|edge| edge.from == node && DOCUMENT_RELATIONS.contains(&edge.relation.as_str()));
+    Ok(graph
+        .document_links(node)?
+        .into_iter()
+        .map(|(edge, _)| edge)
+        .chain(waits)
+        .filter(|edge| !leaving.contains(edge.id.as_str()))
+        .collect())
+}
+
+/// What [`unfile`] came to: its operations, its summary, and what a person
+/// should know of it.
+type Unfiled = (Vec<ChangeOp>, String, Vec<&'static str>);
+
+/// A filing taken back, its file moved into the folder of `inbox` it came from:
+/// its node is held there again, meant for the place it was meant for, and says
+/// nothing of itself (E04-REQ-09). What filing wrote from the text goes, and
+/// what a later save wrote; what a person wrote since stays. Without `filed`
+/// nobody knows what filing changed: then all goes that the text says too, so
+/// that no word of it is left. Whether the node carries `keeper:written` is left
+/// as it is: a mark taken away meanwhile is no undo's to bring back
+/// ([`admits_mark`]).
+pub(super) fn unfile(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    (entry, folder): (&str, &str),
+    filed: Option<&GraphFiledVm>,
+    mint: &mut dyn FnMut() -> String,
+) -> Result<Unfiled, String> {
+    let lineage = graph.lying_in(entry, Some(folder))?;
+    let ([item, folders @ ..], Some(root)) = (lineage.as_slice(), lineage.last()) else {
+        return Err(NOT_HERE_YET.to_owned());
+    };
+    let path = path_of(&lineage);
+    if !in_the_inbox(&path) {
+        return Err("This item does not lie in the inbox.".to_owned());
+    }
+    // No node ever stood for it: there is nothing to take back.
+    let Some(node) = graph.bound(overlay, entry)? else {
+        return Err(UNCHANGED.to_owned());
+    };
+    let mut tags = tags_here(graph, &node)?;
+    let mut now = current(graph, overlay, &node.id)?;
+    editable(&now)?;
+    connectable(overlay, &now)?;
+    now.node = overlay.waited(now.node, &mut tags);
+    let place = (item, folders, lineage.as_slice());
+    let mut ops = placed(graph, overlay, &now, place, Before::Any, mint)?;
+    let mut notes = Vec::new();
+    notes.extend(meant_again(graph, overlay, &now, filed, &mut ops, mint)?);
+
+    let held = &now.node.properties;
+    let marked = held.get(INTEGRITY) == Some(&json!(UNTRUSTED));
+    let unknown = GraphFiledVm::default();
+    let filed = filed.unwrap_or(&unknown);
+    let mut op = update(&now);
+    if let ChangeOp::UpdateNode { set_properties, .. } = &mut op {
+        if !marked {
+            set_properties.insert(INTEGRITY.to_owned(), json!(UNTRUSTED));
+        }
+    }
+    // Under the mark no word of the text was ever let out: there is none to take
+    // back, and what the node says is a person's.
+    let rules = graph.document_rules(overlay, &root.id)?;
+    let says = words(graph, item, &path, &rules).filter(|_| !marked);
+    if !marked && says.is_none() && !item.dir && markdown(&item.name) {
+        notes.push(WORDS_LEFT);
+    }
+    let says = says.unwrap_or_default();
+    let (was, is) = if marked {
+        (DocumentFacts::default(), DocumentFacts::default())
+    } else {
+        taken_back(&now.node, item, filed, &says)
+    };
+    let links: BTreeSet<String> = says
+        .links
+        .iter()
+        .filter_map(|link| {
+            let to = target_of(graph, overlay, &root.id, link).ok()??;
+            Some(format!("{} {to}", link.relation))
+        })
+        .collect();
+    for edge in links_from(graph, overlay, &node.id)? {
+        let texts = filed.made.contains(&edge.id)
+            || links.contains(&format!("{} {}", edge.relation, edge.to));
+        if texts && !filed.had.contains(&edge.id) && ops.len() < MAX_EDIT {
+            ops.push(archived(graph, overlay, &edge)?);
+        }
+    }
+    let said = (&was, &is);
+    rewrite(
+        graph,
+        overlay,
+        (&now, &tags),
+        &root.id,
+        said,
+        op,
+        &mut ops,
+        mint,
+    )?;
+    if ops.is_empty() {
+        return Err(UNCHANGED.to_owned());
+    }
+    let summary = format!("Put {} back into the inbox", quoted(&item.name));
+    Ok((ops, summary, notes))
+}
+
+/// Tie `now` to the places it was meant for before it was filed, by the edges it
+/// had where they are still there; what to say of a place that is not.
+fn meant_again(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    now: &Current,
+    filed: Option<&GraphFiledVm>,
+    ops: &mut Vec<ChangeOp>,
+    mint: &mut dyn FnMut() -> String,
+) -> Result<Option<&'static str>, String> {
+    let node = now.node.id.as_str();
+    let leaving = overlay.archived_edges();
+    let left = graph.edges_left((node, None), TARGET, &leaving)?;
+    let targets: Vec<String> = match filed {
+        Some(filed) => filed.targets.clone(),
+        None => {
+            // The one place it was ever meant for: of several nobody can say
+            // which it was.
+            let places: BTreeSet<&String> = left.iter().map(|edge| &edge.to).collect();
+            let one = places.len() == 1;
+            places.into_iter().filter(|_| one).cloned().collect()
+        }
+    };
+    let stands: BTreeSet<String> = graph
+        .target_edges(node)?
+        .into_iter()
+        .chain(overlay.created_edges())
+        .chain(graph.coming_back(overlay)?)
+        .filter(|edge| {
+            edge.from == node && edge.relation == TARGET && !leaving.contains(edge.id.as_str())
+        })
+        .map(|edge| edge.to)
+        .collect();
+    let mut note = None;
+    for target in targets.iter().filter(|target| !stands.contains(*target)) {
+        let again = match left.iter().find(|edge| edge.to == *target) {
+            Some(edge) => restored(graph, overlay, edge),
+            None => {
+                let from = (node, Some(now.lifecycle_revision.clone()));
+                meant_for(graph, overlay, from, target, mint)
+            }
+        };
+        match again {
+            Ok(op) => ops.push(op),
+            Err(why) => {
+                tracing::info!(%why, "graph: an item's place is not there any more");
+                note = Some(PLACE_GONE);
+            }
+        }
+    }
+    Ok(note)
+}
+
+/// What `node` holds by its text, from its filing or a save since (`says`), and
+/// what stood there before: a field a person wrote since is in neither.
+fn taken_back(
+    node: &NodeRow,
+    item: &Entry,
+    filed: &GraphFiledVm,
+    says: &DocumentFacts,
+) -> (DocumentFacts, DocumentFacts) {
+    let (gave, before) = (&filed.gave, &filed.was);
+    let mut was = DocumentFacts::default();
+    let mut is = DocumentFacts {
+        title: before
+            .title
+            .clone()
+            .unwrap_or_else(|| plain_title(&item.name, item.dir)),
+        ..DocumentFacts::default()
+    };
+    was.title = if gave.title.as_deref() == Some(node.title.as_str()) || says.title == node.title {
+        node.title.clone()
+    } else {
+        is.title.clone()
+    };
+    is.description.clone_from(&before.description);
+    let texts = [&gave.description, &says.description];
+    was.description = if node.description.is_some() && texts.contains(&&node.description) {
+        node.description.clone()
+    } else {
+        is.description.clone()
+    };
+    was.tags = gave
+        .tags
+        .iter()
+        .chain(&says.tags)
+        .filter(|tag| !before.tags.contains(tag))
+        .cloned()
+        .collect();
+    let held = |key: &str| node.properties.get(key);
+    let keys: BTreeSet<&String> = gave
+        .properties
+        .keys()
+        .chain(says.properties.keys())
+        .filter(|key| of_the_text(key))
+        .collect();
+    for key in keys {
+        let (given, said) = (gave.properties.get(key), says.properties.get(key));
+        if key == EXTRA {
+            let old = before.properties.get(key).and_then(Value::as_object);
+            let mut from = Map::new();
+            let mut to = Map::new();
+            let names = [given, said]
+                .into_iter()
+                .filter_map(|map| map?.as_object())
+                .flatten();
+            for (name, value) in names {
+                if held(key).and_then(|held| held.get(name)) == Some(value) {
+                    from.insert(name.clone(), value.clone());
+                    if let Some(old) = old.and_then(|old| old.get(name)) {
+                        to.insert(name.clone(), old.clone());
+                    }
+                }
+            }
+            was.properties.insert(key.clone(), Value::Object(from));
+            is.properties.insert(key.clone(), Value::Object(to));
+        } else if held(key).is_some() && (held(key) == given || held(key) == said) {
+            was.properties
+                .extend(held(key).map(|value| (key.clone(), value.clone())));
+            is.properties.extend(
+                before
+                    .properties
+                    .get(key)
+                    .map(|value| (key.clone(), value.clone())),
+            );
+        }
+    }
+    (was, is)
 }
 
 /// `okf:extra` with the document's own keys as the file now has them; the

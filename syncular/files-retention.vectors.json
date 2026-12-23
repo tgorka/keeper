@@ -1,0 +1,5616 @@
+{
+  "about": "Which old versions of a file may go (syncular/README.md, Which old versions may go; D-76). `base` holds the facts of a content that is due: at `now_ms`, 400 days after it was replaced, by `settings`, those the domain went by and since when, the present one last. A case is `base` with the members of `with` put in the place of its own, whole, the members of `version` in the place of those of its one version, and those named in `without` and `version_without` left out; `settings` and `now_ms` stand in the place of the file's, and `setting` in the place of the last one's. `answer` is `kept`, `due` or `removed`; `line` is the line of the keep list that keeps it; `due_at_ms` is the last moment that its days alone keep it, and left out where there is none. `histories[]`: every operation on one file in the order of its revisions, with its sender's class and the kind of its tool, and the time of the last change of each folder above it, its drive's root among them; `past` is what they tell, the versions the oldest first (null: they cannot be told). `starts[]`: what is left of the owner's start for `started` (null: none) after the setting became each of `then` in turn (null: none, or one that cannot be read). `start_removal[]`: the command, `present` being the domain's setting, with the refusal's `code` and `detail` where it is refused. `old_versions_params[]` and `old_versions_answers[]`: the read. `refusals[]`: when a refused content was removed, as its refusal says. Hand-written, never generated; every implementation reproduces each entry (keeper's in keeper-files-api, `retention`).",
+  "keep_days": [0, 30, 90, 180, 365],
+  "scopes": ["media", "all"],
+  "offered": {
+    "keep_days": 90,
+    "scope": "media"
+  },
+  "kept_folders": ["files/legal", "files/records", "20-legal", "20-records"],
+  "runner": "connection",
+  "settings": [
+    {
+      "from_ms": 1781360000000,
+      "setting": {
+        "keep_days": 90,
+        "scope": "media"
+      }
+    }
+  ],
+  "now_ms": 1824560000000,
+  "base": {
+    "held": false,
+    "proposed": false,
+    "removed_at_ms": null,
+    "listed_at_ms": 1790000000000,
+    "versions": [
+      {
+        "drive": "notes",
+        "path": "media/talks/a.mp4",
+        "media_type": "video/mp4",
+        "lifecycle": "live",
+        "revisions": {
+          "first": "2",
+          "last": "3"
+        },
+        "replaced_at_ms": 1790000000000,
+        "placed_at_ms": 1785680000000,
+        "brought": false,
+        "named": [],
+        "unreviewed": false
+      }
+    ]
+  },
+  "cases": [
+    {
+      "why": "a replaced video after 400 days, and nothing that keeps it",
+      "answer": "due",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "a sound",
+      "version": {
+        "path": "media/talks/a.m4a",
+        "media_type": "audio/mp4"
+      },
+      "answer": "due",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "90 days exactly after it was replaced",
+      "line": 1,
+      "now_ms": 1797776000000,
+      "answer": "kept",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "90 days and one millisecond",
+      "now_ms": 1797776000001,
+      "answer": "due",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "30 days exactly, where the setting says 30",
+      "line": 1,
+      "setting": {
+        "keep_days": 30,
+        "scope": "media"
+      },
+      "now_ms": 1792592000000,
+      "answer": "kept",
+      "due_at_ms": 1792592000000
+    },
+    {
+      "why": "30 days and one millisecond",
+      "setting": {
+        "keep_days": 30,
+        "scope": "media"
+      },
+      "now_ms": 1792592000001,
+      "answer": "due",
+      "due_at_ms": 1792592000000
+    },
+    {
+      "why": "180 days exactly, where the setting says 180",
+      "line": 1,
+      "setting": {
+        "keep_days": 180,
+        "scope": "media"
+      },
+      "now_ms": 1805552000000,
+      "answer": "kept",
+      "due_at_ms": 1805552000000
+    },
+    {
+      "why": "180 days and one millisecond",
+      "setting": {
+        "keep_days": 180,
+        "scope": "media"
+      },
+      "now_ms": 1805552000001,
+      "answer": "due",
+      "due_at_ms": 1805552000000
+    },
+    {
+      "why": "365 days exactly, where the setting says 365",
+      "line": 1,
+      "setting": {
+        "keep_days": 365,
+        "scope": "media"
+      },
+      "now_ms": 1821536000000,
+      "answer": "kept",
+      "due_at_ms": 1821536000000
+    },
+    {
+      "why": "365 days and one millisecond",
+      "setting": {
+        "keep_days": 365,
+        "scope": "media"
+      },
+      "now_ms": 1821536000001,
+      "answer": "due",
+      "due_at_ms": 1821536000000
+    },
+    {
+      "why": "replaced a moment ago",
+      "line": 1,
+      "now_ms": 1790000000000,
+      "answer": "kept",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "replaced after now, by a clock that ran ahead",
+      "line": 1,
+      "now_ms": 1703600000000,
+      "answer": "kept",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "a document, where the setting says media",
+      "line": 2,
+      "version": {
+        "path": "work/a.docx",
+        "media_type": "application/octet-stream"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "the same document, where it says all",
+      "setting": {
+        "keep_days": 90,
+        "scope": "all"
+      },
+      "version": {
+        "path": "work/a.docx",
+        "media_type": "application/octet-stream"
+      },
+      "answer": "due",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "the same document at 90 days exactly, where it says all",
+      "line": 1,
+      "setting": {
+        "keep_days": 90,
+        "scope": "all"
+      },
+      "now_ms": 1797776000000,
+      "version": {
+        "path": "work/a.docx",
+        "media_type": "application/octet-stream"
+      },
+      "answer": "kept",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "a picture is no media",
+      "line": 2,
+      "version": {
+        "path": "media/photos/a.png",
+        "media_type": "image/png"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a type that only begins like one of the two",
+      "line": 2,
+      "version": {
+        "media_type": "videos/mp4"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a name on the revision that gave it its bytes",
+      "line": 3,
+      "version": {
+        "named": ["2"]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a name on a later revision of the same content: the file was only moved",
+      "line": 3,
+      "version": {
+        "named": ["3"]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a name on it among names of other versions",
+      "line": 3,
+      "version": {
+        "named": ["1", "3", "7"]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a name where the setting says all and 30 days",
+      "line": 3,
+      "setting": {
+        "keep_days": 30,
+        "scope": "all"
+      },
+      "version": {
+        "named": ["2"]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "names on the versions before and after it",
+      "version": {
+        "named": ["1", "4"]
+      },
+      "answer": "due",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "revisions are numbers and no texts: 9 comes before 10",
+      "line": 3,
+      "version": {
+        "revisions": {
+          "first": "9",
+          "last": "11"
+        },
+        "named": ["10"]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "an entry holds the same content now, live or deleted",
+      "line": 4,
+      "with": {
+        "held": true
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "an open proposal names the content, or one that ended within the grace",
+      "line": 5,
+      "with": {
+        "proposed": true
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "the content is due in one file and kept by another, where it was replaced 10 days ago",
+      "line": 6,
+      "with": {
+        "versions": [
+          {
+            "drive": "notes",
+            "path": "media/talks/a.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "2",
+              "last": "3"
+            },
+            "replaced_at_ms": 1790000000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          },
+          {
+            "drive": "notes",
+            "path": "media/copy.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1823696000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          }
+        ]
+      },
+      "answer": "kept",
+      "due_at_ms": 1831472000000
+    },
+    {
+      "why": "the same two the other way round",
+      "line": 6,
+      "with": {
+        "versions": [
+          {
+            "drive": "notes",
+            "path": "media/copy.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1823696000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          },
+          {
+            "drive": "notes",
+            "path": "media/talks/a.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "2",
+              "last": "3"
+            },
+            "replaced_at_ms": 1790000000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          }
+        ]
+      },
+      "answer": "kept",
+      "due_at_ms": 1831472000000
+    },
+    {
+      "why": "the other one lies in a folder that is always kept",
+      "line": 6,
+      "with": {
+        "versions": [
+          {
+            "drive": "notes",
+            "path": "media/talks/a.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "2",
+              "last": "3"
+            },
+            "replaced_at_ms": 1790000000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          },
+          {
+            "drive": "notes",
+            "path": "files/legal/a.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790000000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          }
+        ]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "the other one has a name",
+      "line": 6,
+      "with": {
+        "versions": [
+          {
+            "drive": "notes",
+            "path": "media/talks/a.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "2",
+              "last": "3"
+            },
+            "replaced_at_ms": 1790000000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          },
+          {
+            "drive": "notes",
+            "path": "media/copy.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790000000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": ["1"],
+            "unreviewed": false
+          }
+        ]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "the other one is of a deleted file",
+      "line": 6,
+      "with": {
+        "versions": [
+          {
+            "drive": "notes",
+            "path": "media/talks/a.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "2",
+              "last": "3"
+            },
+            "replaced_at_ms": 1790000000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          },
+          {
+            "drive": "notes",
+            "path": "media/copy.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "deleted",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790000000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          }
+        ]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "the other one is a file that is no media by its name",
+      "line": 6,
+      "with": {
+        "versions": [
+          {
+            "drive": "notes",
+            "path": "media/talks/a.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "2",
+              "last": "3"
+            },
+            "replaced_at_ms": 1790000000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          },
+          {
+            "drive": "notes",
+            "path": "work/a.bin",
+            "media_type": "application/octet-stream",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790000000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          }
+        ]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a fact of the other one is missing",
+      "line": 6,
+      "with": {
+        "versions": [
+          {
+            "drive": "notes",
+            "path": "media/talks/a.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "2",
+              "last": "3"
+            },
+            "replaced_at_ms": 1790000000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          },
+          {
+            "drive": "notes",
+            "path": null,
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790000000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          }
+        ]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "the same file held it twice, and the later time has a name",
+      "line": 6,
+      "with": {
+        "versions": [
+          {
+            "drive": "notes",
+            "path": "media/talks/a.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "2",
+              "last": "3"
+            },
+            "replaced_at_ms": 1790000000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          },
+          {
+            "drive": "notes",
+            "path": "media/talks/a.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "5",
+              "last": "5"
+            },
+            "replaced_at_ms": 1790000000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": ["5"],
+            "unreviewed": false
+          }
+        ]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "the content is due in both files",
+      "with": {
+        "versions": [
+          {
+            "drive": "notes",
+            "path": "media/talks/a.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "2",
+              "last": "3"
+            },
+            "replaced_at_ms": 1790000000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          },
+          {
+            "drive": "archive",
+            "path": "media/copy.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790000000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          }
+        ]
+      },
+      "answer": "due",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "a file directly in files/legal",
+      "line": 7,
+      "version": {
+        "path": "files/legal/a.mp4"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a file in a folder below files/legal, where the setting says all",
+      "line": 7,
+      "setting": {
+        "keep_days": 30,
+        "scope": "all"
+      },
+      "version": {
+        "path": "files/legal/2024/x/a.mp4"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a file directly in files/records",
+      "line": 7,
+      "version": {
+        "path": "files/records/a.mp4"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a file in a folder below files/records, where the setting says all",
+      "line": 7,
+      "setting": {
+        "keep_days": 30,
+        "scope": "all"
+      },
+      "version": {
+        "path": "files/records/2024/x/a.mp4"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a file directly in 20-legal",
+      "line": 7,
+      "version": {
+        "path": "20-legal/a.mp4"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a file in a folder below 20-legal, where the setting says all",
+      "line": 7,
+      "setting": {
+        "keep_days": 30,
+        "scope": "all"
+      },
+      "version": {
+        "path": "20-legal/2024/x/a.mp4"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a file directly in 20-records",
+      "line": 7,
+      "version": {
+        "path": "20-records/a.mp4"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a file in a folder below 20-records, where the setting says all",
+      "line": 7,
+      "setting": {
+        "keep_days": 30,
+        "scope": "all"
+      },
+      "version": {
+        "path": "20-records/2024/x/a.mp4"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "such a folder in other case: the drive takes it for the same",
+      "line": 7,
+      "version": {
+        "path": "Files/LEGAL/a.mp4"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a folder whose name only begins like one",
+      "version": {
+        "path": "files/legally/a.mp4"
+      },
+      "answer": "due",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "a folder of that name deeper down",
+      "version": {
+        "path": "media/files/legal/a.mp4"
+      },
+      "answer": "due",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "a folder called legal at the top",
+      "version": {
+        "path": "legal/a.mp4"
+      },
+      "answer": "due",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "its file is deleted",
+      "line": 8,
+      "version": {
+        "lifecycle": "deleted"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "its file is deleted, where the setting says all and 30 days",
+      "line": 8,
+      "setting": {
+        "keep_days": 30,
+        "scope": "all"
+      },
+      "version": {
+        "lifecycle": "deleted"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "in the reserved drive",
+      "line": 9,
+      "setting": {
+        "keep_days": 30,
+        "scope": "all"
+      },
+      "version": {
+        "drive": ".keeper-logs"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "the reserved drive in other case",
+      "line": 9,
+      "version": {
+        "drive": ".Keeper-Logs"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a change that nobody has accepted yet: it replaced it, or it moved or renamed the file or a folder above it",
+      "line": 11,
+      "version": {
+        "unreviewed": true
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "the same, where the setting says all and 30 days",
+      "line": 11,
+      "setting": {
+        "keep_days": 30,
+        "scope": "all"
+      },
+      "version": {
+        "unreviewed": true
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "the same in a folder with days of its own",
+      "line": 11,
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "media",
+            "keep_days": 7
+          }
+        ]
+      },
+      "version": {
+        "unreviewed": true
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "nothing is known of `held`",
+      "line": 10,
+      "without": ["held"],
+      "answer": "kept"
+    },
+    {
+      "why": "nothing is known of `proposed`",
+      "line": 10,
+      "without": ["proposed"],
+      "answer": "kept"
+    },
+    {
+      "why": "nothing is known of `removed_at_ms`",
+      "line": 10,
+      "without": ["removed_at_ms"],
+      "answer": "kept"
+    },
+    {
+      "why": "nothing is known of `versions`",
+      "line": 10,
+      "without": ["versions"],
+      "answer": "kept"
+    },
+    {
+      "why": "`held` is null",
+      "line": 10,
+      "with": {
+        "held": null
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "`proposed` is null",
+      "line": 10,
+      "with": {
+        "proposed": null
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "`versions` is null",
+      "line": 10,
+      "with": {
+        "versions": null
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "nothing is known of its `drive`",
+      "line": 10,
+      "version_without": ["drive"],
+      "answer": "kept"
+    },
+    {
+      "why": "its `drive` is null",
+      "line": 10,
+      "version": {
+        "drive": null
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "nothing is known of its `path`",
+      "line": 10,
+      "version_without": ["path"],
+      "answer": "kept"
+    },
+    {
+      "why": "its `path` is null",
+      "line": 10,
+      "version": {
+        "path": null
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "nothing is known of its `media_type`",
+      "line": 10,
+      "version_without": ["media_type"],
+      "answer": "kept"
+    },
+    {
+      "why": "its `media_type` is null",
+      "line": 10,
+      "version": {
+        "media_type": null
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "nothing is known of its `lifecycle`",
+      "line": 10,
+      "version_without": ["lifecycle"],
+      "answer": "kept"
+    },
+    {
+      "why": "its `lifecycle` is null",
+      "line": 10,
+      "version": {
+        "lifecycle": null
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "nothing is known of its `revisions`",
+      "line": 10,
+      "version_without": ["revisions"],
+      "answer": "kept"
+    },
+    {
+      "why": "its `revisions` is null",
+      "line": 10,
+      "version": {
+        "revisions": null
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "nothing is known of its `replaced_at_ms`",
+      "line": 10,
+      "version_without": ["replaced_at_ms"],
+      "answer": "kept"
+    },
+    {
+      "why": "its `replaced_at_ms` is null",
+      "line": 10,
+      "version": {
+        "replaced_at_ms": null
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "nothing is known of its `placed_at_ms`",
+      "line": 10,
+      "version_without": ["placed_at_ms"],
+      "answer": "kept"
+    },
+    {
+      "why": "its `placed_at_ms` is null",
+      "line": 10,
+      "version": {
+        "placed_at_ms": null
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "nothing is known of its `named`",
+      "line": 10,
+      "version_without": ["named"],
+      "answer": "kept"
+    },
+    {
+      "why": "its `named` is null",
+      "line": 10,
+      "version": {
+        "named": null
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "nothing is known of its `unreviewed`",
+      "line": 10,
+      "version_without": ["unreviewed"],
+      "answer": "kept"
+    },
+    {
+      "why": "its `unreviewed` is null",
+      "line": 10,
+      "version": {
+        "unreviewed": null
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "no media type, where the setting says all",
+      "line": 10,
+      "setting": {
+        "keep_days": 90,
+        "scope": "all"
+      },
+      "version": {
+        "media_type": null
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a lifecycle no build knows",
+      "line": 10,
+      "version": {
+        "lifecycle": "archived"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a media type that is none",
+      "line": 10,
+      "setting": {
+        "keep_days": 90,
+        "scope": "all"
+      },
+      "version": {
+        "media_type": "video"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a media type with nothing after its `/`",
+      "line": 10,
+      "version": {
+        "media_type": "video/"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a media type with nothing before its `/`, where the setting says all",
+      "line": 10,
+      "setting": {
+        "keep_days": 90,
+        "scope": "all"
+      },
+      "version": {
+        "media_type": "/mp4"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "an empty media type, where the setting says all",
+      "line": 10,
+      "setting": {
+        "keep_days": 90,
+        "scope": "all"
+      },
+      "version": {
+        "media_type": ""
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "an empty path",
+      "line": 10,
+      "version": {
+        "path": ""
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a path with a `/` before it, which no kept folder matches",
+      "line": 10,
+      "version": {
+        "path": "/files/legal/a.mp4"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a path with `..` in it",
+      "line": 10,
+      "version": {
+        "path": "media/../files/legal/a.mp4"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "an empty drive",
+      "line": 10,
+      "version": {
+        "drive": ""
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a time that is a text, as a database's driver may give it",
+      "line": 10,
+      "version": {
+        "replaced_at_ms": "1790000000000"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a time that was never set",
+      "line": 10,
+      "version": {
+        "replaced_at_ms": 0
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a time of its last move that was never set",
+      "line": 10,
+      "version": {
+        "placed_at_ms": 0
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a named revision that is none",
+      "line": 10,
+      "version": {
+        "named": ["sent"]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a named revision that is a number and no text",
+      "line": 10,
+      "version": {
+        "named": [2]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "names where only the revisions belong",
+      "line": 10,
+      "version": {
+        "named": [
+          {
+            "revision": "2",
+            "name": "sent"
+          }
+        ]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "revisions of which the last is missing",
+      "line": 10,
+      "version": {
+        "revisions": {
+          "first": "2"
+        }
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "revisions that end before they begin",
+      "line": 10,
+      "version": {
+        "revisions": {
+          "first": "3",
+          "last": "2"
+        }
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "no version at all: the history does not name the content",
+      "line": 10,
+      "with": {
+        "versions": []
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "an entry's hold that is told by a text",
+      "line": 10,
+      "with": {
+        "held": "false"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a time of removal that is a text",
+      "line": 10,
+      "with": {
+        "removed_at_ms": "1798640000000"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "no setting",
+      "setting": null,
+      "answer": "kept"
+    },
+    {
+      "why": "a setting that keeps everything, of media",
+      "setting": {
+        "keep_days": 0,
+        "scope": "media"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a setting that keeps everything, of all",
+      "setting": {
+        "keep_days": 0,
+        "scope": "all"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a setting that keeps everything is stronger than a folder's days",
+      "setting": {
+        "keep_days": 0,
+        "scope": "all",
+        "folders": [
+          {
+            "path": "media",
+            "keep_days": 7
+          }
+        ]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "days no setting may have",
+      "setting": {
+        "keep_days": 91,
+        "scope": "media"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a scope no build knows",
+      "setting": {
+        "keep_days": 90,
+        "scope": "photos"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a setting without its scope",
+      "setting": {
+        "keep_days": 90
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a setting with a member no build knows",
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "min_size": 1
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "the file was moved, renamed or restored 20 days ago, or a folder above it was: its days begin then",
+      "line": 1,
+      "version": {
+        "placed_at_ms": 1822832000000
+      },
+      "answer": "kept",
+      "due_at_ms": 1830608000000
+    },
+    {
+      "why": "90 days exactly after that",
+      "line": 1,
+      "now_ms": 1830608000000,
+      "version": {
+        "placed_at_ms": 1822832000000
+      },
+      "answer": "kept",
+      "due_at_ms": 1830608000000
+    },
+    {
+      "why": "90 days and one millisecond after that",
+      "now_ms": 1830608000001,
+      "version": {
+        "placed_at_ms": 1822832000000
+      },
+      "answer": "due",
+      "due_at_ms": 1830608000000
+    },
+    {
+      "why": "moved after now, by a clock that ran ahead",
+      "line": 1,
+      "version": {
+        "placed_at_ms": 1833200000000
+      },
+      "answer": "kept",
+      "due_at_ms": 1840976000000
+    },
+    {
+      "why": "of two files with the content, one was moved 20 days ago",
+      "line": 6,
+      "with": {
+        "versions": [
+          {
+            "drive": "notes",
+            "path": "media/talks/a.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "2",
+              "last": "3"
+            },
+            "replaced_at_ms": 1790000000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          },
+          {
+            "drive": "notes",
+            "path": "media/copy.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790000000000,
+            "placed_at_ms": 1822832000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          }
+        ]
+      },
+      "answer": "kept",
+      "due_at_ms": 1830608000000
+    },
+    {
+      "why": "the drive's first setting is 20 days old",
+      "line": 1,
+      "settings": [
+        {
+          "from_ms": 1822832000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        }
+      ],
+      "answer": "kept",
+      "due_at_ms": 1830608000000
+    },
+    {
+      "why": "90 days exactly after the first setting",
+      "line": 1,
+      "settings": [
+        {
+          "from_ms": 1822832000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        }
+      ],
+      "now_ms": 1830608000000,
+      "answer": "kept",
+      "due_at_ms": 1830608000000
+    },
+    {
+      "why": "90 days and one millisecond after the first setting",
+      "settings": [
+        {
+          "from_ms": 1822832000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        }
+      ],
+      "now_ms": 1830608000001,
+      "answer": "due",
+      "due_at_ms": 1830608000000
+    },
+    {
+      "why": "the setting keeps fewer days since 20 days ago",
+      "line": 1,
+      "settings": [
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 365,
+            "scope": "media"
+          }
+        },
+        {
+          "from_ms": 1822832000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        }
+      ],
+      "answer": "kept",
+      "due_at_ms": 1830608000000
+    },
+    {
+      "why": "the setting keeps more days since 20 days ago: they do not begin again",
+      "settings": [
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 30,
+            "scope": "media"
+          }
+        },
+        {
+          "from_ms": 1822832000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        }
+      ],
+      "answer": "due",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "more days, and then the days there were before",
+      "line": 1,
+      "settings": [
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        },
+        {
+          "from_ms": 1807280000000,
+          "setting": {
+            "keep_days": 365,
+            "scope": "media"
+          }
+        },
+        {
+          "from_ms": 1822832000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        }
+      ],
+      "answer": "kept",
+      "due_at_ms": 1830608000000
+    },
+    {
+      "why": "fewer days for a while, and then the days there were before",
+      "settings": [
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        },
+        {
+          "from_ms": 1807280000000,
+          "setting": {
+            "keep_days": 30,
+            "scope": "media"
+          }
+        },
+        {
+          "from_ms": 1822832000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        }
+      ],
+      "answer": "due",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "switched off and on again",
+      "line": 1,
+      "settings": [
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        },
+        {
+          "from_ms": 1807280000000,
+          "setting": {
+            "keep_days": 0,
+            "scope": "media"
+          }
+        },
+        {
+          "from_ms": 1822832000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        }
+      ],
+      "answer": "kept",
+      "due_at_ms": 1830608000000
+    },
+    {
+      "why": "no setting for a while",
+      "line": 1,
+      "settings": [
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        },
+        {
+          "from_ms": 1807280000000,
+          "setting": null
+        },
+        {
+          "from_ms": 1822832000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        }
+      ],
+      "answer": "kept",
+      "due_at_ms": 1830608000000
+    },
+    {
+      "why": "the scope is all since 20 days ago, and the file is a document",
+      "line": 1,
+      "settings": [
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        },
+        {
+          "from_ms": 1822832000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "all"
+          }
+        }
+      ],
+      "version": {
+        "path": "work/a.docx",
+        "media_type": "application/octet-stream"
+      },
+      "answer": "kept",
+      "due_at_ms": 1830608000000
+    },
+    {
+      "why": "the scope is all since 20 days ago, and the file is a video, which was in it before",
+      "settings": [
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        },
+        {
+          "from_ms": 1822832000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "all"
+          }
+        }
+      ],
+      "answer": "due",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "the scope is media since 20 days ago, and it was all before",
+      "settings": [
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "all"
+          }
+        },
+        {
+          "from_ms": 1822832000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        }
+      ],
+      "answer": "due",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "listed since 20 days ago: a name, a proposal or a change that waited for a review kept it until then",
+      "line": 1,
+      "with": {
+        "listed_at_ms": 1822832000000
+      },
+      "answer": "kept",
+      "due_at_ms": 1830608000000
+    },
+    {
+      "why": "90 days exactly after it was first listed",
+      "line": 1,
+      "now_ms": 1830608000000,
+      "with": {
+        "listed_at_ms": 1822832000000
+      },
+      "answer": "kept",
+      "due_at_ms": 1830608000000
+    },
+    {
+      "why": "90 days and one millisecond after it was first listed",
+      "now_ms": 1830608000001,
+      "with": {
+        "listed_at_ms": 1822832000000
+      },
+      "answer": "due",
+      "due_at_ms": 1830608000000
+    },
+    {
+      "why": "not listed yet: it has all its days from now on",
+      "line": 1,
+      "without": ["listed_at_ms"],
+      "answer": "kept",
+      "due_at_ms": 1832336000000
+    },
+    {
+      "why": "since when it is listed is null",
+      "line": 1,
+      "with": {
+        "listed_at_ms": null
+      },
+      "answer": "kept",
+      "due_at_ms": 1832336000000
+    },
+    {
+      "why": "since when it is listed is a time that was never set",
+      "line": 1,
+      "with": {
+        "listed_at_ms": 0
+      },
+      "answer": "kept",
+      "due_at_ms": 1832336000000
+    },
+    {
+      "why": "not listed yet, and a name keeps it",
+      "line": 3,
+      "version": {
+        "named": ["2"]
+      },
+      "without": ["listed_at_ms"],
+      "answer": "kept"
+    },
+    {
+      "why": "two settings with one time",
+      "line": 10,
+      "settings": [
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "all"
+          }
+        },
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        }
+      ],
+      "answer": "kept"
+    },
+    {
+      "why": "nothing is written down of the settings",
+      "line": 10,
+      "settings": [],
+      "answer": "kept"
+    },
+    {
+      "why": "settings that are not in the order of their time",
+      "line": 10,
+      "settings": [
+        {
+          "from_ms": 1790864000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "all"
+          }
+        },
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        }
+      ],
+      "answer": "kept"
+    },
+    {
+      "why": "a setting whose time was never set",
+      "line": 10,
+      "settings": [
+        {
+          "from_ms": 0,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        }
+      ],
+      "answer": "kept"
+    },
+    {
+      "why": "a folder with 7 days of its own, at 7 days exactly",
+      "line": 1,
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 7
+          }
+        ]
+      },
+      "now_ms": 1790604800000,
+      "version": {
+        "path": "files/code/tool/src/a.rs",
+        "media_type": "text/plain",
+        "brought": true
+      },
+      "answer": "kept",
+      "due_at_ms": 1790604800000
+    },
+    {
+      "why": "the same a millisecond later: its days hold for every kind of file that the connection brought",
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 7
+          }
+        ]
+      },
+      "now_ms": 1790604800001,
+      "version": {
+        "path": "files/code/tool/src/a.rs",
+        "media_type": "text/plain",
+        "brought": true
+      },
+      "answer": "due",
+      "due_at_ms": 1790604800000
+    },
+    {
+      "why": "the folder in other case",
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "Files/Code",
+            "keep_days": 7
+          }
+        ]
+      },
+      "version": {
+        "path": "files/code/tool/src/a.rs",
+        "media_type": "text/plain",
+        "brought": true
+      },
+      "answer": "due",
+      "due_at_ms": 1790604800000
+    },
+    {
+      "why": "a document beside that folder keeps the drive's rule",
+      "line": 2,
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 7
+          }
+        ]
+      },
+      "version": {
+        "path": "files/codex/a.rs",
+        "media_type": "text/plain",
+        "brought": true
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a video beside that folder keeps the drive's days",
+      "line": 1,
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 7
+          }
+        ]
+      },
+      "now_ms": 1790691200000,
+      "version": {
+        "brought": true
+      },
+      "answer": "kept",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "a folder that keeps everything, where the drive says all and 30 days",
+      "line": 1,
+      "setting": {
+        "keep_days": 30,
+        "scope": "all",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 0
+          }
+        ]
+      },
+      "version": {
+        "path": "files/code/tool/src/a.rs",
+        "media_type": "text/plain",
+        "brought": true
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a folder with more days than the drive's",
+      "line": 1,
+      "setting": {
+        "keep_days": 30,
+        "scope": "all",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 3650
+          }
+        ]
+      },
+      "version": {
+        "path": "files/code/tool/src/a.rs",
+        "media_type": "text/plain",
+        "brought": true
+      },
+      "answer": "kept",
+      "due_at_ms": 2105360000000
+    },
+    {
+      "why": "of two folders the deeper one decides, though it keeps more",
+      "line": 1,
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 7
+          },
+          {
+            "path": "files/code/tool",
+            "keep_days": 0
+          }
+        ]
+      },
+      "version": {
+        "path": "files/code/tool/src/a.rs",
+        "media_type": "text/plain",
+        "brought": true
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "of two folders the deeper one decides, though it keeps less",
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 0
+          },
+          {
+            "path": "files/code/tool",
+            "keep_days": 7
+          }
+        ]
+      },
+      "version": {
+        "path": "files/code/tool/src/a.rs",
+        "media_type": "text/plain",
+        "brought": true
+      },
+      "answer": "due",
+      "due_at_ms": 1790604800000
+    },
+    {
+      "why": "a deeper folder without days goes by the drive's rule, not by the folder above it",
+      "line": 2,
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 7
+          },
+          {
+            "path": "files/code/tool",
+            "keep_days": null
+          }
+        ]
+      },
+      "version": {
+        "path": "files/code/tool/src/a.rs",
+        "media_type": "text/plain",
+        "brought": true
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a folder with days inside one that is always kept",
+      "line": 7,
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/legal",
+            "keep_days": 7
+          }
+        ]
+      },
+      "version": {
+        "path": "files/legal/a.mp4",
+        "brought": true
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a folder with days, and a name on the version",
+      "line": 3,
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 7
+          }
+        ]
+      },
+      "version": {
+        "path": "files/code/tool/src/a.rs",
+        "media_type": "text/plain",
+        "brought": true,
+        "named": ["2"]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "the folder has its 7 days since 4 days ago",
+      "line": 1,
+      "settings": [
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        },
+        {
+          "from_ms": 1824214400000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media",
+            "folders": [
+              {
+                "path": "files/code",
+                "keep_days": 7
+              }
+            ]
+          }
+        }
+      ],
+      "version": {
+        "path": "files/code/tool/src/a.rs",
+        "media_type": "text/plain",
+        "brought": true
+      },
+      "answer": "kept",
+      "due_at_ms": 1824819200000
+    },
+    {
+      "why": "the folder has 7 days since 4 days ago, and had 30 before",
+      "line": 1,
+      "settings": [
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media",
+            "folders": [
+              {
+                "path": "files/code",
+                "keep_days": 30
+              }
+            ]
+          }
+        },
+        {
+          "from_ms": 1824214400000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media",
+            "folders": [
+              {
+                "path": "files/code",
+                "keep_days": 7
+              }
+            ]
+          }
+        }
+      ],
+      "version": {
+        "path": "files/code/tool/src/a.rs",
+        "media_type": "text/plain",
+        "brought": true
+      },
+      "answer": "kept",
+      "due_at_ms": 1824819200000
+    },
+    {
+      "why": "the folder has 30 days since 4 days ago, and had 7 before",
+      "settings": [
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media",
+            "folders": [
+              {
+                "path": "files/code",
+                "keep_days": 7
+              }
+            ]
+          }
+        },
+        {
+          "from_ms": 1824214400000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media",
+            "folders": [
+              {
+                "path": "files/code",
+                "keep_days": 30
+              }
+            ]
+          }
+        }
+      ],
+      "version": {
+        "path": "files/code/tool/src/a.rs",
+        "media_type": "text/plain",
+        "brought": true
+      },
+      "answer": "due",
+      "due_at_ms": 1792592000000
+    },
+    {
+      "why": "another folder came to the setting 4 days ago: nothing begins again here",
+      "settings": [
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        },
+        {
+          "from_ms": 1824214400000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media",
+            "folders": [
+              {
+                "path": "files/code",
+                "keep_days": 7
+              }
+            ]
+          }
+        }
+      ],
+      "answer": "due",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "the file came into the folder 4 days ago",
+      "line": 1,
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 7
+          }
+        ]
+      },
+      "version": {
+        "path": "files/code/tool/src/a.rs",
+        "media_type": "text/plain",
+        "brought": true,
+        "placed_at_ms": 1824214400000
+      },
+      "answer": "kept",
+      "due_at_ms": 1824819200000
+    },
+    {
+      "why": "folders out of their order",
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "work",
+            "keep_days": 7
+          },
+          {
+            "path": "files/code",
+            "keep_days": 7
+          }
+        ]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "one folder twice, in two cases",
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "Files/code",
+            "keep_days": 7
+          },
+          {
+            "path": "files/code",
+            "keep_days": 0
+          }
+        ]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a folder that is no path in the drive",
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "/files/code",
+            "keep_days": 7
+          }
+        ]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a folder with more days than one may have",
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 3651
+          }
+        ]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a folder that does not say its days",
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code"
+          }
+        ]
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "what a person or an agent wrote into the folder goes by the drive's setting: a text stays, where it says media",
+      "line": 2,
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 7
+          }
+        ]
+      },
+      "version": {
+        "path": "files/code/tool/src/a.rs",
+        "media_type": "text/plain"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a video they put there has the drive's 90 days and not the folder's 7",
+      "line": 1,
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "media",
+            "keep_days": 7
+          }
+        ]
+      },
+      "now_ms": 1790691200000,
+      "answer": "kept",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "and is due after them",
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "media",
+            "keep_days": 7
+          }
+        ]
+      },
+      "answer": "due",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "a text of theirs, where the drive says all and 30 days",
+      "line": 1,
+      "setting": {
+        "keep_days": 30,
+        "scope": "all",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 7
+          }
+        ]
+      },
+      "now_ms": 1790691200000,
+      "version": {
+        "path": "files/code/tool/src/a.rs",
+        "media_type": "text/plain"
+      },
+      "answer": "kept",
+      "due_at_ms": 1792592000000
+    },
+    {
+      "why": "where the folder keeps more days than the drive, theirs stay as long",
+      "line": 1,
+      "setting": {
+        "keep_days": 30,
+        "scope": "all",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 180
+          }
+        ]
+      },
+      "now_ms": 1798640000000,
+      "version": {
+        "path": "files/code/tool/src/a.rs",
+        "media_type": "text/plain"
+      },
+      "answer": "kept",
+      "due_at_ms": 1805552000000
+    },
+    {
+      "why": "where the folder keeps everything, theirs stay too",
+      "line": 1,
+      "setting": {
+        "keep_days": 30,
+        "scope": "all",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 0
+          }
+        ]
+      },
+      "version": {
+        "path": "files/code/tool/src/a.rs",
+        "media_type": "text/plain"
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "nobody can tell who wrote it, in a folder with days of its own",
+      "line": 10,
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 7
+          }
+        ]
+      },
+      "version": {
+        "path": "files/code/tool/src/a.rs",
+        "media_type": "text/plain",
+        "brought": null
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "nothing is known of who wrote it, in such a folder",
+      "line": 10,
+      "setting": {
+        "keep_days": 30,
+        "scope": "all",
+        "folders": [
+          {
+            "path": "media",
+            "keep_days": 7
+          }
+        ]
+      },
+      "version_without": ["brought"],
+      "answer": "kept"
+    },
+    {
+      "why": "nobody can tell who wrote it, where no folder has days of its own: it is not asked",
+      "version": {
+        "brought": null
+      },
+      "answer": "due",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "nobody can tell who wrote it, in a folder that leaves its days to the drive",
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "media",
+            "keep_days": null
+          }
+        ]
+      },
+      "version": {
+        "brought": null
+      },
+      "answer": "due",
+      "due_at_ms": 1797776000000
+    },
+    {
+      "why": "its folder had 7 days until 20 days ago, and the drive's days became fewer then: a runner brought it",
+      "settings": [
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media",
+            "folders": [
+              {
+                "path": "media",
+                "keep_days": 7
+              }
+            ]
+          }
+        },
+        {
+          "from_ms": 1822832000000,
+          "setting": {
+            "keep_days": 30,
+            "scope": "media"
+          }
+        }
+      ],
+      "version": {
+        "brought": true
+      },
+      "answer": "due",
+      "due_at_ms": 1792592000000
+    },
+    {
+      "why": "the same, and nobody can tell who wrote it: its days begin with the setting",
+      "line": 1,
+      "settings": [
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media",
+            "folders": [
+              {
+                "path": "media",
+                "keep_days": 7
+              }
+            ]
+          }
+        },
+        {
+          "from_ms": 1822832000000,
+          "setting": {
+            "keep_days": 30,
+            "scope": "media"
+          }
+        }
+      ],
+      "version": {
+        "brought": null
+      },
+      "answer": "kept",
+      "due_at_ms": 1825424000000
+    },
+    {
+      "why": "its content was removed",
+      "with": {
+        "removed_at_ms": 1797862400000
+      },
+      "answer": "removed"
+    },
+    {
+      "why": "removed, and the setting keeps more by now",
+      "setting": {
+        "keep_days": 365,
+        "scope": "media"
+      },
+      "now_ms": 1798640000000,
+      "with": {
+        "removed_at_ms": 1797862400000
+      },
+      "answer": "removed"
+    },
+    {
+      "why": "removed, and there is no setting any more",
+      "setting": null,
+      "with": {
+        "removed_at_ms": 1797862400000
+      },
+      "answer": "removed"
+    },
+    {
+      "why": "removed, and its file lies in a folder that is always kept by now",
+      "with": {
+        "removed_at_ms": 1797862400000
+      },
+      "version": {
+        "path": "files/legal/a.mp4"
+      },
+      "answer": "removed"
+    },
+    {
+      "why": "an old record: the same bytes came again, and were replaced 10 days ago",
+      "line": 1,
+      "with": {
+        "removed_at_ms": 1797862400000
+      },
+      "version": {
+        "replaced_at_ms": 1823696000000
+      },
+      "answer": "kept",
+      "due_at_ms": 1831472000000
+    },
+    {
+      "why": "an old record: the same bytes came again, and were replaced 100 days ago",
+      "with": {
+        "removed_at_ms": 1797862400000
+      },
+      "version": {
+        "replaced_at_ms": 1815920000000
+      },
+      "answer": "due",
+      "due_at_ms": 1823696000000
+    },
+    {
+      "why": "an old record, and in another file they were replaced 10 days ago",
+      "line": 6,
+      "with": {
+        "removed_at_ms": 1797862400000,
+        "versions": [
+          {
+            "drive": "notes",
+            "path": "media/talks/a.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "2",
+              "last": "3"
+            },
+            "replaced_at_ms": 1790000000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          },
+          {
+            "drive": "notes",
+            "path": "media/copy.mp4",
+            "media_type": "video/mp4",
+            "lifecycle": "live",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1823696000000,
+            "placed_at_ms": 1785680000000,
+            "brought": false,
+            "named": [],
+            "unreviewed": false
+          }
+        ]
+      },
+      "answer": "kept",
+      "due_at_ms": 1831472000000
+    },
+    {
+      "why": "a record of a removal, and no version at all: the history does not name the content",
+      "line": 10,
+      "with": {
+        "removed_at_ms": 1797862400000,
+        "versions": []
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a record of a removal, and nothing is known of the versions",
+      "line": 10,
+      "with": {
+        "removed_at_ms": 1797862400000,
+        "versions": null
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a record of a removal, but an entry holds the content: its bytes were uploaded again",
+      "line": 4,
+      "with": {
+        "removed_at_ms": 1797862400000,
+        "held": true
+      },
+      "answer": "kept"
+    },
+    {
+      "why": "a record of a removal, but a proposal names the content",
+      "line": 5,
+      "with": {
+        "removed_at_ms": 1797862400000,
+        "proposed": true
+      },
+      "answer": "kept"
+    }
+  ],
+  "histories": [
+    {
+      "why": "a file that was only made has no old version",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790000000000,
+        "versions": []
+      }
+    },
+    {
+      "why": "replaced once",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790000000000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790432000000,
+            "brought": false
+          }
+        ]
+      }
+    },
+    {
+      "why": "moved, and later replaced: the time is that of the replacement, and the move is a revision of the version",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "move",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790086400000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1815920000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790086400000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "2"
+            },
+            "replaced_at_ms": 1815920000000,
+            "brought": false
+          }
+        ]
+      }
+    },
+    {
+      "why": "deleted and restored before it was replaced",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "delete",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790086400000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "restore",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790172800000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "3",
+          "after_revision": "4",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790259200000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790172800000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "3"
+            },
+            "replaced_at_ms": 1790259200000,
+            "brought": false
+          }
+        ]
+      }
+    },
+    {
+      "why": "replaced with the same content, as when only its mode changes: that ends no version",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790086400000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790259200000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790000000000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "2"
+            },
+            "replaced_at_ms": 1790259200000,
+            "brought": false
+          }
+        ]
+      }
+    },
+    {
+      "why": "two contents by turns: each time a file held one is a version of its own",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790086400000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790172800000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "3",
+          "after_revision": "4",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790259200000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790000000000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790086400000,
+            "brought": false
+          },
+          {
+            "content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "revisions": {
+              "first": "2",
+              "last": "2"
+            },
+            "replaced_at_ms": 1790172800000,
+            "brought": false
+          },
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "3",
+              "last": "3"
+            },
+            "replaced_at_ms": 1790259200000,
+            "brought": false
+          }
+        ]
+      }
+    },
+    {
+      "why": "replaced, and the replacement reversed",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790086400000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790172800000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790000000000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790086400000,
+            "brought": false
+          },
+          {
+            "content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "revisions": {
+              "first": "2",
+              "last": "2"
+            },
+            "replaced_at_ms": 1790172800000,
+            "brought": false
+          }
+        ]
+      }
+    },
+    {
+      "why": "moved and deleted after the last replacement: that ends nothing",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "recorded_at_ms": 1790086400000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "move",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "after_content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "recorded_at_ms": 1790777600000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "delete",
+          "before_revision": "3",
+          "after_revision": "4",
+          "before_content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "after_content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "recorded_at_ms": 1790864000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790777600000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790086400000,
+            "brought": false
+          }
+        ]
+      }
+    },
+    {
+      "why": "a folder above it was changed after its own last move",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "move",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790086400000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790259200000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000, 1790604800000],
+      "past": {
+        "placed_at_ms": 1790604800000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "2"
+            },
+            "replaced_at_ms": 1790259200000,
+            "brought": false
+          }
+        ]
+      }
+    },
+    {
+      "why": "the folders above it were changed before it was moved there",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "move",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790086400000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790259200000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000, 1789222400000],
+      "past": {
+        "placed_at_ms": 1790086400000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "2"
+            },
+            "replaced_at_ms": 1790259200000,
+            "brought": false
+          }
+        ]
+      }
+    },
+    {
+      "why": "a folder above it cannot be read",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000, null],
+      "past": null
+    },
+    {
+      "why": "a connection's runner brought it, and a person replaced it: the one who wrote it counts",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790000000000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790432000000,
+            "brought": true
+          }
+        ]
+      }
+    },
+    {
+      "why": "a person wrote it, and a runner replaced it",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790000000000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790432000000,
+            "brought": false
+          }
+        ]
+      }
+    },
+    {
+      "why": "a runner brought it, a person saved the same content again, and the runner replaced it",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790086400000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790000000000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "2"
+            },
+            "replaced_at_ms": 1790432000000,
+            "brought": true
+          }
+        ]
+      }
+    },
+    {
+      "why": "a runner's change was reversed by a person, whose choice the content is then",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790086400000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790172800000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "3",
+          "after_revision": "4",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "recorded_at_ms": 1790259200000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790000000000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790086400000,
+            "brought": true
+          },
+          {
+            "content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "revisions": {
+              "first": "2",
+              "last": "2"
+            },
+            "replaced_at_ms": 1790172800000,
+            "brought": true
+          },
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "3",
+              "last": "3"
+            },
+            "replaced_at_ms": 1790259200000,
+            "brought": false
+          }
+        ]
+      }
+    },
+    {
+      "why": "an agent, a job, the import and a tool of another kind are no runners",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "import",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790086400000,
+          "origin_class": "agent",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790172800000,
+          "origin_class": "job",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "3",
+          "after_revision": "4",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790259200000,
+          "origin_class": "tool",
+          "tool_kind": "tool"
+        },
+        {
+          "operation": "replace",
+          "before_revision": "4",
+          "after_revision": "5",
+          "before_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "after_content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "recorded_at_ms": 1790345600000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790000000000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790086400000,
+            "brought": false
+          },
+          {
+            "content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "revisions": {
+              "first": "2",
+              "last": "2"
+            },
+            "replaced_at_ms": 1790172800000,
+            "brought": false
+          },
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "3",
+              "last": "3"
+            },
+            "replaced_at_ms": 1790259200000,
+            "brought": false
+          },
+          {
+            "content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "revisions": {
+              "first": "4",
+              "last": "4"
+            },
+            "replaced_at_ms": 1790345600000,
+            "brought": false
+          }
+        ]
+      }
+    },
+    {
+      "why": "a tool whose identity is not known any more: nobody can tell",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "tool",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790000000000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790432000000,
+            "brought": null
+          }
+        ]
+      }
+    },
+    {
+      "why": "a runner brought it, and later the file was moved: it is no more where the runner put it",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        },
+        {
+          "operation": "move",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790086400000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790086400000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "2"
+            },
+            "replaced_at_ms": 1790432000000,
+            "brought": false
+          }
+        ]
+      }
+    },
+    {
+      "why": "a runner brought it, and later a folder above it was moved",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000, 1790172800000],
+      "past": {
+        "placed_at_ms": 1790172800000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790432000000,
+            "brought": false
+          }
+        ]
+      }
+    },
+    {
+      "why": "a runner brought another content after the move",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        },
+        {
+          "operation": "move",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790086400000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790172800000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        },
+        {
+          "operation": "replace",
+          "before_revision": "3",
+          "after_revision": "4",
+          "before_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "after_content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790086400000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "2"
+            },
+            "replaced_at_ms": 1790172800000,
+            "brought": false
+          },
+          {
+            "content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "revisions": {
+              "first": "3",
+              "last": "3"
+            },
+            "replaced_at_ms": 1790432000000,
+            "brought": true
+          }
+        ]
+      }
+    },
+    {
+      "why": "a runner made its folder in the same event",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        }
+      ],
+      "above": [1782224000000, 1790000000000],
+      "past": {
+        "placed_at_ms": 1790000000000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790432000000,
+            "brought": true
+          }
+        ]
+      }
+    },
+    {
+      "why": "a tool whose identity is not known any more, and the file was moved since",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "tool",
+          "tool_kind": null
+        },
+        {
+          "operation": "move",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790086400000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790086400000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "2"
+            },
+            "replaced_at_ms": 1790432000000,
+            "brought": null
+          }
+        ]
+      }
+    },
+    {
+      "why": "no folder above it was found: every file lies at least in its drive's root",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [],
+      "past": null
+    },
+    {
+      "why": "an event is older than the one before it: a clock was wrong",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1789222400000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "after_content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": null
+    },
+    {
+      "why": "two operations in one millisecond",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790000000000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790000000000,
+            "brought": false
+          }
+        ]
+      }
+    },
+    {
+      "why": "an operation is missing: nothing can be told",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": null
+    },
+    {
+      "why": "a content is missing between two operations",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": null
+    },
+    {
+      "why": "the first operation is missing",
+      "steps": [
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": null
+    },
+    {
+      "why": "a folder has no versions",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": null,
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": null
+    },
+    {
+      "why": "no operation at all",
+      "steps": [],
+      "above": [1782224000000],
+      "past": null
+    }
+  ],
+  "starts": [
+    {
+      "why": "the setting it was started for",
+      "started": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "then": [
+        {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      ],
+      "state": "started"
+    },
+    {
+      "why": "no start",
+      "started": null,
+      "then": [
+        {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      ],
+      "state": "listed"
+    },
+    {
+      "why": "more days",
+      "started": {
+        "keep_days": 30,
+        "scope": "media"
+      },
+      "then": [
+        {
+          "keep_days": 180,
+          "scope": "media"
+        }
+      ],
+      "state": "started"
+    },
+    {
+      "why": "fewer days",
+      "started": {
+        "keep_days": 180,
+        "scope": "media"
+      },
+      "then": [
+        {
+          "keep_days": 30,
+          "scope": "media"
+        }
+      ],
+      "state": "listed"
+    },
+    {
+      "why": "a scope that grew",
+      "started": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "then": [
+        {
+          "keep_days": 90,
+          "scope": "all"
+        }
+      ],
+      "state": "listed"
+    },
+    {
+      "why": "a scope that became smaller",
+      "started": {
+        "keep_days": 90,
+        "scope": "all"
+      },
+      "then": [
+        {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      ],
+      "state": "started"
+    },
+    {
+      "why": "more days, and a scope that grew",
+      "started": {
+        "keep_days": 30,
+        "scope": "media"
+      },
+      "then": [
+        {
+          "keep_days": 365,
+          "scope": "all"
+        }
+      ],
+      "state": "listed"
+    },
+    {
+      "why": "no setting any more",
+      "started": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "then": [null],
+      "state": "off"
+    },
+    {
+      "why": "a setting that keeps everything",
+      "started": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "then": [
+        {
+          "keep_days": 0,
+          "scope": "all"
+        }
+      ],
+      "state": "off"
+    },
+    {
+      "why": "switched off and on again",
+      "started": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "then": [
+        {
+          "keep_days": 0,
+          "scope": "media"
+        },
+        {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      ],
+      "state": "listed"
+    },
+    {
+      "why": "its document gone, and there again",
+      "started": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "then": [
+        null,
+        {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      ],
+      "state": "listed"
+    },
+    {
+      "why": "more days, and then the days it was started with",
+      "started": {
+        "keep_days": 30,
+        "scope": "media"
+      },
+      "then": [
+        {
+          "keep_days": 180,
+          "scope": "media"
+        },
+        {
+          "keep_days": 30,
+          "scope": "media"
+        }
+      ],
+      "state": "listed"
+    },
+    {
+      "why": "a smaller scope, and then the scope it was started with",
+      "started": {
+        "keep_days": 90,
+        "scope": "all"
+      },
+      "then": [
+        {
+          "keep_days": 90,
+          "scope": "media"
+        },
+        {
+          "keep_days": 90,
+          "scope": "all"
+        }
+      ],
+      "state": "listed"
+    },
+    {
+      "why": "more days in two steps",
+      "started": {
+        "keep_days": 30,
+        "scope": "media"
+      },
+      "then": [
+        {
+          "keep_days": 90,
+          "scope": "media"
+        },
+        {
+          "keep_days": 365,
+          "scope": "media"
+        }
+      ],
+      "state": "started"
+    },
+    {
+      "why": "a folder with fewer days came to it",
+      "started": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "then": [
+        {
+          "keep_days": 90,
+          "scope": "media",
+          "folders": [
+            {
+              "path": "files/code",
+              "keep_days": 7
+            }
+          ]
+        }
+      ],
+      "state": "listed"
+    },
+    {
+      "why": "a folder with as many days came to it, which now holds for every kind of file there",
+      "started": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "then": [
+        {
+          "keep_days": 90,
+          "scope": "media",
+          "folders": [
+            {
+              "path": "files/code",
+              "keep_days": 90
+            }
+          ]
+        }
+      ],
+      "state": "listed"
+    },
+    {
+      "why": "a folder with more days came to it, where the drive says all",
+      "started": {
+        "keep_days": 90,
+        "scope": "all"
+      },
+      "then": [
+        {
+          "keep_days": 90,
+          "scope": "all",
+          "folders": [
+            {
+              "path": "files/code",
+              "keep_days": 180
+            }
+          ]
+        }
+      ],
+      "state": "started"
+    },
+    {
+      "why": "a folder that keeps everything came to it",
+      "started": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "then": [
+        {
+          "keep_days": 90,
+          "scope": "media",
+          "folders": [
+            {
+              "path": "files/code",
+              "keep_days": 0
+            }
+          ]
+        }
+      ],
+      "state": "started"
+    },
+    {
+      "why": "the folder's days became fewer",
+      "started": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 30
+          }
+        ]
+      },
+      "then": [
+        {
+          "keep_days": 90,
+          "scope": "media",
+          "folders": [
+            {
+              "path": "files/code",
+              "keep_days": 7
+            }
+          ]
+        }
+      ],
+      "state": "listed"
+    },
+    {
+      "why": "the folder's days became more",
+      "started": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 7
+          }
+        ]
+      },
+      "then": [
+        {
+          "keep_days": 90,
+          "scope": "media",
+          "folders": [
+            {
+              "path": "files/code",
+              "keep_days": 30
+            }
+          ]
+        }
+      ],
+      "state": "started"
+    },
+    {
+      "why": "the folder went away, and the drive keeps more",
+      "started": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 7
+          }
+        ]
+      },
+      "then": [
+        {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      ],
+      "state": "started"
+    },
+    {
+      "why": "the folder that kept more went away",
+      "started": {
+        "keep_days": 30,
+        "scope": "all",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 180
+          }
+        ]
+      },
+      "then": [
+        {
+          "keep_days": 30,
+          "scope": "all"
+        }
+      ],
+      "state": "listed"
+    },
+    {
+      "why": "a folder with the same days inside the one that had them",
+      "started": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 7
+          }
+        ]
+      },
+      "then": [
+        {
+          "keep_days": 90,
+          "scope": "media",
+          "folders": [
+            {
+              "path": "files/code",
+              "keep_days": 7
+            },
+            {
+              "path": "files/code/tool",
+              "keep_days": 7
+            }
+          ]
+        }
+      ],
+      "state": "started"
+    },
+    {
+      "why": "a folder without days inside one that kept everything",
+      "started": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 0
+          }
+        ]
+      },
+      "then": [
+        {
+          "keep_days": 90,
+          "scope": "media",
+          "folders": [
+            {
+              "path": "files/code",
+              "keep_days": 0
+            },
+            {
+              "path": "files/code/tool",
+              "keep_days": null
+            }
+          ]
+        }
+      ],
+      "state": "listed"
+    }
+  ],
+  "start_removal": [
+    {
+      "why": "the owner, for the setting there is",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-owner",
+        "role": "owner"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      }
+    },
+    {
+      "why": "the owner, for a setting with a folder",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-owner",
+        "role": "owner"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media",
+          "folders": [
+            {
+              "path": "files/code",
+              "keep_days": 7
+            }
+          ]
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 7
+          }
+        ]
+      }
+    },
+    {
+      "why": "a reviewer",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-reviewer",
+        "role": "reviewer"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "code": "forbidden"
+    },
+    {
+      "why": "an editor",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-editor",
+        "role": "editor"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "code": "forbidden"
+    },
+    {
+      "why": "a reader",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-reader",
+        "role": "reader"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "code": "forbidden"
+    },
+    {
+      "why": "an agent",
+      "caller": {
+        "kind": "agent",
+        "actor_id": "a-helper",
+        "grant": {
+          "grant_id": "01K0000000000000000000D990",
+          "grant_revision": "1"
+        },
+        "files": []
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": "01K0000000000000000000D902",
+        "payload": {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "code": "forbidden"
+    },
+    {
+      "why": "an agent without a context",
+      "caller": {
+        "kind": "agent",
+        "actor_id": "a-helper",
+        "grant": {
+          "grant_id": "01K0000000000000000000D990",
+          "grant_revision": "1"
+        },
+        "files": []
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "code": "forbidden"
+    },
+    {
+      "why": "a tool",
+      "caller": {
+        "kind": "tool",
+        "actor_id": "t-sync",
+        "grant": {
+          "grant_id": "01K0000000000000000000D990",
+          "grant_revision": "1"
+        },
+        "files": []
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "code": "forbidden"
+    },
+    {
+      "why": "a job",
+      "caller": {
+        "kind": "job",
+        "actor_id": "j-sync",
+        "grant": {
+          "grant_id": "01K0000000000000000000D990",
+          "grant_revision": "1"
+        },
+        "files": []
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media"
+        },
+        "job": {
+          "job_id": "01K0000000000000000000D903",
+          "ordinal": 0,
+          "attempt_id": "01K0000000000000000000D904"
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "code": "forbidden"
+    },
+    {
+      "why": "the import",
+      "caller": {
+        "kind": "import",
+        "actor_id": "t-import"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "code": "forbidden"
+    },
+    {
+      "why": "the operator's admin path",
+      "caller": {
+        "kind": "admin",
+        "actor_id": "p-operator"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "code": "forbidden"
+    },
+    {
+      "why": "other days than there are by now",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-owner",
+        "role": "owner"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      },
+      "present": {
+        "keep_days": 30,
+        "scope": "media"
+      },
+      "code": "conflict",
+      "detail": {
+        "precondition": "setting"
+      }
+    },
+    {
+      "why": "another scope",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-owner",
+        "role": "owner"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "all"
+      },
+      "code": "conflict",
+      "detail": {
+        "precondition": "setting"
+      }
+    },
+    {
+      "why": "a folder with days of its own came to it",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-owner",
+        "role": "owner"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 7
+          }
+        ]
+      },
+      "code": "conflict",
+      "detail": {
+        "precondition": "setting"
+      }
+    },
+    {
+      "why": "the folder it was shown has other days by now",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-owner",
+        "role": "owner"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media",
+          "folders": [
+            {
+              "path": "files/code",
+              "keep_days": 30
+            }
+          ]
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          {
+            "path": "files/code",
+            "keep_days": 7
+          }
+        ]
+      },
+      "code": "conflict",
+      "detail": {
+        "precondition": "setting"
+      }
+    },
+    {
+      "why": "the setting keeps everything by now",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-owner",
+        "role": "owner"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      },
+      "present": {
+        "keep_days": 0,
+        "scope": "media"
+      },
+      "code": "conflict",
+      "detail": {
+        "precondition": "setting"
+      }
+    },
+    {
+      "why": "there is no setting any more, or it cannot be read",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-owner",
+        "role": "owner"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      },
+      "present": null,
+      "code": "conflict",
+      "detail": {
+        "precondition": "setting"
+      }
+    },
+    {
+      "why": "a setting that keeps everything has nothing to start",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-owner",
+        "role": "owner"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 0,
+          "scope": "media"
+        }
+      },
+      "present": {
+        "keep_days": 0,
+        "scope": "media"
+      },
+      "code": "invalid_change"
+    },
+    {
+      "why": "days no setting may have",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-owner",
+        "role": "owner"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 91,
+          "scope": "media"
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "code": "invalid_change"
+    },
+    {
+      "why": "no scope",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-owner",
+        "role": "owner"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "code": "invalid_change"
+    },
+    {
+      "why": "a member the payload does not have",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-owner",
+        "role": "owner"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media",
+          "now": true
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "code": "invalid_change"
+    },
+    {
+      "why": "another version of the envelope",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-owner",
+        "role": "owner"
+      },
+      "params": {
+        "version": 2,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "code": "unsupported_version"
+    },
+    {
+      "why": "a payload that names sources",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-owner",
+        "role": "owner"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media",
+          "sources": []
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "code": "reserved_field"
+    },
+    {
+      "why": "the admin path is refused before its payload is read",
+      "caller": {
+        "kind": "admin",
+        "actor_id": "p-operator"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {}
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "code": "forbidden"
+    },
+    {
+      "why": "a person with a context",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-owner",
+        "role": "owner"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": "01K0000000000000000000D902",
+        "payload": {
+          "keep_days": 90,
+          "scope": "media"
+        }
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "code": "reserved_field"
+    },
+    {
+      "why": "a person with an approval",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-owner",
+        "role": "owner"
+      },
+      "params": {
+        "version": 1,
+        "request_id": "01K0000000000000000000D901",
+        "context_id": null,
+        "payload": {
+          "keep_days": 90,
+          "scope": "media"
+        },
+        "approval_id": "scratcha/01K0000000000000000000D905"
+      },
+      "present": {
+        "keep_days": 90,
+        "scope": "media"
+      },
+      "code": "reserved_field"
+    }
+  ],
+  "old_versions_params": [
+    {
+      "why": "the first page of a domain",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-reader",
+        "role": "reader"
+      },
+      "params": {
+        "version": 1,
+        "limit": 100
+      }
+    },
+    {
+      "why": "a later page",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-reader",
+        "role": "reader"
+      },
+      "params": {
+        "version": 1,
+        "after": "38200000000/01K0000000000000000000D910/2",
+        "limit": 1
+      }
+    },
+    {
+      "why": "one file",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-reader",
+        "role": "reader"
+      },
+      "params": {
+        "version": 1,
+        "limit": 20,
+        "entity_id": "01K0000000000000000000D910"
+      }
+    },
+    {
+      "why": "null members are absent",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-reader",
+        "role": "reader"
+      },
+      "params": {
+        "version": 1,
+        "after": null,
+        "limit": 20,
+        "entity_id": null
+      }
+    },
+    {
+      "why": "the owner",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-owner",
+        "role": "owner"
+      },
+      "params": {
+        "version": 1,
+        "limit": 20
+      }
+    },
+    {
+      "why": "an agent",
+      "caller": {
+        "kind": "agent",
+        "actor_id": "a-helper",
+        "grant": {
+          "grant_id": "01K0000000000000000000D990",
+          "grant_revision": "1"
+        },
+        "files": []
+      },
+      "params": {
+        "version": 1,
+        "limit": 20
+      },
+      "code": "forbidden"
+    },
+    {
+      "why": "the operator's admin path",
+      "caller": {
+        "kind": "admin",
+        "actor_id": "p-operator"
+      },
+      "params": {
+        "version": 1,
+        "limit": 20
+      },
+      "code": "forbidden"
+    },
+    {
+      "why": "another version",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-reader",
+        "role": "reader"
+      },
+      "params": {
+        "version": 2,
+        "limit": 20
+      },
+      "code": "unsupported_version"
+    },
+    {
+      "why": "no limit",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-reader",
+        "role": "reader"
+      },
+      "params": {
+        "version": 1
+      },
+      "code": "invalid_change"
+    },
+    {
+      "why": "a limit of 0",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-reader",
+        "role": "reader"
+      },
+      "params": {
+        "version": 1,
+        "limit": 0
+      },
+      "code": "invalid_change"
+    },
+    {
+      "why": "a limit of 101",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-reader",
+        "role": "reader"
+      },
+      "params": {
+        "version": 1,
+        "limit": 101
+      },
+      "code": "invalid_change"
+    },
+    {
+      "why": "an empty `after`",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-reader",
+        "role": "reader"
+      },
+      "params": {
+        "version": 1,
+        "after": "",
+        "limit": 20
+      },
+      "code": "invalid_change"
+    },
+    {
+      "why": "a file that is no id",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-reader",
+        "role": "reader"
+      },
+      "params": {
+        "version": 1,
+        "limit": 20,
+        "entity_id": "a.mp4"
+      },
+      "code": "invalid_change"
+    },
+    {
+      "why": "a member it does not have",
+      "caller": {
+        "kind": "person",
+        "actor_id": "p-reader",
+        "role": "reader"
+      },
+      "params": {
+        "version": 1,
+        "limit": 20,
+        "drive": "notes"
+      },
+      "code": "invalid_change"
+    }
+  ],
+  "old_versions_answers": [
+    {
+      "why": "what is due, listed",
+      "answer": {
+        "setting": {
+          "keep_days": 90,
+          "scope": "media"
+        },
+        "layer": "general",
+        "state": "listed",
+        "now_ms": 1798640000000,
+        "due": {
+          "count": 1,
+          "bytes": 38200000000
+        },
+        "waiting": {
+          "count": 0,
+          "bytes": 0
+        },
+        "versions": [
+          {
+            "entity_id": "01K0000000000000000000D910",
+            "revision": "2",
+            "content_id": "sha256:abababababababababababababababababababababababababababababababab",
+            "size": 38200000000,
+            "replaced_at_ms": 1790000000000,
+            "due_at_ms": 1797776000000,
+            "removed_at_ms": null
+          }
+        ],
+        "next": null
+      },
+      "valid": true
+    },
+    {
+      "why": "one that is due, and one that is listed until its days are over",
+      "answer": {
+        "setting": {
+          "keep_days": 90,
+          "scope": "media"
+        },
+        "layer": "general",
+        "state": "listed",
+        "now_ms": 1798640000000,
+        "due": {
+          "count": 1,
+          "bytes": 38200000000
+        },
+        "waiting": {
+          "count": 1,
+          "bytes": 38200000000
+        },
+        "versions": [
+          {
+            "entity_id": "01K0000000000000000000D910",
+            "revision": "2",
+            "content_id": "sha256:abababababababababababababababababababababababababababababababab",
+            "size": 38200000000,
+            "replaced_at_ms": 1790000000000,
+            "due_at_ms": 1797776000000,
+            "removed_at_ms": null
+          },
+          {
+            "entity_id": "01K0000000000000000000D911",
+            "revision": "2",
+            "content_id": "sha256:abababababababababababababababababababababababababababababababab",
+            "size": 38200000000,
+            "replaced_at_ms": 1793456000000,
+            "due_at_ms": 1801232000000,
+            "removed_at_ms": null
+          }
+        ],
+        "next": null
+      },
+      "valid": true
+    },
+    {
+      "why": "nothing is due yet",
+      "answer": {
+        "setting": {
+          "keep_days": 90,
+          "scope": "media"
+        },
+        "layer": "general",
+        "state": "listed",
+        "now_ms": 1798640000000,
+        "due": {
+          "count": 0,
+          "bytes": 0
+        },
+        "waiting": {
+          "count": 1,
+          "bytes": 38200000000
+        },
+        "versions": [
+          {
+            "entity_id": "01K0000000000000000000D911",
+            "revision": "2",
+            "content_id": "sha256:abababababababababababababababababababababababababababababababab",
+            "size": 38200000000,
+            "replaced_at_ms": 1793456000000,
+            "due_at_ms": 1801232000000,
+            "removed_at_ms": null
+          }
+        ],
+        "next": null
+      },
+      "valid": true
+    },
+    {
+      "why": "started, with a folder, and a page to follow",
+      "answer": {
+        "setting": {
+          "keep_days": 90,
+          "scope": "media",
+          "folders": [
+            {
+              "path": "files/code",
+              "keep_days": 7
+            }
+          ]
+        },
+        "layer": "drive",
+        "state": "started",
+        "now_ms": 1798640000000,
+        "due": {
+          "count": 214,
+          "bytes": 41000000000
+        },
+        "waiting": {
+          "count": 0,
+          "bytes": 0
+        },
+        "versions": [
+          {
+            "entity_id": "01K0000000000000000000D910",
+            "revision": "2",
+            "content_id": "sha256:abababababababababababababababababababababababababababababababab",
+            "size": 38200000000,
+            "replaced_at_ms": 1790000000000,
+            "due_at_ms": 1797776000000,
+            "removed_at_ms": null
+          }
+        ],
+        "next": "38200000000/01K0000000000000000000D910/2"
+      },
+      "valid": true
+    },
+    {
+      "why": "no document in either domain",
+      "answer": {
+        "setting": null,
+        "layer": null,
+        "state": "off",
+        "now_ms": 1798640000000,
+        "due": {
+          "count": 0,
+          "bytes": 0
+        },
+        "waiting": {
+          "count": 0,
+          "bytes": 0
+        },
+        "versions": [],
+        "next": null
+      },
+      "valid": true
+    },
+    {
+      "why": "a document that cannot be followed: its layer, and no setting",
+      "answer": {
+        "setting": null,
+        "layer": "drive",
+        "state": "off",
+        "now_ms": 1798640000000,
+        "due": {
+          "count": 0,
+          "bytes": 0
+        },
+        "waiting": {
+          "count": 0,
+          "bytes": 0
+        },
+        "versions": [],
+        "next": null
+      },
+      "valid": true
+    },
+    {
+      "why": "a setting that keeps everything, and a version that was removed before",
+      "answer": {
+        "setting": {
+          "keep_days": 0,
+          "scope": "media"
+        },
+        "layer": "drive",
+        "state": "off",
+        "now_ms": 1798640000000,
+        "due": {
+          "count": 0,
+          "bytes": 0
+        },
+        "waiting": {
+          "count": 0,
+          "bytes": 0
+        },
+        "versions": [
+          {
+            "entity_id": "01K0000000000000000000D910",
+            "revision": "2",
+            "content_id": "sha256:abababababababababababababababababababababababababababababababab",
+            "size": 38200000000,
+            "replaced_at_ms": 1790000000000,
+            "due_at_ms": null,
+            "removed_at_ms": 1797862400000
+          }
+        ],
+        "next": null
+      },
+      "valid": true
+    },
+    {
+      "why": "a state no build knows",
+      "answer": {
+        "setting": {
+          "keep_days": 90,
+          "scope": "media"
+        },
+        "layer": "general",
+        "state": "paused",
+        "now_ms": 1798640000000,
+        "due": {
+          "count": 1,
+          "bytes": 38200000000
+        },
+        "waiting": {
+          "count": 0,
+          "bytes": 0
+        },
+        "versions": [
+          {
+            "entity_id": "01K0000000000000000000D910",
+            "revision": "2",
+            "content_id": "sha256:abababababababababababababababababababababababababababababababab",
+            "size": 38200000000,
+            "replaced_at_ms": 1790000000000,
+            "due_at_ms": 1797776000000,
+            "removed_at_ms": null
+          }
+        ],
+        "next": null
+      },
+      "valid": false
+    },
+    {
+      "why": "a layer no build knows",
+      "answer": {
+        "setting": {
+          "keep_days": 90,
+          "scope": "media"
+        },
+        "layer": "group",
+        "state": "listed",
+        "now_ms": 1798640000000,
+        "due": {
+          "count": 1,
+          "bytes": 38200000000
+        },
+        "waiting": {
+          "count": 0,
+          "bytes": 0
+        },
+        "versions": [
+          {
+            "entity_id": "01K0000000000000000000D910",
+            "revision": "2",
+            "content_id": "sha256:abababababababababababababababababababababababababababababababab",
+            "size": 38200000000,
+            "replaced_at_ms": 1790000000000,
+            "due_at_ms": 1797776000000,
+            "removed_at_ms": null
+          }
+        ],
+        "next": null
+      },
+      "valid": false
+    },
+    {
+      "why": "a setting no document may have",
+      "answer": {
+        "setting": {
+          "keep_days": 91,
+          "scope": "media"
+        },
+        "layer": "general",
+        "state": "listed",
+        "now_ms": 1798640000000,
+        "due": {
+          "count": 1,
+          "bytes": 38200000000
+        },
+        "waiting": {
+          "count": 0,
+          "bytes": 0
+        },
+        "versions": [
+          {
+            "entity_id": "01K0000000000000000000D910",
+            "revision": "2",
+            "content_id": "sha256:abababababababababababababababababababababababababababababababab",
+            "size": 38200000000,
+            "replaced_at_ms": 1790000000000,
+            "due_at_ms": 1797776000000,
+            "removed_at_ms": null
+          }
+        ],
+        "next": null
+      },
+      "valid": false
+    },
+    {
+      "why": "a member it does not have",
+      "answer": {
+        "setting": {
+          "keep_days": 90,
+          "scope": "media"
+        },
+        "layer": "general",
+        "state": "listed",
+        "now_ms": 1798640000000,
+        "due": {
+          "count": 1,
+          "bytes": 38200000000
+        },
+        "waiting": {
+          "count": 0,
+          "bytes": 0
+        },
+        "versions": [
+          {
+            "entity_id": "01K0000000000000000000D910",
+            "revision": "2",
+            "content_id": "sha256:abababababababababababababababababababababababababababababababab",
+            "size": 38200000000,
+            "replaced_at_ms": 1790000000000,
+            "due_at_ms": 1797776000000,
+            "removed_at_ms": null
+          }
+        ],
+        "next": null,
+        "total": 1
+      },
+      "valid": false
+    },
+    {
+      "why": "no time of the server",
+      "answer": {
+        "setting": {
+          "keep_days": 90,
+          "scope": "media"
+        },
+        "layer": "general",
+        "state": "listed",
+        "due": {
+          "count": 1,
+          "bytes": 38200000000
+        },
+        "waiting": {
+          "count": 0,
+          "bytes": 0
+        },
+        "versions": [
+          {
+            "entity_id": "01K0000000000000000000D910",
+            "revision": "2",
+            "content_id": "sha256:abababababababababababababababababababababababababababababababab",
+            "size": 38200000000,
+            "replaced_at_ms": 1790000000000,
+            "due_at_ms": 1797776000000,
+            "removed_at_ms": null
+          }
+        ],
+        "next": null
+      },
+      "valid": false
+    }
+  ],
+  "refusals": [
+    {
+      "why": "the content was a version that was removed",
+      "refusal": {
+        "code": "content_absent",
+        "detail": {
+          "reason": "version_removed",
+          "removed_at_ms": 1797862400000
+        }
+      },
+      "removed_at_ms": 1797862400000
+    },
+    {
+      "why": "the content was never there",
+      "refusal": {
+        "code": "content_absent"
+      },
+      "removed_at_ms": null
+    },
+    {
+      "why": "a reason no build knows",
+      "refusal": {
+        "code": "content_absent",
+        "detail": {
+          "reason": "elsewhere",
+          "removed_at_ms": 1797862400000
+        }
+      },
+      "removed_at_ms": null
+    },
+    {
+      "why": "another refusal",
+      "refusal": {
+        "code": "conflict",
+        "detail": {
+          "reason": "version_removed",
+          "removed_at_ms": 1797862400000
+        }
+      },
+      "removed_at_ms": null
+    }
+  ]
+}

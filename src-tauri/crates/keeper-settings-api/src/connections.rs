@@ -191,8 +191,8 @@ pub struct Document {
     pub runner: String,
     /// The folder of the drive that follows the source.
     pub target: String,
-    /// How many days a replaced version stays; `Some(0)` keeps all, `None`
-    /// leaves it to the drive's own rule.
+    /// How many days a replaced version stays that the runner brought; `Some(0)`
+    /// keeps all, `None` leaves it to the drive's own rule.
     pub keep_days: Option<u32>,
     /// Whether what arrives counts as the drive's own content.
     pub trusted: bool,
@@ -414,7 +414,9 @@ fn second_target() -> Refused {
     Refused::of("target", "another connection already writes this folder")
 }
 
-/// How long a replaced version of the file at `path` stays: what the
+/// How long a replaced version of the file at `path` stays that a connection's
+/// runner brought. For what anybody else wrote there these days can only add to
+/// the drive's own (D-76, `keeper_files_api::retention`). It is what the
 /// connection whose folder holds it says, the deepest folder's when several
 /// do. `None`: no connection says, so the drive's own rule holds. `Some(0)`
 /// keeps every version.

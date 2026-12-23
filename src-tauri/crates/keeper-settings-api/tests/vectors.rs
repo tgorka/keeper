@@ -17,6 +17,7 @@ use keeper_settings_api::record::{classify, parse_id, record_id, Device, OfferKi
 use keeper_settings_api::refusal::Refusal;
 use keeper_settings_api::scope::{settings_owner_scope, CallerKind};
 use keeper_settings_api::travel::{Travel, CREDENTIAL_CHOICES};
+use keeper_settings_api::versions::chosen;
 use keeper_settings_api::write::{
     check_device_write, check_value_write, Bound, DeviceRow, Domain, DomainKind, Op, ValueRow,
     Writer, WriterKind,
@@ -522,6 +523,22 @@ fn config_writes() {
             expected_refusal,
             "case {name}"
         );
+    }
+}
+
+/// E09-REQ-08: which document speaks for a drive, and what it says together
+/// with the drive's connections.
+#[test]
+fn versions_layers() {
+    let c = corpus();
+    for case in entries(&c, "versionsLayers") {
+        let connections = case.get("connections").and_then(Value::as_object);
+        let connections = connections.into_iter().flatten();
+        let connections = connections.map(|(name, text)| (&**name, text.as_str().expect("a text")));
+        let (layer, setting) = chosen(case["own"].as_str(), case["general"].as_str(), connections);
+        let said = json!({ "layer": layer, "setting": setting });
+        let expected = json!({ "layer": case["layer"], "setting": case["setting"] });
+        assert_eq!(said, expected, "case {}", case_name(case));
     }
 }
 

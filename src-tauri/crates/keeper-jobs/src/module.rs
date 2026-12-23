@@ -43,6 +43,12 @@ impl JobsModule {
             bindings: Arc::new(bindings),
         }
     }
+
+    /// What the jobs of the same domains say now, at the graph's levels (D-78).
+    #[must_use]
+    pub fn live(&self) -> keeper_graph_api::live::LivePart {
+        crate::live::part(Arc::clone(&self.bindings))
+    }
 }
 
 /// The sentence a domain this device does not hold is refused with: it
@@ -51,7 +57,7 @@ pub const NOT_HELD: &str = "This device holds no such domain.";
 /// The sentence a job in none of the asked domains is refused with.
 pub const UNKNOWN_JOB: &str = "No such job in your domains.";
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()

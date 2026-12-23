@@ -23,8 +23,8 @@ keeper ships no server URL).
 | `a2ui-catalog-graph-v1.json` | the `keeper:graph/v1` catalog (RJ/AD-6): every `keeper:a2ui/v1` component unchanged plus the reference components `NodeRef`, `NodeList` (at most 50 nodes, its schema's `maxItems`) and `PathTrail`, which carry only node links (`keeper://d/<domain>/node/<id>`) and no label, title or action: keeper renders their titles, kinds and paths from its replica; its own `digest` and `digests` history; generated from keeper's `src/components/a2ui/graph-catalog-api.ts` by `bun run gen:a2ui-catalog` beside the v1 file, never edited by hand, and checked by `bun run check:a2ui-catalog` (drift, the allowlist, and no component or function that opens a window, saves or reveals); within v1 it changes only by addition |
 | `a2ui.vectors.json` | the A2UI surfaces' shared vectors: operation steps accepted or refused with a code and an `a2ui_` reason, in groups C3 (ids, path segments, owner tokens), C4 (bounds at and past `limits.json`), I1 (atomic batches), I4 (`send_data_model`), A11Y (`@accessibility.label`), INV1 (the closed catalog) and I2 (`/state` and `/draft`); bounds are written as `{"limit", "plus"}` over `limits.json` keys, never as numbers, except the C4 batch-bytes and state-bytes cases, whose string counts, padding and number of patches are numbers (sizes derived from several bounds at once) that `keeper-a2ui-api`'s vectors test re-derives from `limits.json`; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-a2ui`, E01 story 2) |
 | `vocabulary.json` | the closed word sets both sides read: `efforts` (the reasoning efforts a session may name), `grantTiers` (the tiers a standing grant may cover), `roles` (the four roles a membership of a domain may carry, *Domains and the map*), `handle` (the word lists a session's handle is made of, with examples) and `personAgentKey` (examples of the person-agent key); hand-written, never generated |
-| `okf-profile.json` | the `okf` profile every domain's graph starts with (story 117.1), versioned by `version`: KG1's reserved kinds and relations it starts from, every `okf:` and `keeper:` name with its `of`, where it sits, the kinds that carry it (`kinds`, a `keeper:` property bound to some) and a one-line meaning, the name grammar (`<namespace>:<name>`, each part `[a-z][a-z0-9_]*`, at most 64 bytes; `order_key` exempt), the order key's alphabet, bound, between and number rules, `okf:importance`'s range (0–100), the values of `keeper:priority`, `keeper:module`, `keeper:status`, `keeper:tag`, `keeper:written` (*Modules and priorities*) and `keeper:source_kind` (*Generated text*), the text `okf:resource` takes (*What a page says*), and the names reserved for text a model writes with the rules it obeys; the profile tool applies it as `Vocabulary` nodes and records `okf:profile_version` and `okf:profile_nodes` on the domain's root `Collection`; hand-written, never generated |
-| `okf-profile.vectors.json` | the profile's vectors: names accepted and refused, importance values, priority, module, status, tag, source kind, written and resource values, nodes and edges admitted or refused with `invalid_change` by the rules of the `keeper:` names and of `okf:resource` (`nodes[]`, `edges[]`), describe proposals admitted or refused by what they were made from (`describes[]`, *Generated text*), who may set `keeper:written` (`marks.changes[]`, *Modules and priorities*), the names of versions 2, 3 and 4 in order with the digest of their definitions (`version2`, `version3`, `version4`: the SHA-256 of the canonical list of their `$definition`s, `schema.version` 2, 3 or 4), `okf:extra` values a node's properties admit (`extra.admitted`, a stone's `keeper.view` among them), keys between two neighbours, insertions that re-key only the neighbours, names turned into order keys at seed time and later, and folder and document titles; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol`) |
+| `okf-profile.json` | the `okf` profile every domain's graph starts with (story 117.1), versioned by `version`: KG1's reserved kinds and relations it starts from, every `okf:` and `keeper:` name with its `of`, where it sits, the kinds that carry it (`kinds`, a `keeper:` property bound to some) and a one-line meaning, the name grammar (`<namespace>:<name>`, each part `[a-z][a-z0-9_]*`, at most 64 bytes; `order_key` exempt), the order key's alphabet, bound, between and number rules, `okf:importance`'s range (0–100), the values of `keeper:priority`, `keeper:module`, `keeper:status`, `keeper:tag`, `keeper:written` (*Modules and priorities*) and `keeper:source_kind` (*Generated text*), the text `okf:resource` takes (*What a page says*), the bounds of `keeper:versions`, and the names reserved for text a model writes with the rules it obeys; the profile tool applies it as `Vocabulary` nodes and records `okf:profile_version` and `okf:profile_nodes` on the domain's root `Collection`; hand-written, never generated |
+| `okf-profile.vectors.json` | the profile's vectors: names accepted and refused, importance values, priority, module, status, tag, source kind, written, versions and resource values, nodes and edges admitted or refused with `invalid_change` by the rules of the `keeper:` names and of `okf:resource` (`nodes[]`, `edges[]`), describe proposals admitted or refused by what they were made from (`describes[]`, *Generated text*), who may set `keeper:written` (`marks.changes[]`, *Modules and priorities*) and who may take a version's name away (`versionNames.changes[]`), the names of versions 2, 3 and 4 in order with the digest of their definitions (`version2`, `version3`, `version4`: the SHA-256 of the canonical list of their `$definition`s, `schema.version` 2, 3 or 4), `okf:extra` values a node's properties admit (`extra.admitted`, a stone's `keeper.view` among them), keys between two neighbours, insertions that re-key only the neighbours, names turned into order keys at seed time and later, and folder and document titles; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol`) |
 | `okf-format.vectors.json` | how a drive's Markdown page is read (*What a page says*): pages of OKF 0.1, 0.2 and 0.3 with what each says by the version its drive declares (`pages[]`), where a path leads (`paths[]`), which version a drive declares (`versions[]`) and which texts are a time (`instants[]`); hand-written, never generated, and reproduced by every reader (keeper's in `keeper-ported`, which the import uses, and `pages[]` in `keeper-core`, which reads notes) |
 | `knowledge-graph.vectors.json` | the knowledge graph's shared vectors (*The knowledge graph*): its fixed vocabulary, canonical values and their digests, typed references, tag canonicalisation, query symbols, client scopes, request digests and event-operation digests, each accepted or refused with a stable code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol` and keeper-core tests) |
 | `accounts.vectors.json` | the accounts contract's shared vectors (*Domains and the map*): `GET /databases` entries, the operator's admin requests and answers, and the refusal codes with their statuses; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-accounts-api`) |
@@ -35,8 +35,10 @@ keeper ships no server URL).
 | `files-facts.json` | the extractors' data file (*What a file says about itself*, story 122.6): per extractor and version its media types by signature, budget family and closed keys with type and bound, the marker, and the bounds (sniff bytes, budgets, time, concurrency, rows a call, text and facts sizes); hand-written, never generated; a version is never edited, only added |
 | `files-facts.vectors.json` | the facts contract's shared vectors: selections, overlays, facts accepted and refused, cut text values, untrusted paths, listing order and `files.record_facts` cases with every refusal code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
 | `outside-content.vectors.json` | whose text a file in `inbox` is (*Whose text in `inbox` an agent may read*): the facts of a file that is its person's own text (`base`), what each case changes of them and its answer, `own` or `outside` (`cases[]`), what a download grant answers an agent for a file anywhere in a drive (`outside_content[]`) and how that answer is read (`grants[]`); hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
+| `files-retention.vectors.json` | which old versions of a file may go (*Which old versions may go*): the facts of a content that is due (`base`), what each case changes of them, the setting or the time, and its answer, `kept`, `due` or `removed`, with the line of the keep list that keeps it (`cases[]`); what a file's operations tell of its versions (`histories[]`); what is left of an owner's start as the setting changes (`starts[]`); `files.start_removal` taken or refused (`start_removal[]`), the params and answers of `files.old_versions`, and what a refusal says of a removed content (`refusals[]`); hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
 | `files-facts.test-overlay.json` | a test-only overlay of `files-facts.json` adding the fixture extractor `test_text` (122.6-AC13); loaded by tests on both sides, never by a release build |
-| `settings.vectors.json` | the settings contract's shared vectors (*Settings*): record ids and keys, who may write a record, a device record and shared configuration, adoption, the `settings_owner` scope, credential-shaped values, the domain-name check and the blob rule, each accepted or refused with a stable code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-settings-api`) |
+| `settings.vectors.json` | the settings contract's shared vectors (*Settings*): record ids and keys, who may write a record, a device record and shared configuration, the setting for old versions that a domain's documents make (`versionsLayers[]`), adoption, the `settings_owner` scope, credential-shaped values, the domain-name check and the blob rule, each accepted or refused with a stable code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-settings-api`) |
+| `search.vectors.json` | the shared vectors of what a drive leaves out of the search (*Settings*, D-60): documents read or refused whole (`documents[]`), what is left of a folder's files and of one file by its folder, tags and size (`folders[]`, `files[]`), and which document a drive goes by (`chosen[]`); hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-settings-api`) |
 | `connections.vectors.json` | the shared vectors of a drive's connections (*Settings*, *Jobs*): documents read or refused by the key at fault, a write beside the documents a drive has, the shapes of a credential, `keep_days` and outside content by a file's path, and when a run is due and late; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-settings-api`, keeper-hq's server tests read the same file) |
 | `settings.travel.json` | every settings key's travel class (`every_device`, `this_device`, `never`) and which layer file may set it, generated from the key registry in `keeper-settings-api` (`keys::tests::travel::regenerate`) and pinned by its test |
 | `jobs.vectors.json` | the jobs contract's shared vectors (*Jobs*): envelopes and bound checks accepted or refused with a stable code, and command transitions over a job and its claim, including the attempt cases, a second plan, two fixture kinds and the move of an ended job to its month; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-jobs-api`, keeper-hq's server tests after 122.2's re-pin) |
@@ -276,6 +278,48 @@ travel data, generated from the key registry (`keeper-settings-api`) and never e
   them (*Domains and the map*; `config.not_delegated` otherwise). The domain's owner needs a
   delegation too; the admin path needs none. A delegation admits no other key, and nothing in the
   general domain. Withdrawing one, or a member leaving, keeps what they published.
+- **Left out of the search (D-60).** `drive/search.toml` says of what in a drive a search makes less, on the
+  devices and on the server. `keeper-settings-api::search` reads it and `search.vectors.json` pins it.
+
+  ```toml
+  version = 1
+
+  [words]                           # not found by their words; a file's name still is
+  exclude = ["files/scans"]
+
+  [meaning]                         # found by their words, and by no meaning: no vector is made
+  exclude = ["files/code", "tag:life/health"]
+  max_mb = 16                       # a larger file has none; 1 to 1024
+  ```
+
+  - **`temp` and `99-temp` at the top of a drive have nothing made of what is in them**: no words, no passage, no
+    vector, no description, and not a file's name. The two folders keep their own names. No document changes that,
+    and naming them says nothing. A folder of that name deeper down is like any other.
+  - **Left out of `words`** is found by its name alone: the title on the map and the file's name. Its description,
+    its properties and its tags are not found either, since a tag may be the very thing a line leaves out.
+  - **A line** is a folder of the drive, by its plain path and compared by the fold of its names, or `tag:` and a
+    tag in any spelling, compared by its canonical text. Either stands for all below it. A tag leaves out the
+    files that have it, not what lies in a folder that has it.
+  - What `words` leaves out, `meaning` leaves out too. Of several lines the one that leaves least counts. A list
+    has at most 256 lines of at most 512 bytes. All but `version` may be absent: no list leaves nothing out, and
+    `max_mb` is then 16, of 1,048,576 bytes each. The size is of `meaning` alone, and a file as large as it says
+    still has its meaning read.
+  - A server's describe job describes nothing that a line of either list leaves out.
+  - **Which document.** The drive's own wins whole over the general domain's, whose document is the default; with
+    neither only `temp` is left out.
+  - **A list that is missing or broken is never read as empty.** A document with an unknown key, a line that is
+    none or another `version` is refused whole, since a misspelt `exclude` must not look as if it counted. Then,
+    and while a document cannot be read or has not come yet, the general one does not stand in for the drive's
+    own: whoever has gone by a list keeps to the last one, and whoever never has gives nothing to a model.
+  - A change takes away what was made before at the next pass. No other drive's document is read but the general
+    domain's, and nothing here says who may read a file. The document's writer is that of every other key. One
+    that cannot be followed may stand there all the same, so every reader judges it.
+- **Old versions (D-76).** `drive/versions.toml` says how long the drives of a domain keep old versions
+  (*Which old versions may go*). It is stored as text and is no home document: its writer is that of every
+  other key, so the domain's owner needs no delegation. It has exactly three keys, `version` 1, `keep_days` 0,
+  30, 90, 180 or 365, and `scope` `media` or `all`; any other key, value or version, and a key left out, is
+  refused `config.malformed`, after every other check. Taking the document away is judged as the write of an
+  empty text, and passes. `keeper-settings-api::versions` reads it, and `configWrites[]` pins every refusal.
 
 - **Connections (D-56).** `connections/<name>.toml` says what one folder of the drive follows outside
   keeper, how often, and which one machine, the `runner`, brings it: `version`, `provider`, `account`,
@@ -287,8 +331,11 @@ travel data, generated from the key registry (`keeper-settings-api`) and never e
   `config.malformed`; a refusal names the key, never the value. A runner's credential holds no `dir`
   value, so it reads them at `GET <mount>/connections`, answered `{"connections": [{"name", "document",
   "revision"}]}`, `document` being the text as stored; any other credential gets there what an unknown
-  route answers. `keep_days` is the days a replaced version of a file under `target` stays (0 keeps
-  all; for `github` 7 when absent, else the drive's own rule), the deepest `target` deciding, and a
+  route answers. `keep_days` is the days a replaced version under `target` stays that the runner brought
+  (0 keeps all; for `github` 7 when absent, else the drive's own rule), the deepest `target` deciding;
+  what a person or an agent wrote there goes by the drive's own rule (*Which old versions may go*). A runner
+  signs in as a tool identity of the kind `connection`, which is made as one and stays one: no identity of
+  another kind is turned into a runner, since what it wrote before would count as brought. And a
   file under a `target` whose document does not say `trusted = true` is outside content.
 
 On a revision conflict the syncing device writes its pending value again over the newer one, so
@@ -1487,7 +1534,7 @@ out of `description`.
 | `keeper:priority` | property | any kind | an integer 0–99, lower first, shown with two digits |
 | `keeper:status` | property | any kind | `open`, `doing`, `done` or `dropped` |
 | `keeper:tag` | property | `Collection` | the defined tag whose members it shows, in its canonical text, of one or two levels (`product/benchmarks`) |
-| `keeper:versions` | property | `Resource` | the names a person gave to revisions of its file; its shape is not fixed yet |
+| `keeper:versions` | property | `Resource` | the names a person gave to revisions of its file: a list of at most 50 `{"revision", "name"}`, each revision and each name once |
 | `keeper:source_kind` | property | `Resource` or `Collection` | `conversation`; reserved for generated text (*Generated text*) |
 | `keeper:written` | property | `Resource` | `true` or `false`: whether the file's text was written in keeper's own editor at the person's hand |
 | `keeper:target` | relation | `Resource` or `Collection` → `Collection` | where an inbox item is meant to go |
@@ -1499,11 +1546,29 @@ highest. A value or a kind outside the table is `invalid_change`, the bare code:
 no id. The rules bind these ten names and the text of `okf:resource` (*What a page says*); every other
 `okf:` name, custom names and a `keeper:` name the profile does not define pass them, and whether a name
 is declared is judged elsewhere. They see one node, or one edge and the kinds of its two endpoints.
+In `keeper:versions` a `revision` is the entry's, as the drive writes it, a decimal text. A `name` has 1 to 60
+characters, counted as Unicode code points, with no white space at its ends and no control character, and two
+names that differ in case alone are one, each character put in lower case by itself as a tag's is. A named version
+is never removed (*Which old versions may go*), so whoever writes the list keeps the entries it does not change.
+
 `keeper-graph-protocol::okf` implements them (`Profile::check_node`, `Profile::check_edge`) for whoever
 judges a change, and `nodes[]` and `edges[]` in `okf-profile.vectors.json` pin them. A domain whose root
 holds `okf:profile_version` 2 lacks the names and reads as before, one that holds 3 lacks `keeper:written`,
 and one that holds 4 the three names of version 5 (*What a page says*); an upgrade adds what is missing and
 changes no earlier definition but for its `schema.version`.
+
+*Who may take a version's name away.* A person alone. An event takes a name away when an entry of `keeper:versions`,
+its revision and its name, is in the node's image before it and not after it: the name is gone, was given to another
+revision, or another name stands in its place; and also when the node with its names points at another file, or when a
+list that nobody can read is changed, since that keeps every version of the file while it stands. Such an event is
+accepted only with `origin_class` `human` and the basis `direct` or `proposal`: a person's own direct change, or
+their approval of what an agent, a tool or a job proposed. In a personal domain it is its own person's alone. Any
+other sender is refused `forbidden`, an agent whose call a person approved among them: it proposes. A reversal is judged
+as any other event, and a tool that writes a node whole keeps the names in it. Giving a name is anyone's who may
+change the node, and an archived node's names hold. `keeper-graph-protocol::okf::admits_names` is
+the rule and `versionNames.changes[]` pins it. What the server cannot see, a device keeps to: a program that asks
+keeper for a change never takes a name away, unless the person decides that change in keeper's own window
+(`okf::takes_name`).
 
 *Who may set the mark `keeper:written`.* Only keeper's own editor sets it, at the person's hand, so an
 event may set it only as a person's own direct change: `origin_class` `human`, basis `direct`, and in a
@@ -1608,8 +1673,8 @@ canonical text. `graph-capacity.vectors.json` pins the frame lines and each hist
 ## The drive
 
 Each database holds one domain's drives as synced manifest rows (schema 10, `0010_files`). Rows are
-written only through registered `files.*` commands, never by a raw sync write, and nothing is ever
-physically deleted. The contract names no server, database or bucket; a server serving schema 9
+written only through registered `files.*` commands, never by a raw sync write, and no row is ever
+physically deleted; the bytes of an old version may be (*Which old versions may go*). The contract names no server, database or bucket; a server serving schema 9
 keeps serving older clients through the schema window (116.2 proves it). `files.vectors.json` and
 `files.media-types.json` pin every shared rule, and `keeper-files-api` is keeper's implementation.
 
@@ -1726,6 +1791,8 @@ command runs with lock mode `shared`.
 - `files.decide`: `{"decisions": [{"proposal_id": <ULID>, "proposal_revision": <decimal>, "proposal_digest": <hex>, "decision": "approve" | "reject"}…]}`.
 - `files.acknowledge`: `{"targets": [{"target_event_id": <ULID>, "target_delta_digest": <hex>}…]}`.
   `files.proposal`, `files.proposals` and `files.unreviewed` are read-only queries, not commands.
+- `files.start_removal`: `{"keep_days", "scope", "folders"?}`, the owner's start of the removal of old
+  versions; `files.old_versions` is the query beside it (*Which old versions may go*).
 
 **Outcomes.** `files_receipts.outcome` is `accepted`, `proposed` (from 116.6, `detail` carrying
 proposal id, revision and digest), `conflict` or `rejected`. Receipts work as KG1's: a `request_id`
@@ -1798,12 +1865,14 @@ row in one commit; a refused command mutates no manifest row and writes only a r
   untrusted session.
 - `unknown_mode`: caller's grant carries a mode outside `ask`, `propose`, `apply`.
 - `conflict`: precondition failure (`absent`, `revision`, `lifecycle`, `dependency` or sibling/drive
-  `name`).
+  `name`; `setting` for `files.start_removal`).
 - `parent_invalid`: named parent does not exist, is `deleted`, or is not a `dir`.
 - `move_into_self`: a `dir` is moved into itself or one of its descendants.
 - `not_empty`: a `delete` targets a `dir` (including a drive root) that still has a live child.
 - `content_absent`: a create or replace names a `content_id` not present in the domain's file key
-  space (or not readable/uploaded by a rooted caller).
+  space (or not readable/uploaded by a rooted caller). Where the content was a version that was removed,
+  `detail` is `{"reason": "version_removed", "removed_at_ms"}`, for a change and for a reversal, to a caller who
+  could have read it (*Which old versions may go*).
 - `change_limit`: charged operations exceed 128.
 - `proposal_stale`: a proposal revision is no longer `open`, is not the latest revision, has
   expired, does not match the named `proposal_digest`, or fails re-judgement at approval.
@@ -1869,7 +1938,9 @@ pages*). Authority is the server's: a caller not granted the domain's `files_pag
 as for an unknown domain. A client omits `change_set_id` when it has none: a server before 118.2
 refuses the member even as `null`. Vectors: `history[]` (a query's optional `caller`, by default
 the domain's own person; `history-change-set`: change sets interleaved across pages, a resume
-from `scanned_through` onto a multi-operation batch, combined filters and refusals).
+from `scanned_through` onto a multi-operation batch, combined filters and refusals). A version whose
+content was removed keeps its event and operations as they were, and the answer has no member for it, since
+installed clients read a page strictly: `files.old_versions` tells it.
 
 **Two devices, one file (116.3).** When a client's `files.put` replace is refused `conflict`
 (`revision`), it writes its own bytes as a new entry (`files.put` create, new ULID, the entry's
@@ -2108,10 +2179,11 @@ answered from 118.4's server-only record. The server keeps `files_request_bindin
    hand-over is built here (120.2 adds delegated contexts). Vectors: `default_modes: default-mode-agent`, `modes: mode-auto-unknown`, `inside: inside-xf-in-x-after-rename`, `inside: inside-nxf-in-x-after-recreate`, `narrower: narrower-looser-mode-apply`, `cases: roots-agent-apply-sh`, `cases: roots-agent-mixed-apply-and-propose`, `cases: roots-agent-empty-roots`, `cases: roots-agent-reverse-own`.
 4. **Retained versions (option (c)).** `before_content_id` and `after_content_id` on
    `files_event_ops`, together with `content_id` on every `files_entries` row whatever its lifecycle
-   (and 116.6's `open` proposals), form the files sweep's keep-set. A version stays reversible for
-   as long as its event exists — forever, with no history purge (as KG1). The bucket therefore holds
-   every distinct content ever named, at the cost of the sum of their sizes, deleting only
-   unreferenced uploads after grace. Vectors: `cases: replace-then-reverse-earlier-bytes`, `cases: move-dir-38178-reversed`.
+   (and 116.6's `open` proposals), form the files sweep's keep-set. An event exists forever, with no
+   history purge (as KG1), and a version stays reversible for as long as its content is there. **Amended
+   by D-76:** a content was kept forever too, and still is unless the domain's owner has old versions
+   removed a time after they were replaced (*Which old versions may go*). Beside them the sweep deletes
+   only unreferenced uploads after grace. Vectors: `cases: replace-then-reverse-earlier-bytes`, `cases: move-dir-38178-reversed`.
 5. **Tree and directory moves.** Entries store `parent_id`, `name` and `name_fold` under scope
    `drive_key` (`<domain>/<drive>`), with no `path` column. A within-drive move updates one row
    without touching descendants' revisions; a cross-drive move charges 2 per carried row (any
@@ -2181,7 +2253,8 @@ answered from 118.4's server-only record. The server keeps `files_request_bindin
     `entity_type` `entry` | `review`, with the review op outside the 128-op bound. For 116.6's
     multi-item `files.decide` and `files.acknowledge` (list receipt, H-13), the server writes one
     `accepted` receipt with null `event_id`/`seq` and an ordered per-item result array in `detail`,
-    atomic as a commit and per-item in effect. Vectors: `event_rows: event-basis-direct` … `event-basis-import`, `event_rows: event-origin-job`, `event_rows: event-acknowledge-review`, `event_rows: event-release-with-origin-chain`, `cases: change-at-bound-reversed`.
+    atomic as a commit and per-item in effect. `files.start_removal` changes no entry, so it too writes an
+    `accepted` receipt with null `event_id`/`seq`, and no event. Vectors: `event_rows: event-basis-direct` … `event-basis-import`, `event_rows: event-origin-job`, `event_rows: event-acknowledge-review`, `event_rows: event-release-with-origin-chain`, `cases: change-at-bound-reversed`.
 14. **Names.** English ASCII lower snake case; `id` primary key on every files table; KG twins share
     column names (`descriptor`, `actor_id`, `client_id`, `origin_class`, `recorded_at_ms`,
     `entity_type`, `entity_id`, `operation`, `before_value`, `after_value`, `author_actor`,
@@ -2216,6 +2289,177 @@ answered from 118.4's server-only record. The server keeps `files_request_bindin
     row serves both trusted and untrusted paths). Extraction is modular (J-4): adding an extractor,
     media type or key is a new version of the extractors' data file, never a migration. The rest
     is *What a file says about itself* below. Vectors: `facts_reserved: facts-reserved-shared-content-two-paths`.
+
+### Which old versions may go
+
+D-76 amends decision 4. A domain's owner may have the server remove the contents of old versions a time after
+newer ones replaced them. **What is removed cannot be brought back**, so the rule stands here, and whatever is
+missing, broken or not understood keeps the version. `keeper-files-api::retention` is keeper's copy of the rule and
+`files-retention.vectors.json` pins it.
+
+**A version** is a content a file held until an operation gave the file other bytes: a `replace`, whichever command
+brought it, a reversal among them. A move, a deletion, a restore and a `replace` with the same content, as when only
+the mode changes, are revisions within a version. So it stands from the revision that gave the file its content
+(`first`) to the `before_revision` of the operation that ended it (`last`), and a file that held A, then B, then A
+and then C had three old versions. `retention::past` reads them from every operation on the file, and `histories[]`
+pins it.
+
+**The setting.** `drive/versions.toml` of the domain's shared configuration (*Settings*):
+
+```toml
+version = 1
+keep_days = 90      # 0 keeps everything; else 30, 90, 180 or 365
+scope = "media"     # audio and video; "all" is every file
+```
+
+- The domain's own document wins whole over the general domain's. If the domain has one that cannot be read or
+  followed, the general one does not stand in for it: nothing is removed until it can be.
+- With a document in neither domain nothing is removed. keeper then offers 90 days and `media`. The document itself
+  has no defaults: one that leaves a key out is refused.
+- **Folders with days of their own.** A connection's `keep_days` (*Settings*, D-56) enters the setting as
+  `folders`: `[{"path": <its target>, "keep_days": 0–3650 | null}…]`, ascending by `path` in byte order, each
+  folder once by its fold. Of several folders that hold a file the deepest decides. 0 keeps everything there, and
+  `null`, from a connection that says none, leaves the folder to the drive's own days and scope. Folders count only
+  beside a document whose `keep_days` is not 0.
+- **A folder's days are for what its connection brought there**, every kind of file, because the source has the history.
+  A version that a person or an agent wrote there goes by the drive's own days and scope, like any other file, but
+  never sooner than the folder's days: a folder that keeps more keeps theirs too. Where nobody can tell who wrote a
+  version in such a folder, it is kept.
+- `folders` is left out only where the domain has no `connections/…` document. A server that finds one and does not
+  follow it, or cannot, has no setting to go by: that one may be what keeps something. `versionsLayers[]` in
+  `settings.vectors.json` pins the setting that a domain's documents make.
+
+**The keep list.** A version is **kept** when any line holds, **due** when none does, and **removed** when its
+content is gone.
+
+1. Its days are not over. They run from the latest of the four moments below. At 90 times 24 hours after it exactly
+   the version stays, and a millisecond later it is due.
+2. Its file is outside `scope`: with `media`, every file whose media type is not `audio/…` or `video/…` now. This line
+   does not hold for what a connection brought into a folder with days of its own.
+3. A name in `keeper:versions` (*Modules and priorities*) points at a revision from its `first` to its `last`. Names
+   are read from every node whose `$locator` names the file, whatever the node's lifecycle: the row of
+   `kg_file_refs` leads to one of them alone.
+4. An entry of the domain holds the same content now, live or deleted, in whichever drive.
+5. A proposal that is open, or ended less than the sweep's grace ago, names the content. So does an upload that was
+   completed, or answered `{present: true}`, less than that ago (*Objects in parts*): its sender counts on it.
+6. Another version in the domain that is kept has the same content.
+7. The file lies now under `files/legal` or `files/records`, or under `20-legal` or `20-records`, as a drive calls
+   them until it is reshaped: folders at the top of the drive, names compared by their fold. A folder with days of
+   its own changes nothing here.
+8. Its file is deleted. A deleted file and its versions are not this setting's concern.
+9. It lies in the reserved drive `.keeper-logs`.
+10. A fact this rule needs is absent, null or of an unknown value.
+11. `files.unreviewed` lists an event on the file, or on a folder it lies in. What an agent, a tool or a job did can
+    be taken back until a person accepts it, and that needs the version.
+
+**When the days begin.** No version goes that was not listed for all its days. A file that comes under the rule late,
+because it is moved into its scope, gets a name of a type in it, is restored, or because the setting is widened, has
+all its days from then on. The days of a version run from the latest of these moments, each a server's
+`recorded_at_ms` or its own clock, never `event_time_ms` or `mtime_ms`:
+
+- **`replaced_at_ms`**, the event that ended the version.
+- **`placed_at_ms`**, since when the file lies where it does under the name it has. It is the latest of the events
+  of the file's own `create`, `move` and `restore` operations in `files_event_ops`, and of the event that
+  `updated_event_id` names on each folder above it, up to the drive's root: an operation on a folder is a change of
+  its place, its name or its life, and none on a file in it touches the folder's row. Any move counts, also one from
+  a place in the scope to another, since what a file was before a move is not judged. A file lies at least under its
+  drive's root, so where no folder was found the moment is not known; nor is it where an event of the file is older
+  than the one before it, because a clock was wrong.
+- **Since when the setting covers the version as far as it does now.** `config_values` holds only the last write of a
+  document, and nothing of one that was taken away, so the server writes down, in a table of its own, each setting the
+  domain went by and since when: `settings`, `[{from_ms, setting}…]`, the present one last. The moment is the
+  `from_ms` of the first setting of the unbroken run, up to the present one, in which each keeps such a version (at
+  that path, of that type, brought or not) as many days as the present one or fewer. More days, or a change that
+  concerns other files, begin nothing again; fewer days, a wider scope, a first setting and one that was away for a
+  while do.
+  - `from_ms` is the server's clock as it writes a setting down, before it lists or removes anything by it, never the
+    time of a document, and always later than the one before.
+  - A document that cannot be followed is written down at once, as a null `setting`, and so is one that could not be
+    read for a day. One that the server only fails to read for the moment is no change: nothing is removed then, and
+    nothing is written down.
+- **`listed_at_ms`**, since when the server lists the content: it is a fact of the content. When nothing but its days
+  keeps a content, the server writes down since when, in a table of its own, and takes that back as soon as another
+  line holds. So a version that a name, a proposal, a change nobody had accepted or a closed graph kept for long has
+  all its days once that ends. A fact that cannot be read keeps the version and takes its note back only after a day,
+  so an hour in which the graph was closed begins nothing again. Without a note the days begin now: such a content is
+  listed, and never due. Every sweep brings the notes up to date before it removes anything.
+
+One of the first three that cannot be read is a missing fact, and the version is kept.
+
+The rule judges a content with every version of the domain that has it, because one that is kept keeps the bytes
+for all. Its facts, beside `settings`:
+
+| fact | what it is |
+| --- | --- |
+| `held` | whether an entry of the domain holds the content now, live or deleted |
+| `proposed` | whether line 5 holds |
+| `removed_at_ms` | when the content was removed; null while it is there. The only fact whose null is an answer. A time before one of the versions ended is an old record: the bytes came again since |
+| `listed_at_ms` | the last of the moments above; null where there is no note |
+| `versions` | every version in the domain that has the content, each with the facts below; null when one cannot be read |
+| `drive`, `path` | where the file lies now, the path in its drive with no `/` before it; null unless it was read up to the drive's root |
+| `media_type`, `lifecycle` | the entry's, now |
+| `revisions` | `{first, last}` |
+| `replaced_at_ms`, `placed_at_ms` | the first two of the moments above |
+| `brought` | whether a connection's runner brought the version to where its file lies now: the event of its `first` has `origin_class` `tool`, its `actor_id` is a tool identity of the kind `connection` (*Settings*), and it is no older than `placed_at_ms`. False for any other sender, a person who reversed the runner's change among them, and once the file was moved: another connection's folder may be the one it came to. Null when that event cannot be read or the identity's kind is not known. Needed only in a folder with days of its own |
+| `named` | the revisions named by every node of line 3; null when one of their lists cannot be read or has another shape, and while the domain's graph is closed |
+| `unreviewed` | whether line 11 holds |
+
+**Delete only what is `due`.** A content that is gone is `removed` wherever its file lies now. If the bytes are there
+although a record says that they were removed, because a sweep was stopped or they were uploaded again, judge them
+as if there were no record, and take the record back when they are kept.
+
+**The start.** While the domain's owner has not started the removal, the server lists what is due and removes
+nothing. A start is for the setting the owner was shown and holds for as long as the setting covers no more: more
+days, or a smaller scope, go on. It ends with fewer days, a wider scope, a folder whose days let go what stayed
+before, and a setting that keeps everything or is gone: from then on the server lists again. After a change that
+covers no more, the start is for the setting as it is then (`retention::still_started`, `starts[]`), so days that
+rise and later fall again are listed again.
+
+- A change is one of the domain's document, of the general domain's for every domain that goes by it, or of a
+  connection. The server reads the setting, the start and the facts anew in the transaction that takes each batch
+  of contents, not once for a sweep, so `keep_days` 0 stops a removal that is under way.
+- Each domain is started by its own owner, for its own drives. keeper sends the start only at that person's press in
+  its own window, never for a program that asks, and never keeps it to send later.
+- A database that was restored from a backup has no start and no note of what was listed, and writes its setting down
+  anew: names given after the backup are not in it.
+
+**The two calls.**
+
+- `files.old_versions` is a read-only query, `{"version": 1, "after"?, "limit": 1..=100, "entity_id"?}`, answered to a
+  person at `reader` or above (`forbidden` otherwise): `{"setting": {"keep_days", "scope", "folders"?} | null,
+  "layer": "drive" | "general" | null, "state": "off" | "listed" | "started", "now_ms", "due": {"count", "bytes"},
+  "waiting": {"count", "bytes"}, "versions": [{"entity_id", "revision", "content_id", "size", "replaced_at_ms",
+  "due_at_ms", "removed_at_ms"}…], "next"}`.
+  - `layer` says whose document speaks. A `layer` with a null `setting` is a document, or a connection's, that
+    cannot be followed. `state` is `off` without a setting and with `keep_days` 0.
+  - `versions` are those that are due and those that wait: nothing keeps them but their days. With `entity_id` they
+    are that file's alone, its removed ones too, and so are `due` and `waiting`. The due ones come first, then those
+    that wait, then the removed, in each the largest first, then by `entity_id` and `revision`.
+  - `revision` is the version's `first`. `due_at_ms` is the last moment its content is kept for days alone, those of
+    the version that stays longest (`retention::due_at_ms`). `now_ms` is the server's time: a version is due when it is
+    past `due_at_ms`, and waits before. A removed one has no `due_at_ms`, and `removed_at_ms` is null for the others.
+  - `count` counts versions, and `bytes` each content once: what the removal frees.
+  - `next` is null on the last page, else what the next page's `after` is, as it was given.
+  - A version that only events on a `logs` page name is neither listed nor counted for a caller who is not granted
+    them (*The reserved drive's pages*, `rules::holds_version`).
+- `files.start_removal` has the envelope of every `files.*` command and as its payload the `setting` its sender was
+  shown, `folders` too. It is judged in *Evaluation order*. A payload that is no setting, or one with `keep_days` 0,
+  is `invalid_change`; anyone but a person who is `owner` of the domain is `forbidden`; and any other setting than the
+  present one is `conflict` with `{"precondition": "setting"}`. It writes a receipt and no event.
+
+**After a removal** no row changes: the history says who, when and how large, as before. A change or a reversal that
+names the content is refused `content_absent`, with the reason and the time (*Refusal codes*) for a caller who could
+have read the version (`rules::holds_version`) and without them for anyone else. A download grant for it is answered
+as for an id the domain does not hold. The same bytes uploaded again are taken like new ones, and the content is
+there again. What a backup holds lives as long as the backup does.
+
+*Known limits.*
+
+- A name given on a device that is not connected keeps nothing until the server has it, and a node that is pointed at
+  another file takes its names with it.
+- A reversal is whole or not at all, so an event of many files cannot be reversed once the content of one of them is
+  removed. The others are brought back one by one.
+- A server whose clock runs ahead calls versions due too early.
 
 ### Whose text in `inbox` an agent may read
 
@@ -2400,7 +2644,7 @@ file size bound).
 to `sync.credential_refused`; `5xx` is retryable):
 
 - `POST /files/upload-grant` `{contentId, size, mediaType?, partBytes, parts:[{number, sha256}]}`
-  → `{present:true}` | `{url, expiresAtMs}` (single `PUT`) | `{planId, parts:[{number, url, expiresAtMs}]}`
+  → `{present:true}` (and then the content stays for the sweep's grace) | `{url, expiresAtMs}` (single `PUT`) | `{planId, parts:[{number, url, expiresAtMs}]}`
 - `POST /files/plans/<planId>/part-urls` `{numbers}` → `{parts:[{number, url, expiresAtMs}]}`
 - `GET /files/plans/<planId>/parts` → `{parts:[{number, size}]}`
 - `POST /files/plans/<planId>/complete` `{}` → `{status:"placed"|"verifying"}` (hash mismatch:

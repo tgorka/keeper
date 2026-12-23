@@ -98,7 +98,7 @@ pub struct Write {
 
 /// A member read as a fact: null, a value of another shape and an unknown word
 /// are no fact, and never a fault of the whole.
-fn fact<T: DeserializeOwned>(of: &Map<String, Value>, member: &str) -> Option<T> {
+pub(crate) fn fact<T: DeserializeOwned>(of: &Map<String, Value>, member: &str) -> Option<T> {
     serde_json::from_value(of.get(member)?.clone()).ok()
 }
 

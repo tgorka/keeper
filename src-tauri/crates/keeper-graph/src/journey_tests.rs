@@ -942,6 +942,9 @@ async fn a_persons_edit_is_kept_in_the_queue() {
             request_id: None,
             sentence: "okf:status already holds that value.".to_owned(),
             created_node: None,
+            note: None,
+            unread: None,
+            filed: None,
         }
     );
     assert_eq!(w.queued().len(), 1);
@@ -1699,6 +1702,9 @@ async fn an_entry_node_is_not_made_by_graph_edit() {
             sentence: "A file's or folder's node is made from the file itself, not here."
                 .to_owned(),
             created_node: None,
+            note: None,
+            unread: None,
+            filed: None,
         }
     );
     assert!(w.queued().is_empty());

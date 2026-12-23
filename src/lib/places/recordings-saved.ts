@@ -87,6 +87,10 @@ function recordedMs({ recordedAt }: DriveRecordingVm): number | null {
   return Number.isNaN(ms) ? null : ms;
 }
 
+/** Where the drive has it, which opens it by its entry. */
+const placeOf = ({ drive }: RecordingsInDriveVm, { folder, mediaIds }: DriveRecordingVm) =>
+  drive === null ? undefined : { drive, folder, media: mediaIds };
+
 /** What stands in the list for a recording that only its drive's rows know. */
 const ofRows = (at: RecordingsInDriveVm, row: DriveRecordingVm): SavedRecording => ({
   // By its folder, though its document may say an id: another drive may hold the same recording.
@@ -107,6 +111,7 @@ const ofRows = (at: RecordingsInDriveVm, row: DriveRecordingVm): SavedRecording 
   domain: at.domain,
   elsewhere: !row.here,
   entry: row.folderId,
+  inDrive: placeOf(at, row),
   outside: row.outside,
 });
 
@@ -185,7 +190,8 @@ export function joined(
         const here = folder === named || !hit.outside ? row.here : hit.outside.here;
         // The calendar goes by the drive's rows: the folder that counts there is what is tied.
         const entry = row.folderId;
-        add({ ...hit, domain, profileId, elsewhere: !here, entry }, hit.startedTs ?? ms);
+        const inDrive = placeOf(at, row);
+        add({ ...hit, domain, profileId, elsewhere: !here, entry, inDrive }, hit.startedTs ?? ms);
         taken.add(hit);
         found += 1;
         known.delete(folder);

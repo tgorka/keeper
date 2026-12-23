@@ -13,6 +13,8 @@ workspace = true
 # Types and pure rules only: no storage, transport, Syncular, SQLite, Tauri or
 # keeper-core. `bun run check:module-edges` holds it to the contract role.
 [dependencies]
+# What an old version's setting may say (`versions`).
+keeper-files-api = { path = "../keeper-files-api" }
 # The one form of a tag (`search`: a line may name one).
 keeper-graph-protocol = { path = "../keeper-graph-protocol" }
 # The one rule for a plain drive-relative path (`home`: a card's links).

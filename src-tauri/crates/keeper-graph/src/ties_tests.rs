@@ -525,6 +525,81 @@ async fn what_two_devices_tie_offline_is_one_node_with_both_relations() {
     assert_eq!(holders[0]["from_id"], json!(id(CALENDAR)));
 }
 
+/// A recording tied while it waits in the inbox, then filed and taken back (D-74):
+/// the contract takes the one change of both, and each one after it, and the
+/// meeting leads to the recording all the while.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tie_stays_when_its_item_is_filed_and_taken_back() {
+    let inbox = E + 60;
+    let row = |n: u32, parent: u32, name: &str| {
+        upsert(
+            "files_entries",
+            json!({
+                "id": id(n), "domain": DB, "drive_key": format!("{DB}/main"),
+                "parent_id": id(parent), "name": name, "name_fold": name,
+                "kind": "dir", "content_id": null, "size": 1, "media_type": null,
+                "mtime_ms": 1, "mode": "normal", "revision": "1", "lifecycle": "live",
+                "created_event_id": "e", "updated_event_id": "e", "updated_seq": "1",
+                "author_actor": "ana", "author_client": "dev1",
+            }),
+        )
+    };
+    let server = Server::new();
+    let laptop = Device::new(&server, "dev1", LinkState::Offline);
+    let lies = |folder: u32| {
+        let rows = vec![row(inbox, E + DRIVE, "inbox"), row(TALK, folder, "talk")];
+        laptop.replica.mutate(rows).expect("moved");
+    };
+    let target = Device::target();
+    let edit = |edit: GraphEditVm| laptop.facade.decided(&target, Asked::Edit(edit));
+    let (entry_id, folder) = (id(TALK), id(E + WALK));
+    let filing = || GraphEditVm::FileEntry {
+        entry_id: entry_id.clone(),
+        folder: Some(folder.clone()),
+        named: None,
+    };
+    let undo = |filed| GraphEditVm::UnfileEntry {
+        entry_id: entry_id.clone(),
+        folder: id(inbox),
+        filed,
+    };
+    let held_by = || -> Vec<Value> {
+        let rows = server.rows.lock().expect("the rows");
+        let node = rows.refs[&entry_id]["node_id"].clone();
+        let into = |edge: &&Image| {
+            edge["to_id"] == node && edge["type"] == "contains" && edge["lifecycle"] == "active"
+        };
+        let held = rows.edges.values().filter(into);
+        held.map(|edge| rows.nodes[edge["from_id"].as_str().expect("an id")]["title"].clone())
+            .collect()
+    };
+
+    lies(inbox);
+    assert!(laptop.tie(To::Entry(id(TALK)), Some(RULE)).await.kept);
+    lies(E + WALK);
+    let filed = edit(filing()).await.expect("an answer");
+    assert!(filed.kept, "{filed:?}");
+    assert_eq!((laptop.meetings_of(TALK).len(), laptop.left()), (1, 1));
+    laptop.sync().await;
+    assert_eq!(server.taken.lock().expect("taken").len(), 1, "one change");
+    assert_eq!(held_by(), ["harbor-walk"]);
+
+    lies(inbox);
+    let back = edit(undo(filed.filed.map(Box::new))).await;
+    assert!(back.as_ref().is_ok_and(|back| back.ok), "{back:?}");
+    assert_eq!(held_by(), ["inbox"]);
+    lies(E + WALK);
+    let again = edit(filing()).await.expect("an answer");
+    assert!(again.ok, "{again:?}");
+    assert_eq!(held_by(), ["harbor-walk"]);
+    laptop.pull();
+    let [tie] = &laptop.meetings_of(TALK)[..] else {
+        panic!("one tie");
+    };
+    assert!(tie.active && tie.rule.as_deref() == Some(RULE));
+    assert_eq!(*server.conflicts.lock().expect("conflicts"), 0);
+}
+
 /// The same thing tied on both devices is one relation, and a recording that no
 /// node stood for gets one node, whichever device was slower.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

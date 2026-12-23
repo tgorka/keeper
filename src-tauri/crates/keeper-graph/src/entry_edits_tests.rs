@@ -209,6 +209,11 @@ fn reads(_: &str, text: &str, rules: &DocumentRules) -> DocumentFacts {
                 "okf:asked".to_owned(),
                 json!({"version": rules.okf_version, "names": rules.names}),
             )),
+            "read" => drop(
+                facts
+                    .properties
+                    .insert("okf:verified".to_owned(), json!(rules.okf_version)),
+            ),
             "extra" => {
                 let (name, held) = value.split_once('=').expect("name=value");
                 let extra = facts
@@ -227,7 +232,29 @@ fn reads(_: &str, text: &str, rules: &DocumentRules) -> DocumentFacts {
     facts
 }
 
+/// The words of the drive's files, by entry: what the files module reads.
+#[derive(Default)]
+pub(crate) struct Shelf(std::sync::Mutex<std::collections::BTreeMap<String, String>>);
+
+impl Shelf {
+    fn put(&self, entry: u32, text: &str) {
+        let mut held = self.0.lock().expect("held");
+        held.insert(id(entry), text.to_owned());
+    }
+}
+
+impl keeper_graph_api::EntryTexts for Shelf {
+    fn text(&self, _: &str, _: &str, entry: &str, _: u64) -> keeper_graph_api::EntryText {
+        use keeper_graph_api::EntryText;
+        match self.0.lock().expect("held").get(entry) {
+            Some(text) => EntryText::Text(text.clone()),
+            None => EntryText::Unreadable("not here".to_owned()),
+        }
+    }
+}
+
 pub(crate) struct World {
+    shelf: Arc<Shelf>,
     pub(crate) dir: tempfile::TempDir,
     pub(crate) replica: Arc<SyncularReplica>,
     pub(crate) recording: Arc<Recording>,
@@ -255,7 +282,9 @@ pub(crate) fn composed(
     kinds: Option<DomainKinds>,
 ) -> World {
     let recording = Arc::new(recording);
-    let module = GraphModule::reading(
+    let shelf = Arc::new(Shelf::default());
+    let texts = Arc::clone(&shelf) as Arc<dyn keeper_graph_api::EntryTexts>;
+    let module = GraphModule::composed(
         GraphConfig {
             state: dir.path().to_path_buf(),
             worker: None,
@@ -276,6 +305,8 @@ pub(crate) fn composed(
             }),
         }],
         Some(reads),
+        None,
+        Some(texts),
     );
     let module = match kinds {
         Some(kinds) => module.editing(kinds),
@@ -291,6 +322,7 @@ pub(crate) fn composed(
     };
     let (_, d) = keeper_runtime::Runtime::build(info, vec![Arc::new(module)]).expect("starts");
     World {
+        shelf,
         dir,
         replica,
         recording,
@@ -446,11 +478,16 @@ fn serve(replica: &SyncularReplica, sent: &Value) {
             "update_node" => {
                 let mut row = read("kg_nodes", &op["id"]);
                 plus(&mut row, "revision");
-                if let Some(title) = op["set"].get("title") {
-                    row.insert("title".into(), title.clone());
+                for field in ["title", "description"] {
+                    if let Some(said) = op["set"].get(field) {
+                        row.insert(field.into(), said.clone());
+                    }
                 }
                 let mut held: Value =
                     serde_json::from_str(row["properties"].as_str().expect("text")).expect("JSON");
+                for (key, value) in op["set_properties"].as_object().into_iter().flatten() {
+                    held[key] = value.clone();
+                }
                 for key in op["remove_properties"].as_array().into_iter().flatten() {
                     held.as_object_mut()
                         .expect("an object")
@@ -459,6 +496,58 @@ fn serve(replica: &SyncularReplica, sent: &Value) {
                 row.insert("properties".into(), json!(held.to_string()));
                 rows.push(upsert("kg_nodes", Value::Object(row)));
             }
+            "archive_edge" | "unarchive_edge" => {
+                let mut row = read("kg_edges", &op["id"]);
+                assert_eq!(row["revision"], op["expected_revision"], "{op}");
+                plus(&mut row, "revision");
+                let on = op["op"] == "unarchive_edge";
+                assert_ne!(on, row["lifecycle"] == "active", "{op}");
+                let now = if on { "active" } else { "archived" };
+                row.insert("lifecycle".into(), json!(now));
+                rows.push(upsert("kg_edges", Value::Object(row)));
+            }
+            "create_edge" => rows.push(upsert(
+                "kg_edges",
+                json!({
+                    "graph": DB, "author_actor": "ana", "author_client": "dev1",
+                    "id": op["id"], "from_id": op["from_id"], "to_id": op["to_id"],
+                    "type": op["type"], "properties": op["properties"].to_string(),
+                    "lifecycle": "active", "revision": "1",
+                    "created_event_id": "e", "updated_event_id": "e",
+                }),
+            )),
+            "create_node" => rows.push(upsert(
+                "kg_nodes",
+                json!({
+                    "graph": DB, "author_actor": "ana", "author_client": "dev1",
+                    "id": op["id"], "kind": op["kind"], "title": op["title"],
+                    "description": op["description"], "description_source_id": null,
+                    "properties": op["properties"].to_string(), "lifecycle": "active",
+                    "merged_into_id": null, "revision": "1", "lifecycle_revision": "1",
+                    "created_event_id": "e", "updated_event_id": "e",
+                }),
+            )),
+            // A tag's row is named by its text here.
+            "add_tag" => {
+                let tag = op["tag"].as_str().expect("a tag");
+                rows.push(upsert(
+                    "kg_tags",
+                    json!({"graph": DB, "id": format!("tag-{tag}"), "text": tag, "label": null,
+                           "revision": "1", "created_event_id": "e", "updated_event_id": "e",
+                           "author_actor": "ana", "author_client": "dev1"}),
+                ));
+                rows.push(upsert(
+                    "kg_node_tags",
+                    json!({"graph": DB, "id": format!("on-{tag}"), "node_id": op["node_id"],
+                           "tag_id": format!("tag-{tag}"), "created_event_id": "e",
+                           "author_actor": "ana", "author_client": "dev1"}),
+                ));
+            }
+            "remove_tag" => rows.push(RowOp::Delete {
+                table: "kg_node_tags".into(),
+                row_id: format!("on-{}", op["tag"].as_str().expect("a tag")),
+                base_version: None,
+            }),
             other => panic!("{other} is not served here"),
         }
     }
@@ -580,6 +669,9 @@ const ITEM: u32 = E + 200;
 const PICTURE: u32 = E + 201;
 const BEGUN: &str = "# Idea\n\n";
 
+#[path = "filing_tests.rs"]
+mod filing;
+
 /// The drive with `inbox/{new,progress}`, an item in `new` of no node yet,
 /// one that waits with its place, and the names a domain of profile version 4
 /// declares.
@@ -685,12 +777,23 @@ pub(crate) fn kinds(kind: &str) -> Option<DomainKinds> {
 /// keeper's window over the shaped drive, a domain of `kind` that `people`
 /// are in.
 pub(crate) fn window(kind: &str, people: &[&str]) -> World {
+    serving(kind, people, LinkState::Offline, None)
+}
+
+/// [`window`] before a server.
+fn serving(
+    kind: &str,
+    people: &[&str],
+    link: LinkState,
+    serve: Option<fn(&SyncularReplica, &Value)>,
+) -> World {
     let dir = tempdir().expect("dir");
     let replica = open(dir.path());
     seeded(&replica);
     shaped(&replica, people);
-    let mut recording = Recording::new(Arc::clone(&replica), LinkState::Offline);
+    let mut recording = Recording::new(Arc::clone(&replica), link);
     recording.directories = vec![DB.to_owned()];
+    recording.serve = serve.map(|serve| Box::new(serve) as Serve);
     composed(dir, replica, recording, kinds(kind))
 }
 
