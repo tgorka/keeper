@@ -22,10 +22,12 @@ const said = vi.hoisted(() => vi.fn());
 vi.mock("sonner", () => ({ toast: Object.assign(said, { error: said }) }));
 
 import { Composer } from "@/components/chat/composer";
+import { forgetRowsForTest } from "@/components/chat/unsent-text";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import {
   approveDraft,
   chatCommandPreview,
+  clearDraft,
   invoke,
   loadDraft,
   loadRemoteDraft,
@@ -89,7 +91,8 @@ beforeEach(() => {
   resetDraftedForTest();
   said.mockReset();
   for (const mock of [onSend, onSendEmote, onCommand, vi.mocked(approveDraft)]) mock.mockClear();
-  vi.mocked(saveDraft).mockClear();
+  vi.mocked(saveDraft).mockReset().mockResolvedValue(undefined);
+  vi.mocked(clearDraft).mockReset().mockResolvedValue(undefined);
   vi.mocked(loadDraft).mockReset().mockResolvedValue(null);
   vi.mocked(loadRemoteDraft).mockReset().mockResolvedValue(null);
   vi.mocked(invoke)
@@ -107,6 +110,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  forgetRowsForTest();
   CHAT_STORES.composer.getState().clear();
   resetDraftedForTest();
   resetCoreClientForTest();
@@ -164,6 +168,48 @@ describe("the line", () => {
   });
 });
 
+describe("the buttons of the line", () => {
+  it("are another draft's own once it takes the line's place", async () => {
+    const { operations } = start([
+      draftFixture("d1", { room: TEAM, text: "one" }),
+      draftFixture("d2", { room: TEAM, text: "two" }),
+    ]);
+    render(chat());
+    await line();
+    const [use, discard] = ["Use it", "Discard"].map((name) =>
+      screen.getByRole("button", { name }),
+    );
+    use.focus();
+    // Approvals begins to send the first: the second stands there.
+    await act(async () => {
+      await operations["messages.settle"]({ draft: "d1", step: "sending" });
+    });
+    await waitFor(() => expect(screen.getByText("two")).toBeInTheDocument());
+    // A key that is still held on the old button finds it gone.
+    expect(use).not.toBeInTheDocument();
+    expect(discard).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Use it" })).not.toHaveFocus();
+  });
+
+  it("take no press for a draft that just came there", async () => {
+    const { operations, steps } = start([
+      draftFixture("d1", { room: TEAM, text: "one" }),
+      draftFixture("d2", { room: TEAM, text: "two" }),
+    ]);
+    render(chat());
+    await line();
+    await opened();
+    await act(async () => {
+      await operations["messages.settle"]({ draft: "d1", step: "sending" });
+    });
+    await waitFor(() => expect(screen.getByText("two")).toBeInTheDocument());
+    press("Discard");
+    press("Use it");
+    await opened();
+    expect([steps, field().value]).toEqual([["d1 sending"], ""]);
+  });
+});
+
 describe("using it", () => {
   it("puts it into an empty composer, where it is the person's and sends nothing", async () => {
     const { steps } = start([draftFixture("d1", { room: TEAM, text: "two\nlines" })]);
@@ -185,7 +231,7 @@ describe("using it", () => {
   it.each([
     ["here", () => vi.mocked(loadDraft).mockResolvedValue("mine"), "mine"],
     // Rust could not read what the person left: it may be there.
-    ["unread", () => vi.mocked(loadDraft).mockRejectedValue(new Error("locked")), ""],
+    ["unread", () => vi.mocked(loadDraft).mockRejectedValueOnce(new Error("locked")), ""],
   ])("asks before it takes the place of the person's own text (%s)", async (_, given, stands) => {
     given();
     const { steps } = start([draftFixture("d1", { room: TEAM, text: "theirs" })]);
@@ -281,11 +327,11 @@ describe("using it", () => {
     let kept = () => {};
     vi.mocked(saveDraft).mockImplementationOnce(() => new Promise((resolve) => (kept = resolve)));
     await act(async () => yes());
-    await waitFor(() => expect(field()).toHaveValue("theirs"));
-    // It is off keeper's list only once it is kept as the person's own.
-    await opened();
-    expect(fake.steps).toEqual(["d1 sending"]);
+    // It is shown, and off keeper's list, only once it is kept as the person's own.
+    await waitFor(() => expect(saveDraft).toHaveBeenCalledTimes(1));
+    expect([field().value, fake.steps]).toEqual(["", ["d1 sending"]]);
     await act(async () => kept());
+    await waitFor(() => expect(field()).toHaveValue("theirs"));
     await waitFor(() => expect(fake.steps).toEqual(["d1 sending", "d1 taken"]));
     expect(vi.mocked(saveDraft).mock.calls).toEqual([["a", "!team:h", "theirs"]]);
   });
@@ -318,6 +364,92 @@ describe("using it", () => {
     expect(field()).toHaveValue(stood);
     expect(vi.mocked(saveDraft).mock.calls.flat()).not.toContain("theirs");
     await waitFor(() => expect(proposedDraftsStore.getState().drafts).toHaveLength(1));
+  });
+
+  it("lets it wait again, and the message as it is, when it cannot be kept", async () => {
+    vi.mocked(loadDraft).mockResolvedValue("mine");
+    vi.mocked(saveDraft).mockRejectedValue({ code: "internal", message: "The disk is full." });
+    const { steps } = start([draftFixture("d1", { room: TEAM, text: "theirs" })]);
+    render(chat());
+    await line();
+    await waitFor(() => expect(field()).toHaveValue("mine"));
+    press("Use it");
+    fireEvent.click(await screen.findByRole("button", { name: "Replace mine" }));
+    await waitFor(() => expect(steps).toEqual(["d1 sending", "d1 failed"]));
+    expect(said).toHaveBeenCalledWith(DRAFTED_STILL_WAITS);
+    expect(await screen.findByRole("textbox", { name: "Message" })).toHaveValue("mine");
+  });
+
+  it("is not put over what the person writes while it is being kept", async () => {
+    let row: string | null = null;
+    vi.mocked(loadDraft).mockImplementation(async () => row);
+    const { steps } = start([draftFixture("d1", { room: TEAM, text: "theirs" })]);
+    render(chat());
+    await line();
+    await opened();
+    let kept = () => {};
+    vi.mocked(saveDraft).mockImplementation(async (_account, _room, body) => {
+      if (body === "theirs") await new Promise<void>((resolve) => (kept = resolve));
+      row = body;
+    });
+    press("Use it");
+    await waitFor(() => expect(saveDraft).toHaveBeenCalledWith("a", "!team:h", "theirs"));
+    fireEvent.change(field(), { target: { value: "mine now" } });
+    await act(async () => kept());
+    await waitFor(() => expect(steps).toEqual(["d1 sending", "d1 failed"]));
+    expect(field()).toHaveValue("mine now");
+    await waitFor(() => expect(row).toBe("mine now"));
+  });
+
+  it("asks again of what was added to the text while that was being kept", async () => {
+    let row: string | null = "mine";
+    vi.mocked(loadDraft).mockImplementation(async () => row);
+    const { steps } = start([draftFixture("d1", { room: TEAM, text: "theirs" })]);
+    render(chat());
+    await line();
+    await waitFor(() => expect(field()).toHaveValue("mine"));
+    const saves: (() => void)[] = [];
+    vi.mocked(saveDraft).mockImplementation(async (_account, _room, body) => {
+      await new Promise<void>((resolve) => saves.push(resolve));
+      row = body;
+    });
+    // Typed and not saved yet when the draft is asked for: the yes was about that.
+    fireEvent.change(field(), { target: { value: "mine and more" } });
+    press("Use it");
+    fireEvent.click(await screen.findByRole("button", { name: "Replace mine" }));
+    await waitFor(() => expect(saveDraft).toHaveBeenCalledWith("a", "!team:h", "mine and more"));
+    fireEvent.change(field(), { target: { value: "mine, more and new" } });
+    // Its own save came due before the first one was done.
+    await waitFor(() => expect(saves).toHaveLength(2));
+    await act(async () => {
+      for (const done of saves) done();
+    });
+    await waitFor(() => expect(steps).toEqual(["d1 sending", "d1 failed"]));
+    expect(field()).toHaveValue("mine, more and new");
+  });
+
+  it("leaves nothing of it in a chat the person left while it was being kept", async () => {
+    let row: string | null = null;
+    vi.mocked(loadDraft).mockImplementation(async () => row);
+    vi.mocked(clearDraft).mockImplementation(async () => {
+      row = null;
+    });
+    const { steps } = start([draftFixture("d1", { room: TEAM, text: "theirs" })]);
+    const { rerender } = render(chat());
+    await line();
+    await opened();
+    let kept = () => {};
+    vi.mocked(saveDraft).mockImplementation(async (_account, _room, body) => {
+      await new Promise<void>((resolve) => (kept = resolve));
+      row = body;
+    });
+    press("Use it");
+    await waitFor(() => expect(saveDraft).toHaveBeenCalledTimes(1));
+    rerender(chat("!other:h"));
+    await act(async () => kept());
+    await waitFor(() => expect(steps).toEqual(["d1 sending", "d1 failed"]));
+    // It waits in keeper, and nowhere else.
+    expect(row).toBeNull();
   });
 
   it("asks where the person's text stands on another of their devices", async () => {

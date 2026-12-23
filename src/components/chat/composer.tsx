@@ -52,7 +52,7 @@ import {
 import { CameraSheet, photoFilename } from "@/components/chat/camera-sheet";
 import type { ChatCommandInvocation, ChatCommandOutcome } from "@/components/chat/chat-commands";
 import { type ComposerStands, offerField } from "@/components/chat/drafted/composer-field";
-import { heldIn, saidIn, UnsentText } from "@/components/chat/unsent-text";
+import { afterWriting, heldIn, isWriting, saidIn, UnsentText } from "@/components/chat/unsent-text";
 import { InlineSlashList } from "@/components/slash-menu/inline-slash-list";
 import { isCommandLine, type SlashRow } from "@/components/slash-menu/slash-menu";
 import { SlashHelp, SlashMenuList } from "@/components/slash-menu/slash-menu-list";
@@ -490,6 +490,8 @@ export function Composer({
   // finishes after a newer one for the same chat neither clears nor sets that
   // chat's failure line (R410).
   const draftWrites = useRef(new Map<string, number>());
+  // Whether what was written last is kept.
+  const flushed = useRef<Promise<boolean>>(Promise.resolve(true));
   // Cross-device mirror (Story 7.2, AD-15) runs on its own looser debounce, off the
   // keystroke path. `pendingMirror` holds the body a debounced mirror will write;
   // `null` means nothing is queued. Best-effort — never blocks or fails local persistence.
@@ -583,18 +585,19 @@ export function Composer({
   }, []);
 
   /**
-   * Persist the queued draft now (trimmed-empty deletes the row). Fire-and-forget: it says itself what
-   * it could not do, and resolves once that is known.
+   * Persist the queued draft now (trimmed-empty deletes the row), after what is in the row was read and
+   * set aside (D-52). Fire-and-forget for a keystroke: it says itself what it could not do, and answers
+   * whether the text is kept. One that a newer write overtakes writes nothing, and is as kept as that.
    */
-  const flushDraft = useCallback(async (): Promise<void> => {
-    if (!matrixDrafts.current) return;
+  const flushDraft = useCallback((): Promise<boolean> => {
+    if (!matrixDrafts.current) return Promise.resolve(true);
     if (draftSaveTimer.current !== null) {
       clearTimeout(draftSaveTimer.current);
       draftSaveTimer.current = null;
     }
     const body = pendingDraft.current;
     if (body === null) {
-      return;
+      return flushed.current;
     }
     pendingDraft.current = null;
     const a = accountIdRef.current;
@@ -604,37 +607,39 @@ export function Composer({
     const write = (draftWrites.current.get(key) ?? 0) + 1;
     draftWrites.current.set(key, write);
     const latest = () => draftWrites.current.get(key) === write;
+    draftsStore.getState().mark(a, r, trimmed.length > 0);
     // Never awaited on the keystroke path. A failed save is said once under the
     // composer and logged (de-duplicated by the funnel), and the chat is not marked
     // as holding a saved draft: leaving it would lose the words (R387). The line
     // goes once the chat's latest write lands — a save, or the deletion of a
     // draft the person emptied (nothing is left unsaved then); a deletion that
-    // fails keeps it, because the chat may still hold older words (R410).
-    const failed = (source: string) => (raw: unknown) => {
-      logFailure(source)(raw);
-      if (latest()) {
-        draftsStore.getState().mark(a, r, false);
-        setUnsavedDraft(key);
+    // fails keeps it, because the chat may still hold older words (R410). A row
+    // that cannot be read is not written: another window's text may stand in it.
+    const written = (async (): Promise<boolean> => {
+      try {
+        if (trimmed.length > 0) {
+          const row = await loadDraft(a, r);
+          if (!latest()) return await flushed.current;
+          unsent.current.found(row);
+          unsent.current.row(trimmed);
+          await saveDraft(a, r, trimmed);
+        } else {
+          await leaveRow(a, r);
+        }
+        if (latest()) setUnsavedDraft((unsaved) => (unsaved === key ? null : unsaved));
+        return true;
+      } catch (raw: unknown) {
+        logFailure(trimmed.length > 0 ? "composer.saveDraft" : "composer.clearDraft")(raw);
+        if (latest()) {
+          draftsStore.getState().mark(a, r, false);
+          setUnsavedDraft(key);
+        }
+        return false;
       }
-    };
-    const landed = () => {
-      if (latest()) {
-        setUnsavedDraft((unsaved) => (unsaved === key ? null : unsaved));
-      }
-    };
-    draftsStore.getState().mark(a, r, trimmed.length > 0);
-    if (trimmed.length > 0) {
-      // What another window wrote there since is set aside first (D-52). The save waits for nothing:
-      // read too late, the row is this text, and nothing is.
-      void loadDraft(a, r).then(
-        (row) => unsent.current.found(row),
-        logFailure("composer.loadDraft"),
-      );
-      unsent.current.row(trimmed);
-      await saveDraft(a, r, trimmed).then(landed, failed("composer.saveDraft"));
-    } else {
-      await leaveRow(a, r).then(landed, failed("composer.clearDraft"));
-    }
+    })();
+    flushed.current = written;
+    isWriting(`${a} ${r}`, written);
+    return written;
   }, [leaveRow]);
 
   /**
@@ -655,6 +660,7 @@ export function Composer({
     // was lost after the message was sent.
     const key = `${a}\u0000${r}`;
     draftWrites.current.set(key, (draftWrites.current.get(key) ?? 0) + 1);
+    flushed.current = Promise.resolve(true);
     draftsStore.getState().mark(a, r, false);
     unsent.current.spent();
     void leaveRow(a, r).catch(logFailure("composer.clearDraft"));
@@ -809,7 +815,7 @@ export function Composer({
     const r = roomIdRef.current;
     let read: typeof keptDraft.current = "read";
     void Promise.all([
-      loadDraft(a, r).catch((error: unknown) => {
+      afterWriting(`${a} ${r}`, () => loadDraft(a, r)).catch((error: unknown) => {
         logFailure("composer.loadDraft")(error);
         read = "failed";
         return null;
@@ -898,22 +904,22 @@ export function Composer({
         unsent.current.spent();
       }
       // With nothing queued these only stop what waits to be written.
-      flushDraft();
+      const kept = flushDraft();
       flushMirror();
       // A message sent from another window took the row away, and this text with it (D-52): it is
       // put back, unless another text was written there since.
       const { text, setAside } = unsent.current;
-      if (text === null) {
-        if (setAside) void leaveRow(a, r).catch(logFailure("composer.keepUnsent"));
-        return;
-      }
-      void loadDraft(a, r)
-        .then(async (row) => {
+      if (text === null && !setAside) return;
+      const back = kept
+        .then(async () => {
+          if (text === null) return await leaveRow(a, r);
+          const row = await loadDraft(a, r);
           if (unsent.current.isAnothers(row) || row === text) return;
           await saveDraft(a, r, text);
           draftsStore.getState().mark(a, r, true);
         })
         .catch(logFailure("composer.keepUnsent"));
+      isWriting(`${a} ${r}`, back);
     },
     [flushDraft, flushMirror, leaveRow],
   );
@@ -952,6 +958,15 @@ export function Composer({
     };
   }, [timeline]);
 
+  // Whether this composer is still there: what was asked of it may be answered after it went.
+  const open = useRef(true);
+  useEffect(() => {
+    open.current = true;
+    return () => {
+      open.current = false;
+    };
+  }, []);
+
   // Another program's draft may be put here (D-52): whoever offers it asks first what stands here, so
   // that nothing of the person's is replaced without a yes. As of the last render, which is what the
   // person sees, and as the row reads now: another window may have written there.
@@ -966,6 +981,40 @@ export function Composer({
   };
   useEffect(() => {
     if (!matrixDrafts.current) return;
+    const place = async (text: string): Promise<boolean> => {
+      const [a, r] = [accountIdRef.current, roomIdRef.current];
+      const key = `${a}\u0000${r}`;
+      // Whether the person went on since the place was asked for, by writing or away.
+      const stood = draftRef.current;
+      const wentOn = () =>
+        !open.current || draftRef.current !== stood || pendingDraft.current !== null;
+      // What stands here is kept first, and the row is read before anything is written over it.
+      if (!(await flushDraft())) return false;
+      const before = await loadDraft(a, r);
+      if (wentOn()) return false;
+      const write = (draftWrites.current.get(key) ?? 0) + 1;
+      draftWrites.current.set(key, write);
+      unsent.current.found(before);
+      unsent.current.row(text.trim());
+      await saveDraft(a, r, text.trim());
+      const overtaken = draftWrites.current.get(key) !== write;
+      if (overtaken || wentOn()) {
+        // What they write saves itself. Else the row is as it was.
+        if (!overtaken && pendingDraft.current === null) {
+          await (before === null || before === "" ? clearDraft(a, r) : saveDraft(a, r, before));
+        }
+        return false;
+      }
+      restoreConsumed.current = true;
+      unsent.current.wrote(text);
+      setDraft(text);
+      setError(null);
+      setCommandNote(null);
+      draftsStore.getState().mark(a, r, true);
+      scheduleMirror(text);
+      composer.getState().requestFocus();
+      return true;
+    };
     return offerField(composer, {
       stands: async () => {
         const another = await loadDraft(accountIdRef.current, roomIdRef.current).then(
@@ -979,17 +1028,13 @@ export function Composer({
         return now === "free" && another ? "text" : now;
       },
       put: (text) => {
-        restoreConsumed.current = true;
-        setDraft(text);
-        setError(null);
-        setCommandNote(null);
-        scheduleDraftSave(text);
-        composer.getState().requestFocus();
-        // Kept at once: until it is, the draft it came from is all there is of it.
-        return flushDraft();
+        const placed = place(text);
+        // A composer that comes to this room meanwhile reads its row after it.
+        isWriting(`${accountIdRef.current} ${roomIdRef.current}`, placed);
+        return placed;
       },
     });
-  }, [composer, scheduleDraftSave, flushDraft]);
+  }, [composer, flushDraft, scheduleMirror]);
 
   const hasAttachments = attachments.length > 0;
   // Send is enabled when there is a trimmed body OR at least one pending

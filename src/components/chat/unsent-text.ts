@@ -44,8 +44,29 @@ accountsStore.subscribe(({ hydrated, accounts }) => {
   }
 });
 
-/** Test-only: as a page that set nothing aside. */
-export const forgetAsidesForTest = (): void => asides.clear();
+/** What is being written into each room's row from this page, also by a composer that went. */
+const writing = new Map<string, Promise<unknown>>();
+
+/** `write` is under way for `room`: the next composer on it reads the row after it. */
+export function isWriting(room: string, write: Promise<unknown>): void {
+  writing.set(room, write);
+  const over = () => {
+    if (writing.get(room) === write) writing.delete(room);
+  };
+  write.then(over, over);
+}
+
+/** Test-only: as a page that set nothing aside and writes nothing. */
+export function forgetRowsForTest(): void {
+  asides.clear();
+  writing.clear();
+}
+
+/** Answers `read` once nothing is being written for `room`: at once where nothing is. */
+export function afterWriting<T>(room: string, read: () => Promise<T>): Promise<T> {
+  const write = writing.get(room);
+  return write === undefined ? read() : write.then(read, read);
+}
 
 /** A text by a short mark of the whole of it: every save of a long session is remembered. */
 function markOf(text: string): string {

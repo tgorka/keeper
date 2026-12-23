@@ -17,8 +17,8 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   frontendErrorReport: vi.fn(async () => undefined),
 }));
 
-import { Composer } from "@/components/chat/composer";
-import { forgetAsidesForTest } from "@/components/chat/unsent-text";
+import { Composer, DRAFT_NOT_SAVED } from "@/components/chat/composer";
+import { forgetRowsForTest } from "@/components/chat/unsent-text";
 import { clearDraft, loadDraft, loadRemoteDraft, saveDraft } from "@/lib/ipc/client";
 import type { HeldSendVm } from "@/lib/ipc/gen/HeldSendVm";
 import type { TimelineItemVm } from "@/lib/ipc/gen/TimelineItemVm";
@@ -88,7 +88,7 @@ beforeEach(() => {
   draftsStore.getState().clear();
   outboxStore.getState().clear();
   accountsStore.setState({ hydrated: false, accounts: [] });
-  forgetAsidesForTest();
+  forgetRowsForTest();
   vi.mocked(loadRemoteDraft).mockReset().mockResolvedValue(null);
   vi.mocked(loadDraft)
     .mockReset()
@@ -216,6 +216,55 @@ describe("what was typed here and not sent", () => {
     await saved();
     await there.send();
     expect(row).toBe(typed);
+  });
+
+  it("is not saved over before it was read, however slowly the row answers", async () => {
+    const [here, there] = [windowOf(), windowOf()];
+    await settle();
+    here.type("typed here");
+    await saved();
+    await here.close();
+    // The answer takes longer than the save would.
+    vi.mocked(loadDraft).mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return row;
+    });
+    there.type("typed there");
+    await saved();
+    await saved();
+    await there.send();
+    await saved();
+    expect(row).toBe("typed here");
+  });
+
+  it("is not saved over where the row cannot be read, and the person is told", async () => {
+    const [here, there] = [windowOf(), windowOf()];
+    await settle();
+    here.type("typed here");
+    await saved();
+    await here.close();
+    vi.mocked(loadDraft).mockRejectedValue({ code: "internal", message: "locked" });
+    there.type("typed there");
+    await saved();
+    expect(row).toBe("typed here");
+    expect(await screen.findByText(DRAFT_NOT_SAVED)).toBeInTheDocument();
+  });
+
+  it("is saved in the order it was typed, though the row answers out of order", async () => {
+    const here = windowOf();
+    await settle();
+    const waits: (() => void)[] = [];
+    vi.mocked(loadDraft).mockImplementation(
+      () => new Promise((resolve) => waits.push(() => resolve(row))),
+    );
+    here.type("typed");
+    await saved();
+    here.type("typed here");
+    await saved();
+    expect(waits).toHaveLength(2);
+    await act(async () => waits[1]());
+    await act(async () => waits[0]());
+    expect(row).toBe("typed here");
   });
 
   it("is kept when the other window wrote something too and then emptied its field", async () => {

@@ -19,7 +19,16 @@ export async function nextDrafts(revision: number): Promise<MessagesDraftsVm> {
   return await coreClient().call("messages.next", { revision });
 }
 
-/** Record what the person did with a draft. It sends nothing. */
-export async function settleDraft(draft: string, step: MessagesStep): Promise<MessagesSettledVm> {
-  return await coreClient().call("messages.settle", { draft, step });
+/**
+ * Record what the person did with a draft. It sends nothing. `sending` answers a `hold` on the draft,
+ * and `sent`, `taken` and `failed` say which hold they end: one that is over ends nothing.
+ */
+export async function settleDraft(
+  draft: string,
+  step: MessagesStep,
+  hold?: string,
+): Promise<MessagesSettledVm> {
+  const input = hold === undefined ? { draft, step } : { draft, step, hold };
+  const { revision, hold: given = null } = await coreClient().call("messages.settle", input);
+  return { revision, hold: given };
 }

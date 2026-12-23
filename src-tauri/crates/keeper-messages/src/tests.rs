@@ -92,11 +92,33 @@ impl Bench {
         self.draft(text).expect("kept").draft
     }
 
-    fn settle(&self, id: &str, step: MessagesStep) -> Result<MessagesSettledVm, Fault> {
+    fn settle_as(
+        &self,
+        id: &str,
+        step: MessagesStep,
+        hold: Option<&str>,
+    ) -> Result<MessagesSettledVm, Fault> {
         self.messages.settle(&MessagesSettleInput {
             draft: id.to_owned(),
             step,
+            hold: hold.map(str::to_owned),
         })
+    }
+
+    /// A step nobody holds the draft for.
+    fn settle(&self, id: &str, step: MessagesStep) -> Result<MessagesSettledVm, Fault> {
+        self.settle_as(id, step, None)
+    }
+
+    /// Begin with a draft: the hold on it.
+    fn begin(&self, id: &str) -> String {
+        let begun = self.settle(id, MessagesStep::Sending).expect("begun");
+        begun.hold.expect("a hold")
+    }
+
+    /// End what `hold` began.
+    fn end(&self, id: &str, step: MessagesStep, hold: &str) -> Result<MessagesSettledVm, Fault> {
+        self.settle_as(id, step, Some(hold))
     }
 
     fn drafts(&self) -> Vec<MessagesDraftVm> {
@@ -163,11 +185,9 @@ fn an_answer_says_nothing_of_a_drafts_fate() {
     let bench = Bench::new();
     let first = bench.draft("same").expect("kept");
     let second = bench.draft("same").expect("kept");
+    let hold = bench.begin(&first.draft);
     bench
-        .settle(&first.draft, MessagesStep::Sending)
-        .expect("sending");
-    bench
-        .settle(&first.draft, MessagesStep::Sent)
+        .end(&first.draft, MessagesStep::Sent, &hold)
         .expect("sent");
     let third = bench.draft("same").expect("kept");
     let ids: BTreeSet<_> = [&first, &second, &third].map(|a| &a.draft).into();
@@ -235,25 +255,34 @@ fn a_secret_is_refused_and_nothing_is_kept() {
 fn a_draft_is_sent_once() {
     let bench = Bench::new();
     let unknown = Err(Fault::Said(MessagesReason::UnknownDraft));
-    let id = bench.left("go");
-    for early in [
+    let ends = [
         MessagesStep::Sent,
         MessagesStep::Taken,
         MessagesStep::Failed,
-    ] {
-        assert_eq!(bench.settle(&id, early), unknown, "{early:?}");
-        assert_eq!(bench.state(&id), Some(MessagesDraftState::Waiting));
+    ];
+    let id = bench.left("go");
+    for early in ends {
+        for hold in [None, Some("made up")] {
+            assert_eq!(bench.settle_as(&id, early, hold), unknown, "{early:?}");
+        }
     }
-    bench.settle(&id, MessagesStep::Sending).expect("sending");
-    for late in [MessagesStep::Sending, MessagesStep::Discarded] {
-        assert_eq!(bench.settle(&id, late), unknown, "{late:?}");
-        assert_eq!(bench.state(&id), Some(MessagesDraftState::Sending));
-    }
-    // It did not go: it waits again, and can be sent again.
-    bench.settle(&id, MessagesStep::Failed).expect("failed");
     assert_eq!(bench.state(&id), Some(MessagesDraftState::Waiting));
-    bench.settle(&id, MessagesStep::Sending).expect("sending");
-    bench.settle(&id, MessagesStep::Sent).expect("sent");
+    let hold = bench.begin(&id);
+    for late in [MessagesStep::Sending, MessagesStep::Discarded] {
+        assert_eq!(bench.end(&id, late, &hold), unknown, "{late:?}");
+    }
+    // Who holds nothing ends nothing.
+    for step in ends {
+        assert_eq!(bench.settle(&id, step), unknown, "{step:?}");
+    }
+    assert_eq!(bench.state(&id), Some(MessagesDraftState::Sending));
+    // It did not go: it waits again, and can be sent again, on another hold.
+    let failed = bench.end(&id, MessagesStep::Failed, &hold).expect("failed");
+    assert_eq!(failed.hold, None);
+    assert_eq!(bench.state(&id), Some(MessagesDraftState::Waiting));
+    let again = bench.begin(&id);
+    assert_ne!(again, hold);
+    bench.end(&id, MessagesStep::Sent, &again).expect("sent");
     assert_eq!(bench.state(&id), None);
     assert_eq!(bench.settle(&id, MessagesStep::Sending), unknown);
 }
@@ -263,17 +292,12 @@ fn a_draft_is_sent_once() {
 #[test]
 fn a_draft_the_person_took_or_discarded_is_gone() {
     let bench = Bench::new();
-    for (begins, step) in [
-        (true, MessagesStep::Taken),
-        (false, MessagesStep::Discarded),
-    ] {
+    for step in [MessagesStep::Taken, MessagesStep::Discarded] {
         let id = bench.left("mine now");
-        if begins {
-            bench.settle(&id, MessagesStep::Sending).expect("held");
-        }
+        let hold = (step == MessagesStep::Taken).then(|| bench.begin(&id));
         let before = bench.messages.drafts().expect("read").revision;
-        let after = bench.settle(&id, step).expect("gone").revision;
-        assert!(after > before);
+        let after = bench.settle_as(&id, step, hold.as_deref()).expect("gone");
+        assert!(after.revision > before);
         assert!(bench.drafts().is_empty(), "{step:?}");
     }
 }
@@ -284,7 +308,7 @@ fn a_draft_the_person_took_or_discarded_is_gone() {
 async fn what_was_begun_and_not_ended_may_have_gone() {
     let bench = Bench::new();
     let id = bench.left("go");
-    bench.settle(&id, MessagesStep::Sending).expect("sending");
+    bench.begin(&id);
     bench.later(SENDING_LASTS - Duration::from_millis(1));
     let held = bench.messages.drafts().expect("read");
     assert_eq!(held.drafts[0].state, MessagesDraftState::Sending);
@@ -294,11 +318,77 @@ async fn what_was_begun_and_not_ended_may_have_gone() {
     let told = told.await.expect("in time").expect("read");
     assert!(told.revision > held.revision);
     assert_eq!(told.drafts[0].state, MessagesDraftState::MaybeSent);
-    // The page was only slow: its word is still heard.
-    bench
-        .settle(&id, MessagesStep::Sent)
-        .expect("sent after all");
+    bench.settle(&id, MessagesStep::Discarded).expect("cleared");
     assert!(bench.drafts().is_empty());
+}
+
+/// Two windows: the first stalls past its time, the second begins anew. What the
+/// first says then frees nothing and removes nothing of the second's.
+#[test]
+fn a_late_word_ends_nothing_of_who_holds_the_draft_now() {
+    let unknown = Err(Fault::Said(MessagesReason::UnknownDraft));
+    for (late, second_ends, stands) in [
+        // The second sent it: gone, whatever the first says.
+        (MessagesStep::Failed, MessagesStep::Sent, None),
+        (MessagesStep::Sent, MessagesStep::Sent, None),
+        // The second did not: it asks, for the first may have.
+        (
+            MessagesStep::Failed,
+            MessagesStep::Failed,
+            Some(MessagesDraftState::MaybeSent),
+        ),
+        (
+            MessagesStep::Sent,
+            MessagesStep::Failed,
+            Some(MessagesDraftState::MaybeSent),
+        ),
+        (
+            MessagesStep::Taken,
+            MessagesStep::Failed,
+            Some(MessagesDraftState::MaybeSent),
+        ),
+    ] {
+        let bench = Bench::new();
+        let id = bench.left("go");
+        let first = bench.begin(&id);
+        bench.later(SENDING_LASTS);
+        assert_eq!(bench.state(&id), Some(MessagesDraftState::MaybeSent));
+        let second = bench.begin(&id);
+        assert_eq!(bench.end(&id, late, &first), unknown, "{late:?}");
+        assert_eq!(
+            bench.state(&id),
+            Some(MessagesDraftState::Sending),
+            "{late:?}"
+        );
+        // Nobody begins while the second holds it.
+        assert_eq!(bench.settle(&id, MessagesStep::Sending), unknown);
+        bench
+            .end(&id, second_ends, &second)
+            .expect("the second's own word");
+        assert_eq!(bench.state(&id), stands, "{late:?} {second_ends:?}");
+    }
+}
+
+/// With nobody else on it a late word changes nothing either: the draft asks as it
+/// did, and does not wait as if nothing had been.
+#[test]
+fn a_late_word_leaves_a_draft_asking() {
+    for late in [
+        MessagesStep::Failed,
+        MessagesStep::Sent,
+        MessagesStep::Taken,
+    ] {
+        let bench = Bench::new();
+        let id = bench.left("go");
+        let hold = bench.begin(&id);
+        bench.later(SENDING_LASTS);
+        assert!(bench.end(&id, late, &hold).is_err(), "{late:?}");
+        assert_eq!(
+            bench.state(&id),
+            Some(MessagesDraftState::MaybeSent),
+            "{late:?}"
+        );
+    }
 }
 
 /// One that may have gone once says so again when the next try does not go.
@@ -306,11 +396,13 @@ async fn what_was_begun_and_not_ended_may_have_gone() {
 fn a_doubt_outlives_a_try_that_failed() {
     let bench = Bench::new();
     let id = bench.left("go");
-    bench.settle(&id, MessagesStep::Sending).expect("sending");
+    bench.begin(&id);
     bench.later(SENDING_LASTS);
     assert_eq!(bench.state(&id), Some(MessagesDraftState::MaybeSent));
-    bench.settle(&id, MessagesStep::Sending).expect("again");
-    bench.settle(&id, MessagesStep::Failed).expect("failed");
+    let again = bench.begin(&id);
+    bench
+        .end(&id, MessagesStep::Failed, &again)
+        .expect("failed");
     assert_eq!(bench.state(&id), Some(MessagesDraftState::MaybeSent));
 }
 
@@ -334,8 +426,10 @@ fn a_draft_does_not_wait_for_ever() {
     assert_eq!(bench.state(&old), None);
     assert_eq!(bench.state(&asks), Some(MessagesDraftState::MaybeSent));
     // Sent again and refused, it is still there.
-    bench.settle(&asks, MessagesStep::Sending).expect("again");
-    bench.settle(&asks, MessagesStep::Failed).expect("failed");
+    let again = bench.begin(&asks);
+    bench
+        .end(&asks, MessagesStep::Failed, &again)
+        .expect("failed");
     assert_eq!(bench.state(&asks), Some(MessagesDraftState::MaybeSent));
     bench
         .settle(&asks, MessagesStep::Discarded)

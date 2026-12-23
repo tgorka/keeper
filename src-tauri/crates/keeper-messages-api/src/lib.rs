@@ -249,7 +249,8 @@ pub struct MessagesNextInput {
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum MessagesStep {
-    /// Send was pressed: said before keeper sends.
+    /// Send or *Use it* was pressed: said before keeper sends or places it. Of two
+    /// that say it one is refused, and the other gets a hold on the draft.
     Sending,
     /// It went: the draft is gone.
     Sent,
@@ -268,14 +269,22 @@ pub enum MessagesStep {
 pub struct MessagesSettleInput {
     pub draft: String,
     pub step: MessagesStep,
+    /// What [`MessagesStep::Sending`] answered: who ends a draft with `sent`,
+    /// `failed` or `taken` says with it that they are the one who began, last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub hold: Option<String>,
 }
 
 /// `messages.settle`'s answer: the list's revision after it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(export)]
 pub struct MessagesSettledVm {
     #[ts(type = "number")]
     pub revision: u64,
+    /// The hold on the draft that [`MessagesStep::Sending`] gives, new each time and
+    /// good for 30 seconds; `null` after any other step.
+    pub hold: Option<String>,
 }
 
 fn schema<T: JsonSchema>() -> schemars::Schema {

@@ -39,6 +39,11 @@ const AGAIN_MS = [2_000, 5_000, 15_000, 30_000];
  * pointer now, and a press meant for the one before falls on it.
  */
 export const RIPE_MS = 500;
+/**
+ * keeper lets a hold on a draft go after 30 seconds. A window that slept so long since it asked for one
+ * may not hold it any more, and does nothing with the draft.
+ */
+const HOLD_SURE_MS = 20_000;
 /** The rooms' names move with every message: they are looked at this often at most. */
 const LOOK_MS = 500;
 
@@ -80,6 +85,8 @@ let shown = 0;
 let newest = 0;
 /** When a row last came, went or grew. */
 let movedAtMs = 0;
+/** When the press that goes on now began, of a pointer or a key; `null` between two. */
+let pressAtMs: number | null = null;
 /** The drafts something is being done with: one thing at a time, however often it is pressed. */
 const acting = new Set<string>();
 
@@ -90,13 +97,22 @@ const answered = new Map<string, number>();
 /** Show `drafts`, and forget what was held of those that are gone. */
 function show(drafts: readonly MessagesDraftVm[]): void {
   const { drafts: before, edits } = proposedDraftsStore.getState();
-  const order = (list: readonly MessagesDraftVm[]) => list.map(({ id }) => id).join(" ");
-  if (order(before ?? []) !== order(drafts)) movedAtMs = Date.now();
+  // Where a draft stands is said in its card: a line comes or goes with it.
+  const rows = (list: readonly MessagesDraftVm[]) =>
+    list.map(({ id, state }) => `${id} ${state}`).join(" ");
+  if (rows(before ?? []) !== rows(drafts)) movedAtMs = Date.now();
   const stands = new Set(drafts.map(({ id }) => id));
   proposedDraftsStore.setState({
     drafts,
     edits: Object.fromEntries(Object.entries(edits).filter(([id]) => stands.has(id))),
   });
+}
+
+/** Say why the list may be old, or that it is not: the line that says it moves the rows. */
+function say(failed: string | null): void {
+  if (proposedDraftsStore.getState().failed === failed) return;
+  movedAtMs = Date.now();
+  proposedDraftsStore.setState({ failed });
 }
 
 /** Whether two answers say the same of a room to somebody who reads them. */
@@ -145,7 +161,7 @@ function heard({ revision, drafts }: MessagesDraftsVm, afresh: boolean): void {
   // A keeper that started anew may count from below what this window heard.
   if (!afresh && revision < newest) return;
   [shown, newest] = [revision, revision];
-  proposedDraftsStore.setState({ failed: null });
+  say(null);
   show(drafts);
   lookAgain();
 }
@@ -183,11 +199,11 @@ function follow(): () => void {
       } catch (raw: unknown) {
         if (!on) return;
         if (keepsNone(raw)) {
-          proposedDraftsStore.setState({ failed: null });
+          say(null);
           show([]);
         } else {
           if (failures === 0) logFailure("drafted.read")(raw);
-          proposedDraftsStore.setState({ failed: syncErrorMessage(raw, DRAFTED_NOT_READ) });
+          say(syncErrorMessage(raw, DRAFTED_NOT_READ));
         }
         afresh = true;
         failures += 1;
@@ -214,12 +230,47 @@ function follow(): () => void {
       lookAgain();
     }, LOOK_MS);
   });
+  const leavePresses = followPresses();
   return () => {
     on = false;
     leaveAccounts();
     leaveRooms();
+    leavePresses();
     clearTimeout(looking);
     wake();
+  };
+}
+
+/**
+ * Know when a press began, wherever on the page: its click comes only when the button or the key is let
+ * go, and the rows may have moved since.
+ */
+function followPresses(): () => void {
+  let over: ReturnType<typeof setTimeout> | undefined;
+  const began = (event: Event) => {
+    // A key that is held says so again and again: it is the same press.
+    if ((event as KeyboardEvent).repeat) return;
+    clearTimeout(over);
+    pressAtMs = Date.now();
+  };
+  // Its click may come a moment after, by touch above all.
+  const ended = () => {
+    clearTimeout(over);
+    over = setTimeout(() => {
+      pressAtMs = null;
+    }, RIPE_MS);
+  };
+  const [begins, ends] = [
+    ["pointerdown", "keydown"],
+    ["pointerup", "pointercancel", "keyup"],
+  ];
+  for (const name of begins) document.addEventListener(name, began, true);
+  for (const name of ends) document.addEventListener(name, ended, true);
+  return () => {
+    clearTimeout(over);
+    pressAtMs = null;
+    for (const name of begins) document.removeEventListener(name, began, true);
+    for (const name of ends) document.removeEventListener(name, ended, true);
   };
 }
 
@@ -283,8 +334,15 @@ function gone(id: string, revision: number): void {
   show((proposedDraftsStore.getState().drafts ?? []).filter((draft) => draft.id !== id));
 }
 
-/** Whether the rows moved so short a time ago that a press now was meant for another. */
-export const rowsJustMoved = (): boolean => Date.now() - movedAtMs < RIPE_MS;
+/**
+ * Whether a press now was meant for what stood there before rows moved at `atMs`: it comes right after,
+ * or it began before and was held.
+ */
+export const meantForAnother = (atMs: number): boolean =>
+  Date.now() - atMs < RIPE_MS || (pressAtMs !== null && pressAtMs <= atMs);
+
+/** Whether a press now was meant for what stood there before the drafts last moved. */
+export const rowsJustMoved = (): boolean => meantForAnother(movedAtMs);
 
 /** What a person did in a card made it longer or shorter: the rows moved. */
 export function rowsMoved(): void {
@@ -303,6 +361,19 @@ export function ripe(id: string): MessagesDraftVm | undefined {
  * keeps it words both ways (`neverACommand`).
  */
 export const goesFromApprovals = (text: string): boolean => text.trim() !== "" && !isACommand(text);
+
+/** Begin with draft `id`: the hold on it, or `null` where so long passed that it may be over. */
+async function begin(id: string): Promise<string | null> {
+  const askedMs = Date.now();
+  const { hold } = await settleDraft(id, "sending");
+  if (hold !== null && Date.now() - askedMs < HOLD_SURE_MS) return hold;
+  await giveUp(id, hold);
+  return null;
+}
+
+/** Nothing was done with draft `id`: it waits again. */
+const giveUp = (id: string, hold: string | null): Promise<unknown> =>
+  settleDraft(id, "failed", hold ?? undefined).catch(logFailure("drafted.failed"));
 
 /**
  * What a press of Send on draft `id` does: its text as it is shown goes, once, to `read`, the room and
@@ -326,22 +397,27 @@ export async function sendDrafted(id: string, read: AddressedRoomVm): Promise<bo
     }
     const now = proposedDraftsStore.getState().rooms[draft.room] ?? [];
     if (!now.some((room) => sameRoom(room, read))) return false;
+    let hold: string | null;
     try {
-      await settleDraft(id, "sending");
+      hold = await begin(id);
     } catch (raw: unknown) {
       sayFailure("drafted.begin", NOT_BEGUN)(raw);
+      return false;
+    }
+    if (hold === null) {
+      toast.error(DRAFTED_NOT_SENT);
       return false;
     }
     try {
       await approveDraft(read.accountId, read.roomId, text, draft.room);
     } catch (raw: unknown) {
       logFailure("drafted.send")(raw);
-      await settleDraft(id, "failed").catch(logFailure("drafted.failed"));
+      await giveUp(id, hold);
       toast.error(DRAFTED_NOT_SENT);
       return false;
     }
     // Where this is not heard the draft asks after a while whether it went.
-    await settleDraft(id, "sent").then(
+    await settleDraft(id, "sent", hold).then(
       ({ revision }) => gone(id, revision),
       logFailure("drafted.sent"),
     );
@@ -362,27 +438,30 @@ export async function takeDrafted(id: string, put: () => Promise<boolean>): Prom
   if (ripe(id) === undefined) return;
   acting.add(id);
   try {
+    let hold: string | null;
     try {
-      await settleDraft(id, "sending");
+      hold = await begin(id);
     } catch (raw: unknown) {
       logFailure("drafted.take")(raw);
       toast.error(DRAFTED_NOT_TAKEN);
       return;
     }
-    const placed = await put().catch((raw: unknown) => {
-      logFailure("drafted.put")(raw);
-      return false;
-    });
-    if (placed) {
-      // As with Send: unheard, it asks later.
-      await settleDraft(id, "taken").then(
-        ({ revision }) => gone(id, revision),
-        logFailure("drafted.taken"),
-      );
-    } else {
-      await settleDraft(id, "failed").catch(logFailure("drafted.failed"));
+    const placed =
+      hold !== null &&
+      (await put().catch((raw: unknown) => {
+        logFailure("drafted.put")(raw);
+        return false;
+      }));
+    if (hold === null || !placed) {
+      if (hold !== null) await giveUp(id, hold);
       toast(DRAFTED_STILL_WAITS);
+      return;
     }
+    // As with Send: unheard, it asks later.
+    await settleDraft(id, "taken", hold).then(
+      ({ revision }) => gone(id, revision),
+      logFailure("drafted.taken"),
+    );
   } finally {
     acting.delete(id);
   }

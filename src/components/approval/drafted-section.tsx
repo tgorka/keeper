@@ -135,8 +135,9 @@ function DraftedCard({ draft }: { draft: MessagesDraftVm }) {
     rowsMoved();
   };
   const send = async (to: AddressedRoomVm) => {
-    setEditing(false);
+    // A press that does not count, or a text that did not go, leaves the person where they were.
     if (await sendDrafted(draft.id, to)) {
+      setEditing(false);
       const open = { label: "Open the room", onClick: () => openRoom(to) };
       toast(`Your message goes to ${to.name}.`, { action: open });
     }
@@ -198,6 +199,8 @@ function DraftedCard({ draft }: { draft: MessagesDraftVm }) {
           <Textarea
             autoFocus
             aria-label="Text of the draft"
+            // What is on its way is what stands here.
+            readOnly={busy}
             value={text}
             onChange={(event) => editDrafted(draft.id, event.target.value)}
           />

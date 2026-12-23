@@ -69,10 +69,15 @@ async fn waiting(headless: &Headless) -> Vec<MessagesDraftVm> {
     read.drafts
 }
 
-async fn settle(headless: &Headless, draft: &str, step: &str) {
-    let input = json!({"draft": draft, "step": step});
+/// Tell keeper `step` as the person's window does: the hold that beginning gave,
+/// for whoever ends it.
+async fn settle(headless: &Headless, draft: &str, step: &str, hold: &Value) -> Value {
+    let mut input = json!({"draft": draft, "step": step});
+    if !hold.is_null() {
+        input["hold"] = hold.clone();
+    }
     let answer = headless.local().call(SETTLE, input).await;
-    answer.expect("settled");
+    answer.expect("settled")["hold"].take()
 }
 
 /// E05-REQ-03: refused and not kept while the person refuses writes; kept and
@@ -132,12 +137,12 @@ async fn a_program_learns_neither_the_room_nor_the_fate() {
         answers.push(answer);
         let settled = match step {
             Some("sent") => {
-                settle(&headless, &id, "sending").await;
-                settle(&headless, &id, "sent").await;
+                let hold = settle(&headless, &id, "sending", &Value::Null).await;
+                settle(&headless, &id, "sent", &hold).await;
                 true
             }
             Some(step) => {
-                settle(&headless, &id, step).await;
+                settle(&headless, &id, step, &Value::Null).await;
                 true
             }
             None => false,
@@ -283,7 +288,7 @@ async fn a_stop_while_sending_is_said_after_the_start() {
         let answer = answer.expect("kept");
         ids.push(answer["draft"].as_str().expect("an id").to_owned());
     }
-    settle(&headless, &ids[0], "sending").await;
+    settle(&headless, &ids[0], "sending", &Value::Null).await;
     drop(wire);
     drop(headless.stop().await);
     let headless = start_on(dir.path(), &[]);
@@ -359,8 +364,8 @@ async fn no_word_of_a_draft_is_logged() {
     }
     let id = answer["draft"].as_str().expect("an id");
     assert_eq!(waiting(&headless).await.len(), 1);
-    settle(&headless, id, "sending").await;
-    settle(&headless, id, "sent").await;
+    let hold = settle(&headless, id, "sending", &Value::Null).await;
+    settle(&headless, id, "sent", &hold).await;
     drop(wire);
     drop(headless.stop().await);
     let logged = captured.0.lock().expect("captured").clone();

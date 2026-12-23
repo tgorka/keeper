@@ -31,8 +31,10 @@ vi.mock("sonner", () => ({
 }));
 
 import { ApprovalPane } from "@/components/approval/approval-pane";
+import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import { draftsStore } from "@/lib/stores/drafts";
 import { resetDraftedForTest } from "@/lib/stores/proposed-drafts";
+import { draftsFake } from "../../../dev/messenger/drafts";
 
 function draft(overrides: Partial<ApprovalDraftVm> = {}): ApprovalDraftVm {
   return {
@@ -61,9 +63,15 @@ beforeEach(() => {
   saveDraft.mockResolvedValue(undefined);
   mirrorDraft.mockResolvedValue(undefined);
   draftsStore.getState().clear();
+  // No program left a draft.
+  const { operations } = draftsFake([]);
+  resetCoreClientForTest({
+    call: (operation: string, input: unknown) => operations[operation](input),
+  } as unknown as CoreClient);
 });
 
 afterEach(() => {
+  resetCoreClientForTest();
   draftsStore.getState().clear();
   resetDraftedForTest();
 });

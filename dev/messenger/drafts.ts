@@ -8,6 +8,7 @@
 import type { CoreError } from "@/lib/ipc/gen/CoreError";
 import type { MessagesDraftsVm } from "@/lib/ipc/gen/MessagesDraftsVm";
 import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
+import type { MessagesSettledVm } from "@/lib/ipc/gen/MessagesSettledVm";
 import type { MessagesSettleInput } from "@/lib/ipc/gen/MessagesSettleInput";
 
 const HOUR = 60 * 60_000;
@@ -75,24 +76,23 @@ export function draftsFake(list: MessagesDraftVm[]) {
     waiting = [];
     for (const one of wake) one();
   };
-  /** Who began to send or take which draft, and whether it may have gone before (`Beginning`). */
-  const begun = new Map<string, { doubted: boolean }>();
+  /** The hold on each draft somebody began to send or take, and whether it may have gone before. */
+  const begun = new Map<string, { hold: string; doubted: boolean }>();
+  let holds = 0;
   /** `Messages::settle`, step by step: a step that does not follow meets no such draft. */
-  const settle = ({ draft: id, step }: MessagesSettleInput) => {
+  const settle = ({ draft: id, step, hold }: MessagesSettleInput): MessagesSettledVm => {
     const draft = drafts.find((one) => one.id === id);
     if (draft === undefined) throw UNKNOWN_DRAFT;
     const beginning = begun.get(id);
-    const follows = {
-      sending: draft.state !== "sending",
-      discarded: draft.state !== "sending",
-      sent: beginning !== undefined,
-      taken: beginning !== undefined,
-      failed: beginning !== undefined,
-    }[step];
-    if (!follows) throw UNKNOWN_DRAFT;
+    const free = draft.state !== "sending";
+    const live = beginning !== undefined && beginning.hold === hold;
+    if (!(step === "sending" || step === "discarded" ? free : live)) throw UNKNOWN_DRAFT;
     steps.push(`${id} ${step}`);
     begun.delete(id);
-    if (step === "sending") begun.set(id, { doubted: draft.state === "maybe_sent" });
+    if (step === "sending") {
+      holds += 1;
+      begun.set(id, { hold: `hold-${holds}`, doubted: draft.state === "maybe_sent" });
+    }
     const state: MessagesDraftVm["state"] | null =
       step === "sending"
         ? "sending"
@@ -104,15 +104,17 @@ export function draftsFake(list: MessagesDraftVm[]) {
     change(
       drafts.flatMap((one) => (one !== draft ? [one] : state === null ? [] : [{ ...one, state }])),
     );
-    return { revision };
+    return { revision, hold: begun.get(id)?.hold ?? null };
   };
-  /** Nobody ended `id` in the time there is for it (`SENDING_LASTS`). */
-  const lapse = (id: string) =>
+  /** Nobody ended `id` in the time there is for it (`SENDING_LASTS`): the hold is over. */
+  const lapse = (id: string) => {
+    begun.delete(id);
     change(
       drafts.map((one) =>
         one.id === id && one.state === "sending" ? { ...one, state: "maybe_sent" } : one,
       ),
     );
+  };
   const operations: Record<string, (input: unknown) => Promise<unknown>> = {
     // A program's own operation is refused to every window (`window_gate::admit_effect`).
     "messages.draft": () =>

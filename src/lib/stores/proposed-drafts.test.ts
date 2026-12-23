@@ -227,6 +227,62 @@ describe("the rows under the pointer", () => {
     stop();
   });
 
+  it("rest when a draft begins to be sent, waits again or may have gone: its card says more", async () => {
+    const stop = await followed();
+    const { hold } = (await keeper.operations["messages.settle"]({
+      draft: "d2",
+      step: "sending",
+    })) as { hold: string };
+    await later(BETWEEN_MS);
+    expect(state().drafts?.[1].state).toBe("sending");
+    expect(await pressed()).toBe(false);
+    await later(RIPE_MS);
+    await keeper.operations["messages.settle"]({ draft: "d2", step: "failed", hold });
+    await later(BETWEEN_MS);
+    expect(await pressed()).toBe(false);
+    await later(RIPE_MS);
+    await keeper.operations["messages.settle"]({ draft: "d2", step: "sending" });
+    await later(BETWEEN_MS + RIPE_MS);
+    keeper.lapse("d2");
+    await later(BETWEEN_MS);
+    expect(await pressed()).toBe(false);
+    await later(RIPE_MS);
+    expect(await pressed()).toBe(true);
+    stop();
+  });
+
+  it("rest when the line that says the list was not read comes or goes", async () => {
+    const stop = await followed();
+    refuse["messages.next"] = { code: "UNAVAILABLE", reason: "x", message: "Not attached." };
+    refuse["messages.drafts"] = refuse["messages.next"];
+    keeper.leave(draft("d3"));
+    await later(BETWEEN_MS);
+    expect(state().failed).toBe("Not attached.");
+    expect(await pressed()).toBe(false);
+    stop();
+  });
+
+  it.each([
+    ["pointerdown", "pointerup"],
+    ["keydown", "keyup"],
+  ])("take no press that began before they moved, however long it is held: %s", async (down, up) => {
+    const stop = await followed();
+    document.dispatchEvent(new Event(down));
+    await later(100);
+    keeper.leave(draft("d3"));
+    await later(BETWEEN_MS);
+    // Held until long after the rows came to rest.
+    await later(RIPE_MS * 10);
+    document.dispatchEvent(new Event(up));
+    expect(await pressed()).toBe(false);
+    await later(RIPE_MS);
+    // The next one was made at what stands there now.
+    document.dispatchEvent(new Event(down));
+    document.dispatchEvent(new Event(up));
+    expect(await pressed()).toBe(true);
+    stop();
+  });
+
   it("do not rest again for an answer that says what is there", async () => {
     const stop = await followed();
     accountsStore.setState({ accounts: [] });
@@ -353,6 +409,65 @@ describe("sending", () => {
       expect(await sendDrafted("d1", team)).toBe(false);
     }
     expect(keeper.steps).toEqual([]);
+    stop();
+  });
+});
+
+describe("a window that stalled", () => {
+  /** This window held the draft, and another began anew before it went on. */
+  const overtaken = async () => {
+    keeper.lapse("d1");
+    return (await keeper.operations["messages.settle"]({ draft: "d1", step: "sending" })) as {
+      hold: string;
+    };
+  };
+
+  it("frees nothing of the window that holds the draft now", async () => {
+    const stop = await followed();
+    let second = { hold: "" };
+    vi.mocked(approveDraft).mockImplementation(async () => {
+      second = await overtaken();
+      throw new Error("offline");
+    });
+    await sendDrafted("d1", team);
+    await later(BETWEEN_MS);
+    expect(state().drafts?.[0]).toMatchObject({ id: "d1", state: "sending" });
+    await keeper.operations["messages.settle"]({ draft: "d1", step: "sent", hold: second.hold });
+    stop();
+  });
+
+  it("removes nothing of it either, and the draft asks once that one fails", async () => {
+    const stop = await followed();
+    let second = { hold: "" };
+    vi.mocked(approveDraft).mockImplementation(async () => {
+      second = await overtaken();
+    });
+    await sendDrafted("d1", team);
+    await later(BETWEEN_MS);
+    expect(ids()).toEqual(["d1", "d2"]);
+    await keeper.operations["messages.settle"]({ draft: "d1", step: "failed", hold: second.hold });
+    await later(BETWEEN_MS);
+    expect(state().drafts?.[0]).toMatchObject({ id: "d1", state: "maybe_sent" });
+    stop();
+  });
+
+  it("neither sends nor places what it no longer surely holds", async () => {
+    const stop = await followed();
+    const settle = keeper.operations["messages.settle"];
+    // The yes came, and the window slept before it heard it.
+    keeper.operations["messages.settle"] = async (input) => {
+      const answer = await settle(input);
+      if ((input as { step: string }).step === "sending") vi.setSystemTime(Date.now() + 25_000);
+      return answer;
+    };
+    expect(await sendDrafted("d1", team)).toBe(false);
+    expect(approveDraft).not.toHaveBeenCalled();
+    await later(BETWEEN_MS);
+    restForTest();
+    const put = vi.fn(async () => true);
+    await takeDrafted("d1", put);
+    expect(put).not.toHaveBeenCalled();
+    expect(keeper.steps).toEqual(["d1 sending", "d1 failed", "d1 sending", "d1 failed"]);
     stop();
   });
 });

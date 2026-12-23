@@ -115,8 +115,7 @@ function LineOfRoom({ accountId, roomId }: DraftedLineProps) {
     // keeper holds it first: the message box is as it was until then.
     await takeDrafted(id, async () => {
       if ((await kept()) !== null) return false;
-      await field.put(text);
-      return true;
+      return await field.put(text);
     });
   };
   const discard = async (id: string) => {
@@ -146,7 +145,8 @@ function LineOfRoom({ accountId, roomId }: DraftedLineProps) {
           {MAY_HAVE_GONE}
         </p>
       )}
-      <div className="flex flex-wrap items-center gap-2">
+      {/* The buttons are this draft's own: a key still held on the last one's finds them gone. */}
+      <div key={draft.id} className="flex flex-wrap items-center gap-2">
         <Button
           type="button"
           variant="outline"

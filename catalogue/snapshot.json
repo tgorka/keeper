@@ -17540,7 +17540,7 @@
             "oneOf": [
               {
                 "const": "sending",
-                "description": "Send was pressed: said before keeper sends.",
+                "description": "Send or *Use it* was pressed: said before keeper sends or places it. Of two\nthat say it one is refused, and the other gets a hold on the draft.",
                 "type": "string"
               },
               {
@@ -17573,6 +17573,13 @@
           "draft": {
             "type": "string"
           },
+          "hold": {
+            "description": "What [`MessagesStep::Sending`] answered: who ends a draft with `sent`,\n`failed` or `taken` says with it that they are the one who began, last.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "step": {
             "$ref": "#/$defs/MessagesStep"
           }
@@ -17598,6 +17605,13 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "`messages.settle`'s answer: the list's revision after it.",
         "properties": {
+          "hold": {
+            "description": "The hold on the draft that [`MessagesStep::Sending`] gives, new each time and\ngood for 30 seconds; `null` after any other step.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "revision": {
             "format": "uint64",
             "minimum": 0,

@@ -19,10 +19,11 @@ export interface ComposerField {
   /** What stands there now. */
   stands(): Promise<ComposerStands>;
   /**
-   * Put `text` there, in place of what stands: the person said so, or nothing did. Resolves once it is
-   * kept as their unsent text, or the composer said that it could not be.
+   * Put `text` there, in place of what stands: the person said so, or nothing did. It is kept as their
+   * unsent text first, and shown then. Whether it is there: where it could not be kept, or the person
+   * went on writing or away meanwhile, the field and the row are as if nobody had asked.
    */
-  put(text: string): Promise<void>;
+  put(text: string): Promise<boolean>;
 }
 
 const fields = new WeakMap<StoreApi<ComposerState>, ComposerField>();

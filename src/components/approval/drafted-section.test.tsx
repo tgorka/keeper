@@ -269,7 +269,7 @@ describe("Send", () => {
     expect(await screen.findByText(MAYBE_SENT)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
     expect(approveDraft).not.toHaveBeenCalled();
-    press("Send it again");
+    calmly("Send it again");
     await waitFor(() => expect(steps).toContain("d1 sent"));
     expect(approveDraft).toHaveBeenCalledTimes(1);
   });
@@ -358,6 +358,27 @@ it("takes no press that was meant for what stood there before", async () => {
   press("Send");
   await act(async () => {});
   expect(approveDraft).not.toHaveBeenCalled();
+});
+
+it("keeps the editor open for a press of Send that does not count", async () => {
+  await show(draftFixture("d1", { room: TEAM, text: "hi" }));
+  press("Edit");
+  // The rows still move: Send does nothing, and the person goes on writing.
+  press("Send");
+  await act(async () => {});
+  expect(screen.getByRole("textbox", { name: "Text of the draft" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Done" })).toBeInTheDocument();
+});
+
+it("lets nothing be written into a text that is on its way", async () => {
+  let sent = () => {};
+  vi.mocked(approveDraft).mockReturnValue(new Promise((resolve) => (sent = resolve)));
+  await show(draftFixture("d1", { room: TEAM, text: "hi" }));
+  press("Edit");
+  calmly("Send");
+  await screen.findByRole("button", { name: "Sending…" });
+  expect(screen.getByRole("textbox", { name: "Text of the draft" })).toHaveAttribute("readonly");
+  await act(async () => sent());
 });
 
 it("names first what calls everybody, however many others it calls", async () => {

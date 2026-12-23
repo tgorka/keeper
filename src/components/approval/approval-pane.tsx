@@ -48,7 +48,7 @@ import {
   saveDraft,
 } from "@/lib/ipc/client";
 import { draftsStore, usePendingDraftKeys } from "@/lib/stores/drafts";
-import { RIPE_MS, rowsJustMoved, useDraftedCount } from "@/lib/stores/proposed-drafts";
+import { meantForAnother, rowsJustMoved, useDraftedCount } from "@/lib/stores/proposed-drafts";
 import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
 import { cn } from "@/lib/utils";
 
@@ -128,13 +128,15 @@ export function ApprovalPane() {
   // Re-query the authoritative rows on mount and whenever the presence-set contents
   // change (any draft add/remove/replace anywhere). Depending on the serialized keys
   // (not the size) catches a net-zero add+remove.
+  const stood = useCallback((order: string) => {
+    if (ordered.current !== null && ordered.current !== order) leftAt.current = Date.now();
+    ordered.current = order;
+  }, []);
   const requery = useCallback(() => {
     listPendingDrafts()
       .then((next) => {
         // Rows that came or went by themselves moved the others under the pointer.
-        const order = next.map((row) => rowKey(row.accountId, row.roomId)).join("\n");
-        if (ordered.current !== null && ordered.current !== order) leftAt.current = Date.now();
-        ordered.current = order;
+        stood(next.map((row) => rowKey(row.accountId, row.roomId)).join("\n"));
         setRows(next);
         setQueryFailed(false);
       })
@@ -142,9 +144,11 @@ export function ApprovalPane() {
         logFailure("approval.listDrafts")(raw);
         // A query failure leaves the last-known rows in place rather than blanking
         // the airlock, and flags the failure so the empty branch offers a retry.
+        // The banner that says so moves them too.
+        stood("failed");
         setQueryFailed(true);
       });
-  }, []);
+  }, [stood]);
 
   useEffect(() => {
     // Reference `pendingKeys` so this effect legitimately re-runs on every presence
@@ -171,7 +175,7 @@ export function ApprovalPane() {
   const onApprove = useCallback(
     async (draft: ApprovalDraftVm) => {
       const key = rowKey(draft.accountId, draft.roomId);
-      if (inFlight.current.has(key) || rowsJustMoved() || Date.now() - leftAt.current < RIPE_MS) {
+      if (inFlight.current.has(key) || rowsJustMoved() || meantForAnother(leftAt.current)) {
         return;
       }
       inFlight.current.add(key);

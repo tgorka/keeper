@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "bdc20a940b2828888dcea55092811e8229cd7e1630d46271b3595759f6032f35";
+export const CATALOGUE_DIGEST = "122404dcbb630f03af0f85f66bbfb8ce2c891206b09683de798d8d59dfe9a82b";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };

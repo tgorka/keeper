@@ -12,10 +12,14 @@
 //!
 //! Whoever sends a draft, or takes its text into a message of the person's, begins
 //! with [`MessagesStep::Sending`]: of two that begin one is refused, so nothing is
-//! done with a draft before the module said yes. Only who began ends it, with
-//! `Sent` or `Taken`, and it is gone, or with `Failed`, and it waits again. One that
-//! was begun and not ended may have gone, after a start of keeper's or after
-//! [`SENDING_LASTS`]: it asks the person, and is never lost.
+//! done with a draft before the module said yes. Who began gets a hold on it, new
+//! each time, and only the hold that is live ends it: with `Sent` or `Taken`, and it
+//! is gone, or with `Failed`, and it waits again. One that was begun and not ended
+//! may have gone, after a start of keeper's or after [`SENDING_LASTS`]: the hold is
+//! over, the draft asks the person, and is never lost. A word that comes later ends
+//! nothing, and nothing is missed by that: should the message have gone after all,
+//! the draft says already that it may have, and goes on saying so when whoever
+//! begins next does not succeed.
 //!
 //! # What a program can learn
 //!
@@ -97,11 +101,11 @@ pub struct Lent {
     pub redactor: Arc<dyn Redactor>,
 }
 
-/// The drafts somebody began to send or take in this run, by their ids.
+/// The drafts somebody holds now, to send or to take them, by their ids.
 type Begun = HashMap<String, Beginning>;
 
-#[derive(Clone, Copy)]
 struct Beginning {
+    hold: String,
     at_ms: u64,
     /// It may have gone before this beginning already.
     doubted: bool,
@@ -150,8 +154,8 @@ impl Messages {
         {
             return Err(Fault::Said(MessagesReason::DraftSecret));
         }
-        let begun = self.turn();
-        let waiting = self.standing(&begun)?.len();
+        let mut begun = self.turn();
+        let waiting = self.standing(&mut begun)?.len();
         if waiting >= MAX_WAITING {
             return Err(Fault::Said(MessagesReason::DraftsWaiting));
         }
@@ -176,8 +180,8 @@ impl Messages {
 
     /// Every draft that stands, oldest first, and the list's revision.
     pub fn drafts(&self) -> Result<MessagesDraftsVm, Fault> {
-        let begun = self.turn();
-        let drafts = self.standing(&begun)?;
+        let mut begun = self.turn();
+        let drafts = self.standing(&mut begun)?;
         Ok(MessagesDraftsVm {
             revision: *self.revision.borrow(),
             drafts,
@@ -206,25 +210,32 @@ impl Messages {
 
         let unknown = Fault::Said(MessagesReason::UnknownDraft);
         let mut begun = self.turn();
-        let drafts = self.standing(&begun)?;
+        let drafts = self.standing(&mut begun)?;
         let id = &input.draft;
         let draft = drafts.iter().find(|draft| draft.id == *id).ok_or(unknown)?;
         let store = &self.lent.store;
+        let live = |begun: &Begun| {
+            let held = begun.get(id).map(|beginning| &beginning.hold);
+            held.is_some() && held == input.hold.as_ref()
+        };
+        let mut hold = None;
         match input.step {
             MessagesStep::Sending if draft.state != Sending => {
                 store.stands(id, Sending).map_err(said)?;
                 let beginning = Beginning {
+                    hold: ulid::Ulid::new().to_string(),
                     at_ms: self.lent.clock.now_ms(),
                     doubted: draft.state == MaybeSent,
                 };
+                hold = Some(beginning.hold.clone());
                 begun.insert(id.clone(), beginning);
             }
-            MessagesStep::Sent | MessagesStep::Taken if begun.contains_key(id) => {
+            MessagesStep::Sent | MessagesStep::Taken if live(&begun) => {
                 store.remove(id).map_err(said)?;
                 begun.remove(id);
             }
-            MessagesStep::Failed => {
-                let doubted = begun.get(id).ok_or(unknown)?.doubted;
+            MessagesStep::Failed if live(&begun) => {
+                let doubted = begun.get(id).is_some_and(|beginning| beginning.doubted);
                 // One the person was sending is never lost to its age: where it is too
                 // old to wait, it goes on asking.
                 let asks = doubted || self.is_old(draft);
@@ -234,15 +245,20 @@ impl Messages {
             }
             MessagesStep::Discarded if draft.state != Sending => {
                 store.remove(id).map_err(said)?;
-                begun.remove(id);
             }
             MessagesStep::Sending
             | MessagesStep::Sent
             | MessagesStep::Taken
-            | MessagesStep::Discarded => return Err(unknown),
+            | MessagesStep::Failed
+            | MessagesStep::Discarded => {
+                // A late word that it went needs no note: nobody begins anew but with a
+                // draft that may have gone, and that doubt outlives what they do.
+                return Err(unknown);
+            }
         }
         Ok(MessagesSettledVm {
             revision: self.moved(),
+            hold,
         })
     }
 
@@ -253,7 +269,7 @@ impl Messages {
     /// What is kept now. One nobody decided in [`KEPT_FOR`] goes first; one that
     /// was begun and not ended in time asks whether it went, and stays until the
     /// person says so.
-    fn standing(&self, begun: &Begun) -> Result<Vec<MessagesDraftVm>, Fault> {
+    fn standing(&self, begun: &mut Begun) -> Result<Vec<MessagesDraftVm>, Fault> {
         let store = &self.lent.store;
         let mut stand = Vec::new();
         let (mut old, mut lost) = (0, 0);
@@ -268,6 +284,7 @@ impl Messages {
             {
                 draft.state = MessagesDraftState::MaybeSent;
                 store.stands(&draft.id, draft.state).map_err(said)?;
+                begun.remove(&draft.id);
                 lost += 1;
             }
             stand.push(draft);
