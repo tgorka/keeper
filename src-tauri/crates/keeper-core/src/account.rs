@@ -86,6 +86,8 @@ mod inbox_owners;
 pub(crate) mod lifetime;
 // Whether a bridge made a room, and who is a stand-in: one answer for all of it.
 pub(crate) mod bridged;
+// Starting and stopping an account's sync, whatever the SDK does.
+mod stopping;
 // Who is in the small rooms, read whoever is looked at.
 pub(crate) mod members;
 // D-53: a room by its address, one room without the inbox, a group and its
@@ -1169,7 +1171,7 @@ impl AccountManager {
                 .collect()
         };
         for (account_id, sync) in services {
-            sync.start().await;
+            stopping::start(&sync).await;
             tracing::debug!(account_id = %account_id, "sync-now: resumed sync service");
         }
     }
@@ -1199,7 +1201,7 @@ impl AccountManager {
                 .collect()
         };
         for (account_id, sync) in services {
-            sync.stop().await;
+            stopping::stop(&sync).await;
             tracing::debug!(account_id = %account_id, "pause-all: stopped sync service");
         }
     }
@@ -1299,7 +1301,7 @@ impl AccountManager {
                             dead.reconnect_supervisor.abort();
                             dead.session_persister.abort();
                             dead.outbox_scheduler.abort();
-                            dead.sync.stop().await;
+                            stopping::end(&dead.sync, &dead.client).await;
                             tracing::info!(
                                 account_id = %account_id,
                                 "torn down partial account after room-list start failure"
@@ -1736,7 +1738,7 @@ impl AccountManager {
                             dead.reconnect_supervisor.abort();
                             dead.session_persister.abort();
                             dead.outbox_scheduler.abort();
-                            dead.sync.stop().await;
+                            stopping::end(&dead.sync, &dead.client).await;
                             tracing::info!(
                                 account_id = %account_id,
                                 "torn down partial account after inbox room-list start failure"
@@ -1870,7 +1872,7 @@ impl AccountManager {
                             dead.reconnect_supervisor.abort();
                             dead.session_persister.abort();
                             dead.outbox_scheduler.abort();
-                            dead.sync.stop().await;
+                            stopping::end(&dead.sync, &dead.client).await;
                             tracing::info!(
                                 account_id = %account_id,
                                 "torn down partial account after timeline build failure"
@@ -6043,7 +6045,7 @@ impl AccountManager {
             handle.client.remove_event_handler(handle.notify_handler);
             // Stop the SyncService first so no further diffs are produced, then
             // abort the reconnect supervisor and any remaining producer tasks.
-            handle.sync.stop().await;
+            stopping::end(&handle.sync, &handle.client).await;
             handle.bridge_teller.stop(&handle.client).await;
             handle.member_reader.stop().await;
             handle.reconnect_supervisor.abort();
@@ -6436,7 +6438,7 @@ async fn activate(
         client.remove_event_handler(redaction_handler);
         client.remove_event_handler(draft_handler);
         client.remove_event_handler(notify_handler);
-        sync.stop().await;
+        stopping::end(&sync, &client).await;
         bridge_teller.stop(&client).await;
         member_reader.stop().await;
         reconnect_supervisor.abort();
@@ -7686,6 +7688,8 @@ pub(crate) mod tests {
     mod threads;
     // Companion E05: a message into a room the person is invited to joins them.
     mod invitations;
+    // Companion E05: stopping an account's sync comes back, whatever the SDK does.
+    mod stopping;
     // D-53: what a program drafted goes as it was approved, word for word.
     mod drafted;
     // R516, R519: the inbox producers against a sign-out, a shutdown and a
