@@ -20,6 +20,7 @@ pub mod record;
 pub mod refusal;
 pub mod retirement;
 pub mod scope;
+pub mod search;
 pub mod travel;
 pub mod write;
 

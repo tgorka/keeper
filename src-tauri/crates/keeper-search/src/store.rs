@@ -17,7 +17,12 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 use crate::lists::Lists;
 
 /// Raised with every change to what the file holds or how it was read.
-const VERSION: &str = "4";
+const VERSION: &str = "5";
+
+/// The version before it, and what brings a file of it up: its texts and its
+/// vectors, hours of work on a large drive, are as they were.
+const BEFORE: &str = "4";
+const BROUGHT_UP: &str = "ALTER TABLE texts ADD COLUMN meant INTEGER NOT NULL DEFAULT 1";
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -62,7 +67,8 @@ CREATE TABLE texts (
   -- What stood before its passages when their digests were made; NULL where
   -- none of the text here is embedded.
   lead TEXT,
-  slow INTEGER NOT NULL DEFAULT 0  -- how often it took too long
+  slow INTEGER NOT NULL DEFAULT 0, -- how often it took too long
+  meant INTEGER NOT NULL DEFAULT 1 -- 0: the drive leaves it out of the meaning
 );
 CREATE INDEX texts_state ON texts (state, changed);
 CREATE INDEX texts_lent ON texts (thing) WHERE lent <> 0;
@@ -208,11 +214,17 @@ fn existing(path: &Path) -> Result<Option<Connection>, Trouble> {
     if !path.exists() {
         return Ok(None);
     }
-    let db = Connection::open_with_flags(
+    let mut db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     settle(&db)?;
+    if is(&db, BEFORE)? {
+        let tx = db.transaction()?;
+        tx.execute_batch(BROUGHT_UP)?;
+        set(&tx, "version", VERSION)?;
+        tx.commit()?;
+    }
     Ok(current(&db)?.then_some(db))
 }
 
@@ -276,8 +288,12 @@ pub fn empty_log(db: &Connection) -> Result<bool, Trouble> {
 /// Whether the file is of this version. One with no `meta` at all, left by
 /// a process killed as it made it, is not.
 pub fn current(db: &Connection) -> Result<bool, Trouble> {
+    is(db, VERSION)
+}
+
+fn is(db: &Connection, version: &str) -> Result<bool, Trouble> {
     match get(db, "version") {
-        Ok(version) => Ok(version.as_deref() == Some(VERSION)),
+        Ok(found) => Ok(found.as_deref() == Some(version)),
         Err(Trouble::Storage(error)) if error.sqlite_error_code() == Some(ErrorCode::Unknown) => {
             Ok(false)
         }

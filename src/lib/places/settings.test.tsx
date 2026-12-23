@@ -17,6 +17,7 @@ import { CONFIG_SOURCE_TITLE } from "@/components/settings/config-source-section
 import { DEFAULT_AGENT_TITLE } from "@/components/settings/default-agent-section";
 import { DEVICE_NAME_TITLE } from "@/components/settings/device-name-section";
 import { JOBS_TITLE } from "@/components/settings/jobs-section";
+import { LEFT_OUT_TITLE } from "@/components/settings/left-out-section";
 import { WIRE_TITLE } from "@/components/settings/local-api-section";
 import { MODEL_PROVIDERS_SECTION_TITLE } from "@/components/settings/model-providers-section";
 import { OLD_AGENT_ROOMS_TITLE } from "@/components/settings/old-agent-rooms-section";
@@ -162,6 +163,7 @@ describe("what Settings says", () => {
       sessions: SESSIONS_SECTION_TITLE,
       capture: CAPTURE_SECTION_TITLE,
       "notes-search": NOTES_SEARCH_SETTINGS_TITLE,
+      search: LEFT_OUT_TITLE,
       "model-providers": MODEL_PROVIDERS_SECTION_TITLE,
       jobs: JOBS_TITLE,
       storage: ARCHIVE_STORAGE_TITLE,

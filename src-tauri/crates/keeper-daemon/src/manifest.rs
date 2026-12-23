@@ -157,6 +157,8 @@ pub static MODULES: &[(&str, Hosting)] = &[
     ("graph", Hosting::Daemon),
     ("accounts", Hosting::Daemon),
     ("jobs", Hosting::Daemon),
+    // D-62: the agenda files of the domains it holds, by day.
+    (keeper_calendar_api::MODULE, Hosting::Daemon),
     // AD-56: vault IO is the window's; `keeperd` proxies it.
     ("notes", Hosting::Shell),
     ("sessions", Hosting::Daemon),

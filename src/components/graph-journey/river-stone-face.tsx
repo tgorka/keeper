@@ -13,6 +13,8 @@
  *   words are typed here, in the stone's own field: the bar at the top is another search
  *   (epic-journey-search, E05-REQ-03).
  *
+ * What a topic holds stands under the names of the modules it lies in (`topic-list.tsx`).
+ *
  * On a map of several drives each row is marked with its drive, and the root, a stone of several
  * drives and an open filter list every drive, to take off the map or put back.
  */
@@ -27,7 +29,7 @@ import {
   Star,
   X,
 } from "lucide-react";
-import { type MouseEvent, type ReactNode, type RefObject, useCallback } from "react";
+import { type MouseEvent, type ReactNode, type RefObject, useCallback, useState } from "react";
 import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
 import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { JOURNEY_FINDER_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
@@ -38,8 +40,10 @@ import { DriveToggles, NodeDrives } from "./drive-marks";
 import { MAX_TEXT } from "./find-rules";
 import { Filters, Highlighted } from "./finder";
 import { type Rect, shortDate } from "./layout";
+import { TOPIC_LIST, usePressed } from "./pressed";
 import { LocationFlag } from "./stone";
 import { Boulder, FaceList, FaceRow, fileType, type Pitch } from "./stone-face";
+import type { TopicListProps } from "./topic-list";
 import type { Finder, FinderHit, SearchScope } from "./use-finder";
 
 const SORT_OPTIONS = [
@@ -153,6 +157,16 @@ export function RiverStoneFace({
         ? `${total} ${total === 1 ? "collection" : "collections"}`
         : `${total} ${total === 1 ? "file" : "files"}`;
   const list = filtering ? "matches" : "entries";
+  // The topic's own members, all or those its filter finds: a wider search has its own places.
+  const topic = stone.node.tag != null && (!filtering || finder.scope === "collection");
+  /** Why a topic's rows stand without their groups. */
+  const [refusal, setRefusal] = useState<string | null>(null);
+  const TopicList = usePressed(TOPIC_LIST, topic && refusal === null, { refuse: setRefusal });
+  const coming = topic && TopicList === null && refusal === null;
+  const ungrouped = topic ? refusal : null;
+  const lacking = results.status === "failed" || results.partial !== null;
+  const List: (props: TopicListProps) => ReactNode =
+    topic && TopicList !== null ? TopicList : FaceList;
   const { key } = results;
   const onTop = useCallback(
     (top: number) => {
@@ -342,17 +356,24 @@ export function RiverStoneFace({
             )}
           </div>
         )}
-        {(results.status === "failed" || results.partial !== null) && (
+        {(lacking || ungrouped !== null) && (
           <div className="journey-face-notice" role="alert">
-            <span>{results.error ?? results.partial}</span>
-            <button type="button" className="journey-face-clear" onClick={finder.retry}>
+            <span>{results.error ?? results.partial ?? ungrouped}</span>
+            <button
+              type="button"
+              className="journey-face-clear"
+              onClick={() => {
+                setRefusal(null);
+                if (lacking) finder.retry();
+              }}
+            >
               Retry
             </button>
           </div>
         )}
-        {results.hits.length === 0 && results.next === null ? (
+        {coming || (results.hits.length === 0 && results.next === null) ? (
           <p className="journey-face-empty" role="status">
-            {results.status === "loading"
+            {coming || results.status === "loading"
               ? filtering
                 ? "Filtering…"
                 : "Reading files…"
@@ -363,8 +384,9 @@ export function RiverStoneFace({
                   : "Nothing here yet."}
           </p>
         ) : (
-          <FaceList
+          <List
             key={key}
+            width={bounds.width}
             items={results.hits}
             total={results.count}
             more={results.next !== null}

@@ -331,7 +331,7 @@ pub fn parse(name: &str, text: &str) -> Result<Document, Refused> {
             )
         })?;
     let target = word(&doc, "target")?
-        .filter(|target| is_target(target))
+        .filter(|target| is_folder(target))
         .ok_or_else(|| Refused::of("target", "it must be a folder of the drive"))?;
     let keep_days = match doc.get("keep_days") {
         None if provider == Provider::Github => Some(GITHUB_KEEP_DAYS),
@@ -643,7 +643,7 @@ fn is_google(line: &str) -> bool {
 
 /// A folder of the drive: a plain relative path whose every name the drive
 /// takes.
-fn is_target(text: &str) -> bool {
+pub(crate) fn is_folder(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= TARGET_MAX
         && !text.contains('\0')

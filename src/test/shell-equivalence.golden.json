@@ -2178,7 +2178,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -2261,7 +2261,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -2346,7 +2346,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -2429,7 +2429,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -2515,7 +2515,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -2608,7 +2608,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -2703,7 +2703,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -2796,7 +2796,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -2892,7 +2892,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -2995,7 +2995,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -3100,7 +3100,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -3185,7 +3185,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -3273,7 +3273,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -3368,7 +3368,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -3465,7 +3465,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -3560,7 +3560,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -3658,7 +3658,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -3763,7 +3763,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -3867,7 +3867,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -3958,7 +3958,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -4052,7 +4052,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -4153,7 +4153,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -4255,7 +4255,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -4348,7 +4348,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -4444,7 +4444,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -4547,7 +4547,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -4653,7 +4653,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -4746,7 +4746,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -4842,7 +4842,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -4945,7 +4945,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -5049,7 +5049,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -5144,7 +5144,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -5242,7 +5242,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -5347,7 +5347,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -5449,7 +5449,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]
@@ -5531,7 +5531,7 @@
             "id": "notes",
             "heading": "Notes",
             "hidden": true,
-            "sections": ["capture", "notes-search", "model-providers"],
+            "sections": ["capture", "notes-search", "search", "model-providers"],
             "notes": [
               "A model provider's key: it is in this device's keychain. The provider itself is offered to your other devices."
             ]

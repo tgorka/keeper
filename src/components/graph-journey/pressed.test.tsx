@@ -27,6 +27,7 @@ import {
   RELATION_NOTE,
   RIVER_MENU,
   SEARCH_ANSWER,
+  TOPIC_LIST,
   WATER_INSPECTOR,
 } from "./pressed";
 
@@ -126,6 +127,7 @@ it("loads no part as the river opens, nor as it is walked", async () => {
     FEATURE_STONE,
     RIVER_MENU,
     SEARCH_ANSWER,
+    TOPIC_LIST,
   ];
   const loads = parts.map((part) => vi.spyOn(part, "load"));
   rig();

@@ -9,7 +9,9 @@
 //!
 //! **Priority** (D-54) is `keeper:priority`, a whole number 0–99, lower first.
 //! A bank's stones and a stone's rows are ordered by it, those without one
-//! last, then by the owner stone's sort, then title, then id. Its band is
+//! last, then by the owner stone's sort, then title, then id. Where nobody
+//! chose a sort it is the title; while no member has a priority it is the
+//! drive's own order ([`Reader::unchosen`]). Its band is
 //! high at [`HIGH_AT`] or less, low at [`LOW_AT`] or more, normal otherwise,
 //! absent or not a valid priority. Anything below the frame's
 //! `min_priority`, or beyond the budget, is counted, never dropped silently.
@@ -19,19 +21,23 @@
 //! that tag or one below it ([`held`]), each once; the counts, the bands and
 //! the pages are over them all. Neither the topic nor what contains it is one:
 //! that is drawn as its parent. Nothing else about such a node changes: its
-//! path stays that of the collection containing it.
+//! path stays that of the collection containing it, and a child stone that is
+//! only tagged says so (`tagged`), for no edge joins it to the topic.
+//!
+//! **A row says the module it lies in** (D-63, [`Reader::modules`]): the
+//! nearest collection above it, by `contains`, that has a `keeper:module`.
 //!
 //! **A stone's view** (RJ/AD-5) is its `okf:extra.keeper.view`: `mode`
 //! (`title`, `names`, `records`), `rows` (clamped to 1..=`graphRiverMaxRows`)
 //! and `sort` (`order`, `title`, `date` or a property key); each field absent
 //! or not valid reads as the layout's default (Journey `names` with 2 rows,
-//! Chart `title`; sort `title`).
+//! Chart `title`; no sort chosen).
 //!
 //! **Unknown is unknown** (E01-REQ-13): a focus, selected or inspected node
 //! that is not here answers [`RiverError::Unknown`], which the module words
 //! exactly as the wire words a domain out of reach.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::time::Instant;
 
@@ -206,7 +212,7 @@ pub(crate) fn held(owner: &Item, domain: &str) -> (String, Vec<Value>) {
          AND c.lifecycle = 'active'"
         .to_owned();
     let mut params = vec![json!(domain), json!(owner.id())];
-    if let Some(tag) = &owner.tag {
+    if let Some(tag) = &owner.node.tag {
         let (carrying, bound) = carrying(domain, tag);
         sql.push_str(&format!(
             " AND c.to_id <> c.from_id \
@@ -296,7 +302,6 @@ pub(crate) fn number(value: &Value) -> Option<u8> {
 pub(crate) enum Sort {
     /// The `contains` edge's `order_key`: the drive's own order.
     Order,
-    /// What a collection is sorted by where nobody chose.
     Title,
     /// `okf:extra.date`, newest first.
     Date,
@@ -365,18 +370,20 @@ struct Overrides<'a> {
 }
 
 /// A stone's view: its stored `okf:extra.keeper.view` field by field over
-/// the layout's defaults, then the frame's overrides.
+/// the layout's defaults, then the frame's overrides; `unchosen` is its sort
+/// where neither names one.
 fn view_of(
     stored: Option<&Value>,
     layout: GraphRiverLayout,
     over: Overrides<'_>,
-) -> (GraphStoneViewVm, Sort) {
+    unchosen: impl FnOnce() -> Result<Sort, ReadError>,
+) -> Result<(GraphStoneViewVm, Sort), ReadError> {
     let mut mode = match layout {
         GraphRiverLayout::Journey => GraphStoneMode::Names,
         GraphRiverLayout::Chart => GraphStoneMode::Title,
     };
     let mut rows = DEFAULT_ROWS;
-    let mut sort = Sort::Title;
+    let mut chosen = None;
     let stored = stored.and_then(Value::as_object);
     if let Some(view) = stored {
         match view.get("mode").and_then(Value::as_str) {
@@ -388,30 +395,28 @@ fn view_of(
         if let Some(n) = view.get("rows").and_then(Value::as_u64) {
             rows = u32::try_from(n).unwrap_or(u32::MAX);
         }
-        if let Some(chosen) = view
+        chosen = view
             .get("sort")
             .and_then(Value::as_str)
-            .and_then(Sort::parse)
-        {
-            sort = chosen;
-        }
+            .and_then(Sort::parse);
     }
-    if let Some(chosen) = over.mode {
-        mode = chosen;
+    if let Some(over) = over.mode {
+        mode = over;
     }
     if let Some(n) = over.rows {
         rows = n;
     }
-    if let Some(chosen) = over.sort.and_then(Sort::parse) {
-        sort = chosen;
-    }
+    chosen = over.sort.and_then(Sort::parse).or(chosen);
+    let sort_chosen = chosen.is_some();
+    let sort = chosen.map_or_else(unchosen, Ok)?;
     let view = GraphStoneViewVm {
         mode,
         rows: rows.clamp(1, RIVER_LIMITS.max_rows),
         sort: sort.name(),
+        sort_chosen,
         stored: stored.is_some(),
     };
-    (view, sort)
+    Ok((view, sort))
 }
 
 /// Why property `key` is locked in the inspector.
@@ -435,13 +440,11 @@ fn defined_tag(value: &str) -> Option<String> {
     normalise(value).filter(|tag| tag.split('/').count() <= MAX_TAG_LEVELS)
 }
 
-/// A node as the river reads it, with its stored view and, of a topic, the
-/// tag it defines.
+/// A node as the river reads it, with its stored view.
 #[derive(Clone, Debug)]
 pub(crate) struct Item {
     pub(crate) node: GraphRiverNodeVm,
     view: Option<Value>,
-    pub(crate) tag: Option<String>,
 }
 
 impl Item {
@@ -460,11 +463,11 @@ impl Item {
                     .get("module")
                     .filter(|module| admits_module(module))
                     .and(text(row, "module")),
+                tag: text(row, "tag").and_then(|tag| defined_tag(&tag)),
                 date: text(row, "date"),
                 id,
             },
             view: text(row, "view").and_then(|raw| serde_json::from_str(&raw).ok()),
-            tag: text(row, "tag").and_then(|tag| defined_tag(&tag)),
         })
     }
 
@@ -591,7 +594,7 @@ impl Reader<'_> {
              AND {ACTIVE} AND json_type(n.properties, '$.\"{TAG}\"') = 'text'"
         );
         let mut topics = self.items(&self.query(&sql, &[json!(self.domain)])?);
-        topics.retain(|topic| topic.tag.is_some());
+        topics.retain(|topic| topic.node.tag.is_some());
         Ok(topics)
     }
 
@@ -628,6 +631,58 @@ impl Reader<'_> {
             out.entry(child).or_insert(parent);
         }
         Ok(out)
+    }
+
+    /// The module each of `nodes` lies in: the nearest collection above it that
+    /// has a `keeper:module`, of two as near the first by title, id. One below
+    /// no module has none.
+    pub(crate) fn modules(
+        &self,
+        nodes: &[String],
+    ) -> Result<HashMap<String, GraphRiverNodeVm>, ReadError> {
+        // What holds each node reached, read once however many lie below it. A
+        // module is where the way up ends.
+        let mut above: HashMap<String, Vec<Item>> = HashMap::new();
+        let mut frontier = nodes.to_vec();
+        for _ in 0..MAX_DEPTH {
+            if frontier.is_empty() {
+                break;
+            }
+            let mut next = BTreeSet::new();
+            for id in &frontier {
+                above.entry(id.clone()).or_default();
+            }
+            for (child, holder) in self.parents(&frontier)? {
+                if holder.node.module.is_none() {
+                    next.insert(holder.node.id.clone());
+                }
+                above.entry(child).or_default().push(holder);
+            }
+            next.retain(|id| !above.contains_key(id));
+            frontier = next.into_iter().collect();
+        }
+        let nearest = |node: &String| {
+            let mut seen: HashSet<&str> = HashSet::from([node.as_str()]);
+            let mut level = vec![node.as_str()];
+            while !level.is_empty() {
+                let mut holders: Vec<&Item> = level
+                    .iter()
+                    .filter_map(|id| above.get(*id))
+                    .flatten()
+                    .collect();
+                holders.sort_by(|a, b| (&a.node.title, a.id()).cmp(&(&b.node.title, b.id())));
+                if let Some(module) = holders.iter().find(|one| one.node.module.is_some()) {
+                    return Some(module.node.clone());
+                }
+                level = holders.iter().map(|holder| holder.id()).collect();
+                level.retain(|id| seen.insert(id));
+            }
+            None
+        };
+        Ok(nodes
+            .iter()
+            .filter_map(|node| Some((node.clone(), nearest(node)?)))
+            .collect())
     }
 
     /// From `root` to `focus` by `contains` edges, the shortest way; a focus
@@ -722,8 +777,46 @@ impl Reader<'_> {
         Ok(self.items(&self.query(&sql, &params)?))
     }
 
+    /// How `owner`'s members are sorted where nobody chose (D-54): by title,
+    /// and in the drive's own order while none of them all has a priority. The
+    /// members of a topic are what only carries its tag too (D-58); that has no
+    /// place in the drive's own order, and where nothing has, titles are it.
+    fn unchosen(&self, owner: &Item) -> Result<Sort, ReadError> {
+        let (held, bound) = held(owner, self.domain);
+        let (key, ..) = Sort::Order.sql();
+        let sql = format!(
+            "SELECT COUNT({key}) AS placed, COUNT({NUMBER}) AS numbered FROM {held} e \
+               CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+             WHERE {ACTIVE}"
+        );
+        let rows = self.query(&sql, &bound)?;
+        let of = |key| rows.first().map_or(0, |row| count(row, key));
+        Ok(if of("placed") > 0 && of("numbered") == 0 {
+            Sort::Order
+        } else {
+            Sort::Title
+        })
+    }
+
+    /// `item`'s view in `layout`, `over` it what a frame asks for.
+    fn view(
+        &self,
+        item: &Item,
+        layout: GraphRiverLayout,
+        over: Overrides<'_>,
+    ) -> Result<(GraphStoneViewVm, Sort), ReadError> {
+        view_of(item.view.as_ref(), layout, over, || self.unchosen(item))
+    }
+
+    /// The sort `item`'s stone lists its members by: the one saved on it,
+    /// else [`Self::unchosen`].
+    pub(crate) fn sort_of(&self, item: &Item) -> Result<Sort, ReadError> {
+        let journey = GraphRiverLayout::Journey;
+        Ok(self.view(item, journey, Overrides::default())?.1)
+    }
+
     /// A page of `owner`'s active members of every kind and priority, in the
-    /// drive's own order, and how many there are.
+    /// order its stone lists them, and how many there are.
     pub(crate) fn listed(
         &self,
         owner: &str,
@@ -733,7 +826,14 @@ impl Reader<'_> {
         let Some(owner) = self.node(owner)? else {
             return Ok((Vec::new(), 0));
         };
-        let page = self.members(&owner, Which::Any, &Sort::Order, ALL, count, offset)?;
+        let page = self.members(
+            &owner,
+            Which::Any,
+            &self.sort_of(&owner)?,
+            ALL,
+            count,
+            offset,
+        )?;
         let counts = self.counts(&[&owner], ALL)?;
         let all = counts.get(owner.id()).copied().unwrap_or_default();
         Ok((page, all.collections.saturating_add(all.entries)))
@@ -767,7 +867,7 @@ impl Reader<'_> {
         let columns = Counts::columns();
         let mut out = HashMap::new();
         let (topics, plain): (Vec<&Item>, Vec<&Item>) =
-            owners.iter().partition(|owner| owner.tag.is_some());
+            owners.iter().partition(|owner| owner.node.tag.is_some());
         let plain: Vec<String> = plain.iter().map(|owner| owner.node.id.clone()).collect();
         for chunk in plain.chunks(CHUNK) {
             let sql = format!(
@@ -1151,9 +1251,9 @@ struct Builder<'r, 'a> {
 }
 
 impl Builder<'_, '_> {
-    fn view(&self, item: &Item) -> (GraphStoneViewVm, Sort) {
-        view_of(
-            item.view.as_ref(),
+    fn view(&self, item: &Item) -> Result<(GraphStoneViewVm, Sort), ReadError> {
+        self.reader.view(
+            item,
             self.layout,
             Overrides {
                 mode: self.mode_over,
@@ -1161,6 +1261,14 @@ impl Builder<'_, '_> {
                 sort: self.sort_over.as_deref(),
             },
         )
+    }
+
+    /// How `item`'s members are sorted, as read when it was placed.
+    fn sort(&self, item: &Item) -> Result<Sort, ReadError> {
+        match self.placed.iter().find(|p| p.item.id() == item.id()) {
+            Some(placed) => Ok(placed.sort.clone()),
+            None => Ok(self.view(item)?.1),
+        }
     }
 
     /// Place `item` as a stone, once: `false` when it is drawn already
@@ -1171,11 +1279,11 @@ impl Builder<'_, '_> {
         role: GraphRiverRole,
         bank: Option<&str>,
         unfolded: bool,
-    ) -> bool {
+    ) -> Result<bool, ReadError> {
         if !self.drawn.insert(item.node.id.clone()) {
-            return false;
+            return Ok(false);
         }
-        let (view, sort) = self.view(&item);
+        let (view, sort) = self.view(&item)?;
         self.placed.push(Placed {
             item,
             role,
@@ -1185,7 +1293,7 @@ impl Builder<'_, '_> {
             rows: Vec::new(),
             unfolded,
         });
-        true
+        Ok(true)
     }
 
     /// Journey: one page of `page_size` of the current stone's member
@@ -1201,7 +1309,7 @@ impl Builder<'_, '_> {
         let offset = usize::try_from(page)
             .unwrap_or(usize::MAX)
             .saturating_mul(per_page);
-        let (_, sort) = self.view(focus);
+        let sort = self.sort(focus)?;
         let children = self.reader.members(
             focus,
             Which::Collections,
@@ -1217,7 +1325,7 @@ impl Builder<'_, '_> {
         };
         for child in children {
             let id = child.node.id.clone();
-            if self.place(child, GraphRiverRole::Child, Some(focus.id()), false) {
+            if self.place(child, GraphRiverRole::Child, Some(focus.id()), false)? {
                 bank.stones.push(id);
             }
         }
@@ -1229,7 +1337,7 @@ impl Builder<'_, '_> {
     /// `room` filled round-robin over the children bank and each unfolded
     /// stone's bank, in that order.
     fn chart(&mut self, focus: &Item, mut room: usize, unfold: &[String]) -> Result<(), ReadError> {
-        let (_, sort) = self.view(focus);
+        let sort = self.sort(focus)?;
         // Every member collection, in order: the unfolded ones keep their
         // place among the others.
         let all = self
@@ -1257,7 +1365,7 @@ impl Builder<'_, '_> {
             .cloned()
             .collect()];
         for u in &unfolded {
-            let (_, sort) = self.view(u);
+            let sort = self.sort(u)?;
             queues.push(
                 self.reader
                     .members(u, Which::Collections, &sort, self.threshold, MAX_MEMBERS, 0)?
@@ -1295,7 +1403,7 @@ impl Builder<'_, '_> {
             let is_unfolded = unfolded_ids.contains(child.id());
             let id = child.node.id.clone();
             if (is_unfolded || children.contains(&id))
-                && self.place(child, GraphRiverRole::Child, Some(focus.id()), is_unfolded)
+                && self.place(child, GraphRiverRole::Child, Some(focus.id()), is_unfolded)?
             {
                 bank.stones.push(id);
             }
@@ -1309,7 +1417,7 @@ impl Builder<'_, '_> {
             };
             for member in members {
                 let id = member.node.id.clone();
-                if self.place(member, GraphRiverRole::Child, Some(u.id()), false) {
+                if self.place(member, GraphRiverRole::Child, Some(u.id()), false)? {
                     bank.stones.push(id);
                 }
             }
@@ -1352,7 +1460,11 @@ impl Builder<'_, '_> {
     /// that stone. No stone lists more than `graphRiverMaxRows` rows: a
     /// source past it is not drawn, its link counted hidden. How many source
     /// collections were not drawn.
-    fn sources(&mut self, collections: Vec<(Item, Vec<Item>)>, reserved: usize) -> u32 {
+    fn sources(
+        &mut self,
+        collections: Vec<(Item, Vec<Item>)>,
+        reserved: usize,
+    ) -> Result<u32, ReadError> {
         // The frame's rows per stone when it names them, never past the
         // contract's bound.
         let max_rows = usize::try_from(self.rows_over.map_or(RIVER_LIMITS.max_rows, |rows| {
@@ -1377,7 +1489,7 @@ impl Builder<'_, '_> {
                 }
             } else if drawn < reserved {
                 drawn += 1;
-                self.place(collection, GraphRiverRole::Source, None, false);
+                self.place(collection, GraphRiverRole::Source, None, false)?;
                 if let Some(stone) = self.placed.last_mut() {
                     stone.rows = sources;
                     stone.rows.truncate(max_rows);
@@ -1386,7 +1498,7 @@ impl Builder<'_, '_> {
                 hidden += 1;
             }
         }
-        hidden
+        Ok(hidden)
     }
 }
 
@@ -1460,9 +1572,9 @@ fn compute(
         drawn: HashSet::new(),
         banks: Vec::new(),
     };
-    b.place(at.focus.clone(), GraphRiverRole::Current, None, false);
+    b.place(at.focus.clone(), GraphRiverRole::Current, None, false)?;
     if let (Some(parent), 1) = (&at.parent, parent_slot) {
-        b.place(parent.clone(), GraphRiverRole::Parent, None, false);
+        b.place(parent.clone(), GraphRiverRole::Parent, None, false)?;
     }
     match input.layout {
         GraphRiverLayout::Journey => {
@@ -1476,7 +1588,7 @@ fn compute(
         GraphRiverLayout::Chart => b.chart(&at.focus, room, &input.unfold)?,
     }
     b.rows(at.selected.as_ref())?;
-    let hidden_sources = b.sources(source_collections, reserved);
+    let hidden_sources = b.sources(source_collections, reserved)?;
     let Builder { placed, banks, .. } = b;
 
     // Which stone each drawn node is, or is a row of.
@@ -1500,6 +1612,7 @@ fn compute(
     let owners: Vec<&Item> = placed.iter().map(|p| &p.item).collect();
     let counts = reader.counts(&owners, threshold)?;
     let incoming = reader.links_in(&row_ids)?;
+    let modules = reader.modules(&row_ids)?;
     let out_of = reader.links_out_of(&shown)?;
     let mut hidden_edges_of: HashMap<&str, u32> = HashMap::new();
     for (node, n) in &out_of {
@@ -1520,10 +1633,16 @@ fn compute(
                 ),
             };
             let rows_below = len(p.rows.iter().filter(|r| r.below(threshold)).count());
+            let held = |bank: &String| {
+                edges
+                    .iter()
+                    .any(|e| e.relation == "contains" && &e.from == bank && e.to == p.item.id())
+            };
             GraphRiverStoneVm {
                 node: p.item.node.clone(),
                 role: p.role,
                 bank: p.bank.clone(),
+                tagged: p.bank.as_ref().is_some_and(|bank| !held(bank)),
                 view: p.view.clone(),
                 collections: c.collections,
                 entries: c.entries,
@@ -1533,6 +1652,7 @@ fn compute(
                     .map(|r| GraphRiverRowVm {
                         incoming: incoming.get(r.id()).copied().unwrap_or(0),
                         selected: selected_id == Some(r.id()),
+                        module: modules.get(r.id()).cloned(),
                         node: r.node.clone(),
                     })
                     .collect(),
@@ -1681,18 +1801,29 @@ pub fn view_node(
         .filter(|module| node.kind == "Collection" && admits_module(module))
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let tag = value_of(TAG)
+        .filter(|_| node.kind == "Collection")
+        .and_then(Value::as_str)
+        .and_then(defined_tag);
     let extra = value_of("okf:extra");
     let date = extra.and_then(|e| e.get("date")).and_then(|d| match d {
         Value::String(text) => Some(text.clone()),
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     });
-    let view = (node.kind == "Collection").then(|| {
+    let view = if node.kind == "Collection" {
         let stored = extra
             .and_then(|e| e.get("keeper"))
             .and_then(|k| k.get("view"));
-        view_of(stored, GraphRiverLayout::Journey, Overrides::default()).0
-    });
+        let journey = GraphRiverLayout::Journey;
+        let unchosen = || match reader.node(&node.id)? {
+            Some(item) => reader.unchosen(&item),
+            None => Ok(Sort::Title),
+        };
+        Some(view_of(stored, journey, Overrides::default(), unchosen)?.0)
+    } else {
+        None
+    };
     let locator = value_of(locator::MEMBER).map(locator_vm);
     let parent = reader
         .holders(std::slice::from_ref(&node.id))?
@@ -1729,6 +1860,7 @@ pub fn view_node(
             priority_number: number,
             importance: None,
             module,
+            tag,
             date,
         },
         description: node.description.clone(),

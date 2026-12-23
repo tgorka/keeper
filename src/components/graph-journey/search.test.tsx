@@ -2670,6 +2670,8 @@ describe("a query's answer, as it is", () => {
     rigOf(inTg(() => [[nodeCell("Harbor review")]]));
     await opened();
     await ran();
+    // The answer's row takes the focus once it is drawn; Escape before that goes to the panel.
+    await waitFor(() => expect(row("f-harbor-review")).toHaveFocus());
     fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
     fireEvent.click(bar());
     fireEvent.click(

@@ -50,6 +50,11 @@ export interface PagesOptions<H> {
    * a reading still in flight, never instead of it.
    */
   quiet?: boolean;
+  /**
+   * Read on before anything of a new question is laid in, until this many are there or all: for a
+   * list whose later pages would stand among the first.
+   */
+  whole?: number;
   idOf(hit: H): string;
   /** What to say of a failure that carries no sentence of its own. */
   failure: string;
@@ -95,11 +100,11 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
   const key = question === null ? "" : JSON.stringify(question);
 
   /**
-   * Read a page: the next one, or the first with as many after it as hold `held` hits. Behind what
-   * is on screen, `whole`, a part is no news.
+   * Read a page: the next one, or the first with as many after it as hold `held` hits, or `whole`.
+   * Behind an answer that `stands` whole, a part is no news.
    */
   const read = useCallback(
-    async (input: Q, page: number, held = 0, whole = false) => {
+    async (input: Q, page: number, held = 0, stands = false) => {
       if (ask === null) return;
       pending.current = true;
       const { idOf } = given.current;
@@ -119,10 +124,11 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
         });
       };
       try {
-        const first = await ask(input, input.after == null && !whole ? soFar : undefined);
+        const first = await ask(input, input.after == null && !stands ? soFar : undefined);
         let output = first;
         const read = [...first.hits];
-        while (read.length < held && output.next !== null && generation.current === page) {
+        const most = input.after == null ? Math.max(held, given.current.whole ?? 0) : 0;
+        while (read.length < most && output.next !== null && generation.current === page) {
           output = await ask({ ...input, after: output.next });
           read.push(...output.hits);
         }
@@ -204,8 +210,8 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
     }
     const { pause } = given.current;
     // Also when a page after it failed.
-    const whole = shown.key === key && shown.first !== null && shown.slow.length === 0;
-    const start = () => void read(question, page, again ? shown.hits.length : 0, whole);
+    const stands = shown.key === key && shown.first !== null && shown.slow.length === 0;
+    const start = () => void read(question, page, again ? shown.hits.length : 0, stands);
     if (pause > 0 && !again) timer.current = setTimeout(start, pause);
     else start();
   };

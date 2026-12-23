@@ -22,6 +22,16 @@ export const LINKS_TO = "okf:links_to";
 /** From the search stone to a collection that holds hits: drawn on the map, in no drive. */
 export const FOUND_IN = "found-in";
 
+/** The edge from a collection to a stone it contains. */
+export const containsEdge = (from: string, to: string): GraphRiverEdgeVm => ({
+  id: `contains:${from}:${to}`,
+  relation: "contains",
+  from,
+  to,
+  from_stone: from,
+  to_stone: to,
+});
+
 const NAMES: Readonly<Record<string, string>> = {
   contains: "Contains",
   [LINKS_TO]: "Links to",

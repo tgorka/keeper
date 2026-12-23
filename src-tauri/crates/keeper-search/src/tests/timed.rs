@@ -3,6 +3,7 @@
 //! `cargo nextest run --release -p keeper-search --run-ignored only --no-capture timed`.
 
 use keeper_graph_api::GraphSearchMode;
+use keeper_settings_api::search::SearchDoc;
 use rusqlite::params;
 
 use super::*;
@@ -324,7 +325,8 @@ fn the_largest_drive_in_numbers() {
             files: true,
             graph: true,
         };
-        let moved = write::pass(drive, &mut db, both, &go_on).expect("a pass");
+        let none = SearchDoc::default();
+        let (moved, _) = write::pass(drive, &mut db, both, &none, None, &go_on).expect("a pass");
         assert!(!moved.any);
         let looking = Instant::now();
         write::look(drive, &go_on).expect("a look");

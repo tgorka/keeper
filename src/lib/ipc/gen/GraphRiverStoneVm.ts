@@ -11,7 +11,12 @@ export type GraphRiverStoneVm = { node: GraphRiverNodeVm, role: GraphRiverRole,
 /**
  * The bank it is drawn in: the id of the bank's owner (a child stone).
  */
-bank: string | null, view: GraphStoneViewVm, 
+bank: string | null, 
+/**
+ * It is in that bank by its tag alone: the topic does not contain it, and
+ * no edge joins the two.
+ */
+tagged: boolean, view: GraphStoneViewVm, 
 /**
  * Its member collections.
  */
