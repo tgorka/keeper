@@ -32,6 +32,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     ...actual,
     loadDraft: vi.fn(async () => null),
     saveDraft: vi.fn(async () => {}),
+    keepDraft: vi.fn(async () => {}),
     clearDraft: vi.fn(async () => {}),
     loadRemoteDraft: vi.fn(async () => null),
     mirrorDraft: vi.fn(async () => {}),
@@ -57,7 +58,7 @@ beforeEach(() => {
   // No stored draft and no mirror, unless a test backs them with its own store.
   vi.mocked(loadDraft).mockImplementation(async () => null);
   vi.mocked(saveDraft).mockImplementation(async () => {});
-  vi.mocked(clearDraft).mockImplementation(async () => {});
+  vi.mocked(clearDraft).mockImplementation(async () => false);
   vi.mocked(mirrorDraft).mockImplementation(async () => {});
   vi.mocked(clearDraftMirror).mockImplementation(async () => {});
 });
@@ -662,6 +663,7 @@ describe("Composer slash lifetimes (R393)", () => {
     });
     vi.mocked(clearDraft).mockImplementation(async () => {
       stored = null;
+      return false;
     });
     vi.mocked(loadDraft).mockImplementation(async () => stored);
     vi.mocked(mirrorDraft).mockImplementation(async (_a, _r, body) => {

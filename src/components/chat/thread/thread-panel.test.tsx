@@ -20,6 +20,7 @@ const calls = vi.hoisted(() => ({
   sendAttachmentPath: vi.fn((..._args: unknown[]) => Promise.resolve()),
   markRoomRead: vi.fn(() => Promise.resolve()),
   saveDraft: vi.fn(() => Promise.resolve()),
+  keepDraft: vi.fn(() => Promise.resolve()),
   loadDraft: vi.fn(() => Promise.resolve(null)),
   subscribeThread: vi.fn(),
   phone: false,
@@ -153,6 +154,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   calls.phone = false;
   calls.drop = () => {};
+  // The window is the one the person uses: no press a test makes up says so.
+  window.dispatchEvent(new Event("focus"));
   outboxStore.getState().clear();
   calls.subscribeTimeline.mockImplementation(
     (_a: string, _r: string, onBatch: (batch: TimelineBatch) => void) => {
