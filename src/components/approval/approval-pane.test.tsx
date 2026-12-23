@@ -32,6 +32,7 @@ vi.mock("sonner", () => ({
 
 import { ApprovalPane } from "@/components/approval/approval-pane";
 import { draftsStore } from "@/lib/stores/drafts";
+import { resetDraftedForTest } from "@/lib/stores/proposed-drafts";
 
 function draft(overrides: Partial<ApprovalDraftVm> = {}): ApprovalDraftVm {
   return {
@@ -64,6 +65,7 @@ beforeEach(() => {
 
 afterEach(() => {
   draftsStore.getState().clear();
+  resetDraftedForTest();
 });
 
 describe("ApprovalPane grouping", () => {
@@ -230,6 +232,26 @@ describe("ApprovalPane approve", () => {
     // Let the first (only) dispatch settle.
     resolveApprove?.();
     await waitFor(() => expect(clearDraft).toHaveBeenCalledTimes(1));
+    expect(approveDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it("approves nothing that took the place of a draft which just left", async () => {
+    listPendingDrafts.mockResolvedValue([
+      draft({ roomId: "!r1:x", displayName: "Room One" }),
+      draft({ roomId: "!r2:x", displayName: "Room Two" }),
+    ]);
+    render(<ApprovalPane />);
+    const approve = (row: HTMLElement) => fireEvent.keyDown(row, { key: "Enter", metaKey: true });
+    approve(await screen.findByRole("button", { name: /Draft in Room One/ }));
+    await waitFor(() => expect(screen.queryByText("Room One")).not.toBeInTheDocument());
+    // The second half of a double tap.
+    approve(screen.getByRole("button", { name: /Draft in Room Two/ }));
+    await act(async () => {});
+    expect(approveDraft).toHaveBeenCalledTimes(1);
+    // A program's draft that leaves moves the person's own rows as well.
+    resetDraftedForTest({ leftAtMs: Date.now() });
+    approve(screen.getByRole("button", { name: /Draft in Room Two/ }));
+    await act(async () => {});
     expect(approveDraft).toHaveBeenCalledTimes(1);
   });
 

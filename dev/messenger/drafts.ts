@@ -1,38 +1,107 @@
-/** Other programs' drafts in the browser rig (Companion E05 S5): the person's three operations. */
+/**
+ * Other programs' drafts without keeper's core (Companion E05 S5): the person's three operations over
+ * a list held in memory, for the rig and the tests. The rules are Rust's (`keeper-messages`).
+ *
+ * The mock shell reads `?drafts=some`: two for the rig's one room and one for a room nobody is in.
+ * Without it none waits.
+ */
 import type { CoreError } from "@/lib/ipc/gen/CoreError";
-import type { Unbuilt } from "./shape";
+import type { MessagesDraftsVm } from "@/lib/ipc/gen/MessagesDraftsVm";
+import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
+import type { MessagesSettleInput } from "@/lib/ipc/gen/MessagesSettleInput";
 
-export const unbuilt: readonly Unbuilt[] = [
-  {
-    rust: "keeper-messages-api/src/lib.rs",
-    sentence: "Drafts from other programs are not available in this build of keeper.",
-    // It has operations and no command of its own.
-    commands: [],
-    // The line above the composer: the drafts, and whether one names this room.
-    window: ["core_call", "rooms_at"],
-  },
+const HOUR = 60 * 60_000;
+
+/** One draft as a program leaves it. */
+export function draftFixture(id: string, over: Partial<MessagesDraftVm> = {}): MessagesDraftVm {
+  return {
+    id,
+    room: "matrix:roomid/marta:example.org",
+    text: "The build is green.",
+    session: null,
+    from: null,
+    door: "mcp",
+    atMs: Date.now() - HOUR,
+    state: "waiting",
+    ...over,
+  };
+}
+
+const SOME = (): MessagesDraftVm[] => [
+  draftFixture("d1", {
+    from: "release-bot",
+    session: "keeper://d/harbor/path/60-sessions/active/2026-12-22-release/README.md",
+    text: "Hi Marta,\n\nthe release is ready. The notes are at https://example.org/releases/14 and the build is green on both machines.\n\n@room please try it before Friday.",
+  }),
+  draftFixture("d2", {
+    door: "cli",
+    room: "matrix:roomid/harbor-crew:example.org",
+    text: "The harbor plan moved to Thursday.",
+    atMs: Date.now() - 3 * HOUR,
+  }),
+  draftFixture("d3", {
+    text: "I pushed the last fix; the pictures load again.",
+    atMs: Date.now() - 26 * HOUR,
+    state: "maybe_sent",
+  }),
 ];
 
-const saySo = (): Promise<never> =>
-  Promise.reject({
-    code: "UNAVAILABLE",
-    reason: "drafts_unavailable",
-    message: unbuilt[0].sentence,
-    retryable: false,
-  } satisfies CoreError);
+const refusal = (code: string, reason: string, message: string): CoreError => ({
+  code,
+  reason,
+  message,
+  retryable: false,
+});
+export const UNKNOWN_DRAFT = refusal(
+  "NOT_FOUND",
+  "unknown_draft",
+  "No such draft waits in keeper.",
+);
 
-/** A program's own operation is refused to every window (`window_gate::admit_effect`). */
-const refused = (): Promise<never> =>
-  Promise.reject({
-    code: "REFUSED",
-    reason: "core_window_refused",
-    message: "this window does not reach keeper's Core API",
-    retryable: false,
-  } satisfies CoreError);
+/** `messages.*` over `list`, which each step changes, and what was done with each draft. */
+export function draftsFake(list: MessagesDraftVm[]) {
+  let drafts = list;
+  let revision = 1;
+  let waiting: (() => void)[] = [];
+  const steps: string[] = [];
+  const answer = (): MessagesDraftsVm => ({ revision, drafts });
+  const change = (next: MessagesDraftVm[]) => {
+    drafts = next;
+    revision += 1;
+    const wake = waiting;
+    waiting = [];
+    for (const one of wake) one();
+  };
+  const settle = ({ draft: id, step }: MessagesSettleInput) => {
+    const draft = drafts.find((one) => one.id === id);
+    const begins = step === "sending";
+    // Of two that begin to send it one is refused.
+    if (draft === undefined || (begins && draft.state === "sending")) throw UNKNOWN_DRAFT;
+    steps.push(`${id} ${step}`);
+    const others = drafts.filter((one) => one !== draft);
+    if (begins) draft.state = "sending";
+    else if (step === "failed") draft.state = "waiting";
+    change(begins || step === "failed" ? drafts.map((one) => ({ ...one })) : others);
+    return { revision };
+  };
+  const operations: Record<string, (input: unknown) => Promise<unknown>> = {
+    // A program's own operation is refused to every window (`window_gate::admit_effect`).
+    "messages.draft": () =>
+      Promise.reject(
+        refusal("REFUSED", "core_window_refused", "this window does not reach keeper's Core API"),
+      ),
+    "messages.drafts": async () => answer(),
+    "messages.next": async (input) => {
+      if ((input as { revision: number }).revision === revision) {
+        await new Promise<void>((resolve) => waiting.push(resolve));
+      }
+      return answer();
+    },
+    "messages.settle": async (input) => settle(input as MessagesSettleInput),
+  };
+  return { operations, steps, leave: (draft: MessagesDraftVm) => change([...drafts, draft]) };
+}
 
-export const draftOperations: Record<string, (input: unknown) => Promise<unknown>> = {
-  "messages.draft": refused,
-  "messages.drafts": saySo,
-  "messages.next": saySo,
-  "messages.settle": saySo,
-};
+const asked = new URLSearchParams(globalThis.location?.search ?? "").get("drafts");
+
+export const draftOperations = draftsFake(asked === "some" ? SOME() : []).operations;

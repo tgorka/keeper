@@ -32,11 +32,13 @@ import {
 import type { DeviceFactsVm } from "@/lib/ipc/gen/DeviceFactsVm";
 import type { DrivesSyncVm } from "@/lib/ipc/gen/DrivesSyncVm";
 import type { KeeperWindowVm } from "@/lib/ipc/gen/KeeperWindowVm";
+import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
 import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { isIpcError } from "@/lib/panel-kinds";
 import { useAgentSessionsStore, useAgentSessionsSubscription } from "@/lib/stores/agent-sessions";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
+import { useDrafted } from "@/lib/stores/proposed-drafts";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { type PLACE_ORDER, showingStore } from "./published";
 import { titleOf } from "./recordings";
@@ -410,6 +412,13 @@ export const proposalsSignal = streamed<WireProposalsVm>(
   wireProposalsSubscribe,
   wireProposalsUnsubscribe,
 );
+
+/** The messages programs on this computer drafted, over the one list this window follows. */
+export function useDraftsRead(): Heard<readonly MessagesDraftVm[]> {
+  const value = useDrafted(({ drafts }) => drafts);
+  const failed = useDrafted((state) => state.failed);
+  return useMemo(() => ({ value, failed }), [value, failed]);
+}
 
 // ── This device ──────────────────────────────────────────────────────────────────────────────
 

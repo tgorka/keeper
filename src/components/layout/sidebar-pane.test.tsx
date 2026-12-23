@@ -31,6 +31,7 @@ import { draftsStore } from "@/lib/stores/drafts";
 import { homeStore } from "@/lib/stores/home";
 import { networksStore } from "@/lib/stores/networks";
 import { primaryViewStore } from "@/lib/stores/primary-view";
+import { resetDraftedForTest } from "@/lib/stores/proposed-drafts";
 import {
   readSidebarFold,
   resetSidebarFoldForTest,
@@ -38,6 +39,7 @@ import {
 } from "@/lib/stores/sidebar-fold";
 import { spacesStore } from "@/lib/stores/spaces";
 import { homeVm } from "@/test/home-vm";
+import { draftFixture } from "../../../dev/messenger/drafts";
 
 const OFFLINE_TEXT = "Offline — showing your local archive. Messages queue until you're back.";
 
@@ -288,6 +290,15 @@ describe("SidebarPane approvals", () => {
     expect(badge).toBeInTheDocument();
     expect(badge).toHaveClass("bg-held");
     expect(badge).toHaveTextContent("3");
+  });
+
+  it("counts what programs on this computer drafted beside the person's own", () => {
+    draftsStore.getState().mark("a1", "!r1:x", true);
+    resetDraftedForTest({ drafts: [draftFixture("d1"), draftFixture("d2")] });
+    renderSidebar();
+    expect(screen.getByRole("button", { name: "Approvals, 3 pending" })).toBeInTheDocument();
+    act(() => resetDraftedForTest({ drafts: [] }));
+    expect(screen.getByRole("button", { name: "Approvals, 1 pending" })).toBeInTheDocument();
   });
 
   it("hides the badge again when the last draft clears", () => {

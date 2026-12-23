@@ -7111,6 +7111,8 @@ pub(crate) mod tests {
     mod server;
     // D-52: an act meets the message of the view it was made in.
     mod views;
+    // D-52: what a program drafted goes as it was approved, word for word.
+    mod drafted;
     // R516, R519: the inbox producers against a sign-out, a shutdown and a
     // newer subscription, over a loopback homeserver, in their own file.
     mod inbox_lifetime;

@@ -60,6 +60,23 @@ Core API. In two things it gets less than the main window:
 The list holds nothing that nothing uses: `src/test/window-commands.test.ts` fails on a command that neither the
 window's code invokes nor an unbuilt part's fixture names under `window`.
 
+## A text that was not sent
+
+A room keeps the person's unsent text in one row, whichever window it was typed in, so each window saves over the
+other. The composer (`src/components/chat/composer.tsx`, `unsent-text.ts`) minds that:
+
+- Before it saves, it sets aside a text it finds in the row and did not write. Once its own is sent or emptied, it puts
+  that back, or leaves what another window wrote since. What was set aside waits for the next composer on the room too,
+  as long as the window is open.
+- When it goes, it puts back what was typed in it and not sent, unless another text stands in the row.
+- What was sent does not come back. A text that the other window read from the row and sent is known by the message that
+  then shows in the room, or waits there for Undo. Where that message reads otherwise the text stays: one too many is
+  better than one lost. The text of an account that signed out does not come back either.
+- What Undo gives back stands before what is being written in the field, and replaces nothing there.
+
+One row holds one text. Of two that were typed in two windows, and neither sent, the one saved last is there after both
+windows are closed. And Rust writes what Undo gives back into the row itself: a text that stood only there is lost.
+
 ## A room by its address
 
 A session's README and a program's draft write a room as `matrix:roomid/abc:example.org`; the commands of an open room
@@ -89,9 +106,34 @@ the name and the topic are two, `canRename` and `canSetTopic`.
 
 ## Drafts from other programs
 
-Not built yet (Companion E05 S5). `crates/keeper-messages-api` (the contract), `crates/keeper-messages`,
-`keeper-daemon/src/messages.rs`, `src/components/chat/drafted/`, `src/lib/stores/proposed-drafts.ts`,
-`src/lib/ipc/messenger/drafts.ts`.
+A program on this computer may leave the text of a message; only the person sends it. How a program calls it, and
+what it is told, is in [local-api.md](local-api.md#a-draft-of-a-message-messagesdraft).
+
+- **Kept here.** `keeper-messages` holds the drafts over a table of `wire/state.db` (`keeper-daemon/src/messages.rs`),
+  in the process that holds the socket: `keeperd` or the app. It knows no room, and has no way to a server, a drive or
+  another device. At most 20 wait. One nobody decides on goes after a week; one that may have been sent stays until the
+  person says what became of it.
+- **Made plain when it comes** (`keeper-messages/src/admit.rs`). A line end is `\n`, and at most two lines in a row are
+  empty. Control characters go, the tab apart, and so do characters that are drawn as nothing or turn the direction, but
+  for a joiner inside a word or a picture that needs it. keeper's redactor looks at the text after that. So what the
+  person reads is what is kept and what is sent.
+- **In Approvals** (`src/components/approval/drafted-section.tsx`). Above Send stand the whole text, the room with its
+  network, how many are in it and its address, the account it goes from, the door, the name the program gives itself, the
+  session, where each link leads and whom the text calls (`src/lib/drafted-facts.tsx`, `drafted-text.ts`). With several
+  accounts in the room the person picks one. With none there is only Discard. What the person changes is kept while the
+  window is open.
+- **Above the composer** (`src/components/chat/drafted/`). The same in short, while a draft waits for the open room. *Use
+  it* puts the text into the composer, where it is the person's. The composer says what stands in it
+  (`composer-field.ts`), and the person is asked first when text of theirs is there, in another window, on another
+  device, or could not be read. The text goes in with a second `/` when it would be a command.
+- **Send** (`src/lib/stores/proposed-drafts.ts`) tells keeper `sending`, calls `approve_draft` as every approved draft
+  does, Undo Send with it, and then tells `sent` or `failed`. keeper takes `sending` once, so two presses send once. A
+  row found in `sending` when the store opens is `maybe_sent`, and so is one that no page is sending: the person is asked
+  to look before it goes again. A text that begins with `/` does not go from Approvals, because Undo would give it back to
+  the composer as a command: it is used in its room.
+- **Nothing falls on the next one.** For half a second after a draft left Approvals no other is sent, used or discarded
+  there, the person's own among them: the second half of a double click would land on it.
+- Notifications has one row for all of them, which leads to Approvals and holds none of their words.
 
 ## People
 
@@ -126,5 +168,3 @@ Six parts are built side by side, each in files of its own. Rust paths are under
 
 - Each story writes under its own heading of this page. `keeper-core/src/account/tests/homeserver.rs` is shared: a story
   adds an answer it lacks and changes none; its tests go into a file of their own beside it.
-- `keeper-daemon/src/tests_messages.rs` demands today that a program's draft is refused as not built. S5 changes one
-  function of it, `the_modules_own`, to what the built module answers; who reaches what stays as it is asked there.
