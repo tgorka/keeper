@@ -375,8 +375,9 @@ impl Files {
     }
 
     /// The mark of `subpath` of `drive` ([`EntryStatus`]), asked of the
-    /// manifest and the outbox. A file under a session's `workspace/` that
-    /// is only here or edited here, and not queued, is scratch, not waiting.
+    /// manifest and the outbox. A file under a session's `workspace/` or the
+    /// drive's `temp` that is only here or edited here, and not queued, is
+    /// scratch, not waiting.
     #[must_use]
     pub fn entry_status(&self, drive: &str, subpath: &str, is_dir: bool) -> EntryStatus {
         if is_dir {
@@ -397,14 +398,11 @@ impl Files {
     }
 
     /// A file here that the drive does not hold as it is: waiting, unless
-    /// write-back never sends it — a session's scratch, asked of the same
-    /// predicate write-back's walk asks (E01-REQ-21).
+    /// write-back never sends it, asked of the same predicate write-back's
+    /// walk asks (`writeback::DeviceOnly`).
     fn waiting_or_scratch(&self, drive: &str, subpath: &str) -> EntryStatus {
         match self.local.roles(drive) {
-            Ok(roles)
-                if crate::writeback::scratch_scope(&roles)
-                    .session_workspace_lock(subpath, false) =>
-            {
+            Ok(roles) if crate::writeback::DeviceOnly::of(&roles).holds(subpath, false) => {
                 EntryStatus::Scratch
             }
             Ok(_) => EntryStatus::Waiting,
@@ -755,24 +753,24 @@ pub struct HeldDriveRow {
 /// A Files pane or sessions tree entry's mark on a drive: a folder is
 /// synced; a file delivered with its content is synced; one whose change
 /// waits in the outbox, or that is only here, is waiting — unless, not
-/// queued, it lies under a session's `workspace/`, which is scratch; a path the drive
-/// holds but this device does not is virtual; one the drive cannot answer is
-/// unknown.
+/// queued, it lies under a session's `workspace/` or the drive's `temp`, which
+/// is scratch; a path the drive holds but this device does not is virtual; one
+/// the drive cannot answer is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryStatus {
     /// A folder, or a file delivered with its content.
     Synced,
     /// A file whose change waits in the outbox, or exists only on this
-    /// device outside a session's `workspace/`.
+    /// device outside a session's `workspace/` and the drive's `temp`.
     Waiting,
     /// A path the drive holds that this device has not fetched.
     Virtual,
     /// A path whose status the drive could not answer.
     Unknown,
-    /// A file under a session's `workspace/`, only here or edited here and
-    /// not queued: scratch that write-back never sends (CO/AD-12,
-    /// E01-REQ-21).
+    /// A file under a session's `workspace/` or the drive's root `temp`, only
+    /// here or edited here and not queued: it stays on this device, and
+    /// write-back never sends it (CO/AD-12, E01-REQ-21).
     Scratch,
 }
 

@@ -1314,3 +1314,39 @@ fn s1196_m714_1_an_edit_with_its_mtime_restored_is_named_and_kept() {
         edit
     );
 }
+
+/// E01-REQ-09: a file no longer selected leaves a server folder, but not from
+/// the drive's `temp`, which is the machine's.
+#[test]
+fn a_file_no_longer_selected_stays_in_temp() {
+    let world = World::new();
+    let root = world.server.entry(&world.docs).expect("Docs").parent_id;
+    let temp = world.server.mkdir("owner", &root, "temp");
+    let small = pattern(500, 21);
+    let cid = world.store.seed(&small);
+    let here = world
+        .server
+        .create_file("owner", &temp, "here.bin", &cid, 500);
+    world.file("small.bin", &pattern(500, 22));
+    let mut server = device(&world, "srv", "srv.1", Role::Reviewer);
+    // The real probe cannot see every process on a shared machine, and a file
+    // that may be open is never removed.
+    server.files = server.files.with_probes(open_probe(OpenFileState::Closed));
+    let folder = TempDir::new().expect("folder");
+    let rule = small_rule(folder.path());
+    server.files.keep(&rule).expect("first pass");
+    assert!(folder.path().join("temp/here.bin").is_file());
+    // Past the racy window, a pass vouches for the files' records.
+    std::thread::sleep(Duration::from_millis(2_200));
+    server.files.keep(&rule).expect("settling pass");
+
+    replace(&world, &here, &pattern(5_000, 23));
+    replace(&world, &id_of(&world, "small.bin"), &pattern(5_000, 24));
+    server.replica.pull();
+    let report = server.files.keep(&rule).expect("next pass");
+    assert_eq!(report.removed, vec!["Docs/small.bin".to_owned()]);
+    assert_eq!(
+        fs::read(folder.path().join("temp/here.bin")).expect("it stays"),
+        small
+    );
+}

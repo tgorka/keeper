@@ -27,7 +27,7 @@ use ts_rs::TS;
 
 use crate::queue::PendingOp;
 use crate::readonly::{Writes, SHADOW_REASON};
-use crate::writeback::{dir_create, ChangeSent};
+use crate::writeback::{dir_create, in_temp, ChangeSent, TEMP_SENTENCE};
 use crate::{Change, Dropped, Files, FilesError, PutOutcome, Target};
 
 /// What a writable drive without a folder on this device says when a file
@@ -554,7 +554,9 @@ impl Files {
     /// into `folder` of `drive`: each file's drive-relative target (folders
     /// walked, their structure kept), its name checked by the contract, and
     /// what is already at each target. Nothing is sent; a fenced domain's
-    /// plan is refused whole with the shadow reason.
+    /// plan is refused whole with the shadow reason, and so is one into the
+    /// drive's `temp`, whose files stay on their device. A picked folder that
+    /// would be that `temp` is refused with everything in it.
     ///
     /// # Errors
     ///
@@ -598,6 +600,10 @@ impl Files {
             let summary = format!("Nothing can be uploaded into “{shown}”.");
             return Ok(UploadPlan::refused(vm, summary, reason));
         }
+        if in_temp(&folder, true) {
+            let summary = format!("Nothing can be uploaded into “{shown}”.");
+            return Ok(UploadPlan::refused(vm, summary, TEMP_SENTENCE.to_owned()));
+        }
 
         let mut walk = Walk::default();
         for raw in sources {
@@ -628,6 +634,7 @@ impl Files {
             }
             let (parent, name) = split_path(&rel);
             let state = match states.get(parent).cloned() {
+                _ if in_temp(&rel, true) => FolderState::Blocked(TEMP_SENTENCE.to_owned()),
                 Some(FolderState::Here(parent_id)) => {
                     match self.child_by_fold(&parent_id, &keeper_files_api::names::fold(name))? {
                         Some(entry) if entry.kind == Kind::Dir => FolderState::Here(entry.id),
@@ -1046,6 +1053,10 @@ fn put_said(outcome: PutOutcome, kept_as: Option<String>) -> (UploadOutcomeKind,
         PutOutcome::Dropped(Dropped::SourceChanged) => (
             UploadOutcomeKind::Refused,
             "Not sent: the file changed while it was read. Upload it again.".to_owned(),
+        ),
+        PutOutcome::Dropped(Dropped::StaysHere) => (
+            UploadOutcomeKind::Refused,
+            format!("Not sent: {TEMP_SENTENCE}"),
         ),
     }
 }

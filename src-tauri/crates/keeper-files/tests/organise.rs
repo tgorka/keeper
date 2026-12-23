@@ -935,3 +935,77 @@ fn a_deleted_drive_unbinds_its_folder_here_and_leaves_every_file_in_it_on_disk()
         b"mine"
     );
 }
+
+/// E01-REQ-08: an upload into the drive's `temp` is refused whole, and a
+/// picked folder `temp` dropped on the root is refused with what is in it
+/// while the rest goes.
+#[test]
+fn an_upload_into_temp_is_refused_with_a_sentence_and_the_rest_goes() {
+    let world = World::new();
+    let root = world.server.entry(&world.docs).expect("Docs").parent_id;
+    let temp = world.server.mkdir("owner", &root, "temp");
+    world.server.mkdir("owner", &temp, "deep");
+    let dev = device(&world);
+    write(dev.picks.path(), "loose.txt", b"loose");
+    write(dev.picks.path(), "temp/a.txt", b"in temp");
+    write(dev.picks.path(), "temp/more/b.txt", b"deeper in temp");
+    let commands = world.server.commands();
+
+    for folder in ["temp", "temp/deep"] {
+        let plan = dev
+            .files
+            .upload_plan(OPEN, DRIVE, folder, &[source(&dev, "loose.txt")])
+            .expect("plan");
+        let why = plan.vm().refusal.clone().expect("refused whole");
+        assert!(why.contains("stay on this device"), "{why}");
+        assert!(plan.vm().items.is_empty());
+        assert!(matches!(
+            dev.files
+                .upload_run(plan, Collide::Replace, &mut |_| {}, &|| false),
+            Err(OrganiseError::Refused(_))
+        ));
+    }
+    assert_eq!(world.server.commands(), commands, "nothing was sent");
+
+    let plan = dev
+        .files
+        .upload_plan(
+            OPEN,
+            DRIVE,
+            "",
+            &[source(&dev, "temp"), source(&dev, "loose.txt")],
+        )
+        .expect("plan");
+    assert_eq!((plan.vm().files, plan.vm().refused), (1, 2));
+    let run = dev
+        .files
+        .upload_run(plan, Collide::Replace, &mut |_| {}, &|| false)
+        .expect("run");
+    assert_eq!((run.sent, run.refused), (1, 2));
+    for outcome in &run.outcomes {
+        let refused = outcome.kind == UploadOutcomeKind::Refused;
+        assert_eq!(refused, outcome.target.starts_with("temp/"), "{outcome:?}");
+        assert_eq!(refused, outcome.sentence.contains("stay on this device"));
+    }
+    assert_eq!(content_at(&dev, "loose.txt"), Some(sha(b"loose")));
+    assert!(!dev.files.in_drive(DRIVE, "temp/more").expect("asked"));
+    assert!(world.store.object(&sha(b"in temp")).is_none());
+}
+
+/// A `temp` folder picked into another folder is an ordinary one.
+#[test]
+fn a_picked_temp_folder_below_the_root_is_uploaded() {
+    let world = World::new();
+    let dev = device(&world);
+    write(dev.picks.path(), "temp/a.txt", b"ordinary");
+    let plan = dev
+        .files
+        .upload_plan(OPEN, DRIVE, "Docs", &[source(&dev, "temp")])
+        .expect("plan");
+    let run = dev
+        .files
+        .upload_run(plan, Collide::Skip, &mut |_| {}, &|| false)
+        .expect("run");
+    assert_eq!(run.sent, 1);
+    assert_eq!(content_at(&dev, "Docs/temp/a.txt"), Some(sha(b"ordinary")));
+}
