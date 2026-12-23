@@ -435,7 +435,10 @@ fn an_index_of_the_version_before_is_kept() {
     drop(world.built(Some(Ideas::new("ideas-1"))));
     let db = Connection::open(world.index_file()).expect("the file");
     db.execute_batch(
-        "ALTER TABLE texts DROP COLUMN meant; UPDATE meta SET value = '4' WHERE key = 'version';
+        "DROP TABLE code; DROP INDEX texts_code; DROP INDEX texts_state;
+         ALTER TABLE texts DROP COLUMN code; ALTER TABLE texts DROP COLUMN meant;
+         CREATE INDEX texts_state ON texts (state, changed);
+         UPDATE meta SET value = '4' WHERE key = 'version';
          DELETE FROM meta WHERE key = 'left out';",
     )
     .expect("as it was");

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use rusqlite::Connection;
 
 use crate::question::Unit;
-use crate::store::{Trouble, BM25};
+use crate::store::{Trouble, BM25, BM25_OF_CODE};
 
 /// A word in more rows than this is in too many for `bm25()` to tell them
 /// apart, and asking would take longer than the rest of the answer.
@@ -52,7 +52,7 @@ impl Lists {
         Ok(())
     }
 
-    /// The rows of `words` that have `unit`, in order.
+    /// The rows that have `unit`, in order.
     pub fn list(&mut self, db: &Connection, unit: &Unit) -> Result<Arc<Vec<Found>>, Trouble> {
         let expression = format!(
             "{} {}",
@@ -78,42 +78,21 @@ impl Lists {
     }
 }
 
+/// The rows of notes and names that have `unit`, and those of source code, which
+/// has its words in a table of its own.
 fn found(db: &Connection, unit: &Unit) -> Result<Vec<Found>, Trouble> {
-    let expression = &unit.expression();
-    let forms = unit.form_expression();
-    let mut found = Vec::new();
-    listed(db, "words", forms.as_ref().unwrap_or(expression), |row| {
-        found.push(Found {
-            row,
-            sure: forms.is_none(),
-            whole: false,
-            heading: false,
-            order: 0.0,
-        });
-    })?;
-    // The lists below are parts of this one, in its order.
-    let mut sure = found.len();
-    if forms.is_some() {
-        sure = 0;
-        let mut all = found.iter_mut();
-        listed(db, "words", expression, |row| {
-            if let Some(found) = all.find(|found| found.row == row) {
-                found.sure = true;
-                sure += 1;
-            }
-        })?;
-    }
-    if unit.open {
-        let mut all = found.iter_mut();
-        listed(db, "words", &unit.whole_expression(), |row| {
-            if let Some(found) = all.find(|found| found.row == row) {
-                found.whole = true;
-            }
-        })?;
-    } else {
-        found.iter_mut().for_each(|found| found.whole = found.sure);
-    }
-    if let Some(expression) = forms.or(unit.path_expression()) {
+    let (word, whole) = (&unit.expression(), &unit.whole_expression());
+    let forms = &unit.form_expression();
+    let ask = Ask {
+        table: "words",
+        order: BM25,
+        word,
+        whole: unit.open.then_some(whole),
+        forms: forms.as_deref(),
+    };
+    let mut found = rows_of(db, &ask)?;
+    // The list below is a part of this one, in its order.
+    if let Some(expression) = forms.clone().or(unit.path_expression()) {
         let mut all = found.iter_mut();
         listed(db, "headings", &expression, |row| {
             if let Some(found) = all.find(|found| found.row == row) {
@@ -121,10 +100,78 @@ fn found(db: &Connection, unit: &Unit) -> Result<Vec<Found>, Trouble> {
             }
         })?;
     }
+    if unit.letter() {
+        return Ok(found);
+    }
+    let open = unit.is_open_in_code();
+    let code = rows_of(
+        db,
+        &Ask {
+            table: "code",
+            order: BM25_OF_CODE,
+            word: if open { word } else { whole },
+            whole: open.then_some(whole),
+            // Names have no other forms, and looking for them would be the
+            // most of an answer.
+            forms: None,
+        },
+    )?;
+    if !code.is_empty() {
+        // Two runs that are in order each: merged in one go.
+        found.extend(code);
+        found.sort_by_key(|found| found.row);
+    }
+    Ok(found)
+}
+
+/// How a word is asked for in one table.
+struct Ask<'a> {
+    table: &'a str,
+    order: &'a str,
+    word: &'a str,
+    /// With nothing after it, where `word` is a beginning.
+    whole: Option<&'a str>,
+    forms: Option<&'a str>,
+}
+
+fn rows_of(db: &Connection, ask: &Ask<'_>) -> Result<Vec<Found>, Trouble> {
+    let mut found = Vec::new();
+    listed(db, ask.table, ask.forms.unwrap_or(ask.word), |row| {
+        found.push(Found {
+            row,
+            sure: ask.forms.is_none(),
+            whole: false,
+            heading: false,
+            order: 0.0,
+        });
+    })?;
+    // The lists below are parts of this one, in its order.
+    let mut sure = found.len();
+    if ask.forms.is_some() {
+        sure = 0;
+        let mut all = found.iter_mut();
+        listed(db, ask.table, ask.word, |row| {
+            if let Some(found) = all.find(|found| found.row == row) {
+                found.sure = true;
+                sure += 1;
+            }
+        })?;
+    }
+    if let Some(whole) = ask.whole {
+        let mut all = found.iter_mut();
+        listed(db, ask.table, whole, |row| {
+            if let Some(found) = all.find(|found| found.row == row) {
+                found.whole = true;
+            }
+        })?;
+    } else {
+        found.iter_mut().for_each(|found| found.whole = found.sure);
+    }
     if sure <= TELLING {
-        let sql = format!("SELECT rowid, {BM25} FROM words WHERE words MATCH ?1");
+        let Ask { table, order, .. } = ask;
+        let sql = format!("SELECT rowid, {order} FROM {table} WHERE {table} MATCH ?1");
         let mut statement = db.prepare_cached(&sql)?;
-        let mut rows = statement.query([expression])?;
+        let mut rows = statement.query([ask.word])?;
         let mut all = found.iter_mut();
         while let Some(row) = rows.next()? {
             let at: i64 = row.get(0)?;

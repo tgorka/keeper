@@ -73,8 +73,8 @@ pub trait Shell: Send + Sync + 'static {
     /// subscription, linked or not: what the search index reads texts from.
     fn open_files_here(&self, hq: &Hq, domain: &str) -> Result<Files, String>;
     /// `domain` with its transfer and no subscription, for a linked one alone:
-    /// what brings the notes and plain texts the search index lacks into the
-    /// file cache.
+    /// what brings the notes, plain texts and source code the search index lacks
+    /// into the file cache.
     fn open_files_to_fetch(&self, hq: &Hq, domain: &str) -> Result<Files, String>;
     /// The notes vaults this process holds (AD-56: vault IO is the
     /// shell's).
