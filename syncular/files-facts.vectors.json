@@ -212,6 +212,48 @@
       "untrusted": true
     },
     {
+      "id": "untrusted-new-inbox",
+      "configured": [],
+      "path": "inbox/new/a.md",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-new-inbox-folder-itself",
+      "configured": [],
+      "path": "inbox",
+      "untrusted": false
+    },
+    {
+      "id": "untrusted-chats",
+      "configured": [],
+      "path": "messages/chats/a.md",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-contacts",
+      "configured": [],
+      "path": "messages/contacts/a.md",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-archived-messages",
+      "configured": [],
+      "path": "messages/archive/a.md",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-agents-messages-are-not",
+      "configured": [],
+      "path": "messages/agents/a.md",
+      "untrusted": false
+    },
+    {
+      "id": "untrusted-a-drives-list-takes-no-zone-away",
+      "configured": ["90-archive/**"],
+      "path": "inbox/new/a.md",
+      "untrusted": true
+    },
+    {
       "id": "untrusted-configured-name",
       "configured": ["*.eml"],
       "path": "10-notes/a.eml",

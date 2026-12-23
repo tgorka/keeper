@@ -14,6 +14,15 @@ use crate::GraphRiverNodeVm;
 #[ts(export)]
 pub struct GraphFindHitVm {
     pub node: GraphRiverNodeVm,
+    /// The module it lies in, as a row of `graph.river` says it; in a topic's
+    /// list alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub module: Option<GraphRiverNodeVm>,
+    /// It is a member of the topic listed by its tag alone: the topic does not
+    /// contain it.
+    #[serde(default)]
+    pub tagged: bool,
     /// How many active `okf:links_to` edges from active nodes end on it.
     pub incoming: u32,
     // Lowercase extension of a live file in this replica, when known.

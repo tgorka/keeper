@@ -110,6 +110,25 @@ impl Seed {
         let properties = key.map_or_else(|| json!({}), |key| json!({"order_key": key}));
         self.edge("contains", owner, n, properties);
     }
+
+    /// Tag `tag`, whose text is `text`, on each of `nodes`.
+    pub(crate) fn tag(&mut self, tag: u32, text: &str, nodes: &[u32]) {
+        self.ops.push(upsert(
+            "kg_tags",
+            json!({"graph": DB, "id": id(tag), "text": text, "label": null, "revision": "1",
+                   "created_event_id": "e", "updated_event_id": "e",
+                   "author_actor": "server", "author_client": "server"}),
+        ));
+        for n in nodes {
+            self.next_edge += 1;
+            self.ops.push(upsert(
+                "kg_node_tags",
+                json!({"graph": DB, "id": id(self.next_edge), "node_id": id(*n),
+                       "tag_id": id(tag), "created_event_id": "e",
+                       "author_actor": "server", "author_client": "server"}),
+            ));
+        }
+    }
 }
 
 const ROOT: u32 = 1;
@@ -1226,10 +1245,9 @@ async fn a_root_of_profile_version_2_or_3_gives_the_same_frame() {
         assert_eq!(root.focus, id(ROOT));
         assert!(!root.banks[0].stones.is_empty());
         let mut both = [root, w.frame(json!({"focus": id(NOTES)})).await];
-        for frame in &mut both {
-            // Commits drained together count as one: no part of the frame.
-            frame.revision.clear();
-        }
+        // How often the replica has counted its commits by now is no part of
+        // the frame.
+        both.iter_mut().for_each(|frame| frame.revision.clear());
         frames.push(both);
     }
     assert_eq!(frames[0], frames[1]);

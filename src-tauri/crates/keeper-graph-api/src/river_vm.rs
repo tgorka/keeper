@@ -166,6 +166,10 @@ pub struct GraphRiverNodeVm {
     pub importance: Option<u8>,
     /// A collection's `keeper:module`, when that is a valid module id.
     pub module: Option<String>,
+    /// The tag a collection's `keeper:tag` defines, when it is a topic (D-58).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tag: Option<String>,
     /// Its `okf:extra.date`, as written.
     pub date: Option<String>,
 }
@@ -195,6 +199,11 @@ pub struct GraphStoneViewVm {
 #[ts(export)]
 pub struct GraphRiverRowVm {
     pub node: GraphRiverNodeVm,
+    /// The module it lies in: the nearest collection above it that has a
+    /// `keeper:module`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub module: Option<GraphRiverNodeVm>,
     /// How many active `okf:links_to` edges end on it.
     pub incoming: u32,
     /// It is the frame's selected node.
@@ -209,6 +218,10 @@ pub struct GraphRiverStoneVm {
     pub role: GraphRiverRole,
     /// The bank it is drawn in: the id of the bank's owner (a child stone).
     pub bank: Option<String>,
+    /// It is in that bank by its tag alone: the topic does not contain it, and
+    /// no edge joins the two.
+    #[serde(default)]
+    pub tagged: bool,
     pub view: GraphStoneViewVm,
     /// Its member collections.
     pub collections: u32,

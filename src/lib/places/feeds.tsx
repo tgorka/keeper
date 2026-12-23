@@ -20,9 +20,8 @@ import {
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { lookAtCompanion, useCompanion } from "@/lib/stores/companion";
 import { presentFills, useShellRegistry } from "@/lib/stores/shell-registry";
-import { ActivityPlace } from "./activity";
 import { keptPlaces } from "./kept";
-import { COMPANION_SIGN, laterFeed, PEOPLE_SIGN } from "./later";
+import { ACTIVITY_SIGN, COMPANION_SIGN, laterFeed, PEOPLE_SIGN } from "./later";
 import { MessagesPlace } from "./messages";
 import { useModuleNodes } from "./module-nodes";
 import { NotificationsPlace } from "./notifications";
@@ -54,6 +53,9 @@ export const LateCompanionPlace = laterFeed(
 const LatePeoplePlace = laterFeed(PEOPLE_SIGN, async () => ({
   default: (await import("./people")).PeoplePlace,
 }));
+const LateActivityPlace = laterFeed(ACTIVITY_SIGN, async () => ({
+  default: (await import("./activity")).ActivityPlace,
+}));
 
 /** The places that are no module yet. Each renders nothing and publishes one place. */
 export const PLACE_FEEDS: readonly (readonly [string, ComponentType])[] = [
@@ -63,7 +65,7 @@ export const PLACE_FEEDS: readonly (readonly [string, ComponentType])[] = [
   ["settings", SettingsPlace],
   ["notifications", KeptNotificationsPlace],
   ["sync", SyncPlace],
-  ["activity", ActivityPlace],
+  ["activity", LateActivityPlace],
   ["windows", WindowsPlace],
 ];
 

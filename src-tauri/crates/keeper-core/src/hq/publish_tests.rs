@@ -7,8 +7,12 @@ use std::sync::atomic::AtomicBool;
 
 use keeper_accounts_api::discovery::DomainEntry;
 use keeper_accounts_api::DomainKind::{General, Group, Personal};
+use keeper_settings::left_out::{
+    SearchLeaves as Leaves, SearchLeftOutChange as Change, SearchLeftOutFrom as From,
+};
 use keeper_settings::publish::{SettingsPublicationState as State, SettingsPublicationVm};
 use keeper_settings_api::home::{CARD_KEY, FEATURES_KEY};
+use keeper_settings_api::search::SEARCH_KEY;
 use keeper_testkit::hub::{Hub, HubReplica};
 
 use super::*;
@@ -414,4 +418,93 @@ fn nothing_but_the_windows_save_publishes() {
             "keeper/src/settings_publish_ipc.rs",
         ]
     );
+}
+
+/// E02-REQ-25: every drive of the device is listed, a change goes to the drive it
+/// is made in and nowhere else, and the organisation's list, which nobody
+/// changes here, holds where a drive has none.
+#[tokio::test]
+async fn what_the_search_leaves_out_is_each_drive_s_own() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive"]);
+    let general = "version = 1\n[meaning]\nexclude = [\"files/code\"]\n";
+    let serde_json::Value::Object(row) = serde_json::json!({
+        "key": SEARCH_KEY, "dir": "makidrive", "value": serde_json::json!(general).to_string(),
+        "value_blob": null, "revision": 1, "issuer": "admin", "updated_at_ms": 1,
+        "author_actor": "admin", "author_client": "admin",
+    }) else {
+        unreachable!("an object literal")
+    };
+    server.hubs["makidrive"].put("config_values", row);
+    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+    let hq = device(&world, &server, Some(hers())).await;
+
+    let listed = || {
+        let listed = hq.search_left_out(None, None);
+        let said = listed.iter().map(|vm| {
+            let lines = vm.lines.iter().map(|line| line.line.clone());
+            (vm.domain.clone(), vm.from, lines.collect::<Vec<_>>())
+        });
+        said.collect::<Vec<_>>()
+    };
+    let lines = |lines: &[&str]| lines.iter().map(|line| (*line).to_owned()).collect();
+    assert_eq!(
+        listed(),
+        [
+            (
+                "own".to_owned(),
+                From::General,
+                lines(&["temp", "files/code"])
+            ),
+            (
+                "crew".to_owned(),
+                From::General,
+                lines(&["temp", "files/code"])
+            ),
+            (
+                "makidrive".to_owned(),
+                From::Drive,
+                lines(&["temp", "files/code"])
+            ),
+        ]
+    );
+    let scans = Change::Line {
+        line: "files/scans".to_owned(),
+        leaves: Leaves::Name,
+    };
+    let vm = hq.search_leave_out("own", &scans, None).expect("a drive");
+    assert_eq!((vm.from, vm.said), (From::Drive, None));
+    assert_eq!(
+        listed(),
+        [
+            (
+                "own".to_owned(),
+                From::Drive,
+                lines(&["temp", "files/scans", "files/code"])
+            ),
+            (
+                "crew".to_owned(),
+                From::General,
+                lines(&["temp", "files/code"])
+            ),
+            (
+                "makidrive".to_owned(),
+                From::Drive,
+                lines(&["temp", "files/code"])
+            ),
+        ]
+    );
+    let fixed = hq.search_leave_out("makidrive", &scans, None);
+    assert!(fixed
+        .expect("a drive")
+        .said
+        .is_some_and(|said| said.contains("Only the operator")));
+    assert_eq!(hq.search_leave_out("elsewhere", &scans, None), None);
+    assert_eq!(
+        server.documents(),
+        [("crew", 0), ("makidrive", 1), ("own", 1)]
+    );
+    let general = hq.general_replica().expect("the organisation's");
+    let own = &lock(&server.open)["makidrive"];
+    assert_eq!(general.state().rows, own.state().rows);
 }

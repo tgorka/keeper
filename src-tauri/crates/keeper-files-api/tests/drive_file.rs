@@ -1,4 +1,6 @@
-use keeper_files_api::drive_file::{read, DriveFileRefusal, DriveRules, DEFAULT_UNTRUSTED};
+use keeper_files_api::drive_file::{
+    is_untrusted, read, untrusted_globs, DriveFileRefusal, DriveRules, DEFAULT_UNTRUSTED,
+};
 
 const BASE: &str = r#"version = 1
 id = "tgdrive"
@@ -45,7 +47,15 @@ fn the_untrusted_globs_union_restores_an_omitted_default() {
     .expect("reads");
     assert_eq!(
         rules.untrusted_globs(),
-        ["00-inbox/**", "recordings/**", "70-comms/**"]
+        [
+            "00-inbox/**",
+            "recordings/**",
+            "70-comms/**",
+            "inbox/**",
+            "messages/chats/**",
+            "messages/contacts/**",
+            "messages/archive/**",
+        ]
     );
 }
 
@@ -59,8 +69,41 @@ fn the_untrusted_globs_union_keeps_an_added_glob() {
             "00-inbox/**",
             "70-comms/**",
             "recordings/**",
+            "inbox/**",
+            "messages/chats/**",
+            "messages/contacts/**",
+            "messages/archive/**",
         ]
     );
+}
+
+/// E04-REQ-16: the seven zones every drive has, whatever its own list says;
+/// what agents write among the messages is none of them.
+#[test]
+fn a_file_in_each_of_the_seven_zones_is_untrusted() {
+    assert_eq!(DEFAULT_UNTRUSTED.len(), 7);
+    for own in [vec![], vec!["90-archive/mail/**".to_owned()]] {
+        let globs = untrusted_globs(&own);
+        for path in [
+            "00-inbox/x.md",
+            "70-comms/x.md",
+            "recordings/x.md",
+            "inbox/new/x.md",
+            "messages/chats/x.md",
+            "messages/contacts/x.md",
+            "messages/archive/2026/x.md",
+        ] {
+            assert!(is_untrusted(&globs, path), "{path}");
+        }
+        for path in [
+            "messages/agents/x.md",
+            "messages/x.md",
+            "inbox",
+            "wiki/x.md",
+        ] {
+            assert!(!is_untrusted(&globs, path), "{path}");
+        }
+    }
 }
 
 #[test]

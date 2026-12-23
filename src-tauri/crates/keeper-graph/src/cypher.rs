@@ -880,6 +880,7 @@ impl Drawn {
                     priority_number: None,
                     importance: None,
                     module: None,
+                    tag: None,
                     date: None,
                 },
                 incoming: river::len(nodes.len()),

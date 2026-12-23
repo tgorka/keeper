@@ -377,6 +377,15 @@
           }
         },
         {
+          "id": "search",
+          "module": "app",
+          "component": "search",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
           "id": "model-providers",
           "module": "app",
           "component": "model-providers",
@@ -595,6 +604,15 @@
           "id": "recordings.view",
           "module": "app",
           "component": "recordings.view",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "calendar.view",
+          "module": "app",
+          "component": "calendar.view",
           "condition": {
             "capability": null,
             "tier": null

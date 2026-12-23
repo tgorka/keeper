@@ -90,6 +90,8 @@ mod hq_file_protocol;
 mod hq_ipc;
 mod ipc;
 mod jobs_ipc;
+// What a drive leaves out of the search (D-60): every target.
+mod left_out_ipc;
 mod lifecycle;
 #[cfg(target_os = "macos")]
 mod macos_open_probe;
@@ -1352,9 +1354,13 @@ pub fn run_with(mode: Mode) {
                 // A settings file saved in either editor, published to its domain.
                 settings_publish_ipc::settings_publish,
                 settings_publish_ipc::settings_publication,
+                // What a drive leaves out of the search (D-60), seen and changed.
+                left_out_ipc::search_left_out,
+                left_out_ipc::search_leave_out,
                 // A fenced drive's read-only root (118.4).
                 files_readonly_ipc::files_readonly_roots,
                 files_readonly_ipc::files_readonly_list,
+                files_readonly_ipc::recordings_in_drives,
                 files_readonly_ipc::files_readonly_get,
                 // The river's leaf viewer (journey E02 S4, 0.14.2 E04): a cached file's
                 // text or binary bytes, for keeper's app window and a journey window only.

@@ -5,7 +5,8 @@
 //! network namespace with no route at all (`unshare -rn`). The frame is the
 //! replica's: the path from the domain's root, four rows of 32 entries. Its
 //! search too (journey story 1.2): `graph … find --text harbor` prints the
-//! harbour entries grouped by collection with their paths.
+//! harbour entries grouped by collection with their paths. And a topic
+//! (graph-modules 8.1): what carries its tag is its row, and a tag finds it.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
@@ -283,6 +284,79 @@ fn find_prints_the_harbour_entries_with_no_server() {
     let (answer, code) = run(&state, &["find", "--text", "harbor"], None);
     assert_eq!(code, Some(0), "{answer}");
     assert_found(&answer);
+    let _ = std::fs::remove_dir_all(state.parent().expect("dir"));
+}
+
+/// graph-modules 8.1: the topic `product` lists the page tagged
+/// `product/benchmarks/vision` once, though it contains it too, and
+/// `graph find --tag product` finds it, from the process.
+#[test]
+fn a_topic_lists_the_page_that_carries_its_tag() {
+    const PRODUCT: u32 = 400;
+    const VISION: u32 = 401;
+    let state = seeded_state("topic");
+    let replica = SyncularReplica::open(ReplicaSpec {
+        database: DB.to_owned(),
+        path: state.join(format!("{DB}.sqlite")),
+        client_id: Some("dev1".to_owned()),
+        link: None,
+        units: Vec::new(),
+        watch_presence: None,
+    })
+    .expect("opens");
+    let by = json!({"graph": DB, "created_event_id": "e", "author_actor": "server",
+                    "author_client": "server"});
+    let with = |own: Value| {
+        let (Value::Object(mut row), Value::Object(own)) = (by.clone(), own) else {
+            panic!("objects");
+        };
+        row.extend(own);
+        Value::Object(row)
+    };
+    replica
+        .mutate(vec![
+            node(
+                PRODUCT,
+                "Collection",
+                "Product",
+                json!({"keeper:tag": "product"}),
+            ),
+            node(VISION, "Resource", "Vision", json!({})),
+            contains(410, ROOT, PRODUCT),
+            contains(411, NOTES, VISION),
+            contains(412, PRODUCT, VISION),
+            upsert(
+                "kg_tags",
+                with(
+                    json!({"id": id(420), "text": "product/benchmarks/vision", "label": null,
+                            "revision": "1", "updated_event_id": "e"}),
+                ),
+            ),
+            upsert(
+                "kg_node_tags",
+                with(json!({"id": id(421), "node_id": id(VISION), "tag_id": id(420)})),
+            ),
+        ])
+        .expect("a topic");
+    replica.close();
+    assert!(replica.join(), "the seeding replica let go of its file");
+
+    let (frame, code) = river(&state, &id(PRODUCT), None);
+    assert_eq!(code, Some(0), "{frame}");
+    let topic = &frame["stones"][0];
+    assert_eq!(topic["node"]["title"], "Product", "{frame}");
+    let rows: Vec<&str> = topic["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .filter_map(|row| row["node"]["title"].as_str())
+        .collect();
+    assert_eq!(rows, ["Vision"], "{frame}");
+    assert_eq!(topic["entries"], 1, "{frame}");
+    let (found, code) = run(&state, &["find", "--tag", "product"], None);
+    assert_eq!(code, Some(0), "{found}");
+    assert_eq!(found["count"], 1, "{found}");
+    assert_eq!(found["groups"][0]["hits"][0]["node"]["title"], "Vision");
     let _ = std::fs::remove_dir_all(state.parent().expect("dir"));
 }
 

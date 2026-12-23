@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use keeper_core::hq::{DomainLink, Hq};
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_files::readonly::{CachedFile, ReadOnlyListingVm, ReadOnlyRootVm, Writes};
+use keeper_files::recordings::{self, RecordingsInDriveVm};
 use keeper_files::{Files, FilesError, Layout, Target};
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_replica::transfer::{HttpGrants, StoreTransfer, TransferConfig};
@@ -92,6 +93,14 @@ impl keeper_core::hq::approvals::card::DriveFiles for CardFiles {
 /// (`Files::cached_file` refuses without a transfer to ask the server).
 pub(crate) fn open_cached(hq: &Hq, domain: &str) -> Result<Files, String> {
     build(hq, domain, false).map(|(_, files)| files)
+}
+
+/// `domain` as this device holds it, linked or not: no transfer, no
+/// subscription (keeperd's `ports::open_files_here`).
+fn open_held(hq: &Hq, domain: &str) -> Option<Files> {
+    let source = hq.sources().into_iter().find(|s| s.database == domain)?;
+    let (server, state_dir) = hq.files_state(domain)?;
+    Files::new(&server, source, None, &Layout::under(&state_dir)).ok()
 }
 
 /// `domain` as `keeper-hq-file://` reads it (119.6): the replica as it is
@@ -227,6 +236,33 @@ pub async fn files_readonly_list(
     .await
     .map_err(|error| refusal(error.to_string()))?
     .map_err(refusal)
+}
+
+/// The recordings of every drive this device holds, from the drives' rows
+/// alone (graph-modules E03 S2): one made elsewhere is there before its files
+/// are. Each domain is read by itself; one that cannot be is answered as unread,
+/// so the window names it and lists the others.
+#[tauri::command]
+pub async fn recordings_in_drives() -> Result<Relayed<Vec<RecordingsInDriveVm>>, IpcError> {
+    relayed!("recordings_in_drives", serde_json::json!({}));
+    let hq = hq()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        // A domain without `files_writes` has no manifest, so no drive to name.
+        let domains: Vec<String> = hq
+            .domains()
+            .borrow()
+            .domains
+            .iter()
+            .filter(|entry| entry.files_writes.is_some())
+            .map(|entry| entry.name.clone())
+            .collect();
+        Relayed::Here(recordings::in_domains(&domains, |domain| {
+            // Before the server was reached the rows are on this disk all the same.
+            open(&hq, domain, false).or_else(|error| open_held(&hq, domain).ok_or(error))
+        }))
+    })
+    .await
+    .map_err(|error| refusal(error.to_string()))
 }
 
 /// Metadata returned by [`files_readonly_get`] once the file's bytes are in

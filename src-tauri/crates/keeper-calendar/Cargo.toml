@@ -1,0 +1,25 @@
+[package]
+name = "keeper-calendar"
+description = "The calendar module (D-62): puts the events of a drive's agenda files on this device's days"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+# An implementation (role `implementation`): the calendar contract and keeper's
+# runtime contract only (`bun run check:module-edges`). The files, the graph and
+# the connections are other modules': the composition root
+# (`keeper-daemon/src/calendar.rs`) lends it what it reads of them.
+[dependencies]
+keeper-calendar-api = { path = "../keeper-calendar-api" }
+keeper-runtime-api = { path = "../keeper-runtime-api" }
+chrono = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

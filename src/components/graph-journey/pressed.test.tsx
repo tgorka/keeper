@@ -4,9 +4,20 @@
  * a part that does not come.
  */
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
-import { crumbs, enter, flags, goTo, opened, rig, river, settle } from "@/test/river-map-rig";
+import {
+  answer,
+  crumbs,
+  enter,
+  flags,
+  goTo,
+  opened,
+  rig,
+  river,
+  settle,
+} from "@/test/river-map-rig";
+import { docFixture } from "../../../dev/river-places-fixture";
 import {
   ACTION_DIALOG,
   came,
@@ -14,8 +25,14 @@ import {
   type PressedPart,
   pressedPart,
   RELATION_NOTE,
+  RIVER_MENU,
+  SEARCH_ANSWER,
+  TOPIC_LIST,
   WATER_INSPECTOR,
 } from "./pressed";
+
+// What they press in it is what these tests are about: it is here, but where it is late on purpose.
+beforeAll(() => RIVER_MENU.load());
 
 afterEach(() => {
   resetCoreClientForTest();
@@ -103,9 +120,16 @@ describe("a part", () => {
 });
 
 it("loads no part as the river opens, nor as it is walked", async () => {
-  const loads = [WATER_INSPECTOR, ACTION_DIALOG, RELATION_NOTE, FEATURE_STONE].map((part) =>
-    vi.spyOn(part, "load"),
-  );
+  const parts = [
+    WATER_INSPECTOR,
+    ACTION_DIALOG,
+    RELATION_NOTE,
+    FEATURE_STONE,
+    RIVER_MENU,
+    SEARCH_ANSWER,
+    TOPIC_LIST,
+  ];
+  const loads = parts.map((part) => vi.spyOn(part, "load"));
   rig();
   await opened();
   await enter("Notes");
@@ -367,5 +391,128 @@ describe("a feature's stone that comes late", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     await late.come();
     expect(await screen.findByRole("heading", { name: "Messages" })).toBeInTheDocument();
+  });
+});
+
+describe("a menu that comes late", () => {
+  const menu = () => screen.queryByRole("menu");
+  const options = () => screen.getByRole("button", { name: "Options" });
+
+  it("has the focus on its first entry, and gives it back on Escape", async () => {
+    rig();
+    await opened();
+    const late = slow(RIVER_MENU);
+    options().focus();
+    fireEvent.click(options());
+    await settle();
+    expect(menu()).toBeNull();
+    expect(options()).toHaveFocus();
+    await late.come();
+    expect(menu()?.querySelector("button")).toHaveFocus();
+    pressEscape();
+    expect(menu()).toBeNull();
+    expect(options()).toHaveFocus();
+  });
+
+  it("does not come once it was taken back, and says when it could not", async () => {
+    rig();
+    await opened();
+    const late = slow(RIVER_MENU);
+    fireEvent.contextMenu(river().querySelector("[data-row]") as Element, { clientX: 5 });
+    pressEscape();
+    await late.come();
+    expect(menu()).toBeNull();
+    vi.restoreAllMocks();
+    const lost = slow(RIVER_MENU);
+    fireEvent.click(options());
+    await lost.fail();
+    expect(menu()).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent("keeper could not open the menu.");
+    fireEvent.click(options());
+    await lost.come();
+    expect(menu()).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("the stone of an answer that comes late", () => {
+  const bar = () => screen.getByRole("searchbox", { name: /Search/ }) as HTMLInputElement;
+  const waits = () => document.querySelector(".journey-search-waiting");
+  const ask = (text: string) => {
+    fireEvent.click(bar());
+    act(() => bar().focus());
+    fireEvent.change(bar(), { target: { value: text } });
+    fireEvent.keyDown(bar(), { key: "Enter" });
+  };
+  const first = () => answer()?.querySelector<HTMLElement>('[data-index="0"] [data-row-of]');
+
+  it("leaves the map as it was and the bar searching, then is there with its first result", async () => {
+    rig();
+    await opened();
+    const late = slow(SEARCH_ANSWER);
+    ask("harbor");
+    await settle(300);
+    // The drives have answered: nothing says so before it can be shown.
+    expect(late.loads).toHaveBeenCalledOnce();
+    expect(waits()).toBeInTheDocument();
+    expect(answer()).toBeNull();
+    expect(screen.getByRole("list", { name: "All drives entries" })).toBeInTheDocument();
+    expect(bar()).toHaveFocus();
+    await late.come();
+    expect(waits()).toBeNull();
+    expect(answer()).toBeInTheDocument();
+    // The cursor is where they write; down from there is the first result.
+    expect(bar()).toHaveFocus();
+    fireEvent.keyDown(bar(), { key: "ArrowDown" });
+    await waitFor(() => expect(first()).toHaveFocus());
+  });
+
+  it("leaves the focus on the flag that asked", async () => {
+    rig();
+    const pins = [{ kind: "search" as const, id: "harbor" }, null, null, null, null];
+    await opened({ doc: { ...docFixture(0), pins } });
+    const late = slow(SEARCH_ANSWER);
+    const kept = within(flags()).getByRole("button", { name: /^Go to harbor/ });
+    act(() => kept.focus());
+    fireEvent.click(kept);
+    await settle(300);
+    expect(answer()).toBeNull();
+    await late.come();
+    expect(answer()).toBeInTheDocument();
+    expect(kept).toHaveFocus();
+  });
+
+  it("does not come to who ended the search before", async () => {
+    rig();
+    await opened();
+    const late = slow(SEARCH_ANSWER);
+    ask("harbor");
+    await settle(300);
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    await late.come();
+    expect(answer()).toBeNull();
+    expect(bar().value).toBe("");
+  });
+
+  it("says that it did not come, keeps the words, and comes when they are asked again", async () => {
+    rig();
+    await opened();
+    const late = slow(SEARCH_ANSWER);
+    ask("harbor");
+    await settle(300);
+    await late.fail();
+    await settle();
+    expect(screen.getByRole("alert")).toHaveTextContent("keeper could not open the answer.");
+    expect(waits()).toBeNull();
+    expect(bar().value).toBe("harbor");
+    expect(late.loads).toHaveBeenCalledOnce();
+    // The map is as it was, and may be walked.
+    expect(river()).toBeInTheDocument();
+    fireEvent.keyDown(bar(), { key: "Enter" });
+    await settle(300);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(late.loads).toHaveBeenCalledTimes(2);
+    await late.come();
+    expect(answer()).toBeInTheDocument();
   });
 });

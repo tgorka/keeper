@@ -247,8 +247,8 @@ mod tests {
     /// The a2ui module's too (A2UI/AD-1): no composition lists it before E02.
     /// And the `wire` module's (KD/AD-18) and the `window` module's (story
     /// E05 S2): only `keeperd` composes them. And the `companion` module's
-    /// (CO/AD-3) and the `messages` module's (D-53): only `keeperd` and the
-    /// desktop app compose them.
+    /// (CO/AD-3), the `messages` module's (D-53) and the `calendar` module's
+    /// (D-62): only `keeperd` and the desktop app compose them.
     fn snapshot(runtime: &Runtime) -> String {
         let root = repo_root();
         let digest = |path: &str| {
@@ -268,6 +268,7 @@ mod tests {
         specs.extend(keeper_daemon_api::window::WINDOW_OPERATIONS);
         specs.extend(keeper_companion_api::OPERATIONS);
         specs.extend(keeper_messages_api::OPERATIONS);
+        specs.extend(keeper_calendar_api::OPERATIONS);
         specs.sort_by_key(|spec| spec.id);
         let operations: Vec<Value> = specs
             .into_iter()

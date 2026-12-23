@@ -12,19 +12,14 @@
  *   behind what is shown, and only once what is being read has landed.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type {
-  DomainVm,
-  GraphCypherCellVm,
-  GraphPlacedNodeVm,
-  GraphSearchIndexVm,
-} from "@/lib/core/gen/operations";
+import type { DomainVm, GraphCypherCellVm, GraphSearchIndexVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import {
   type AskedWhere,
   type Atlas,
+  byQuery,
   type CypherApart,
   type CypherMistake,
-  type CypherPart,
   driveKey,
   type SearchHit,
 } from "./atlas";
@@ -47,10 +42,6 @@ export const ASK_PAUSE_MS = 200;
 export const MAX_ASKED = 512;
 /** Hits a page holds: `graphFindPage`. */
 const SEARCH_PAGE = 100;
-/** Rows a query answers with, of each drive. */
-export const CYPHER_ROWS = 200;
-/** The same while it is narrowed to a collection: its rows are picked from these. */
-export const CYPHER_ROWS_UNDER = 1000;
 /** `graph.search` has its own order alone: another is made of at most so many of the best. */
 export const SORTED_MOST = 500;
 /** How soon ticks are followed: a burst of them is one more reading. */
@@ -65,8 +56,6 @@ const TICK_LEAST_MS = 1_000;
 const AGAIN_MS = { words: 2_500, soon: 3_000, meaning: 30_000, away: 30_000 };
 /** Names offered where a query names a thing. */
 const MOST_TITLES = 10;
-
-const logTable = logFailure("journey.answerTable");
 
 export type SearchOrder = "best" | "newest" | "name";
 
@@ -177,6 +166,8 @@ export interface SearchState extends Search {
   dropped: string | null;
   /** Put that back. */
   putBack(): void;
+  /** Ask nothing any more, and leave in the bar what is written there. */
+  stop(): void;
   /** Ask what is in the bar now, with `part` of it changed. */
   run(part?: Partial<SearchQuestion>): void;
   /** The text was read as a query by itself, and the person may say it is not one. */
@@ -217,13 +208,13 @@ export const everywhere = ({ text, how, sentence }: SearchQuestion): SearchQuest
   sentence,
 });
 
-interface Asked {
+export interface Asked {
   question: SearchQuestion;
   hidden: readonly string[];
   after?: string | null;
 }
 
-interface AnswerPage extends Page<SearchHit> {
+export interface AnswerPage extends Page<SearchHit> {
   drives: readonly string[];
   away: readonly string[];
   nowhere: boolean;
@@ -242,91 +233,9 @@ interface AnswerPage extends Page<SearchHit> {
   notes?: readonly string[];
 }
 
-/** A tag is a node to a query, and stands nowhere on the map: it is a word there, never a row. */
-const isPlace = ({ node }: GraphPlacedNodeVm): boolean => node.kind !== "Tag";
-
-/** Whether the rows are one column of what stands on the map, and nothing where there is none. */
-function isList(parts: readonly CypherPart[]): boolean {
-  const rows = parts.flatMap((part) => part.rows);
-  const isOne = ([cell]: readonly GraphCypherCellVm[]) =>
-    cell.kind === "node" && cell.nodes.every(isPlace);
-  return (
-    rows.some((row) => row.length === 1 && isOne(row)) &&
-    rows.every((row) => row.length === 1 && (row[0].kind === "null" || isOne(row)))
-  );
-}
-
-/** What draws a table. Nobody waits for it but who asks a query. */
-export const loadAnswerTable = () => import("./answer-table");
-
-/**
- * A query's answer: a list when it is one column of nodes, else a table. Narrowed to a collection,
- * it is the rows that hold something under it: a query says for itself where it looks.
- */
-async function askCypher(atlas: Atlas, { question, hidden }: Asked): Promise<AnswerPage> {
-  // Read beside the query, so a table is drawn as soon as there is one.
-  void loadAnswerTable().catch(logTable);
-  const { parts, apart, isUnder, problem, notes, failed, away, underGone } = await atlas.cypherAll({
-    query: question.text,
-    drives: question.drives,
-    hidden,
-    under: question.under,
-    limit: CYPHER_ROWS,
-    limitUnder: CYPHER_ROWS_UNDER,
-  });
-  const all = question.under === null || underGone;
-  const kept = parts
-    .map((part) => ({
-      ...part,
-      rows: part.rows.filter(
-        (row) => all || row.some(({ nodes }) => nodes.some((node) => isUnder(part.drive, node))),
-      ),
-    }))
-    .filter(({ rows }) => rows.length > 0);
-  const list = isList(kept);
-  const cut = parts.filter(({ truncated }) => truncated);
-  const table = kept.map(
-    ({ drive, columns, rows, elapsedMs }): AnswerPart => ({
-      drive,
-      columns,
-      elapsedMs,
-      rows: rows.map((row) =>
-        row.map((cell) => ({
-          ...cell,
-          hits: cell.nodes.map((node) => (isPlace(node) ? atlas.hitOf(drive, node) : null)),
-        })),
-      ),
-    }),
-  );
-  const rows = table.flatMap(({ rows }) => rows);
-  const found = ({ hits }: AnswerCell) => hits.filter((hit) => hit !== null);
-  const hits = rows.flatMap((row) => row.flatMap(found));
-  const first = rows.flatMap((row) => row.map(found).find((one) => one.length > 0) ?? []);
-  return {
-    hits,
-    about: list ? null : [...new Map(first.map((hit) => [hit.id, hit])).values()],
-    count: hits.length,
-    next: null,
-    failed,
-    drives: kept.map(({ drive }) => drive.domain),
-    away,
-    nowhere: parts.length === 0 && problem === null,
-    index: null,
-    underGone,
-    rows: rows.length,
-    table: list ? null : table,
-    cut:
-      cut.length === 0
-        ? null
-        : {
-            rows: cut.map(({ drive, rows }) => ({ domain: drive.domain, rows: rows.length })),
-            all: cut.length === parts.length,
-          },
-    apart,
-    problem,
-    notes,
-  };
-}
+/** A query's answer: what asks it comes with the first one (`atlas-cypher.ts`). */
+const askCypher = async (atlas: Atlas, asked: Asked): Promise<AnswerPage> =>
+  (await byQuery()).askCypher(atlas, asked);
 
 async function askWords(atlas: Atlas, { question, hidden, after }: Asked): Promise<AnswerPage> {
   const found = await atlas.searchAll({
@@ -391,12 +300,16 @@ const PAGES = {
   failure: "keeper could not search here.",
 };
 
-/** `here` says which drives' graphs were read for the map: another says one came, or went. */
+/**
+ * `here` says which drives' graphs were read for the map: another says one came, or went. Without
+ * `stone`, what an answer stands on is not loaded yet: the answer is still on its way.
+ */
 export function useSearch(
   atlas: Atlas | null,
   hidden: readonly string[],
   tick: RiverTick,
   here = "",
+  stone = true,
 ): SearchState {
   const [question, setShown] = useState<SearchQuestion>(NO_QUESTION);
   const [asked, setAsked] = useState<SearchQuestion | null>(null);
@@ -444,7 +357,8 @@ export function useSearch(
   /** The collection a question named that is gone, by the question asked in its place. */
   const [lost, setLost] = useState<{ asked: SearchQuestion; under: SearchQuestion["under"] }>();
   const landed = useMemo<SearchAnswer | null>(() => {
-    if (asked === null || (results.status !== "ready" && results.status !== "failed")) return null;
+    if (!stone || asked === null) return null;
+    if (results.status !== "ready" && results.status !== "failed") return null;
     const { first } = results;
     const hits = ordered(results.hits, order);
     return {
@@ -470,7 +384,7 @@ export function useSearch(
       more: results.next !== null && (order === "best" || results.hits.length < SORTED_MOST),
       rest: results.next !== null,
     };
-  }, [asked, lost, results, order]);
+  }, [stone, asked, lost, results, order]);
   // What stood before stays until this lands.
   const [stood, setStood] = useState<SearchAnswer | null>(null);
   useEffect(() => {
@@ -768,6 +682,7 @@ export function useSearch(
       displace(dropped.query.text);
       setQuestion({ ...dropped.query, how: "cypher", drives, under });
     }, [displace, dropped, setQuestion]),
+    stop: useCallback(() => put(NO_QUESTION), [put]),
     run: useCallback(
       (part: Partial<SearchQuestion> = {}) => {
         const next = placed({ ...latest.current.question, ...part });
@@ -808,20 +723,9 @@ export interface Question {
   query: string;
 }
 
-/** The four the bar offers first (EXPERIENCE.md › States of the bar), of those the drives have. */
-const FIRST_ASKED = ["linked-from", "fullest-folders", "tagged", "connected"];
-const MOST_ASKED = 4;
-
 /** The panel's questions that these names can ask. They load with the panel, not with the map. */
-async function questionsOf(vocabulary: CypherVocabulary): Promise<Question[]> {
-  const { offeredTemplates, sentenceParts, writeTemplate } = await import("./cypher/templates");
-  const offered = offeredTemplates(vocabulary);
-  const first = FIRST_ASKED.flatMap((id) => offered.find((one) => one.id === id) ?? []);
-  return [...new Set([...first, ...offered])].slice(0, MOST_ASKED).flatMap((template) => {
-    const query = writeTemplate(template, vocabulary);
-    return query === null ? [] : [{ id: template.id, parts: sentenceParts(template), query }];
-  });
-}
+const offeredQuestions = async (vocabulary: CypherVocabulary) =>
+  (await byQuery()).questionsOf(vocabulary);
 
 const NO_WORDS: CypherVocabulary = {
   kinds: [],
@@ -851,7 +755,7 @@ export function useCypherHelp(
   useEffect(() => {
     if (vocabulary === null) return;
     let live = true;
-    questionsOf(vocabulary).then(
+    offeredQuestions(vocabulary).then(
       (all) => {
         if (live) setQuestions(all);
       },

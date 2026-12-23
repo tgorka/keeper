@@ -10,7 +10,8 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 
 | Place | Lives on | On its flag | On its stone |
 | --- | --- | --- | --- |
-| Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose the drive, start, pause, finish; what was recorded |
+| Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose the drive, start, pause, finish; the recordings of every drive, also those whose files are only on the server |
+| Calendar | the drives' module `calendar` | how many events are today | the days of every drive's calendars: a day, a week or a month, and the way from them; an event opens its page. Only where a drive has the module ([calendar.md](calendar.md)) |
 | Messages | a stone of its own | unread, or who needs an answer | chats and agent conversations; each opens where it is read |
 | Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
@@ -27,6 +28,19 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   nothing in a folder has a priority, a drive's things stand in that drive's own order, until you choose a sort.
 - **One module is one stone.** Folders that say they are the same module (`keeper:module`) stand as one, whatever each
   drive calls them; so do folders of one name. The stone has the first drive's title and the lowest number.
+- **A topic lists what carries its tag.** A folder with `keeper:tag` stands for that tag: beside what it contains, its
+  stone lists every folder and file of its drive tagged so, or with a tag below it, once each. `product` lists what is
+  tagged `product/benchmarks`, never what is tagged `products`, nor the folder the topic lies in. Nothing moves: a page
+  stays in its folder, and its path leads there. The tag has one level or two (`product`, `product/benchmarks`); a
+  folder whose `keeper:tag` is anything else is an ordinary one.
+- **One topic is one stone, and its list stands by module.** The topics of one tag at one place in several drives are one
+  stone, whatever each drive calls them, and each row is marked with its drive. The opened stone lists what the topic
+  holds under the names of the modules it lies in (the nearest folder above it with `keeper:module`), in the order of
+  their numbers; what lies in no module stands last, under `Elsewhere`. Sort says the order inside each group, and a
+  filter of the stone itself is grouped the same way. No line joins a topic to a folder that only carries its tag: that
+  folder is entered where it lies.
+- **Leave out of the search…** in a stone's menu says how its folder is searched: in full, by its words or by its name.
+  It deletes nothing; what it means is in [search.md](search.md#what-is-left-out).
 - **Pin** what stands in the river with the control at its head or `P`, a file from its menu. Five flags fit. A slot keeps
   its place when another empties; right click a flag to move it or take it down.
 - **Back and Forward** are the arrows before the path, `Alt ←` and `Alt →`, `[` and `]`, or the mouse's own buttons. They
@@ -71,7 +85,7 @@ registry, called after the module:
 | `node/settings/v1` | `<module>.settings` | its settings |
 | `node/open/v1` | `<module>.open` | how it opens a node; the only one that draws |
 
-Views are mounted today, Recordings is the first; the other three are declared, and nothing asks for their fills yet. All
+Views are mounted today, of Recordings and the Calendar; the other three are declared, and nothing asks for their fills yet. All
 four hand a fill the same `NodeSlotProps`: the `module`, the `space` it stands in, the nodes that hold its `settings`, and
 in `at` its node in each drive that has one. To add a module:
 

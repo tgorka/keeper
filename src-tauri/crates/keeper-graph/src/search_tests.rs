@@ -386,6 +386,47 @@ async fn a_filter_of_nodes_leaves_the_files_out() {
     assert_eq!(refused.code, ErrorCode::InvalidArgument);
 }
 
+/// graph-modules 8.1: a tag lets through what lies below it, and a topic what
+/// carries its tag, of what an index ranked too.
+#[tokio::test]
+async fn a_tag_and_a_topic_let_through_what_lies_below_them() {
+    const TOPIC: u32 = 950;
+    let w = World::new();
+    w.replica
+        .mutate(vec![
+            node(TOPIC, "Collection", "Sea", json!({"keeper:tag": "sea"})),
+            edge(951, "contains", ROOT, TOPIC, json!({})),
+            upsert(
+                "kg_tags",
+                json!({"graph": DB, "id": id(902), "text": "sea/pilots", "label": null,
+                       "revision": "1", "created_event_id": "e", "updated_event_id": "e",
+                       "author_actor": "server", "author_client": "server"}),
+            ),
+            upsert(
+                "kg_node_tags",
+                json!({"graph": DB, "id": id(903), "node_id": id(PILOT), "tag_id": id(902),
+                       "created_event_id": "e", "author_actor": "server",
+                       "author_client": "server"}),
+            ),
+        ])
+        .expect("a topic");
+    w.rank(vec![
+        hit(Some(TIDES), Some(TIDES_FILE), 640, "Tide table"),
+        hit(Some(PILOT), None, 500, "Pilot station"),
+        hit(Some(NOTES), None, 400, "Notes"),
+    ]);
+    let both = vec!["Tide table", "Pilot station"];
+    for (filter, found) in [
+        (json!({"tags": ["sea"]}), both.clone()),
+        (json!({"tags": ["sea/pilots"]}), vec!["Pilot station"]),
+        (json!({"collection": id(TOPIC)}), both),
+    ] {
+        let mut input = filter.clone();
+        input["text"] = json!("water");
+        assert_eq!(shown(&w.search(input).await), found, "{filter}");
+    }
+}
+
 /// E05-REQ-07, JS/AD-1: whatever the index still holds, the rows decide.
 #[tokio::test]
 async fn the_rows_decide_what_an_index_that_lags_may_show() {
@@ -751,6 +792,7 @@ async fn a_collection_s_notes_are_found_by_meaning_whatever_is_nearer_elsewhere(
             actor: "ana".to_owned(),
             client: "dev1".to_owned(),
         },
+        default: None,
         file: dir.path().join("graph.search"),
         texts: Arc::new(NoTexts),
         embedder: Some(Arc::new(Told)),

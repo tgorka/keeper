@@ -1,5 +1,6 @@
 //! One file that costs too much costs the others nothing (E05-REQ-08).
 
+use keeper_settings_api::search::SearchDoc;
 use rusqlite::Connection;
 
 use super::*;
@@ -24,7 +25,7 @@ fn read_all(indexes: &Indexes, db: &mut Connection) -> usize {
         files: true,
         graph: true,
     };
-    write::pass(drive, db, both, GO_ON).expect("a pass");
+    write::pass(drive, db, both, &SearchDoc::default(), None, GO_ON).expect("a pass");
     let mut asked = 0;
     loop {
         let took = write::texts(drive, db, GO_ON).expect("texts");

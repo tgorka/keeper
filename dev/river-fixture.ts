@@ -62,6 +62,10 @@ export const TEAM_DOMAIN = { domain: "neuradrive", server: "https://hq.example" 
 export const HOME_DOMAIN = { domain: "makidrive", server: "https://hq.example" };
 /** Every drive of the fixture, as `app.domains` lists them. */
 export const RIVER_DRIVES = [RIVER_DOMAIN, TEAM_DOMAIN, HOME_DOMAIN];
+/** Two drives of modules with topics in their wikis ({@link topicRiver}). */
+export const ALPHA_DOMAIN = { domain: "alpha", server: "https://hq.example" };
+export const BETA_DOMAIN = { domain: "beta", server: "https://hq.example" };
+export const TOPIC_DRIVES = [ALPHA_DOMAIN, BETA_DOMAIN];
 
 /** The relation a document's link is (`okf-profile.json`). */
 export const LINKS_TO = "okf:links_to";
@@ -80,6 +84,8 @@ interface FixtureNode {
   priority?: number;
   /** `keeper:module`. */
   module?: string;
+  /** `keeper:tag`: the collection is a topic. */
+  topic?: string;
   date?: string;
   view?: FixtureView;
   members: string[];
@@ -137,7 +143,11 @@ function file(
 }
 
 /** Grow the fixture for one test; the next {@link resetRiverFixture} forgets it. */
-export const growRiver = { folder: add, file };
+export const growRiver = {
+  folder: add,
+  file,
+  link: (from: string, to: string) => LINKS.push({ id: `l-${from}-${to}`, from, to }),
+};
 
 const HIGH = 20;
 const LOW = 80;
@@ -183,6 +193,8 @@ const ROOTS: Record<string, string> = {
   [RIVER_DOMAIN.domain]: RIVER_IDS.root,
   [TEAM_DOMAIN.domain]: TEAM_IDS.root,
   [HOME_DOMAIN.domain]: HOME_IDS.root,
+  [ALPHA_DOMAIN.domain]: "a-root",
+  [BETA_DOMAIN.domain]: "b-root",
 };
 const rootOf = (target: { domain: string }) => ROOTS[target.domain] ?? RIVER_IDS.root;
 
@@ -412,6 +424,54 @@ export function shapeRiver(numbered = true): void {
   if (!numbered) for (const node of NODES.values()) node.priority = undefined;
 }
 
+/**
+ * Two drives with the topic `events` and its subtopic `events/hackathons` in their wikis
+ * (`?river=topics`), under other titles in each. What carries the tags lies in the modules, and one
+ * page in a folder of none; `Posters` is a folder a topic only tags.
+ */
+export function topicRiver(): void {
+  resetRiverFixture();
+  NODES = new Map();
+  PARENT = new Map();
+  LINKS = [];
+  const module = (id: string, title: string, parent: string, name: string, priority: number) =>
+    add(id, title, parent, { module: name, priority });
+  const tags = ["events/hackathons"];
+
+  const alpha = add("a-root", "alpha", null);
+  module("a-tasks", "tasks", alpha, "tasks", 20);
+  module("a-wiki", "wiki", alpha, "wiki", 30);
+  module("a-media", "media", alpha, "media", 40);
+  module("a-recordings", "recordings", "a-media", "recordings", 45);
+  module("a-files", "files", alpha, "files", 60);
+  add("a-loose", "a loose folder", alpha);
+  add("a-events", "Events", "a-wiki", { topic: "events", priority: 10 });
+  add("a-hackathons", "Hackathons", "a-events", { topic: "events/hackathons" });
+  add("a-guides", "guides", "a-wiki");
+  file("a-guides", "af-page", "How to run a hackathon", "2026-12-18", { tags, extension: "md" });
+  file("a-tasks", "af-task", "Book the hall", "2026-12-20", { tags, priority: 10 });
+  file("a-recordings", "af-talk", "Opening talk", "2026-12-17", { tags, extension: "m4a" });
+  file("a-files", "af-plan", "Floor plan", "2026-12-12", { tags, extension: "pdf" });
+  file("a-loose", "af-loose", "Names for the teams", "2026-12-11", { tags, extension: "md" });
+  file("a-files", "af-season", "The season", "2026-12-01", { tags: ["events"], extension: "pdf" });
+  add("a-posters", "Posters", "a-files", { tags: ["events"] });
+  file("a-posters", "af-poster", "Spring poster", "2026-12-02", { extension: "png" });
+
+  const beta = add("b-root", "beta", null);
+  module("b-tasks", "to do", beta, "tasks", 20);
+  module("b-wiki", "handbook", beta, "wiki", 30);
+  module("b-media", "media", beta, "media", 40);
+  module("b-calls", "calls", "b-media", "recordings", 45);
+  module("b-files", "files", beta, "files", 60);
+  add("b-events", "Meetups", "b-wiki", { topic: "events" });
+  add("b-hackathons", "Hack days", "b-events", { topic: "events/hackathons" });
+  file("b-wiki", "bf-page", "After the event", "2026-12-19", { tags, extension: "md" });
+  file("b-calls", "bf-call", "Call with the sponsors", "2026-12-16", { tags, extension: "m4a" });
+  file("b-files", "bf-budget", "Budget", "2026-12-14", { tags, extension: "xlsx" });
+  add("b-posters", "Posters", "b-files", { tags: ["events"] });
+  file("b-posters", "bf-poster", "Autumn poster", "2026-12-03", { extension: "png" });
+}
+
 resetRiverFixture();
 
 /** `keeper:priority` read in bands (D-54): high ≤ 33, low ≥ 67, absent normal. */
@@ -438,6 +498,7 @@ function nodeVm(node: FixtureNode): GraphRiverNodeVm {
     priority_number: node.priority ?? null,
     importance: null,
     module: node.module ?? null,
+    tag: node.topic ?? null,
     date: node.date ?? null,
   };
 }
@@ -498,17 +559,41 @@ function comparing(sort: string, nodes: readonly FixtureNode[]): Compare {
   };
 }
 
+/** Whether `node` carries `tag` or one below it (`river.rs` `lies_under`). */
+const carries = (node: FixtureNode, tag: string) =>
+  node.tags.some((one) => one === tag || one.startsWith(`${tag}/`));
+
+/** What `node` contains, and what carries the tag of a topic (`river.rs` `held`). */
+function heldBy(node: FixtureNode): FixtureNode[] {
+  const { id, topic } = node;
+  const own = node.members.map(get);
+  if (topic === undefined) return own;
+  const [domain, above] = [driveOf(id), PARENT.get(id)];
+  const may = (one: FixtureNode) =>
+    one.id !== id && one.id !== above && !own.includes(one) && driveOf(one.id) === domain;
+  const tagged = [...NODES.values()].filter((one) => may(one) && carries(one, topic));
+  // What only carries the tag has no place in the drive's own order: it comes after, by title.
+  return [...own, ...tagged.sort((a, b) => byText(a.title, b.title) || byText(a.id, b.id))];
+}
+
+/** The module `node` lies in: the nearest collection above it that is one. */
+function moduleOf(node: FixtureNode): GraphRiverNodeVm | null {
+  const above = pathTo(node).slice(0, -1);
+  const at = above.reverse().find((one) => one.module !== undefined);
+  return at === undefined ? null : nodeVm(at);
+}
+
 /** The sort of `node`'s members where nobody chose, as `Reader::unchosen` in `river.rs` says it. */
 function unchosen(node: FixtureNode): string {
-  const members = node.members.map(get);
-  return members.length > 0 && members.every((member) => member.priority === undefined)
+  // What a topic only tags has no place in the drive's own order.
+  return node.members.length > 0 && heldBy(node).every(({ priority }) => priority === undefined)
     ? "order"
     : "title";
 }
 
 /** A collection's members in its own order: priority, then its view's sort. */
 function membersOf(node: FixtureNode, asked?: string | null): FixtureNode[] {
-  const members = node.members.map(get);
+  const members = heldBy(node);
   return ordered(members, comparing(asked ?? node.view?.sort ?? unchosen(node), members));
 }
 
@@ -586,7 +671,7 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
   // The selected node's link sources by collection (`river.rs` `sources()`): only for a selected
   // node the frame draws — the current stone or one of its members.
   const sourceCollections: [FixtureNode, FixtureNode[]][] = [];
-  if (selected !== null && (selected.id === focus.id || PARENT.get(selected.id) === focus.id)) {
+  if (selected !== null && (selected.id === focus.id || heldBy(focus).includes(selected))) {
     for (const link of linksTo(selected.id)) {
       const source = get(link.from);
       const at = holder(source.id);
@@ -626,6 +711,7 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
       node: nodeVm(node),
       role,
       bank,
+      tagged: bank !== null && PARENT.get(node.id) !== bank,
       view: {
         ...stored,
         mode,
@@ -643,7 +729,9 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
     stones.push(stone);
     return stone;
   };
-  const contains = (from: string, to: string) =>
+  // What a topic only tags, no edge joins to it.
+  const contains = (from: string, to: string) => {
+    if (PARENT.get(to) !== from) return;
     edges.push({
       id: `e-${from}-${to}`,
       relation: "contains",
@@ -652,6 +740,7 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
       from_stone: from,
       to_stone: to,
     });
+  };
 
   stoneOf(focus, "current", null);
   if (parent !== undefined) {
@@ -717,7 +806,7 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
   if (
     selected !== null &&
     !selected.collection &&
-    PARENT.get(selected.id) === focus.id &&
+    heldBy(focus).includes(selected) &&
     !currentRows.includes(selected)
   ) {
     currentRows.splice(Math.max(current.view.rows - 1, 0));
@@ -770,6 +859,7 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
     const rows = rowNodes.get(stone.node.id) ?? [];
     stone.rows = rows.map((row) => ({
       node: nodeVm(row),
+      module: moduleOf(row),
       incoming: linksTo(row.id).length,
       selected: row.id === selected?.id,
     }));
@@ -853,6 +943,7 @@ function propertiesOf(node: FixtureNode): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (node.priority !== undefined) out["keeper:priority"] = node.priority;
   if (node.module !== undefined) out["keeper:module"] = node.module;
+  if (node.topic !== undefined) out["keeper:tag"] = node.topic;
   const extra: Record<string, unknown> = {};
   if (node.date !== undefined) extra.date = node.date;
   if (node.view !== undefined) extra.keeper = { view: { ...node.view } };
@@ -865,11 +956,13 @@ function writeProperties(node: FixtureNode, properties: Record<string, unknown>)
   const {
     "keeper:priority": priority,
     "keeper:module": module,
+    "keeper:tag": topic,
     "okf:extra": extra,
     ...rest
   } = properties;
   node.priority = typeof priority === "number" ? priority : undefined;
   node.module = typeof module === "string" ? module : undefined;
+  node.topic = typeof topic === "string" ? topic : undefined;
   const object =
     typeof extra === "object" && extra !== null ? (extra as Record<string, unknown>) : {};
   node.date = typeof object.date === "string" ? object.date : undefined;
@@ -975,12 +1068,18 @@ export function viewNode(input: ViewNode): GraphViewNodeOutput {
 
 // ── graph.find ───────────────────────────────────────────────────────────────────────────────
 
-/** Every node under `node`, depth first. */
+/** Every node under `node`, each once. */
 function descendants(node: FixtureNode): FixtureNode[] {
-  return node.members.flatMap((id) => {
-    const member = get(id);
-    return [member, ...(member.collection ? descendants(member) : [])];
-  });
+  const out = new Set<FixtureNode>();
+  const take = (at: FixtureNode) => {
+    for (const member of heldBy(at)) {
+      if (out.has(member) || member === node) continue;
+      out.add(member);
+      take(member);
+    }
+  };
+  take(node);
+  return [...out];
 }
 
 /** Whether `node` holds `text` in its title, description or a text property (ASCII folded). */
@@ -1038,7 +1137,9 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
   if (!Number.isInteger(offset) || offset < 0) invalid("/after", "Not a page of this search.");
 
   const pool = direct
-    ? (scope?.members ?? []).map(get)
+    ? scope === null
+      ? []
+      : heldBy(scope)
     : scope !== null
       ? descendants(scope)
       : [...NODES.values()].filter(
@@ -1047,7 +1148,7 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
   const hits = pool.filter((node) => {
     if (text !== null && !matches(node, text)) return false;
     if (input.kind != null && nodeVm(node).kind !== input.kind) return false;
-    if (tags.some((tag) => !node.tags.includes(tag))) return false;
+    if (tags.some((tag) => !carries(node, tag))) return false;
     if ((input.priorities ?? []).length > 0 && !input.priorities?.includes(band(node))) {
       return false;
     }
@@ -1066,6 +1167,8 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
   const unasked =
     scope !== null && direct && text === null ? (scope.view?.sort ?? unchosen(scope)) : "title";
   const sorted = ordered(hits, comparing(input.sort ?? unasked, pool));
+  /** A topic's list says more of each. */
+  const listed = direct && scope?.topic !== undefined;
   const page = sorted.slice(offset, offset + limit);
   const groups: GraphFindGroupVm[] = [];
   for (const hit of page) {
@@ -1082,6 +1185,8 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
     const format = LEAF_FORMATS[hit.id]?.format;
     group.hits.push({
       node: nodeVm(hit),
+      module: listed ? moduleOf(hit) : null,
+      tagged: listed && PARENT.get(hit.id) !== scope?.id,
       incoming: linksTo(hit.id).length,
       file_extension: hit.collection
         ? null

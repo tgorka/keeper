@@ -81,11 +81,12 @@ pub(crate) mod desktop_tests {
 
     /// The list a switch-on composes with an `Hq`, as `app.modules` sorts it:
     /// one list, the `wire` module included (story E02 S3).
-    pub(crate) const BOUND: [&str; 14] = [
+    pub(crate) const BOUND: [&str; 15] = [
         "a2ui",
         "accounts",
         "agents",
         "app",
+        "calendar",
         "companion",
         "files",
         "graph",
@@ -419,10 +420,11 @@ pub(crate) mod desktop_tests {
     }
 
     /// The bound list without an `Hq`, as `app.modules` sorts it.
-    const BOUND_NO_HQ: [&str; 11] = [
+    const BOUND_NO_HQ: [&str; 12] = [
         "a2ui",
         "accounts",
         "app",
+        "calendar",
         "companion",
         "files",
         "graph",

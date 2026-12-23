@@ -16,6 +16,17 @@
 //! absent or not a valid priority. Anything below the frame's
 //! `min_priority`, or beyond the budget, is counted, never dropped silently.
 //!
+//! **A topic** (D-58) is a collection whose `keeper:tag` is a tag of one or
+//! two levels. Its members are what it contains and every node that carries
+//! that tag or one below it ([`held`]), each once; the counts, the bands and
+//! the pages are over them all. Neither the topic nor what contains it is one:
+//! that is drawn as its parent. Nothing else about such a node changes: its
+//! path stays that of the collection containing it, and a child stone that is
+//! only tagged says so (`tagged`), for no edge joins it to the topic.
+//!
+//! **A row says the module it lies in** (D-63, [`Reader::modules`]): the
+//! nearest collection above it, by `contains`, that has a `keeper:module`.
+//!
 //! **A stone's view** (RJ/AD-5) is its `okf:extra.keeper.view`: `mode`
 //! (`title`, `names`, `records`), `rows` (clamped to 1..=`graphRiverMaxRows`)
 //! and `sort` (`order`, `title`, `date` or a property key); each field absent
@@ -26,7 +37,7 @@
 //! that is not here answers [`RiverError::Unknown`], which the module words
 //! exactly as the wire words a domain out of reach.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::time::Instant;
 
@@ -43,7 +54,10 @@ use tracing::field::Empty;
 
 use crate::protocol::file_ref::{self, PROFILE_VERSION};
 use crate::protocol::locator;
-use crate::protocol::okf::{admits_module, admits_priority, MODULE, PRIORITY, PRIORITY_MAX};
+use crate::protocol::okf::{
+    admits_module, admits_priority, MAX_TAG_LEVELS, MODULE, PRIORITY, PRIORITY_MAX, TAG,
+};
+use crate::protocol::tag::normalise;
 use crate::protocol::value::property_key;
 use crate::queue::{Binding, GraphQueue};
 use crate::ui::{self, Graph, Overlay, ReadError, NOT_HERE};
@@ -126,8 +140,9 @@ macro_rules! number_sql {
 const NUMBER: &str = number_sql!();
 
 /// A node's columns as the river reads them (`n`): its number only when it
-/// is a valid priority, its module only when it is a collection's text, its
-/// date only when it is text or a number, its view only when it is an object.
+/// is a valid priority, its module and its tag only when they are a
+/// collection's text, its date only when it is text or a number, its view only
+/// when it is an object.
 pub(crate) const NODE: &str = concat!(
     "n.id AS id, n.kind AS kind, n.title AS title, ",
     number_sql!(),
@@ -135,6 +150,9 @@ pub(crate) const NODE: &str = concat!(
      CASE WHEN n.kind = 'Collection' \
        AND json_type(n.properties, '$.\"keeper:module\"') = 'text' \
        THEN json_extract(n.properties, '$.\"keeper:module\"') END AS module, \
+     CASE WHEN n.kind = 'Collection' \
+       AND json_type(n.properties, '$.\"keeper:tag\"') = 'text' \
+       THEN json_extract(n.properties, '$.\"keeper:tag\"') END AS tag, \
      CASE WHEN json_type(n.properties, '$.\"okf:extra\".date') IN ('text', 'integer', 'real') \
        THEN CAST(json_extract(n.properties, '$.\"okf:extra\".date') AS TEXT) END AS date, \
      CASE WHEN json_type(n.properties, '$.\"okf:extra\".keeper.view') = 'object' \
@@ -153,6 +171,58 @@ pub(crate) const ACTIVE: &str = "n.lifecycle = 'active' AND n.merged_into_id IS 
 /// a journey read filters by (story 1.2's search reuses it).
 pub(crate) fn band_sql() -> String {
     format!("(CASE WHEN {NUMBER} <= {HIGH_AT} THEN 0 WHEN {NUMBER} >= {LOW_AT} THEN 2 ELSE 1 END)")
+}
+
+/// Tag `t` is `tag` or lies below it: `a/b` lies below `a`, `ab` does not.
+/// `escaped` is the same tag as [`ui::like`] writes it. The one rule of a
+/// journey read.
+pub(crate) fn lies_under(tag: &str, escaped: &str) -> String {
+    format!("(t.text = {tag} OR t.text LIKE {escaped} || '/%' ESCAPE '\\')")
+}
+
+/// The memberships `nt` in `domain` of every node that carries `tag` or one
+/// below it, as a `FROM … WHERE …`, with what it binds.
+pub(crate) fn carrying(domain: &str, tag: &str) -> (String, [Value; 3]) {
+    let sql = format!(
+        "FROM kg_tags t JOIN kg_node_tags nt ON nt.graph = t.graph AND nt.tag_id = t.id \
+         WHERE t.graph = ? AND {}",
+        lies_under("?", "?")
+    );
+    (sql, [json!(domain), json!(tag), json!(ui::like(tag))])
+}
+
+/// The node of the membership `nt` may be a member of the topic `owner` by its
+/// tag: it is not the topic, and does not contain it.
+pub(crate) fn may_join(owner: &str) -> String {
+    format!(
+        "nt.node_id <> {owner} AND nt.node_id NOT IN (SELECT u.from_id FROM kg_edges u \
+         WHERE u.graph = nt.graph AND u.to_id = {owner} AND u.type = 'contains' \
+         AND u.lifecycle = 'active')"
+    )
+}
+
+/// `owner`'s active members in `domain` as a source of rows `(graph, to_id,
+/// properties)`, with what it binds: what `owner` contains, by its edges, and
+/// of a topic every node that carries its tag or one below it ([`may_join`]),
+/// which has no edge and so no properties. A node may be in it more than once.
+/// Join it with `CROSS`: few are members, and SQLite would start at every node.
+pub(crate) fn held(owner: &Item, domain: &str) -> (String, Vec<Value>) {
+    let mut sql = "SELECT c.graph AS graph, c.to_id AS to_id, c.properties AS properties \
+         FROM kg_edges c WHERE c.graph = ? AND c.from_id = ? AND c.type = 'contains' \
+         AND c.lifecycle = 'active'"
+        .to_owned();
+    let mut params = vec![json!(domain), json!(owner.id())];
+    if let Some(tag) = &owner.node.tag {
+        let (carrying, bound) = carrying(domain, tag);
+        sql.push_str(&format!(
+            " AND c.to_id <> c.from_id \
+             UNION ALL SELECT nt.graph, nt.node_id, NULL {carrying} AND {}",
+            may_join("?")
+        ));
+        params.extend(bound);
+        params.extend([json!(owner.id()), json!(owner.id())]);
+    }
+    (format!("({sql})"), params)
 }
 
 pub(crate) fn placeholders(count: usize) -> String {
@@ -262,31 +332,20 @@ impl Sort {
     }
 
     /// The sort key over `n` (node) and `e` (its `contains` edge), its
-    /// direction, and the JSON path it binds as `?6`, if any.
-    fn sql(&self) -> (String, &'static str, Option<String>) {
-        self.key_sql("?6")
-    }
-
-    /// [`Sort::sql`] with the JSON path bound as `param` (`?6`, or `?` in a
-    /// statement of positional parameters).
-    pub(crate) fn key_sql(&self, param: &str) -> (String, &'static str, Option<String>) {
+    /// direction, and the JSON path it binds, if any.
+    pub(crate) fn sql(&self) -> (&'static str, &'static str, Option<String>) {
         match self {
-            Self::Order => (
-                "json_extract(e.properties, '$.order_key')".to_owned(),
-                "ASC",
-                None,
-            ),
-            Self::Title => ("n.title".to_owned(), "ASC", None),
+            Self::Order => ("json_extract(e.properties, '$.order_key')", "ASC", None),
+            Self::Title => ("n.title", "ASC", None),
             Self::Date => (
                 "CASE WHEN json_type(n.properties, '$.\"okf:extra\".date') \
                    IN ('text', 'integer', 'real') \
-                 THEN json_extract(n.properties, '$.\"okf:extra\".date') END"
-                    .to_owned(),
+                 THEN json_extract(n.properties, '$.\"okf:extra\".date') END",
                 "DESC",
                 None,
             ),
             Self::Property(key) => (
-                format!("json_extract(n.properties, {param})"),
+                "json_extract(n.properties, ?)",
                 "ASC",
                 Some(format!("$.\"{key}\"")),
             ),
@@ -375,8 +434,13 @@ fn lock(key: &str) -> GraphLock {
 
 // ── rows read ──────────────────────────────────────────────────────────
 
-/// A node as the river reads it, with its stored view and, when read as a
-/// member, the `contains` edge it was reached by.
+/// The tag a collection's `keeper:tag` defines: `value` as every tag is read,
+/// of at most [`MAX_TAG_LEVELS`] levels. `None`: an ordinary collection.
+fn defined_tag(value: &str) -> Option<String> {
+    normalise(value).filter(|tag| tag.split('/').count() <= MAX_TAG_LEVELS)
+}
+
+/// A node as the river reads it, with its stored view.
 #[derive(Clone, Debug)]
 pub(crate) struct Item {
     pub(crate) node: GraphRiverNodeVm,
@@ -399,6 +463,7 @@ impl Item {
                     .get("module")
                     .filter(|module| admits_module(module))
                     .and(text(row, "module")),
+                tag: text(row, "tag").and_then(|tag| defined_tag(&tag)),
                 date: text(row, "date"),
                 id,
             },
@@ -445,6 +510,31 @@ struct Counts {
     entries: u32,
     collections_below: u32,
     entries_below: u32,
+}
+
+impl Counts {
+    /// The columns [`Counts::of`] reads, over a member `n`; they bind the
+    /// frame's threshold twice.
+    fn columns() -> String {
+        let band = band_sql();
+        format!(
+            "COUNT(DISTINCT CASE WHEN n.kind = 'Collection' THEN n.id END) AS collections, \
+             COUNT(DISTINCT CASE WHEN n.kind <> 'Collection' THEN n.id END) AS entries, \
+             COUNT(DISTINCT CASE WHEN n.kind = 'Collection' AND {band} > ? THEN n.id END) \
+               AS collections_below, \
+             COUNT(DISTINCT CASE WHEN n.kind <> 'Collection' AND {band} > ? THEN n.id END) \
+               AS entries_below"
+        )
+    }
+
+    fn of(row: &Map<String, Value>) -> Self {
+        Self {
+            collections: count(row, "collections"),
+            entries: count(row, "entries"),
+            collections_below: count(row, "collections_below"),
+            entries_below: count(row, "entries_below"),
+        }
+    }
 }
 
 /// One domain's rows, read for the river.
@@ -497,6 +587,17 @@ impl Reader<'_> {
         Ok(self.items(&self.query(&top, &[json!(self.domain)])?).pop())
     }
 
+    /// The domain's topics.
+    pub(crate) fn topics(&self) -> Result<Vec<Item>, ReadError> {
+        let sql = format!(
+            "SELECT {NODE} FROM kg_nodes n WHERE n.graph = ?1 AND n.kind = 'Collection' \
+             AND {ACTIVE} AND json_type(n.properties, '$.\"{TAG}\"') = 'text'"
+        );
+        let mut topics = self.items(&self.query(&sql, &[json!(self.domain)])?);
+        topics.retain(|topic| topic.node.tag.is_some());
+        Ok(topics)
+    }
+
     /// The active collections holding each of `children`, as
     /// `(child, collection)`, each child's by the collection's title, id.
     pub(crate) fn parents(&self, children: &[String]) -> Result<Vec<(String, Item)>, ReadError> {
@@ -530,6 +631,58 @@ impl Reader<'_> {
             out.entry(child).or_insert(parent);
         }
         Ok(out)
+    }
+
+    /// The module each of `nodes` lies in: the nearest collection above it that
+    /// has a `keeper:module`, of two as near the first by title, id. One below
+    /// no module has none.
+    pub(crate) fn modules(
+        &self,
+        nodes: &[String],
+    ) -> Result<HashMap<String, GraphRiverNodeVm>, ReadError> {
+        // What holds each node reached, read once however many lie below it. A
+        // module is where the way up ends.
+        let mut above: HashMap<String, Vec<Item>> = HashMap::new();
+        let mut frontier = nodes.to_vec();
+        for _ in 0..MAX_DEPTH {
+            if frontier.is_empty() {
+                break;
+            }
+            let mut next = BTreeSet::new();
+            for id in &frontier {
+                above.entry(id.clone()).or_default();
+            }
+            for (child, holder) in self.parents(&frontier)? {
+                if holder.node.module.is_none() {
+                    next.insert(holder.node.id.clone());
+                }
+                above.entry(child).or_default().push(holder);
+            }
+            next.retain(|id| !above.contains_key(id));
+            frontier = next.into_iter().collect();
+        }
+        let nearest = |node: &String| {
+            let mut seen: HashSet<&str> = HashSet::from([node.as_str()]);
+            let mut level = vec![node.as_str()];
+            while !level.is_empty() {
+                let mut holders: Vec<&Item> = level
+                    .iter()
+                    .filter_map(|id| above.get(*id))
+                    .flatten()
+                    .collect();
+                holders.sort_by(|a, b| (&a.node.title, a.id()).cmp(&(&b.node.title, b.id())));
+                if let Some(module) = holders.iter().find(|one| one.node.module.is_some()) {
+                    return Some(module.node.clone());
+                }
+                level = holders.iter().map(|holder| holder.id()).collect();
+                level.retain(|id| seen.insert(id));
+            }
+            None
+        };
+        Ok(nodes
+            .iter()
+            .filter_map(|node| Some((node.clone(), nearest(node)?)))
+            .collect())
     }
 
     /// From `root` to `focus` by `contains` edges, the shortest way; a focus
@@ -592,11 +745,11 @@ impl Reader<'_> {
     }
 
     /// `owner`'s active members of `which` kind at or above `threshold`,
-    /// each once however many `contains` edges hold it (the earliest order
-    /// key of them), in the owner's order: priority, `sort`, title, id.
+    /// each once however it is held (the earliest order key of its `contains`
+    /// edges), in the owner's order: priority, `sort`, title, id.
     fn members(
         &self,
-        owner: &str,
+        owner: &Item,
         which: Which,
         sort: &Sort,
         threshold: i64,
@@ -608,39 +761,37 @@ impl Reader<'_> {
         }
         let band = band_sql();
         let (key, direction, path) = sort.sql();
+        let (held, bound) = held(owner, self.domain);
         let sql = format!(
-            "SELECT {NODE}, MIN({key}) AS sort_key FROM kg_edges e \
-               JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
-             WHERE e.graph = ?1 AND e.from_id = ?2 AND e.type = 'contains' \
-             AND e.lifecycle = 'active' AND {ACTIVE}{} AND {band} <= ?3 \
+            "SELECT {NODE}, MIN({key}) AS sort_key FROM {held} e \
+               CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+             WHERE {ACTIVE}{} AND {band} <= ? \
              GROUP BY n.id \
              ORDER BY {BY_NUMBER}, sort_key IS NULL, sort_key {direction}, n.title, n.id \
-             LIMIT ?4 OFFSET ?5",
+             LIMIT ? OFFSET ?",
             which.filter()
         );
-        let mut params = vec![
-            json!(self.domain),
-            json!(owner),
-            json!(threshold),
-            limit(count),
-            limit(offset),
-        ];
-        params.extend(path.map(Value::String));
+        let mut params: Vec<Value> = path.map(Value::String).into_iter().collect();
+        params.extend(bound);
+        params.extend([json!(threshold), limit(count), limit(offset)]);
         Ok(self.items(&self.query(&sql, &params)?))
     }
 
     /// How `owner`'s members are sorted where nobody chose (D-54): by title,
-    /// and in the drive's own order while none of them all has a priority.
-    fn unchosen(&self, owner: &str) -> Result<Sort, ReadError> {
+    /// and in the drive's own order while none of them all has a priority. The
+    /// members of a topic are what only carries its tag too (D-58); that has no
+    /// place in the drive's own order, and where nothing has, titles are it.
+    fn unchosen(&self, owner: &Item) -> Result<Sort, ReadError> {
+        let (held, bound) = held(owner, self.domain);
+        let (key, ..) = Sort::Order.sql();
         let sql = format!(
-            "SELECT COUNT(*) AS members, COUNT({NUMBER}) AS numbered FROM kg_edges e \
-               JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
-             WHERE e.graph = ?1 AND e.from_id = ?2 AND e.type = 'contains' \
-             AND e.lifecycle = 'active' AND {ACTIVE}"
+            "SELECT COUNT({key}) AS placed, COUNT({NUMBER}) AS numbered FROM {held} e \
+               CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+             WHERE {ACTIVE}"
         );
-        let rows = self.query(&sql, &[json!(self.domain), json!(owner)])?;
+        let rows = self.query(&sql, &bound)?;
         let of = |key| rows.first().map_or(0, |row| count(row, key));
-        Ok(if of("members") > 0 && of("numbered") == 0 {
+        Ok(if of("placed") > 0 && of("numbered") == 0 {
             Sort::Order
         } else {
             Sort::Title
@@ -654,9 +805,7 @@ impl Reader<'_> {
         layout: GraphRiverLayout,
         over: Overrides<'_>,
     ) -> Result<(GraphStoneViewVm, Sort), ReadError> {
-        view_of(item.view.as_ref(), layout, over, || {
-            self.unchosen(item.id())
-        })
+        view_of(item.view.as_ref(), layout, over, || self.unchosen(item))
     }
 
     /// The sort `item`'s stone lists its members by: the one saved on it,
@@ -674,46 +823,55 @@ impl Reader<'_> {
         count: usize,
         offset: usize,
     ) -> Result<(Vec<Item>, u32), ReadError> {
-        let sort = match self.node(owner)? {
-            Some(item) => self.sort_of(&item)?,
-            None => self.unchosen(owner)?,
+        let Some(owner) = self.node(owner)? else {
+            return Ok((Vec::new(), 0));
         };
-        let page = self.members(owner, Which::Any, &sort, ALL, count, offset)?;
-        let counts = self.counts(&[owner.to_owned()], ALL)?;
-        let all = counts.get(owner).copied().unwrap_or_default();
+        let page = self.members(
+            &owner,
+            Which::Any,
+            &self.sort_of(&owner)?,
+            ALL,
+            count,
+            offset,
+        )?;
+        let counts = self.counts(&[&owner], ALL)?;
+        let all = counts.get(owner.id()).copied().unwrap_or_default();
         Ok((page, all.collections.saturating_add(all.entries)))
     }
 
-    /// Whether `member` is an active member of `owner`.
-    fn contains(&self, owner: &str, member: &str) -> Result<bool, ReadError> {
-        Ok(!self
-            .query(
-                "SELECT 1 AS one FROM kg_edges WHERE graph = ?1 AND from_id = ?2 AND to_id = ?3 \
-                 AND type = 'contains' AND lifecycle = 'active' LIMIT 1",
-                &[json!(self.domain), json!(owner), json!(member)],
-            )?
-            .is_empty())
+    /// Whether `member`, an active node, is a member of `owner`.
+    fn contains(&self, owner: &Item, member: &str) -> Result<bool, ReadError> {
+        let member = member.to_owned();
+        Ok(self.of(owner, std::slice::from_ref(&member))?.len() == 1)
+    }
+
+    /// Those of `nodes`, active ones, that are members of `owner`.
+    fn of(&self, owner: &Item, nodes: &[String]) -> Result<HashSet<String>, ReadError> {
+        let (held, mut params) = held(owner, self.domain);
+        let sql = format!(
+            "SELECT DISTINCT e.to_id AS id FROM {held} e \
+             WHERE e.to_id IN (SELECT value FROM json_each(?))"
+        );
+        params.push(json!(json!(nodes).to_string()));
+        let rows = self.query(&sql, &params)?;
+        Ok(rows.iter().filter_map(|row| text(row, "id")).collect())
     }
 
     /// Each of `owners`' members by kind, each node once, and how many are
     /// below `threshold`.
     fn counts(
         &self,
-        owners: &[String],
+        owners: &[&Item],
         threshold: i64,
     ) -> Result<HashMap<String, Counts>, ReadError> {
-        let band = band_sql();
+        let columns = Counts::columns();
         let mut out = HashMap::new();
-        for chunk in owners.chunks(CHUNK) {
+        let (topics, plain): (Vec<&Item>, Vec<&Item>) =
+            owners.iter().partition(|owner| owner.node.tag.is_some());
+        let plain: Vec<String> = plain.iter().map(|owner| owner.node.id.clone()).collect();
+        for chunk in plain.chunks(CHUNK) {
             let sql = format!(
-                "SELECT e.from_id AS owner, \
-                   COUNT(DISTINCT CASE WHEN n.kind = 'Collection' THEN n.id END) \
-                     AS collections, \
-                   COUNT(DISTINCT CASE WHEN n.kind <> 'Collection' THEN n.id END) AS entries, \
-                   COUNT(DISTINCT CASE WHEN n.kind = 'Collection' AND {band} > ? THEN n.id END) \
-                     AS collections_below, \
-                   COUNT(DISTINCT CASE WHEN n.kind <> 'Collection' AND {band} > ? THEN n.id END) \
-                     AS entries_below \
+                "SELECT e.from_id AS owner, {columns} \
                  FROM kg_edges e JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
                  WHERE e.graph = ? AND e.type = 'contains' AND e.lifecycle = 'active' \
                  AND {ACTIVE} AND e.from_id IN ({}) GROUP BY e.from_id",
@@ -723,16 +881,20 @@ impl Reader<'_> {
             params.extend(ids(chunk));
             for row in self.query(&sql, &params)? {
                 if let Some(owner) = text(&row, "owner") {
-                    out.insert(
-                        owner,
-                        Counts {
-                            collections: count(&row, "collections"),
-                            entries: count(&row, "entries"),
-                            collections_below: count(&row, "collections_below"),
-                            entries_below: count(&row, "entries_below"),
-                        },
-                    );
+                    out.insert(owner, Counts::of(&row));
                 }
+            }
+        }
+        for topic in topics {
+            let (held, bound) = held(topic, self.domain);
+            let sql = format!(
+                "SELECT {columns} FROM {held} e \
+                 CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id WHERE {ACTIVE}"
+            );
+            let mut params = vec![json!(threshold), json!(threshold)];
+            params.extend(bound);
+            if let Some(row) = self.query(&sql, &params)?.first() {
+                out.insert(topic.node.id.clone(), Counts::of(row));
             }
         }
         Ok(out)
@@ -898,20 +1060,20 @@ impl Reader<'_> {
 
     /// The active `okf:links_to` edges ending on `owner`'s member
     /// collections that are not among `drawn`.
-    fn bank_links(&self, owner: &str, drawn: &[String]) -> Result<u32, ReadError> {
+    fn bank_links(&self, owner: &Item, drawn: &[String]) -> Result<u32, ReadError> {
+        let (held, bound) = held(owner, self.domain);
         let sql = format!(
-            "SELECT COUNT(DISTINCT l.id) AS n FROM kg_edges c JOIN kg_nodes n \
+            "SELECT COUNT(DISTINCT l.id) AS n FROM {held} c CROSS JOIN kg_nodes n \
                ON n.graph = c.graph AND n.id = c.to_id \
              JOIN kg_edges l ON l.graph = c.graph AND l.to_id = c.to_id AND l.type = ? \
                AND l.lifecycle = 'active' \
              JOIN kg_nodes s ON s.graph = l.graph AND s.id = l.from_id \
                AND s.lifecycle = 'active' AND s.merged_into_id IS NULL \
-             WHERE c.graph = ? AND c.from_id = ? AND c.type = 'contains' \
-             AND c.lifecycle = 'active' AND n.kind = 'Collection' AND {ACTIVE} \
-             AND c.to_id NOT IN ({})",
+             WHERE n.kind = 'Collection' AND {ACTIVE} AND c.to_id NOT IN ({})",
             placeholders(drawn.len())
         );
-        let mut params = vec![json!(LINKS_TO), json!(self.domain), json!(owner)];
+        let mut params = bound;
+        params.push(json!(LINKS_TO));
         params.extend(ids(drawn));
         Ok(self
             .query(&sql, &params)?
@@ -935,7 +1097,7 @@ struct Placed {
 
 /// A bank being placed.
 struct Bank {
-    owner: String,
+    owner: Item,
     stones: Vec<String>,
     first: u32,
 }
@@ -1040,22 +1202,27 @@ fn locate(reader: &Reader<'_>, input: &River) -> Result<Located, RiverError> {
     })
 }
 
-/// The selected node's incoming `okf:links_to` sources by collection, in
-/// their sources' order — only for a selected node the frame draws (the
-/// current stone or one of its rows).
+/// The selected node's incoming `okf:links_to` sources by collection, the
+/// current one where it has them, in their sources' order — only for a selected
+/// node the frame draws (the current stone or one of its rows).
 fn sources(reader: &Reader<'_>, at: &Located) -> Result<Vec<(Item, Vec<Item>)>, RiverError> {
     let Some(selected) = &at.selected else {
         return Ok(Vec::new());
     };
-    if selected.id() != at.focus.id() && !reader.contains(at.focus.id(), selected.id())? {
+    if selected.id() != at.focus.id() && !reader.contains(&at.focus, selected.id())? {
         return Ok(Vec::new());
     }
     let incoming = reader.incoming(selected.id(), Some(LINKS_TO), MAX_INCOMING)?;
     let ids: Vec<String> = incoming.iter().map(|(_, _, s)| s.node.id.clone()).collect();
+    let ours = reader.of(&at.focus, &ids)?;
     let holders = reader.holders(&ids)?;
     let mut out: Vec<(Item, Vec<Item>)> = Vec::new();
     for (_, _, source) in incoming {
-        let Some(holder) = holders.get(source.id()) else {
+        let holder = match ours.contains(source.id()) {
+            true => Some(&at.focus),
+            false => holders.get(source.id()),
+        };
+        let Some(holder) = holder else {
             continue;
         };
         match out.iter_mut().find(|(c, _)| c.id() == holder.id()) {
@@ -1144,7 +1311,7 @@ impl Builder<'_, '_> {
             .saturating_mul(per_page);
         let sort = self.sort(focus)?;
         let children = self.reader.members(
-            focus.id(),
+            focus,
             Which::Collections,
             &sort,
             self.threshold,
@@ -1152,7 +1319,7 @@ impl Builder<'_, '_> {
             offset,
         )?;
         let mut bank = Bank {
-            owner: focus.node.id.clone(),
+            owner: focus.clone(),
             stones: Vec::new(),
             first: len(offset),
         };
@@ -1173,9 +1340,9 @@ impl Builder<'_, '_> {
         let sort = self.sort(focus)?;
         // Every member collection, in order: the unfolded ones keep their
         // place among the others.
-        let all =
-            self.reader
-                .members(focus.id(), Which::Collections, &sort, ALL, MAX_MEMBERS, 0)?;
+        let all = self
+            .reader
+            .members(focus, Which::Collections, &sort, ALL, MAX_MEMBERS, 0)?;
         let mut unfolded: Vec<Item> = Vec::new();
         for id in unfold {
             if unfolded.len() >= room {
@@ -1201,14 +1368,7 @@ impl Builder<'_, '_> {
             let sort = self.sort(u)?;
             queues.push(
                 self.reader
-                    .members(
-                        u.id(),
-                        Which::Collections,
-                        &sort,
-                        self.threshold,
-                        MAX_MEMBERS,
-                        0,
-                    )?
+                    .members(u, Which::Collections, &sort, self.threshold, MAX_MEMBERS, 0)?
                     .into(),
             );
         }
@@ -1235,7 +1395,7 @@ impl Builder<'_, '_> {
             .map(|c| c.node.id)
             .collect();
         let mut bank = Bank {
-            owner: focus.node.id.clone(),
+            owner: focus.clone(),
             stones: Vec::new(),
             first: 0,
         };
@@ -1251,7 +1411,7 @@ impl Builder<'_, '_> {
         self.banks.push(bank);
         for (u, members) in unfolded.iter().zip(picked) {
             let mut bank = Bank {
-                owner: u.node.id.clone(),
+                owner: u.clone(),
                 stones: Vec::new(),
                 first: 0,
             };
@@ -1276,14 +1436,9 @@ impl Builder<'_, '_> {
                 GraphStoneMode::Records => Which::Entries,
             };
             let rows = usize::try_from(stone.view.rows).unwrap_or(1);
-            stone.rows = self.reader.members(
-                stone.item.id(),
-                which,
-                &stone.sort,
-                self.threshold,
-                rows,
-                0,
-            )?;
+            stone.rows =
+                self.reader
+                    .members(&stone.item, which, &stone.sort, self.threshold, rows, 0)?;
         }
         let (Some(selected), Some(current)) = (selected, self.placed.first_mut()) else {
             return Ok(());
@@ -1291,7 +1446,7 @@ impl Builder<'_, '_> {
         // A collection is a stone, never a row (INV-13).
         if !selected.collection()
             && !current.rows.iter().any(|r| r.id() == selected.id())
-            && self.reader.contains(current.item.id(), selected.id())?
+            && self.reader.contains(&current.item, selected.id())?
         {
             let most = usize::try_from(current.view.rows).unwrap_or(1);
             current.rows.truncate(most.saturating_sub(1));
@@ -1454,8 +1609,10 @@ fn compute(
     let (edges, overflow) = edges(reader, &stone_ids, &shown, &owner_of)?;
 
     // Counts.
-    let counts = reader.counts(&stone_ids, threshold)?;
+    let owners: Vec<&Item> = placed.iter().map(|p| &p.item).collect();
+    let counts = reader.counts(&owners, threshold)?;
     let incoming = reader.links_in(&row_ids)?;
+    let modules = reader.modules(&row_ids)?;
     let out_of = reader.links_out_of(&shown)?;
     let mut hidden_edges_of: HashMap<&str, u32> = HashMap::new();
     for (node, n) in &out_of {
@@ -1476,10 +1633,16 @@ fn compute(
                 ),
             };
             let rows_below = len(p.rows.iter().filter(|r| r.below(threshold)).count());
+            let held = |bank: &String| {
+                edges
+                    .iter()
+                    .any(|e| e.relation == "contains" && &e.from == bank && e.to == p.item.id())
+            };
             GraphRiverStoneVm {
                 node: p.item.node.clone(),
                 role: p.role,
                 bank: p.bank.clone(),
+                tagged: p.bank.as_ref().is_some_and(|bank| !held(bank)),
                 view: p.view.clone(),
                 collections: c.collections,
                 entries: c.entries,
@@ -1489,6 +1652,7 @@ fn compute(
                     .map(|r| GraphRiverRowVm {
                         incoming: incoming.get(r.id()).copied().unwrap_or(0),
                         selected: selected_id == Some(r.id()),
+                        module: modules.get(r.id()).cloned(),
                         node: r.node.clone(),
                     })
                     .collect(),
@@ -1500,16 +1664,23 @@ fn compute(
         })
         .collect();
     let mut bank_vms = Vec::new();
+    let children: Vec<String> = banks.iter().flat_map(|b| b.stones.clone()).collect();
+    let one = banks.len() == 1;
     for bank in banks {
-        let c = counts.get(&bank.owner).copied().unwrap_or_default();
-        let drawn = len(bank.stones.len());
+        let c = counts.get(bank.owner.id()).copied().unwrap_or_default();
+        // A member may stand in another owner's bank: what carries a
+        // subtopic's tag is a member of the topic above it too.
+        let shown: Vec<String> = match one {
+            true => bank.stones.clone(),
+            false => reader.of(&bank.owner, &children)?.into_iter().collect(),
+        };
+        let drawn = len(shown.len());
         let drawn_below = len(placed
             .iter()
-            .filter(|p| p.bank.as_deref() == Some(bank.owner.as_str()))
-            .filter(|p| p.item.below(threshold))
+            .filter(|p| p.item.below(threshold) && shown.contains(&p.item.node.id))
             .count());
         let hidden_edges = if c.collections > drawn {
-            reader.bank_links(&bank.owner, &bank.stones)?
+            reader.bank_links(&bank.owner, &shown)?
         } else {
             0
         };
@@ -1519,7 +1690,7 @@ fn compute(
             hidden_edges,
             total: c.collections,
             first: bank.first,
-            owner: bank.owner,
+            owner: bank.owner.node.id,
             stones: bank.stones,
         });
     }
@@ -1630,6 +1801,10 @@ pub fn view_node(
         .filter(|module| node.kind == "Collection" && admits_module(module))
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let tag = value_of(TAG)
+        .filter(|_| node.kind == "Collection")
+        .and_then(Value::as_str)
+        .and_then(defined_tag);
     let extra = value_of("okf:extra");
     let date = extra.and_then(|e| e.get("date")).and_then(|d| match d {
         Value::String(text) => Some(text.clone()),
@@ -1641,7 +1816,10 @@ pub fn view_node(
             .and_then(|e| e.get("keeper"))
             .and_then(|k| k.get("view"));
         let journey = GraphRiverLayout::Journey;
-        let unchosen = || reader.unchosen(&node.id);
+        let unchosen = || match reader.node(&node.id)? {
+            Some(item) => reader.unchosen(&item),
+            None => Ok(Sort::Title),
+        };
         Some(view_of(stored, journey, Overrides::default(), unchosen)?.0)
     } else {
         None
@@ -1682,6 +1860,7 @@ pub fn view_node(
             priority_number: number,
             importance: None,
             module,
+            tag,
             date,
         },
         description: node.description.clone(),

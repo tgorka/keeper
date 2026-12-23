@@ -8,6 +8,7 @@
  * Nothing starts from the flag: starting asks where it goes, on the stone.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useStore } from "zustand";
 import type {
   PlaceAct,
   PlaceChoice,
@@ -28,15 +29,12 @@ import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { logFailure, sayFailure } from "@/lib/failure";
 import { goToView } from "@/lib/go-to-view";
 import {
-  listenRecordingRemoved,
-  listenRecordingsReconciled,
   type RecordingHitVm,
   type RecordingProfileVm,
   type RecordingStatusVm,
   recordingAcknowledge,
   recordingAudioSetup,
   recordingAudioStart,
-  recordingDestinationProfiles,
   recordingOpenPath,
   recordingPause,
   recordingResume,
@@ -44,7 +42,6 @@ import {
   recordingStatus,
   recordingStop,
   revealPath,
-  searchRecordings,
 } from "@/lib/ipc/client";
 import type { RecordingAudioSetupVm } from "@/lib/ipc/gen/RecordingAudioSetupVm";
 import type { RecordingClockVm } from "@/lib/ipc/gen/RecordingClockVm";
@@ -56,7 +53,8 @@ import { syncErrorMessage } from "@/lib/stores/sync";
 import { type DriveFolder, findRecordingsFolders, useDriveFolders } from "./drive-folders";
 import { type DriveHere, driveName } from "./drive-name";
 import { type NodeAt, stonesOf } from "./module-nodes";
-import { publishPlace } from "./published";
+import { drawnStore, publishPlace } from "./published";
+import type { Following } from "./recordings-saved";
 import { useSeen, useViewsHere } from "./views-here";
 
 const ID = "recordings";
@@ -65,8 +63,6 @@ const ID = "recordings";
 export const IDLE_POLL_MS = 5_000;
 /** How long after a press keeper is asked every second. */
 const PRESSED_MS = 10_000;
-/** The newest recordings the stone lists. */
-export const ROWS_READ = 50;
 /**
  * How far the spoken time may be behind while one runs. The clock drawn in its place ticks by
  * itself, so the place is not said again for a second that passed.
@@ -74,20 +70,27 @@ export const ROWS_READ = 50;
 export const SPOKEN_LAG_MS = 15_000;
 /** How long a finished recording is `Just saved`. */
 export const JUST_SAVED_MS = 10 * 60_000;
-/** The index hears of a finished recording a moment after it is saved: asked again after these. */
-const INDEX_WAITS_MS = [1_000, 3_000, 10_000];
 
 // ── What it says ─────────────────────────────────────────────────────────────────────────────
 
-/** A recording in the archive, and the drive's id it is kept in (`null`: a plain folder). */
+/**
+ * A recording, and the drive's id it is kept in (`null`: a plain folder). One that this device's index
+ * does not know, only its drive's rows, has no `absolutePath`.
+ */
 export interface SavedRecording extends RecordingHitVm {
   profileId: string | null;
+  /** Its drive's, where that was read. */
+  domain?: string;
+  /** Its drive has it, and its files are not on this device. */
+  elsewhere?: boolean;
 }
 
 export interface SavedRecordings {
   rows: readonly SavedRecording[];
-  /** In the whole archive, which may be more than `rows`. */
+  /** All there are, which may be more than `rows`. */
   total: number;
+  /** Whose could not be read, as one sentence; nothing when all were. */
+  unread?: string;
 }
 
 /** What the person has chosen so far for the recording they are about to start. */
@@ -296,34 +299,36 @@ const driveOf = (domain: string | null | undefined) =>
 const isPaused = ({ state, clock }: RecordingStatusVm): boolean =>
   (state === "recording" || state === "rotating") && clock?.runningSinceEpochMs === null;
 
-/** Whether the archive's row is the session on this device. */
+/** Whether the row is the session on this device. */
 const isSession = (hit: RecordingHitVm, status: RecordingStatusVm): boolean =>
   status.outputPath !== null &&
   (hit.absolutePath === status.outputPath || status.outputPath.endsWith(`/${hit.relativePath}`));
 
 function savedRow(state: RecordingsState, hit: SavedRecording): PlaceRow {
-  const { playablePath } = hit;
+  const playablePath = hit.elsewhere ? null : hit.playablePath;
+  const size = hit.durationMs === null ? formatSize(hit.totalBytes) : lengthOf(hit.durationMs);
   return {
     id: hit.sessionId,
     title: listedAs(hit.title, hit.startedTs, hit.relativePath),
-    detail: hit.durationMs === null ? formatSize(hit.totalBytes) : lengthOf(hit.durationMs),
-    icon: "play",
-    drive: driveOf(driveAt(state, hit.profileId)?.domain),
+    detail: hit.elsewhere ? `On the server · ${size}` : size,
+    icon: playablePath !== null ? "play" : hit.elsewhere ? "drive" : "mic",
+    drive: driveOf(hit.domain ?? driveAt(state, hit.profileId)?.domain),
     atMs: hit.startedTs,
     target:
       playablePath === null
         ? undefined
         : { to: "elsewhere", run: () => state.do.play(playablePath) },
-    acts: state.canReveal
-      ? [
-          {
-            id: "reveal",
-            label: REVEAL_LABEL,
-            icon: "folder",
-            run: () => state.do.reveal(hit.absolutePath),
-          },
-        ]
-      : [],
+    acts:
+      state.canReveal && hit.absolutePath !== ""
+        ? [
+            {
+              id: "reveal",
+              label: REVEAL_LABEL,
+              icon: "folder",
+              run: () => state.do.reveal(hit.absolutePath),
+            },
+          ]
+        : [],
   };
 }
 
@@ -332,7 +337,11 @@ function rowsOf(state: RecordingsState): { rows: PlaceRow[]; total: number } {
   const { status, saved } = state;
   const { rows: hits, total } =
     saved === null || saved === "failed" ? { rows: [], total: 0 } : saved;
-  const own = hits.find((hit) => isSession(hit, status));
+  // The same folder in another drive is not this session's: the index says where it is, a row its drive.
+  const into = destinationOf(state)?.domain;
+  const own = hits.find(
+    (hit) => isSession(hit, status) && (hit.absolutePath !== "" || hit.domain === into),
+  );
   const others = hits.filter((hit) => hit !== own).map((hit) => savedRow(state, hit));
   if (status.outputPath === null) return { rows: others, total };
   if (isLiveRecording(status)) {
@@ -465,12 +474,13 @@ function off(setup: RecordingAudioSetupVm | null): string | null {
 export function recordingsVm(state: RecordingsState): PlaceVm | null {
   const { status, setup, saved, title } = state;
   const live = isLiveRecording(status);
+  const unread = saved === "failed" ? undefined : saved?.unread;
   const failed = status.state === "failed";
   const { rows, total } = rowsOf(state);
   // Nothing to record with, and nothing recorded: Recordings is not on this device.
   if (!live && !failed && total === 0) {
     if (setup === null || saved === null) return null;
-    if (!setup.available && saved !== "failed") return null;
+    if (!setup.available && saved !== "failed" && !unread) return null;
   }
 
   const into = live ? destinationOf(state) : null;
@@ -493,7 +503,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
         ),
       );
   const empty =
-    saved === "failed"
+    saved === "failed" || unread
       ? "What was recorded could not be read."
       : saved === null
         ? "Reading what was recorded."
@@ -504,7 +514,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
     return {
       ...place,
       reading,
-      face: { ...says, rows, empty, links },
+      face: { ...says, rows, empty, links, note: says.note ?? unread ?? null },
       ties: into?.link ? [{ link: into.link, verb: "Records into" }] : [],
     };
   }
@@ -517,7 +527,9 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
         ? { tone: "quiet", text: "Not read yet" }
         : total > 0
           ? { tone: "quiet", text: `${total.toLocaleString()} saved` }
-          : { tone: "quiet", text: "New", icon: "plus" };
+          : unread
+            ? { tone: "quiet", text: "Not read yet" }
+            : { tone: "quiet", text: "New", icon: "plus" };
 
   if (state.ask !== null && setup !== null) {
     return {
@@ -544,18 +556,15 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
     acts.push({ id: "all", label: "Open Recordings", icon: "arrow", run: state.do.openAll });
   }
   const kept = failed && (status.segmentsClosed > 0 || status.onDiskBytes > 0);
-  const lead = failed
+  const why = failed
     ? [
         title === null || title.trim() === "" ? null : `${title.trim()} was not saved.`,
         sentence(status.error ?? "The recording stopped and keeper does not know why"),
         kept ? "What was recorded until then is kept." : null,
       ]
-        .filter((part) => part !== null)
-        .join(" ")
     : // A control that is off says why where it is read, not only when it is pointed at.
-      setup === null
-      ? null
-      : off(setup);
+      [setup === null ? null : off(setup)];
+  const lead = [...why, unread].filter(Boolean).join(" ") || null;
   return {
     ...place,
     reading: resting,
@@ -691,38 +700,6 @@ function useSame<T>(value: T): T {
   const kept = useRef(value);
   if (JSON.stringify(kept.current) !== JSON.stringify(value)) kept.current = value;
   return kept.current;
-}
-
-/** The newest recordings and which drive each is in: the archive answers that a drive at a time. */
-async function readSaved(profiles: readonly RecordingProfileVm[]): Promise<SavedRecordings> {
-  const every = {
-    query: "",
-    tags: [],
-    participant: null,
-    startTs: null,
-    endTs: null,
-    durability: null,
-    profileId: null,
-    limit: ROWS_READ,
-  };
-  const { rows, total } = await searchRecordings(every);
-  if (rows.length === 0) return { rows: [], total };
-  const keptIn = new Map<string, string>();
-  await Promise.all(
-    profiles.map(async ({ id }) => {
-      try {
-        const inDrive = await searchRecordings({ ...every, profileId: id });
-        for (const { sessionId } of inDrive.rows) keptIn.set(sessionId, id);
-      } catch (raw) {
-        // The recordings are listed without that drive's mark.
-        logFailure("places.recordings.drive")(raw);
-      }
-    }),
-  );
-  return {
-    rows: rows.map((hit) => ({ ...hit, profileId: keptIn.get(hit.sessionId) ?? null })),
-    total,
-  };
 }
 
 const NEW_ASK: RecordingAsk = {
@@ -862,66 +839,40 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
     );
   }, []);
 
-  const reading = useRef(0);
-  const readArchive = useCallback(() => {
-    reading.current += 1;
-    const turn = reading.current;
-    const current = () => mounted.current && turn === reading.current;
-    recordingDestinationProfiles()
-      .then(
-        (next) => {
-          if (current()) setProfiles(next);
-          return next;
-        },
-        (raw: unknown) => {
-          logFailure("places.recordings.profiles")(raw);
-          // Those read before still keep recordings; without any, which drive it is is not known.
-          if (current()) setProfiles((now) => now ?? "failed");
-          return [];
-        },
-      )
-      .then(async (next) => {
-        const read = await readSaved(next);
-        if (current()) setSaved(read);
-      })
-      .catch((raw: unknown) => {
-        logFailure("places.recordings.saved")(raw);
-        // What was read before is still what is there.
-        if (current()) setSaved((now) => (now === null || now === "failed" ? "failed" : now));
-      });
-  }, []);
+  useEffect(readSetup, [readSetup]);
 
+  // The list comes once the map has drawn, which waits for none of it.
+  const drawn = useStore(drawnStore, (s) => s.drawn);
+  const [list, setList] = useState<Following | null>(null);
   useEffect(() => {
-    readSetup();
-    readArchive();
-    const stops: (() => void)[] = [];
+    if (!drawn) return;
     let here = true;
-    for (const listening of [
-      listenRecordingsReconciled(readArchive),
-      listenRecordingRemoved(readArchive),
-    ]) {
-      listening.then((stop) => {
-        if (here) stops.push(stop);
-        else stop();
-      }, logFailure("places.recordings.listen"));
-    }
+    let stop = () => {};
+    import("./recordings-saved").then(
+      ({ followSaved }) => {
+        if (!here) return;
+        const following = followSaved(setProfiles, setSaved);
+        stop = following.stop;
+        setList(following);
+      },
+      (raw: unknown) => {
+        logFailure("places.recordings.saved")(raw);
+        if (here) setSaved("failed");
+      },
+    );
     return () => {
       here = false;
-      for (const stop of stops) stop();
+      stop();
     };
-  }, [readSetup, readArchive]);
+  }, [drawn]);
+  useEffect(() => list?.look(seen), [list, seen]);
 
-  // Somebody looks again: what could not be read, or could not record, may be there by now.
-  const amiss = useRef({ setup: false, archive: false });
-  amiss.current = {
-    setup: setup !== null && off(setup) !== null,
-    archive: profiles === "failed" || saved === "failed",
-  };
+  // Somebody looks again: what could not record may be there by now.
+  const mute = useRef(false);
+  mute.current = setup !== null && off(setup) !== null;
   useEffect(() => {
-    if (!seen) return;
-    if (amiss.current.setup) readSetup();
-    if (amiss.current.archive) readArchive();
-  }, [seen, readSetup, readArchive]);
+    if (seen && mute.current) readSetup();
+  }, [seen, readSetup]);
 
   // A session that ended is in the archive a moment later.
   const { outputPath } = status;
@@ -931,19 +882,9 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
     outputPath !== null &&
     saved !== null &&
     saved !== "failed" &&
-    !saved.rows.some((hit) => isSession(hit, status));
-  const waits = useRef(0);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: each read that still lacks it waits again.
-  useEffect(() => {
-    if (!missing) {
-      waits.current = 0;
-      return;
-    }
-    if (waits.current >= INDEX_WAITS_MS.length) return;
-    const timer = setTimeout(readArchive, INDEX_WAITS_MS[waits.current]);
-    waits.current += 1;
-    return () => clearTimeout(timer);
-  }, [missing, saved, outputPath, readArchive]);
+    // Its drive's rows may know it first: what plays it is the archive's to say.
+    !saved.rows.some((hit) => hit.absolutePath !== "" && isSession(hit, status));
+  useEffect(() => list?.expect(missing ? outputPath : null), [list, missing, outputPath]);
 
   // What the session is called: its manifest says, which a start writes after its folder.
   const { state } = status;

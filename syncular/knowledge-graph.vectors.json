@@ -49107,7 +49107,15 @@
   ],
   "walks": {
     "about": "Story 117.5's two reads, graph.outline and graph.neighbours: the page encoder (pages: the largest prefix within `limit` rows whose whole canonical envelope {rows, after, no_root}, cursor included, fits graphWalkPageMaxBytes; `exclusive` and `inclusive` are each item's opaque continuation texts; expect {count, after, bytes} or {error}), a drain whose pages concatenate to the items, and row shapes (rows: every row kind and withheld variant, each re-serialising to itself; invalid_rows: each one violation, refused). A string written {\"$repeat\": [[unit, times]...]} is the units concatenated.",
-    "default_untrusted": ["00-inbox/**", "70-comms/**", "recordings/**"],
+    "default_untrusted": [
+      "00-inbox/**",
+      "70-comms/**",
+      "recordings/**",
+      "inbox/**",
+      "messages/chats/**",
+      "messages/contacts/**",
+      "messages/archive/**"
+    ],
     "pages": [
       {
         "name": "no_root",
@@ -50113,6 +50121,32 @@
             "okf:importance": null,
             "has_members": true,
             "entry": "01J9999988888777776666F009",
+            "lifecycle": "live"
+          },
+          "repeat": false
+        }
+      },
+      {
+        "name": "outline_collection_in_inbox_title_withheld",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E090",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "i"
+          },
+          "node": {
+            "id": "01J9999988888777776666N090",
+            "kind": "Collection",
+            "title": "outside content",
+            "description": null,
+            "cut": false,
+            "tags": [],
+            "more": false,
+            "okf:importance": null,
+            "has_members": true,
+            "entry": "01J9999988888777776666F090",
             "lifecycle": "live"
           },
           "repeat": false

@@ -7,11 +7,17 @@
 //! **What matches.** With `text`, a case-insensitive substring (ASCII
 //! letters fold, SQLite's `LIKE`) of a node's title, description or any
 //! text value of its properties; under `collection`, among its active
-//! `contains` descendants (at most 64 levels down), else among the domain's
-//! active nodes. Without `text`, `collection`'s own active members. Every filter given narrows it further: the kind, every tag held,
-//! a priority band among those asked for ([`crate::river::band_sql`]), an
-//! active edge of each incoming and outgoing type, and each property read
-//! as text.
+//! `contains` descendants, however deep, else among the domain's
+//! active nodes. Without `text`, `collection`'s own active members. Every filter
+//! given narrows it further: the kind, every tag held, itself or one below it
+//! ([`crate::river::lies_under`]), a priority band among those asked for
+//! ([`crate::river::band_sql`]), an active edge of each incoming and outgoing
+//! type, and each property read as text.
+//!
+//! **A topic's members** ([`crate::river::held`]) are what carries its tag too,
+//! so they are listed with it, and lie under it and under what it lies in. In
+//! its list each says which module it lies in ([`Reader::modules`]), and whether
+//! it is there by its tag alone (`tagged`).
 //!
 //! **Order and pages.** Priority (lower first, none last), then the sort,
 //! then title, then id. Without a sort a search is by `title`, and a
@@ -41,8 +47,6 @@ use crate::ui::{self, Graph};
 
 /// The longest text searched for, in characters, once trimmed.
 pub const MAX_TEXT: usize = 200;
-/// The deepest a search under a collection goes.
-const MAX_DEPTH: usize = 64;
 /// The most entries each list filter (`tags`, `priorities`, `incoming`,
 /// `outgoing`, `properties`) takes.
 pub const MAX_FILTERS: usize = 16;
@@ -200,34 +204,81 @@ impl Sql {
     }
 }
 
-/// The scope, joins and filters of `parsed` over `domain`: a `WITH` clause
-/// (searching under a collection) and the `FROM … WHERE …` every statement
-/// of the search shares, `n` the node and `e` a `contains` edge ending on
-/// it (the listed collection's when listing).
-fn body(parsed: &Parsed, domain: &str) -> (Sql, Sql) {
-    let mut with = Sql::default();
+/// The collection a search goes under.
+pub(crate) struct Scope {
+    collection: Item,
+    /// The ids of the collection and of all that lies under it, as one JSON
+    /// array: read once for every statement of the search. Empty when its own
+    /// members alone are asked for.
+    under: String,
+}
+
+/// The ids of `collection` and of all that lies under it, as one JSON array:
+/// what it contains, what carries its tag when it is a topic, and theirs. The
+/// joins are `CROSS` so that each step starts at what the last one reached,
+/// and never at every node of the domain.
+fn under(reader: &Reader<'_>, collection: &Item) -> Result<String, RiverError> {
+    // Each topic as its id, its tag and the tag as `LIKE` takes it.
+    let topics = reader.topics()?;
+    let topics = topics.iter().filter_map(|topic| {
+        let tag = topic.node.tag.as_deref()?;
+        Some(json!([topic.id(), tag, ui::like(tag)]))
+    });
+    let sql = format!(
+        "WITH RECURSIVE \
+         topics(id, tag, escaped) AS MATERIALIZED (SELECT json_extract(value, '$[0]'), \
+           json_extract(value, '$[1]'), json_extract(value, '$[2]') FROM json_each(?1)), \
+         tagged(owner, node) AS MATERIALIZED (SELECT p.id, nt.node_id \
+           FROM topics p CROSS JOIN kg_tags t \
+             ON {} \
+           CROSS JOIN kg_node_tags nt ON nt.graph = t.graph AND nt.tag_id = t.id \
+           WHERE t.graph = ?2 AND {}), \
+         scope(id) AS (SELECT ?3 \
+           UNION SELECT c.to_id FROM scope s CROSS JOIN kg_edges c \
+             ON c.from_id = s.id \
+           CROSS JOIN kg_nodes m ON m.graph = c.graph AND m.id = c.to_id \
+           WHERE c.graph = ?2 AND c.type = 'contains' AND c.lifecycle = 'active' \
+           AND m.lifecycle = 'active' AND m.merged_into_id IS NULL \
+           UNION SELECT g.node FROM scope s CROSS JOIN tagged g \
+             ON g.owner = s.id \
+           CROSS JOIN kg_nodes m ON m.graph = ?2 AND m.id = g.node \
+           WHERE m.lifecycle = 'active' AND m.merged_into_id IS NULL) \
+         SELECT json_group_array(id) AS ids FROM scope",
+        river::lies_under("p.tag", "p.escaped"),
+        river::may_join("p.id")
+    );
+    let rows = reader.query(
+        &sql,
+        &[
+            json!(topics.collect::<Value>().to_string()),
+            json!(reader.domain),
+            json!(collection.id()),
+        ],
+    )?;
+    Ok(rows
+        .first()
+        .and_then(|row| river::text(row, "ids"))
+        .unwrap_or_else(|| "[]".to_owned()))
+}
+
+/// The scope, joins and filters of `parsed` over `domain`: the `FROM …
+/// WHERE …` every statement of the search shares, `n` the node and `e` a
+/// `contains` edge ending on it (the listed collection's when listing).
+fn body(parsed: &Parsed, domain: &str, scope: Option<&Scope>) -> Sql {
     let mut from = Sql::default();
-    match (&parsed.collection, parsed.direct) {
-        (Some(collection), true) => from.push(
-            &format!(
-                " FROM kg_edges e JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
-                 WHERE e.graph = ? AND e.from_id = ? AND e.type = 'contains' \
-                 AND e.lifecycle = 'active' AND {ACTIVE} AND n.id <> ?"
-            ),
-            [json!(domain), json!(collection), json!(collection)],
-        ),
-        (scope, _) => {
-            if let Some(collection) = scope {
-                with.push(
-                    "WITH RECURSIVE scope(id, depth) AS (SELECT ?, 0 UNION \
-                     SELECT c.to_id, s.depth + 1 FROM scope s JOIN kg_edges c \
-                       ON c.from_id = s.id \
-                     JOIN kg_nodes m ON m.graph = c.graph AND m.id = c.to_id \
-                     WHERE c.graph = ? AND c.type = 'contains' AND c.lifecycle = 'active' \
-                     AND m.lifecycle = 'active' AND m.merged_into_id IS NULL AND s.depth < ?) ",
-                    [json!(collection), json!(domain), river::limit(MAX_DEPTH)],
-                );
-            }
+    match scope {
+        Some(Scope { collection, .. }) if parsed.direct => {
+            let (held, mut bound) = river::held(collection, domain);
+            bound.push(json!(collection.id()));
+            from.push(
+                &format!(
+                    " FROM {held} e CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+                     WHERE {ACTIVE} AND n.id <> ?"
+                ),
+                bound,
+            );
+        }
+        scope => {
             from.push(
                 &format!(
                     " FROM kg_nodes n LEFT JOIN kg_edges e ON e.graph = n.graph \
@@ -237,10 +288,10 @@ fn body(parsed: &Parsed, domain: &str) -> (Sql, Sql) {
                 [json!(domain)],
             );
             // Never the collection itself, even where `contains` loops back.
-            if let Some(collection) = scope {
+            if let Some(scope) = scope {
                 from.push(
-                    " AND n.id IN (SELECT id FROM scope WHERE depth > 0) AND n.id <> ?",
-                    [json!(collection)],
+                    " AND n.id IN (SELECT value FROM json_each(?)) AND n.id <> ?",
+                    [json!(scope.under), json!(scope.collection.id())],
                 );
             }
         }
@@ -262,10 +313,10 @@ fn body(parsed: &Parsed, domain: &str) -> (Sql, Sql) {
         from.push(" AND n.kind <> 'Vocabulary'", []);
     }
     for tag in &parsed.tags {
+        let (carrying, bound) = river::carrying(domain, tag);
         from.push(
-            " AND EXISTS (SELECT 1 FROM kg_node_tags nt JOIN kg_tags t ON t.id = nt.tag_id \
-             WHERE nt.graph = n.graph AND nt.node_id = n.id AND t.text = ?)",
-            [json!(tag)],
+            &format!(" AND n.id IN (SELECT nt.node_id {carrying})"),
+            bound,
         );
     }
     if !parsed.bands.is_empty() {
@@ -309,7 +360,7 @@ fn body(parsed: &Parsed, domain: &str) -> (Sql, Sql) {
             );
         }
     }
-    (with, from)
+    from
 }
 
 /// One page of `parsed` over `source`'s replica.
@@ -327,15 +378,16 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
     };
     let revision = source.replica.state().rows.to_string();
     let scope = scope(&reader, parsed)?;
-    let (with, from) = body(parsed, &source.database);
+    let from = body(parsed, &source.database, scope.as_ref());
     let sort = match (&parsed.sort, &scope) {
         (Some(sort), _) => sort.clone(),
-        (None, Some(owner)) if parsed.direct && parsed.text.is_none() => reader.sort_of(owner)?,
+        (None, Some(scope)) if parsed.direct && parsed.text.is_none() => {
+            reader.sort_of(&scope.collection)?
+        }
         (None, _) => Sort::Title,
     };
-    let (key, direction, path) = sort.key_sql("?");
+    let (key, direction, path) = sort.sql();
     let mut page = Sql::default();
-    page.push(&with.text, with.params.iter().cloned());
     page.push(
         &format!("SELECT {NODE}, MIN({key}) AS sort_key"),
         path.map(Value::String),
@@ -355,7 +407,6 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
     let more = hits.len() > parsed.limit;
     hits.truncate(parsed.limit);
     let mut total = Sql::default();
-    total.push(&with.text, with.params.iter().cloned());
     total.push("SELECT COUNT(DISTINCT n.id) AS n", []);
     total.push(&from.text, from.params);
     let count = reader
@@ -365,7 +416,18 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
     let ids: Vec<String> = hits.iter().map(|hit| hit.node.id.clone()).collect();
     let incoming = reader.links_in(&ids)?;
     let mut extensions = file_extensions(&reader, &ids)?;
-    let holders = shown_in(&reader, parsed, scope.as_ref(), &with, &ids)?;
+    let holders = shown_in(&reader, parsed, scope.as_ref(), &ids)?;
+    // Of a topic's list: the module of each, and which of them it contains; what
+    // else is in it carries its tag.
+    let topic = scope.as_ref().map(|scope| &scope.collection);
+    let (mut modules, contained) =
+        match topic.filter(|topic| parsed.direct && topic.node.tag.is_some()) {
+            Some(topic) => {
+                let own = holders_in(&reader, &json!([topic.id()]).to_string(), &ids)?;
+                (reader.modules(&ids)?, Some(own))
+            }
+            None => (HashMap::new(), None),
+        };
     let root = reader.root()?;
     let mut groups: Vec<GraphFindGroupVm> = Vec::new();
     let mut at: HashMap<Option<String>, usize> = HashMap::new();
@@ -395,6 +457,10 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
         groups[index].hits.push(GraphFindHitVm {
             incoming: incoming.get(hit.id()).copied().unwrap_or(0),
             file_extension: extensions.remove(hit.id()),
+            module: modules.remove(hit.id()),
+            tagged: contained
+                .as_ref()
+                .is_some_and(|contained| !contained.contains_key(hit.id())),
             node: hit.node,
         });
     }
@@ -409,31 +475,35 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
 }
 
 /// The collection a search goes under, which must be an active one here.
-pub(crate) fn scope(reader: &Reader<'_>, parsed: &Parsed) -> Result<Option<Item>, RiverError> {
+pub(crate) fn scope(reader: &Reader<'_>, parsed: &Parsed) -> Result<Option<Scope>, RiverError> {
     let Some(id) = &parsed.collection else {
         return Ok(None);
     };
     let collection = reader.node(id)?.filter(Item::collection);
-    collection.map(Some).ok_or(RiverError::Unknown)
+    let collection = collection.ok_or(RiverError::Unknown)?;
+    let under = match parsed.direct {
+        true => String::new(),
+        false => under(reader, &collection)?,
+    };
+    Ok(Some(Scope { collection, under }))
 }
 
 /// The collection each of `ids`, hits of `parsed`, is shown in.
 fn shown_in(
     reader: &Reader<'_>,
     parsed: &Parsed,
-    scope: Option<&Item>,
-    with: &Sql,
+    scope: Option<&Scope>,
     ids: &[String],
 ) -> Result<HashMap<String, Item>, RiverError> {
     Ok(match scope {
         // A collection's direct members: every hit is its member.
-        Some(collection) if parsed.direct => ids
+        Some(Scope { collection, .. }) if parsed.direct => ids
             .iter()
             .map(|id| (id.clone(), collection.clone()))
             .collect(),
         // Under a collection: a holder inside the scope, else the first.
-        Some(_) => {
-            let mut inside = holders_in(reader, with, ids)?;
+        Some(scope) => {
+            let mut inside = holders_in(reader, &scope.under, ids)?;
             let outside: Vec<String> = ids
                 .iter()
                 .filter(|id| !inside.contains_key(*id))
@@ -451,17 +521,17 @@ fn shown_in(
 /// How many ids one statement is given.
 const AMONG: usize = 500;
 
-/// Those of `ids` that are nodes `parsed` lets through.
+/// Those of `ids` that are nodes `parsed` lets through under `scope`.
 pub(crate) fn among(
     reader: &Reader<'_>,
     parsed: &Parsed,
+    scope: Option<&Scope>,
     ids: &[String],
 ) -> Result<HashSet<String>, RiverError> {
-    let (with, from) = body(parsed, reader.domain);
+    let from = body(parsed, reader.domain, scope);
     let mut through = HashSet::with_capacity(ids.len());
     for part in ids.chunks(AMONG) {
         let mut sql = Sql::default();
-        sql.push(&with.text, with.params.iter().cloned());
         sql.push("SELECT DISTINCT n.id AS id", []);
         sql.push(&from.text, from.params.iter().cloned());
         sql.push(
@@ -478,7 +548,7 @@ pub(crate) fn among(
 pub(crate) fn placed(
     reader: &Reader<'_>,
     parsed: &Parsed,
-    scope: Option<&Item>,
+    scope: Option<&Scope>,
     ids: &[String],
 ) -> Result<HashMap<String, GraphPlacedNodeVm>, RiverError> {
     if ids.is_empty() {
@@ -492,8 +562,7 @@ pub(crate) fn placed(
         .chain(river::ids(ids))
         .collect();
     let nodes = reader.items(&reader.query(&sql, &params)?);
-    let (with, _) = body(parsed, reader.domain);
-    let holders = shown_in(reader, parsed, scope, &with, ids)?;
+    let holders = shown_in(reader, parsed, scope, ids)?;
     let incoming = reader.links_in(ids)?;
     let mut extensions = file_extensions(reader, ids)?;
     let root = reader.root()?;
@@ -570,35 +639,34 @@ pub(crate) fn extension_of(name: &str) -> Option<String> {
     .then(|| ext.to_ascii_lowercase())
 }
 
-/// Each of `ids`' holder inside the scope `with` defines (the collection
-/// or a collection under it): the active collection holding it by an
-/// active `contains` edge, the earliest order key first, then title, id.
+/// Each of `ids`' holder among the collections `under` lists: the active
+/// collection holding it by an active `contains` edge, the earliest order key
+/// first, then title, id.
 fn holders_in(
     reader: &Reader<'_>,
-    with: &Sql,
+    under: &str,
     ids: &[String],
 ) -> Result<HashMap<String, Item>, RiverError> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut sql = Sql::default();
-    sql.push(&with.text, with.params.iter().cloned());
-    sql.push(
-        &format!(
-            "SELECT e.to_id AS child, {NODE}, \
-               MIN(json_extract(e.properties, '$.order_key')) AS order_key \
-             FROM kg_edges e JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.from_id \
-             WHERE e.graph = ? AND e.type = 'contains' AND e.lifecycle = 'active' \
-             AND n.kind = 'Collection' AND {ACTIVE} AND e.from_id IN (SELECT id FROM scope) \
-             AND e.to_id IN ({}) \
-             GROUP BY e.to_id, n.id \
-             ORDER BY e.to_id, order_key IS NULL, order_key, n.title, n.id",
-            river::placeholders(ids.len())
-        ),
-        std::iter::once(json!(reader.domain)).chain(river::ids(ids)),
+    let sql = format!(
+        "SELECT e.to_id AS child, {NODE}, \
+           MIN(json_extract(e.properties, '$.order_key')) AS order_key \
+         FROM kg_edges e JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.from_id \
+         WHERE e.graph = ? AND e.type = 'contains' AND e.lifecycle = 'active' \
+         AND n.kind = 'Collection' AND {ACTIVE} \
+         AND e.from_id IN (SELECT value FROM json_each(?)) AND e.to_id IN ({}) \
+         GROUP BY e.to_id, n.id \
+         ORDER BY e.to_id, order_key IS NULL, order_key, n.title, n.id",
+        river::placeholders(ids.len())
     );
+    let params: Vec<Value> = [json!(reader.domain), json!(under)]
+        .into_iter()
+        .chain(river::ids(ids))
+        .collect();
     let mut out = HashMap::new();
-    for row in reader.query(&sql.text, &sql.params)? {
+    for row in reader.query(&sql, &params)? {
         if let (Some(child), Some(item)) =
             (river::text(&row, "child"), Item::of(&row, reader.domain))
         {

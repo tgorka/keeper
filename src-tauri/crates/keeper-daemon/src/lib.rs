@@ -46,6 +46,8 @@ pub mod attach;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod bound;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod calendar;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod companion;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod daemon_hq;
@@ -175,8 +177,8 @@ type Domains = std::convert::Infallible;
 /// The one module list (KD/AD-1), in order: `app`, `link` (KD/AD-8: it
 /// reads the runtime's bound domains, as `app.domains` does); with no domain bound
 /// (the start, and every phone) `files` with no binding, else the bound
-/// modules (`graph`, `accounts`, `jobs`, `files`, `notes`, and with an `Hq`
-/// `sessions`, `agents`, `hq`); then `a2ui`, `companion` and `messages` (macOS
+/// modules (`graph`, `accounts`, `jobs`, `files`, `notes`, `calendar`, and with an
+/// `Hq` `sessions`, `agents`, `hq`); then `a2ui`, `companion` and `messages` (macOS
 /// and Linux, CO/AD-3, D-53) and `wire` when this process lists them (`extra`).
 fn modules(domains: Option<Domains>, extra: Vec<Arc<dyn Module>>) -> Vec<Arc<dyn Module>> {
     let mut modules: Vec<Arc<dyn Module>> =
@@ -498,6 +500,8 @@ type Wired = Box<dyn FnOnce(&LocalDispatcher)>;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests_calendar;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_forged;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]

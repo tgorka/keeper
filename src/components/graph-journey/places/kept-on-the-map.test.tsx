@@ -4,12 +4,13 @@
  * list and in a table.
  */
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { answer, back, goTo, NO_PINS, opened, rig, settle } from "@/test/river-map-rig";
 import { RIVER_DRIVES, RIVER_IDS } from "../../../../dev/river-fixture";
 import { driveKey } from "../atlas";
+import { RIVER_MENU } from "../pressed";
 import { NO_QUESTION, type SearchQuestion } from "../search-question";
 import type { PlacesDoc } from "./contract";
 import { newSearch } from "./kept-search";
@@ -29,6 +30,9 @@ const stands = async () => {
   await waitFor(() => expect(answer()).not.toBeNull());
   await settle(200);
 };
+
+// A menu comes with its press (`pressed.test.tsx`): here it is there at once.
+beforeAll(() => RIVER_MENU.load());
 
 afterEach(() => {
   resetCoreClientForTest();

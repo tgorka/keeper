@@ -81,6 +81,16 @@ function declare(...fills: string[]): void {
   });
 }
 
+/** The registry with `fill` alone in `node/view/v1`, however many modules keeper has by now. */
+function declareOnly(fill: string): void {
+  const { registry } = shellRegistryStore.getState();
+  if (registry === null) throw new Error("no registry");
+  const slots = registry.slots.map((slot) =>
+    slot.id === VIEW ? { ...slot, fills: slot.fills.filter(({ id }) => id === fill) } : slot,
+  );
+  shellRegistryStore.setState({ registry: { ...registry, slots } });
+}
+
 /** `ms` later, with the chunks that were asked for until then. */
 const pass = (ms: number) =>
   act(async () => {
@@ -145,6 +155,7 @@ describe("the nodes of a module (E03-REQ-02, E03-REQ-03)", () => {
     given = [];
     standing = 0;
     bound.views = { "recordings.view": Probe };
+    declareOnly("recordings.view");
     const watched: string[] = [];
     const transport: CoreTransport = {
       async call(operation, input) {

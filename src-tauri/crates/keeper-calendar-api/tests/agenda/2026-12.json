@@ -1,0 +1,56 @@
+{
+  "schema": "keeper.agenda.v1",
+  "calendar": {
+    "id": "primary",
+    "title": "Work",
+    "color": "#3f51b5",
+    "url": "https://calendar.google.com/"
+  },
+  "month": "2026-12",
+  "events": [
+    {
+      "id": "7r1k",
+      "title": "Planning",
+      "status": "confirmed",
+      "start": "2026-12-23T10:00:00+01:00",
+      "end": "2026-12-23T11:00:00+01:00",
+      "all_day": false,
+      "place": "Room 2",
+      "response": "needs_action",
+      "people": [
+        {
+          "name": "Ada",
+          "address": "ada@example.org",
+          "response": "needs_action"
+        },
+        {
+          "name": "Grace",
+          "address": "grace@example.org",
+          "response": "accepted"
+        }
+      ],
+      "url": "https://www.google.com/calendar/event?eid=N3IxayBhZGFAZXhhbXBsZS5vcmc"
+    },
+    {
+      "id": "standup_20261228T080000Z",
+      "title": "Standup",
+      "status": "confirmed",
+      "start": "2026-12-28T09:00:00+01:00",
+      "end": "2026-12-28T09:15:00+01:00",
+      "all_day": false,
+      "people": [],
+      "url": "https://www.google.com/calendar/event?eid=c3RhbmR1cF8yMDI2MTIyOFQwODAwMDBaIGFkYUBleGFtcGxlLm9yZw"
+    },
+    {
+      "id": "trip",
+      "title": "Trip to the sea",
+      "status": "tentative",
+      "start": "2026-12-30",
+      "end": "2027-01-03",
+      "all_day": true,
+      "place": "Gdynia",
+      "people": [],
+      "url": "https://www.google.com/calendar/event?eid=dHJpcCBhZGFAZXhhbXBsZS5vcmc"
+    }
+  ]
+}

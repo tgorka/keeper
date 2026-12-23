@@ -365,6 +365,7 @@ pub(crate) fn domains(
         return wanted;
     }
     let embedder = embedder();
+    let general = hq.general_replica();
     for source in hq.sources() {
         // Its domain is being let go, and its index with it.
         if source.replica.state().link == LinkState::Closed {
@@ -375,8 +376,13 @@ pub(crate) fn domains(
             wanted.logs.push(texts);
             continue;
         }
+        // The general domain goes by its own document alone.
+        let default = general
+            .clone()
+            .filter(|general| !Arc::ptr_eq(general, &source.replica));
         wanted.domains.push(Domain {
             server: server.to_owned(),
+            default,
             file: databases::search_index(data_dir, &address, &source.database, &source.actor),
             source,
             texts: Arc::new(texts),
@@ -607,6 +613,7 @@ mod tests {
         let file = dir.join(format!("{name}.search"));
         move |_| Wanted {
             domains: vec![Domain {
+                default: None,
                 server: SERVER.to_owned(),
                 source: source.clone(),
                 file: file.clone(),

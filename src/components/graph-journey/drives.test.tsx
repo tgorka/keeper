@@ -5,7 +5,7 @@
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphEditInput, ViewNode } from "@/lib/core/gen/operations";
 import { openedLinkStore } from "@/lib/links/open-link";
@@ -32,11 +32,15 @@ import {
   resetDriveIconsForTest,
 } from "./drive-icons";
 import { driveLetters } from "./drive-marks";
+import { RIVER_MENU } from "./pressed";
 import RiverView, { resetFollowedLinksForTest } from "./river-view";
 import type { JourneyShell } from "./shell-port";
 import { FIRST_WAIT_MS } from "./use-river";
 
 const PICTURE = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"/>';
+
+// A menu comes with its press (`pressed.test.tsx`): here it is there at once.
+beforeAll(() => RIVER_MENU.load());
 
 function rig(options: RiverTransportOptions = {}): RiverTransport {
   const transport = riverTransport({ domains: RIVER_DRIVES, ...options });
