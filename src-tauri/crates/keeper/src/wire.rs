@@ -94,7 +94,7 @@ pub(crate) fn state() -> Option<Arc<keeper_daemon::state::StateStore>> {
 /// Open `wire/state.db` under `lock` (its one-time migration first) into
 /// [`STATE`]. A store that does not open is logged: the switches then read
 /// off and Settings changes nothing.
-async fn open_state(lock: Arc<DataLock>) {
+pub(crate) async fn open_state(lock: Arc<DataLock>) {
     let opened = tauri::async_runtime::spawn_blocking(move || {
         let store = keeper_daemon::state::StateStore::open(&lock)?;
         // Story E05 S2 (D-3): the embedded app holds the store too, so the

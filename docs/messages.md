@@ -396,7 +396,9 @@ one:
   (`src/lib/people/readers.ts`; `readers-question.tsx` shows it over whatever asked). The readers are the companion's, from
   the domain's directory (`keeper-daemon/src/drive_readers.rs`), of the server and as the person this device is paired
   with now. A yes is kept in `wire/state.db` for that drive and exactly those readers, by digests that name nobody: with
-  anyone more or fewer it is asked again, and also when they changed under the question. When keeper does not know who reads
+  anyone more or fewer it is asked again, and also when they changed under the question. In daemon mode the window asks
+  keeperd for both (`drive_readers`, `drive_readers_agree`); whichever process hosts the core opens that one store, so a
+  yes said in one mode holds in the other. When keeper does not know who reads
   it, it says so and asks each time. Where nobody can be asked nothing is written. Taking out asks nothing.
 - `linkToSession` changes no text that is not the last one: none while a file of that folder waits in this device's queue, and none while
   the drive still answers the revision that was last written over from here. It waits five seconds for a later one, then says

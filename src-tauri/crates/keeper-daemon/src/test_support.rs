@@ -311,6 +311,18 @@ pub fn keeperd_beside(
     Headless::start_beside(lock, keeper_wire::Limits::default(), server).expect("keeperd starts")
 }
 
+/// Somebody of `domain`'s directory in its replica (at `path`): a `person` or an
+/// `agent`, who reads its drives.
+pub fn seed_an_actor(path: &Path, domain: &str, id: &str, kind: &str, name: &str) {
+    let conn = rusqlite::Connection::open(path).expect("the replica");
+    conn.execute(
+        "INSERT INTO actors(id, kind, display_name, dir, created_at_ms, author_actor, \
+         author_client, _syncular_version) VALUES (?1, ?2, ?3, ?4, 1, 'ana', 'dev1', 1)",
+        [id, kind, name, domain],
+    )
+    .expect("an actor");
+}
+
 /// `tgdrive`'s replica (at `path`) as if its files had synced: one drive
 /// `tg` whose root holds `notes/a.md` (in the manifest, not on this
 /// device).

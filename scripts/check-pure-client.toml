@@ -396,7 +396,6 @@ S4 = [
 "fn:account_ipc::rename_to:hq" = "embedded side of `device_name_set`/`_reset`; daemon mode renames through keeperd first (their own reaches are listed for S4)"
 "fn:account_ipc::rename_to:refuses" = "embedded side of `device_name_set`/`_reset`; daemon mode renames through keeperd first (their own reaches are listed for S4)"
 "fn:account_ipc::rename_to:zones" = "embedded side of `device_name_set`/`_reset`; daemon mode renames through keeperd first (their own reaches are listed for S4)"
-"fn:drive_readers_ipc::asked:refuses" = "embedded side of relayed commands: every caller relays first (`relayed!` / `if in_daemon_mode()`)"
 "fn:files_drives::FilesHistory::new:drives" = "`files_drives` internals behind `held`/`open`/`sessions_drive`: sinks, listed with every caller (S1)"
 "fn:files_drives::drive_folder:drives" = "`files_drives` internals behind `held`/`open`/`sessions_drive`: sinks, listed with every caller (S1)"
 "fn:files_drives::opener:drives" = "`files_drives` internals behind `held`/`open`/`sessions_drive`: sinks, listed with every caller (S1)"
