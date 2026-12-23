@@ -25,7 +25,21 @@ export function editFake(text: string, key: Key, value: string, remove: boolean)
     : `---\n${line}\n---\n${text}`;
 }
 
+/** Who reads each drive of the rig, and whether the person said yes to them there. */
+const READERS = [
+  { id: "ana", name: "Ana", agent: false },
+  { id: "bo", name: "Bo", agent: false },
+  { id: "scribe", name: "Scribe", agent: true },
+];
+const said = new Set<string>();
+const driveOf = ({ domain, drive }: Record<string, unknown>) => `${domain}/${drive}`;
+
 export const sessionLinkHandlers: Handlers = {
+  drive_readers: (at) => ({ readers: READERS, agreed: said.has(driveOf(at)) }),
+  drive_readers_agree: (at) => {
+    said.add(driveOf(at));
+    return true;
+  },
   session_links_edit: ({ text, key, value, remove }) =>
     editFake(String(text), key as Key, String(value), remove === true),
 };
@@ -61,10 +75,10 @@ export function sessionReadme(
   };
 }
 
-const refused = (code: string, reason: string) => ({
+const refused = (code: string, reason: string, words = "says the fake") => ({
   code,
   reason,
-  message: `${reason}, says the fake`,
+  message: `${reason}, ${words}`,
   retryable: code === "UNAVAILABLE",
 });
 
@@ -113,6 +127,9 @@ export function sessionDrives(documents: readonly FakeDocument[]) {
     page: 1000,
   };
   let reads = 0;
+  /** Each graph's revision: it moves with whatever this device hears of its domain. */
+  const revisions = new Map<string, number>();
+  const move = (domain: string) => revisions.set(domain, (revisions.get(domain) ?? 0) + 1);
   const folderId = (domain: string, drive: string, path: string) =>
     `dir:${domain}:${drive}:${path}`;
   const folderNode = (domain: string, path: string) => `n:${domain}:${path}`;
@@ -183,6 +200,10 @@ export function sessionDrives(documents: readonly FakeDocument[]) {
   });
   /** The two questions a session's links ask: the documents with a key, and where one document is. */
   const query = (domain: string, input: Record<string, unknown>) => {
+    const revision = String(revisions.get(domain) ?? 0);
+    if (input.check === true) {
+      return { ok: true, columns: [], rows: [], truncated: false, problem: null, revision };
+    }
     const asked = String(input.query);
     const [, wanted = ""] = /WHERE file\.`okf:extra`\.(\w+)/.exec(asked) ?? [];
     const [, skip = "0"] = /SKIP (\d+)/.exec(asked) ?? [];
@@ -211,6 +232,7 @@ export function sessionDrives(documents: readonly FakeDocument[]) {
       rows: rows.slice(from, from + most),
       truncated: rows.length > from + most,
       problem: null,
+      revision,
     };
   };
 
@@ -220,7 +242,7 @@ export function sessionDrives(documents: readonly FakeDocument[]) {
       return { domains: domains.map((domain) => ({ server: "https://hq.example", domain })) };
     }
     const { domain } = input.target as { domain: string };
-    if (away.has(domain)) throw refused("UNAVAILABLE", "graph_unavailable");
+    if (away.has(domain)) throw refused("UNAVAILABLE", fake.says.reason, fake.says.words);
     switch (operation) {
       case "files.ls":
         return list(domain, input);
@@ -242,6 +264,7 @@ export function sessionDrives(documents: readonly FakeDocument[]) {
         const file = files.find(({ node }) => node === edit.node_id);
         if (file === undefined || !state.maps) return { ok: false, kept: false, sentence: "No." };
         file.known = edit.text;
+        move(domain);
         return { ok: true, kept: true, sentence: "" };
       }
       default:
@@ -249,8 +272,23 @@ export function sessionDrives(documents: readonly FakeDocument[]) {
     }
   };
 
-  return {
+  const fake = {
     calls,
+    /** What a drive that does not answer says of itself. */
+    says: { reason: "graph_unavailable", words: "says the fake" },
+    /** How often a graph was asked for the documents with a list. */
+    lists: () =>
+      calls.filter(
+        ({ operation, input }) =>
+          operation === "graph.cypher" && String(input.query).includes("IS NOT NULL"),
+      ).length,
+    /** The person left `domain`: it is not on this device any more. */
+    leave(domain: string) {
+      for (let at = files.length - 1; at >= 0; at -= 1) {
+        if (files[at].domain === domain) files.splice(at, 1);
+      }
+      revisions.delete(domain);
+    },
     /** Domains that are held and do not answer now. */
     away,
     state,
@@ -280,4 +318,5 @@ export function sessionDrives(documents: readonly FakeDocument[]) {
       for (const file of files) if (file.path === path) change(file, text);
     },
   };
+  return fake;
 }

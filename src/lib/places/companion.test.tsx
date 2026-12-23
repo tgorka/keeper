@@ -26,7 +26,11 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   wireSettingsGet: vi.fn(),
   wireSettingsSet: vi.fn(),
 }));
-vi.mock("@/lib/ipc/messenger/addresses", () => ({ roomsAt: vi.fn() }));
+vi.mock("@/lib/ipc/messenger/addresses", () => ({ roomsAt: vi.fn(), roomUris: vi.fn() }));
+vi.mock("@/lib/ipc/messenger/drive-readers", () => ({
+  driveReaders: vi.fn(async () => ({ readers: [], agreed: true })),
+  driveReadersAgree: vi.fn(async () => true),
+}));
 vi.mock("@/lib/ipc/messenger/session-links", () => ({ sessionLinksEdit: vi.fn() }));
 vi.mock("@/lib/ipc/messenger/window", () => ({ messagesOpen: vi.fn(async () => true) }));
 
@@ -768,6 +772,25 @@ describe("the Companion feed", () => {
     await later();
     expect(place()).toBeDefined();
     expect(inset()).toEqual([]);
+  });
+
+  it("looks up the rooms of the shelf that is shown, and of no other", async () => {
+    oneDrive();
+    const ferry = sessionReadme("harbor", "active/2026-12-21-ferry", {
+      t3_projects: ["env-fixture/ferry"],
+      rooms: ["matrix:roomid/away:h"],
+    });
+    connectOver("on", readme(["matrix:roomid/pier:h"]), ferry);
+    render(<CompanionPlace />);
+    act(() => showPlaces(["companion"]));
+    await later();
+    expect(inset()).toHaveLength(2);
+    vi.mocked(roomsAt).mockClear();
+    // The archive has conversations of the harbor's project alone.
+    act(() => place()?.face.choices?.[0].choose("archived"));
+    await later();
+    expect(inset()).toEqual(["Pier"]);
+    expect(vi.mocked(roomsAt).mock.calls).toEqual([[["matrix:roomid/pier:h"]]]);
   });
 
   it("asks nothing of the sessions while the companion is off", async () => {

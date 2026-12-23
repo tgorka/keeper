@@ -8,10 +8,11 @@ import { useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { IconHint } from "@/components/ui/tooltip";
-import { logFailure, sayFailure } from "@/lib/failure";
+import { sayFailure } from "@/lib/failure";
 import { journeyOpenWindow } from "@/lib/ipc/client";
 import { viewLink } from "@/lib/links/keeper-link";
 import { openKeeperLink } from "@/lib/links/open-link";
+import { logCode } from "@/lib/people/people";
 import {
   inMainWindow,
   type RoomSession,
@@ -43,7 +44,7 @@ function SessionsOfRoom({ roomId }: Pick<RoomLinksProps, "roomId">) {
   const read = useCallback(async () => {
     const kept = main ? sessionsAreKept() : Promise.resolve(false);
     const mayAdd = kept.catch((raw: unknown) => {
-      logFailure("roomLinks.kept")(raw);
+      logCode("roomLinks.kept")(raw);
       return false;
     });
     return { ...(await sessionsOfRoom(roomId)), mayAdd: await mayAdd };

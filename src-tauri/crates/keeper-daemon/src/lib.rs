@@ -54,6 +54,8 @@ mod desktop;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod document_facts;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod drive_readers;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod drives;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod headless;
