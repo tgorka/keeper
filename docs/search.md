@@ -344,8 +344,9 @@ for the drives the person lets agents read ([Local API](local-api.md)).
 more than those.
 
 With no keeper running, `keeper-cli` reads a `--state` of its own by itself. `keeper-cli serve` keeps
-an index there, as `<state>/<drive>.search`. Where there is none, `graph.search` goes by names,
-descriptions and properties and says so.
+an index there, as `<state>/<drive>.search`, of each drive it lists, and fetches the notes that are only
+on the server for it, as keeper does, into `<state>/<drive>.files`. A command run once fetches nothing.
+Where there is no index, `graph.search` goes by names, descriptions and properties and says so.
 
 **Ask for the names first.** `graph.vocabulary` prints each as a query writes it, ready to paste.
 

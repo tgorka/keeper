@@ -32,6 +32,7 @@ import { useMenuActions } from "@/hooks/use-menu-actions";
 import { useNewChatShortcut } from "@/hooks/use-new-chat-shortcut";
 import { useNotesShortcut } from "@/hooks/use-notes-shortcut";
 import { useQuickSwitcher } from "@/hooks/use-quick-switcher";
+import { useQuitting } from "@/hooks/use-quitting";
 import { useRecordingHotkey } from "@/hooks/use-recording-hotkey";
 import { useRecordingShortcut } from "@/hooks/use-recording-shortcut";
 import { useSearchShortcuts } from "@/hooks/use-search-shortcuts";
@@ -97,6 +98,8 @@ export function AppShell() {
   useSessionsShortcut();
   // Wire ⌘3 to the Approval Pane (Story 7.3).
   useApprovalShortcut();
+  // What was typed a moment ago is written before keeper quits.
+  useQuitting();
   // What leads to Approvals from a chat may do so here, where they are (D-53).
   useHasApprovals();
   // Wire ⌘K to toggle the command palette (Story 9.1).

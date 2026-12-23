@@ -2,10 +2,10 @@
  * What Settings › Companion says (companion E01 S6). What is the matter is keeper's own sentence
  * (`CompanionStatusVm.sentence`); the next step, and what a person reads before a yes, are here.
  */
-import type { CompanionDriveVm } from "@/lib/ipc/gen/CompanionDriveVm";
-import type { CompanionReaderVm } from "@/lib/ipc/gen/CompanionReaderVm";
 import type { CompanionReason } from "@/lib/ipc/gen/CompanionReason";
 import type { ThreadProjectVm } from "@/lib/ipc/gen/ThreadProjectVm";
+
+export { driveName, readerNames } from "@/lib/drive-words";
 
 export const COMPANION_TITLE = "Companion";
 /** Before the first connection: whose program it is, and what keeper will be able to do there. */
@@ -68,27 +68,10 @@ export const KEEP_CANCEL = "Cancel";
 export const KEEP_READERS_MOVED = "Who can read that drive changed just now. Choose a drive again.";
 export const KEEP_PROJECT_GONE = "That project is not in T3 Code any more. Choose again.";
 
-/** `Ana`, `Ana and Bo`, `Ana, Bo and Nixi`. */
-const listed = (names: readonly string[]): string =>
-  names.length < 2
-    ? names.join("")
-    : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
-
-/** The drive by its name, and by its domain where that says more. */
-export const driveName = ({ name, domain }: Pick<CompanionDriveVm, "name" | "domain">): string =>
-  name === domain ? name : `${name} (${domain})`;
-
 /** The project by its title, and by its folder where that says more. */
 export function projectName({ title, folder }: ThreadProjectVm): string {
   const name = title.trim() || folder || "Untitled project";
   return folder === null || folder === name ? name : `${name} (${folder})`;
-}
-
-/** Everyone who reads a drive, people first, the agents called so. */
-export function readerNames(readers: readonly CompanionReaderVm[]): string {
-  const people = readers.filter(({ agent }) => !agent).map(({ name }) => name);
-  const agents = readers.filter(({ agent }) => agent).map(({ name }) => `${name} (agent)`);
-  return listed([...people, ...agents]);
 }
 
 interface Stopped {

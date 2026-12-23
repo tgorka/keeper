@@ -125,6 +125,7 @@ vi.mock("@/lib/ipc/client", () => ({
   // Composer persistent drafts (Story 7.1): no stored draft; persist/clear are no-ops.
   loadDraft: vi.fn(async (): Promise<string | null> => null),
   saveDraft: vi.fn(async (): Promise<void> => {}),
+  keepDraft: vi.fn(async (): Promise<void> => {}),
   clearDraft: vi.fn(async (): Promise<void> => {}),
   // Cross-device draft mirror (Story 7.2): no remote draft; mirror writes are no-ops.
   loadRemoteDraft: vi.fn(async (): Promise<null> => null),

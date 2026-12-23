@@ -129,6 +129,8 @@ fn drop_tables(
     let conn = Connection::open(&path).map_err(sqlite("could not open keeper.db"))?;
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(sqlite("could not set a busy timeout"))?;
+    crate::registry::overwrites_what_it_deletes(&conn)
+        .map_err(sqlite("could not set secure_delete"))?;
     let present = |name: &str| -> Result<bool, CoreError> {
         conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",

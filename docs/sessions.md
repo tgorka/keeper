@@ -615,6 +615,9 @@ list it cannot change that way (over several lines in brackets, a map, the key w
 letters written as escapes) it leaves alone and says so. When the file changed since keeper read
 it, nothing is written and the person is asked again.
 
+Whoever reads the drive reads these lists, agents too. So before keeper adds a room or a person
+it names who that is and asks (`docs/messages.md`), once for a drive and those readers.
+
 The lists **grant nothing**. They are text anyone who may write to the drive can change, an
 agent too: a wrong entry is a wrong link, shown with its address or its path beside the name,
 and opened only when the person presses it. A room that none of the person's accounts is in,

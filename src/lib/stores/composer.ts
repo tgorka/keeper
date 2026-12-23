@@ -34,6 +34,11 @@ export type PendingContext =
        * context's identity, never sent as a key.
        */
       eventId?: string;
+      /**
+       * The reply goes into the thread the original is in, though it is made in the room
+       * (D-53). Known when the reply begins: the original may leave the timeline.
+       */
+      intoThread?: boolean;
     }
   | {
       mode: "edit";
@@ -48,6 +53,8 @@ export interface ReplyTarget {
   bodyPreview: string;
   /** The original's event, for a reply an Undo gave back (Story 101.3, R447). */
   eventId?: string;
+  /** Whether the reply goes into the original's thread, made in the room (D-53). */
+  intoThread?: boolean;
 }
 
 /** An edit target: the own message's key plus its current body to prefill. */
@@ -174,7 +181,7 @@ export function createComposerStore(): StoreApi<ComposerState> {
     focusNonce: 0,
     focusWhenReady: null,
     submitting: null,
-    startReply: ({ targetKey, sender, bodyPreview, eventId }) =>
+    startReply: ({ targetKey, sender, bodyPreview, eventId, intoThread }) =>
       // Reply leaves the typed draft alone: no stash, clear any prior edit stash.
       set({
         pending: {
@@ -183,6 +190,7 @@ export function createComposerStore(): StoreApi<ComposerState> {
           sender,
           bodyPreview,
           ...(eventId === undefined ? {} : { eventId }),
+          ...(intoThread === true ? { intoThread } : {}),
         },
         stashedDraft: null,
       }),

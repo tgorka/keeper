@@ -55,6 +55,8 @@ pub(crate) fn open(data_dir: &Path) -> Result<Connection, CoreError> {
         .map_err(|e| CoreError::Internal(format!("could not set busy timeout: {e}")))?;
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|e| CoreError::Internal(format!("could not set WAL mode: {e}")))?;
+    crate::registry::overwrites_what_it_deletes(&conn)
+        .map_err(|e| CoreError::Internal(format!("could not set secure_delete: {e}")))?;
     // One row per configured AI provider (Story 61.1, FR-369). The health
     // snapshot is three scalars rather than a blob (AD-139): `health_state` is
     // the only thing a listing filters on, and a JSON column would make it

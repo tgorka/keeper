@@ -1523,12 +1523,17 @@ export async function setHonorRemoteDeletions(enabled: boolean): Promise<void> {
 
 /**
  * Persist the composer draft for `(accountId, roomId)` (Story 7.1, AD-15). Upserts
- * the trimmed `body` into the `drafts` table in `keeper.db`. Called fire-and-forget
- * on the debounced keystroke path, so callers `void` it and never await — a failure
- * must never block typing. Resolves once persisted. The body is never logged.
+ * the trimmed `body` into the `drafts` table in `keeper.db`. A composer writes through
+ * `src/lib/draft-writes.ts`, which keeps a chat's writes in their order, and never awaits
+ * it — a failure must never block typing. Resolves once persisted. The body is never logged.
  */
 export async function saveDraft(accountId: string, roomId: string, body: string): Promise<void> {
   await invoke<void>("set_draft", { accountId, roomId, body });
+}
+
+/** As {@link saveDraft} where the chat has no draft; one that it has stays as it is. */
+export async function keepDraft(accountId: string, roomId: string, body: string): Promise<void> {
+  await invoke<void>("set_draft", { accountId, roomId, body, whereNone: true });
 }
 
 /**
@@ -1543,10 +1548,16 @@ export async function loadDraft(accountId: string, roomId: string): Promise<stri
 /**
  * Delete the composer draft for `(accountId, roomId)` (Story 7.1). Idempotent — a
  * no-op when no draft exists (a successful send, or the body trimmed to empty).
- * Fired fire-and-forget alongside the keystroke path; callers `void` it.
+ * Fired fire-and-forget alongside the keystroke path; callers `void` it. With `own`, only a
+ * draft that reads as one of them goes. Answers whether one stays: another window's (D-53).
  */
-export async function clearDraft(accountId: string, roomId: string): Promise<void> {
-  await invoke<void>("delete_draft", { accountId, roomId });
+export async function clearDraft(
+  accountId: string,
+  roomId: string,
+  own?: readonly string[],
+): Promise<boolean> {
+  const given = own === undefined ? {} : { own };
+  return await invoke<boolean>("delete_draft", { accountId, roomId, ...given });
 }
 
 /**
@@ -8213,14 +8224,26 @@ export async function agentsDefaultChooserDismiss(): Promise<void> {
   await invoke<null>("agents_default_chooser_dismiss");
 }
 
-/** Said by Rust when what the river map keeps changed in any window. Payload-free: read it again. */
-export const JOURNEY_PLACES_CHANGED_EVENT = "keeper://journey-places-changed";
+/**
+ * From now on `onChanged` hears that what the river map keeps changed in any window: read it again. For
+ * as long as this page is there, and one listener a window: a page that asks again replaces it.
+ */
+export async function journeyPlacesWatch(onChanged: () => void): Promise<void> {
+  await subscribe<null>("journey_places_watch", onChanged);
+}
 
-/** Subscribe to {@link JOURNEY_PLACES_CHANGED_EVENT}; resolves with an unlisten function. */
-export async function listenJourneyPlacesChanged(onChanged: () => void): Promise<() => void> {
-  return await listen(JOURNEY_PLACES_CHANGED_EVENT, () => {
-    onChanged();
-  });
+/**
+ * Hold the close of the map window this page is in: `onAsked` hears of it instead, and
+ * {@link journeyClose} finishes it. With `null` the system closes the window again, and asks no page.
+ */
+export async function journeyHoldClose(onAsked: (() => void) | null): Promise<void> {
+  if (onAsked === null) await invoke<void>("journey_hold_close", { channel: null });
+  else await subscribe<null>("journey_hold_close", onAsked);
+}
+
+/** Close the map window this page is in, past its hold. */
+export async function journeyClose(): Promise<void> {
+  await invoke<void>("journey_close");
 }
 
 /** The river map's flags, saved searches and seen notices on this device (epic-journey-places). */

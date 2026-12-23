@@ -615,10 +615,12 @@ export function CompanionPlace() {
     }
   }, []);
   const { folders } = useDriveFolders(here ? findFolders : null);
-  const keys = useMemo(() => {
-    const rows = [...(active?.rows ?? []), ...(other?.page?.rows ?? [])];
-    return [...new Set(rows.map(({ project }) => project.key))].sort();
-  }, [active, other]);
+  // Of the shelf that is shown: a room is looked up for its row and for nothing else.
+  const page = shelf === "active" ? active : other?.page;
+  const keys = useMemo(
+    () => [...new Set(page?.rows.map(({ project }) => project.key))].sort(),
+    [page],
+  );
   const sessions = useProjectSessions(keys, here, seen, moved);
   const nowMs = useNow(here && seen && active?.live !== true);
 

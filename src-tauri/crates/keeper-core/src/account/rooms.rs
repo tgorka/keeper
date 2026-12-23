@@ -28,7 +28,7 @@ use ts_rs::TS;
 use super::bridged::{bridged, bridged_among, mark_made, stand_in, Bridge, Bridged, Told};
 use super::AccountManager;
 use crate::bridge;
-use crate::bridges::{self, data};
+use crate::bridges;
 use crate::error::{CoreError, TimelineError};
 
 /// How many people one answer carries.
@@ -161,38 +161,21 @@ fn handle_of(user: &UserId) -> String {
 }
 
 /// The network whose bridge made `user` up: the one rule of their names
-/// ([`stand_in`]) **and** that bridge there, by a room it says it made or by a bot
-/// of its in one of the person's rooms. A name alone is somebody's name.
+/// ([`stand_in`]) **and** that very bridge there, by one of the person's rooms that is
+/// known to be its. A name alone is somebody's name, and so is a bot's.
 async fn stand_in_of(client: &Client, user: &UserId) -> Option<&'static str> {
     let me = client.user_id()?;
     let made_up = stand_in(user, me)?;
-    let prefix = if made_up.self_hosted {
-        data::SELF_HOSTED_BOT_PREFIX
-    } else {
-        ""
-    };
-    let bots: Vec<OwnedUserId> = data::known_bots()
-        .ok()?
-        .bots
-        .iter()
-        .filter(|known| known.network_id == made_up.network)
-        .flat_map(|known| &known.localparts)
-        .filter_map(|bot| UserId::parse(format!("@{prefix}{bot}:{}", me.server_name())).ok())
-        .collect();
     let told = Told::load(client).await;
     for room in client.joined_rooms() {
-        if let Bridged::By(bridge) = bridged_among(&room, me, &told).await {
-            if bridge.network == made_up.network && bridge.own == Some(made_up.self_hosted) {
-                return Some(made_up.network);
-            }
-        }
-        let targets = room.direct_targets();
-        for bot in &bots {
-            if targets.iter().any(|with| with.as_user_id() == Some(bot))
-                || matches!(room.get_member_no_sync(bot).await, Ok(Some(_)))
-            {
-                return Some(made_up.network);
-            }
+        let whose = bridged_among(&room, me, &told).await;
+        let Bridged::By(bridge) = &whose else {
+            continue;
+        };
+        let there = bridge.network == made_up.network
+            && (bridge.own.as_ref()).is_some_and(|own| own.self_hosted == made_up.self_hosted);
+        if there && (made_up.id.is_some() || whose.is_own_bot(user)) {
+            return Some(made_up.network);
         }
     }
     None
@@ -231,6 +214,19 @@ fn words(message: &str) -> String {
     said.trim_end_matches('.').to_owned()
 }
 
+/// What the log is told of `error`: its kind and the status, and nothing the
+/// server, the person or an address says. They are on the page.
+fn kind_of(error: &matrix_sdk::Error) -> (&'static str, Option<u16>) {
+    let matrix_sdk::Error::Http(http) = error else {
+        return ("not asked", None);
+    };
+    match error.as_client_api_error() {
+        Some(refusal) => ("refused", Some(refusal.status_code.as_u16())),
+        None if matches!(&**http, HttpError::Reqwest(_)) => ("no answer", None),
+        None => ("unreadable answer", None),
+    }
+}
+
 const LATE: &str = "The server did not do it in time.";
 
 /// Why the server did not do what was asked.
@@ -262,7 +258,8 @@ async fn within<T>(
 ) -> Result<T, String> {
     match tokio::time::timeout(limit, asked).await {
         Ok(answer) => answer.map_err(|error| {
-            tracing::warn!(error = %error, "an act on a room was not done");
+            let (kind, status) = kind_of(&error);
+            tracing::warn!(kind, status, "an act on a room was not done");
             why(&error)
         }),
         Err(_) => {
@@ -389,7 +386,7 @@ impl AccountManager {
         })?;
         // Known at once, so whoever was refused can be invited again before a sync.
         mark_made(&room).await;
-        tracing::info!(account_id = %account_id, room_id = %room.room_id(), "group room made");
+        tracing::info!(account_id = %account_id, "group room made");
         Ok(RoomCreatedVm {
             account_id: account_id.to_owned(),
             room_id: room.room_id().to_string(),
@@ -505,7 +502,7 @@ impl AccountManager {
         // The next read asks the server, as it does after an invitation: the
         // sync that says they left may be a while.
         room.mark_members_missing();
-        tracing::info!(account_id = %account_id, room_id = %room.room_id(), "somebody was removed from the room");
+        tracing::info!(account_id = %account_id, "somebody was removed from the room");
         Ok(())
     }
 
@@ -533,7 +530,7 @@ impl AccountManager {
             .map_err(|reason| {
                 RoomActError::Refused(format!("The name was not changed. {reason}"))
             })?;
-        tracing::info!(account_id = %account_id, room_id = %room.room_id(), "room renamed");
+        tracing::info!(account_id = %account_id, "room renamed");
         Ok(())
     }
 
@@ -558,7 +555,7 @@ impl AccountManager {
             .map_err(|reason| {
                 RoomActError::Refused(format!("The topic was not changed. {reason}"))
             })?;
-        tracing::info!(account_id = %account_id, room_id = %room.room_id(), "room topic changed");
+        tracing::info!(account_id = %account_id, "room topic changed");
         Ok(())
     }
 
@@ -589,7 +586,7 @@ impl AccountManager {
         invite(&room, &user, ACT)
             .await
             .map_err(|reason| RoomActError::Refused(format!("{user} was not invited. {reason}")))?;
-        tracing::info!(account_id = %account_id, room_id = %room.room_id(), "invite sent");
+        tracing::info!(account_id = %account_id, "invite sent");
         Ok(())
     }
 
@@ -775,13 +772,13 @@ mod tests {
         let refused = make(&person, "Trip", &["@slackgo_t1-u2:h"]).await;
         assert!(refused.expect_err("refused").contains("the Slack bridge"));
 
-        // The bridge's bot in a room says it too, where no bridge's state came.
+        // Somebody called as a bridge's bot is, in a room no bridge made, is no
+        // bridge: whoever is called as its stand-ins are is somebody, and so is he.
         let member_only = vec![named("@discordbot:h", "Bridge", "join", 6)];
         let (_other, elsewhere, _client) = with_room(member_only).await;
-        for name in ["@discord_42:h", "@discordgo_42:h"] {
-            let refused = make(&elsewhere, "Trip", &[name]).await;
-            assert!(refused.expect_err(name).contains("the Discord bridge"));
-        }
+        let people = ["@discord_42:h", "@discordgo_42:h", "@discordbot:h"];
+        let made = make(&elsewhere, "Trip", &people).await.expect("made");
+        assert_eq!(made.refused, []);
 
         // A name alone is somebody's: that bridge is not on their server, and
         // no Discord bridge is on this one.
@@ -1046,8 +1043,16 @@ mod tests {
     /// wrong address before it asks, and says the server's reason.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_invitation_is_checked_and_its_refusal_said() {
-        let bot = named("@slackbot:h", "Bridge", "join", 6);
-        let (server, person, _client) = with_room(vec![bot]).await;
+        let (server, person, client) = with_room(Vec::new()).await;
+        // The bridge is known by a room of its, not by the one somebody is invited to.
+        let mut portal = room_state(BEN);
+        portal.push(bridge_state("slack", "Slack", 6));
+        bring(
+            &server,
+            &client,
+            sync(2, "!portal:h", portal, Vec::new(), false),
+        )
+        .await;
         let invite = |address: &'static str| person.manager.room_invite(ACCOUNT, ROOM, address);
         for (address, says) in [
             ("cy", "“cy” is not a Matrix id like @name:server."),
@@ -1181,6 +1186,77 @@ mod tests {
             named.last().map(|seen| seen.json()),
             Some(json!({ "name": "Crew" }))
         );
+    }
+
+    /// Where a test's `fmt` subscriber writes, so its lines can be read back.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("captured").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The log of the acts says what kind of thing went wrong, and no room, no
+    /// address, nothing typed and nothing a server said. The person reads it all.
+    #[tokio::test]
+    async fn the_log_names_no_room_nobody_and_nothing_said() {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_env_filter("keeper_core::account::rooms=trace")
+            .with_writer(move || writer.clone())
+            .finish();
+        let _logging = tracing::subscriber::set_default(subscriber);
+
+        let (server, person, _client) = with_room(vec![levels(json!({ ME: 100 }))]).await;
+        let manager = &person.manager;
+        server.refuse_invite(CY, 403, "M_FORBIDDEN", "cy hides at home");
+        server.refuse("/kick", 403, "M_FORBIDDEN", "ben hides at home");
+        let made = make(&person, "Secret trip", &[CY, BEN])
+            .await
+            .expect("made");
+        assert!(made.refused[0].reason.contains("hides at home"));
+        for act in [
+            manager.room_invite(ACCOUNT, ROOM, CY).await,
+            manager.remove_person(ACCOUNT, ROOM, BEN).await,
+        ] {
+            let said = act.expect_err("refused").to_string();
+            assert!(said.contains("hides at home"), "{said}");
+        }
+        manager
+            .rename_room(ACCOUNT, ROOM, "Secret crew")
+            .await
+            .expect("renamed");
+        manager
+            .room_set_topic(ACCOUNT, ROOM, "Secret plan")
+            .await
+            .expect("changed");
+
+        let log = String::from_utf8(captured.0.lock().expect("captured").clone()).expect("utf-8");
+        assert!(
+            log.contains("refused") && log.contains("status=403"),
+            "{log}"
+        );
+        assert!(log.contains("room renamed"), "{log}");
+        for told in [
+            "hides",
+            "Secret",
+            "cy:",
+            "ben:",
+            "team",
+            "made1",
+            "127.0.0.1",
+            "M_FORBIDDEN",
+        ] {
+            assert!(!log.contains(told), "{told}: {log}");
+        }
     }
 
     /// An act does not wait for a server that never gets to it.

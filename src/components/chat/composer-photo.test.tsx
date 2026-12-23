@@ -13,6 +13,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof IpcClient>()),
   loadDraft: vi.fn(async () => null),
   saveDraft: vi.fn(async () => {}),
+  keepDraft: vi.fn(async () => {}),
   clearDraft: vi.fn(async () => {}),
   loadRemoteDraft: vi.fn(async () => null),
   mirrorDraft: vi.fn(async () => {}),

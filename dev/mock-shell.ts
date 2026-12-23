@@ -199,7 +199,7 @@ import {
   mediaBlockMockHandlers,
 } from "./media-block-fixture";
 import { messagesCall, messengerHandlers } from "./messenger";
-import { roomsAtFake } from "./messenger/addresses";
+import { roomsAtFake, roomUrisFake } from "./messenger/addresses";
 import {
   MOCK_ACTIONS,
   MOCK_LINUX,
@@ -10477,6 +10477,12 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     mockWindowOpened(link, String(payload.title ?? ""), payload.mode === "file");
     return "opened";
   },
+  // The tab is the window: nothing holds its close, and it closes when a script opened it.
+  journey_hold_close: () => null,
+  journey_close: () => {
+    window.close();
+    return null;
+  },
   // CO/AD-4 (story companion E01 S1): the browser rig has no companion window; it says it opened.
   companion_open: (payload) => {
     if (payload.threadId != null && payload.prompt != null) {
@@ -10620,6 +10626,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   ...sessionHandlers,
   ...peopleHandlers,
   ...messengerHandlers,
+  room_uris: ({ addresses }) => roomUrisFake(addresses as string[]),
   rooms_at: ({ addresses }) => roomsAtFake(CHAT_ROWS, addresses as string[]),
   ...instanceHandlers,
   git_retirement_notice: () => mockGitRetirementNotice,

@@ -11,6 +11,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<typeof import("@/lib/ipc/client")>()),
   loadDraft: vi.fn(),
   saveDraft: vi.fn(),
+  keepDraft: vi.fn(),
   clearDraft: vi.fn(),
   loadRemoteDraft: vi.fn(async () => null),
   mirrorDraft: vi.fn(async () => undefined),
@@ -19,7 +20,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 }));
 
 import { Composer } from "@/components/chat/composer";
-import { clearDraft, loadDraft, loadRemoteDraft, saveDraft } from "@/lib/ipc/client";
+import { clearDraft, keepDraft, loadDraft, loadRemoteDraft, saveDraft } from "@/lib/ipc/client";
 import type { HeldSendVm } from "@/lib/ipc/gen/HeldSendVm";
 import type { TimelineItemVm } from "@/lib/ipc/gen/TimelineItemVm";
 import {
@@ -35,6 +36,10 @@ let row: string | null;
 /** Each window's stores: what is sent shows in both. */
 let open: ConversationStores[];
 let sends: number;
+
+/** So much of a text Rust keeps, and says so after it (`cap_draft_body`). */
+const asKept = (text: string) =>
+  text.length > 16_384 ? `${text.slice(0, 16_384)}\n\n[keeper: clipped]` : text;
 
 const settle = () => act(async () => {});
 const saved = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 250)));
@@ -99,12 +104,20 @@ beforeEach(() => {
   vi.mocked(saveDraft)
     .mockReset()
     .mockImplementation(async (_account, _room, body) => {
-      row = body;
+      row = asKept(body);
+    });
+  // As Rust: both are decided as they are written (`keep_draft`, `delete_own_draft`).
+  vi.mocked(keepDraft)
+    .mockReset()
+    .mockImplementation(async (_account, _room, body) => {
+      row ??= asKept(body);
     });
   vi.mocked(clearDraft)
     .mockReset()
-    .mockImplementation(async () => {
+    .mockImplementation(async (_account, _room, own) => {
+      if (row !== null && own?.every((text) => asKept(text) !== row)) return true;
       row = null;
+      return false;
     });
 });
 afterEach(() => {
@@ -209,14 +222,17 @@ describe("what was written here and not sent", () => {
     await settle();
     here.type("typed here");
     await saved();
-    let answer = () => {};
-    vi.mocked(loadDraft).mockImplementationOnce(
-      () => new Promise((resolve) => (answer = () => resolve(row))),
-    );
+    let deleted = () => {};
+    vi.mocked(clearDraft).mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => (deleted = resolve));
+      row = null;
+      return false;
+    });
     await here.send();
     here.type("the next one");
     await saved();
-    await act(async () => answer());
+    await act(async () => deleted());
+    await settle();
     expect(row).toBe("the next one");
   });
 });
@@ -227,9 +243,6 @@ describe("what was sent", () => {
     // Rust keeps so much of it, and says so after it.
     ["longer than is kept", "x".repeat(17_000)],
   ])("does not come back when this window closes after sending it: %s", async (_, text) => {
-    vi.mocked(saveDraft).mockImplementation(async (_account, _room, body) => {
-      row = body.length > 16_384 ? `${body.slice(0, 16_384)}\n\n[keeper: clipped]` : body;
-    });
     const here = windowOf();
     await settle();
     here.type(text);
@@ -279,8 +292,9 @@ describe("what was sent", () => {
     here.type("typed here");
     await saved();
     await here.send();
-    expect(row).toBeNull();
+    // Deleted right after it: one write of a chat is under way at a time.
     await act(async () => kept());
+    await settle();
     expect(row).toBeNull();
   });
 

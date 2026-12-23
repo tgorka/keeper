@@ -149,10 +149,17 @@ struct Kept {
     /// while it is held and is then refused, keeping its page for the next;
     /// one for [`NEWEST`] waits and is then answered.
     held: HashSet<String>,
+    /// Requests held unanswered, by a part of their path.
+    stalled: HashSet<String>,
+    /// Whether a question for somebody's devices is answered with none of theirs,
+    /// not with nobody: the SDK waits five seconds for whoever is not in an answer.
+    names_everybody: bool,
     /// What is refused: a part of the path, and the answer it gets.
     refused: Vec<(String, u16, String)>,
     /// Whose invitation is refused, by user id, and the answer it gets.
     unwelcome: HashMap<String, (u16, String)>,
+    /// The rooms that have a name.
+    named: HashSet<String>,
     /// Each room's people, by user id: their membership event.
     members: HashMap<String, HashMap<String, Value>>,
     /// Every event the server ever said, by its id.
@@ -179,9 +186,29 @@ impl Kept {
         if event["type"] == "m.room.member" {
             if let Some(user) = event["state_key"].as_str() {
                 let people = self.members.entry(room.to_owned()).or_default();
-                people.insert(user.to_owned(), event.clone());
+                // `/members` names the room of each event, and the SDK skips one that
+                // does not.
+                let mut event = event.clone();
+                event["room_id"] = json!(room);
+                people.insert(user.to_owned(), event);
             }
         }
+        if event["type"] == "m.room.name" {
+            if event["content"]["name"]
+                .as_str()
+                .is_some_and(|name| !name.is_empty())
+            {
+                self.named.insert(room.to_owned());
+            } else {
+                self.named.remove(room);
+            }
+        }
+    }
+
+    /// Whether a sync names the first of `room`'s people (its heroes), as Synapse
+    /// does: only for a room without a name, which is called after them.
+    fn has_heroes(&self, room: &str) -> bool {
+        !self.named.contains(room)
     }
 
     /// `by` changed `user`'s membership of `room` through a request.
@@ -216,7 +243,7 @@ impl Homeserver {
 
     /// Answer the next unanswered `/sync` with `body`; with none queued a sync
     /// brings nothing. The people its rooms' states name are in them from now on.
-    pub(crate) fn queue_sync(&self, body: Value) {
+    pub(crate) fn queue_sync(&self, mut body: Value) {
         let mut kept = self.kept();
         for (room, said) in body["rooms"]["join"].as_object().into_iter().flatten() {
             for part in ["state", "timeline"] {
@@ -225,17 +252,45 @@ impl Homeserver {
                 }
             }
         }
+        let joined = body.pointer_mut("/rooms/join");
+        let joined = joined.and_then(Value::as_object_mut);
+        for (room, said) in joined.into_iter().flatten() {
+            if !kept.has_heroes(room) {
+                let summary = said.get_mut("summary").and_then(Value::as_object_mut);
+                if let Some(summary) = summary {
+                    summary.remove("m.heroes");
+                }
+            }
+        }
         kept.syncs.push_back(body);
     }
 
     /// Have sliding sync, as an account's own sync service uses it, and answer the
     /// room list's next request with `rooms`; those after it bring nothing.
-    pub(crate) fn slide(&self, rooms: Value) {
+    pub(crate) fn slide(&self, mut rooms: Value) {
+        let mut kept = self.kept();
         let count = rooms.as_object().map_or(0, serde_json::Map::len);
-        let slides = &mut self.kept().slides;
+        for (room, said) in rooms.as_object_mut().into_iter().flatten() {
+            for part in ["required_state", "timeline"] {
+                for event in said[part].as_array().into_iter().flatten() {
+                    kept.know(room, event);
+                }
+            }
+            if !kept.has_heroes(room) {
+                if let Some(said) = said.as_object_mut() {
+                    said.remove("heroes");
+                }
+            }
+        }
+        let slides = &mut kept.slides;
         slides.get_or_insert_default().push_back(json!({
             "lists": { "all_rooms": { "count": count } }, "rooms": rooms,
         }));
+    }
+
+    /// `event` is so in `room`, and no sync says it: only who asks hears of it.
+    pub(crate) fn knows(&self, room: &str, event: &Value) {
+        self.kept().know(room, event);
     }
 
     /// Have the room list's sliding syncs bring nothing, or what is due again.
@@ -262,6 +317,21 @@ impl Homeserver {
             self.kept().held.insert(from.to_owned());
         } else {
             self.kept().held.remove(from);
+        }
+        self.kept.1.notify_all();
+    }
+
+    /// Say of each person asked about that they have no device.
+    pub(crate) fn name_everybody(&self) {
+        self.kept().names_everybody = true;
+    }
+
+    /// Hold every request whose path holds `part` unanswered, or answer them.
+    pub(crate) fn stall(&self, part: &str, stalled: bool) {
+        if stalled {
+            self.kept().stalled.insert(part.to_owned());
+        } else {
+            self.kept().stalled.remove(part);
         }
         self.kept.1.notify_all();
     }
@@ -363,6 +433,7 @@ impl Drop for Homeserver {
         // A held page never outlives its test.
         if let Ok(mut kept) = self.kept.0.lock() {
             kept.held.clear();
+            kept.stalled.clear();
         }
         self.kept.1.notify_all();
     }
@@ -416,6 +487,9 @@ fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
         return slid(lock, seen);
     }
     let mut kept = lock.lock().expect("homeserver");
+    while kept.stalled.iter().any(|part| path.contains(part)) {
+        kept = wake.wait(kept).expect("homeserver");
+    }
     // At once, as a server answers that refuses a request before it reads it.
     if let Some((_, status, said)) = kept.refused.iter().find(|(part, ..)| path.contains(part)) {
         return Reply::json(*status, said);
@@ -429,6 +503,13 @@ fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
     }
     if path.ends_with("/keys/upload") {
         return Reply::json(200, r#"{"one_time_key_counts":{"signed_curve25519":50}}"#);
+    }
+    if path.ends_with("/keys/query") && kept.names_everybody {
+        let asked = seen.json()["device_keys"].as_object().cloned();
+        let users = asked.unwrap_or_default().into_iter();
+        let none: serde_json::Map<String, Value> =
+            users.map(|(user, _)| (user, json!({}))).collect();
+        return ok(&json!({ "device_keys": none, "failures": {} }));
     }
     if path.ends_with("/keys/query") {
         return Reply::json(200, r#"{"device_keys":{},"failures":{}}"#);
@@ -535,6 +616,10 @@ fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
         ("PUT", ["redact", ..]) => ok(&json!({ "event_id": "$redaction:h" })),
         ("PUT", ["state", ..]) => ok(&json!({ "event_id": "$state:h" })),
         ("PUT", ["typing", _]) | ("POST", ["receipt", ..] | ["read_markers"]) => ok(&json!({})),
+        ("POST", ["join"]) => {
+            kept.move_member(&room, ME, ME, "join");
+            ok(&json!({ "room_id": room }))
+        }
         ("POST", ["invite"]) => {
             let user = seen.json()["user_id"]
                 .as_str()

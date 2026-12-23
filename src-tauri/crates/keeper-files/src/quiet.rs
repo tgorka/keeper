@@ -1,0 +1,349 @@
+//! One file brought to this device for what reads every file of a drive, as the
+//! search index does, and not because somebody opened it (JS/AD-2, E05-REQ-19).
+//!
+//! It is [`Files::get`] with what its caller cannot ask a person: whether the
+//! file is still wanted as its row is now, what a failure means for the files
+//! after it, which files were refused already, and the end of the domain while
+//! one was on its way.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use keeper_files_api::local::LocalRefusal;
+use keeper_files_api::rows::{Entry, Lifecycle};
+use keeper_ports::{LinkState, ReplicaError, CREDENTIAL_REFUSED};
+
+use crate::{Files, FilesError, Target};
+
+/// A file by its domain and its entry.
+type Key = (String, String);
+
+/// So often a file may come to nothing by what may be its own fault, before it
+/// is taken for refused.
+const DOUBTS: u8 = 5;
+
+/// The files a server refused, each by itself: they are not asked for again
+/// until their row changes. It is the memory of whoever keeps it, and of the
+/// credential they were refused to: another may be granted what that one was
+/// not.
+#[derive(Default)]
+pub struct Refusals(Mutex<Refused>);
+
+#[derive(Default)]
+struct Refused {
+    token: String,
+    /// The revision each was refused at.
+    files: HashMap<Key, String>,
+    /// How often each came to nothing by what may be its own fault.
+    doubts: HashMap<Key, u8>,
+}
+
+impl Refusals {
+    /// What is remembered of the credential `token`.
+    fn of(&self, token: &str) -> MutexGuard<'_, Refused> {
+        let mut refused = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if refused.token != token {
+            *refused = Refused {
+                token: token.to_owned(),
+                ..Refused::default()
+            };
+        }
+        refused
+    }
+}
+
+/// The bytes a file is wanted for.
+#[derive(Clone, Copy, Debug)]
+pub struct Sought<'a> {
+    pub entry: &'a str,
+    pub content_id: &'a str,
+    pub size: u64,
+}
+
+/// What became of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// It was fetched into the cache.
+    Fetched,
+    /// Its bytes were here already, and nobody was told of them.
+    Here,
+    /// Its row says otherwise by now, or it was refused before: the server was
+    /// not asked.
+    NotWanted,
+    /// The server refuses this file, or gave it up for broken.
+    Refused,
+    /// The server or its store does not answer, or something else is wrong that
+    /// may be over later.
+    Away,
+    /// The domain was left.
+    Left,
+}
+
+impl Files {
+    /// Brings what `sought` names into the cache, asked with the credential
+    /// `token`, as long as `wanted` says so of its row as it is now. `link`
+    /// answers how the domain's link stands. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// This device's own rows or disk cannot be read.
+    pub fn bring(
+        &self,
+        sought: Sought<'_>,
+        wanted: impl FnOnce(&Entry) -> bool,
+        token: &str,
+        refusals: &Refusals,
+        link: impl FnOnce() -> LinkState,
+    ) -> Result<Outcome, FilesError> {
+        // Of a row that says other bytes the caller asks again by itself.
+        let row = self.entry(sought.entry)?.filter(|row| {
+            row.lifecycle == Lifecycle::Live
+                && row.content_id.as_deref() == Some(sought.content_id)
+                && wanted(row)
+        });
+        let Some(row) = row else {
+            return Ok(Outcome::NotWanted);
+        };
+        let key = (self.at().domain.clone(), sought.entry.to_owned());
+        if refusals.of(token).files.get(&key) == Some(&row.revision) {
+            return Ok(Outcome::NotWanted);
+        }
+        // Another file of the same bytes was fetched, and only that one told.
+        let held = self.held_bytes(sought.entry, sought.content_id, sought.size)?;
+        if held.is_some() {
+            return Ok(Outcome::Here);
+        }
+        let got = self.get(&Target::Entry(sought.entry.to_owned()), &mut |_| {});
+        if !self.is_there() {
+            self.clear_away(sought.content_id);
+            return Ok(Outcome::Left);
+        }
+        let error = match got {
+            Ok(_) => {
+                refusals.of(token).doubts.remove(&key);
+                return Ok(Outcome::Fetched);
+            }
+            Err(error) => error,
+        };
+        // Its path is the person's: never in a log.
+        tracing::debug!(entry = %sought.entry, "files: a file was not fetched");
+        Ok(match after(&error, link()) {
+            After::Refused => {
+                refusals.of(token).files.insert(key, row.revision);
+                Outcome::Refused
+            }
+            After::Doubt => {
+                let mut refused = refusals.of(token);
+                let doubts = refused.doubts.entry(key.clone()).or_default();
+                *doubts += 1;
+                if *doubts < DOUBTS {
+                    return Ok(Outcome::Away);
+                }
+                refused.doubts.remove(&key);
+                refused.files.insert(key, row.revision);
+                Outcome::Refused
+            }
+            After::Away => Outcome::Away,
+            After::Over => Outcome::Left,
+        })
+    }
+
+    /// Whether the domain's files state is the one that was opened, and the
+    /// person has not left the domain.
+    fn is_there(&self) -> bool {
+        self.layout.local_db.is_file() && matches!(self.local_store().left(), Ok(None))
+    }
+
+    /// The domain's files were deleted while one was on its way, and
+    /// [`Files::get`] makes the cache's directory where there is none: the
+    /// body goes, and every directory above it that is empty now, up to the
+    /// server's.
+    fn clear_away(&self, content_id: &str) {
+        let Ok(body) = self.cache().path(content_id) else {
+            return;
+        };
+        let mut part = body.clone().into_os_string();
+        part.push(".part");
+        for file in [body.as_path(), Path::new(&part)] {
+            if let Err(error) = std::fs::remove_file(file) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(%error, "files: a file of a domain that went is still here");
+                }
+            }
+        }
+        // The bodies', the cache's, the state's, the domain's, the server's.
+        for above in body.ancestors().skip(1).take(5) {
+            if std::fs::remove_dir(above).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// What a failure says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum After {
+    /// This file is refused.
+    Refused,
+    /// This file is broken on the server, or its store has a bad hour.
+    Doubt,
+    /// Nothing of this file.
+    Away,
+    /// The domain was left.
+    Over,
+}
+
+fn after(error: &FilesError, link: LinkState) -> After {
+    match error {
+        FilesError::Labelled(_)
+        | FilesError::NotFound(_)
+        | FilesError::NotAFile(_)
+        | FilesError::NotAFolder(_)
+        | FilesError::PathRefused(_)
+        | FilesError::NameRefused(_)
+        | FilesError::Row(_)
+        | FilesError::Refused { .. } => After::Refused,
+        FilesError::Local(LocalRefusal::Left { .. }) => After::Over,
+        FilesError::Replica(ReplicaError::Remote {
+            code,
+            retryable: false,
+            ..
+        }) => match code.as_str() {
+            // A file that is forbidden and a credential that is not good any
+            // more are refused in the same words. The link tells: the server
+            // closes that of the second.
+            CREDENTIAL_REFUSED if link == LinkState::Connected => After::Refused,
+            // The store's refusal of a body, whatever for, and a body that is
+            // not what the row says.
+            "files.download_refused" | "files.hash_mismatch" => After::Doubt,
+            // An answer that is not the files contract's, as a proxy's.
+            "files.unexpected_status" => After::Away,
+            code if code.starts_with("files.") => After::Refused,
+            _ => After::Away,
+        },
+        _ => After::Away,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::path::PathBuf;
+
+    use keeper_ports::{Opener as _, ReplicaSpec, Source};
+
+    use super::*;
+    use crate::Layout;
+
+    /// The files state of `state`, opened, with the body `content` where
+    /// [`Files::get`] puts one, however the directory went meanwhile.
+    fn opened(state: &Path) -> Files {
+        let opener = keeper_testkit::FakeOpener::default();
+        let spec = ReplicaSpec {
+            database: "alpha".to_owned(),
+            path: "none".into(),
+            client_id: None,
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        };
+        let source = Source {
+            database: "alpha".to_owned(),
+            replica: opener.open(spec).expect("a replica"),
+            actor: "ana".to_owned(),
+            client: "ana.1".to_owned(),
+        };
+        let layout = Layout::under(state);
+        Files::new("https://hq.example/", source, None, &layout).expect("opens")
+    }
+
+    fn put(opened: &Files, content: &str) -> PathBuf {
+        let body = opened.cache().path(content).expect("a key");
+        std::fs::create_dir_all(body.parent().expect("a directory")).expect("made anew");
+        std::fs::write(&body, "a note").expect("written");
+        body
+    }
+
+    /// The deletion of a domain's files wins over a transfer that ends after it:
+    /// what that wrote goes, and nothing else does.
+    #[test]
+    fn what_was_written_after_the_deletion_is_deleted() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let server = dir.path().join("servers/hq.example");
+        let state = server.join("alpha/ana.files");
+        let [one, two] = ["1", "2"].map(|n| format!("sha256:{}", n.repeat(64)));
+        let there = opened(&state);
+        assert!(there.is_there());
+
+        // Left: the mark that says so stays.
+        put(&there, &one);
+        crate::local::leave(&there.layout, "https://hq.example/", "alpha").expect("left");
+        assert!(!there.is_there());
+        put(&there, &one);
+        there.clear_away(&one);
+        assert!(!there.layout.cache_dir.exists());
+        assert!(crate::local::has_left(
+            &there.layout,
+            "https://hq.example/",
+            "alpha"
+        ));
+
+        // Every copy of the server's deleted: no directory of it comes back.
+        std::fs::remove_dir_all(&server).expect("forgotten");
+        assert!(!there.is_there());
+        put(&there, &one);
+        there.clear_away(&one);
+        assert!(!server.exists());
+        assert!(dir.path().join("servers").exists());
+
+        // Somebody else's file in the same place stays.
+        put(&there, &one);
+        let other = put(&there, &two);
+        there.clear_away(&one);
+        assert!(other.exists());
+    }
+
+    /// A failure is the file's own, or the server's, or may be either.
+    #[test]
+    fn a_failure_is_the_files_own_or_the_servers() {
+        let remote = |code: &str, retryable: bool| {
+            FilesError::Replica(ReplicaError::Remote {
+                code: code.to_owned(),
+                message: String::new(),
+                retryable,
+            })
+        };
+        let (live, none) = (LinkState::Connected, String::new);
+        for (error, link, says) in [
+            (FilesError::Labelled(none()), live, After::Refused),
+            (remote("files.not_found", false), live, After::Refused),
+            (remote(CREDENTIAL_REFUSED, false), live, After::Refused),
+            (
+                remote(CREDENTIAL_REFUSED, false),
+                LinkState::Offline,
+                After::Away,
+            ),
+            (remote("files.hash_mismatch", false), live, After::Doubt),
+            (remote("files.download_refused", false), live, After::Doubt),
+            (remote("files.download_refused", true), live, After::Away),
+            (remote("files.unexpected_status", false), live, After::Away),
+            (
+                remote(keeper_replica::transfer::FOREIGN, false),
+                live,
+                After::Away,
+            ),
+            (remote("too_many_requests", false), live, After::Away),
+            (FilesError::Offline(none()), live, After::Away),
+            (FilesError::Storage(none()), live, After::Away),
+            (
+                FilesError::Local(LocalRefusal::Left { domain: none() }),
+                live,
+                After::Over,
+            ),
+        ] {
+            assert_eq!(after(&error, link), says, "{error:?} {link:?}");
+        }
+    }
+}

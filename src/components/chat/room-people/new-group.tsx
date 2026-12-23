@@ -10,12 +10,11 @@ import { DialogFooter } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { logFailure } from "@/lib/failure";
 import { goToView } from "@/lib/go-to-view";
 import { roomInvite } from "@/lib/ipc/client";
 import type { RoomCreatedVm } from "@/lib/ipc/gen/RoomCreatedVm";
 import { roomCreate } from "@/lib/ipc/messenger/rooms";
-import { plain } from "@/lib/people/people";
+import { logCode, plain } from "@/lib/people/people";
 import { composerStore } from "@/lib/stores/composer";
 import { newChatStore, useNewChatStore } from "@/lib/stores/new-chat";
 import { roomsStore } from "@/lib/stores/rooms";
@@ -62,7 +61,7 @@ export function NewGroup({
       if (room.refused.length === 0) done(room);
       else onNotInvited({ name: name.trim(), room });
     } catch (raw) {
-      logFailure("newGroup.make")(raw);
+      logCode("newGroup.make")(raw);
       setError(plain(syncErrorMessage(raw, GROUP_FAILED)));
     } finally {
       newChatStore.getState().setBusy(false);
@@ -154,7 +153,7 @@ export function NotInvited({ name, room }: MadeGroup) {
       try {
         await roomInvite(room.accountId, room.roomId, userId);
       } catch (raw) {
-        logFailure("newGroup.invite")(raw);
+        logCode("newGroup.invite")(raw);
         still.push({ userId, reason: roomActRefusal(raw, chatInviteFailed(userId)) });
       }
     }

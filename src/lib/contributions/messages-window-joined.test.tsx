@@ -26,6 +26,7 @@ import { oneRoomStore } from "@/lib/stores/one-room";
 import { outboxStore, waitsHere } from "@/lib/stores/outbox";
 import { resetDraftedForTest } from "@/lib/stores/proposed-drafts";
 import { roomsStore } from "@/lib/stores/rooms";
+import { roomUrisFake } from "../../../dev/messenger/addresses";
 import { draftFixture, draftsFake } from "../../../dev/messenger/drafts";
 import { sessionDrives, sessionReadme } from "../../../dev/messenger/session-links";
 
@@ -139,6 +140,8 @@ beforeEach(() => {
         return 2;
       case "room_people":
         return PEOPLE;
+      case "room_uris":
+        return roomUrisFake(sent.addresses as string[]);
       case "rooms_at":
         return (sent.addresses as string[]).map((address) => ({
           address,

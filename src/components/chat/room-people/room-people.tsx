@@ -2,10 +2,12 @@
  * The open room in its details (D-53): its name and topic, who is in it and who is invited, and
  * what the room lets this account change. Rust says what that is; nothing else is offered.
  *
- * It is no subscription: the list is read from this device first and from the server once after,
- * and again when the timeline shows something that is no message, as a membership is.
+ * It is no subscription: the list is read from this device, and again when the timeline shows
+ * something that is no message, as a membership is. The server is asked only for whom this device
+ * does not know: at first, after an act, and once somebody came or went. Nothing is read or asked
+ * while the window is hidden.
  */
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import { chatInvited, chatInviteFailed, roomActRefusal } from "@/components/chat/chat-commands";
 import { InlineEdit } from "@/components/chat/room-people/inline-edit";
 import { PersonRow } from "@/components/chat/room-people/person-row";
@@ -13,12 +15,11 @@ import { RemovePersonDialog } from "@/components/chat/room-people/remove-person-
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { logFailure } from "@/lib/failure";
 import { roomInvite, roomSetTopic } from "@/lib/ipc/client";
 import type { RoomPeopleVm } from "@/lib/ipc/gen/RoomPeopleVm";
 import type { RoomPersonVm } from "@/lib/ipc/gen/RoomPersonVm";
 import { roomPeople, roomRename } from "@/lib/ipc/messenger/rooms";
-import { plain } from "@/lib/people/people";
+import { logCode, plain } from "@/lib/people/people";
 import { useConversationTimeline } from "@/lib/stores/conversation-stores";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import type { TimelineState } from "@/lib/stores/timeline";
@@ -60,6 +61,16 @@ function newestChange({ items }: TimelineState): string | null {
   return null;
 }
 
+const followSight = (changed: () => void) => {
+  document.addEventListener("visibilitychange", changed);
+  return () => document.removeEventListener("visibilitychange", changed);
+};
+const inSight = () => document.visibilityState !== "hidden";
+
+/** Who is in the room and who is invited, to tell whether somebody came or went. */
+const membersOf = ({ total, people }: RoomPeopleVm) =>
+  JSON.stringify([total, people.map(({ userId, invited }) => [userId, invited])]);
+
 /** Another room is another panel: nothing typed or read for one is shown in the next. */
 export function RoomPeople({ accountId, roomId }: RoomPeopleProps) {
   return <OpenRoom key={`${accountId} ${roomId}`} accountId={accountId} roomId={roomId} />;
@@ -68,6 +79,7 @@ export function RoomPeople({ accountId, roomId }: RoomPeopleProps) {
 function OpenRoom({ accountId, roomId }: RoomPeopleProps) {
   const id = useId();
   const change = useConversationTimeline(newestChange);
+  const seen = useSyncExternalStore(followSight, inSight);
   const [room, setRoom] = useState<RoomPeopleVm | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const [search, setSearch] = useState("");
@@ -80,28 +92,36 @@ function OpenRoom({ accountId, roomId }: RoomPeopleProps) {
   const [drawn, setDrawn] = useState({ named: "", asked: false });
   const named = search.trim();
 
-  /** The server is to be asked again: at first, after an act, and when the room changed. */
+  /** The server is to be asked: at first, after an act, and once somebody came or went. */
   const due = useRef(true);
+  const members = useRef<{ named: string; of: string } | null>(null);
   /**
-   * Read the list, from this device and, when that is due, the server after. A search alone asks the
-   * device: it has everybody by then. Only the newest read is drawn.
+   * Read the list from this device and then, where that is due and this device does not know
+   * everybody, from the server. Only the newest read is drawn.
    */
   const read = useCallback(async () => {
     asked.current += 1;
     const turn = asked.current;
-    for (const ask of due.current ? [false, true] : [false]) {
-      try {
-        const vm = await roomPeople(accountId, roomId, { named: named || undefined, ask });
-        if (turn !== asked.current) return;
-        if (ask) due.current = false;
-        setRoom(vm);
-        setDrawn((held) => ({ named, asked: ask || held.asked }));
-        setFailed(null);
-      } catch (raw) {
-        logFailure("roomPeople.read")(raw);
-        if (turn !== asked.current) return;
-        setFailed(plain(syncErrorMessage(raw, PEOPLE_FAILED)));
-      }
+    /** Whether everybody is known now: then there is nothing to ask the server for. */
+    const draw = async (ask: boolean): Promise<boolean> => {
+      const vm = await roomPeople(accountId, roomId, { named: named || undefined, ask });
+      if (turn !== asked.current) return true;
+      const of = membersOf(vm);
+      // Compared with the same search alone: another one finds others, and nobody came or went.
+      if (!ask && members.current?.named === named && members.current.of !== of) due.current = true;
+      members.current = { named, of };
+      if (ask || vm.complete) due.current = false;
+      setRoom(vm);
+      setDrawn((held) => ({ named, asked: ask || vm.complete || held.asked }));
+      setFailed(null);
+      return vm.complete;
+    };
+    try {
+      if (!(await draw(false)) && due.current) await draw(true);
+    } catch (raw) {
+      logCode("roomPeople.read")(raw);
+      if (turn !== asked.current) return;
+      setFailed(plain(syncErrorMessage(raw, PEOPLE_FAILED)));
     }
   }, [accountId, roomId, named]);
 
@@ -117,11 +137,9 @@ function OpenRoom({ accountId, roomId }: RoomPeopleProps) {
 
   // The first read is at once; a later one waits for the typing or the sync to settle.
   const first = useRef(true);
-  const known = useRef(change);
   // biome-ignore lint/correctness/useExhaustiveDependencies: `change` is what says to read again.
   useEffect(() => {
-    if (known.current !== change) due.current = true;
-    known.current = change;
+    if (!seen) return;
     const wait = first.current ? 0 : READ_DELAY_MS;
     first.current = false;
     const timer = setTimeout(() => void read(), wait);
@@ -129,7 +147,7 @@ function OpenRoom({ accountId, roomId }: RoomPeopleProps) {
       clearTimeout(timer);
       asked.current += 1;
     };
-  }, [read, change]);
+  }, [read, change, seen]);
 
   if (room === null) {
     return (
@@ -146,7 +164,7 @@ function OpenRoom({ accountId, roomId }: RoomPeopleProps) {
   };
   const setTopic = async (topic: string) => {
     await roomSetTopic(accountId, roomId, topic).catch((raw: unknown) => {
-      logFailure("roomPeople.topic")(raw);
+      logCode("roomPeople.topic")(raw);
       throw { message: roomActRefusal(raw, TOPIC_FAILED) };
     });
     setRoom((held) => held && { ...held, topic });
@@ -280,7 +298,7 @@ function Invite({
       setAddress("");
       onInvited(user);
     } catch (raw) {
-      logFailure("roomPeople.invite")(raw);
+      logCode("roomPeople.invite")(raw);
       setError(roomActRefusal(raw, chatInviteFailed(user)));
     } finally {
       acting.current = false;
