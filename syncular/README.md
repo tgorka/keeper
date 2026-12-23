@@ -23,8 +23,8 @@ keeper ships no server URL).
 | `a2ui-catalog-graph-v1.json` | the `keeper:graph/v1` catalog (RJ/AD-6): every `keeper:a2ui/v1` component unchanged plus the reference components `NodeRef`, `NodeList` (at most 50 nodes, its schema's `maxItems`) and `PathTrail`, which carry only node links (`keeper://d/<domain>/node/<id>`) and no label, title or action: keeper renders their titles, kinds and paths from its replica; its own `digest` and `digests` history; generated from keeper's `src/components/a2ui/graph-catalog-api.ts` by `bun run gen:a2ui-catalog` beside the v1 file, never edited by hand, and checked by `bun run check:a2ui-catalog` (drift, the allowlist, and no component or function that opens a window, saves or reveals); within v1 it changes only by addition |
 | `a2ui.vectors.json` | the A2UI surfaces' shared vectors: operation steps accepted or refused with a code and an `a2ui_` reason, in groups C3 (ids, path segments, owner tokens), C4 (bounds at and past `limits.json`), I1 (atomic batches), I4 (`send_data_model`), A11Y (`@accessibility.label`), INV1 (the closed catalog) and I2 (`/state` and `/draft`); bounds are written as `{"limit", "plus"}` over `limits.json` keys, never as numbers, except the C4 batch-bytes and state-bytes cases, whose string counts, padding and number of patches are numbers (sizes derived from several bounds at once) that `keeper-a2ui-api`'s vectors test re-derives from `limits.json`; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-a2ui`, E01 story 2) |
 | `vocabulary.json` | the closed word sets both sides read: `efforts` (the reasoning efforts a session may name), `grantTiers` (the tiers a standing grant may cover), `roles` (the four roles a membership of a domain may carry, *Domains and the map*), `handle` (the word lists a session's handle is made of, with examples) and `personAgentKey` (examples of the person-agent key); hand-written, never generated |
-| `okf-profile.json` | the `okf` profile every domain's graph starts with (story 117.1), versioned by `version`: KG1's reserved kinds and relations it starts from, every `okf:` and `keeper:` name with its `of`, where it sits, the kinds that carry it (`kinds`, a `keeper:` property bound to some) and a one-line meaning, the name grammar (`<namespace>:<name>`, each part `[a-z][a-z0-9_]*`, at most 64 bytes; `order_key` exempt), the order key's alphabet, bound, between and number rules, `okf:importance`'s range (0–100), the values of `keeper:priority`, `keeper:module`, `keeper:status`, `keeper:tag` (*Modules and priorities*) and `keeper:source_kind` (*Generated text*), and the names reserved for text a model writes with the rules it obeys; the profile tool applies it as `Vocabulary` nodes and records `okf:profile_version` and `okf:profile_nodes` on the domain's root `Collection`; hand-written, never generated |
-| `okf-profile.vectors.json` | the profile's vectors: names accepted and refused, importance values, priority, module, status, tag and source kind values, nodes and edges admitted or refused with `invalid_change` by the `keeper:` names' rules (`nodes[]`, `edges[]`), describe proposals admitted or refused by what they were made from (`describes[]`, *Generated text*), the version 2 names in order with the digest of their definitions (`version2`: the SHA-256 of the canonical list of their `$definition`s, `schema.version` 2), `okf:extra` values a node's properties admit (`extra.admitted`, a stone's `keeper.view` among them), keys between two neighbours, insertions that re-key only the neighbours, names turned into order keys at seed time and later, and folder and document titles; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol`) |
+| `okf-profile.json` | the `okf` profile every domain's graph starts with (story 117.1), versioned by `version`: KG1's reserved kinds and relations it starts from, every `okf:` and `keeper:` name with its `of`, where it sits, the kinds that carry it (`kinds`, a `keeper:` property bound to some) and a one-line meaning, the name grammar (`<namespace>:<name>`, each part `[a-z][a-z0-9_]*`, at most 64 bytes; `order_key` exempt), the order key's alphabet, bound, between and number rules, `okf:importance`'s range (0–100), the values of `keeper:priority`, `keeper:module`, `keeper:status`, `keeper:tag`, `keeper:written` (*Modules and priorities*) and `keeper:source_kind` (*Generated text*), and the names reserved for text a model writes with the rules it obeys; the profile tool applies it as `Vocabulary` nodes and records `okf:profile_version` and `okf:profile_nodes` on the domain's root `Collection`; hand-written, never generated |
+| `okf-profile.vectors.json` | the profile's vectors: names accepted and refused, importance values, priority, module, status, tag, source kind and written values, nodes and edges admitted or refused with `invalid_change` by the `keeper:` names' rules (`nodes[]`, `edges[]`), describe proposals admitted or refused by what they were made from (`describes[]`, *Generated text*), who may set `keeper:written` (`marks.changes[]`, *Modules and priorities*), the version 2 and version 3 names in order with the digest of their definitions (`version2`, `version3`: the SHA-256 of the canonical list of their `$definition`s, `schema.version` 2 or 3), `okf:extra` values a node's properties admit (`extra.admitted`, a stone's `keeper.view` among them), keys between two neighbours, insertions that re-key only the neighbours, names turned into order keys at seed time and later, and folder and document titles; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol`) |
 | `knowledge-graph.vectors.json` | the knowledge graph's shared vectors (*The knowledge graph*): its fixed vocabulary, canonical values and their digests, typed references, tag canonicalisation, query symbols, client scopes, request digests and event-operation digests, each accepted or refused with a stable code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol` and keeper-core tests) |
 | `accounts.vectors.json` | the accounts contract's shared vectors (*Domains and the map*): `GET /databases` entries, the operator's admin requests and answers, and the refusal codes with their statuses; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-accounts-api`) |
 | `object-layout.vectors.json` | the file object-store contract's shared vectors (*Objects in parts*): file and staging prefixes, content and staging keys, refused content ids, encoded user metadata, and part-size limits; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-ports`) |
@@ -33,6 +33,7 @@ keeper ships no server URL).
 | `files.media-types.json` | the closed extension-to-media-type table (*The drive*, decision 9) both sides read, with `default` (`application/octet-stream`) and `extensions`; hand-written, never generated |
 | `files-facts.json` | the extractors' data file (*What a file says about itself*, story 122.6): per extractor and version its media types by signature, budget family and closed keys with type and bound, the marker, and the bounds (sniff bytes, budgets, time, concurrency, rows a call, text and facts sizes); hand-written, never generated; a version is never edited, only added |
 | `files-facts.vectors.json` | the facts contract's shared vectors: selections, overlays, facts accepted and refused, cut text values, untrusted paths, listing order and `files.record_facts` cases with every refusal code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
+| `outside-content.vectors.json` | whose text a file in `inbox` is (*Whose text in `inbox` an agent may read*): the facts of a file that is its person's own text (`base`), what each case changes of them and its answer, `own` or `outside` (`cases[]`), what a download grant answers an agent for a file anywhere in a drive (`outside_content[]`) and how that answer is read (`grants[]`); hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
 | `files-facts.test-overlay.json` | a test-only overlay of `files-facts.json` adding the fixture extractor `test_text` (122.6-AC13); loaded by tests on both sides, never by a release build |
 | `settings.vectors.json` | the settings contract's shared vectors (*Settings*): record ids and keys, who may write a record, a device record and shared configuration, adoption, the `settings_owner` scope, credential-shaped values, the domain-name check and the blob rule, each accepted or refused with a stable code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-settings-api`) |
 | `connections.vectors.json` | the shared vectors of a drive's connections (*Settings*, *Jobs*): documents read or refused by the key at fault, a write beside the documents a drive has, the shapes of a credential, `keep_days` and outside content by a file's path, and when a run is due and late; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-settings-api`, keeper-hq's server tests read the same file) |
@@ -1412,7 +1413,8 @@ reviewer's approval of such a proposal (or a reversal).
 | `keeper:source_kind` | `conversation` when the text was made from a recording's own transcript; no such property otherwise (profile version 3) |
 
 *What it may be made from.* Nothing is generated from outside content (the drive's untrusted globs),
-from a labelled file, or from or for anything whose path starts with `inbox/` or `00-inbox/`. There is
+from a labelled file, or from or for anything whose path starts with `inbox/` or `00-inbox/`, the
+person's own text there included (*Whose text in `inbox` an agent may read*). There is
 one exception: a recording's `description` and `okf:summary` may be proposed from its own transcript,
 although other people speak in it, under these conditions:
 
@@ -1475,8 +1477,8 @@ otherwise); a node with none has no `generated` member; `walks.rows[]` and
 `generated_by` is null and which no reserved property and no `description_source_id` names, kept
 out of `description`.
 
-**Modules and priorities** (profile version 3). The reserved namespace `keeper:` holds nine names. A
-module's node is a `Collection` with `keeper:module`, not a kind of its own.
+**Modules and priorities** (profile version 3; `keeper:written` version 4). The reserved namespace
+`keeper:` holds ten names. A module's node is a `Collection` with `keeper:module`, not a kind of its own.
 
 | name | of | on | value |
 | --- | --- | --- | --- |
@@ -1486,19 +1488,55 @@ module's node is a `Collection` with `keeper:module`, not a kind of its own.
 | `keeper:tag` | property | `Collection` | the defined tag whose members it shows, in its canonical text, of one or two levels (`product/benchmarks`) |
 | `keeper:versions` | property | `Resource` | the names a person gave to revisions of its file; its shape is not fixed yet |
 | `keeper:source_kind` | property | `Resource` or `Collection` | `conversation`; reserved for generated text (*Generated text*) |
+| `keeper:written` | property | `Resource` | `true` or `false`: whether the file's text was written in keeper's own editor at the person's hand |
 | `keeper:target` | relation | `Resource` or `Collection` → `Collection` | where an inbox item is meant to go |
 | `keeper:configures` | relation | `Resource` or `Collection` → `Collection` | the module's node a settings node belongs to |
 | `keeper:variant_of` | relation | `Resource` → `Resource` | the main file a parallel version is kept beside |
 
 `keeper:priority` runs the other way than `okf:importance`: 0 comes first, where importance 100 ranks
 highest. A value or a kind outside the table is `invalid_change`, the bare code: it names no value and
-no id. The rules bind these nine names alone; `okf:` names, custom names and a `keeper:` name the
+no id. The rules bind these ten names alone; `okf:` names, custom names and a `keeper:` name the
 profile does not define pass them, and whether a name is declared is judged elsewhere. They see one
 node, or one edge and the kinds of its two endpoints. `keeper-graph-protocol::okf` implements them
 (`Profile::check_node`, `Profile::check_edge`) for whoever judges a change, and `nodes[]` and
 `edges[]` in `okf-profile.vectors.json` pin them. A domain whose root holds `okf:profile_version` 2
-lacks the names and reads as before; an upgrade adds them and changes no version 2 definition but for
-its `schema.version`.
+lacks the names and reads as before, and one that holds 3 lacks `keeper:written`; an upgrade adds what is
+missing and changes no earlier definition but for its `schema.version`.
+
+*Who may set the mark `keeper:written`.* Only keeper's own editor sets it, at the person's hand, so an
+event may set it only as a person's own direct change: `origin_class` `human`, basis `direct`, and in a
+personal domain the `actor_id` of its own person. An agent, a tool, an approved proposal and another
+member of a personal domain are refused `forbidden`. A change sets the mark when a node's image after it
+carries the property and the image before did not, or carried another value; and also when a mark that
+stands `true` comes to count for a file it did not count for, because the node's `$locator` names another
+file or the archived node is active again. Otherwise an agent could lay the mark on what somebody
+uploaded without ever writing it.
+
+`true` comes only with the node it is made with. Adding it to a node that stands, turning a `false` one and
+pointing a marked node at another file are refused `forbidden` to everyone, the person included, and so is
+the reversal that would put a mark back: nobody can tell what bytes came meanwhile. A reversal is whole or
+not at all, so an event that took a mark away among other things is undone by a new change. An archived
+marked node may come back for the file it had, by the person's own change; anybody else takes the mark away
+first. Leaving the mark as it is and taking it away are anyone's who may change the node.
+`keeper-graph-protocol::okf::admits_mark` is the rule and `marks.changes[]` pins it. What the server cannot see, a device keeps to:
+
+- It gives the mark to a note newly begun in its editor, with the node it makes for it, and to nothing else:
+  not to a conflict copy, a file made anew after it was deleted, a duplicate, a restored version, or a note
+  begun from other text. In another person's personal domain it leaves the mark out.
+- Before it puts bytes its editor did not write into a file, it takes the mark away from every node that names
+  the file, an archived one and one still waiting to be sent too, and it waits until that is accepted: an
+  upload put over a note, another file's version. And it sends a marked node only while the file still holds
+  the bytes its editor wrote.
+  What a program wrote into the person's synced folder is no such case (*Whose text in `inbox` an agent may
+  read*, known limits).
+- A program that asks keeper for a change never sets the mark: keeper refuses one that would set it
+  (`okf::sets_mark`), whether or not it names the mark.
+- What a file's text says never sets it: a frontmatter key of that name is an unknown key, held under
+  `okf:extra`.
+
+A build sets no mark before it keeps to all four. The server enforces its part before profile version 4 is
+applied to any domain, and a domain gets that version only when every keeper its person uses keeps to them:
+an older one would put an upload over a marked note and leave the mark.
 
 **Vectors, reserved.** Table name `kg_vectors`, key `(subject_type, subject_id, model, chunk)` and
 per-graph scope variable `kg_vectors` are reserved. Its rows will be derived and disposable, never
@@ -2140,6 +2178,82 @@ answered from 118.4's server-only record. The server keeps `files_request_bindin
     media type or key is a new version of the extractors' data file, never a migration. The rest
     is *What a file says about itself* below. Vectors: `facts_reserved: facts-reserved-shared-content-two-paths`.
 
+### Whose text in `inbox` an agent may read
+
+**Zones.** What comes from outside a drive's readers is outside content by the folder it lies in, whoever
+wrote it. Seven globs are zones in every drive (`DEFAULT_UNTRUSTED` in `keeper-files-api`): `00-inbox/**`,
+`70-comms/**` and `recordings/**`, and in a reshaped drive `inbox/**`, `messages/chats/**`,
+`messages/contacts/**` and `messages/archive/**`. `messages/agents/**` is none. A drive's `_drive.toml`
+adds globs of its own under `[integrity]` and never takes a zone away. Vectors: `untrusted[]` in
+`files-facts.vectors.json`.
+
+**In `inbox` trust follows the author (D-59).** `00-inbox/**` and `inbox/**` are one zone until every drive is
+reshaped. A file in it is **the person's own text** when all four hold. In every other case, and whenever
+one cannot be read, it is outside content.
+
+1. The domain is a personal one, and the person meant is its own person.
+2. It is a file of the media type `text/markdown` or `text/plain`.
+3. Its active node carries `keeper:written` with the value `true`. Only keeper's own editor sets it, at the
+   person's hand (*Modules and priorities*).
+4. Every accepted operation that ever gave it bytes was that person's own: `origin_class` `human`, basis
+   `direct`, their `actor_id`. A proposal a person approved is not their own text, because its bytes are the
+   proposer's.
+
+`keeper-files-api::outside::judge` answers `own` or `outside` from these facts, and `cases[]` in
+`outside-content.vectors.json` pins every answer. A fact that is absent, null or of an unknown value is a
+condition that fails, so a reader that cannot read one leaves it out and never guesses.
+
+| fact | what it is |
+| --- | --- |
+| `path` | where the file lies in its drive now; null unless it was read up to the drive's root |
+| `untrusted` | the drive's own list of globs, with or without the zones: `[]` when its `_drive.toml` adds none or the drive has none, null when that file cannot be read or parsed |
+| `domain` | `{kind, person}` from the accounts map, `person` the actor id of the one a personal domain belongs to |
+| `media_type` | the entry's |
+| `node` | `{lifecycle, written}` of the node `kg_file_refs` names for the entry, `written` its `keeper:written`; null when there is none. The row goes on naming an archived node, whose mark counts for nothing |
+| `writes` | `{origin_class, basis, actor_id}` of the event of each `create` and `replace` of the entry in `files_event_ops`, from its first on, an import's, a decided proposal's and a reversal's among them; null when any cannot be read, or the first is no `create`. A `move`, `delete` or `restore` gives no bytes |
+
+- **Where `inbox` begins.** At every door the folders' names decide as the drive compares them, by their fold,
+  so `Inbox/` is the inbox, and a path that was not read up to the drive's root counts as in it. `judge`
+  itself reads the globs literally and vouches for nothing in such a folder.
+- **Another glob wins.** Where any other glob of the drive matches the path too, the file is outside
+  content. A glob that is exactly one of the two inbox zones is the zone, not a drive's addition: keeper
+  wrote it into `_drive.toml` itself. Any other spelling of it (`inbox/`) is the drive's own word.
+- **It is asked of a file in `inbox` alone.** Elsewhere the folder decides, and to such a path the function
+  answers `outside`: it vouches for nothing it was not made to judge. Filing ends it: a filed file is
+  judged by the folder it then lies in. A file under the `target` of a connection that is not trusted stays
+  outside content whatever is said here (*Settings*).
+- **Only that person's words are vouched for.** `own` means text of the domain's own person, whoever's agent
+  asks. A group's drive has no person of its own, so there everything in `inbox` is outside content.
+- **The answer is for now.** The facts are read together with the bytes or the row they speak for. A save by
+  somebody else, a mark taken away, a move and a change of `_drive.toml` or of the domain each change it, so a
+  reader that keeps a copy asks again.
+- It speaks of the file's text. A node's title, description and tags are taken as those of a note elsewhere.
+
+**A file anywhere in a drive.** For an agent's download grant one question covers every folder:
+`outside::outside_for_an_agent` asks `judge` for a file in a zone or under a glob of the drive, and calls no
+other file outside content. The names of every zone's folders are compared by their fold, and a path or a
+list that could not be read is outside content. `outside_content[]` pins it. What a connection says of its
+folder the function does not know: the server adds it (`keeper-settings-api::connections::untrusted`).
+
+*Known limits.* A program that writes into the person's own folder on their computer acts as that person, as
+in every other folder. What a person pastes into a note of their own is theirs, as if they had typed it.
+Filing a file clears its old versions with it, whoever wrote them. And the path of the person's own text
+names the folders it lies in, whoever named those.
+
+**What is withheld.** A walk row (`graph.outline`, `graph.neighbours`) of an outside file in `inbox` says three
+things of its node: `id`, `kind` and the title `outside content`, whoever gave the node its title. Every other
+member is there, as the strict row wants it, and says nothing: `description` null, `cut` false, `tags`
+empty, `more` false, `okf:importance` null, `drive` and `path` null, no `generated`, and beside them the
+`entry`'s id, its `lifecycle` and `withheld` `outside content` (`walks.rows[]`,
+`outline_resource_outside_content_title_withheld`; in the other zones a title the graph vouches for stays, as
+in `outline_resource_outside_content_trusted_title`). A folder below `inbox` is nobody's text either, since
+an upload brings its folders with their names: its row has the title `outside content` and no description
+and no tags too (`outline_collection_in_inbox_title_withheld`), but for `new`, `progress` and `review` directly
+in it. An edge that starts at such a file carries no `okf:predicate`, because that is the file's own wording.
+A reader that gives an agent whole files, as an agent's context does, leaves the file and its node out, as if
+neither existed. The person's own text an agent gets at all three doors, the walk, its context and a download,
+like a note elsewhere.
+
 ### What a file says about itself
 
 Story 122.6. An image's size and capture time, a recording's length, a PDF's pages, title and
@@ -2210,12 +2324,13 @@ content's facts in the labelling transaction (120.2's writer).
 `<domain>` by content id: `extracted` rows of a known extractor and version, each extractor's
 highest version first. Each entry's facts are marked `outside_content` by its own path against the
 drive's untrusted globs (`_drive.toml`'s `[integrity]` with `DEFAULT_UNTRUSTED`, read from the
-device's cache), so one row is outside content under `00-inbox/` and not under `10-notes/`. A
+device's cache), so one row is outside content under `00-inbox/` or `inbox/` and not under `10-notes/`. A
 pattern is read as `keeper-ported`'s okf matcher reads it: only `*` and `?` are wildcards, `[`, `]`,
 `{` and `}` are literal. While the drive has a live `_drive.toml` whose body the device does not hold
 or cannot read or parse, every entry is `outside_content` (fail closed); with no `_drive.toml` the
 defaults alone apply. `keeper-cli files ls --json` shows it as each entry's `facts`:
-`{"outside_content", "sets": [{"extractor", "version", "values"}…]}`. `outside_content: false`
+`{"outside_content", "sets": [{"extractor", "version", "values"}…]}`. This mark goes by the path alone: a
+device's listing marks everything in `inbox/`, the person's own text too. `outside_content: false`
 never makes a value safe to read as instructions: every value is the file's content, data, and a
 model reading it enters it under `FILE_CONTENT_IS_DATA` whatever the mark says.
 
@@ -2251,7 +2366,16 @@ to `sync.credential_refused`; `5xx` is retryable):
 - `GET /files/plans/<planId>/parts` → `{parts:[{number, size}]}`
 - `POST /files/plans/<planId>/complete` `{}` → `{status:"placed"|"verifying"}` (hash mismatch:
   `409` `files.hash_mismatch`)
-- `POST /files/download-grant` `{contentId}` → `{url, expiresAtMs}`
+- `POST /files/download-grant` `{contentId}` → `{url, expiresAtMs}`; an agent asks for a file by its entry and
+  names its context, `{entry_id, content_id?, context_id}` → `{url, expiresAtMs, outside_content}`
+
+`outside_content` (D-59) is a boolean: whether that entry is outside content for an agent (*Whose text in
+`inbox` an agent may read*, *A file anywhere in a drive*). The entry decides and not the content id, which two
+files may share; a retained version has its file's answer, and the bytes of a proposal are always `true`. For
+a file in a zone only `false` clears a text: a reader takes for `true` an answer without the member, as an
+older server gives it, an answer with any other value (`grants[]` in `outside-content.vectors.json`,
+`keeper-files-api::outside::granted_outside`), and bytes it holds already and asked no grant for. In any
+other folder `true` counts too, and a reader without an answer goes by the drive's globs, as before.
 
 Two rules of this wire the client enforces:
 

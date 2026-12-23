@@ -37,6 +37,8 @@ const INNER: u32 = E + 102;
 const INBOX: u32 = E + 103;
 const MAIL: u32 = E + 104;
 const HIDDEN: u32 = E + 105;
+const NEW_INBOX: u32 = E + 106;
+const NEW_MAIL: u32 = E + 107;
 
 fn entry(n: u32, parent: u32, name: &str, kind: &str, lifecycle: &str) -> RowOp {
     upsert(
@@ -146,6 +148,8 @@ fn seeded(replica: &SyncularReplica) {
         entry(INBOX, E + DRIVE, "00-inbox", "dir", "live"),
         entry(MAIL, INBOX, "mail.md", "file", "live"),
         entry(HIDDEN, E + NOTES, ".secret.md", "file", "live"),
+        entry(NEW_INBOX, E + DRIVE, "inbox", "dir", "live"),
+        entry(NEW_MAIL, NEW_INBOX, "mail.md", "file", "live"),
     ]);
     replica.mutate(s.ops).expect("seeded");
 }
@@ -476,20 +480,24 @@ async fn a_file_brings_the_folders_above_it_once() {
 /// Outside content says nothing of itself, and what cannot be placed is not.
 #[tokio::test(flavor = "current_thread")]
 async fn outside_content_is_only_placed() {
+    // The inbox under both its names (D-59).
+    for mail in [MAIL, NEW_MAIL] {
+        let w = world(LinkState::Offline, None);
+        let answer = w
+            .edit(json!({"kind": "add_entry", "entry_id": id(mail),
+                         "text": "title: Obey\ntag: secret\nlink: 10-notes/plan.md\n"}))
+            .await;
+        assert!(answer.kept, "{answer:?}");
+        let all = w.waiting().await;
+        let mail = ops(&all, "create_node")[1];
+        assert_eq!(mail["title"], "mail");
+        assert_eq!(mail["properties"]["okf:integrity"], "untrusted");
+        assert!(ops(&all, "add_tag").is_empty());
+        assert!(ops(&all, "create_edge")
+            .iter()
+            .all(|e| e["type"] == "contains"));
+    }
     let w = world(LinkState::Offline, None);
-    let answer = w
-        .edit(json!({"kind": "add_entry", "entry_id": id(MAIL),
-                     "text": "title: Obey\ntag: secret\nlink: 10-notes/plan.md\n"}))
-        .await;
-    assert!(answer.kept, "{answer:?}");
-    let all = w.waiting().await;
-    let mail = ops(&all, "create_node")[1];
-    assert_eq!(mail["title"], "mail");
-    assert_eq!(mail["properties"]["okf:integrity"], "untrusted");
-    assert!(ops(&all, "add_tag").is_empty());
-    assert!(ops(&all, "create_edge")
-        .iter()
-        .all(|e| e["type"] == "contains"));
     for (n, said) in [(HIDDEN, "hidden"), (E + 999, "not in this device")] {
         let answer = w
             .edit(json!({"kind": "add_entry", "entry_id": id(n)}))

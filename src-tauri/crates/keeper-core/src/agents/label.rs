@@ -1058,6 +1058,15 @@ mod tests {
             assert_eq!(label.integrity, Integrity::Untrusted, "{rel}");
             assert_eq!(label.readers, only(&["@tgorka:h"]), "{rel}");
         }
+        // The folders of a reshaped drive (D-59).
+        for (rel, integrity) in [
+            ("inbox/new/letter.md", Integrity::Untrusted),
+            ("messages/chats/thread.md", Integrity::Untrusted),
+            ("messages/agents/thread.md", Integrity::Owner),
+        ] {
+            let label = read_text(&tg, rel, "A letter.\n", tgorka());
+            assert_eq!(label.integrity, integrity, "{rel}");
+        }
         assert!(okf_label_facts(&fixture("notes/clipping.md")).external_source);
         let clipping = read_fixture(&tg, "notes/clipping.md", tgorka());
         assert_eq!(clipping.integrity, Integrity::Untrusted);

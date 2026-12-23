@@ -286,6 +286,12 @@ mod tests {
         assert_eq!(read("a/my-file.md", "text\n").title, "my file");
         assert_eq!(read("a/my-file.md", "\n# Said\n").title, "Said");
         assert_eq!(read("a/my-file.md", "#   \nbody\n").title, "my file");
+        // A text never vouches for itself (D-59): the mark is an unknown key.
+        let own = read("a.md", "---\nkeeper:written: true\n---\ntext\n");
+        assert_eq!(
+            Value::Object(own.properties),
+            json!({"okf:extra": {"keeper:written": true}})
+        );
         // Nothing the graph would refuse, and nothing outside the drive.
         let odd = read("a.md", "---\n$x: 1\n---\n[up](../../b.md) [here](#top)\n");
         assert!(odd.properties.is_empty() && odd.links.is_empty(), "{odd:?}");

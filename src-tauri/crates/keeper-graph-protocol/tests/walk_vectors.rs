@@ -149,7 +149,15 @@ fn limits_json_names_the_page_bound() {
     );
     assert_eq!(
         section()["default_untrusted"],
-        serde_json::json!(["00-inbox/**", "70-comms/**", "recordings/**"])
+        serde_json::json!([
+            "00-inbox/**",
+            "70-comms/**",
+            "recordings/**",
+            "inbox/**",
+            "messages/chats/**",
+            "messages/contacts/**",
+            "messages/archive/**"
+        ])
     );
 }
 
@@ -190,6 +198,7 @@ fn every_row_vector_parses_and_reserialises_to_itself() {
         "outline_resource_external_locator",
         "outline_resource_unplaced",
         "outline_collection_with_entry",
+        "outline_collection_in_inbox_title_withheld",
         "outline_collection_no_entry",
         "outline_concept_repeat",
         "neighbours_tag_out",
