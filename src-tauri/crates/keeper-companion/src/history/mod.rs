@@ -529,9 +529,20 @@ async fn transcript(companion: &Companion, thread_id: &str) -> Result<Vec<Messag
     ))
 }
 
+/// A drive that is not open yet: nobody has looked whether its sessions folder is
+/// kept here, so nothing is said against it. What was to be written is due again
+/// once this device's drives change ([`Notice::DrivesChanged`]).
+fn not_open() -> Fault {
+    Fault::Refused(
+        "keeper is still opening the drive this is kept in. Try again in a moment.".to_owned(),
+    )
+}
+
 /// Why a write that had begun wrote nothing.
 enum Unwritten {
     Stopped(Stopped),
+    /// The drive was closed meanwhile, and is being opened again.
+    Opening,
     /// The person's choice is another one by now.
     Unchosen,
 }
@@ -575,11 +586,16 @@ async fn save_thread(
     };
     let drives = companion.drives();
     let wanted = choice.drive.clone();
-    let drive = tokio::task::spawn_blocking(move || drives.drive(&wanted))
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| stop(Stopped::ZoneNotKept))?;
+    let looked = tokio::task::spawn_blocking(move || {
+        let drive = drives.drive(&wanted);
+        let opening = drive.is_none() && drives.opening(&wanted);
+        (drive, opening)
+    });
+    let drive = match looked.await {
+        Ok((Some(drive), _)) => drive,
+        Ok((None, true)) => return Err(not_open()),
+        _ => return Err(stop(Stopped::ZoneNotKept)),
+    };
     if !consent::same_readers(&drive, &choice.readers) {
         return Err(stop(Stopped::ReadersChanged));
     }
@@ -634,6 +650,7 @@ async fn save_thread(
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(Unwritten::Stopped(why)) => return Err(stop(why)),
+        Err(Unwritten::Opening) => return Err(not_open()),
         Err(Unwritten::Unchosen) => return Err(Fault::Unavailable(CompanionReason::NoConsent)),
     };
     companion.history().seen(&thread);
@@ -675,6 +692,7 @@ fn write(
         return Err(Unwritten::Unchosen);
     }
     match job.drives.drive(&chosen.drive) {
+        None if job.drives.opening(&chosen.drive) => Err(Unwritten::Opening),
         None => Err(Unwritten::Stopped(Stopped::ZoneNotKept)),
         Some(drive) if !consent::same_readers(&drive, &chosen.readers) => {
             Err(Unwritten::Stopped(Stopped::ReadersChanged))

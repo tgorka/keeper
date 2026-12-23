@@ -15,6 +15,7 @@ import type { CompanionDriveVm } from "@/lib/ipc/gen/CompanionDriveVm";
 import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
 import {
   DRIVE_GONE,
+  DRIVE_OPENING,
   driveName,
   KEEP_ADD,
   KEEP_ALL,
@@ -127,6 +128,7 @@ export function CompanionKeep({ settings, connected, busy, act }: KeepProps) {
                 choice={choice}
                 name={nameOf(scope)}
                 drive={drives.find((one) => one.id === choice.drive)}
+                starting={status.history === "starting"}
                 connected={connected}
                 busy={busy}
                 onChange={(by) => ask(scope, true, by)}
@@ -185,6 +187,7 @@ function Choice({
   choice,
   name,
   drive,
+  starting,
   connected,
   busy,
   onChange,
@@ -194,6 +197,8 @@ function Choice({
   name: string;
   /** The drive it names; none when it is not on this device any more. */
   drive: CompanionDriveVm | undefined;
+  /** keeper has not opened every drive yet: one that is not among them may only be on its way. */
+  starting: boolean;
   connected: boolean;
   busy: boolean;
   onChange(by: HTMLElement): void;
@@ -202,8 +207,14 @@ function Choice({
   const where = drive === undefined ? "" : driveName(drive);
   // Nothing new is saved in a drive whose sessions folder is not kept, before keeper tried too.
   const reason = choice.stopped ?? (drive?.sessionsKept === false ? "zone_not_kept" : null);
-  const stopped =
-    drive === undefined ? DRIVE_GONE : reason === null ? null : stoppedWords(reason, where);
+  const opening = drive === undefined && starting;
+  const stopped = opening
+    ? null
+    : drive === undefined
+      ? DRIVE_GONE
+      : reason === null
+        ? null
+        : stoppedWords(reason, where);
   const seen = new Set(choice.readersSeen);
   const added = (drive?.readers ?? []).filter(({ id }) => !seen.has(id));
   const stop = (
@@ -234,12 +245,14 @@ function Choice({
   return (
     <li className="flex min-w-0 flex-col gap-1 rounded-md border p-2 [overflow-wrap:anywhere]">
       <p className="flex min-w-0 items-baseline gap-2">
-        <Lamp state={stopped === null ? "live" : "fault"} label={null} />
+        <Lamp state={opening ? "idle" : stopped === null ? "live" : "fault"} label={null} />
         <span>
           <span className="font-medium">{name}</span>
-          {stopped === null
-            ? `: saved in ${where} since ${new Date(choice.sinceMs).toLocaleDateString()}.`
-            : `: not saved. ${stopped.why}`}
+          {opening
+            ? `: waiting. ${DRIVE_OPENING}`
+            : stopped === null
+              ? `: saved in ${where} since ${new Date(choice.sinceMs).toLocaleDateString()}.`
+              : `: not saved. ${stopped.why}`}
         </span>
       </p>
       {stopped !== null && (

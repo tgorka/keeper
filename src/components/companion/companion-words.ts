@@ -85,6 +85,10 @@ export const DRIVE_GONE: Stopped = {
   step: "Change where it is saved, or stop saving it.",
 };
 
+/** Right after keeper starts it has not opened its drives yet: nothing stopped. */
+export const DRIVE_OPENING =
+  "keeper is still opening its drive. What ends meanwhile is saved then.";
+
 /** Saving stopped, and no choice says why: what was chosen could not be read. */
 export const KEEP_STOPPED_STEP = "Make room on the disk, then open Settings again.";
 
