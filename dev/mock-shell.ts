@@ -10477,6 +10477,12 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     mockWindowOpened(link, String(payload.title ?? ""), payload.mode === "file");
     return "opened";
   },
+  // The tab is the window: nothing holds its close, and it closes when a script opened it.
+  journey_hold_close: () => null,
+  journey_close: () => {
+    window.close();
+    return null;
+  },
   // CO/AD-4 (story companion E01 S1): the browser rig has no companion window; it says it opened.
   companion_open: (payload) => {
     if (payload.threadId != null && payload.prompt != null) {

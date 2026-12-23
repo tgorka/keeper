@@ -85,6 +85,11 @@ fn open(data_dir: &Path) -> Result<Connection, CoreError> {
     // WAL for crash resilience (NFR-8). `pragma_update` runs the PRAGMA.
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|e| CoreError::Internal(format!("could not set WAL mode: {e}")))?;
+    // What is deleted here is overwritten: SQLite by itself only forgets where it
+    // stands, and a draft or a held message would be read from the file for long
+    // after it was sent, or its account signed out.
+    conn.pragma_update(None, "secure_delete", "ON")
+        .map_err(|e| CoreError::Internal(format!("could not set secure_delete: {e}")))?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS accounts(\
             account_id TEXT PRIMARY KEY, \
@@ -771,6 +776,31 @@ pub fn set_draft(
     body: &str,
     updated_ts: i64,
 ) -> Result<(), CoreError> {
+    write_draft(data_dir, account_id, room_id, body, updated_ts, false)
+}
+
+/// Keep `body` as the draft of `(account_id, room_id)` where none is kept, and leave one
+/// that is. Two windows may show one room and keep its draft in this one row (D-52): what a
+/// message sent from the one took away is put back for the other, in one statement, so
+/// whoever goes has nothing to read first and nothing to wait for.
+pub fn keep_draft(
+    data_dir: &Path,
+    account_id: &str,
+    room_id: &str,
+    body: &str,
+    updated_ts: i64,
+) -> Result<(), CoreError> {
+    write_draft(data_dir, account_id, room_id, body, updated_ts, true)
+}
+
+fn write_draft(
+    data_dir: &Path,
+    account_id: &str,
+    room_id: &str,
+    body: &str,
+    updated_ts: i64,
+    only_where_none: bool,
+) -> Result<(), CoreError> {
     let body = cap_draft_body(body);
     let conn = open(data_dir)?;
     // One statement, so no sign-out comes between the question and the write: a composer
@@ -781,8 +811,15 @@ pub fn set_draft(
             "INSERT INTO drafts(account_id, room_id, body, updated_ts) \
              SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM accounts WHERE account_id = ?1) \
              ON CONFLICT(account_id, room_id) DO UPDATE SET \
-                body = excluded.body, updated_ts = excluded.updated_ts",
-            rusqlite::params![account_id, room_id, body.as_ref(), updated_ts],
+                body = CASE WHEN ?5 THEN body ELSE excluded.body END, \
+                updated_ts = CASE WHEN ?5 THEN updated_ts ELSE excluded.updated_ts END",
+            rusqlite::params![
+                account_id,
+                room_id,
+                body.as_ref(),
+                updated_ts,
+                only_where_none
+            ],
         )
         .map_err(|e| CoreError::Internal(format!("could not write draft: {e}")))?;
     if written == 0 {
@@ -828,6 +865,35 @@ pub fn delete_draft(data_dir: &Path, account_id: &str, room_id: &str) -> Result<
     )
     .map_err(|e| CoreError::Internal(format!("could not delete draft: {e}")))?;
     Ok(())
+}
+
+/// Delete the draft of `(account_id, room_id)` where it reads as one of `own`, and leave
+/// any other: two windows may show one room and keep its draft in this one row (D-53),
+/// and what the other wrote there is not this one's to take away. Decided in one
+/// statement, as [`keep_draft`] is. Whether a draft stays.
+pub fn delete_own_draft(
+    data_dir: &Path,
+    account_id: &str,
+    room_id: &str,
+    own: &[String],
+) -> Result<bool, CoreError> {
+    let own: Vec<_> = own.iter().map(|text| cap_draft_body(text)).collect();
+    let own = serde_json::to_string(&own)
+        .map_err(|e| CoreError::Internal(format!("could not name the draft: {e}")))?;
+    let conn = open(data_dir)?;
+    conn.execute(
+        "DELETE FROM drafts WHERE account_id = ?1 AND room_id = ?2 \
+         AND body IN (SELECT value FROM json_each(?3))",
+        rusqlite::params![account_id, room_id, own],
+    )
+    .and_then(|_| {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM drafts WHERE account_id = ?1 AND room_id = ?2)",
+            rusqlite::params![account_id, room_id],
+            |row| row.get(0),
+        )
+    })
+    .map_err(|e| CoreError::Internal(format!("could not delete draft: {e}")))
 }
 
 /// List every draft's `(account_id, room_id)` key (Story 7.1). Presence only — the
@@ -963,8 +1029,6 @@ fn ensure_incognito_column(conn: &Connection) -> Result<(), CoreError> {
 /// answers — and `attachment`, a held file's JSON ([`HeldAttachment`]), so a
 /// reply or an attachment waits for the same window and comes back whole on
 /// Undo; `NULL` in both is a plain message, which every older row is.
-/// `thread_root` is the event at the root of the thread it was written in
-/// (Companion E05 S3); `NULL` is a message of the room, as every older row is.
 /// `stuck` says why an elapsed row has not left ([`HeldStuck`]); `NULL`, nothing.
 ///
 /// Idempotent and non-destructive, exactly like [`ensure_hue_index_column`]. A
@@ -981,14 +1045,7 @@ fn ensure_outbox_columns(conn: &Connection) -> Result<(), CoreError> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| CoreError::Internal(format!("could not read outbox columns: {e}")))?;
     drop(stmt);
-    for column in [
-        "kind",
-        "line",
-        "reply_to",
-        "attachment",
-        "thread_root",
-        "stuck",
-    ] {
+    for column in ["kind", "line", "reply_to", "attachment", "stuck"] {
         if !existing.iter().any(|c| c == column) {
             conn.execute(&format!("ALTER TABLE outbox ADD COLUMN {column} TEXT"), [])
                 .map_err(|e| {
@@ -996,7 +1053,55 @@ fn ensure_outbox_columns(conn: &Connection) -> Result<(), CoreError> {
                 })?;
         }
     }
-    Ok(())
+    ensure_thread_outbox(conn, existing.iter().any(|c| c == "thread_root"))
+}
+
+/// The held sends that go to a thread, or answer a message in one (Companion E05 S3),
+/// in a table of their own. A keeper from before threads reads `outbox` and knows no
+/// thread: it would send them to the whole room, or a file without what it answers.
+/// This table it does not read, so after a step back they wait, and go on when keeper
+/// is newer again. For the same reason their files are staged apart.
+///
+/// `thread_root` is the event the thread begins with; `NULL` for a reply made in the
+/// room, whose `reply_to` says where it goes. `taken_back` is 1 for one the person
+/// undid: it is never sent, and gives its thread back what it held until something is
+/// sent from there.
+///
+/// `mixed`: `outbox` has a `thread_root`, as in builds that were never released; what
+/// is held there for a thread moves here.
+fn ensure_thread_outbox(conn: &Connection, mixed: bool) -> Result<(), CoreError> {
+    let failed = |e| CoreError::Internal(format!("could not ensure thread outbox schema: {e}"));
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS thread_outbox(\
+            id TEXT PRIMARY KEY, \
+            account_id TEXT NOT NULL, \
+            room_id TEXT NOT NULL, \
+            body TEXT NOT NULL, \
+            held_at_ts INTEGER NOT NULL, \
+            dispatch_at_ts INTEGER NOT NULL, \
+            kind TEXT, \
+            line TEXT, \
+            reply_to TEXT, \
+            attachment TEXT, \
+            thread_root TEXT, \
+            stuck TEXT, \
+            taken_back INTEGER NOT NULL DEFAULT 0\
+        )",
+    )
+    .map_err(failed)?;
+    if !mixed {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "BEGIN IMMEDIATE; \
+         INSERT OR IGNORE INTO thread_outbox(id, account_id, room_id, body, held_at_ts, \
+            dispatch_at_ts, kind, line, reply_to, attachment, thread_root) \
+            SELECT id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, line, \
+            reply_to, attachment, thread_root FROM outbox WHERE thread_root IS NOT NULL; \
+         DELETE FROM outbox WHERE thread_root IS NOT NULL; \
+         COMMIT",
+    )
+    .map_err(failed)
 }
 
 /// The `settings` key holding the global Incognito default (Story 8.1). Stored as
@@ -3785,6 +3890,13 @@ impl HeldReply {
 }
 
 impl OutboxRow {
+    /// Whether only a keeper that knows threads can send it where it belongs
+    /// ([`ensure_thread_outbox`]).
+    pub fn needs_thread(&self) -> bool {
+        let answers = self.reply_to.as_ref().map(|reply| &reply.within);
+        self.thread_root.is_some() || matches!(answers, Some(ReplyWithin::Thread(_)))
+    }
+
     /// What an undo puts back in the composer, and what the held bubble reads:
     /// the line exactly as typed, never one rebuilt from the body. A row from
     /// before the column is text whose line was its body.
@@ -3844,24 +3956,35 @@ pub fn insert_held(data_dir: &Path, row: &OutboxRow) -> Result<(), CoreError> {
         .transpose()
         .map_err(|e| CoreError::Internal(format!("could not write a held reply: {e}")))?;
     let conn = open(data_dir)?;
-    conn.execute(
-        "INSERT INTO outbox(id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, \
-         line, reply_to, attachment, thread_root) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        rusqlite::params![
-            row.id,
-            row.account_id,
-            row.room_id,
-            row.body,
-            row.held_at_ts,
-            row.dispatch_at_ts,
-            row.kind.as_stored(),
-            row.line,
-            reply_to,
-            attachment,
-            row.thread_root
-        ],
-    )
+    let held = rusqlite::params![
+        row.id,
+        row.account_id,
+        row.room_id,
+        row.body,
+        row.held_at_ts,
+        row.dispatch_at_ts,
+        row.kind.as_stored(),
+        row.line,
+        reply_to,
+        attachment
+    ];
+    if row.needs_thread() {
+        let mut held = held.to_vec();
+        held.push(&row.thread_root);
+        conn.execute(
+            "INSERT INTO thread_outbox(id, account_id, room_id, body, held_at_ts, \
+             dispatch_at_ts, kind, line, reply_to, attachment, thread_root) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            held.as_slice(),
+        )
+    } else {
+        conn.execute(
+            "INSERT INTO outbox(id, account_id, room_id, body, held_at_ts, dispatch_at_ts, \
+             kind, line, reply_to, attachment) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            held,
+        )
+    }
     .map_err(|e| CoreError::Internal(format!("could not insert outbox row: {e}")))?;
     Ok(())
 }
@@ -3878,11 +4001,13 @@ pub fn set_outbox_stuck(
         HeldStuck::AnsweredUnread => "unread",
     });
     let conn = open(data_dir)?;
-    conn.execute(
-        "UPDATE outbox SET stuck = ?2 WHERE id = ?1",
-        rusqlite::params![id, stored],
-    )
-    .map_err(|e| CoreError::Internal(format!("could not mark outbox row: {e}")))?;
+    for table in HELD_IN {
+        conn.execute(
+            &format!("UPDATE {table} SET stuck = ?2 WHERE id = ?1"),
+            rusqlite::params![id, stored],
+        )
+        .map_err(|e| CoreError::Internal(format!("could not mark outbox row: {e}")))?;
+    }
     Ok(())
 }
 
@@ -3891,9 +4016,100 @@ pub fn set_outbox_stuck(
 /// this).
 pub fn delete_outbox(data_dir: &Path, id: &str) -> Result<(), CoreError> {
     let conn = open(data_dir)?;
-    conn.execute("DELETE FROM outbox WHERE id = ?1", rusqlite::params![id])
-        .map_err(|e| CoreError::Internal(format!("could not delete outbox row: {e}")))?;
+    for table in HELD_IN {
+        let delete = format!("DELETE FROM {table} WHERE id = ?1");
+        conn.execute(&delete, rusqlite::params![id])
+            .map_err(|e| CoreError::Internal(format!("could not delete outbox row: {e}")))?;
+    }
     Ok(())
+}
+
+/// The person took back the row `id` of a thread: it is not held any more, and keeps
+/// its words, its file and what it answers for the thread's composer
+/// ([`list_taken_back`]).
+pub fn take_back(data_dir: &Path, id: &str) -> Result<(), CoreError> {
+    let conn = open(data_dir)?;
+    conn.execute(
+        "UPDATE thread_outbox SET taken_back = 1 WHERE id = ?1",
+        rusqlite::params![id],
+    )
+    .map_err(|e| CoreError::Internal(format!("could not take back outbox row: {e}")))?;
+    Ok(())
+}
+
+/// What the person took back in the thread at `root` and did not send since, oldest
+/// first.
+pub fn list_taken_back(
+    data_dir: &Path,
+    account_id: &str,
+    room_id: &str,
+    root: &str,
+) -> Result<Vec<OutboxRow>, CoreError> {
+    let asked = rusqlite::params![account_id, room_id, root];
+    let only = "taken_back = 1 AND account_id = ?1 AND room_id = ?2 AND thread_root = ?3";
+    let select = format!("SELECT {HELD}, thread_root, stuck FROM thread_outbox WHERE {only}");
+    list_held(data_dir, &select, asked)
+}
+
+/// Delete every row held for `account_id`, in both tables and taken back or not, and
+/// answer their ids: their staged files are named by them.
+pub fn delete_held_of(data_dir: &Path, account_id: &str) -> Result<Vec<String>, CoreError> {
+    let failed = |e| CoreError::Internal(format!("could not delete account outbox rows: {e}"));
+    let conn = open(data_dir)?;
+    let mut ids = Vec::new();
+    for table in HELD_IN {
+        let delete = format!("DELETE FROM {table} WHERE account_id = ?1 RETURNING id");
+        let mut stmt = conn.prepare(&delete).map_err(failed)?;
+        let rows = stmt.query_map(rusqlite::params![account_id], |row| row.get(0));
+        for id in rows.map_err(failed)? {
+            ids.push(id.map_err(failed)?);
+        }
+    }
+    Ok(ids)
+}
+
+/// Drop what is held for threads of accounts that are not here any more: one signed out
+/// by a keeper that did not know the table. No text of an account outlives it.
+pub fn forget_strange_threads(data_dir: &Path) -> Result<(), CoreError> {
+    let conn = open(data_dir)?;
+    conn.execute(
+        "DELETE FROM thread_outbox WHERE account_id NOT IN (SELECT account_id FROM accounts)",
+        [],
+    )
+    .map_err(|e| CoreError::Internal(format!("could not clear thread outbox rows: {e}")))?;
+    Ok(())
+}
+
+/// Where held sends are: `outbox`, which every keeper reads, and what needs a thread.
+const HELD_IN: [&str; 2] = ["outbox", "thread_outbox"];
+
+/// The columns both have, in the order [`map_outbox_row`] reads them.
+const HELD: &str = "id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, line, \
+                    reply_to, attachment";
+
+/// The rows still held, those of both tables, that `only` leaves.
+fn select_held(only: &str) -> String {
+    format!(
+        "SELECT {HELD}, NULL, stuck FROM outbox WHERE {only} \
+         UNION ALL \
+         SELECT {HELD}, thread_root, stuck FROM thread_outbox WHERE taken_back = 0 AND {only}"
+    )
+}
+
+fn list_held(
+    data_dir: &Path,
+    select: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<OutboxRow>, CoreError> {
+    let conn = open(data_dir)?;
+    let mut stmt = conn
+        .prepare(&format!("{select} ORDER BY held_at_ts ASC"))
+        .map_err(|e| CoreError::Internal(format!("could not prepare outbox list: {e}")))?;
+    let rows = stmt
+        .query_map(params, map_outbox_row)
+        .map_err(|e| CoreError::Internal(format!("could not query outbox list: {e}")))?;
+    rows.map(|row| row.map_err(|e| CoreError::Internal(format!("could not read outbox row: {e}"))))
+        .collect()
 }
 
 /// List every held-send row for `account_id`, oldest first (ordered by `held_at_ts`
@@ -3902,40 +4118,24 @@ pub fn list_outbox_rows_for_account(
     data_dir: &Path,
     account_id: &str,
 ) -> Result<Vec<OutboxRow>, CoreError> {
-    let conn = open(data_dir)?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, line, \
-             reply_to, attachment, thread_root, stuck FROM outbox WHERE account_id = ?1 ORDER BY held_at_ts ASC",
-        )
-        .map_err(|e| CoreError::Internal(format!("could not prepare outbox list: {e}")))?;
-    let rows = stmt
-        .query_map(rusqlite::params![account_id], map_outbox_row)
-        .map_err(|e| CoreError::Internal(format!("could not query outbox list: {e}")))?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row.map_err(|e| CoreError::Internal(format!("could not read outbox row: {e}")))?);
-    }
-    Ok(out)
+    let select = select_held("account_id = ?1");
+    list_held(data_dir, &select, rusqlite::params![account_id])
 }
 
-/// List every held-send row across all accounts, oldest first (Story 8.3).
+/// The held row `id` as it is now, or `None` once it was sent or taken back.
+pub fn held_row(data_dir: &Path, id: &str) -> Result<Option<OutboxRow>, CoreError> {
+    let rows = list_held(data_dir, &select_held("id = ?1"), rusqlite::params![id])?;
+    Ok(rows.into_iter().next())
+}
+
+/// List every held-send row across all accounts, oldest first (Story 8.3), with what
+/// was taken back in threads: whose staged files are still needed.
 pub fn list_outbox_rows(data_dir: &Path) -> Result<Vec<OutboxRow>, CoreError> {
-    let conn = open(data_dir)?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, line, \
-             reply_to, attachment, thread_root, stuck FROM outbox ORDER BY held_at_ts ASC",
-        )
-        .map_err(|e| CoreError::Internal(format!("could not prepare outbox list: {e}")))?;
-    let rows = stmt
-        .query_map([], map_outbox_row)
-        .map_err(|e| CoreError::Internal(format!("could not query outbox list: {e}")))?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row.map_err(|e| CoreError::Internal(format!("could not read outbox row: {e}")))?);
-    }
-    Ok(out)
+    let select = format!(
+        "SELECT {HELD}, NULL, stuck FROM outbox \
+         UNION ALL SELECT {HELD}, thread_root, stuck FROM thread_outbox"
+    );
+    list_held(data_dir, &select, &[])
 }
 
 /// Map a `SELECT id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, line,
@@ -4146,11 +4346,8 @@ pub fn delete_account(data_dir: &Path, account_id: &str) -> Result<(), CoreError
     // Drop any held-send outbox rows the signed-out account owned (Story 8.3): a held
     // send has no meaning once its account is gone. Idempotent — an account with no
     // held sends deletes zero.
-    conn.execute(
-        "DELETE FROM outbox WHERE account_id = ?1",
-        rusqlite::params![account_id],
-    )
-    .map_err(|e| CoreError::Internal(format!("could not delete account outbox rows: {e}")))?;
+    drop(conn);
+    delete_held_of(data_dir, account_id)?;
     Ok(())
 }
 
@@ -4821,6 +5018,40 @@ mod tests {
         }
     }
 
+    /// What was deleted is in no file of the folder any more, not even as bytes
+    /// nobody points at: a draft and a held message of an account that signed out.
+    #[test]
+    fn what_a_signed_out_account_did_not_send_is_overwritten() {
+        let dir = temp_dir();
+        signed_in(&dir, &["acctA"]);
+        let unsent = ["the draft of a letter", "an answer nobody undid"];
+        set_draft(&dir, "acctA", "!r:example.org", unsent[0], 1).expect("draft");
+        let row = OutboxRow {
+            id: "held".to_owned(),
+            account_id: "acctA".to_owned(),
+            room_id: "!r:example.org".to_owned(),
+            body: unsent[1].to_owned(),
+            held_at_ts: 1,
+            dispatch_at_ts: 2,
+            kind: MessageKind::Text,
+            line: Some(unsent[1].to_owned()),
+            reply_to: None,
+            attachment: None,
+            thread_root: None,
+            stuck: None,
+        };
+        insert_held(&dir, &row).expect("held");
+        delete_account(&dir, "acctA").expect("signed out");
+        for file in std::fs::read_dir(&dir).expect("the folder").flatten() {
+            let held = std::fs::read(file.path()).expect("a file");
+            let held = String::from_utf8_lossy(&held);
+            for words in unsent {
+                assert!(!held.contains(words), "{words:?} in {:?}", file.path());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Companion E05 S2: a composer that goes with its account saves as it goes. What
     /// the sign-out deleted does not come back, nor does an account that was never here.
     #[test]
@@ -4872,6 +5103,49 @@ mod tests {
             None
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Companion E05 S2: text put back where another window's message took it away, and
+    /// nowhere else.
+    #[test]
+    fn a_draft_is_kept_only_where_there_is_none() {
+        let dir = temp_dir();
+        assert!(keep_draft(&dir, "acctA", "!r1", "nobody's", 1).is_err());
+        signed_in(&dir, &["acctA"]);
+        let kept = || get_draft(&dir, "acctA", "!r1").expect("read");
+        keep_draft(&dir, "acctA", "!r1", "stood here", 1).expect("kept");
+        assert_eq!(kept().as_deref(), Some("stood here"));
+        keep_draft(&dir, "acctA", "!r1", "not this", 2).expect("left");
+        assert_eq!(kept().as_deref(), Some("stood here"));
+        set_draft(&dir, "acctA", "!r1", "written since", 3).expect("saved");
+        assert_eq!(kept().as_deref(), Some("written since"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Companion E05 S5: a window that sent its text takes that away, however long it
+    /// was, and never what another window wrote there since.
+    #[test]
+    fn a_window_deletes_only_its_own_draft() {
+        let dir = temp_dir();
+        signed_in(&dir, &["acctA"]);
+        let kept = || get_draft(&dir, "acctA", "!r1").expect("read");
+        let deletes = |own: &[&str]| {
+            let own: Vec<_> = own.iter().map(|text| (*text).to_owned()).collect();
+            delete_own_draft(&dir, "acctA", "!r1", &own).expect("answered")
+        };
+        assert!(!deletes(&["mine"]), "nothing is there");
+        set_draft(&dir, "acctA", "!r1", "theirs", 1).expect("saved");
+        for own in [&[][..], &["mine", "their", "theirs!"]] {
+            assert!(deletes(own));
+            assert_eq!(kept().as_deref(), Some("theirs"));
+        }
+        let long = "x".repeat(MAX_DRAFT_BODY_CHARS + 9);
+        for mine in ["mine", "it's \"mine\" \u{1f600}\n", long.as_str()] {
+            set_draft(&dir, "acctA", "!r1", mine, 2).expect("saved");
+            assert!(!deletes(&["older", mine]));
+            assert_eq!(kept(), None);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

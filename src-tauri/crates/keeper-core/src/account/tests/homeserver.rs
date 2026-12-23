@@ -149,6 +149,8 @@ struct Kept {
     /// while it is held and is then refused, keeping its page for the next;
     /// one for [`NEWEST`] waits and is then answered.
     held: HashSet<String>,
+    /// Requests held unanswered, by a part of their path.
+    stalled: HashSet<String>,
     /// What is refused: a part of the path, and the answer it gets.
     refused: Vec<(String, u16, String)>,
     /// Whose invitation is refused, by user id, and the answer it gets.
@@ -316,6 +318,16 @@ impl Homeserver {
         self.kept.1.notify_all();
     }
 
+    /// Hold every request whose path holds `part` unanswered, or answer them.
+    pub(crate) fn stall(&self, part: &str, stalled: bool) {
+        if stalled {
+            self.kept().stalled.insert(part.to_owned());
+        } else {
+            self.kept().stalled.remove(part);
+        }
+        self.kept.1.notify_all();
+    }
+
     /// Refuse every request whose path holds `part`, until [`Self::allow`].
     pub(crate) fn refuse(&self, part: &str, status: u16, errcode: &str, error: &str) {
         let said = json!({ "errcode": errcode, "error": error }).to_string();
@@ -413,6 +425,7 @@ impl Drop for Homeserver {
         // A held page never outlives its test.
         if let Ok(mut kept) = self.kept.0.lock() {
             kept.held.clear();
+            kept.stalled.clear();
         }
         self.kept.1.notify_all();
     }
@@ -466,6 +479,9 @@ fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
         return slid(lock, seen);
     }
     let mut kept = lock.lock().expect("homeserver");
+    while kept.stalled.iter().any(|part| path.contains(part)) {
+        kept = wake.wait(kept).expect("homeserver");
+    }
     // At once, as a server answers that refuses a request before it reads it.
     if let Some((_, status, said)) = kept.refused.iter().find(|(part, ..)| path.contains(part)) {
         return Reply::json(*status, said);

@@ -4,13 +4,12 @@
  * zero journey modules enter `journey-main.tsx`'s initial chunk (`check:journey-chunks`).
  */
 import "./river.css";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Loader2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { type CoreClient, coreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import { journeyOpenWindow } from "@/lib/ipc/client";
+import { journeyClose, journeyOpenWindow } from "@/lib/ipc/client";
 import { withoutDriveFolder } from "./atlas";
 import { LeafViewer } from "./leaf-viewer";
 import { journeyViewLink } from "./new-window";
@@ -28,6 +27,10 @@ type State =
   | { kind: "loading" }
   | { kind: "failed"; sentence: string }
   | { kind: "ready"; domain: DomainVm; node: GraphRiverNodeVm; path: GraphRiverNodeVm[] };
+
+const close = () => {
+  journeyClose().catch(logFailure("journey.fileWindow.close"));
+};
 
 export default function StandaloneFileWindow({ focus, onTitle }: StandaloneFileWindowProps) {
   const client = useMemo<CoreClient>(() => coreClient(), []);
@@ -152,11 +155,7 @@ export default function StandaloneFileWindow({ focus, onTitle }: StandaloneFileW
       domain={state.domain}
       node={state.node}
       path={state.path}
-      onClose={() => {
-        void getCurrentWindow()
-          .destroy()
-          .catch(() => window.close());
-      }}
+      onClose={close}
       onJump={onJump}
       onKeeperLink={onKeeperLink}
       onResolvedName={onTitle}
