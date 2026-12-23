@@ -426,9 +426,11 @@ const isBare = ({ target, currentTarget }: MouseEvent) =>
   currentTarget.contains(target) &&
   target.closest("button, input, label, .place-row, .place-stone-pin") === null;
 
-/** `All` only of all there is: a list of the newest is called that. */
-const allLabel = ({ rows, total = rows.length }: PlaceFace): string =>
-  `${total > rows.length ? "Newest" : "All"} ${rows.length}`;
+/** `All` only of all there is: a list of the newest is called that, and what belongs to one of them is none. */
+const allLabel = ({ rows, total }: PlaceFace): string => {
+  const listed = total === undefined ? rows.length : rows.filter(({ inset }) => !inset).length;
+  return `${(total ?? listed) > listed ? "Newest" : "All"} ${listed}`;
+};
 
 /** Another place is another stone: nothing of one's selection, scroll or acts reaches the next. */
 export function PlaceStone(props: PlaceStoneProps) {

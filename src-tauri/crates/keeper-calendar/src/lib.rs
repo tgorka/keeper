@@ -1,34 +1,43 @@
-//! The calendar module (D-62): the events of a drive's agenda files
-//! (`docs/calendar.md`) on this device's days. The contract,
-//! `keeper-calendar-api`, says what is asked and answered.
+//! The calendar module (D-62, D-69): the events of a drive's agenda files
+//! (`docs/calendar.md`) on this device's days, what is tied to them ([`ties`]) and the
+//! journal page of a day ([`journal`]). The contract, `keeper-calendar-api`, says what
+//! is asked and answered.
 //!
 //! It reads one drive at a time, through what its composition root lends it
-//! ([`Drive`]), and writes nothing: an event that is only looked at is no node of
-//! the graph. What it reads is other people's words, so it goes into the answer as
-//! one line of text each, an address only as `https`.
+//! ([`Drive`]); only [`Hand`] changes something, and only a person's operation is given
+//! one: an event that is only looked at is no node of the graph. What it reads is other
+//! people's words, so it goes into the answer as one line of text each, an address only
+//! as `https`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Datelike as _, Days, TimeZone, Utc};
+use chrono::{DateTime, Datelike as _, Days, NaiveDate, TimeZone, Utc};
 use keeper_calendar_api::agenda::{self, Agenda, Event, Refused, Status};
 use keeper_calendar_api::{
     CalendarDayVm, CalendarDaysInput, CalendarDaysVm, CalendarEventVm, CalendarLateVm,
     CalendarResponse, CalendarStatus, CalendarUnreadVm, CalendarVm,
 };
-use keeper_runtime_api::{ErrorCode, OpError};
+use keeper_runtime_api::{Decide, ErrorCode, OpError};
 
+pub mod journal;
 pub mod module;
 mod moment;
 mod range;
+pub mod ties;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod ties_tests;
 
-use moment::When;
+use journal::{Note, Place};
+use moment::{OnDay, When};
 use range::Range;
+use ties::{EventNode, Made, Recording, Tie, To};
 
 /// What a calendar without a title is called.
 const UNTITLED: &str = "Untitled calendar";
+const UNTITLED_EVENT: &str = "Untitled event";
 /// The longest a title or a place is in an answer.
 const MAX_CHARS: usize = 300;
 /// The longest address an answer holds.
@@ -59,6 +68,62 @@ pub trait Drive: Send + Sync {
 
     /// The connections that bring calendars into the drive, as they stand at `now_ms`.
     fn connections(&self, now_ms: i64) -> Vec<Connection>;
+
+    /// The recordings of this drive, and of no other. With `look` the newest it lists now:
+    /// when one that is new to this device was made is read from the document in its
+    /// folder, which is brought here when only the server has it. Else those already
+    /// known here.
+    ///
+    /// # Errors
+    /// The drive itself cannot be read: one sentence.
+    fn recordings(&self, look: bool) -> Result<Vec<Recording>, String>;
+
+    /// Remember that the rule by time has decided for these recordings.
+    fn decide(&self, entries: &[String]);
+
+    /// What the nodes `events` of the drive's graph are tied to, taken away ties too.
+    ///
+    /// # Errors
+    /// The graph cannot be read here: one sentence.
+    fn ties_of(&self, events: &[String]) -> Result<Vec<Tie>, String>;
+
+    /// The events each of `entries` is tied to, by entry, taken away ties too.
+    ///
+    /// # Errors
+    /// As [`Drive::ties_of`].
+    fn meetings_of(&self, entries: &[String]) -> Result<BTreeMap<String, Vec<Tie>>, String>;
+
+    /// The notes tagged [`journal::TAG`] that say they are of `day`, or are called after it.
+    ///
+    /// # Errors
+    /// The drive cannot be read: one sentence.
+    fn notes_of(&self, day: NaiveDate) -> Result<Vec<Note>, String>;
+
+    /// What stands where the page of `day` would be written.
+    ///
+    /// # Errors
+    /// The drive cannot be read: one sentence.
+    fn place_of(&self, day: NaiveDate) -> Result<Place, String>;
+
+    /// What a person's operation changes the drive with.
+    fn hand<'a>(&'a self, by: &'a Decide) -> Box<dyn Hand + 'a>;
+}
+
+/// What changes something of one drive, for the person alone.
+pub trait Hand {
+    /// Tie `to` to `event`, as one change of the graph that makes the event's node when
+    /// it has none. `by_time`: the rule asks, and not the person.
+    fn tie(&self, event: &EventNode, to: &To, by_time: bool) -> Made;
+
+    /// Take the relation `edge` away, as one change of the graph: whether that is done,
+    /// or kept to be sent, and the sentence of it.
+    fn untie(&self, edge: &str) -> (bool, String);
+
+    /// Make the page of `day`.
+    ///
+    /// # Errors
+    /// It was not made: one sentence.
+    fn write_day(&self, day: NaiveDate) -> Result<Note, String>;
 }
 
 /// A connection that brings calendars.
@@ -169,6 +234,12 @@ struct Read {
     when: Vec<When>,
 }
 
+impl Read {
+    fn named(&self) -> Named<'_> {
+        (&self.folder, &self.agenda.calendar.id)
+    }
+}
+
 fn read(folder: String, path: String, text: &str) -> Result<Read, CalendarUnreadVm> {
     let agenda = agenda::read(text).and_then(|agenda| {
         let when: Option<Vec<When>> = agenda.events.iter().map(When::of).collect();
@@ -188,23 +259,24 @@ fn read(folder: String, path: String, text: &str) -> Result<Read, CalendarUnread
     }
 }
 
-/// `calendar.days` over `drive` at `now`, on the days of `zone`.
-///
-/// # Errors
-/// `INVALID_ARGUMENT` naming the field that is no range; `UNAVAILABLE` when the
-/// drive cannot be read.
-pub fn days<Z: TimeZone>(
-    drive: &dyn Drive,
-    input: &CalendarDaysInput,
-    zone: &Z,
-    now: DateTime<Utc>,
-) -> Result<CalendarDaysVm, OpError> {
-    let today = moment::day_of(now, zone);
-    let range = Range::asked(input, today)?;
-    let found = drive
-        .agendas(&range.months())
-        .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?;
+/// The agendas of some months, and the files that gave none.
+struct Agendas {
+    documents: Vec<Read>,
+    unread: Vec<CalendarUnreadVm>,
+}
 
+/// Each event of [`Agendas`] by its calendar and id.
+type Events<'a> = BTreeMap<(Named<'a>, &'a str), (&'a Event, When)>;
+
+/// The agendas of `months`.
+fn gathered(drive: &dyn Drive, months: &[String]) -> Result<Agendas, OpError> {
+    let found = if months.is_empty() {
+        Vec::new()
+    } else {
+        drive
+            .agendas(months)
+            .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?
+    };
     let mut unread = Vec::new();
     let mut documents = Vec::new();
     for Found { folder, path, text } in found {
@@ -222,22 +294,62 @@ pub fn days<Z: TimeZone>(
     // An event stands in every month of its calendar's it touches. Where two of them differ, the later
     // month's is the newer: a writer leaves the oldest months as they are.
     documents.sort_by(|a, b| (&a.agenda.month, &a.path).cmp(&(&b.agenda.month, &b.path)));
+    Ok(Agendas { documents, unread })
+}
 
-    // By folder and id: the own calendars of two accounts have one id, and the later
-    // month's title is what the calendar is called now.
-    let mut calendars: BTreeMap<Named<'_>, &Read> = BTreeMap::new();
-    let mut events: BTreeMap<(Named<'_>, &str), (&Event, When)> = BTreeMap::new();
-    for document in &documents {
-        let of = (
-            document.folder.as_str(),
-            document.agenda.calendar.id.as_str(),
-        );
-        calendars.insert(of, document);
-        for (event, when) in document.agenda.events.iter().zip(&document.when) {
-            events.insert((of, &event.id), (event, *when));
-        }
+impl Agendas {
+    /// By folder and id: the own calendars of two accounts have one id, and the later
+    /// month's title is what the calendar is called now.
+    fn calendars(&self) -> BTreeMap<Named<'_>, &Read> {
+        let named = self.documents.iter().map(|one| (one.named(), one));
+        named.collect()
     }
-    let shown: Vec<_> = events
+
+    fn events(&self) -> Events<'_> {
+        let mut events = BTreeMap::new();
+        for document in &self.documents {
+            for (event, when) in document.agenda.events.iter().zip(&document.when) {
+                events.insert((document.named(), event.id.as_str()), (event, *when));
+            }
+        }
+        events
+    }
+}
+
+/// `event` of the calendar `of` as it is on one day.
+fn event_vm(of: Named<'_>, event: &Event, on: OnDay, status: CalendarStatus) -> CalendarEventVm {
+    CalendarEventVm {
+        folder: of.0.to_owned(),
+        calendar: of.1.to_owned(),
+        id: event.id.clone(),
+        title: titled(&event.title, UNTITLED_EVENT),
+        when: on.says,
+        all_day: on.fills,
+        at_ms: on.at_ms,
+        place: said(event.place.as_deref()),
+        status,
+        response: answered(event.response.as_deref()),
+        url: web(event.url.as_deref()),
+    }
+}
+
+/// `calendar.days` over `drive` at `now`, on the days of `zone`.
+///
+/// # Errors
+/// `INVALID_ARGUMENT` naming the field that is no range; `UNAVAILABLE` when the
+/// drive cannot be read.
+pub fn days<Z: TimeZone>(
+    drive: &dyn Drive,
+    input: &CalendarDaysInput,
+    zone: &Z,
+    now: DateTime<Utc>,
+) -> Result<CalendarDaysVm, OpError> {
+    let today = moment::day_of(now, zone);
+    let range = Range::asked(input, today)?;
+    let agendas = gathered(drive, &range.months())?;
+    let calendars = agendas.calendars();
+    let shown: Vec<_> = agendas
+        .events()
         .into_iter()
         .map(|((calendar, _), (event, when))| (calendar, event, when, when.days(zone)))
         .filter(|(.., (first, last))| *first <= range.to && *last >= range.from)
@@ -276,19 +388,8 @@ pub fn days<Z: TimeZone>(
                 continue;
             }
             let on = when.on(date, zone);
-            day.events.push(CalendarEventVm {
-                folder: folder.to_owned(),
-                calendar: calendar.to_owned(),
-                id: event.id.clone(),
-                title: titled(&event.title, "Untitled event"),
-                when: on.says,
-                all_day: on.fills,
-                at_ms: on.at_ms,
-                place: said(event.place.as_deref()),
-                status,
-                response: answered(event.response.as_deref()),
-                url: web(event.url.as_deref()),
-            });
+            day.events
+                .push(event_vm((folder, calendar), event, on, status));
         }
     }
     for day in &mut days {
@@ -344,7 +445,7 @@ pub fn days<Z: TimeZone>(
         days,
         calendars,
         late,
-        unread,
+        unread: agendas.unread,
         ways: range.ways(today),
     })
 }

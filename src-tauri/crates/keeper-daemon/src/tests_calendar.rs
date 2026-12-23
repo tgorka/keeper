@@ -369,6 +369,7 @@ async fn a_node_of_the_graph_keeps_a_cancelled_event_in_its_day() {
         event("tied", "cancelled"),
         event("free", "cancelled"),
         event("gone", "cancelled"),
+        event("untied", "cancelled"),
     ]);
     let node = |id: &str, event: &str, lifecycle: &str| {
         let locator = json!({"$locator": {
@@ -387,6 +388,18 @@ async fn a_node_of_the_graph_keeps_a_cancelled_event_in_its_day() {
     let w = World::new(&[("work", &work)], |db| {
         insert(db, "kg_nodes", &node("cal-tied", "tied", "active"));
         insert(db, "kg_nodes", &node("cal-gone", "gone", "archived"));
+        // What was tied to it was taken away again: its node is all there is.
+        insert(db, "kg_nodes", &node("cal-untied", "untied", "active"));
+        insert(
+            db,
+            "kg_edges",
+            &json!({
+                "graph": DB, "id": "was", "from_id": "cal-untied", "to_id": "cal-tied",
+                "type": "okf:links_to", "properties": "{}", "lifecycle": "archived",
+                "revision": "2", "created_event_id": "e",
+                "updated_event_id": "e", "author_actor": "server", "author_client": "server",
+            }),
+        );
     })
     .await;
     let core = w.core();
@@ -533,4 +546,302 @@ async fn the_socket_names_no_domain_it_may_not_read() {
         (hidden.code, hidden.reason, hidden.message),
         (unknown.code, unknown.reason, unknown.message)
     );
+}
+
+// ── what leads from the calendar (D-69) ────────────────────────────────
+
+const CALENDAR: &str = "01JNDE00000000000000CAKKAR";
+const SOUND: &str = "01JNDE0000000000000000SVND";
+const WIKI: &str = "01JNDE0000000000000000WXKX";
+const MINUTES: &str = "01JNDE000000000000000MXNTS";
+const TAGGED: &str = "01JNDE00000000000000JRNA1D";
+const TALK: &str = "01JENTRY000000000000000TKK";
+const THERE: &str = "01JENTRY00000000000THERE00";
+
+fn node(id: &str, kind: &str, title: &str, properties: &Value) -> Value {
+    json!({
+        "graph": DB, "id": id, "kind": kind, "title": title, "description": null,
+        "description_source_id": null, "properties": properties.to_string(),
+        "lifecycle": "active", "merged_into_id": null, "revision": "1",
+        "lifecycle_revision": "1", "created_event_id": "e", "updated_event_id": "e",
+        "author_actor": "server", "author_client": "server",
+    })
+}
+
+/// An event at a time of day, whatever clock this device has.
+fn at_ten(id: &str) -> Value {
+    json!({
+        "id": id, "title": "Planning", "status": "confirmed", "all_day": false,
+        "start": "2026-12-23T10:00:00+01:00", "end": "2026-12-23T10:45:00+01:00",
+        "url": format!("https://calendar.example/event?eid={id}"),
+    })
+}
+
+/// What recorded the talk says of it: from two to seventeen minutes into the hour.
+fn manifest() -> String {
+    json!({
+        "version": 1, "session": "talk", "status": "finalized",
+        "startedAt": "2026-12-23T10:02:00+01:00", "endedAt": "2026-12-23T10:17:00+01:00",
+        "meta": {"title": "Harbor talk"},
+    })
+    .to_string()
+}
+
+/// The drive with a meeting, a talk recorded during it that only the server has, a page of
+/// the wiki, and the folders of the calendar's, the recordings' and the wiki's modules.
+async fn a_meeting() -> World {
+    let work = agenda("primary", &json!([at_ten("plan")]));
+    let talk = manifest();
+    let mut there = entry(THERE, "root2", "there.md", Some("elsewhere"));
+    there["drive_key"] = json!("tgdrive/papers");
+    let more = [
+        entry("sound", "root1", "recordings", None),
+        entry(TALK, "sound", "2026-12-23 1002 harbor-talk", None),
+        entry("talk-manifest", TALK, "manifest.json", Some(&talk)),
+        there,
+    ];
+    let w = World::with_rows(&[("work", &work)], &more, |db| {
+        pulled(db, &json!({"files_domain": DB}));
+        pulled(db, &json!({"files_drive": DRIVE}));
+        for (id, module) in [
+            (CALENDAR, "calendar"),
+            (SOUND, "recordings"),
+            (WIKI, "wiki"),
+        ] {
+            let of = json!({"keeper:module": module});
+            insert(db, "kg_nodes", &node(id, "Collection", module, &of));
+        }
+        insert(db, "kg_nodes", &node(MINUTES, "Resource", "Minutes", &json!({})));
+        let dated = json!({"okf:extra": {"date": "2026-12-22"}});
+        insert(db, "kg_nodes", &node(TAGGED, "Resource", "A quiet day", &dated));
+        insert(db, "kg_tags", &json!({
+            "graph": DB, "id": "tag", "text": "journal/daily", "label": null, "revision": "1",
+            "created_event_id": "e", "updated_event_id": "e", "author_actor": "server",
+            "author_client": "server",
+        }));
+        insert(db, "kg_node_tags", &json!({
+            "graph": DB, "id": "of", "node_id": TAGGED, "tag_id": "tag", "created_event_id": "e",
+            "author_actor": "server", "author_client": "server",
+        }));
+        for (entry, node) in [("sound", SOUND), ("dir1", WIKI)] {
+            insert(db, "kg_file_refs", &json!({
+                "entry_id": entry, "graph": DB, "node_id": node, "node_kind": "Collection",
+            }));
+        }
+    })
+    .await;
+    w.server.seed(talk.as_bytes());
+    w
+}
+
+impl World {
+    async fn ask(&self, core: &Core, operation: &str, more: Value) -> Result<Value, String> {
+        let mut input = json!({"target": self.asking(DB)["target"]});
+        for (key, value) in more.as_object().expect("fields") {
+            input[key] = value.clone();
+        }
+        let answer = core.local().call(operation, input).await;
+        answer.map_err(|error| error.detail)
+    }
+
+    /// The changes of the graph this device keeps to send; one that another holds as well
+    /// is withdrawn.
+    async fn kept(&self, core: &Core) -> usize {
+        let answer = self.ask(core, "graph.pending", json!({})).await;
+        let answer = answer.expect("the queue");
+        let entries = answer["entries"].as_array().expect("entries");
+        let kept = |entry: &&Value| entry["state"] != "withdrawn";
+        entries.iter().filter(kept).count()
+    }
+}
+
+fn plan() -> Value {
+    json!({"folder": "work", "calendar": "primary", "id": "plan", "on": "2026-12-23"})
+}
+
+/// The story's own way: a recording made during a meeting is reached from it, and the
+/// meeting from the recording, by one change of the graph. Looking at the event before
+/// made none (INV-5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recording_made_during_a_meeting_is_reached_from_it() {
+    let w = a_meeting().await;
+    let core = w.core();
+    let event = || w.ask(&core, "calendar.event", json!({"event": plan()}));
+    for _ in 0..10 {
+        let before = event().await.expect("the event");
+        assert_eq!(
+            (&before["tied"], &before["offered"]),
+            (&json!([]), &json!([]))
+        );
+        assert_eq!(before["untieable"], Value::Null);
+    }
+    assert_eq!(w.kept(&core).await, 0);
+
+    for tied in [1, 0] {
+        let ruled = w.ask(&core, "calendar.tie_by_time", json!({})).await;
+        assert_eq!(ruled.expect("the rule")["tied"], json!(tied));
+        assert_eq!(w.kept(&core).await, 1, "one change, once");
+    }
+    let said = w.ask(&core, "calendar.meetings", json!({})).await;
+    let said = said.expect("the meetings");
+    let [talk] = &said["recordings"].as_array().expect("recordings")[..] else {
+        panic!("one recording: {said}");
+    };
+    assert_eq!(talk["entry"], TALK);
+    assert_eq!(talk["folder"], "recordings/2026-12-23 1002 harbor-talk");
+    let meeting = &talk["meeting"];
+    assert_eq!(meeting["title"], "Planning");
+    assert_eq!(
+        (&meeting["by_time"], &meeting["waiting"]),
+        (&json!(true), &json!(true))
+    );
+    assert_eq!(meeting["at"]["id"], "plan");
+    // What says when it was made is brought once.
+    let manifest = keeper_testkit::blob_id(manifest().as_bytes());
+    assert_eq!(w.server.gets_of(&manifest), 1);
+
+    let of = event().await.expect("the event");
+    let [tied] = &of["tied"].as_array().expect("what is tied")[..] else {
+        panic!("one thing: {of}");
+    };
+    assert_eq!(
+        (&tied["kind"], &tied["by_time"], &tied["edge"]),
+        (&json!("recording"), &json!(true), &meeting["edge"])
+    );
+}
+
+/// Offline, what is tied to one meeting waits as one change: the event has its one node,
+/// and shows what is tied to it at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_tied_offline_is_there_at_once() {
+    let w = a_meeting().await;
+    let core = w.core();
+    let event = || w.ask(&core, "calendar.event", json!({"event": plan()}));
+    // While the server is there the month and the talk's times are brought.
+    assert!(event().await.is_ok());
+    let talk = "recordings/2026-12-23 1002 harbor-talk/manifest.json";
+    let brought = w.ask(&core, "files.get", json!({"drive": "tg", "path": talk}));
+    brought.await.expect("the talk's document");
+    w.opener.last().set_link(LinkState::Offline);
+    let replica = Arc::clone(&w.hq.sources()[0].replica);
+    assert!(eventually(|| replica.state().link == LinkState::Offline).await);
+
+    let ruled = w.ask(&core, "calendar.tie_by_time", json!({})).await;
+    assert_eq!(ruled.expect("the rule")["tied"], json!(1));
+    let said = w.ask(&core, "calendar.meetings", json!({})).await;
+    let said = said.expect("the meetings");
+    assert_eq!(
+        said["recordings"][0]["meeting"]["by_time"],
+        json!(true),
+        "{said}"
+    );
+    let page = json!({"event": plan(), "node": MINUTES});
+    let answer = w.ask(&core, "calendar.tie", page).await.expect("an answer");
+    assert_eq!(answer["ok"], json!(true), "{answer}");
+    assert_eq!(w.kept(&core).await, 1);
+    let of = event().await.expect("the event");
+    let kinds: Vec<&Value> = of["tied"]
+        .as_array()
+        .expect("what is tied")
+        .iter()
+        .map(|tied| &tied["kind"])
+        .collect();
+    // What a person tied comes before what was tied by time.
+    assert_eq!(kinds, ["other", "recording"]);
+}
+
+/// E10-REQ-16 inside one domain: what lies in another drive of it than the calendars do is
+/// not tied, by whoever asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_lies_in_another_drive_is_not_tied() {
+    let w = a_meeting().await;
+    let core = w.core();
+    let there = json!({"event": plan(), "entry": THERE});
+    let answer = w
+        .ask(&core, "calendar.tie", there)
+        .await
+        .expect("an answer");
+    assert_eq!(answer["ok"], json!(false));
+    let said = answer["sentence"].as_str().expect("a sentence");
+    assert!(
+        said.contains("another drive") && !said.contains("papers"),
+        "{said}"
+    );
+    assert_eq!(w.kept(&core).await, 0);
+}
+
+/// E10-REQ-12: a day whose note the drive has leads to it; one without can be written,
+/// and is not while the server is away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_day_leads_to_its_page() {
+    let w = a_meeting().await;
+    let core = w.core();
+    let day = |date: &str| w.ask(&core, "calendar.page", json!({"date": date}));
+    let quiet = day("2026-12-22").await.expect("a day");
+    assert_eq!(quiet["page"]["node"], TAGGED);
+    assert_eq!(quiet["page"]["title"], "A quiet day");
+    let free = day("2026-12-23").await.expect("a day");
+    assert_eq!(
+        (&free["page"], &free["closed"]),
+        (&Value::Null, &Value::Null)
+    );
+    w.opener.last().set_link(LinkState::Offline);
+    let replica = Arc::clone(&w.hq.sources()[0].replica);
+    assert!(eventually(|| replica.state().link == LinkState::Offline).await);
+    let refused = w
+        .ask(&core, "calendar.write_day", json!({"date": "2026-12-23"}))
+        .await;
+    let said = refused.expect_err("nothing is written now");
+    assert!(
+        said.starts_with("The server could not be reached"),
+        "{said}"
+    );
+}
+
+/// No program reaches what ties, takes away or writes: it is told what of an operation that
+/// is none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_program_ties_or_writes() {
+    let w = a_meeting().await;
+    w.opener.last().set_granted(&[DB]);
+    let headless = keeperd_over(w.dir.path(), Arc::clone(&w.hq), &[]).await;
+    let wire = Client::connect(w.dir.path(), "calendar-test")
+        .await
+        .expect("connects");
+    let target = w.asking(DB)["target"].clone();
+    let through = || CallOptions {
+        door: Some(Door::Mcp),
+        ..CallOptions::default()
+    };
+    for (operation, input) in [
+        ("calendar.tie_by_time", json!({"target": target})),
+        (
+            "calendar.tie",
+            json!({"target": target, "event": plan(), "node": MINUTES}),
+        ),
+        ("calendar.untie", json!({"target": target, "edge": MINUTES})),
+        (
+            "calendar.write_day",
+            json!({"target": target, "date": "2026-12-23"}),
+        ),
+        ("calendar.nothing", json!({"target": target})),
+    ] {
+        let refused = wire.call(operation, input, through()).await;
+        assert_eq!(
+            refused.expect_err(operation).code,
+            Code::NotFound,
+            "{operation}"
+        );
+    }
+    for (operation, input) in [
+        ("calendar.event", json!({"target": target, "event": plan()})),
+        ("calendar.meetings", json!({"target": target})),
+    ] {
+        assert!(
+            wire.call(operation, input, through()).await.is_ok(),
+            "{operation}"
+        );
+    }
+    assert_eq!(w.kept(headless.inner()).await, 0);
+    drop(headless.stop().await);
 }

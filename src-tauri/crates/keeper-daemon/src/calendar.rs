@@ -1,26 +1,37 @@
-//! What keeper's core lends the calendar module of each domain it holds (D-62):
-//! the agenda files of its drive through keeper-files, whether something of its
-//! graph is tied to an event, and since when a connection that brings a calendar is
-//! late. Composed where the other modules over the domains are; never on a phone.
+//! What keeper's core lends the calendar module of each domain it holds (D-62,
+//! D-69): the agenda files of its drive through keeper-files, since when a connection
+//! that brings a calendar is late, the drive's recordings ([`known`]), what is tied to an
+//! event ([`graph`]) and a day's journal page ([`journal`]). Composed where the other
+//! modules over the domains are; never on a phone.
 //!
 //! Everything here is one domain's: a binding holds that domain's replica and no
-//! other, and nothing is written, no node, no job and no file of the drive.
+//! other. Only the person's [`graph::Hand`] writes, through the graph and the files as
+//! any edit of theirs does.
+
+mod graph;
+mod journal;
+mod known;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use chrono::NaiveDate;
+use keeper_calendar::journal::{Note, Place};
 use keeper_calendar::module::{CalendarBinding, CalendarModule};
-use keeper_calendar::{Connection, Drive, Found};
+use keeper_calendar::ties::{Recording, Tie};
+use keeper_calendar::{Connection, Drive, Found, Hand};
 use keeper_calendar_api::agenda::{file_name, FOLDER, MAX_BYTES};
 use keeper_calendar_api::MAX_CALENDARS;
 use keeper_core::hq::Hq;
 use keeper_files::{Files, FilesError, Layout, Target, DOMAIN_VARIABLE, DRIVE_VARIABLE};
 use keeper_files_api::ids::drive_key;
 use keeper_files_api::rows::{Entry, Kind};
+use keeper_graph::module::GraphFacade;
 use keeper_jobs::{Jobs, PAGE_VARIABLE};
 use keeper_jobs_api::model::{Job, JobClaim, JobState};
-use keeper_ports::{LinkState, Source, Unit};
+use keeper_ports::{LinkState, ReplicaError, Source, Unit};
+use keeper_runtime_api::Decide;
 use keeper_settings_api::connections::{self, Document, OpenRun, Runs, JOB_KIND};
 use serde_json::{json, Value};
 
@@ -36,14 +47,18 @@ const ARRIVING: &str = "Its files are not all on this device yet.";
 const NOT_HERE: &str = "It is not on this device, and the server did not bring it now.";
 const NOT_READ: &str = "It could not be read.";
 const TOO_LARGE: &str = "It is larger than an agenda may be.";
+const NO_DRIVE: &str = "This domain has no drive to write in.";
+const AWAY: &str = "The server could not be reached, so nothing was changed.";
 const TOO_MANY: &str = "The drive has more calendars than keeper shows: the rest are left out.";
 
-/// The calendar module over the domains of `sources`, paired with `server`.
+/// The calendar module over the domains of `sources`, paired with `server`, whose graphs
+/// `graph` changes.
 pub(crate) fn module(
     shell: &Arc<dyn Shell>,
     hq: Option<&Arc<Hq>>,
     server: &str,
     sources: &[Source],
+    graph: &Arc<GraphFacade>,
 ) -> CalendarModule {
     let bindings = hq.into_iter().flat_map(|hq| {
         sources.iter().map(|source| CalendarBinding {
@@ -52,7 +67,9 @@ pub(crate) fn module(
             drive: Arc::new(Held {
                 shell: Arc::clone(shell),
                 hq: Arc::clone(hq),
+                server: server.to_owned(),
                 source: source.clone(),
+                graph: Arc::clone(graph),
             }),
         })
     });
@@ -63,7 +80,15 @@ pub(crate) fn module(
 struct Held {
     shell: Arc<dyn Shell>,
     hq: Arc<Hq>,
+    /// Its server's address, as the graph module's binding has it.
+    server: String,
     source: Source,
+    graph: Arc<GraphFacade>,
+}
+
+/// Whether `error` says that this replica holds no graph.
+fn no_graph(error: &ReplicaError) -> bool {
+    error.to_string().contains("no such table")
 }
 
 /// Why a file was not read, for a person; the log has the rest.
@@ -115,6 +140,23 @@ impl Held {
         })
     }
 
+    /// Its files as they stand here, with nothing asked of the server.
+    fn here(&self) -> Result<Files, String> {
+        self.shell.open_files_here(&self.hq, &self.source.database)
+    }
+
+    /// The path this domain's own files stand beside.
+    fn state(&self) -> Result<PathBuf, String> {
+        let state = self.hq.files_state(&self.source.database);
+        state
+            .map(|(_, state)| state)
+            .ok_or_else(|| NO_DRIVE.to_owned())
+    }
+
+    fn key_of(&self, drive: &str) -> String {
+        drive_key(&self.source.database, drive)
+    }
+
     /// Whether the server gave the rows of `unit` once: without them nothing is known,
     /// and what is missing is not gone.
     fn arrived(&self, table: &str, variable: &str, unit: &str) -> bool {
@@ -144,7 +186,7 @@ impl Held {
                 Err(ARRIVING.to_owned())
             };
         };
-        if self.arrived("files_entries", DRIVE_VARIABLE, &drive_key(domain, &drive)) {
+        if self.arrived("files_entries", DRIVE_VARIABLE, &self.key_of(&drive)) {
             Ok(Some(drive))
         } else {
             Err(ARRIVING.to_owned())
@@ -285,6 +327,29 @@ impl Held {
     }
 
     /// Where the domain's queue of job commands is. Reading the jobs leaves it alone.
+    /// Those of `recordings` whose folder the domain still has.
+    fn present(&self, mut recordings: Vec<Recording>) -> Result<Vec<Recording>, String> {
+        let entries: Vec<&str> = recordings.iter().map(|one| one.entry.as_str()).collect();
+        let rows = self
+            .source
+            .replica
+            .query(
+                "SELECT id FROM files_entries WHERE domain = ?1 AND lifecycle = 'live' \
+                 AND id IN (SELECT value FROM json_each(?2))",
+                &[
+                    json!(self.source.database),
+                    json!(json!(entries).to_string()),
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        let live: BTreeSet<&str> = rows
+            .iter()
+            .filter_map(|row| row.get("id")?.as_str())
+            .collect();
+        recordings.retain(|one| live.contains(one.entry.as_str()));
+        Ok(recordings)
+    }
+
     fn jobs_dir(&self) -> PathBuf {
         self.hq
             .files_state(&self.source.database)
@@ -351,13 +416,20 @@ impl Drive for Held {
 
     fn tied(&self, urls: &[&str]) -> BTreeSet<String> {
         let rows = self.source.replica.query(
-            "SELECT DISTINCT json_extract(properties, '$.\"$locator\".locator') AS url \
-             FROM kg_nodes WHERE graph = ? AND kind = 'Resource' AND lifecycle = 'active' \
-             AND merged_into_id IS NULL \
-             AND json_extract(properties, '$.\"$locator\".kind') = 'https' \
-             AND json_extract(properties, '$.\"$locator\".locator') IN \
-                 (SELECT value FROM json_each(?))",
-            &[json!(self.source.database), json!(json!(urls).to_string())],
+            // A node whose ties were all taken away has nothing tied to it any more.
+            "SELECT DISTINCT json_extract(n.properties, '$.\"$locator\".locator') AS url \
+             FROM kg_nodes n LEFT JOIN kg_edges e ON e.graph = n.graph \
+                 AND e.from_id = n.id AND e.type = ?3 \
+             WHERE n.graph = ?1 AND n.kind = 'Resource' AND n.lifecycle = 'active' \
+             AND n.merged_into_id IS NULL AND (e.id IS NULL OR e.lifecycle = 'active') \
+             AND json_extract(n.properties, '$.\"$locator\".kind') = 'https' \
+             AND json_extract(n.properties, '$.\"$locator\".locator') IN \
+                 (SELECT value FROM json_each(?2))",
+            &[
+                json!(self.source.database),
+                json!(json!(urls).to_string()),
+                json!(keeper_graph::ui::ties::LINKS_TO),
+            ],
         );
         match rows {
             Ok(rows) => rows
@@ -377,6 +449,53 @@ impl Drive for Held {
             tracing::warn!(%error, "how old a calendar is, is not known");
             Vec::new()
         })
+    }
+
+    fn recordings(&self, look: bool) -> Result<Vec<Recording>, String> {
+        let state = self.state()?;
+        if !look {
+            let known = known::Known::read(&state).recordings();
+            return self.present(known);
+        }
+        let files = self.files()?;
+        match self.drive(&files)? {
+            Some(drive) => known::Known::look(&files, &drive, &state),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn decide(&self, entries: &[String]) {
+        if let Ok(state) = self.state() {
+            known::Known::decide(entries, &state);
+        }
+    }
+
+    fn ties_of(&self, events: &[String]) -> Result<Vec<Tie>, String> {
+        self.ties_of_events(events)
+    }
+
+    fn meetings_of(&self, entries: &[String]) -> Result<BTreeMap<String, Vec<Tie>>, String> {
+        self.events_of_entries(entries)
+    }
+
+    fn notes_of(&self, day: NaiveDate) -> Result<Vec<Note>, String> {
+        let files = self.here()?;
+        match self.drive(&files)? {
+            Some(drive) => journal::notes_of(&self.source, &files, &self.key_of(&drive), day),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn place_of(&self, day: NaiveDate) -> Result<Place, String> {
+        let files = self.here()?;
+        match self.drive(&files)? {
+            Some(drive) => journal::place_of(&self.source, &files, &drive, day),
+            None => Ok(Place::Closed(NO_DRIVE.to_owned())),
+        }
+    }
+
+    fn hand<'a>(&'a self, by: &'a Decide) -> Box<dyn Hand + 'a> {
+        Box::new(graph::Hand { held: self, by })
     }
 }
 

@@ -12,10 +12,15 @@ use keeper_replica::SyncularReplica;
 use serde_json::{json, Map, Value};
 use tempfile::tempdir;
 
-use super::{of_entries, of_stands, relation_id, Stand, Tie, Tied, To, TAKEN_AWAY};
+use super::{
+    again, of_entries, of_stands, relation, relation_id, stand_node, Now, Stand, Tie, Tied, To,
+    ITSELF, TAKEN_AWAY,
+};
+use crate::client::GraphClientError;
 use crate::journey_tests::Recording;
 use crate::module::{Asked, DomainBinding, GraphConfig, GraphFacade, GraphModule, Sender};
 use crate::protocol::candidate::{self, Stamp, Verdict};
+use crate::protocol::change::ChangeOp;
 use crate::protocol::scope::{client_scope, receipt_id};
 use crate::protocol::tag::normalise;
 use crate::protocol::vocabulary::EntityType;
@@ -96,6 +101,8 @@ struct Server {
     /// The operations of each change it took, and what it answered the others.
     taken: Mutex<Vec<usize>>,
     conflicts: Mutex<usize>,
+    /// It takes no change, as from one who may only read.
+    closed: Mutex<bool>,
 }
 
 fn image(row: &Image, keys: &[&str]) -> Image {
@@ -151,6 +158,7 @@ impl Server {
             rows: Mutex::new(rows),
             taken: Mutex::default(),
             conflicts: Mutex::default(),
+            closed: Mutex::default(),
         })
     }
 
@@ -163,7 +171,10 @@ impl Server {
             actor_id: "ana",
         };
         let mut mint = || ulid::Ulid::new().to_string();
-        let (outcome, reason, detail) = match candidate::apply(&*rows, &asked, &stamp, &mut mint) {
+        let judged = candidate::apply(&*rows, &asked, &stamp, &mut mint);
+        let closed = *self.closed.lock().expect("closed");
+        let (outcome, reason, detail) = match judged {
+            _ if closed => ("rejected", json!("forbidden"), json!({})),
             Verdict::Accepted(effects) => {
                 for op in &effects.ops {
                     let Some(Value::Object(after)) = op.after_value.clone() else {
@@ -633,6 +644,113 @@ async fn a_rule_never_makes_what_was_taken_away() {
     desk.pull();
     let back = desk.meetings_of(E + WALK);
     assert!(back.iter().any(|one| one.edge == edge && one.active));
+}
+
+/// The rule offline on one device, and a person on another who ties the same two: theirs
+/// is the tie, and the rule adds none beside it. Nor does it when they took it away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rule_adds_nothing_to_what_a_person_said() {
+    for takes_away in [false, true] {
+        let server = Server::new();
+        let laptop = Device::new(&server, "dev1", LinkState::Connected);
+        let desk = Device::new(&server, "dev2", LinkState::Offline);
+        let recording = To::Entry(id(E + WALK));
+        assert!(desk.tie(recording.clone(), Some(RULE)).await.kept);
+        assert!(laptop.tie(recording.clone(), None).await.ok);
+        laptop.pull();
+        let own = laptop.meetings_of(E + WALK)[0].edge.clone();
+        if takes_away {
+            assert!(laptop.untie(own.clone()).await.ok);
+        }
+        desk.sync().await;
+        let [tie] = &desk.meetings_of(E + WALK)[..] else {
+            panic!("one relation");
+        };
+        assert_eq!(
+            (&tie.edge, &tie.rule, tie.active),
+            (&own, &None, !takes_away)
+        );
+        assert_eq!(desk.left(), 0);
+        let asked = desk.tie(recording, Some(RULE)).await;
+        assert_eq!(
+            asked.sentence,
+            if takes_away { TAKEN_AWAY } else { UNCHANGED }
+        );
+    }
+}
+
+/// What the server refuses is told from what this device cannot do now: only the second
+/// is worth asking again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_says_whose_it_is() {
+    let server = Server::new();
+    let laptop = Device::new(&server, "dev1", LinkState::Connected);
+    let tie = |to: u32| Tie {
+        stand: planning(),
+        to: To::Node(id(to)),
+        rule: Some(RULE.to_owned()),
+    };
+    let target = Device::target();
+    let (answer, by_server) = laptop.facade.tied(&target, tie(899)).await.expect("said");
+    assert_eq!((answer.ok, by_server), (false, false), "no such node");
+    *server.closed.lock().expect("closed") = true;
+    let (answer, by_server) = laptop.facade.tied(&target, tie(PAGE)).await.expect("said");
+    assert_eq!((answer.ok, by_server), (false, true), "{answer:?}");
+}
+
+/// Nothing is tied to itself, as a meeting that has a node could be found by its title.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_is_not_tied_to_itself() {
+    let laptop = Device::new(&Server::new(), "dev1", LinkState::Connected);
+    assert!(laptop.tie(To::Node(id(PAGE)), None).await.ok);
+    laptop.pull();
+    let answer = laptop.tie(To::Node(planning().id), None).await;
+    assert!(!answer.ok && answer.sentence == ITSELF, "{answer:?}");
+}
+
+/// A node that the change itself takes out of the archive is one a tie can go to, when
+/// another device made the meeting's node first.
+#[test]
+fn a_tie_goes_to_a_node_its_own_change_brings_back() {
+    struct There(BTreeMap<String, Map<String, Value>>);
+    impl Now for There {
+        fn node(&self, id: &str) -> Result<Option<Map<String, Value>>, GraphClientError> {
+            Ok(self.0.get(id).cloned())
+        }
+        fn edge(&self, _: &str) -> Result<Option<Map<String, Value>>, GraphClientError> {
+            Ok(None)
+        }
+        fn holder(&self, _: &str) -> Result<Option<String>, GraphClientError> {
+            Ok(None)
+        }
+    }
+    let image = |node: &str, lifecycle: &str| {
+        let Value::Object(image) = json!({
+            "id": node, "kind": "Resource", "properties": {}, "lifecycle": lifecycle,
+            "revision": "2", "lifecycle_revision": "2", "merged_into_id": null,
+        }) else {
+            unreachable!()
+        };
+        (node.to_owned(), image)
+    };
+    let (stand, page) = (planning().id, id(PAGE));
+    let now = There(BTreeMap::from([
+        image(&stand, "active"),
+        image(&page, "archived"),
+    ]));
+    let wake = ChangeOp::UnarchiveNode {
+        id: page.clone(),
+        expected_revision: "2".to_owned(),
+    };
+    let ends = (None, Some("2".to_owned()));
+    let tie = relation(relation_id(&stand, &page, None), &stand, &page, None, ends);
+    let ops = [wake.clone(), stand_node(&planning()), tie];
+    let left = again(&ops, &now)
+        .expect("asked")
+        .expect("something is left");
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert_eq!(left[0], wake);
+    assert!(matches!(&left[1], ChangeOp::CreateEdge { to_id, .. } if *to_id == page));
 }
 
 /// A second tie of a meeting that waits joins the first: one change makes the node.

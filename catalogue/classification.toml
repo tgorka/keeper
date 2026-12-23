@@ -701,3 +701,24 @@ change = "added"
 reviewer = "graph-modules E10 S1, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
 reason = "read: the events of one named domain's agenda files by day (D-62), at most 62 days, 64 calendars and 4 MiB a file; a month only on the server is fetched into the file cache as files.get does, under the same download grant; whether a cancelled event is tied and whether its connection is late are read from that domain's rows alone; no node, job or file is written; titles and places are one line of other people's text, addresses https alone, and the people invited are left out; scope Domain, so an unlisted domain answers the bytes of an unknown one; proposal \"none\", wire_forbid []"
 sha256 = "02260825b9717f259f6bbd72324dfb46a0d6c7e4658859107f9975dad558de4c"
+
+[[classified]]
+id = "calendar.event"
+change = "added"
+reviewer = "graph-modules E10 S3, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "read: one event of one named domain's agenda files (D-69) with the nodes of that domain's graph tied to it (id, title, kind), and the recordings of its time this device knows, by the entry of their folder and their title; ties are read from the domain's own rows and this device's waiting edits, recordings from a file of this device; no node, relation, job or file is written, and nothing is fetched but the agenda files of the event's month, and of the month beside it near its edge, of at most 64 calendars; titles are one line of other people's text; scope Domain, so an unlisted domain answers the bytes of an unknown one; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "calendar.meetings"
+change = "added"
+reviewer = "graph-modules E10 S3, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "read: the newest 50 recordings of one named domain's drive this device knows (D-69), by the entry of their folder and its path, each with the event of that drive's agendas it is tied to (title, time, node, relation) or the events its time fits; ties are read from the domain's own rows and this device's waiting edits, recordings from a file of this device; a recording whose folder is gone or that says it is longer than two days is left out of the fitting; no node, relation, job or file is written, the rule by time is not asked, and nothing is fetched but the agenda files of the months around those recordings, of at most 64 calendars; titles are one line of other people's text; scope Domain, so an unlisted domain answers the bytes of an unknown one; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "calendar.page"
+change = "added"
+reviewer = "graph-modules E10 S3, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "read: the note of one named domain's drive that is the journal page of one day (D-69): its title, its node and its path, or the sentence of why none can be made; read from that domain's rows and, for a page not sent yet, whether a file stands at its path in the drive's folder; the page's text is not read and nothing is written; scope Domain; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"

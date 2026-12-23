@@ -21,11 +21,13 @@ import {
 import {
   RECORDINGS_COPIED_LABEL,
   RECORDINGS_COPY_ID_LABEL,
+  RECORDINGS_MEETING_LABEL,
   RECORDINGS_PLAY_LABEL,
   RECORDINGS_REVEAL_LABEL,
   RECORDINGS_ROW_DURABILITY_TESTID,
   RECORDINGS_SHOW_TRANSCRIPT_LABEL,
   RECORDINGS_TRANSCRIBE_LABEL,
+  type RecordingMeeting,
   RecordingRow,
 } from "@/components/recordings/recording-row";
 import {
@@ -85,6 +87,7 @@ function renderRow(
     onTranscribe?: () => void;
     onShowTranscript?: (path: string) => void;
     onRemove?: (hit: RecordingHitVm) => void;
+    meeting?: RecordingMeeting;
   } = {},
 ) {
   // The job strip under the row reads the store, as it does in the pane.
@@ -96,6 +99,7 @@ function renderRow(
     <ul>
       <RecordingRow
         hit={vm}
+        meeting={overrides.meeting}
         canReveal={overrides.canReveal ?? true}
         onReveal={overrides.onReveal ?? vi.fn()}
         onPlay={overrides.onPlay ?? vi.fn()}
@@ -124,6 +128,18 @@ describe("RecordingRow", () => {
     expect(screen.getByText(`${dateLabel} · standup-2026-07-19`)).toBeInTheDocument();
     // And the date is not then repeated on the meta line beneath it.
     expect(screen.getByText(`1:00 · 412 MB`)).toBeInTheDocument();
+  });
+
+  it("names the meeting it is of, and the name leads back to it (D-69)", () => {
+    const meeting = { title: "Planning", open: vi.fn() };
+    const { unmount } = renderRow(hit({ sessionId: "s1", title: "Standup" }), { meeting });
+    const name = screen.getByRole("button", { name: `${RECORDINGS_MEETING_LABEL}: Planning` });
+    expect(name).toHaveTextContent("Planning");
+    fireEvent.click(name);
+    expect(meeting.open).toHaveBeenCalledOnce();
+    unmount();
+    renderRow(hit({ sessionId: "s1", title: "Standup" }));
+    expect(screen.queryByRole("button", { name: new RegExp(RECORDINGS_MEETING_LABEL) })).toBeNull();
   });
 
   it("keeps a titled session's date on the meta line beside its duration and size", () => {

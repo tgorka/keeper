@@ -53,7 +53,7 @@ import {
   TRIAGE_TITLE,
 } from "@/components/a2ui/fixtures";
 import { CATALOGUE_DIGEST, type CoreFrame } from "@/lib/core";
-import type { CalendarDaysInput, Cypher } from "@/lib/core/gen/operations";
+import type { Cypher } from "@/lib/core/gen/operations";
 import type {
   AccountDeviceVm,
   AccountOffersVm,
@@ -186,7 +186,7 @@ import SHELL_REGISTRY_SNAPSHOT from "../catalogue/shell-registry.json";
 // docs rather than holding a third copy.
 import ANDROID_DOC from "../docs/android.md?raw";
 import IOS_DOC from "../docs/ios.md?raw";
-import { calendarDays } from "./calendar-fixture";
+import { calendarCall } from "./calendar-fixture";
 import { companionFake } from "./companion-fixture";
 import photoFixture from "./fixtures/agent-photo.png";
 import photoThumbnail from "./fixtures/agent-photo-thumbnail.png";
@@ -210,10 +210,12 @@ import {
   MOCK_NIX,
 } from "./mock-desktop";
 import { graphMockHandlers } from "./mock-graph";
-import { mockWindowOpened, placesMockHandlers } from "./mock-places";
+import { mockWindowOpened, placesMockHandlers, talkOnDisk } from "./mock-places";
 import { MOCK_OWN_NAME, RECORDING_MOCK_PROFILES, recordingMockHandlers } from "./recording-fixture";
 import { stopped } from "./river-cypher-fixture";
 import {
+  growRiver,
+  MODULE_IDS,
   RIVER_DOMAIN,
   RIVER_DRIVES,
   riverLeafText,
@@ -10351,8 +10353,11 @@ const riverFake = riverTransport({
             ? TOPIC_DRIVES
             : [RIVER_DOMAIN],
 });
-if (riverParam === "modules") shapeRiver();
-else if (riverParam === "topics") topicRiver();
+if (riverParam === "modules") {
+  shapeRiver();
+  // What the calendar's fixture says was recorded during its Planning.
+  growRiver.folder("mt-talk", "planning-talk", MODULE_IDS.calls);
+} else if (riverParam === "topics") topicRiver();
 else growSearch();
 function riverCall(operation: string, input: unknown): Promise<unknown> {
   if (operation === "link.resolve") {
@@ -10415,8 +10420,8 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     if (operation.startsWith("companion.")) {
       return companionCall(operation, payload.input);
     }
-    if (operation === "calendar.days") {
-      return calendarDays(payload.input as CalendarDaysInput) ?? Promise.reject(unknownOperation());
+    if (operation.startsWith("calendar.")) {
+      return calendarCall(operation, payload.input) ?? Promise.reject(unknownOperation());
     }
     if (operation.startsWith("messages.")) {
       return messagesCall(operation, payload.input) ?? Promise.reject(unknownOperation());
@@ -10962,12 +10967,17 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   //
   // Two sessions: one already transcribed (Show transcript), one with media and
   // no transcript yet (Transcribe, whose job the transcription mock drives).
-  // Both are in a plain folder: a search in one drive finds neither.
+  // Both are in a plain folder: a search in one drive finds neither, but the talk of the drives
+  // shaped by modules, which is of a meeting.
   search_recordings: (payload) => {
-    if ((payload.filter as { profileId?: string | null } | undefined)?.profileId) {
-      return { rows: [], total: 0 } satisfies RecordingSearchVm;
+    const profileId =
+      (payload.filter as { profileId?: string | null } | undefined)?.profileId ?? null;
+    const talk = riverParam === "modules" ? talkOnDisk(profileId) : [];
+    if (profileId !== null) {
+      return { rows: talk, total: talk.length } satisfies RecordingSearchVm;
     }
     const rows: RecordingSearchVm["rows"] = [
+      ...talk,
       {
         sessionId: "01JREC0000000000000000KELLY",
         relativePath: "2026/kelly-sync",

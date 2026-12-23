@@ -11,7 +11,7 @@
 //! **What was taken away stays so.** A relation made by a rule names the rule
 //! (`okf:predicate`), and is another one than a person's between the same two nodes.
 //! Taken away it is archived, not gone, so the rule finds it and makes it no more
-//! ([`TAKEN_AWAY`]); a person may tie the two again.
+//! ([`TAKEN_AWAY`]), nor beside or after a person's own; a person may tie the two again.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,6 +38,8 @@ const MODULE: &str = "keeper:module";
 pub const TAKEN_AWAY: &str = "Somebody said that these two do not belong together.";
 /// Said where the drive's map has no collection the node would stand in.
 pub const NO_PLACE: &str = "The map of this drive has no place for it yet.";
+/// Said of a node that is to be tied to itself.
+const ITSELF: &str = "A thing is not tied to itself.";
 /// Said while what was changed of the same tie is on its way.
 const ON_ITS_WAY: &str =
     "What was changed of this a moment ago is not saved yet: try again in a moment.";
@@ -175,6 +177,7 @@ pub(super) fn plan(
         Ok((now.node.title, now.lifecycle_revision))
     };
     let (node, node_at, node_title) = match &tie.to {
+        To::Node(id) if *id == tie.stand.id => return Err(ITSELF.to_owned()),
         To::Node(id) => {
             // A person's own archive is not undone by a tie.
             editable(&current(graph, overlay, id)?)?;
@@ -250,6 +253,10 @@ pub(super) fn plan(
         .any(|edge| edge.from == stand.id && edge.to == node && edge.relation == LINKS_TO)
     {
         return Err(UNCHANGED.to_owned());
+    }
+    let person = relation_id(&stand.id, &node, None);
+    if tie.rule.is_some() && graph.edge(&person).map_err(|e| e.sentence())?.is_some() {
+        return Err(TAKEN_AWAY.to_owned());
     }
     match (&tie.rule, graph.edge(&id).map_err(|e| e.sentence())?) {
         (Some(_), Some(_)) => return Err(TAKEN_AWAY.to_owned()),
@@ -599,23 +606,24 @@ pub(crate) fn again(
 
     let mut left: Vec<ChangeOp> = Vec::new();
     let mut woken: BTreeSet<String> = BTreeSet::new();
-    let mut wake = |left: &mut Vec<ChangeOp>, image: &Map<String, Value>| {
-        let id = text(image, "id").unwrap_or_default();
-        if !is_active(image) && woken.insert(id.clone()) {
-            left.push(ChangeOp::UnarchiveNode {
-                id,
-                expected_revision: text(image, "revision").unwrap_or_default(),
-            });
-        }
-    };
+    let wake =
+        |left: &mut Vec<ChangeOp>, woken: &mut BTreeSet<String>, image: &Map<String, Value>| {
+            let id = text(image, "id").unwrap_or_default();
+            if !is_active(image) && woken.insert(id.clone()) {
+                left.push(ChangeOp::UnarchiveNode {
+                    id,
+                    expected_revision: text(image, "revision").unwrap_or_default(),
+                });
+            }
+        };
     for op in ops {
         match op {
             ChangeOp::CreateNode { id, .. } => match there.get(id) {
-                Some(image) => wake(&mut left, image),
+                Some(image) => wake(&mut left, &mut woken, image),
                 None => left.push(op.clone()),
             },
             ChangeOp::UnarchiveNode { id, .. } => match now.node(id)? {
-                Some(image) => wake(&mut left, &image),
+                Some(image) => wake(&mut left, &mut woken, &image),
                 None => return Ok(None),
             },
             // What is there has its place, its tags and its words.
@@ -643,7 +651,9 @@ pub(crate) fn again(
                         None => now.node(id)?,
                     };
                     Ok(image
-                        .filter(|image| there.contains_key(id) || is_active(image))
+                        .filter(|image| {
+                            there.contains_key(id) || woken.contains(id) || is_active(image)
+                        })
                         .and_then(|image| {
                             let at = text(&image, "lifecycle_revision")?;
                             Some((text(&image, "id")?, Some(at)))
@@ -654,6 +664,12 @@ pub(crate) fn again(
                     return Ok(None);
                 };
                 let rule = made_by(op);
+                // A person said so before the rule did, or took it away.
+                if matches!(rule, Some(Some(_)))
+                    && now.edge(&relation_id(&from, &to, None))?.is_some()
+                {
+                    continue;
+                }
                 let id = match &rule {
                     Some(rule) => relation_id(&from, &to, rule.as_deref()),
                     None => id.clone(),

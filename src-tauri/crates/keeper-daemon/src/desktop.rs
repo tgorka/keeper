@@ -431,8 +431,15 @@ fn bind(
             move || reached_vaults(slot, &relayed, host_vaults.as_ref())
         }),
     );
-    let calendar = crate::calendar::module(shell, hq.as_ref(), &server, &sources);
-    let (info, graph) = graph_searching(&server, state, sources, Some(search), Some(files.texts()));
+    let (info, graph) = graph_searching(
+        &server,
+        state,
+        sources.clone(),
+        Some(search),
+        Some(files.texts()),
+    );
+    // Its ties are the graph module's changes (D-69).
+    let calendar = crate::calendar::module(shell, hq.as_ref(), &server, &sources, &graph.facade());
     // Story 123.7: the accounts module reads the view keeper-core keeps under
     // the data directory for this device's agents server.
     let accounts = keeper_accounts::module::AccountsConfig {

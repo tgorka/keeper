@@ -5,9 +5,34 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RecordingHitVm, RecordingsInDriveVm } from "@/lib/ipc/client";
 import type { DriveRecordingVm } from "@/lib/ipc/gen/DriveRecordingVm";
-import { joined, ROWS_READ, readIndex } from "./recordings-saved";
+import type { DriveMeetings, RecordingOf } from "@/lib/meetings";
+import { openEvent, openedEventStore } from "./calendar-open";
+import type { MeetingGo } from "./recordings-meetings";
+import { followSaved, joined, ROWS_READ, readIndex, withMeetings } from "./recordings-saved";
 
-const device = vi.hoisted(() => ({ searchRecordings: vi.fn() }));
+const device = vi.hoisted(() => ({
+  searchRecordings: vi.fn(),
+  recordingDestinationProfiles: vi.fn(),
+  recordingsInDrives: vi.fn(),
+  listenRecordingsReconciled: vi.fn(async () => () => {}),
+  listenRecordingRemoved: vi.fn(async () => () => {}),
+  recordingsReconcileNow: vi.fn(async () => true),
+}));
+const calendar = vi.hoisted(() => {
+  const looks = new Set<(domain: string) => unknown>();
+  return {
+    /** The ties of `domain` are others now. */
+    tell: (domain: string) => Promise.all([...looks].map((look) => look(domain))),
+    onTied: (look: (domain: string) => unknown) => {
+      looks.add(look);
+      return () => void looks.delete(look);
+    },
+    readMeetings: vi.fn(),
+    tieTo: vi.fn(async () => null as string | null),
+    untie: vi.fn(async () => null as string | null),
+  };
+});
+vi.mock("@/lib/meetings", () => calendar);
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
   ...device,
@@ -308,5 +333,195 @@ describe("a drive that cannot be read (E03-REQ-10)", () => {
   it("is a failure of the whole only where the index cannot be read", async () => {
     device.searchRecordings.mockRejectedValue(new Error("locked"));
     await expect(read()).rejects.toThrow("locked");
+  });
+});
+
+const SERVER = "https://hq.example";
+const PLAN = { folder: "work", calendar: "primary", id: "plan", on: "2026-12-23" };
+const WHEN = "Wednesday 23 December, 10:00–10:45";
+const planning = {
+  at: PLAN,
+  title: "Planning",
+  when: WHEN,
+  node: "event-plan",
+  edge: "tie-1",
+  by_time: true,
+  waiting: false,
+};
+const TALK = "2026-12-23 1002 planning-talk";
+const of = (parts: Partial<RecordingOf> = {}): RecordingOf => ({
+  at: { domain: "beta", server: SERVER },
+  entry: `folder ${TALK}`,
+  folder: `${KEPT}/2026/${TALK}`,
+  meeting: planning,
+  offered: [],
+  ...parts,
+});
+
+describe("the meeting a recording is of (E10-REQ-14, E10-REQ-15)", () => {
+  const go = (): MeetingGo => ({ tie: vi.fn(async () => null), untie: vi.fn(async () => null) });
+  const under = async (meeting: RecordingOf, deeds = go()) => {
+    drives = [drive("alpha", [row(TALK)]), drive("beta", [row(TALK)])];
+    const { rows } = withMeetings(
+      await read(),
+      new Map([[`${meeting.at.domain}/${meeting.entry}`, meeting]]),
+      deeds,
+    );
+    // The other drive has a folder of that name too, and it is of no meeting.
+    expect(rows.find(({ domain }) => domain === "alpha")?.under).toBeUndefined();
+    return rows.find(({ domain }) => domain === "beta")?.under ?? [];
+  };
+
+  it("stands under it and leads to the event on the calendar's own stone", async () => {
+    openEvent(null);
+    const deeds = go();
+    const [meeting, ...more] = await under(of(), deeds);
+    expect(more).toEqual([]);
+    expect(meeting).toMatchObject({
+      title: "Planning",
+      detail: `Its meeting by time, ${WHEN}`,
+      inset: true,
+      target: { to: "place", id: "calendar", own: true },
+    });
+    if (meeting.target?.to !== "place") throw new Error("it leads to the calendar");
+    meeting.target.first?.();
+    expect(openedEventStore.getState().of).toEqual({
+      at: { domain: "beta", server: SERVER },
+      event: PLAN,
+    });
+    expect(meeting.acts?.map(({ label }) => label)).toEqual(["Not this meeting"]);
+    await meeting.acts?.[0].run();
+    expect(deeds.untie).toHaveBeenCalledWith(of(), "tie-1");
+  });
+
+  it("is not taken away from here when a person said so, nor before it is on the server", async () => {
+    const [said] = await under(of({ meeting: { ...planning, by_time: false } }));
+    expect([said.detail, said.acts]).toEqual([`Its meeting, ${WHEN}`, []]);
+    const [waits] = await under(of({ meeting: { ...planning, waiting: true } }));
+    expect(waits.detail).toBe(`Its meeting by time, waiting to sync, ${WHEN}`);
+    expect(waits.acts?.[0].off).toMatch(/not on the server yet/);
+  });
+
+  it("leads to the node of an event the calendar has no more", async () => {
+    const [gone] = await under(of({ meeting: { ...planning, at: null, when: null } }));
+    expect(gone).toMatchObject({
+      title: "Planning",
+      detail: "Its meeting by time",
+      target: { to: "node", link: "keeper://d/beta/node/event-plan" },
+    });
+  });
+
+  it("asks which of several it is, and ties none by itself", async () => {
+    const deeds = go();
+    const near = { ...planning, node: null, edge: null, by_time: false };
+    const standup = { ...near, title: "Standup", at: { ...PLAN, id: "standup" } };
+    const meeting = of({ meeting: null, offered: [near, standup] });
+    const rows = await under(meeting, deeds);
+    expect(rows.map(({ title, detail }) => [title, detail])).toEqual([
+      ["Planning", `This meeting? ${WHEN}`],
+      ["Standup", `This meeting? ${WHEN}`],
+    ]);
+    expect(new Set(rows.map(({ id }) => id)).size).toBe(2);
+    await rows[1].acts?.[0].run();
+    expect(deeds.tie).toHaveBeenCalledWith(meeting, standup);
+  });
+});
+
+describe("the list and the calendars", () => {
+  /** What the drive answers. */
+  const says = (...recordings: RecordingOf[]): DriveMeetings[] => [
+    { at: { domain: "beta", server: SERVER }, recordings },
+  ];
+  /** The list as it was said last, and what it says under each recording. */
+  const following = () => {
+    let saved: Parameters<Parameters<typeof followSaved>[1]>[0] extends (now: infer S) => unknown
+      ? S
+      : never = null;
+    const follow = followSaved(
+      () => {},
+      (next) => {
+        saved = next(saved);
+      },
+    );
+    const under = () =>
+      saved === null || saved === "failed"
+        ? []
+        : saved.rows.flatMap((hit) => hit.under?.map(({ title }) => title) ?? []);
+    return { follow, under, rows: () => (saved === null || saved === "failed" ? [] : saved.rows) };
+  };
+  beforeEach(() => {
+    device.recordingDestinationProfiles.mockResolvedValue(PROFILES);
+    device.recordingsInDrives.mockImplementation(async () => drives);
+    calendar.readMeetings.mockReset().mockResolvedValue(says(of()));
+    drives = [drive("beta", [row(TALK)])];
+  });
+
+  it("shows the recordings before their meetings, and asks once for the same ones", async () => {
+    let answer: (said: DriveMeetings[]) => void = () => {};
+    calendar.readMeetings.mockReturnValueOnce(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    const { follow, under, rows } = following();
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+    expect(under()).toEqual([]);
+    answer(says(of()));
+    await vi.waitFor(() => expect(under()).toEqual(["Planning"]));
+    follow.look(true);
+    follow.stop();
+    expect(calendar.readMeetings).toHaveBeenCalledOnce();
+  });
+
+  it("takes away and ties what is pressed, and reads that drive again", async () => {
+    const { follow, under, rows } = following();
+    await vi.waitFor(() => expect(under()).toEqual(["Planning"]));
+    calendar.readMeetings.mockResolvedValue(says());
+    calendar.untie.mockImplementationOnce(async () => {
+      await calendar.tell("beta");
+      return null;
+    });
+    await rows()[0].under?.[0].acts?.[0].run();
+    expect(calendar.untie).toHaveBeenCalledWith({ domain: "beta", server: SERVER }, "tie-1");
+    expect(calendar.readMeetings).toHaveBeenLastCalledWith(new Set(["beta"]));
+    expect(under()).toEqual([]);
+    follow.stop();
+  });
+
+  it("shows what was tied elsewhere, whatever was still being read before", async () => {
+    let before: (said: DriveMeetings[]) => void = () => {};
+    calendar.readMeetings.mockReturnValueOnce(
+      new Promise((resolve) => {
+        before = resolve;
+      }),
+    );
+    const { follow, under } = following();
+    await vi.waitFor(() => expect(calendar.readMeetings).toHaveBeenCalledOnce());
+    // The rule by time tied it meanwhile: the older answer does not take that back.
+    const told = calendar.tell("beta");
+    before(says());
+    await told;
+    expect(under()).toEqual(["Planning"]);
+    follow.stop();
+    calendar.readMeetings.mockClear();
+    await calendar.tell("beta");
+    expect(calendar.readMeetings).not.toHaveBeenCalled();
+  });
+
+  it("keeps what was read of a drive that gives no answer now", async () => {
+    const { follow, under } = following();
+    await vi.waitFor(() => expect(under()).toEqual(["Planning"]));
+    calendar.readMeetings.mockResolvedValue([]);
+    await calendar.tell("beta");
+    expect(under()).toEqual(["Planning"]);
+    follow.stop();
+  });
+
+  it("lists them all the same when no calendar answers", async () => {
+    calendar.readMeetings.mockRejectedValue(new Error("no calendars"));
+    const { follow, under, rows } = following();
+    await vi.waitFor(() => expect(calendar.readMeetings).toHaveBeenCalled());
+    expect([rows().length, under()]).toEqual([1, []]);
+    follow.stop();
   });
 });

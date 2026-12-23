@@ -139,6 +139,27 @@ impl Files {
         self.put_planned(file, drive, op, None, progress, &|| true)
     }
 
+    /// [`Files::put`] of what is only to be made: `None`, and nothing changed, where
+    /// something stands at `target` already. What another device makes there meanwhile
+    /// is [`PutOutcome::ConflictCopy`]'s, never written over.
+    ///
+    /// # Errors
+    /// As [`Files::put`].
+    pub fn put_new(
+        &self,
+        file: &Path,
+        target: &Target,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Option<PutReport>, FilesError> {
+        self.guard_left()?;
+        let (drive, op) = self.plan(target)?;
+        if matches!(op, PendingOp::Replace { .. }) {
+            return Ok(None);
+        }
+        self.put_planned(file, drive, op, None, progress, &|| true)
+            .map(Some)
+    }
+
     /// [`Files::put`] of an operation already planned. `still` is asked after
     /// the bytes went up (or were read to be queued) and before anything
     /// names them: `false` means the file is no longer the one that was read

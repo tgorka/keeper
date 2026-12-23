@@ -1590,8 +1590,9 @@ impl GraphFacade {
         })
     }
 
-    /// Tie two things (D-69), kept and sent as [`GraphFacade::edit`] keeps an edit.
-    /// What is tied already is no refusal.
+    /// Tie two things (D-69), kept and sent as [`GraphFacade::edit`] keeps an edit, and
+    /// whether it was the server that refused: then the same asked again is refused
+    /// again. What is tied already is no refusal.
     ///
     /// # Errors
     /// The domain is not bound here, or its queue cannot be used.
@@ -1600,8 +1601,23 @@ impl GraphFacade {
         _: &Decide,
         target: &api::Target,
         tie: Tie,
-    ) -> Result<EditAnswer, OpError> {
-        self.decided(target, Asked::Tie(tie)).await
+    ) -> Result<(EditAnswer, bool), OpError> {
+        self.tied(target, tie).await
+    }
+
+    pub(crate) async fn tied(
+        &self,
+        target: &api::Target,
+        tie: Tie,
+    ) -> Result<(EditAnswer, bool), OpError> {
+        let tied = Asked::Tie(tie);
+        Ok(match self.edit_once(true, target, &tied, false).await? {
+            Edited::Kept { answer, .. } => (answer, false),
+            Edited::Refused {
+                sentence,
+                by_server,
+            } => (refused_edit(sentence), by_server),
+        })
     }
 
     /// Take the relation `edge` away.
