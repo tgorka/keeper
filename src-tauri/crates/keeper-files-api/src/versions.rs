@@ -1,0 +1,147 @@
+//! A file's versions as keeper shows them (graph-modules E09 S1): one row for
+//! each content the file held, and what differs between two of them.
+//!
+//! The rows are read from `files.history`, which stays as it is; a version is
+//! what `syncular/README.md`, *Which old versions may go*, calls one.
+
+use serde::{Deserialize, Serialize};
+
+use crate::rows::OriginClass;
+
+/// How many versions one page holds when nobody says.
+pub const PAGE: u32 = 50;
+
+/// The most versions one page holds.
+pub const PAGE_MAX: u32 = 100;
+
+/// The largest text two versions are compared of, and the largest the text
+/// viewer shows: 2 MiB.
+pub const TEXT_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// What gave the file this content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum VersionChange {
+    /// The file was made with it.
+    Created,
+    /// It replaced another.
+    Changed,
+    /// An earlier change was taken back.
+    Reversed,
+    /// It is what an older version of the file holds, put there again.
+    Restored,
+}
+
+/// One version of a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct FileVersion {
+    /// The file's revision that gave it this content: what a version is named by.
+    pub revision: String,
+    /// The event that did.
+    pub event_id: String,
+    /// When, in milliseconds since the Unix epoch.
+    pub at_ms: i64,
+    /// Whose content it is, by the name the domain knows them by.
+    pub by: String,
+    /// Whether that is a person (`human`), an `agent`, a `tool`, an `import` or
+    /// a `job`; absent where nobody can tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "catalogue", schemars(with = "Option<String>"))]
+    pub origin: Option<OriginClass>,
+    /// Who approved it, where it was proposed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
+    pub change: VersionChange,
+    /// Its size in bytes, where the history says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// What it holds: two versions of one content id hold the same bytes.
+    pub content_id: String,
+}
+
+/// How a text ends its lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LineEnds {
+    /// It has one line and no end.
+    None,
+    /// `\n`, as Linux and macOS write them.
+    Lf,
+    /// `\r\n`, as Windows writes them.
+    Crlf,
+    /// `\r` alone.
+    Cr,
+    /// More than one of them.
+    Mixed,
+}
+
+/// The line ends of a text, which a comparison leaves out of its lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TextEnds {
+    pub lines: LineEnds,
+    /// Whether its last line has an end too.
+    pub last: bool,
+}
+
+/// What became of a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LineChange {
+    Same,
+    Added,
+    Removed,
+}
+
+/// One line of a comparison, without its end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ComparedLine {
+    pub change: LineChange,
+    pub text: String,
+}
+
+/// Lines that changed, with a few before and after them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ComparedPart {
+    /// The number of its first line in the older text, from 1.
+    pub from_line: u32,
+    /// The number of its first line in the newer text, from 1.
+    pub to_line: u32,
+    pub lines: Vec<ComparedLine>,
+}
+
+/// What differs between two texts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TextComparison {
+    /// How many lines were added, also those that are not among `parts`.
+    pub added: u32,
+    /// How many were removed, also those that are not among `parts`.
+    pub removed: u32,
+    pub parts: Vec<ComparedPart>,
+    /// More changed than is answered: `parts` ends early, or a line does.
+    pub cut: bool,
+    pub from_ends: TextEnds,
+    pub to_ends: TextEnds,
+}
+
+/// Why two versions are not compared line by line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum NotCompared {
+    NotText,
+    /// One of them is over [`TEXT_MAX_BYTES`].
+    TooLarge,
+}

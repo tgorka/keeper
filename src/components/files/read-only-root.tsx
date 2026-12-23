@@ -14,7 +14,7 @@
 
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openFolder } from "@tauri-apps/plugin-dialog";
-import { ChevronLeft, FolderOpen, Library, Lock, X } from "lucide-react";
+import { ChevronLeft, FolderOpen, History, Library, Lock, X } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { DriveRoles } from "@/components/files/drive-roles";
 import {
@@ -33,6 +33,7 @@ import {
 } from "@/components/files/local-state";
 import { EntryNodeButton, useGraphHeld } from "@/components/graph/entry-node-button";
 import { Button } from "@/components/ui/button";
+import { WithVersions } from "@/components/viewers/with-versions";
 import { logFailure } from "@/lib/failure";
 import {
   filesDehydrate,
@@ -48,6 +49,7 @@ import {
 import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import type { ReadOnlyListingVm } from "@/lib/ipc/gen/ReadOnlyListingVm";
 import type { ReadOnlyRootVm } from "@/lib/ipc/gen/ReadOnlyRootVm";
+import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { filesTargetStore, useFilesTarget } from "@/lib/stores/files-target";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
@@ -58,6 +60,7 @@ export const READ_ONLY_ROOTS_SLOT = "files-read-only-roots";
 export const READ_ONLY_ROW_TESTID = "files-read-only-row";
 export const READ_ONLY_UP_LABEL = "Up one folder";
 export const READ_ONLY_CLOSE_LABEL = "Close file";
+export const READ_ONLY_VERSIONS_LABEL = "Versions";
 /** Choose where a drive's pinned and downloaded files live on this device (119.1). */
 export const CHOOSE_FOLDER_LABEL = "Choose a folder on this device";
 export const READ_ONLY_OPENING_SENTENCE = "Bringing the file to this device…";
@@ -193,13 +196,17 @@ function ReadOnlyViewer({
   entry,
   write,
   editId,
+  fresh,
 }: {
   root: ReadOnlyRootVm;
   entry: ReadOnlyEntryVm;
   write: WriteVerdictLike;
   editId: string | null;
+  /** Not 0: the file holds something else since, and its address must not answer from memory. */
+  fresh: number;
 }) {
-  const file = readOnlyViewerFile(root, entry, write, editId);
+  const listed = readOnlyViewerFile(root, entry, write, editId);
+  const file = fresh === 0 ? listed : { ...listed, assetUrl: `${listed.assetUrl}?v=${fresh}` };
   const { Component, entry: viewerEntry } = viewerComponentFor(file);
   return (
     <div data-testid="files-read-only-viewer" className="flex min-h-0 flex-1 flex-col">
@@ -232,6 +239,9 @@ export function ReadOnlyRootBrowser({
   const [notice, setNotice] = useState<string | null>(null);
   const [opening, setOpening] = useState<string | null>(null);
   const [open, setOpen] = useState<ReadOnlyEntryVm | null>(null);
+  const [versionsOpen, setVersionsOpen] = useState(false);
+  // Counts the times it holds something else beside the list: each is another file to the viewer.
+  const [reread, setReread] = useState(0);
   const listTokenRef = useRef(0);
   // A device-local action in flight (pin, download, release); the listing is
   // read again when it settles (119.1).
@@ -424,6 +434,7 @@ export function ReadOnlyRootBrowser({
       await filesReadonlyGet(root.domain, entry.id);
       if (openTokenRef.current !== token) return;
       setOpen(entry);
+      setVersionsOpen(false);
       pendingFocusRef.current = { to: "close" };
     } catch (raw: unknown) {
       if (openTokenRef.current !== token) return;
@@ -495,7 +506,7 @@ export function ReadOnlyRootBrowser({
       )}
       {open !== null ? (
         <div className="flex min-h-0 flex-1 flex-col gap-2">
-          <div className="px-3">
+          <div className="flex flex-wrap gap-2 px-3">
             <Button
               ref={closeRef}
               type="button"
@@ -510,13 +521,50 @@ export function ReadOnlyRootBrowser({
               <X className="size-4" aria-hidden="true" />
               {READ_ONLY_CLOSE_LABEL}
             </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="min-h-11"
+              aria-expanded={versionsOpen}
+              onClick={() => setVersionsOpen((was) => !was)}
+            >
+              <History className="size-4" aria-hidden="true" />
+              {READ_ONLY_VERSIONS_LABEL}
+            </Button>
           </div>
-          <ReadOnlyViewer
-            root={root}
-            entry={open}
-            write={listing?.write ?? root.write}
-            editId={listing?.editId ?? null}
-          />
+          <WithVersions
+            versions={
+              versionsOpen
+                ? {
+                    file: {
+                      domain: root.domain,
+                      at: { entry: open.id },
+                      name: open.name,
+                      kind: open.kind,
+                    },
+                    canRestore: (listing?.write ?? root.write).writable,
+                    onAnother: () => {
+                      // What it holds now comes to this device before the viewer reads it, and
+                      // unsaved text comes back over it, which the viewer says.
+                      filesReadonlyGet(root.domain, open.id)
+                        .catch(logFailure("files.readOnlyGet"))
+                        .finally(() => leaveKeepingDrafts(() => setReread((n) => n + 1)));
+                    },
+                    onClose: () => setVersionsOpen(false),
+                  }
+                : null
+            }
+          >
+            <ReadOnlyViewer
+              key={reread}
+              root={root}
+              entry={open}
+              write={listing?.write ?? root.write}
+              editId={listing?.editId ?? null}
+              fresh={reread}
+            />
+          </WithVersions>
         </div>
       ) : (
         <div className="flex flex-col gap-1">

@@ -290,12 +290,18 @@ pub(crate) const DETACHED_READ_MODULES: &[&str] = &["app", "link", "graph"];
 
 /// The reads of other modules a journey window dispatches, by name: where the
 /// file it shows is on its drive, for a rename, a deletion or a new file
-/// beside it.
-pub(crate) const DETACHED_READS: &[&str] = &["files.drives", "files.ls"];
+/// beside it, and which versions it had.
+pub(crate) const DETACHED_READS: &[&str] = &[
+    "files.compare",
+    "files.drives",
+    "files.ls",
+    "files.versions",
+];
 
 /// The writes a journey window dispatches: the inspector's edit of a node,
 /// and what the person does there with the drive's own files (owner,
-/// 2026-12-21) — saving the document it shows, a new file or folder, a rename,
+/// 2026-12-21) — saving the document it shows, an older version of it put back
+/// (as a save, so it may be where a save may), a new file or folder, a rename,
 /// the deletion of one entry. The recursive deletion of a folder is the
 /// `files_delete` command, `main`'s alone; `files.put` there carries its bytes
 /// ([`admit_input`]).
@@ -304,6 +310,7 @@ pub(crate) const DETACHED_WRITES: &[&str] = &[
     "files.mkdir",
     "files.move",
     "files.put",
+    "files.restore",
     "graph.edit",
 ];
 

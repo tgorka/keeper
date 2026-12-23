@@ -459,6 +459,7 @@ mod tests {
                     ProposalForm::None,
                     none
                 ),
+                ("files.compare", Effect::Read, ProposalForm::None, none),
                 (
                     "files.context_check",
                     Effect::Read,
@@ -516,8 +517,10 @@ mod tests {
                     ProposalForm::Via("files.propose"),
                     put_forbid
                 ),
+                ("files.restore", Effect::Write, ProposalForm::None, none),
                 ("files.reverse", Effect::Decide, ProposalForm::None, none),
                 ("files.unreviewed", Effect::Read, ProposalForm::None, none),
+                ("files.versions", Effect::Read, ProposalForm::None, none),
             ]
         );
         let propose = catalogue
@@ -531,7 +534,7 @@ mod tests {
                 ("/expires_at_ms", Fixed::ExpiresIn(604_800_000)),
             ]
         );
-        assert_eq!(ids.len(), 65);
+        assert_eq!(ids.len(), 68);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(

@@ -1861,7 +1861,12 @@ export function NoteEditor({
 
       {mode === "history" ? (
         <div className="min-h-0 flex-1">
-          <NoteHistoryPanel vaultId={vaultId} noteId={noteId} onBack={leaveMode} />
+          <NoteHistoryPanel
+            vaultId={vaultId}
+            noteId={noteId}
+            file={vault === null || path === null ? null : filePathForNote(vault, path)}
+            onBack={leaveMode}
+          />
         </div>
       ) : null}
 

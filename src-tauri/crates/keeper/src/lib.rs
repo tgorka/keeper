@@ -1356,6 +1356,7 @@ pub fn run_with(mode: Mode) {
                 hq_ipc::home_unsubscribe,
                 // A settings file saved in either editor, published to its domain.
                 settings_publish_ipc::settings_publish,
+                files_entry_ipc::files_drive_of,
                 settings_publish_ipc::settings_publication,
                 // What a drive leaves out of the search (D-60), seen and changed.
                 left_out_ipc::search_left_out,

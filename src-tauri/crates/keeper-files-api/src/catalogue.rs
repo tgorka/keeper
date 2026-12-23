@@ -11,7 +11,9 @@
 //! like `files.put`: the contract's one-operation commands, or, proposed,
 //! one `files.propose` of that operation. `files.mkdir` (owner, 2026-12-15)
 //! makes one empty folder, as the pane's New folder does; it has no proposal
-//! form, so a wire caller under `propose` is refused it.
+//! form, so a wire caller under `propose` is refused it. `files.versions` and
+//! `files.compare` (read) and `files.restore` (write, no proposal form either)
+//! are a file's versions (graph-modules E09), read from `files.history`.
 //!
 //! Behind the `catalogue` feature, off by default: keeper-hq pins this crate
 //! and builds none of it (`scripts/check-catalogue-coverage.py`).
@@ -30,6 +32,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::versions::{FileVersion, NotCompared, TextComparison};
 use crate::{live_view, memory};
 
 /// The module's id.
@@ -175,7 +178,8 @@ pub struct LsInput {
     pub files_writes: Option<FilesWritesInput>,
 }
 
-/// `files.get`'s input: one file, by drive and path or by entry id.
+/// `files.get`'s input: one file, by drive and path or by entry id, as it is
+/// or as it was at a `revision`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetInput {
@@ -189,6 +193,10 @@ pub struct GetInput {
     /// The drive-relative path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// The file as it was at this revision, one `files.versions` names; the
+    /// file as it is when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     /// Where to write a copy of the file. A wire caller may not set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out: Option<String>,
@@ -299,9 +307,12 @@ pub enum LsAnswer {
 
 answer!(
     /// `files.get`'s answer: the file is named by the path of the cached
-    /// copy it wrote (and of `out`), never carried inline.
+    /// copy it wrote (and of `out`), never carried inline. `entry` is the file as
+    /// it is; with an older `revision`, `version` says what `file` holds.
     GetAnswer {
         entry: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<FileVersion>,
         file: String,
         out: Option<String>,
         fetched: bool,
@@ -526,6 +537,74 @@ pub struct HistoryInput {
     pub change_set: Option<String>,
 }
 
+const fn versions_page() -> u32 {
+    crate::versions::PAGE
+}
+
+/// `files.versions`' input: a page of the versions of one file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VersionsInput {
+    pub target: DomainTarget,
+    /// The drive's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<String>,
+    /// An entry's id, in place of a drive and path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// The drive-relative path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Only versions older than this one, named by its revision: the `next` of
+    /// the page before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// Maximum number of versions to return, up to 100.
+    #[serde(default = "versions_page")]
+    pub limit: u32,
+}
+
+/// `files.compare`' input: two versions of one file, each by its revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompareInput {
+    pub target: DomainTarget,
+    /// The drive's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<String>,
+    /// An entry's id, in place of a drive and path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// The drive-relative path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The older version's revision.
+    pub from: String,
+    /// The newer version's revision.
+    pub to: String,
+}
+
+/// `files.restore`' input: the version of one file to put back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreInput {
+    pub target: DomainTarget,
+    /// The drive's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<String>,
+    /// An entry's id, in place of a drive and path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// The drive-relative path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The version to put back, by its revision.
+    pub revision: String,
+    /// The newest version whoever asks has seen, by its revision: if the file
+    /// has another by now, nothing is written.
+    pub over: String,
+}
+
 /// `files.unreviewed`' input: one page of the unreviewed agent-, tool- and
 /// job-origin events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -615,6 +694,39 @@ pub struct AcknowledgeInput {
 answer!(
     /// `files.history`' and `files.unreviewed`' answer: one page of events.
     EventsAnswer { events: Vec<Value>, scanned_through: String }
+);
+
+answer!(
+    /// `files.versions`' answer: the newest first, each a content the file held.
+    /// `next` is what `before` is on the next page; `newest` is the version the
+    /// file holds now, on every page.
+    VersionsAnswer {
+        entry: Value,
+        versions: Vec<FileVersion>,
+        next: Option<String>,
+        newest: Option<String>,
+    }
+);
+
+answer!(
+    /// `files.compare`' answer: both versions, and the lines that differ
+    /// (`text`), or why there are none (`not_compared`).
+    CompareAnswer {
+        from: FileVersion,
+        to: FileVersion,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<TextComparison>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        not_compared: Option<NotCompared>,
+    }
+);
+
+answer!(
+    /// `files.restore`' answer: `restored`, or nothing was written, because the
+    /// file has another version by now (`changed`), holds that content already
+    /// (`unchanged`), or has changes on this device that were not sent yet
+    /// (`unsent`).
+    RestoreAnswer { outcome: String }
 );
 
 answer!(
@@ -887,6 +999,13 @@ const EVENTS: Option<PageSpec> = Some(PageSpec {
     next: "/scanned_through",
 });
 
+/// `files.versions`: the page's `next`.
+const VERSIONS: Option<PageSpec> = Some(PageSpec {
+    cursor: "/before",
+    limit: "/limit",
+    next: "/next",
+});
+
 /// One operation: every files operation addresses a domain at `/target`.
 const fn op(
     id: &'static str,
@@ -1096,8 +1215,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
     op(
         "files.get",
         (Kind::Query, Effect::Read),
-        "a file into the device's cache, fetched only when not cached; answers the cached \
-         file's path, never its bytes",
+        "a file, as it is or as it was at a revision, into the device's cache, fetched only when \
+         not cached; answers the cached file's path, never its bytes",
         (get_input, get_answer),
         CliHint {
             words: &["files", "get"],
@@ -1224,6 +1343,44 @@ pub static OPERATIONS: &[OperationSpec] = &[
             &[],
         )
     },
+    OperationSpec {
+        page: VERSIONS,
+        ..op(
+            "files.versions",
+            (Kind::Query, Effect::Read),
+            "one page of a file's versions, the newest first: when, whose, how large and what \
+             kind of change",
+            (schema::<VersionsInput>, schema::<VersionsAnswer>),
+            CliHint {
+                words: &["files", "versions"],
+                positional: &["/path"],
+            },
+            &[],
+        )
+    },
+    op(
+        "files.compare",
+        (Kind::Query, Effect::Read),
+        "two versions of a file, and for a text the lines that were added and removed",
+        (schema::<CompareInput>, schema::<CompareAnswer>),
+        CliHint {
+            words: &["files", "compare"],
+            positional: &["/path"],
+        },
+        &[],
+    ),
+    op(
+        "files.restore",
+        (Kind::Command, Effect::Write),
+        "put a version of a file back as its newest, all others kept; nothing is written when \
+         the file has another version than the one named by then",
+        (schema::<RestoreInput>, schema::<RestoreAnswer>),
+        CliHint {
+            words: &["files", "restore"],
+            positional: &["/path"],
+        },
+        &[],
+    ),
     op(
         "files.proposals",
         (Kind::Query, Effect::Read),

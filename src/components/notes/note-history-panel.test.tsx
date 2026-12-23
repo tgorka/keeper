@@ -1,8 +1,9 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NoteRevisionVm } from "@/lib/ipc/client";
 
 vi.mock("@/lib/ipc/client", () => ({
+  filesDriveOf: vi.fn(),
   notesHistory: vi.fn(),
   notesDiff: vi.fn(),
   notesRestoreRevision: vi.fn(),
@@ -10,11 +11,13 @@ vi.mock("@/lib/ipc/client", () => ({
 
 import {
   NoteHistoryPanel,
+  PICK_A_VERSION,
   RESTORE_REVISION,
   RESTORE_REVISION_CONFIRM,
   RESTORE_REVISION_FAILED,
 } from "@/components/notes/note-history-panel";
-import { notesDiff, notesHistory, notesRestoreRevision } from "@/lib/ipc/client";
+import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
+import { filesDriveOf, notesDiff, notesHistory, notesRestoreRevision } from "@/lib/ipc/client";
 
 const mockHistory = vi.mocked(notesHistory);
 const mockDiff = vi.mocked(notesDiff);
@@ -91,5 +94,66 @@ describe("NoteHistoryPanel — restoring a version", () => {
 
     expect(await screen.findByText(/No versions yet/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: RESTORE_REVISION })).toBeNull();
+  });
+});
+
+/** graph-modules E09 S1: a note of a drive has the list every file of a drive has. */
+describe("NoteHistoryPanel — a note of a drive", () => {
+  const file = { profileId: "files-1a", relativePath: "wiki/Harbor.md" };
+  const call = vi.fn();
+
+  beforeEach(() => {
+    call.mockReset().mockImplementation(async (operation: string) =>
+      operation === "app.domains"
+        ? { domains: [{ domain: "tgdrive", server: "https://hq.example" }] }
+        : {
+            entry: { id: "e-1" },
+            versions: [
+              {
+                revision: "1",
+                event_id: "ev-1",
+                at_ms: 1_754_700_000_000,
+                by: "ana",
+                change: "created",
+                size: 12,
+                content_id: "sha256:1",
+              },
+            ],
+            next: null,
+            newest: "1",
+          },
+    );
+    resetCoreClientForTest({ call } as unknown as CoreClient);
+  });
+  afterEach(() => resetCoreClientForTest());
+
+  it("shows the drive's versions and asks for no commits", async () => {
+    vi.mocked(filesDriveOf).mockResolvedValue({ domain: "tgdrive", drive: "notes" });
+    const onBack = vi.fn();
+    render(<NoteHistoryPanel vaultId="v1" noteId="n1" file={file} onBack={onBack} />);
+    const list = await screen.findByRole("region", { name: "Versions" });
+    await screen.findByText(/Created · ana · 12 bytes/);
+    expect(filesDriveOf).toHaveBeenCalledWith("files-1a");
+    expect(call).toHaveBeenCalledWith("files.versions", {
+      target: { domain: "tgdrive", server: "https://hq.example" },
+      drive: "notes",
+      path: "wiki/Harbor.md",
+      limit: 50,
+    });
+    expect(mockHistory).not.toHaveBeenCalled();
+    expect(screen.getByText(PICK_A_VERSION)).toBeInTheDocument();
+    fireEvent.keyDown(list, { key: "Escape" });
+    expect(onBack).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["a vault outside the drives", async () => null],
+    ["a drive that cannot be asked about", () => Promise.reject(new Error("no"))],
+  ])("keeps the old list for %s", async (_, answer) => {
+    vi.mocked(filesDriveOf).mockImplementation(answer);
+    render(<NoteHistoryPanel vaultId="v1" noteId="n1" file={file} onBack={() => {}} />);
+    expect(await screen.findByRole("button", { name: /1 modified/ })).toBeInTheDocument();
+    expect(mockHistory).toHaveBeenCalledWith("v1", "n1", 50);
+    expect(call).not.toHaveBeenCalled();
   });
 });

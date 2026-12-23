@@ -115,6 +115,13 @@ reason = "read (CO/AD-4): whether the companion is switched on, found, its versi
 sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
+id = "files.compare"
+change = "added"
+reviewer = "graph-modules E09 S1, Opus 5.6 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: two versions of one file of a held domain and, for a text of at most 2 MiB, the lines that differ, at most 5,000 of them and 1 MiB; both bodies come under the entry's own download grant, as files.get's does, and nothing is fetched of a file known to be no text; a wire caller names one listed domain at /target; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
 id = "files.delete"
 change = "added"
 reviewer = "w3-filesmv rung (owner 2026-12-01 \"3. yes\") and its fix rounds 1-2, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
@@ -234,10 +241,24 @@ reason = "write: puts a file and commits it (queued while offline), as the devic
 sha256 = "b2890a5239e305687fc80b7683c0b961a56f3baf206cf0dcb594d274bfd02bee"
 
 [[classified]]
+id = "files.restore"
+change = "added"
+reviewer = "graph-modules E09 S1, Opus 5.6 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: one file given the content of an older version of its own (the contract's files.put replace at the file's present revision, naming a content the server holds; no bytes and no device path are read), as the device's actor in the domain at /target; the server judges the grant; nothing is written when the file has a newer version than the one the caller names; every version is kept, so it is undone by another; the mark that a note is its person's own writing goes first (D-59); never queued; proposal \"none\", so a wire caller under propose is refused it, wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
 id = "files.unreviewed"
 change = "added"
 reviewer = "123.7 files-propose rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "read: one page of the domain's unreviewed agent-, tool- and job-origin events as keeper-hq answers the person (116.6); proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "files.versions"
+change = "added"
+reviewer = "graph-modules E09 S1, Opus 5.6 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: one page of the versions of one file of a held domain, read from keeper-hq's files.history as it answers this device's person: when, whose, how large, what kind of change; a wire caller names one listed domain at /target; proposal \"none\", wire_forbid []"
 sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]

@@ -29,6 +29,8 @@
 //!   history (story 116.6): a proposal's bytes go up through the upload
 //!   grant before `files.propose`, an open revision's come down through the
 //!   download grant; the proposer's own revisions are read from the replica.
+//! - [`versions`]: a file's versions (graph-modules E09): the list, the bytes
+//!   of one, one put back as the newest.
 //! - [`local`]: pinned, cached, placeholder (story 119.1): a drive's folder on
 //!   this device, the files materialized there, pins, release and leaving.
 //! - [`graph`]: a listing's graph node and tags, from replicated rows.
@@ -77,6 +79,7 @@ pub mod recordings;
 pub mod review;
 pub mod sync_view;
 pub mod tree;
+pub mod versions;
 pub mod writeback;
 #[cfg(test)]
 mod writeback_seam_tests;
@@ -98,6 +101,7 @@ pub use keep::{KeepReport, KeepRule};
 pub use put::{Dropped, PutOutcome, PutReport};
 pub use review::{Change, Committed, Opened, Proposed};
 pub use tree::{Listed, Listing};
+pub use versions::{Restored, VersionsPage};
 
 use crate::cache::Cache;
 use crate::local::{LocalStore, Probes};

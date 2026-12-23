@@ -272,11 +272,23 @@ fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
-/// Parses a read-only file URL into its validated `(domain, entry_id)` pair.
+/// What a read-only file URL names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileUrl {
+    /// The domain.
+    pub domain: String,
+    /// The file's entry in it.
+    pub entry_id: String,
+    /// An older content of the file; `None` is what it holds now.
+    pub content_id: Option<String>,
+}
+
+/// Parses a read-only file URL.
 ///
-/// Accepts `keeper-hq-file://file/<domain>/<entryId>` as well as `http` and
+/// Accepts `keeper-hq-file://file/<domain>/<entryId>`, for an older version
+/// followed by `/<the 64 hex digits of its content id>`, as well as `http` and
 /// `https` localhost spellings, ignoring any query string or fragment.
-pub fn parse_file_url(raw: &str) -> Option<(String, String)> {
+pub fn parse_file_url(raw: &str) -> Option<FileUrl> {
     let before_fragment = raw.split_once('#').map_or(raw, |(head, _)| head);
     let clean = before_fragment
         .split_once('?')
@@ -297,10 +309,17 @@ pub fn parse_file_url(raw: &str) -> Option<(String, String)> {
         .strip_prefix(FILE_HOST)
         .and_then(|rest| rest.strip_prefix('/'))?;
 
-    let (raw_domain, raw_entry_id) = segments.split_once('/')?;
-    if raw_entry_id.contains('/') {
-        return None;
-    }
+    let (raw_domain, raw_entry) = segments.split_once('/')?;
+    let (raw_entry_id, content_id) = match raw_entry.split_once('/') {
+        None => (raw_entry, None),
+        Some((entry, hex)) => {
+            let content_id = format!("sha256:{hex}");
+            if !keeper_files_api::ids::is_content_id(&content_id) {
+                return None;
+            }
+            (entry, Some(content_id))
+        }
+    };
 
     let domain = percent_decode(raw_domain)?;
     if domain.is_empty()
@@ -320,7 +339,11 @@ pub fn parse_file_url(raw: &str) -> Option<(String, String)> {
         return None;
     }
 
-    Some((domain, entry_id))
+    Some(FileUrl {
+        domain,
+        entry_id,
+        content_id,
+    })
 }
 
 /// The label a drive root shows: its domain and its name, so two domains'
@@ -715,6 +738,25 @@ impl Files {
     /// not match or the root has no transfer, or the refusal of the entry's
     /// download grant ([`FilesError::Labelled`] for a labelled entry).
     pub fn cached_file(&self, domain: &str, entry_id: &str) -> Result<CachedFile, FilesError> {
+        self.cached_body(domain, entry_id, None)
+    }
+
+    /// [`Files::cached_file`], or the body of an older version of the file, by
+    /// the `content_id` it had: [`Files::get_at`] brought it and checked it. That
+    /// it is a content of this file the server says, asked for the grant of just
+    /// that content; the history is not read for every range of a video. Nothing
+    /// here can say it, so without the server an older one is not served.
+    ///
+    /// # Errors
+    ///
+    /// As [`Files::cached_file`], and [`FilesError::Offline`] for an older
+    /// version while the server cannot be asked.
+    pub fn cached_body(
+        &self,
+        domain: &str,
+        entry_id: &str,
+        content_id: Option<&str>,
+    ) -> Result<CachedFile, FilesError> {
         // A domain the person left serves nothing, cached or not (119.1).
         self.guard_left()?;
         if self.at().domain != domain {
@@ -726,14 +768,16 @@ impl Files {
             return Err(FilesError::NotAFile(entry.id));
         }
 
-        let (Some(content_id), Some(size)) = (entry.content_id.as_deref(), entry.size) else {
+        let (Some(own), Some(size)) = (entry.content_id.as_deref(), entry.size) else {
             return Err(FilesError::Row(format!("file {} has no content", entry.id)));
         };
+        let content_id = content_id.unwrap_or(own);
+        let own = content_id == own;
 
         self.now_theirs(content_id);
         let path = self.cache().path(content_id)?;
         match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() && meta.len() == size => {}
+            Ok(meta) if meta.is_file() && (!own || meta.len() == size) => {}
             _ => return Err(FilesError::Offline(format!("{content_id} is not cached"))),
         }
         if self.transfer.is_none() {
@@ -742,14 +786,20 @@ impl Files {
             )));
         }
         let listed = self.listed(&entry)?;
-        self.may_hand_out(
+        let asked = self.server_lets(
             content_id,
             keeper_ports::transfer::DownloadReference::Entry {
                 entry_id: &entry.id,
             },
             &listed.path,
         )?;
-        self.local.note_use(&entry.id, self.now())?;
+        if own {
+            self.local.note_use(&entry.id, self.now())?;
+        } else if !asked {
+            return Err(FilesError::Offline(format!(
+                "{content_id} is not served: nobody can say that it is this file's"
+            )));
+        }
         Ok(CachedFile {
             file: path,
             media_type: entry.media_type,
@@ -1025,9 +1075,34 @@ mod url_tests {
     use super::*;
     use keeper_files_api::rows::Kind;
 
+    fn named(entry_id: &str) -> Option<FileUrl> {
+        Some(FileUrl {
+            domain: "tgdrive".to_owned(),
+            entry_id: entry_id.to_owned(),
+            content_id: None,
+        })
+    }
+
+    #[test]
+    fn an_older_version_is_named_by_its_content() {
+        let hex = "0123456789abcdef".repeat(4);
+        let url = format!("keeper-hq-file://file/tgdrive/01JENTRY/{hex}");
+        let parsed = parse_file_url(&url).expect("a version");
+        assert_eq!(parsed.entry_id, "01JENTRY");
+        assert_eq!(parsed.content_id, Some(format!("sha256:{hex}")));
+        for refused in [
+            format!("{url}0"),
+            format!("{url}/more"),
+            url.replace("abcdef", "ABCDEF"),
+            url.replace(&hex, ""),
+        ] {
+            assert_eq!(parse_file_url(&refused), None, "{refused}");
+        }
+    }
+
     #[test]
     fn parses_supported_url_spellings() {
-        let expected = Some(("tgdrive".to_owned(), "01JENTRY".to_owned()));
+        let expected = named("01JENTRY");
         assert_eq!(
             parse_file_url("keeper-hq-file://file/tgdrive/01JENTRY"),
             expected
@@ -1044,7 +1119,7 @@ mod url_tests {
 
     #[test]
     fn ignores_query_and_fragment() {
-        let expected = Some(("tgdrive".to_owned(), "01JENTRY".to_owned()));
+        let expected = named("01JENTRY");
         assert_eq!(
             parse_file_url("keeper-hq-file://file/tgdrive/01JENTRY?v=1#top"),
             expected
@@ -1063,11 +1138,11 @@ mod url_tests {
     fn decodes_percent_encoded_segments() {
         assert_eq!(
             parse_file_url("keeper-hq-file://file/tg%64rive/01JENTRY"),
-            Some(("tgdrive".to_owned(), "01JENTRY".to_owned()))
+            named("01JENTRY")
         );
         assert_eq!(
             parse_file_url("keeper-hq-file://file/tgdrive/01J%2DENTRY%5F1"),
-            Some(("tgdrive".to_owned(), "01J-ENTRY_1".to_owned()))
+            named("01J-ENTRY_1")
         );
     }
 

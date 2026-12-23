@@ -47,6 +47,8 @@ keeper-app-api = { path = "../keeper-app-api", optional = true, features = ["cat
 keeper-graph-api = { path = "../keeper-graph-api", optional = true }
 # A put's inline bytes (`content`, story 123.7): base64 in its input.
 base64 = { workspace = true, optional = true }
+# Which lines differ between two versions of a text (graph-modules E09).
+similar = { workspace = true, optional = true }
 
 [features]
 # The files module of keeper's runtime: the `files.*` operations bound to the
@@ -57,6 +59,7 @@ module = [
     "dep:keeper-runtime-api",
     "dep:keeper-app-api",
     "dep:base64",
+    "dep:similar",
     "dep:keeper-graph-api",
 ]
 

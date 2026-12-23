@@ -80,8 +80,19 @@ export const READ_ONLY_FILE_SCHEME = "keeper-hq-file";
  * The `keeper-hq-file://` URL for one entry of a read-only root:
  * `file/<domain>/<entryId>`, each segment encoded as {@link fileAssetUrl}
  * encodes one. Names an entry Rust listed, never a path; the handler
- * (`keeper_files::readonly::parse_file_url`) refuses anything else.
+ * (`keeper_files::readonly::parse_file_url`) refuses anything else. An older version of the file
+ * is named by the content id `files.versions` gave it.
  */
-export function readOnlyFileUrl(domain: string, entryId: string, form?: UrlForm): string {
-  return mediaSrc(READ_ONLY_FILE_SCHEME, `file/${segment(domain)}/${segment(entryId)}`, form);
+export function readOnlyFileUrl(
+  domain: string,
+  entryId: string,
+  form?: UrlForm,
+  contentId?: string,
+): string {
+  const version = contentId === undefined ? "" : `/${segment(contentId.replace(/^sha256:/, ""))}`;
+  return mediaSrc(
+    READ_ONLY_FILE_SCHEME,
+    `file/${segment(domain)}/${segment(entryId)}${version}`,
+    form,
+  );
 }

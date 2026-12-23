@@ -23,6 +23,7 @@ import {
   Download,
   FileText,
   FolderOpen,
+  History,
   Loader2,
   Pencil,
   RefreshCw,
@@ -43,6 +44,7 @@ import {
 import { safeHref } from "@/components/viewers/html-view";
 import { RawRenderedView } from "@/components/viewers/raw-rendered-view";
 import { isOversizeForEditing, TextEditorSurface } from "@/components/viewers/text-viewer";
+import { WithVersions } from "@/components/viewers/with-versions";
 import { useSettingsPublication } from "@/hooks/use-settings-publication";
 import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
@@ -59,6 +61,7 @@ import {
   type ReadOnlyGetVm,
 } from "@/lib/ipc/client";
 import { readOnlyFileUrl } from "@/lib/viewers/file-asset-url";
+import { readsBody } from "@/lib/viewers/from-cache";
 import { loadPdfCanvasViewer, type PdfCanvasViewerComponent } from "@/lib/viewers/pdf-canvas";
 import { extensionOf, resolveViewer } from "@/lib/viewers/registry";
 import type { ViewerComponent, ViewerEntry, ViewerFile } from "@/lib/viewers/types";
@@ -70,7 +73,7 @@ import {
   type RiverMenuState,
   wantsNativeContextMenu,
 } from "./context-menu";
-import { actionErrorSentence, saveFileText } from "./drive-actions";
+import { actionErrorSentence, describeAnew, saveFileText } from "./drive-actions";
 import {
   JourneyActionDialog,
   type JourneyActionOutcome,
@@ -85,6 +88,11 @@ export const NO_FILE_SENTENCE = "This entry has no file to show.";
 export const UNREADABLE_SENTENCE = "keeper could not bring this file to this device.";
 /** What the viewer says of a format it cannot draw here. */
 export const NOT_HERE_SENTENCE = "keeper cannot show this kind of file here.";
+/** Why no older version may be put back while the file has unsaved text. */
+export const RESTORE_AFTER_SAVE = "Save your changes first, or reload the file to discard them.";
+/** A version came back while the person went on writing: their text stays, and is not saved. */
+export const RESTORED_UNDER_EDIT =
+  "An older version was restored while you were writing. Here is your text, not the file's: save it to make it the newest version, or reload the file.";
 
 /** The extension a locator's format or MIME type reads as, when the name has none. */
 const FORMAT_EXTENSIONS: Record<string, string> = {
@@ -205,20 +213,6 @@ export function leafFileName(
   return `${title}.txt`;
 }
 
-/** The viewers that draw a read-only root's file from the cache: text, media, and a PDF. */
-const FROM_CACHE: ReadonlySet<string> = new Set(["text", "image", "video", "audio"]);
-
-/**
- * Whether the viewer for `entry` can draw a file of a read-only root at all: text (read whole),
- * an image, a video or a sound, or a PDF. Any other — an unknown format, a document keeper draws
- * only from a synced folder, a transcript — shows a sentence from the name alone, so nothing is
- * brought to this device for it.
- */
-export function readsBody(entry: ViewerEntry): boolean {
-  if (entry.viewer === "document") return entry.format === "pdf";
-  return FROM_CACHE.has(entry.viewer);
-}
-
 /** Format a byte size compactly for display in the viewer header. */
 function formatBytes(bytes: bigint | number | null | undefined): string | null {
   if (bytes == null) return null;
@@ -251,6 +245,12 @@ export function leafViewerFile(
     assetUrl: readOnlyFileUrl(domain, entryId),
   };
 }
+
+/** The file read again: a picture of the same address would come from the webview's memory. */
+const anew = (file: ViewerFile, attempt: number): ViewerFile => ({
+  ...file,
+  assetUrl: `${file.assetUrl}?v=${attempt}`,
+});
 
 /** The reasons `files_readonly_text` refuses a body that is here: the unknown viewer says so. */
 const NOT_SHOWN = new Set(["too_large", "not_text"]);
@@ -639,6 +639,8 @@ export function LeafViewer({
   const [external, setExternal] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [menu, setMenu] = useState<RiverMenuState | null>(null);
+  const [versionsOpen, setVersionsOpen] = useState(false);
+  const [saves, setSaves] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
   const discardBarRef = useRef<HTMLDivElement>(null);
   const savingRef = useRef(false);
@@ -648,10 +650,25 @@ export function LeafViewer({
   nodeRef.current = node;
   /** The node a file recreated by a save stands for now, in place of `node`. */
   const recreatedRef = useRef<{ of: string; id: string } | null>(null);
+  /** The file that was shown last: what the list of versions is of while it is read again. */
+  const openedRef = useRef<Extract<Shown, { entryId: string }> | null>(null);
+  /** The text an older version was put back over: its node hears of the new one once that is read. */
+  const restoredOverRef = useRef<string | null>(null);
+
+  const nodeId = useCallback(
+    () =>
+      recreatedRef.current?.of === nodeRef.current.id
+        ? recreatedRef.current.id
+        : nodeRef.current.id,
+    [],
+  );
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset display name override when opening a different node.
   useEffect(() => {
     setDisplayNameOverride(null);
+    setVersionsOpen(false);
+    openedRef.current = null;
+    restoredOverRef.current = null;
   }, [node.id]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: keyed on scalar identity + `attempt` so parent re-renders never wipe an active draft.
@@ -667,10 +684,20 @@ export function LeafViewer({
     }).then(
       (next) => {
         if (!live) return;
-        setShown(next);
+        setShown(
+          attempt === 0 || !("file" in next) ? next : { ...next, file: anew(next.file, attempt) },
+        );
+        const before = restoredOverRef.current;
+        restoredOverRef.current = null;
         if (next.kind === "text") {
           setDraft(next.text);
           setSavedText(next.text);
+          if (before !== null) {
+            const at = { server: domain.server, domain: domain.domain };
+            describeAnew(client, at, { nodeId: nodeId(), before }, next.text).then((notice) => {
+              if (live && notice !== null) setSaveError(notice);
+            }, logLeafFailure);
+          }
         } else {
           setDraft("");
           setSavedText("");
@@ -685,7 +712,7 @@ export function LeafViewer({
     return () => {
       live = false;
     };
-  }, [client, domain.server, domain.domain, node.id, attempt]);
+  }, [client, domain.server, domain.domain, node.id, attempt, nodeId]);
 
   useEffect(() => {
     if (!standalone) containerRef.current?.focus();
@@ -756,10 +783,7 @@ export function LeafViewer({
       setSaveMessage(null);
       try {
         const res = await saveFileText(client, domain, shown.entryId, nextText, {
-          nodeId:
-            recreatedRef.current?.of === nodeRef.current.id
-              ? recreatedRef.current.id
-              : nodeRef.current.id,
+          nodeId: nodeId(),
           before: savedText,
         });
         if (loadGenRef.current !== gen) return false;
@@ -772,6 +796,7 @@ export function LeafViewer({
           setSaveError(res.sentence);
           return false;
         }
+        setSaves((n) => n + 1);
         // Advance `savedText` without overwriting `draft`, preserving any characters typed in flight.
         setSavedText(nextText);
         setSaveMessage(res.sentence);
@@ -790,7 +815,7 @@ export function LeafViewer({
         setSaving(false);
       }
     },
-    [client, domain, shown, savable, savedText, edited, saved],
+    [client, domain, shown, savable, savedText, edited, saved, nodeId],
   );
 
   const runNav = useCallback(
@@ -861,8 +886,12 @@ export function LeafViewer({
     guardNav({ kind: "close" });
   };
 
-  const canManageFile =
-    shown.kind !== "loading" && shown.kind !== "no-file" && shown.kind !== "failed";
+  const openedFile = "entryId" in shown ? shown : null;
+  if (openedFile !== null) openedRef.current = openedFile;
+  // The list stays while the file is read again, as after a restore.
+  const versionsOf = versionsOpen ? (openedFile ?? openedRef.current) : null;
+  const canManageFile = openedFile !== null;
+  const toggleVersions = () => setVersionsOpen((open) => !open);
 
   const onViewerContextMenu = (event: MouseEvent<HTMLElement>) => {
     if (wantsNativeContextMenu(event.target)) return;
@@ -887,6 +916,15 @@ export function LeafViewer({
       label: "Reload file",
       icon: <RefreshCw className="size-3.5" />,
       onSelect: () => guardNav({ kind: "reload" }),
+    });
+    entries.push({
+      kind: "item",
+      id: "versions",
+      label: "Versions",
+      icon: <History className="size-3.5" />,
+      checked: versionsOpen,
+      disabled: !canManageFile,
+      onSelect: toggleVersions,
     });
     if (parent !== null) {
       entries.push({
@@ -963,6 +1001,16 @@ export function LeafViewer({
               {saving ? "Saving…" : "Save"}
             </button>
           )}
+          <button
+            type="button"
+            className="journey-viewer-button"
+            aria-expanded={versionsOpen}
+            disabled={!canManageFile}
+            onClick={toggleVersions}
+          >
+            <History className="size-3.5" aria-hidden />
+            Versions
+          </button>
           <button
             type="button"
             className="journey-viewer-button"
@@ -1088,26 +1136,55 @@ export function LeafViewer({
         />
       )}
       <div
-        className="journey-viewer-body"
-        data-testid="journey-viewer-body"
+        className="flex min-h-0 flex-1 flex-col"
         inert={modalLocked}
         onClickCapture={onLinkClick}
         onAuxClickCapture={onLinkClick}
       >
-        <Body
-          shown={shown}
-          title={name}
-          draft={draft}
-          onChange={(next) => {
-            setDraft(next);
-            setSaveMessage(null);
-            setSaveError(null);
-          }}
-          onSave={async (next) => {
-            await save(next);
-          }}
-          onRetry={() => setAttempt((n) => n + 1)}
-        />
+        <WithVersions
+          versions={
+            versionsOf !== null
+              ? {
+                  file: {
+                    domain: domain.domain,
+                    server: domain.server,
+                    at: { entry: versionsOf.entryId },
+                    name: versionsOf.file.name,
+                    kind: versionsOf.file.kind,
+                  },
+                  canRestore: true,
+                  restoreOff: dirty || saving ? RESTORE_AFTER_SAVE : null,
+                  saves,
+                  onAnother: (restored) => {
+                    if (dirtyRef.current) {
+                      if (restored) setSaveError(RESTORED_UNDER_EDIT);
+                      return;
+                    }
+                    if (restored && shown.kind === "text") restoredOverRef.current = savedText;
+                    setAttempt((n) => n + 1);
+                  },
+                  onClose: () => setVersionsOpen(false),
+                }
+              : null
+          }
+        >
+          <div className="journey-viewer-body" data-testid="journey-viewer-body">
+            <Body
+              shown={shown}
+              title={name}
+              draft={draft}
+              onChange={(next) => {
+                setDraft(next);
+                setSaveMessage(null);
+                setSaveError(null);
+              }}
+              onSave={async (next) => {
+                await save(next);
+              }}
+              onRetry={() => setAttempt((n) => n + 1)}
+            />
+          </div>
+        </WithVersions>
       </div>
       {!standalone && (
         <footer className="journey-viewer-foot" inert={modalLocked}>
