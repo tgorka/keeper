@@ -7,7 +7,9 @@
 //! file's text ([`Texts`]) and what embeds a passage ([`Embedder`]) are
 //! handed in by the composition. It ranks for `graph.search` through
 //! [`keeper_graph_api::SearchIndex`]. Nothing here opens a network
-//! connection or asks for a download.
+//! connection. A composition may fetch what [`Texts`] lacks, by its own means
+//! and of the files it chooses, and tells of it as of any file that came
+//! ([`News`]).
 //!
 //! ```text
 //! let indexes = Arc::new(Indexes::open(domains)); // reads the files, on a blocking thread
@@ -77,12 +79,25 @@ pub struct Entry {
     pub name: String,
 }
 
+impl Entry {
+    /// Whether it is a note or a plain text, as its name says or, where that
+    /// does not, its type: Markdown, Org, reStructuredText or plain text. The
+    /// index wants more than these, but who fills it may fetch these alone.
+    #[must_use]
+    pub fn is_note(&self) -> bool {
+        let kind = kind::Kind::of(&self.name, self.media_type.as_deref(), self.size);
+        kind.is_some_and(kind::Kind::is_note)
+    }
+}
+
 /// Where a file's text comes from, on this device alone.
 ///
 /// Asked on a background thread, one file at a time, for files whose name or
-/// type says they are text and that are at most 2 MiB. It may read a disk; it
-/// never downloads. A text that takes the index over ten seconds to cut and
-/// write is put aside, so the others have their turn, and tried twice more.
+/// type says they are text and that are at most 2 MiB. It may read a disk, and
+/// never waits for a network: a file that is being fetched is
+/// [`Read::NotHere`] until it came. A text that takes the index over ten
+/// seconds to cut and write is put aside, so the others have their turn, and
+/// tried twice more.
 pub trait Texts: Send + Sync {
     fn read(&self, entry: &Entry) -> Read;
 

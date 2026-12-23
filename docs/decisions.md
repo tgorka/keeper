@@ -2573,13 +2573,21 @@ this queries - it should be easy to use …)".
   the confined worker's callers: its names are written in hex and it is not in the desktop package,
   so it is no language to type.
 - **The index is keeper's own, on this device** (`keeper-search`): one SQLite file a drive beside its
-  replica, a cache that goes when the drive does. It is made of what the device already holds:
-  nothing is downloaded or sent for it, and the rows decide what may be shown.
+  replica, a cache that goes when the drive does. It is made of what the device already holds and, as
+  amended below, of the notes that are fetched for it; nothing is sent for it, and the rows decide what
+  may be shown.
 - **The language is keeper's own too** (`keeper-cypher`), because the rows are in memory anyway and a
   query must stop at its time and its memory whatever is typed. It never writes: a change goes
   through `graph.edit`, where it can be refused, proposed and undone.
 - **No operation crosses a domain for it** (D-47 holds): a query runs in each drive, and the window
   lays the answers side by side. A name one drive has is no mistake there; the others are named.
+- **Amended 2026-12-22: notes are fetched for it.** It was "nothing is downloaded for it", and a note
+  that was only on the server was found by its name alone. Owner, on the proposal to fetch notes and
+  plain text only: "tak, pobieraj tylko notatki i zwykły tekst, bez kodu na razie". So the process that
+  keeps the index brings Markdown, Org, reStructuredText and plain text that is not on the device and
+  not lent by the context engine, through the grant and the cache of every other fetch, one file at a
+  time. That is a small part of what is only on the server: the rest, source code most of it, stays
+  there. `keeper-cli serve` fetches nothing for its index.
 - **Status / owner:** decided and built 2026-12-22; the owner.
 
 ## D-49 — What keeper does has a place on the River, and a pin is a flag
