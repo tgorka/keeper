@@ -699,6 +699,19 @@ impl Disk {
             .flatten()
     }
 
+    /// Whether no file is at `rel` now, as when the folder was walked. What
+    /// cannot be told is not gone.
+    fn still_gone(&self, rel: &str) -> bool {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        let found = self
+            .open_dir(parent_of(rel))
+            .and_then(|dir| dir.file(OsStr::new(leaf_of(rel))));
+        match found {
+            Ok(file) => file.is_none(),
+            Err(error) => matches!(error.kind(), NotFound | NotADirectory),
+        }
+    }
+
     fn skipped_sample(&self, rel: &str) -> Option<FileSample> {
         self.skipped_file(rel).map(|(_, sample)| sample)
     }
@@ -3765,6 +3778,14 @@ impl Files {
                 };
                 if entry.content_id.as_deref() != Some(vanished.seen.content_id.as_str())
                     || waiting.replaces.contains_key(&entry.id)
+                {
+                    continue;
+                }
+                // The uploads between the walk and this may take long. keeper
+                // may have let go of the file meanwhile, or fetched it again,
+                // and the person may have taken it back out of the trash.
+                if self.local.seen(&entry.id)?.as_ref() != Some(&vanished.seen)
+                    || !scan.disk.still_gone(&vanished.seen.path)
                 {
                     continue;
                 }

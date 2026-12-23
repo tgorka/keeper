@@ -1623,8 +1623,13 @@ impl Files {
         // Unlinked, never truncated: a reader of the old inode keeps its bytes.
         // A release is keeper's own absence, never the person's delete: the
         // `seen` row goes with the file (119.2), so write-back sends nothing.
+        // It goes first: a pass on another thread, or the next start after a
+        // crash, may look between the two, and a file that is here without its
+        // record is only compared again.
+        self.local
+            .forget_seen(&row.entry_id)
+            .map_err(|_| LocalRefusal::Modified { path: owned() })?;
         std::fs::remove_file(&dest).map_err(|_| LocalRefusal::Modified { path: owned() })?;
-        let _ = self.local.forget_seen(&row.entry_id);
         let _ = self.local.delete_row(&row.entry_id);
         // The folders it leaves stay what keeper made (119.3).
         if let Some(parent) = dest.parent() {

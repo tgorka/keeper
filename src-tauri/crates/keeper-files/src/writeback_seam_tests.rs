@@ -1574,6 +1574,90 @@ fn a_file_moved_elsewhere_before_its_delete_is_sent_stays() {
     assert!(world.live(&a));
 }
 
+/// Between the walk and the deletes the uploads run, and they may take long: a
+/// file that is back by then, by whoever's hand, or that keeper itself let go of,
+/// is not deleted from the drive.
+#[test]
+fn a_file_that_is_back_or_was_released_before_the_deletes_stays() {
+    type Meanwhile = fn(&Files, &str, &Path, &Path);
+    let meanwhile: [(&str, Meanwhile, bool); 3] = [
+        (
+            "taken back out of the trash",
+            |_, _, trash, path| fs::rename(trash, path).expect("restored"),
+            true,
+        ),
+        (
+            "fetched again",
+            |files, _, _, _| {
+                files.materialize(&at("a.txt"), &mut |_| {}).expect("again");
+            },
+            true,
+        ),
+        (
+            "let go of by keeper",
+            |files, id, _, _| {
+                files.local_store().forget_seen(id).expect("record");
+                files.local_store().delete_row(id).expect("row");
+            },
+            false,
+        ),
+    ];
+    for (what, act, here) in meanwhile {
+        let world = World::new();
+        let folder = TempDir::new().expect("folder");
+        let trash = TempDir::new().expect("trash");
+        let mut dev = device(&world, folder.path());
+        let (a, _) = two_files(&world, &dev);
+        let (path, aside) = (folder.path().join("a.txt"), trash.path().join("a.txt"));
+        fs::rename(&path, &aside).expect("gone");
+        let (id, to) = (a.clone(), path.clone());
+        dev.files.seam.before_send = Some(once(move |files: &Files| act(files, &id, &aside, &to)));
+        for _ in 0..3 {
+            let _ = dev.files.write_back(&mut wb()).expect("pass");
+            dev._replica.pull();
+        }
+        assert!(world.live(&a), "{what}: deleted from the drive");
+        assert_eq!(path.is_file(), here, "{what}");
+    }
+}
+
+/// A release that could not remove its file has forgotten its record, and
+/// nothing comes of it but that the file is compared again.
+#[cfg(unix)]
+#[test]
+fn a_release_that_stops_halfway_loses_nothing() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dir = world.server.mkdir("owner", &world.root, "dir");
+    let cid = world.store.seed(b"one");
+    let id = world.server.create_file("owner", &dir, "one.txt", &cid, 3);
+    let dev = device(&world, folder.path());
+    dev.files
+        .materialize(&at("dir/one.txt"), &mut |_| {})
+        .expect("here");
+    let _ = dev.files.write_back(&mut wb()).expect("pass");
+    let place = folder.path().join("dir");
+    let mode = |bits: u32| {
+        fs::set_permissions(&place, fs::Permissions::from_mode(bits)).expect("mode");
+    };
+    mode(0o555);
+    let released = dev.files.dehydrate(&at("dir/one.txt"));
+    mode(0o755);
+    if released.is_ok() {
+        // Whoever may write anywhere is stopped by no mode.
+        return;
+    }
+    assert!(dev.files.local_store().seen(&id).expect("seen").is_none());
+    let events = world.server.events().len();
+    for _ in 0..2 {
+        let _ = dev.files.write_back(&mut wb()).expect("pass");
+    }
+    assert_eq!(sent_since(&world, events), Vec::new());
+    assert!(place.join("one.txt").is_file() && world.live(&id));
+    assert!(dev.files.local_store().seen(&id).expect("seen").is_some());
+}
+
 /// A drive with something of everything a pass decides about, one pass after it
 /// was recorded: a file and a folder the person made, one of each they deleted
 /// and renamed, and files deleted and moved elsewhere.
