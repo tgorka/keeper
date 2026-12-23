@@ -13,6 +13,8 @@ const THEMES = "t3code:themes:v1";
 const PICKED = "t3code:theme";
 const MODE = "t3code:theme-appearance-mode";
 const HALVES = "t3code:theme-halves:v1";
+/** Whether T3 Code's thread list is unfolded, as its sidebar keeps it: absent is unfolded. */
+const LIST = "chat_thread_sidebar_open";
 
 // Node 25 and later declare a `localStorage` of their own, which is
 // `undefined` without `--localstorage-file` and hides jsdom's: the page's
@@ -38,6 +40,58 @@ function run(origin: string, stored: unknown = theme) {
 
 const themes = () => JSON.parse(localStorage.getItem(THEMES) ?? "null");
 const flush = () => new Promise((done) => setTimeout(done, 0));
+
+describe("the thread list of the companion window", () => {
+  beforeEach(() => localStorage.clear());
+  afterEach(() => {
+    Storage.prototype.setItem = setItem;
+    localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  it("starts folded, once: what the person does with it stays", () => {
+    run(location.origin);
+    expect(localStorage.getItem(LIST)).toBe("false");
+    // Unfolded, and then opened again and again, by whichever keeper.
+    localStorage.setItem(LIST, "true");
+    run(location.origin);
+    expect(localStorage.getItem(LIST)).toBe("true");
+    // Were T3 Code to keep nothing for a list that is unfolded, it is the person's word all the same.
+    localStorage.removeItem(LIST);
+    run(location.origin);
+    expect(localStorage.getItem(LIST)).toBeNull();
+  });
+
+  it("is left as the person has it already, and as keeper cannot read it", () => {
+    for (const kept of ["true", "false", '{"open":true}', "", "{not json"]) {
+      Storage.prototype.setItem = setItem;
+      localStorage.clear();
+      localStorage.setItem(LIST, kept);
+      run(location.origin);
+      expect(localStorage.getItem(LIST), kept).toBe(kept);
+    }
+  });
+
+  it("is folded also where the themes cannot be read, and on no other page", () => {
+    localStorage.setItem(THEMES, "{not json");
+    run(location.origin);
+    expect(localStorage.getItem(LIST)).toBe("false");
+    localStorage.clear();
+    run("http://127.0.0.1:1");
+    expect(localStorage.length).toBe(0);
+  });
+
+  it("is T3 Code's own where storage refuses the write, and nothing is thrown", () => {
+    // The record is written and the value is not: keeper does not try for ever.
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, ...given) {
+      if (given[0] === LIST) throw new Error("quota");
+      setItem.apply(this, given);
+    });
+    expect(() => run(location.origin)).not.toThrow();
+    expect(localStorage.getItem(LIST)).toBeNull();
+    expect(localStorage.getItem(PICKED)).toBe("keeper");
+  });
+});
 
 describe("the companion window's look", () => {
   beforeEach(() => localStorage.clear());

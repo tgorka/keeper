@@ -3,6 +3,8 @@
 //! (`src/companion-theme/keeper-theme.json`, generated from `src/index.css`'s
 //! tokens by its test) and the window's origin in its two placeholders.
 //!
+//! The same script folds the client's list of threads the first time.
+//!
 //! The script acts on that origin alone and writes only the page's own
 //! storage: nothing reaches the companion server's home, and no other client
 //! of it changes.

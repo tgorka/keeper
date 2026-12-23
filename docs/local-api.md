@@ -419,8 +419,10 @@ arguments or its environment, and no `KEEPER_` variable reaches it.
 - **Its look** is keeper's: a document-start script stores a `keeper` theme, made from `src/index.css`'s tokens in
   light and dark (`src/companion-theme/`), among the person's own themes in that window's storage and picks it,
   following the system's appearance. It replaces only what it wrote: a `keeper` theme the person edited there stays, and
-  so does a list it cannot read. keeper writes nothing into T3 Code's home and changes no theme of any other T3 Code
-  client.
+  so does a list it cannot read. The same script folds T3 Code's list of threads once, where that window's storage says
+  nothing of it yet: the window's 1200 pixels then hold the chat and its docked details, which T3 Code draws unfolded
+  and folds for each conversation by itself. keeper writes nothing into T3 Code's home and changes nothing of any other
+  T3 Code client.
 
 ## A draft of a message, `messages.draft`
 

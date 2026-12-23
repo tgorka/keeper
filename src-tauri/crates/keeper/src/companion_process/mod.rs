@@ -61,7 +61,9 @@ pub(crate) const TITLE: &str = "Companion";
 #[cfg(target_os = "linux")]
 pub(crate) const APP_ID: &str = "dev.tgorka.keeper.companion";
 
-/// A new window's size, and the least it may be resized to.
+/// A new window's size, and the least it may be resized to. With its list of threads
+/// folded T3 Code docks a conversation's details from 1012 pixels on, and gives the
+/// chat its whole width beside them from 1140.
 const SIZE: (u32, u32) = (1200, 800);
 const MIN_SIZE: (u32, u32) = (640, 480);
 /// The most a remembered size may say.
