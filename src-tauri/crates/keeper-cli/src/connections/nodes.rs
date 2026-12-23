@@ -16,9 +16,10 @@
 //!   above it that is on the map. This makes no other node.
 //!
 //! What the graph refuses never keeps a run open: its files are in the drive,
-//! so the refusal is told in the run's result instead.
+//! so the refusal is told in the run's result instead. Only a server that does
+//! not answer is an error, for the same call to get past.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use keeper_files::Files;
@@ -35,7 +36,7 @@ use keeper_settings_api::connections::Document;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::{files_failure, folder_at, later, offline, replica_failure, Domain};
+use super::{files_failure, folder_at, offline, replica_failure, Domain};
 
 /// Where a folder's address stands.
 const ADDRESS: &str = "okf:resource";
@@ -49,6 +50,8 @@ const ORDER_KEY: &str = "order_key";
 const OPEN_RUN: &str = "hq.tool.open_run";
 /// The most operations one change holds; an event has room for 128.
 const BATCH: usize = 120;
+/// The graph's word for a change outside the caller's grant.
+const FORBIDDEN: &str = "forbidden";
 /// How often the lines are read against the graph again when it moved.
 const TRIES: usize = 4;
 /// The waits before a change's outcome is asked for again.
@@ -96,6 +99,10 @@ pub(super) struct Brought {
 }
 
 impl Brought {
+    fn leave_out(&mut self, line: &Line, why: &str) {
+        self.left_out.push((line.path.clone(), why.to_owned()));
+    }
+
     pub(super) fn none(lines: &[Line], why: &str) -> Self {
         Self {
             left_out: lines
@@ -263,6 +270,15 @@ enum Planned {
     LeftOut(&'static str),
 }
 
+/// What is known of the graph while the lines are read against it.
+#[derive(Default)]
+struct Seen {
+    /// The folders a line was read for: one folder has one node.
+    folders: BTreeSet<String>,
+    /// The order keys of what each collection holds, new nodes included.
+    keys: BTreeMap<String, Vec<String>>,
+}
+
 /// Bring `lines` to the graph. An error is one a later call may get past.
 pub(super) fn bring(
     domain: &Domain,
@@ -281,14 +297,10 @@ pub(super) fn bring(
     for _ in 0..TRIES {
         let rows = domain.source.replica.state().rows;
         let mut brought = Brought::default();
-        let mut keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut batches: Vec<(Vec<ChangeOp>, Vec<&Line>)> = Vec::new();
+        let mut seen = Seen::default();
+        // The lines of each change, with the operations each one takes.
+        let mut batches: Vec<Vec<(&Line, Vec<ChangeOp>)>> = Vec::new();
         for line in lines {
-            if !line.is_sound() {
-                let why = "its title or its address cannot stand there".to_owned();
-                brought.left_out.push((line.path.clone(), why));
-                continue;
-            }
             // The history is large, and only a change of words asks for it.
             let mut ours = |id: &str, field: &str| -> Result<bool, Value> {
                 if !history {
@@ -297,35 +309,37 @@ pub(super) fn bring(
                 }
                 Ok(history && graph.is_ours(id, field)?)
             };
-            match plan(&graph, files, drive, document, line, &mut keys, &mut ours)? {
+            match plan(&graph, files, drive, document, line, &mut seen, &mut ours)? {
                 Planned::Nothing => {}
-                Planned::LeftOut(why) => {
-                    brought.left_out.push((line.path.clone(), why.to_owned()));
-                }
+                Planned::LeftOut(why) => brought.leave_out(line, why),
                 Planned::Ops(ops) => match batches.last_mut() {
-                    Some((batch, of)) if batch.len() + ops.len() <= BATCH => {
-                        batch.extend(ops);
-                        of.push(line);
-                    }
-                    _ => batches.push((ops, vec![line])),
+                    Some(batch) if held(batch) + ops.len() <= BATCH => batch.push((line, ops)),
+                    _ => batches.push(vec![(line, ops)]),
                 },
             }
         }
         let mut moved = false;
-        for (ops, of) in batches {
+        while let Some(batch) = batches.pop() {
             let context = match &context {
                 Some(context) => context.clone(),
                 None => context.insert(open_run(domain)?).clone(),
             };
+            let ops = batch.iter().flat_map(|(_, ops)| ops.clone()).collect();
             match send(domain, ops, context)? {
                 Sent::Accepted => {}
                 Sent::Moved => {
                     moved = true;
                     break;
                 }
+                // One line the graph does not take keeps no other out. A grant
+                // that does not reach there says the same of each.
+                Sent::Refused(code) if batch.len() > 1 && code != FORBIDDEN => {
+                    batches.extend(batch.into_iter().map(|line| vec![line]));
+                }
                 Sent::Refused(code) => {
-                    let paths = of.iter().map(|line| (line.path.clone(), code.clone()));
-                    brought.left_out.extend(paths);
+                    for (line, _) in batch {
+                        brought.leave_out(line, &code);
+                    }
                 }
             }
         }
@@ -334,10 +348,12 @@ pub(super) fn bring(
         }
         catch_up(domain, rows);
     }
-    Err(later(
-        "conflict",
-        "the graph keeps changing; the next call goes on from here",
-    ))
+    // The next run finds it at rest.
+    Ok(Brought::none(lines, "the graph kept changing"))
+}
+
+fn held(batch: &[(&Line, Vec<ChangeOp>)]) -> usize {
+    batch.iter().map(|(_, ops)| ops.len()).sum()
 }
 
 /// What `line` asks of the graph as this device holds it.
@@ -347,10 +363,15 @@ fn plan(
     drive: &str,
     document: &Document,
     line: &Line,
-    keys: &mut BTreeMap<String, Vec<String>>,
+    seen: &mut Seen,
     ours: &mut dyn FnMut(&str, &str) -> Result<bool, Value>,
 ) -> Result<Planned, Value> {
     const NO_FOLDER: &str = "the drive has no such folder";
+    if !line.is_sound() {
+        return Ok(Planned::LeftOut(
+            "its title or its address cannot stand there",
+        ));
+    }
     if !is_below(&line.path) {
         return Ok(Planned::LeftOut(NO_FOLDER));
     }
@@ -362,6 +383,9 @@ fn plan(
     else {
         return Ok(Planned::LeftOut(NO_FOLDER));
     };
+    if !seen.folders.insert(entry.id.clone()) {
+        return Ok(Planned::LeftOut("another line names the same folder"));
+    }
     if let Some(node) = graph.node_of(&entry.id)? {
         // Somebody took it off the map, or made something else of it.
         if !node.active || node.kind != COLLECTION {
@@ -403,10 +427,11 @@ fn plan(
     if !document.trusted {
         properties.insert(INTEGRITY.to_owned(), json!(UNTRUSTED));
     }
-    if !keys.contains_key(&holder.id) {
-        keys.insert(holder.id.clone(), graph.order_keys(&holder.id)?);
+    if !seen.keys.contains_key(&holder.id) {
+        let held = graph.order_keys(&holder.id)?;
+        seen.keys.insert(holder.id.clone(), held);
     }
-    let siblings = keys.entry(holder.id.clone()).or_default();
+    let siblings = seen.keys.entry(holder.id.clone()).or_default();
     let held: Vec<&str> = siblings.iter().map(String::as_str).collect();
     let mut order = Map::new();
     if let Some(key) = later_key(&entry.name, &held) {

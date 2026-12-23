@@ -79,6 +79,8 @@ struct Graph {
     /// Every `graph.apply`, as it came.
     changes: Vec<Value>,
     refuses: Option<&'static str>,
+    /// A change that makes a node of this title is refused `invalid_change`.
+    refuses_titled: Option<&'static str>,
 }
 
 impl Hq {
@@ -389,15 +391,20 @@ impl Graph {
             payload: params["payload"].clone(),
         };
         let scope = keeper_files::client_scope(TOOL, CLIENT);
+        let ops = params["payload"]["ops"].as_array().unwrap().clone();
+        let titled = |op: &Value| op.get("title").and_then(Value::as_str) == self.refuses_titled;
+        let refused = self.refuses.or_else(|| {
+            let named = self.refuses_titled.is_some() && ops.iter().any(titled);
+            named.then_some("invalid_change")
+        });
         let mut receipt = json!({
             "id": format!("graph.apply/{}/{scope}", request.request_id), "client_scope": scope,
             "graph": DOMAIN, "descriptor": "graph.apply", "request_id": request.request_id,
             "request_digest": request::digest("graph.apply", &request).unwrap(),
-            "outcome": "rejected", "reason": self.refuses, "event_id": null, "graph_seq": null,
+            "outcome": "rejected", "reason": refused, "event_id": null, "graph_seq": null,
             "detail": {}, "recorded_at_ms": 1, "author_actor": TOOL, "author_client": CLIENT,
         });
-        if self.refuses.is_none() {
-            let ops = params["payload"]["ops"].as_array().unwrap().clone();
+        if refused.is_none() {
             let event = self.write(standin, &ops, TOOL);
             receipt["outcome"] = json!("accepted");
             receipt["event_id"] = json!(event);
@@ -582,9 +589,13 @@ fn a_run_is_started_when_its_hour_has_passed() {
 fn another_machine_takes_no_run() {
     let hq = Hq::new();
     hq.configure("github", &document());
+    // It never ran, so it is due at once: for its own runner.
+    let nothing = json!({"ok": true, "run": null, "next_due_ms": null});
+    let other = ["claim", "--json", "--runner", "other"];
+    assert_eq!(hq.done("connections", &other), nothing);
+    assert_eq!(hq.jobs.hub().rows("jobs").len(), 0);
     hq.submitted("01J00000000000000000000001", "asked", "runner-1");
-    let other = hq.done("connections", &["claim", "--json", "--runner", "other"]);
-    assert_eq!(other, json!({"ok": true, "run": null, "next_due_ms": null}));
+    assert_eq!(hq.done("connections", &other), nothing);
 
     // Nor one that was asked of it before the document named another.
     hq.configure("github", &github(|d| d.replace("runner-1", "runner-2")));
@@ -1053,6 +1064,40 @@ fn a_node_with_no_place_is_told_in_the_result() {
     let reason = job.result.unwrap()["skipped"][0]["reason"].clone();
     let closed = "not on the map: the graph is not open to this runner";
     assert_eq!((code, reason), (0, json!(closed)));
+    // Once it may, the same state asks for it again.
+    hq.standin.allow_units(DOMAIN);
+    let (_, _, job) = hq.end_with_nodes(&json!([line("app", good)]));
+    assert_eq!(job.result.unwrap()["outcome"], "ok");
+    assert_eq!(hq.asked("graph.apply"), 1);
+}
+
+/// One line the graph does not take keeps no other out, and a folder named
+/// twice gets one node.
+#[test]
+fn one_refused_node_keeps_no_other_out() {
+    let hq = Hq::new();
+    hq.with_map();
+    for name in ["bad", "site"] {
+        hq.files.mkdir("owner", &hq.code, name);
+    }
+    hq.publish();
+    let line = |path: &str| {
+        let url = format!("https://github.example/ada/{path}");
+        json!({"path": path, "title": path, "description": null, "url": url})
+    };
+    hq.graph.lock().unwrap().refuses_titled = Some("bad");
+    let nodes = json!([line("app"), line("bad"), line("site"), line("app")]);
+    let (code, _, job) = hq.end_with_nodes(&nodes);
+    let skipped = job.result.unwrap()["skipped"].clone();
+    let told = json!([{
+        "path": "app",
+        "reason": "not on the map: another line names the same folder, and 1 more",
+    }]);
+    assert_eq!((code, skipped), (0, told));
+    let graph = hq.graph.lock().unwrap();
+    let titles: Vec<&Value> = graph.nodes.values().map(|node| &node["title"]).collect();
+    assert_eq!(titles.len(), 3, "{titles:?}");
+    assert!(!titles.contains(&&json!("bad")));
 }
 
 /// What is wrong with a call is said in one JSON line, exit 2, before the

@@ -222,6 +222,13 @@ fn a_job_id_is_submitted_once() {
     let again = w.jobs.submit_as(JOB, request, NOW).expect("sent");
     assert_eq!(again.outcome, Outcome::Refused);
     assert_eq!(again.code.as_deref().map(plain_code), Some("job_exists"));
+
+    // A refusal is not kept once the worker was told.
+    w.replica.sync_now();
+    let kept = || w.jobs.view(NOW).expect("view").pending.len();
+    assert_eq!(kept(), 1);
+    w.jobs.forget_refused().expect("forgotten");
+    assert_eq!(kept(), 0);
 }
 
 /// A capability is declared once, beside what stood there.

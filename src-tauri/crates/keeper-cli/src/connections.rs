@@ -717,6 +717,8 @@ impl Domain {
     /// Send what waits in the queue; nothing new is started before the server
     /// took the end of an earlier run.
     fn flush(&self, now_ms: u64) -> Result<(), Value> {
+        // A server that refuses this runner is asked twice a minute.
+        self.jobs.forget_refused().map_err(|e| jobs_failure(&e))?;
         let sent = self.jobs.flush(now_ms).map_err(|e| jobs_failure(&e))?;
         if sent.iter().any(|sent| sent.outcome == Outcome::Pending) {
             return Err(offline());

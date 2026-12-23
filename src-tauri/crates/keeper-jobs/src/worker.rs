@@ -110,6 +110,23 @@ impl Jobs {
         Ok(commands)
     }
 
+    /// Drop the refused commands from the queue. A person's list shows them for
+    /// a week; a worker was told already, and asks again and again.
+    pub fn forget_refused(&self) -> Result<(), JobsError> {
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut kept = self.kept()?;
+        let before = kept.commands.len();
+        kept.commands
+            .retain(|entry| entry.state != EntryState::Refused);
+        if kept.commands.len() == before {
+            return Ok(());
+        }
+        self.queue.save(&kept)
+    }
+
     /// The capabilities this client declared here, as this device holds them.
     pub fn declared(&self) -> Result<Vec<String>, JobsError> {
         let id = keeper_jobs_api::model::client_scope(&self.source.actor, &self.source.client);

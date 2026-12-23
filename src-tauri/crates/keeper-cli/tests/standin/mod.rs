@@ -229,6 +229,13 @@ impl StandInServer {
             .insert((variable.to_owned(), value.to_owned()));
     }
 
+    /// The server gives every unit of `db` again.
+    pub fn allow_units(&self, db: &str) {
+        let mut guard = self.shared.lock().unwrap();
+        let domain = guard.domains.get_mut(db).expect("known domain");
+        domain.refused.clear();
+    }
+
     /// What `GET /<db>/connections` answers from now on.
     pub fn tell_connections(&self, db: &str, answer: Value) {
         let mut guard = self.shared.lock().unwrap();
