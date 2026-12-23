@@ -13,10 +13,9 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { logFailure } from "@/lib/failure";
 import type { RoomPersonVm } from "@/lib/ipc/gen/RoomPersonVm";
 import { roomPersonRemove } from "@/lib/ipc/messenger/rooms";
-import { plain } from "@/lib/people/people";
+import { logCode, plain } from "@/lib/people/people";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { Address, calledOf } from "./who";
 
@@ -62,7 +61,7 @@ export function RemovePersonDialog({
       gone.current = true;
       onClose(true);
     } catch (raw) {
-      logFailure("roomPeople.remove")(raw);
+      logCode("roomPeople.remove")(raw);
       setError(plain(syncErrorMessage(raw, REMOVE_FAILED)));
     } finally {
       acting.current = false;

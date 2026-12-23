@@ -10,7 +10,7 @@
  */
 import { reportFrontendError } from "@/lib/crash-report";
 import type { IpcError } from "@/lib/ipc/client";
-import { plain } from "@/lib/people/people";
+import { logCode, plain } from "@/lib/people/people";
 
 /** A command as the composer hands it over: the registry name and its argument. */
 export interface ChatCommandInvocation {
@@ -64,7 +64,8 @@ export function chatCommandHost(deps: {
       await act();
       return { tone: "done", message: done };
     } catch (error) {
-      reportFrontendError(`chat-command:${command.name}`, error, null);
+      // Its words may name whoever was invited, and the topic: the log is given the kind alone.
+      logCode(`chat-command:${command.name}`)(error);
       return { tone: "failed", message: roomActRefusal(error, failed) };
     }
   };

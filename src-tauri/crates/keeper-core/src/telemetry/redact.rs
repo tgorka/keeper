@@ -30,7 +30,9 @@
 //! 6. a Matrix user id, room id, room alias or event id with a server →
 //!    `<matrix-id>`
 //! 7. a Matrix room or event id without a server (`$…`, `!…`: room versions
-//!    with hashed ids) → `<matrix-id>`
+//!    with hashed ids) → `<matrix-id>`. An address in the Matrix URI scheme
+//!    (`matrix:u/…`, `matrix:roomid/…`, `matrix:r/…`), as keeper writes a
+//!    person or a room, is one too, with whatever follows it
 //! 8. a home path (`~/`, `/Users/`, `/home/`, `/root/`, the phone
 //!    containers, `C:\Users\` with any number of backslashes, `C:/Users/`;
 //!    `Users` in any ASCII letter case, since macOS and Windows volumes are
@@ -154,6 +156,12 @@ static STRUCTURE: LazyLock<Vec<Class>> = LazyLock::new(|| {
             0,
             Extent::Group,
             "<email>",
+        ),
+        class(
+            r#"(?i)\bmatrix:(?://[^\s/"'<>\\]*/)?(?:u|user|r|room|roomid)/[^\s"'<>\\)]+"#,
+            0,
+            Extent::Group,
+            "<matrix-id>",
         ),
         class(
             r"(?:^|[^A-Za-z0-9._/+\-])([@!#$][A-Za-z0-9._=/+\-]+:(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*)(?::[0-9]{1,5})?)",
@@ -317,6 +325,21 @@ mod tests {
             "event <matrix-id> missing",
         );
         check("(@bob:server.example)", "(<matrix-id>)");
+        // As keeper writes an address: a person, a room, an alias, an event in one.
+        check(
+            "invite matrix:u/alice:example.org failed",
+            "invite <matrix-id> failed",
+        );
+        check(
+            "room matrix:roomid/OGEhHVWSdvArJzumhm:matrix.org?via=one.example gone",
+            "room <matrix-id> gone",
+        );
+        check("(MATRIX:r/keeper:matrix.org/e/abc)", "(<matrix-id>)");
+        check(
+            "to \"matrix:u/j%C3%B3zef:example.org\"",
+            "to \"<matrix-id>\"",
+        );
+        check("the matrix: a table", "the matrix: a table");
         // Room versions with hashed ids carry no server, in any alphabet.
         check(
             "event $abcdefghijklmnopqrstuvwxyzabcdefghijklmnopq missing",
