@@ -913,7 +913,8 @@ mod tests {
         assert_eq!(CONTRIBUTIONS.panel_kinds.len(), 3);
         // Files' header slot is the files module's since 123.7; a node has four.
         assert_eq!(CONTRIBUTIONS.slots.len(), 5);
-        assert_eq!(CONTRIBUTIONS.fills.len(), 3);
+        // A file's export and attach, and what Recordings and Inbox say on a node.
+        assert_eq!(CONTRIBUTIONS.fills.len(), 4);
     }
 
     /// E03-REQ-01, E03-REQ-03: a node's four slots take modules' fills alone,
