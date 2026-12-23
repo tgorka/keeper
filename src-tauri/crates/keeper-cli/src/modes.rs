@@ -29,6 +29,8 @@ use crate::{EXIT_FAILURE, EXIT_PREREQUISITE};
 pub const NOT_RUNNING: &str = "keeper is not running, or its wire is off: start keeper and switch the wire on in Settings, or run `keeper-cli serve` on a state of its own";
 /// A state whose lock a process holds that does not listen (SR-7).
 pub const WIRE_OFF_HERE: &str = "keeper is running here and its wire is off";
+/// A state a listener serves, asked for by a command no listener runs.
+const SERVED_HERE: &str = "keeper serves this state; give this command a state of its own";
 /// How often a dial or the lock is tried again.
 pub const DIAL_EVERY: Duration = Duration::from_millis(250);
 /// For how long.
@@ -160,6 +162,20 @@ pub enum Local {
     Locked(DataLock),
     /// A listener came up while the lock was busy.
     Thin(Box<Client>),
+}
+
+/// [`lock_local`] for a hand-written command that runs in-process alone: a
+/// listener on `state` serves other operations, never this one, so finding
+/// one refuses it.
+pub fn hold(state: &Path, holder: &str) -> Result<DataLock, Refusal> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| Refusal::new("runtime", error.to_string(), EXIT_FAILURE))?;
+    match runtime.block_on(lock_local(state, holder))? {
+        Local::Locked(lock) => Ok(lock),
+        Local::Thin(_) => Err(Refusal::new("wire_off", SERVED_HERE, EXIT_PREREQUISITE)),
+    }
 }
 
 /// Claim `state`, then take its lock without waiting; while another process

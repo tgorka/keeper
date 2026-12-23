@@ -2804,3 +2804,29 @@ What each part is and where it lives: [messages.md](messages.md).
   are read from the graph on this device: no new index and no change of a contract.
 - **Status / owner:** decided 2026-12-22 for the companion initiative; the owner. The contract is built;
   each part says that it is not available until its own story lands.
+
+## D-56 — A drive follows a source through a document, and a runner meets keeper only in commands
+
+A connection keeps a copy of something outside (repositories, chosen files, recordings) in one folder of a
+drive. The program that reads the source, holds its sign-ins and remembers how far it got is not keeper's: a
+runner on one named machine. graph-modules E11 S1 fixes where the two meet: [connections.md](connections.md).
+
+- **The document is the drive's**, `connections/<name>.toml` in its shared configuration, so an owner changes
+  a source, a schedule or a machine without a release. An unknown key is refused rather than passed over: a
+  misspelt `trusted` or `runner` must not look as if it counted. It names where a secret is kept and never
+  holds one. Where two documents of one folder stand all the same, the first by name keeps it.
+- **Commands, not crates.** `keeper-cli connections ls | claim | renew | finish` and `files mirror`, each one
+  JSON line and an exit code, are all a runner has. They run in-process with a token file and are on no
+  catalogue: no listener offers them, so no MCP door and no agent does.
+- **Who wrote a file last decides.** Only a file whose last author is the runner's own identity is replaced or
+  removed; any other is kept and told as a conflict. No list of agreed versions is kept beside the drive, so
+  there is none to lose. The revision goes with every change, so an edit made while the bytes travel is met too.
+- **A run is started once.** Its job's id is made from the run before it: two callers that both find a
+  connection due submit one job. Nothing is started on rows a device kept from before: the server is heard first.
+- **The address of a followed folder is `okf:resource`.** The graph's contract gives a `$locator` to a
+  `Resource` alone, and a folder's node is a `Collection`. The property is held to the same grammar. A node made
+  for a source that is not trusted carries `okf:integrity: untrusted`, as nodes of outside content do.
+- **The map never keeps a run open.** What the graph refuses is written into the run's result as skipped: the
+  files are in the drive by then, and a run that cannot end would start again for ever.
+- **What it amends.** D-46 stands: this is no git sync, and nothing here makes a source the store of a drive.
+- **Status / owner.** Decided and built 2026-12-23 for the graph-modules initiative; the owner.

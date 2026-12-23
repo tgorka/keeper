@@ -37,6 +37,7 @@
 //! refused the change for good · `4` the put waits in the queue.
 
 mod keep;
+mod mirror;
 #[cfg(test)]
 mod tests;
 
@@ -53,6 +54,7 @@ use keeper_files_api::local::{ReleaseMode, Trigger};
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_ports::{
     Link, LinkState, Replica as _, ReplicaError, ReplicaSpec, Source, StoreOrigin, StoreSlot,
+    WindowBase,
 };
 use keeper_replica::transfer::{
     announced_store, discovery_body, HttpGrants, StoreTransfer, TransferConfig,
@@ -69,6 +71,8 @@ use crate::graph::Local;
 use crate::output::Printer;
 use crate::{EXIT_CONFIG, EXIT_DEFERRED, EXIT_FAILURE, EXIT_OK};
 
+pub(crate) use mirror::busy;
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// `--token-env`'s default.
 const TOKEN_ENV_DEFAULT: &str = "KEEPER_FILES_TOKEN";
@@ -83,6 +87,8 @@ pub(crate) struct Opening {
     /// A `0600` file holding the token, read in place of `token_env`.
     token_file: Option<PathBuf>,
     wait: Duration,
+    /// Whether `wait` was asked for, or is the default.
+    wait_given: bool,
     threshold: Option<u64>,
     part_bytes: Option<u64>,
     /// The cache's ceiling in bytes: past it the least recently used bodies go.
@@ -102,13 +108,15 @@ fn whole(matches: &ArgMatches, flag: &str) -> Result<Option<u64>, String> {
 impl Opening {
     /// Read from the module's arguments; the error is a usage error's sentence.
     pub(crate) fn of(matches: &ArgMatches) -> Result<Self, String> {
+        let wait_ms = whole(matches, WAIT_MS)?;
         Ok(Self {
             token_env: matches
                 .get_one::<String>(TOKEN_ENV)
                 .cloned()
                 .unwrap_or_else(|| TOKEN_ENV_DEFAULT.to_owned()),
             token_file: matches.get_one::<String>(TOKEN_FILE).map(PathBuf::from),
-            wait: Duration::from_millis(whole(matches, WAIT_MS)?.unwrap_or(WAIT_MS_DEFAULT)),
+            wait: Duration::from_millis(wait_ms.unwrap_or(WAIT_MS_DEFAULT)),
+            wait_given: wait_ms.is_some(),
             threshold: whole(matches, THRESHOLD)?,
             part_bytes: whole(matches, PART_BYTES)?,
             cache_bytes: whole(matches, CACHE_BYTES)?,
@@ -124,6 +132,22 @@ pub(crate) struct Args {
     pub(crate) actor: String,
     pub(crate) client: String,
     pub(crate) opening: Opening,
+}
+
+impl Opening {
+    /// The token's file `token_file` and `wait`, everything else as it is by
+    /// default: how `connections` opens its domain.
+    pub(crate) fn with_file(token_file: PathBuf, wait: Duration) -> Self {
+        Self {
+            token_env: String::new(),
+            token_file: Some(token_file),
+            wait,
+            wait_given: true,
+            threshold: None,
+            part_bytes: None,
+            cache_bytes: None,
+        }
+    }
 }
 
 impl Args {
@@ -240,6 +264,11 @@ pub(crate) enum Command {
     /// (119.6): pass after pass, it fetches what the rules select, never
     /// uploads, and names a local edit. The token comes from --token-file.
     Keep(keep::KeepArgs),
+    /// Make one folder of a drive follow something outside: bring what a
+    /// change list says, whose staged files lie beside it. Only files this
+    /// identity wrote last are replaced or removed. The same list again
+    /// continues a run that was cut.
+    Mirror(mirror::MirrorArgs),
 }
 
 /// A release mode as typed.
@@ -288,7 +317,7 @@ fn with_facts_overlay(files: Files) -> Result<Files, Value> {
     Ok(files.with_facts_catalogue(catalogue))
 }
 
-fn replica_code(error: &ReplicaError) -> String {
+pub(crate) fn replica_code(error: &ReplicaError) -> String {
     match error {
         ReplicaError::Remote { code, .. }
         | ReplicaError::Rejected { code, .. }
@@ -540,7 +569,10 @@ fn leave_domain(args: &Args) -> Result<(), Value> {
     Ok(())
 }
 
-fn admit(args: &Args, token: &str) -> Result<Result<Option<StoreOrigin>, ReplicaError>, Value> {
+pub(crate) fn admit(
+    args: &Args,
+    token: &str,
+) -> Result<Result<Option<StoreOrigin>, ReplicaError>, Value> {
     let server = args.url.trim_end_matches('/');
     let layout = Layout::under(&args.state);
     let replica_file = replica_path(args);
@@ -580,7 +612,11 @@ fn admit(args: &Args, token: &str) -> Result<Result<Option<StoreOrigin>, Replica
 
 /// The replica, linked to the server: reads answer from its file whether
 /// or not the server answers.
-fn open(args: &Args, token: &str, extra: &[keeper_ports::Unit]) -> Result<Source, Value> {
+pub(crate) fn open(
+    args: &Args,
+    token: &str,
+    extra: &[keeper_ports::Unit],
+) -> Result<Source, Value> {
     open_as(args, token, extra, SyncularReplica::open)
 }
 
@@ -648,7 +684,7 @@ fn transfer(
     transfer_from(url, database, token, plans, opening, announced)
 }
 
-fn transfer_from(
+pub(crate) fn transfer_from(
     url: &str,
     database: &str,
     token: &str,
@@ -685,7 +721,7 @@ fn transfer_from(
 
 /// The domain's [`Files`] over `source` (`url` trimmed), with a test
 /// build's facts overlay.
-fn files_over(
+pub(crate) fn files_over(
     url: &str,
     source: &Source,
     transfer: Option<&Arc<dyn ScopedFileTransfer>>,
@@ -774,6 +810,78 @@ pub(crate) fn settle_on(
             .drives_pending(&drives)
             .map_or(true, |pending| pending.is_empty())
     });
+}
+
+/// Wait, for at most `limit`, until the server was heard in this process and
+/// every row of `drive` is here. A command that writes what a drive should
+/// hold goes on only then; the refusal says whether to come back.
+pub(crate) fn arrived(
+    source: &Source,
+    files: &Files,
+    drive: &str,
+    limit: Duration,
+) -> Result<(), Value> {
+    let started = Instant::now();
+    let failed = |e: ReplicaError| failure(&replica_code(&e), &e.to_string());
+    let mut held = false;
+    source.replica.sync_now();
+    loop {
+        match source.replica.state().link {
+            LinkState::Connected => {
+                let named: Vec<_> = files
+                    .drives()
+                    .map_err(|e| files_failure(&e))?
+                    .into_iter()
+                    .filter(|named| named.name == drive)
+                    .collect();
+                if named.is_empty() {
+                    let heads = source
+                        .replica
+                        .granted("files_head", keeper_files::DOMAIN_VARIABLE)
+                        .map_err(failed)?;
+                    if heads.contains(&source.database) {
+                        return Err(failure("not_found", &format!("drive {drive}")));
+                    }
+                } else if !held {
+                    files.hold_drive(drive).map_err(|e| files_failure(&e))?;
+                    held = true;
+                } else if files
+                    .drives_pending(&named)
+                    .map_err(|e| files_failure(&e))?
+                    .is_empty()
+                {
+                    // A drive the server refuses is not pending either.
+                    let key = keeper_files_api::ids::drive_key(&source.database, drive);
+                    let window = WindowBase::along(keeper_files::DRIVE_VARIABLE);
+                    let refused = source.replica.revoked_units(&window).map_err(failed)?;
+                    if refused.contains(&key) {
+                        return Err(failure(
+                            "forbidden",
+                            "the server gives this credential no rows of the drive",
+                        ));
+                    }
+                    return Ok(());
+                }
+            }
+            LinkState::Connecting => {}
+            LinkState::Refused => {
+                return Err(failure(
+                    "sync.credential_refused",
+                    "the server refused this credential",
+                ));
+            }
+            LinkState::Offline | LinkState::Closed | LinkState::Local => {
+                return Err(failure("offline", "the server is not reached"));
+            }
+        }
+        if started.elapsed() >= limit {
+            return Err(failure(
+                "not_here_yet",
+                "the drive's rows are still arriving; the next call goes on from here",
+            ));
+        }
+        std::thread::sleep(SETTLE_POLL);
+    }
 }
 
 /// Run one verb against an already-opened [`Files`] handle.
@@ -869,6 +977,8 @@ pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
             let report = files.keep(&keep.rule()).map_err(|e| files_failure(&e))?;
             Ok(json!({ "keep": report }))
         }
+        // It holds its state's lock and reads its list first ([`mirror::run`]).
+        Command::Mirror(_) => Err(failure("usage", "files mirror runs on a state of its own")),
     }
 }
 
@@ -1151,8 +1261,10 @@ pub(crate) fn fixed(args: &[OsString], printer: &Printer) -> Option<u8> {
         Ok(args) => args,
         Err(sentence) => return Some(crate::usage_text(printer, &sentence)),
     };
-    if let Command::Keep(keep) = &command {
-        return Some(keep::run(&args, keep, printer));
+    match &command {
+        Command::Keep(keep) => return Some(keep::run(&args, keep, printer)),
+        Command::Mirror(mirror) => return Some(mirror::run(&args, mirror, printer)),
+        _ => {}
     }
     let answer = run(&args, &command);
     printer.answer(&answer, sentence);
