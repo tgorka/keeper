@@ -13,7 +13,7 @@ use keeper_graph_protocol::vocabulary::{
     Outcome,
 };
 use keeper_graph_protocol::{
-    assertion, locator, request, Refusal, CONTRACT_VERSION, PROFILE, SCHEMA_VERSION,
+    assertion, file_ref, locator, request, Refusal, CONTRACT_VERSION, PROFILE, SCHEMA_VERSION,
 };
 use serde_json::Value;
 
@@ -166,7 +166,8 @@ fn locator_envelopes_are_admitted_or_refused() {
     let v = corpus();
     for entry in entries(&v, "locators") {
         let id = text(entry, "id");
-        let checked = value::parse(text(entry, "json").as_bytes()).and_then(|envelope| {
+        let json = expand(entry, text(entry, "json"));
+        let checked = value::parse(json.as_bytes()).and_then(|envelope| {
             // As stored: a Resource's member, its free-form parts included.
             let properties = serde_json::json!({ (locator::MEMBER): envelope });
             value::check_node_properties(Some("Resource"), &properties)
@@ -177,6 +178,80 @@ fn locator_envelopes_are_admitted_or_refused() {
     // grammar above is unchanged.
     assert_eq!(locator::SUPPORTED_RESOLVERS, ["internal"]);
     assert_eq!(locator::KINDS[0], locator::SUPPORTED_RESOLVERS[0]);
+}
+
+/// `scheme` as it may be written to pass for another: in other cases, with
+/// a character of it encoded, and with what a URL parser drops.
+fn spellings(scheme: &str) -> Vec<String> {
+    let mixed = scheme
+        .char_indices()
+        .map(|(i, c)| {
+            if i % 2 == 0 {
+                c.to_ascii_uppercase()
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut all = vec![scheme.to_owned(), scheme.to_uppercase(), mixed];
+    for (at, c) in scheme.char_indices() {
+        let (before, after) = (&scheme[..at], &scheme[at + 1..]);
+        all.push(format!("{before}%{:02x}{after}", u32::from(c)));
+        for dropped in ["\t", "\n", "\r", " ", "\u{0}"] {
+            all.push(format!("{before}{dropped}{c}{after}"));
+        }
+    }
+    all.extend(["\t", " ", "%20", "/", "//"].map(|after| format!("{scheme}{after}")));
+    all
+}
+
+/// graph-modules E07 S3: the refused list stands in the vectors, this
+/// crate's copy is it, and no spelling of a scheme on it is admitted.
+#[test]
+fn a_refused_scheme_is_refused_for_a_program_in_every_spelling() {
+    let v = corpus();
+    assert_eq!(
+        v["program_refused_schemes"],
+        names(&locator::REFUSED_SCHEMES)
+    );
+    // Every scheme of another kind is on it, those of an `internal` text too.
+    let own = file_ref::PREFIX.trim_end_matches(':');
+    for scheme in locator::URL_SCHEMES.iter().chain([&own, &"keeper"]) {
+        assert!(locator::REFUSED_SCHEMES.contains(scheme), "{scheme}");
+    }
+    let refused: Vec<String> = entries(&v, "locators")
+        .iter()
+        .filter(|entry| refusal(entry).is_some())
+        .map(|entry| text(entry, "id").to_owned())
+        .collect();
+    for scheme in locator::REFUSED_SCHEMES {
+        assert!(refused.contains(&format!("program-refused-{scheme}")));
+        for spelled in spellings(scheme) {
+            for rest in [":a", "://a", ":///a?b=c"] {
+                let text = format!("{spelled}{rest}");
+                assert_eq!(
+                    locator::check_address(locator::PROGRAM, &text),
+                    Err(Refusal::InvalidChange),
+                    "{text:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The kind has a grammar of its own: what it admits is admitted by its
+/// name alone, and `check_text`, which a `selector` and `okf:resource` go
+/// by, knows no more schemes than before.
+#[test]
+fn the_program_grammar_holds_for_its_own_kind_alone() {
+    assert_eq!(locator::KINDS[7], locator::PROGRAM);
+    let address = "obsidian://open?vault=a&file=b";
+    assert!(locator::check_address(locator::PROGRAM, address).is_ok());
+    assert!(locator::check_text(address).is_err());
+    for kind in &locator::KINDS[..7] {
+        assert!(locator::check_address(kind, address).is_err(), "{kind}");
+        assert!(locator::check_address(kind, "https://example.com/a").is_ok());
+    }
 }
 
 /// The graph as it is now, held as a vector's images.

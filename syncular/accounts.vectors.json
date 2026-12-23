@@ -1,5 +1,5 @@
 {
-  "about": "Keeper's accounts contract vectors (syncular/README.md, Domains and the map; story 114.2). Every implementation reproduces each entry: roles is vocabulary.json's roles; barrier_reads[] is whether each barrier state admits, a state the contract does not have reading as closed; discovery[] bodies of GET /databases parse, and serialise back to want (an entry field a parser does not know is dropped, an absent optional stays absent, an entry whose kind or files_writes the parser does not know is skipped); discovery_refusals[] do not parse; capability_classes and grant_modes are an agent grant's closed word sets (story 114.6); home_documents is the config_values keys a delegation may name, settings.vectors.json's homeKeys; admin_requests[] parse and serialise back to json exactly, an agent grant's capability as given; admin_request_refusals[] do not parse and the server answers them with refusal; command_refusals[] parse and the map's own rules refuse them with refusal, given the map named in map (domains listed, people, and the credential file's agents); command_applications[] parse and the map's own rules apply them, given the map named in map holding the agent grants listed in before, leaving the agent grants listed in after (stories 114.3, 114.6); admin_answers[] and map_views[] parse and serialise back to json exactly, a map view's agent_grants present only when a grant exists and its settings_delegations only when a delegation does; refusals[] is every code the contract adds, with its HTTP status (null: a commit refusal).",
+  "about": "Keeper's accounts contract vectors (syncular/README.md, Domains and the map; story 114.2). Every implementation reproduces each entry: roles is vocabulary.json's roles; barrier_reads[] is whether each barrier state admits, a state the contract does not have reading as closed; discovery[] bodies of GET /databases parse, and serialise back to want (an entry field a parser does not know is dropped, an absent optional stays absent, an entry whose kind or files_writes the parser does not know is skipped, a program_locators that is not true is dropped and the entry kept); discovery_refusals[] do not parse; capability_classes and grant_modes are an agent grant's closed word sets (story 114.6); home_documents is the config_values keys a delegation may name, settings.vectors.json's homeKeys; admin_requests[] parse and serialise back to json exactly, an agent grant's capability as given; admin_request_refusals[] do not parse and the server answers them with refusal; command_refusals[] parse and the map's own rules refuse them with refusal, given the map named in map (domains listed, people, and the credential file's agents); command_applications[] parse and the map's own rules apply them, given the map named in map holding the agent grants listed in before, leaving the agent grants listed in after (stories 114.3, 114.6); admin_answers[] and map_views[] parse and serialise back to json exactly, a map view's agent_grants present only when a grant exists and its settings_delegations only when a delegation does; refusals[] is every code the contract adds, with its HTTP status (null: a commit refusal).",
   "roles": ["reader", "editor", "reviewer", "owner"],
   "kinds": ["general", "personal", "group"],
   "files_writes": ["shadow", "open"],
@@ -274,6 +274,145 @@
             "kind": "group",
             "display_name": "Neuradrive",
             "delegated_keys": ["drive/card.toml", "keeper/later.toml"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a domain that admits the address of a place in a program",
+      "json": {
+        "actorId": "marta",
+        "clientId": "marta.01",
+        "databases": [
+          {
+            "name": "teamdrive",
+            "mount": "/teamdrive",
+            "kind": "group",
+            "display_name": "Teamdrive",
+            "program_locators": true
+          }
+        ]
+      },
+      "want": {
+        "actorId": "marta",
+        "clientId": "marta.01",
+        "databases": [
+          {
+            "name": "teamdrive",
+            "mount": "/teamdrive",
+            "kind": "group",
+            "display_name": "Teamdrive",
+            "program_locators": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "a domain that says false admits none, as one that says nothing",
+      "json": {
+        "actorId": "marta",
+        "clientId": "marta.01",
+        "databases": [
+          {
+            "name": "teamdrive",
+            "mount": "/teamdrive",
+            "kind": "group",
+            "display_name": "Teamdrive",
+            "program_locators": false
+          }
+        ]
+      },
+      "want": {
+        "actorId": "marta",
+        "clientId": "marta.01",
+        "databases": [
+          {
+            "name": "teamdrive",
+            "mount": "/teamdrive",
+            "kind": "group",
+            "display_name": "Teamdrive"
+          }
+        ]
+      }
+    },
+    {
+      "name": "program_locators as a text admits none, the entry kept",
+      "json": {
+        "actorId": "marta",
+        "clientId": "marta.01",
+        "databases": [
+          {
+            "name": "teamdrive",
+            "mount": "/teamdrive",
+            "kind": "group",
+            "display_name": "Teamdrive",
+            "program_locators": "yes"
+          }
+        ]
+      },
+      "want": {
+        "actorId": "marta",
+        "clientId": "marta.01",
+        "databases": [
+          {
+            "name": "teamdrive",
+            "mount": "/teamdrive",
+            "kind": "group",
+            "display_name": "Teamdrive"
+          }
+        ]
+      }
+    },
+    {
+      "name": "program_locators as null, a number or a list admits none, each entry kept",
+      "json": {
+        "actorId": "marta",
+        "clientId": "marta.01",
+        "databases": [
+          {
+            "name": "group1",
+            "mount": "/group1",
+            "kind": "group",
+            "display_name": "Group 1",
+            "program_locators": null
+          },
+          {
+            "name": "group2",
+            "mount": "/group2",
+            "kind": "group",
+            "display_name": "Group 2",
+            "program_locators": 1
+          },
+          {
+            "name": "group3",
+            "mount": "/group3",
+            "kind": "group",
+            "display_name": "Group 3",
+            "program_locators": [true]
+          }
+        ]
+      },
+      "want": {
+        "actorId": "marta",
+        "clientId": "marta.01",
+        "databases": [
+          {
+            "name": "group1",
+            "mount": "/group1",
+            "kind": "group",
+            "display_name": "Group 1"
+          },
+          {
+            "name": "group2",
+            "mount": "/group2",
+            "kind": "group",
+            "display_name": "Group 2"
+          },
+          {
+            "name": "group3",
+            "mount": "/group3",
+            "kind": "group",
+            "display_name": "Group 3"
           }
         ]
       }
