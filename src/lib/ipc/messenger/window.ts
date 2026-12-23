@@ -17,16 +17,23 @@ export async function messagesOpen(accountId: string, roomId: string): Promise<b
 }
 
 /**
+ * Which messages window this page is in, by the number in its address (`messages_window::page_url`);
+ * 0 in any other. The page says it with all it asks of its window: Rust hears nothing of a page whose
+ * window is gone (`messages_window/life.rs`).
+ */
+const thisWindow = () => Number(new URLSearchParams(window.location.search).get("window"));
+
+/**
  * The messages window's page listens from here on: `onSay` hears all that keeper tells it, and at
  * once a room it was asked for while it loaded. For that page alone, as the three below.
  */
 export async function messagesReady(onSay: (said: MessagesPageVm) => void): Promise<void> {
-  await subscribe<MessagesPageVm>("messages_ready", onSay);
+  await subscribe<MessagesPageVm>("messages_ready", onSay, { number: thisWindow() });
 }
 
 /** The page heard that the person closes the window, and sees to it; else keeper closes it itself. */
 export async function messagesCloseHeard(): Promise<void> {
-  await invoke<void>("messages_close_heard");
+  await invoke<void>("messages_close_heard", { number: thisWindow() });
 }
 
 /**
@@ -35,12 +42,12 @@ export async function messagesCloseHeard(): Promise<void> {
  * is gone soon, whatever the page does.
  */
 export async function messagesLeaving(rooms: number): Promise<boolean> {
-  return await invoke<boolean>("messages_leaving", { rooms });
+  return await invoke<boolean>("messages_leaving", { number: thisWindow(), rooms });
 }
 
-/** Close the window this page is in, without asking the page again. */
+/** Close the window this page is in, once it was told that it may leave ({@link messagesLeaving}). */
 export async function messagesClose(): Promise<void> {
-  await invoke<void>("messages_close");
+  await invoke<void>("messages_close", { number: thisWindow() });
 }
 
 /**
@@ -66,5 +73,6 @@ export async function subscribeRoomDrafts(
   view: number,
   onEdit: (edit: DraftMirrorBatch) => void,
 ): Promise<void> {
-  await subscribe<DraftMirrorBatch>("room_drafts_subscribe", onEdit, { accountId, roomId, view });
+  const asked = { number: thisWindow(), accountId, roomId, view };
+  await subscribe<DraftMirrorBatch>("room_drafts_subscribe", onEdit, asked);
 }

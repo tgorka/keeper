@@ -256,6 +256,32 @@ describe("what is marked read", () => {
     );
   });
 
+  it("is in front again with any press or key in it, though its focus was not heard", async () => {
+    vi.useFakeTimers();
+    const arrives = room();
+    await later(1000);
+    let seen = marked();
+    // Something on the page that keeps its presses and keys to itself.
+    const button = document.body.appendChild(document.createElement("button"));
+    try {
+      for (const press of ["pointerdown", "keydown"]) {
+        button.addEventListener(press, (event) => event.stopPropagation());
+        windowIs({ focused: false });
+        arrives(`v7-${press}`);
+        await later(5000);
+        expect(marked(), press).toBe(seen);
+        act(() => {
+          button.dispatchEvent(new Event(press, { bubbles: true }));
+        });
+        await later(1000);
+        seen += 1;
+        expect(marked(), press).toBe(seen);
+      }
+    } finally {
+      button.remove();
+    }
+  });
+
   it("is looked at once more when the receipt goes out", async () => {
     vi.useFakeTimers();
     const arrives = room();

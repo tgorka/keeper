@@ -78,17 +78,23 @@ moves it there and brings it forward. Its size and place are not remembered.
 - **Opening a room.** Whatever opens a room calls `openRoom` in `src/lib/open-room.ts`. It opens the window; where there
   is none, on a phone or when it could not open, it goes to Chats; inside the window it goes there in place; and where
   the device's home hides Chats it says so and opens nothing.
+- **One life.** Whether the window is closed, opening, shown or leaving is one state machine without Tauri
+  (`crates/keeper/src/messages_window/life.rs`, whose test is the table of every event in every state). Windows are
+  numbered. The page reads its window's number from its address and says it with every command of its window; each
+  callback and timer of the shell carries it too. What is said of a window that is gone does nothing to the next one.
 - **Going there.** `messages_open` (`crates/keeper/src/messages_window.rs`) builds the window at the room, or tells its page.
-  A page that is still loading is told once it listens; one that is closing is let go, and another window is built.
+  A page that is still loading is told once it listens. While the window is leaving, no room is sent to it: whoever asks
+  waits until it is gone and gets the next one. Whoever asks right after the person closed it waits until its page said that
+  it heard, or its window is gone. One that is not gone within five seconds is an error, and the room opens in Chats.
 - **How the two speak.** The page gives keeper a channel (`messages_ready`) and hears on it: go to this room, nothing
   more is heard of the room, this account signed out, these files were dropped, the person closes the window
   (`MessagesPageVm`).
 - **Closing.** The page takes a close on itself, to keep what is unsent and to ask where something would be lost, and it
   is one act however often it is asked. It never holds the window: one that does not say within two seconds that it
   heard (`messages_close_heard`) is closed without it, and so is one that is still there four seconds after it said that
-  it leaves (`messages_leaving`). A page that crashed asks nothing. It may not leave while it was sent to a room it has
-  not heard of, and a room asked for once it leaves waits for its end and gets a window of its own. `messages_close`
-  closes the window that asks and no other.
+  it leaves (`messages_leaving`). A page that crashed asks nothing. It may not leave when it was sent to a room since the
+  person closed it, and it goes on keeper's yes alone: a no and an error keep it open. `messages_close` closes the window
+  that asks and no other, and only after that yes.
 - **It reaches no other window.** Its capability grants nothing of Tauri's core. The window commands there take the
   label of any window, the events reach every page and hear what is sent to another's, and the menu and the tray are the
   app's. So no code of this page may use `@tauri-apps/api/window`, `/webview` or `/event`: the calls are refused. It
@@ -111,7 +117,8 @@ moves it there and brings it forward. Its size and place are not remembered.
 - **Unsent text.** Both windows keep a room's draft in the same row, and neither writes into the other's composer. A
   message sent from one window empties the row. So when the messages window leaves a room or closes, it saves again what
   was typed there and stands unsent, unless the row holds other text by then: one draft a room, the last one typed
-  (`src/components/messages/unsent.ts`). The main window reads the marks of its chats with a draft again when it comes
+  (`src/components/messages/unsent.ts`). A closing window waits up to 1.5 seconds for that, also for the room it left
+  just before. The main window reads the marks of its chats with a draft again when it comes
   to the front.
 - **A message being sent.** Until Rust answered, nobody knows whether its text is a draft. A closing window waits for it
   (`composerStore.submitting`): it closes when the message went, stays with the reason when it failed, and after three
@@ -120,7 +127,8 @@ moves it there and brings it forward. Its size and place are not remembered.
   to another room. Files chosen or pasted for a room that was left meanwhile are attached to none, in every window.
 - **Read receipts.** What arrives in a window that is minimised, hidden or not the one in use is not marked read; it is
   when the person comes back. `isInFront` (`src/hooks/use-in-front.ts`) is the one answer, asked again as the receipt
-  goes out; it goes by the window's own events, for `document.hasFocus()` lags behind them in WebKit. The main window
+  goes out; it goes by the window's own events, for `document.hasFocus()` lags behind them in WebKit, and any press or key
+  in the window proves that it is in front. The main window
   does the same: until now an open chat there marked what arrived as read also while keeper was behind another program.
   A phone goes by what is on screen.
 - **Narrow, and still a desktop window.** Every other window under 768 px is the phone's stack. This one opts out
@@ -173,7 +181,7 @@ Six parts are built side by side, each in files of its own. Rust paths are under
 
 | Story | Owns |
 | --- | --- |
-| S2, the window | `keeper/src/messages_window.rs`, `window_gate.rs`, `window_gate_tests.rs`, `attach_files.rs`, `keeper_windows.rs`, `keeper/capabilities/messages.json`, `keeper-core/src/account/one_room.rs`; `messages.html`, `src/messages-main.tsx`, `vite.config.ts`, `scripts/check-journey-chunks.ts`, `src/test/window-commands.test.ts`, `src/lib/open-room.ts`, `src/lib/ipc/messenger/window.ts`, `dev/messenger/window.ts`, `src/components/layout/conversation-pane.tsx`, `src/hooks/use-selected-room-vm.ts`, `src/lib/places/messages.tsx`, `windows.tsx`, `src/lib/contributions/messages-window.tsx`, `src/components/messages/`, `src/components/command-palette/go-to-chat.tsx`, `src/components/chat/chat-row.tsx`, `src/components/layout/chat-list-pane.tsx`, `src/lib/stores/one-room.ts`, `src/hooks/` `use-shell-layout.ts`, `use-followed-room.ts` and `use-in-front.ts` |
+| S2, the window | `keeper/src/messages_window.rs` and `messages_window/`, `window_gate.rs`, `window_gate_tests.rs`, `attach_files.rs`, `keeper_windows.rs`, `keeper/capabilities/messages.json`, `keeper-core/src/account/one_room.rs`; `messages.html`, `src/messages-main.tsx`, `vite.config.ts`, `scripts/check-journey-chunks.ts`, `src/test/window-commands.test.ts`, `src/lib/open-room.ts`, `src/lib/ipc/messenger/window.ts`, `dev/messenger/window.ts`, `src/components/layout/conversation-pane.tsx`, `src/hooks/use-selected-room-vm.ts`, `src/lib/places/messages.tsx`, `windows.tsx`, `src/lib/contributions/messages-window.tsx`, `src/components/messages/`, `src/components/command-palette/go-to-chat.tsx`, `src/components/chat/chat-row.tsx`, `src/components/layout/chat-list-pane.tsx`, `src/lib/stores/one-room.ts`, `src/hooks/` `use-shell-layout.ts`, `use-followed-room.ts` and `use-in-front.ts` |
 | S3, threads | `keeper-core/src/account.rs`, `account/threads.rs`, `account/restored_replies.rs`, `timeline.rs`, `timeline/`, `send.rs`, `registry.rs` (the outbox), `vm.rs` (the timeline item), `keeper/src/threads_ipc.rs`; `src/components/chat/thread/`, `conversation-body.tsx`, `message-bubble.tsx`, `message-actions.tsx`, `src/lib/stores/` `timeline.ts`, `outbox.ts` and `conversation-stores.ts`, `src/lib/ipc/messenger/threads.ts`, `dev/messenger/threads.ts` |
 | S4, group rooms | `keeper-core/src/account/rooms.rs`, `keeper/src/rooms_ipc.rs`; `src/components/chat/room-people/`, `new-chat-dialog.tsx`, `src/lib/stores/new-chat.ts`, `src/components/layout/detail-panel.tsx`, `src/lib/ipc/messenger/rooms.ts`, `dev/messenger/rooms.ts` |
 | S5, drafts | `keeper-messages/`, `keeper-daemon/src/messages.rs`, `keeper-daemon/src/tests_messages.rs`; `src/components/approval/`, `src/components/chat/drafted/`, `composer.tsx`, `src/lib/stores/proposed-drafts.ts`, `src/components/layout/sidebar-pane.tsx`, `src/components/settings/local-api-section.tsx`, `src/lib/places/` `notices`, `notifications` and `signals`, `src/lib/ipc/messenger/drafts.ts`, `dev/messenger/drafts.ts`, `docs/local-api.md` |

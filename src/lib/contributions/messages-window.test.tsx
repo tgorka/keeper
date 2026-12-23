@@ -42,6 +42,9 @@ import { draftsStore } from "@/lib/stores/drafts";
 import { oneRoomStore } from "@/lib/stores/one-room";
 import { roomsStore } from "@/lib/stores/rooms";
 
+/** Which messages window the page under test is in. */
+const NUMBER = 3;
+
 /** A part of the page that can be made to fail, as any may. */
 const crash = vi.hoisted(() => ({ now: null as (() => void) | null }));
 vi.mock("@/components/chat/room-links/room-links", async () => {
@@ -94,6 +97,15 @@ function row(roomId: string, displayName: string, network: string | null): Conve
   return { accountUserId: "@ana:example.org", room };
 }
 
+/** What the page says of its own window, and what Rust answers to a page of another one. */
+const OF_ITS_WINDOW: Record<string, unknown> = {
+  messages_ready: null,
+  messages_close_heard: null,
+  messages_leaving: false,
+  messages_close: null,
+  room_drafts_subscribe: null,
+};
+
 /** The core: what it holds, what it was asked, and the streams it feeds. */
 class Core {
   asked: [command: string, payload: Record<string, unknown>][] = [];
@@ -126,6 +138,8 @@ class Core {
     else this.asked.push([command, given]);
     if (command in this.answers) return this.answers[command];
     const roomId = String(given.roomId);
+    // As Rust: what does not come from this very window is nobody's.
+    if (command in OF_ITS_WINDOW && given.number !== NUMBER) return OF_ITS_WINDOW[command];
     switch (command) {
       case "messages_ready":
         this.page = given.channel as Channel<MessagesPageVm>;
@@ -193,7 +207,7 @@ class Core {
   }
 
   closed(): boolean {
-    return this.names().includes("messages_close");
+    return this.of("messages_close").some(({ number }) => number === NUMBER);
   }
 
   /** `command` answers when the test says. */
@@ -265,6 +279,7 @@ afterEach(() => {
 
 /** The window as Rust opens it at `room`, once its chat can be written in. */
 async function opened(room = TEAM) {
+  window.history.replaceState(null, "", `/messages.html?window=${NUMBER}`);
   void goTo(room);
   const page = render(<MessagesWindow />);
   await messagesReady(hearing(page.unmount));
@@ -316,6 +331,8 @@ describe("the room it shows", () => {
     expect(document.title).toBe("keeper · Team");
     expect(roomOf(window.location.search)).toEqual(TEAM);
     expect(await field()).toHaveFocus();
+    // A page that loads again is in the same window still.
+    expect(new URLSearchParams(window.location.search).get("window")).toBe(String(NUMBER));
     // A room no bridge made says so too.
     act(() => void goTo(BEN));
     expect(await nameOf("Ben Carter")).toBeInTheDocument();
@@ -761,6 +778,93 @@ describe("closing", () => {
     // The tray still has the file, and there is no page to ask in any more.
     core.tells({ kind: "closeAsked" });
     await waitFor(() => expect(core.of("messages_close")).toHaveLength(2));
+  });
+
+  it("waits for a chat that was just left to have its text kept, but not for ever", async () => {
+    for (const answers of [true, false]) {
+      const page = await opened();
+      fireEvent.change(await field(), { target: { value: "half a sentence" } });
+      await waitFor(() => expect(core.drafts.get(TEAM.roomId)).toBe("half a sentence"));
+      // A message sent in the main window took the row away: what stands here is to be saved again.
+      core.drafts.clear();
+      const reads = core.holds("get_draft");
+      core.tells(roomSaid(BEN));
+      await nameOf("Ben Carter");
+      await waitFor(() => expect(core.names()).toContain("get_draft"));
+      // Ben's own row answers at once; the one of the chat before it is still being read.
+      delete core.answers.get_draft;
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      core.tells({ kind: "closeAsked" });
+      await vi.advanceTimersByTimeAsync(PUT_AWAY_MS - 300);
+      expect(core.names()).toContain("messages_leaving");
+      expect(core.closed()).toBe(false);
+      if (answers) {
+        await reads.answers(null);
+        await waitFor(() => expect(core.closed()).toBe(true));
+        expect(core.drafts.get(TEAM.roomId)).toBe("half a sentence");
+        const names = core.names();
+        expect(names.lastIndexOf("set_draft")).toBeLessThan(names.indexOf("messages_close"));
+      } else {
+        await vi.advanceTimersByTimeAsync(400);
+        expect(core.closed()).toBe(true);
+      }
+      vi.useRealTimers();
+      page.unmount();
+      roomsStore.getState().selectRoom(null);
+      draftsStore.getState().clear();
+      core = new Core();
+      mockIPC(core.answer);
+    }
+  });
+
+  it("goes on keeper's yes alone", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await opened();
+    await nameOf("Team");
+    const leaving = core.holds("messages_leaving");
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    core.tells({ kind: "closeAsked" });
+    // No answer is none, however long it takes, and neither is a failure.
+    await vi.advanceTimersByTimeAsync(4 * PUT_AWAY_MS);
+    expect(core.closed()).toBe(false);
+    await leaving.refuses({ code: "internal", message: "no" });
+    expect(await field()).toBeEnabled();
+    expect(core.closed()).toBe(false);
+    delete core.answers.messages_leaving;
+    core.tells({ kind: "closeAsked" });
+    await waitFor(() => expect(core.closed()).toBe(true));
+  });
+
+  it("is given up for a chat that comes right after it", async () => {
+    await opened();
+    await nameOf("Team");
+    // Both are heard in one turn: the person closed the window, and then asked for a chat.
+    core.tells({ kind: "closeAsked" });
+    core.tells(roomSaid(BEN));
+    expect(await nameOf("Ben Carter")).toBeInTheDocument();
+    await waitFor(() => expect(core.of("messages_leaving")).toHaveLength(1));
+    // The page says how many it had heard of when it was closed, and keeper knows of one more.
+    expect(core.of("messages_leaving")[0]?.rooms).toBe(0);
+    await act(async () => {});
+    expect(core.closed()).toBe(false);
+    expect(await field()).toBeEnabled();
+  });
+
+  it("is asked anew after the person went to another chat, also while a message is sent", async () => {
+    await opened();
+    const at = await field();
+    fireEvent.change(at, { target: { value: "on its way" } });
+    const sends = core.holds("send_text");
+    fireEvent.keyDown(at, { key: "Enter" });
+    await waitFor(() => expect(core.of("send_text")).toHaveLength(1));
+    core.tells({ kind: "closeAsked" });
+    // This ends the closing that waits for the message, and the next one is one of its own.
+    core.tells(roomSaid(BEN));
+    await nameOf("Ben Carter");
+    core.tells({ kind: "closeAsked" });
+    await sends.answers(null);
+    await waitFor(() => expect(core.closed()).toBe(true));
+    expect(core.of("messages_leaving").map(({ rooms }) => rooms)).toEqual([1]);
   });
 
   it("gives way to a chat asked for before keeper let the window go", async () => {

@@ -14,23 +14,22 @@ import { capabilitiesStore, isReducedCapabilityPlatform } from "@/lib/stores/cap
  * heard, and nothing says when it changes its mind.
  */
 let focused = typeof document !== "undefined" && document.hasFocus();
-/** Whether an event of the window's said it already. */
-let said = false;
+const hearers = new Set<() => void>();
+
+const says = (now: boolean) => () => {
+  if (focused === now) return;
+  focused = now;
+  for (const heard of hearers) heard();
+};
 
 if (typeof window !== "undefined") {
-  const says = (now: boolean) => () => {
-    focused = now;
-    said = true;
-  };
   window.addEventListener("focus", says(true));
   window.addEventListener("blur", says(false));
-  // A window that was in front before this loaded gets no event of it. Whoever presses something in it
-  // uses it.
-  const used = () => {
-    if (!said) focused = true;
-  };
+  // The focus can come back without an event of it, and a window that was in front before this loaded
+  // gets none. Whoever presses something in it uses it, whatever the page makes of the press: it is
+  // heard before the page can stop it.
   for (const press of ["pointerdown", "keydown"]) {
-    window.addEventListener(press, used, { capture: true, passive: true });
+    window.addEventListener(press, says(true), { capture: true, passive: true });
   }
 }
 
@@ -41,14 +40,12 @@ export function isInFront(): boolean {
   return focused || isReducedCapabilityPlatform(capabilitiesStore.getState());
 }
 
-const CHANGES = ["focus", "blur", "pointerdown", "keydown"];
-
 function onChange(changed: () => void): () => void {
-  for (const name of CHANGES) window.addEventListener(name, changed);
+  hearers.add(changed);
   document.addEventListener("visibilitychange", changed);
   const unhear = capabilitiesStore.subscribe(changed);
   return () => {
-    for (const name of CHANGES) window.removeEventListener(name, changed);
+    hearers.delete(changed);
     document.removeEventListener("visibilitychange", changed);
     unhear();
   };

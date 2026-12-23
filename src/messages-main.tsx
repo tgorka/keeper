@@ -1,7 +1,7 @@
 /**
  * The messages window's entry (D-52; Companion E05 S2): keeper's messenger in a window of its own.
  *
- * `messages_window.rs` builds the window at `messages.html?account=…&room=…`. Deliberately thin, like
+ * `messages_window.rs` builds the window at `messages.html?window=…&account=…&room=…`. Deliberately thin, like
  * `journey-main.tsx`: no sync, hotkeys, deep links, updates, inbox or bridge health, which are keeper's
  * app window's and of which Rust keeps one each. No module of `src/components/graph-journey/` is in its
  * initial chunk (`check:journey-chunks`).

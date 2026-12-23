@@ -81,13 +81,20 @@ const after = (ms: number) =>
   new Promise<"waiting">((resolve) => setTimeout(() => resolve("waiting"), ms));
 
 /** The newest wish to leave: an older one that still waits, or is asked about, is given up for it. */
-let newest = 0;
+let newest = new AbortController();
 
-function wish(): number {
-  newest += 1;
+function wish(): AbortSignal {
+  newest.abort();
   questionStore.getState().question?.answer(false);
-  return newest;
+  newest = new AbortController();
+  return newest.signal;
 }
+
+/** At once when `mine` is given up: whoever waits for it must be free for the next. */
+const givenUp = (mine: AbortSignal) =>
+  new Promise<"given up">((resolve) => {
+    mine.addEventListener("abort", () => resolve("given up"), { once: true });
+  });
 
 /**
  * Whether the chat may be left this moment, nothing being lost with it. Text is not: it is kept, also
@@ -111,8 +118,8 @@ export async function mayLeave(leaving: Leaving): Promise<boolean> {
   if (!drawn) return true;
   const { submitting } = composerStore.getState();
   if (submitting !== null) {
-    let settled = await Promise.race([submitting, after(SENDING_MS)]);
-    if (mine !== newest) return false;
+    let settled = await Promise.race([submitting, after(SENDING_MS), givenUp(mine)]);
+    if (mine.aborted) return false;
     if (!drawn) return true;
     if (settled === "waiting" && leaving === "window") {
       const question = ask("message", leaving);
@@ -126,7 +133,7 @@ export async function mayLeave(leaving: Leaving): Promise<boolean> {
         question.answer(false);
         settled = answer.spent;
       }
-      if (mine !== newest) return false;
+      if (mine.aborted) return false;
       if (!drawn) return true;
     }
     if (settled === false && leaving === "window") return false;
@@ -159,6 +166,25 @@ function standing(room: RoomRef): string | null {
   return field?.value.trim() || null;
 }
 
+async function keep(room: RoomRef, text: string | null): Promise<void> {
+  try {
+    const kept = await loadDraft(room.accountId, room.roomId);
+    if (text !== null && !kept && isWritten(room)) {
+      await saveDraft(room.accountId, room.roomId, text);
+    }
+  } catch (raw: unknown) {
+    logFailure("messages.keepUnsent")(raw);
+  }
+}
+
+/** The text of chats that were left, while the core has not taken it yet. */
+const keeping = new Set<Promise<void>>();
+
+/** Settles once the core has taken all that is being kept now. */
+export async function untilKept(): Promise<void> {
+  await Promise.all(keeping);
+}
+
 /**
  * Run `leave`, which takes `room`'s composer away, and keep what stood there.
  *
@@ -171,7 +197,8 @@ function standing(room: RoomRef): string | null {
  * empties the row, also after its chat was left. That it failed is said, for nobody sees that composer any
  * more. A window that closes has waited already ({@link mayLeave}).
  *
- * The text is kept once the core has answered, so it has taken what the composer saved too.
+ * The text is kept once the core has answered, so it has taken what the composer saved too. A window that
+ * closes meanwhile waits for that ({@link untilKept}).
  */
 export async function leaveKeeping(
   room: RoomRef,
@@ -181,14 +208,9 @@ export async function leaveKeeping(
   const text = standing(room);
   const { submitting } = composerStore.getState();
   leave();
-  try {
-    const kept = await loadDraft(room.accountId, room.roomId);
-    if (text !== null && !kept && isWritten(room)) {
-      await saveDraft(room.accountId, room.roomId, text);
-    }
-  } catch (raw: unknown) {
-    logFailure("messages.keepUnsent")(raw);
-  }
+  const keeps = keep(room, text);
+  keeping.add(keeps);
+  await keeps.finally(() => keeping.delete(keeps));
   if (leaving === "chat" && text !== null && submitting !== null && !(await submitting)) {
     toast.error(MESSAGE_NOT_SENT);
   }

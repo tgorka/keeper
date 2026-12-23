@@ -15,7 +15,13 @@ import { GO_TO_CHAT, GoToChat } from "@/components/command-palette/go-to-chat";
 import { ConversationIncognitoChip, ConversationPane } from "@/components/layout/conversation-pane";
 import { DetailPanel } from "@/components/layout/detail-panel";
 import { AskFirst } from "@/components/messages/ask-first";
-import { drawsTheChat, leaveKeeping, leavesAtOnce, mayLeave } from "@/components/messages/unsent";
+import {
+  drawsTheChat,
+  leaveKeeping,
+  leavesAtOnce,
+  mayLeave,
+  untilKept,
+} from "@/components/messages/unsent";
 import { WebLinks } from "@/components/messages/web-links";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
@@ -44,7 +50,7 @@ export const GONE_TITLE = "This chat is not here any more.";
 export const GONE_BODY = "You left it, or its account signed out of keeper.";
 export const NO_CHAT = "No chat is open here.";
 
-/** The longest a closing window waits for each of the two answers it needs of the core. */
+/** The longest a closing window waits for text to be kept. */
 export const PUT_AWAY_MS = 1500;
 
 /** The room this window's address names (`messages_window::page_url`), or `null`. */
@@ -78,20 +84,20 @@ const waited = () => new Promise<"late">((ok) => setTimeout(() => ok("late"), PU
 
 /**
  * Close the window, once nothing is lost with it or the person said so. `rooms` is how many rooms keeper
- * sent this page to, and `takeDown` ends the page.
+ * had sent this page to when the person closed the window, and `takeDown` ends the page.
  *
- * Each step is bounded, by the page here and by keeper around it (`messages_window.rs`): a core that does
- * not answer, or a page that cannot, holds no window open.
+ * It goes on keeper's yes alone. A no is said of a window that was sent to a chat since: it stays with
+ * that chat. So does one whose question failed. From a yes on, a chat that is asked for gets another
+ * window, and this one is gone in a few seconds, also when the page never comes to the end of this
+ * (`messages_window.rs`).
  */
-async function closeWindow(rooms: () => number, takeDown: () => void): Promise<void> {
-  if (!(await mayLeave("window"))) return;
-  // From a yes on a chat asked for needs another window. A no: this one was just sent to a chat.
-  const leaves = messagesLeaving(rooms()).catch(logFailure("messages.leaving"));
-  if ((await Promise.race([leaves, waited()])) === false) return;
+async function closeWindow(rooms: number, takeDown: () => void): Promise<void> {
+  if (!(await mayLeave("window")) || !(await messagesLeaving(rooms))) return;
   // Taking the conversation down saves what stands in the message field.
   const room = roomsStore.getState().selected;
-  if (room === null) takeDown();
-  else await Promise.race([leaveKeeping(room, "window", takeDown), waited()]);
+  const leaves = room === null ? takeDown() : leaveKeeping(room, "window", takeDown);
+  // The chat before it may still be keeping its text, too.
+  await Promise.race([Promise.all([leaves, untilKept()]), waited()]);
   await messagesClose();
 }
 
@@ -125,7 +131,7 @@ export function hearing(takeDown: () => void): (said: MessagesPageVm) => void {
         messagesCloseHeard().catch(logFailure("messages.closeHeard"));
         if (closing) return;
         closing = true;
-        closeWindow(() => rooms, takeDown)
+        closeWindow(rooms, takeDown)
           .catch(logFailure("messages.close"))
           .finally(() => {
             closing = false;
@@ -236,10 +242,12 @@ function OneRoom() {
   // Whatever opens a room from inside this window opens it here.
   useEffect(() => openRoomsHere((to) => void goTo(to)), []);
 
-  // The address is the room shown: a page that loads again comes back to it.
+  // The address is the room shown, in this very window: a page that loads again comes back to it.
   useEffect(() => {
     if (room === null) return;
-    const at = new URLSearchParams({ account: room.accountId, room: room.roomId });
+    const at = new URLSearchParams(window.location.search);
+    at.set("account", room.accountId);
+    at.set("room", room.roomId);
     window.history.replaceState(null, "", `?${at}`);
   }, [room]);
 
