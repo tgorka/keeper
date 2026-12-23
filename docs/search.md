@@ -27,6 +27,9 @@ Press the bar, or Alt K (⌘ K on a Mac, Ctrl K elsewhere), and type. The answer
   are on, folders or files, a priority, a `#tag`, a `key=value`. Each one that is on is named on the
   stone, and a press takes it off. While no word is written the folded bar says what it is limited
   to, and its × clears that.
+- **A `#tag` finds what lies below it too**: `#product` finds what is tagged `product` and what is tagged
+  `product/benchmarks`, never what is tagged `products`. A kept search asks the same way, so one kept with
+  a tag may now find more. A query does not: [there](#what-a-query-can-do) a tag is its exact text.
 - A `key=value` takes a property by its short name, as a query does: `status=final` becomes
   `okf:status=final`. Where several end so it asks which one you mean.
 - The stones on the right are the folders that hold most of what was found. Press one to look only
@@ -300,7 +303,14 @@ RETURN thing, collect(other) AS links
 ORDER BY size(links) DESC, thing.name
 ```
 
-`OPTIONAL MATCH` keeps a thing that links to nothing; `collect` puts what it found in one list.
+`OPTIONAL MATCH` keeps a thing that links to nothing; `collect` puts what it found in one list. A tag in a
+query is its exact text: `{text: 'sea'}` does not find `sea/tides`. This finds what lies below it too:
+
+```cypher
+MATCH (thing)-[:HAS_TAG]->(tag:Tag)
+WHERE tag.text = 'sea' OR tag.text STARTS WITH 'sea/'
+RETURN DISTINCT thing
+```
 
 ```cypher
 MATCH (note:File)
@@ -419,6 +429,9 @@ With no keeper running, `keeper-cli` reads a `--state` of its own by itself. `ke
 an index there, as `<state>/<drive>.search`, of each drive it lists, and fetches the notes that are only
 on the server for it, as keeper does, into `<state>/<drive>.files`. A command run once fetches nothing.
 Where there is no index, `graph.search` goes by names, descriptions and properties and says so.
+
+`graph.find` and `graph.search` take `--tag product` as the bar takes `#product`: with everything below it. Under
+a [topic](river.md) (`--collection`) lies what it contains and what carries its tag.
 
 **Ask for the names first.** `graph.vocabulary` prints each as a query writes it, ready to paste.
 
