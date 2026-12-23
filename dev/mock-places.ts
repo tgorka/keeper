@@ -13,7 +13,10 @@ import { KEEPER_WINDOWS_CHANGED_EVENT } from "@/lib/ipc/client";
 import type { DeviceFactsVm } from "@/lib/ipc/gen/DeviceFactsVm";
 import type { JourneyPlacesVm } from "@/lib/ipc/gen/JourneyPlacesVm";
 import type { KeeperWindowVm } from "@/lib/ipc/gen/KeeperWindowVm";
+import type { RecordingAudioDestinationVm } from "@/lib/ipc/gen/RecordingAudioDestinationVm";
+import type { RecordingsInDriveVm } from "@/lib/ipc/gen/RecordingsInDriveVm";
 import { applied } from "@/lib/places/kept";
+import { DESTINATIONS } from "./recording-fixture";
 
 const KEPT_KEY = "keeper.mock.journey-places";
 /** Rust's bounds, those a person can meet. */
@@ -102,6 +105,44 @@ function facts(): DeviceFactsVm {
   };
 }
 
+/**
+ * What the drives' rows name (`keeper_files::recordings`): two recordings of one drive and one of the
+ * other, of which one alone is not on this device. `?recordings=unread`: the other cannot be read.
+ */
+function recordingsInDrives(): RecordingsInDriveVm[] {
+  const [mine, others] = DESTINATIONS;
+  const recorded = (
+    { domain, drive, folder, profileId }: RecordingAudioDestinationVm,
+    recordings: { name: string; title: string; here: boolean; sizeBytes: number }[],
+  ): RecordingsInDriveVm => ({
+    domain,
+    drive,
+    profileId,
+    recordings: recordings.map(({ name, title, here, sizeBytes }) => ({
+      folder: `${folder}/2026/${name} ${title}`,
+      folderId: `recording-${title}`,
+      mediaIds: [`sound-${title}`],
+      sizeBytes,
+      title,
+      recordedAt: `${name.slice(0, 10)}T${name.slice(11, 13)}:${name.slice(13)}`,
+      changedMs: null,
+      here,
+    })),
+    total: recordings.length,
+    unread: false,
+  });
+  const review = { name: "2026-12-20 1400", title: "weekly-review", here: true };
+  return [
+    recorded(mine, [
+      { name: "2026-12-21 0905", title: "harbor-walk", here: true, sizeBytes: 46_000_000 },
+      { name: "2026-12-19 1730", title: "ferry-office", here: false, sizeBytes: 29_000_000 },
+    ]),
+    new URLSearchParams(window.location.search).get("recordings") === "unread"
+      ? { ...recorded(others, []), unread: true }
+      : recorded(others, [{ ...review, sizeBytes: 61_000_000 }]),
+  ];
+}
+
 export function placesMockHandlers(): Record<
   string,
   (payload: Record<string, unknown>) => unknown
@@ -131,6 +172,7 @@ export function placesMockHandlers(): Record<
       changed();
       return next;
     },
+    recordings_in_drives: () => recordingsInDrives(),
     // As long as Rust takes to see a processor work.
     device_facts: () => new Promise((answer) => setTimeout(() => answer(facts()), 500)),
     keeper_windows: () => windows(),

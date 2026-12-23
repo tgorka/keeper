@@ -10951,7 +10951,11 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   //
   // Two sessions: one already transcribed (Show transcript), one with media and
   // no transcript yet (Transcribe, whose job the transcription mock drives).
-  search_recordings: () => {
+  // Both are in a plain folder: a search in one drive finds neither.
+  search_recordings: (payload) => {
+    if ((payload.filter as { profileId?: string | null } | undefined)?.profileId) {
+      return { rows: [], total: 0 } satisfies RecordingSearchVm;
+    }
     const rows: RecordingSearchVm["rows"] = [
       {
         sessionId: "01JREC0000000000000000KELLY",

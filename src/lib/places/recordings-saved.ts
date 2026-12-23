@@ -1,0 +1,348 @@
+/**
+ * What was recorded, for the Recordings place (`recordings.tsx`): the index of the recordings on this
+ * device's disk, and what the drives' rows name, which may have none of its files here (graph-modules
+ * E03 S2). A chunk of its own, which comes once the map has drawn.
+ *
+ * Rust reads both; here they are only put together. A recording both know is one, matched by its drive
+ * and its folder in it: the index says its title, its length and what plays, the rows whether its files
+ * are here.
+ */
+import { logFailure } from "@/lib/failure";
+import {
+  listenRecordingRemoved,
+  listenRecordingsReconciled,
+  type RecordingProfileVm,
+  type RecordingsInDriveVm,
+  recordingDestinationProfiles,
+  recordingsInDrives,
+  recordingsReconcileNow,
+  searchRecordings,
+} from "@/lib/ipc/client";
+import type { DriveRecordingVm } from "@/lib/ipc/gen/DriveRecordingVm";
+import { AGAIN_MS } from "./drive-folders";
+import { driveName } from "./drive-name";
+import type { RecordingsState, SavedRecording, SavedRecordings } from "./recordings";
+
+/** The newest recordings the stone lists, of all drives together. */
+export const ROWS_READ = 50;
+/** How old the list may be while somebody looks: what other devices record says nothing here. */
+export const LIST_STANDS_MS = 60_000;
+/** The index hears of a finished recording a moment after it is saved: asked again after these. */
+const INDEX_WAITS_MS = [1_000, 3_000, 10_000];
+
+/** What the index holds: its newest, all there are, and how many of each drive. */
+export interface Indexed {
+  rows: readonly SavedRecording[];
+  total: number;
+  inDrive: ReadonlyMap<string, number>;
+}
+
+const EVERY = {
+  query: "",
+  tags: [],
+  participant: null,
+  startTs: null,
+  endTs: null,
+  durability: null,
+  profileId: null,
+  limit: ROWS_READ,
+};
+
+/** The index's newest and which drive each is in: it answers that a drive at a time. */
+export async function readIndex(profiles: readonly RecordingProfileVm[]): Promise<Indexed> {
+  const { rows, total } = await searchRecordings(EVERY);
+  const keptIn = new Map<string, string>();
+  const inDrive = new Map<string, number>();
+  if (rows.length > 0) {
+    await Promise.all(
+      profiles.map(async ({ id }) => {
+        try {
+          const found = await searchRecordings({ ...EVERY, profileId: id });
+          inDrive.set(id, found.total);
+          for (const { sessionId } of found.rows) keptIn.set(sessionId, id);
+        } catch (raw) {
+          // Its recordings are matched by where they lie alone.
+          logFailure("places.recordings.drive")(raw);
+        }
+      }),
+    );
+  }
+  return {
+    rows: rows.map((hit) => ({ ...hit, profileId: keptIn.get(hit.sessionId) ?? null })),
+    total,
+    inDrive,
+  };
+}
+
+/**
+ * A folder as both sides spell it: a disk may keep a letter and its accent apart, and a role may name
+ * its folder in other capitals. A drive has no two folders that differ in these alone.
+ */
+const spelled = (path: string) =>
+  path.split("/").filter(Boolean).join("/").normalize("NFC").toLowerCase();
+
+/** The moment a folder's name says, on this device's clock: the name says no zone. */
+function recordedMs({ recordedAt }: DriveRecordingVm): number | null {
+  const ms = recordedAt === null ? Number.NaN : Date.parse(recordedAt);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/** What stands in the list for a recording that only its drive's rows know. */
+const ofRows = (at: RecordingsInDriveVm, row: DriveRecordingVm): SavedRecording => ({
+  sessionId: `${at.domain}/${row.folderId}`,
+  relativePath: row.folder,
+  absolutePath: "",
+  title: row.title,
+  startedTs: recordedMs(row),
+  endedTs: null,
+  durationMs: null,
+  totalBytes: row.sizeBytes,
+  durability: "",
+  tags: [],
+  playablePath: null,
+  transcript: null,
+  transcribable: false,
+  profileId: at.profileId,
+  domain: at.domain,
+  elsewhere: !row.here,
+});
+
+const missing = (names: readonly string[]) =>
+  `The recordings of ${names.join(" and ")} could not be read, so some may be missing here.`;
+
+/** The drives that could not be read, by name; of a domain that did not open its name is all there is. */
+function unreadSaid(drives: readonly RecordingsInDriveVm[]): string | undefined {
+  const here = drives.flatMap(({ domain, drive }) => (drive === null ? [] : [{ domain, drive }]));
+  const names = drives
+    .filter(({ unread }) => unread)
+    .map(({ domain, drive }) => (drive === null ? domain : driveName({ domain, drive }, here)));
+  return names.length === 0 ? undefined : missing(names);
+}
+
+/**
+ * The index and the drives' rows as one list, newest first, and how many there are in all. `drives` is
+ * `null` where none answered: what is on this disk is listed all the same.
+ *
+ * `doubtful` are the recordings of a drive that was read which only one side has though both should: not
+ * sent yet, or the index is behind, since a folder renamed, removed or fetched there moves it only later.
+ */
+export function joined(
+  index: Indexed,
+  drives: readonly RecordingsInDriveVm[] | null,
+  profiles: readonly RecordingProfileVm[],
+): { saved: SavedRecordings; doubtful: string[] } {
+  if (drives === null) {
+    const { rows, total } = index;
+    return { saved: { rows, total, unread: missing(["your drives"]) }, doubtful: [] };
+  }
+  const doubtful: string[] = [];
+  const list: { hit: SavedRecording; ms: number }[] = [];
+  const add = (hit: SavedRecording, ms: number | null) =>
+    list.push({ hit, ms: ms ?? Number.NEGATIVE_INFINITY });
+  let { total } = index;
+  const taken = new Set<SavedRecording>();
+
+  for (const at of drives) {
+    if (at.profileId === null) continue;
+    const profile = profiles.find(({ id }) => id === at.profileId);
+    const root = profile?.subfolder ?? "";
+    const known = new Map<string, SavedRecording>();
+    for (const hit of index.rows) {
+      if (hit.profileId === at.profileId) known.set(spelled(`${root}/${hit.relativePath}`), hit);
+    }
+    // Which drive a recording is in may not be known: then where it lies on this disk says it.
+    const lies = (folder: string) =>
+      index.rows.find(
+        (hit) =>
+          hit.profileId === null &&
+          !taken.has(hit) &&
+          (profile === undefined || hit.absolutePath.startsWith(`${profile.recordingsRoot}/`)) &&
+          `/${spelled(hit.absolutePath)}`.endsWith(`/${folder}`),
+      );
+    let found = 0;
+    let oldest = Number.POSITIVE_INFINITY;
+    for (const row of at.recordings) {
+      const folder = spelled(row.folder);
+      const hit = known.get(folder) ?? lies(folder);
+      const ms = recordedMs(row) ?? row.changedMs;
+      oldest = Math.min(oldest, ms ?? Number.NEGATIVE_INFINITY);
+      if (hit === undefined) {
+        add(ofRows(at, row), ms);
+        if (row.here) doubtful.push(`${at.profileId}/${folder}`);
+      } else {
+        const { domain, profileId } = at;
+        add({ ...hit, domain, profileId, elsewhere: !row.here }, hit.startedTs ?? ms);
+        taken.add(hit);
+        found += 1;
+        known.delete(folder);
+      }
+    }
+    // What is left is on this disk alone, not sent yet; or, of more than a page, older than the page.
+    const cut = at.recordings.length < at.total;
+    let unsent = 0;
+    for (const [folder, hit] of known) {
+      if (!cut || (hit.startedTs ?? Number.NEGATIVE_INFINITY) > oldest) {
+        unsent += 1;
+        if (!at.unread) doubtful.push(`${at.profileId}/${folder}`);
+      }
+      add({ ...hit, domain: at.domain }, hit.startedTs);
+      taken.add(hit);
+    }
+    const inIndex = index.inDrive.get(at.profileId) ?? found;
+    // The index lists a page: it may hold more of the drive than was compared here.
+    total += Math.max(at.total + unsent, inIndex) - inIndex;
+  }
+  for (const hit of index.rows) if (!taken.has(hit)) add(hit, hit.startedTs);
+
+  list.sort((a, b) => (a.ms === b.ms ? 0 : b.ms - a.ms));
+  return {
+    saved: {
+      rows: list.slice(0, ROWS_READ).map(({ hit }) => hit),
+      total: Math.max(total, Math.min(list.length, ROWS_READ)),
+      unread: unreadSaid(drives),
+    },
+    doubtful,
+  };
+}
+
+type Say<K extends "profiles" | "saved"> = (
+  next: (now: RecordingsState[K]) => RecordingsState[K],
+) => unknown;
+
+/** What was asked about already, for as long as this window lives: the index is brought up once for each. */
+const asked = new Set<string>();
+
+/** Has the index read the folders again where it may be behind; it says so when it has. */
+function bringUp(doubtful: readonly string[]): void {
+  const unasked = doubtful.filter((one) => !asked.has(one));
+  if (unasked.length === 0) return;
+  for (const one of unasked) asked.add(one);
+  recordingsReconcileNow().catch(logFailure("places.recordings.reconcile"));
+}
+
+export interface Following {
+  /** Whether somebody can see the list now: only then it is kept fresh. */
+  look(seen: boolean): void;
+  /** The folder of a session that has ended and is not listed yet, or `null`: it is asked for soon. */
+  expect(folder: string | null): void;
+  stop(): void;
+}
+
+/**
+ * Says what was recorded, now and whenever it is another, until it is stopped: at once when keeper says
+ * that the index moved, else as long as somebody looks, and sooner where something could not be read.
+ */
+export function followSaved(sayProfiles: Say<"profiles">, saySaved: Say<"saved">): Following {
+  let live = true;
+  /** `null` until it was said once: the first word is no coming back. */
+  let seen: boolean | null = null;
+  let expected: string | null = null;
+  /** Reads since `expected` was asked for. */
+  let waits = 0;
+  /** Reads in a row that something was missing from. */
+  let tries = 0;
+  let readAtMs: number | null = null;
+  /** What the index said last, and the drives that keep recordings then: it says itself when it moved. */
+  let held: { index: Indexed; profiles: readonly RecordingProfileVm[] } | null = null;
+  let turn = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const next = () => {
+    clearTimeout(timer);
+    if (!live || readAtMs === null) return;
+    if (expected !== null && waits < INDEX_WAITS_MS.length) {
+      timer = setTimeout(() => {
+        waits += 1;
+        void anew();
+      }, INDEX_WAITS_MS[waits]);
+    } else if (seen) {
+      const stands = tries === 0 ? LIST_STANDS_MS : AGAIN_MS[Math.min(tries, AGAIN_MS.length) - 1];
+      timer = setTimeout(again, Math.max(0, readAtMs + stands - Date.now()));
+    }
+  };
+  /** The drives that keep recordings; `null` when they could not be read. */
+  const readProfiles = async (current: () => boolean) => {
+    try {
+      const profiles = await recordingDestinationProfiles();
+      if (current()) sayProfiles(() => profiles);
+      return profiles;
+    } catch (raw) {
+      logFailure("places.recordings.profiles")(raw);
+      // Without any, which drive a session goes into is not known.
+      if (current()) sayProfiles((now) => now ?? "failed");
+      return null;
+    }
+  };
+  const readHeld = async (current: () => boolean) => {
+    const profiles = await readProfiles(current);
+    const read = { index: await readIndex(profiles ?? []), profiles: profiles ?? [] };
+    if (current() && profiles !== null) held = read;
+    return read;
+  };
+  const again = async () => {
+    clearTimeout(timer);
+    turn += 1;
+    const mine = turn;
+    // What an earlier read brings is out of date.
+    const current = () => live && mine === turn;
+    let whole = false;
+    try {
+      const [{ index, profiles }, drives] = await Promise.all([
+        held ?? readHeld(current),
+        recordingsInDrives().catch((raw: unknown) => {
+          logFailure("places.recordings.drives")(raw);
+          return null;
+        }),
+      ]);
+      if (!current()) return;
+      const { saved, doubtful } = joined(index, drives, profiles);
+      // The same list is the same value: nothing is said again for it.
+      saySaved((now) => (JSON.stringify(now) === JSON.stringify(saved) ? now : saved));
+      whole = held !== null && saved.unread === undefined;
+      if (whole) bringUp(doubtful);
+    } catch (raw) {
+      logFailure("places.recordings.saved")(raw);
+      if (!current()) return;
+      // What was read before is still what is there.
+      saySaved((now) => now ?? "failed");
+    }
+    tries = whole ? 0 : tries + 1;
+    readAtMs = Date.now();
+    next();
+  };
+  /** The index may have moved: it is read again too. */
+  const anew = () => {
+    held = null;
+    return again();
+  };
+
+  const stops: (() => void)[] = [];
+  for (const listening of [listenRecordingsReconciled(anew), listenRecordingRemoved(anew)]) {
+    listening.then((stop) => {
+      if (live) stops.push(stop);
+      else stop();
+    }, logFailure("places.recordings.listen"));
+  }
+  void again();
+
+  return {
+    look(now) {
+      const came = now && seen === false;
+      seen = now;
+      // What could not be read may be there by now.
+      if (came && tries > 0) void again();
+      else next();
+    },
+    expect(folder) {
+      if (folder === expected) return;
+      expected = folder;
+      waits = 0;
+      next();
+    },
+    stop() {
+      live = false;
+      clearTimeout(timer);
+      for (const stop of stops) stop();
+    },
+  };
+}

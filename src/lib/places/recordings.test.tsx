@@ -13,7 +13,7 @@ import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabiliti
 import { homeStore } from "@/lib/stores/hidden-views";
 import { homeVm } from "@/test/home-vm";
 import type { DriveFolder } from "./drive-folders";
-import { publishedStore, showPlaces } from "./published";
+import { drawnStore, publishedStore, showPlaces } from "./published";
 import {
   IDLE_POLL_MS,
   lengthOf,
@@ -25,6 +25,7 @@ import {
   SPOKEN_LAG_MS,
   spokenTime,
 } from "./recordings";
+import { LIST_STANDS_MS } from "./recordings-saved";
 
 const NOW = Date.UTC(2026, 11, 22, 14, 0);
 const ROOT = "/home/ada/tgdrive/40-media/recordings";
@@ -484,6 +485,18 @@ describe("what Recordings says", () => {
     expect(later.face.rows[0].fresh).toBeUndefined();
   });
 
+  it("does not take another drive's recording of that minute for the one that runs", () => {
+    const other = hit("harbor-call", {
+      absolutePath: "",
+      domain: "beta",
+      relativePath: "40-media/recordings/2026/harbor-call",
+    });
+    const rows = (domain: string) =>
+      here({ status: LIVE, saved: { rows: [{ ...other, domain }], total: 1 } }).face.rows;
+    expect(rows("beta")).toHaveLength(1);
+    expect(rows(FOLDERS[0].domain)).toHaveLength(0);
+  });
+
   it("leaves the running one out of what is saved", () => {
     const place = here({
       status: LIVE,
@@ -542,6 +555,56 @@ describe("what Recordings says", () => {
     expect(plain.drive).toBeNull();
   });
 
+  it("lists every drive's with its mark, and says which are only on the server (E03-REQ-08, E03-REQ-09)", () => {
+    const does = deeds();
+    const rows = [
+      hit("a", { domain: "alpha", elsewhere: false }),
+      hit("b", { domain: "beta", elsewhere: true, profileId: "files-beta" }),
+      // Known by its drive's rows alone.
+      hit("c", {
+        domain: "alpha",
+        elsewhere: true,
+        absolutePath: "",
+        playablePath: null,
+        durationMs: null,
+      }),
+    ];
+    const place = here({ saved: { rows, total: 3 }, canReveal: true, do: does });
+    expect(place.face.rows.map(({ drive, detail }) => [drive?.domain, detail])).toEqual([
+      ["alpha", "48 min"],
+      ["beta", "On the server · 48 min"],
+      ["alpha", "On the server · 40 MB"],
+    ]);
+    const [played, far, unknown] = place.face.rows;
+    expect(played.target).toBeDefined();
+    expect([far.target, unknown.target]).toEqual([undefined, undefined]);
+    // The sign to play stands only where something plays.
+    expect(place.face.rows.map(({ icon }) => icon)).toEqual(["play", "drive", "drive"]);
+    // There is a folder to show only where the index says which.
+    expect(place.face.rows.map(({ acts }) => acts?.length)).toEqual([1, 1, 0]);
+    expect(place.face.lead).toBeNull();
+  });
+
+  it("names a drive that could not be read, and lists the others (E03-REQ-10)", () => {
+    const said = "The recordings of beta could not be read, so some may be missing here.";
+    const saved = { rows: [hit("a", { domain: "alpha" })], total: 1, unread: said };
+    const place = here({ saved });
+    expect(place.face.lead).toBe(said);
+    expect(place.face.rows).toHaveLength(1);
+    expect(place.reading.text).toBe("1 saved");
+    // Beside why nothing can be recorded, and under where the one that runs goes.
+    expect(here({ saved, setup: NOTHING }).face.lead).toBe(
+      `No sound server answers on this device. ${said}`,
+    );
+    const live = here({ saved, status: LIVE }).face;
+    expect([live.lead, live.note]).toEqual([here({ status: LIVE }).face.lead, said]);
+    // None is said to be empty that was not read, though this device records nothing itself.
+    const none = here({ setup: NOTHING, saved: { rows: [], total: 0, unread: said } });
+    expect(none.face.lead).toContain(said);
+    expect(none.face.empty).toBe("What was recorded could not be read.");
+    expect(none.reading.text).toBe("Not read yet");
+  });
+
   it.each([
     [0, "0 seconds"],
     [1_000, "1 second"],
@@ -576,6 +639,8 @@ const device = vi.hoisted(() => ({
   recordingDestinationProfiles: vi.fn(),
   recordingOpenPath: vi.fn(),
   searchRecordings: vi.fn(),
+  recordingsInDrives: vi.fn(),
+  recordingsReconcileNow: vi.fn(),
   listenRecordingsReconciled: vi.fn(),
   listenRecordingRemoved: vi.fn(),
   filesReadonlyRoots: vi.fn(),
@@ -598,7 +663,13 @@ const press = async (id: string) => {
   });
   return said;
 };
-const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+/** `ms` later, with the chunk of the list where it was asked for until then. */
+const pass = (ms: number) =>
+  act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+    await vi.dynamicImportSettled();
+    await vi.advanceTimersByTimeAsync(0);
+  });
 
 describe("the Recordings feed", () => {
   let session: RecordingStatusVm;
@@ -622,6 +693,8 @@ describe("the Recordings feed", () => {
       const rows = archive.filter(() => profileId === null || profileId === "files-tg");
       return { rows, total: rows.length };
     });
+    device.recordingsInDrives.mockResolvedValue([]);
+    device.recordingsReconcileNow.mockResolvedValue(true);
     device.listenRecordingsReconciled.mockResolvedValue(() => {});
     device.listenRecordingRemoved.mockResolvedValue(() => {});
     device.filesReadonlyRoots.mockResolvedValue([]);
@@ -854,6 +927,143 @@ describe("the Recordings feed", () => {
     await pass(IDLE_POLL_MS);
     expect(place()?.reading.tone).toBe("live");
     stop();
+  });
+
+  it("asks again until the archive has the one that ended, though each answer is the same", async () => {
+    session = status({ ...LIVE, state: "finalized", clock: undefined });
+    archive = [hit("a")];
+    showPlaces(["messages"]);
+    render(<RecordingsPlace />);
+    await pass(0);
+    const asked = () => device.recordingsInDrives.mock.calls.length;
+    expect(asked()).toBe(1);
+    await pass(1_000);
+    await pass(3_000);
+    expect(asked()).toBe(3);
+    expect(place()?.face.rows[0]).toMatchObject({ detail: "Just saved" });
+    archive = [hit("harbor-call", { endedTs: Date.now() }), hit("a")];
+    await pass(10_000);
+    expect(place()?.face.rows[0]).toMatchObject({ detail: "Just saved · 48 min" });
+    // It is there: nobody looks, and nothing is asked any more.
+    await pass(60_000);
+    expect(asked()).toBe(4);
+  });
+
+  it("has the index brought up once where it is behind, and reads it only when it moved", async () => {
+    let moved = () => {};
+    device.listenRecordingsReconciled.mockImplementation(async (heard: () => void) => {
+      moved = heard;
+      return () => {};
+    });
+    archive = [hit("old-name")];
+    device.recordingsInDrives.mockResolvedValue([
+      {
+        domain: "alpha",
+        drive: "main",
+        profileId: "files-tg",
+        recordings: [
+          {
+            folder: `${PROFILES[0].subfolder}/2026/new-name`,
+            folderId: "f1",
+            mediaIds: ["s1"],
+            sizeBytes: 4_000_000,
+            title: "new-name",
+            recordedAt: null,
+            changedMs: NOW - 7_200_000,
+            here: true,
+          },
+        ],
+        total: 1,
+        unread: false,
+      },
+    ]);
+    render(<RecordingsPlace />);
+    await pass(0);
+    expect(device.recordingsReconcileNow).toHaveBeenCalledOnce();
+    const searched = () => device.searchRecordings.mock.calls.length;
+    const before = searched();
+    // Every minute the drives' rows alone: a search of the index reads files.
+    await pass(LIST_STANDS_MS);
+    expect(device.recordingsInDrives).toHaveBeenCalledTimes(2);
+    expect(searched()).toBe(before);
+
+    archive = [hit("new-name")];
+    await act(async () => moved());
+    await pass(0);
+    expect(place()?.face.rows).toMatchObject([
+      { title: "new-name", detail: "48 min", icon: "play", drive: { domain: "alpha" } },
+    ]);
+    expect(place()?.reading.text).toBe("1 saved");
+    expect(device.recordingsReconcileNow).toHaveBeenCalledOnce();
+  });
+
+  it("reads the list once the map has drawn, and not before", async () => {
+    drawnStore.setState({ drawn: false });
+    render(<RecordingsPlace />);
+    await pass(60_000);
+    expect(device.searchRecordings).not.toHaveBeenCalled();
+    expect(device.recordingsInDrives).not.toHaveBeenCalled();
+    act(() => showPlaces([ID]));
+    await pass(0);
+    expect(device.recordingsInDrives).toHaveBeenCalledOnce();
+    expect(place()?.reading.text).toBe("New");
+  });
+
+  it("hears of a recording made elsewhere while somebody looks, and asks nothing while nobody does", async () => {
+    const made = {
+      folder: "media/recordings/2026/2026-12-22 1300 omi",
+      folderId: "f1",
+      mediaIds: ["s1"],
+      sizeBytes: 4_000_000,
+      title: "omi",
+      recordedAt: "2026-12-22T13:00",
+      changedMs: null,
+      here: false,
+    };
+    const alpha = {
+      domain: "alpha",
+      drive: "main",
+      profileId: "files-alpha",
+      recordings: [] as (typeof made)[],
+      total: 0,
+      unread: false,
+    };
+    device.recordingsInDrives.mockImplementation(async () => [structuredClone(alpha)]);
+    render(<RecordingsPlace />);
+    await pass(0);
+    expect(place()?.reading.text).toBe("New");
+    await pass(LIST_STANDS_MS);
+    expect(device.recordingsInDrives).toHaveBeenCalledTimes(2);
+
+    alpha.recordings = [made];
+    alpha.total = 1;
+    await pass(LIST_STANDS_MS);
+    expect(place()?.face.rows).toMatchObject([
+      { title: "omi", detail: "On the server · 4 MB", drive: { domain: "alpha" } },
+    ]);
+
+    act(() => showPlaces([]));
+    await pass(10 * LIST_STANDS_MS);
+    expect(device.recordingsInDrives).toHaveBeenCalledTimes(3);
+    // It is old by now: read as soon as somebody looks.
+    act(() => showPlaces([ID]));
+    await pass(0);
+    expect(device.recordingsInDrives).toHaveBeenCalledTimes(4);
+
+    // A drive that could not be read is asked again soon.
+    alpha.unread = true;
+    await pass(LIST_STANDS_MS);
+    expect(place()?.face.lead).toMatch(/^The recordings of alpha could not be read/);
+    // The same answer says nothing again.
+    const heard = vi.fn();
+    const stop = publishedStore.subscribe(heard);
+    await pass(3_000);
+    expect(device.recordingsInDrives).toHaveBeenCalledTimes(6);
+    expect(heard).not.toHaveBeenCalled();
+    stop();
+    alpha.unread = false;
+    await pass(10_000);
+    expect(place()?.face.lead).toBeNull();
   });
 
   it("stands on the node of its module where a drive has one, else in the drive's folder", async () => {

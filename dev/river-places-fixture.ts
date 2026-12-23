@@ -50,10 +50,9 @@ export function placesFixture(now = Date.now()): PlaceVm[] {
           {
             id: "r2",
             title: "Ferry office",
-            detail: "31 min",
-            icon: "play",
+            detail: "On the server · 31 min",
+            icon: "drive",
             drive: drive("tgdrive"),
-            target: nowhere,
           },
         ],
         empty: "Nothing recorded yet.",
