@@ -392,7 +392,9 @@ fn a_passage_the_model_cannot_take_is_passed_over() {
 /// does not say it is done before it is.
 #[test]
 fn a_busy_model_loses_no_meaning() {
-    struct Shared(Mutex<()>, AtomicBool);
+    /// Another has it now and then: for one question, for two and for three
+    /// on end. By count, not by time, so a slow machine sees the same.
+    struct Shared(AtomicUsize);
     impl Embedder for Shared {
         fn profile(&self) -> &str {
             "shared"
@@ -404,25 +406,13 @@ fn a_busy_model_loses_no_meaning() {
             Some(Ideas::vector(text))
         }
         fn passage(&self, text: &str) -> Option<Vec<f32>> {
-            let _held = self.0.try_lock().ok()?;
-            std::thread::sleep(Duration::from_millis(5));
-            Some(Ideas::vector(text))
+            let asked = self.0.fetch_add(1, Ordering::SeqCst);
+            let away = matches!(asked % 24, 7 | 14..=15 | 20..=22);
+            (!away).then(|| Ideas::vector(text))
         }
     }
-    let model = Arc::new(Shared(Mutex::default(), AtomicBool::new(false)));
-    let other = std::thread::spawn({
-        let model = Arc::clone(&model);
-        move || {
-            while !model.1.load(Ordering::SeqCst) {
-                let held = model.0.lock().expect("the model");
-                std::thread::sleep(Duration::from_millis(40));
-                drop(held);
-                std::thread::sleep(Duration::from_millis(120));
-            }
-        }
-    });
     let world = World::new();
-    for n in 0..80 {
+    for n in 0..60 {
         world.file(
             100 + n,
             ROOT,
@@ -430,14 +420,17 @@ fn a_busy_model_loses_no_meaning() {
             format!("Numer {n} mówi, że pies to lubi."),
         );
     }
+    let model = Arc::new(Shared(AtomicUsize::new(0)));
     let asked = world.follow(Some(model.clone()));
     until("all are said to be there", || {
         let ranking = asked.rank(GraphSearchMode::Meaning, "a dog");
         ranking.index.meaning == GraphSearchState::Ready
     });
-    model.1.store(true, Ordering::SeqCst);
-    other.join().expect("the other");
-    assert_eq!(asked.hits(GraphSearchMode::Meaning, "a dog").len(), 80);
+    assert!(
+        model.0.load(Ordering::SeqCst) > 48,
+        "it was away, and again"
+    );
+    assert_eq!(asked.hits(GraphSearchMode::Meaning, "a dog").len(), 60);
 }
 
 /// A model that ends in the middle of its work goes on when it is back.

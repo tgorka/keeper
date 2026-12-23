@@ -89,6 +89,13 @@ impl Mail {
     pub fn take(&self) -> Vec<(Vec<u8>, Embedded)> {
         std::mem::take(&mut *lock(&self.made))
     }
+
+    /// A refusal is in it that its writer has not taken out yet.
+    fn refused(&self) -> bool {
+        lock(&self.made)
+            .iter()
+            .any(|(_, embedded)| matches!(embedded, Embedded::Refused))
+    }
 }
 
 #[derive(Default)]
@@ -236,6 +243,12 @@ impl Encoder {
         if passages.closed {
             return;
         }
+        // Its writer goes on giving until it looks in its mail, and would have
+        // an encoder that has just refused asked again at once.
+        if passage.mail.refused() {
+            refuse(std::iter::once(passage));
+            return;
+        }
         passages.line.push_back(passage);
         if passages.embedding {
             return;
@@ -281,8 +294,12 @@ impl Encoder {
             let embedded = self.embed(&words);
             if matches!(embedded, Embedded::Refused) {
                 // It would refuse the rest as well: they are asked for again
-                // when their writers have waited a while.
-                refuse(lock(&self.passages).line.drain(..));
+                // when their writers have waited a while. All in one hold of
+                // the line, so [`Self::give`] finds it in the mail.
+                let mut passages = lock(&self.passages);
+                mail.put(digest, embedded);
+                refuse(passages.line.drain(..));
+                continue;
             }
             mail.put(digest, embedded);
         }
@@ -335,5 +352,77 @@ impl Encoder {
 fn refuse(passages: impl Iterator<Item = Passage>) {
     for passage in passages {
         passage.mail.put(passage.digest, Embedded::Refused);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// Refuses everything, and counts what it was asked for.
+    struct Refusing(AtomicUsize);
+
+    impl Embedder for Refusing {
+        fn profile(&self) -> &str {
+            "refusing"
+        }
+        fn dimensions(&self) -> usize {
+            1
+        }
+        fn query(&self, _: &str) -> Option<Vec<f32>> {
+            None
+        }
+        fn passage(&self, _: &str) -> Option<Vec<f32>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+    }
+
+    /// A writer that gives one passage after another is refused them all by
+    /// one refusal, those too that it gives after it, until it has looked in
+    /// its mail.
+    #[test]
+    fn what_is_given_after_a_refusal_is_refused_unasked() {
+        let refusing = Arc::new(Refusing(AtomicUsize::new(0)));
+        let encoder = Encoder::new(Arc::clone(&refusing) as Arc<dyn Embedder>);
+        let mail = Arc::new(Mail::default());
+        let give = |n: u8| {
+            encoder.give(Passage {
+                digest: vec![n],
+                words: format!("passage {n}"),
+                mail: Arc::clone(&mail),
+            });
+        };
+        let refused = |count: usize| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while lock(&mail.made).len() < count {
+                assert!(Instant::now() < until, "nothing came of it");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let asked = || refusing.0.load(Ordering::SeqCst);
+
+        give(1);
+        refused(1);
+        assert_eq!(asked(), 2, "with its words, and with plain ones");
+        give(2);
+        give(3);
+        refused(3);
+        assert_eq!(asked(), 2, "not asked again");
+        let made = mail.take();
+        assert!(made.iter().all(|(_, e)| matches!(e, Embedded::Refused)));
+        assert_eq!(
+            made.into_iter()
+                .map(|(digest, _)| digest)
+                .collect::<Vec<_>>(),
+            [[1], [2], [3]]
+        );
+
+        // Its writer knows now, and says itself when it asks again.
+        give(4);
+        refused(1);
+        assert_eq!(asked(), 4);
     }
 }
