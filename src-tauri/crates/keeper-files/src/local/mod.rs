@@ -185,13 +185,18 @@ impl Reach {
             everywhere: floor.is_some(),
             ..Self::default()
         };
-        for rule in rules {
-            // `**/name` and `name` are one rule (`keeper_folder::exclude::anchor`).
+        // As they are compiled (`keeper_folder::exclude`): trimmed, a blank one is
+        // none, and `**/name` and `name` are one.
+        for rule in rules.iter().map(|rule| rule.trim()) {
+            if rule.is_empty() {
+                continue;
+            }
             let anywhere = rule.strip_prefix("**/").unwrap_or(rule);
             if !anywhere.contains('/') {
-                match plain(anywhere) {
-                    true => reach.named.push(anywhere.to_owned()),
-                    false => reach.everywhere = true,
+                if !plain(anywhere) {
+                    reach.everywhere = true;
+                } else if !reach.named.iter().any(|named| named == anywhere) {
+                    reach.named.push(anywhere.to_owned());
                 }
                 continue;
             }
@@ -1761,8 +1766,7 @@ impl Files {
                 continue;
             }
             // Its clock is asked first, as if nothing pinned it: a pinned file
-            // is on none, and most of the others are not due. What pins it now
-            // is asked again before it goes ([`Self::release_row`]).
+            // is on none, and most of the others are not due.
             if release_due_at(&ledger_row(row, false), ttl).is_none_or(|due| due > now) {
                 continue;
             }
@@ -1771,6 +1775,16 @@ impl Files {
             };
             let (_, path) = self.path_through(&entry, &mut folders)?;
             if self.pinned_by_one_of(&pins, &entry, &path)?.is_pinned() {
+                continue;
+            }
+            // Nothing pinned it when the pass began. What is let go is asked
+            // about anew: another device may have moved it since, or a folder
+            // above it, to a place a rule pins.
+            let Some(entry) = self.entry(&row.entry_id)? else {
+                continue;
+            };
+            let (_, path) = self.path_of(&entry)?;
+            if self.pinned_by(&name, &entry, &path)?.is_pinned() {
                 continue;
             }
             if attempts >= RELEASE_BUDGET_OBJECTS || bytes >= RELEASE_BUDGET_BYTES {
@@ -2168,20 +2182,40 @@ mod reach_tests {
             "_drive.toml",
         ];
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut coin = 0_u32;
+        let below_two = |coin: &mut u32| {
+            *coin += 1;
+            coin.is_multiple_of(2)
+        };
         let mut below = |most: usize| {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
             usize::try_from(state % most as u64).expect("a number")
         };
-        let (mut matched, mut passed_by) = (0, 0);
+        let (mut matched, mut passed_by, mut anchored, mut by_name) = (0, 0, 0, 0);
         for _ in 0..8_000 {
             let mut some = |names: &[&str], most: usize| {
                 let many = 1 + below(most);
                 let parts = (0..many).map(|_| names[below(names.len())]);
                 parts.collect::<Vec<_>>().join("/")
             };
-            let rules: Vec<String> = (0..2).map(|_| some(&PARTS, 4)).collect();
+            // Every other set begins with a folder or is a name, as a person's do.
+            let plain = below_two(&mut coin);
+            let rules: Vec<String> = (0..2)
+                .map(|_| {
+                    let rule = some(&PARTS, 4);
+                    let space = some(&["", " ", "\t"], 1);
+                    match plain {
+                        true => format!(
+                            "{space}{}/{}{space}",
+                            some(&NAMES, 1),
+                            some(&["**", "*", "**/a.md", &rule], 1)
+                        ),
+                        false => format!("{space}{rule}{space}"),
+                    }
+                })
+                .collect();
             if PatternSet::named("pin rules", &rules).is_err() {
                 continue;
             }
@@ -2191,6 +2225,12 @@ mod reach_tests {
                 let come_upon = found(&set.reach, &path);
                 if set.source_of(&path, Some(1)) == PinSource::Rule {
                     matched += 1;
+                    if !set.reach.everywhere {
+                        let named = path.rsplit('/').next().expect("a name");
+                        let named = set.reach.named.iter().any(|name| name == named);
+                        by_name += usize::from(named);
+                        anchored += usize::from(!named);
+                    }
                     assert!(come_upon, "{rules:?} match {path}: {:?}", set.reach);
                 } else {
                     passed_by += usize::from(!come_upon);
@@ -2198,8 +2238,8 @@ mod reach_tests {
             }
         }
         assert!(
-            matched > 5_000 && passed_by > 5_000,
-            "{matched} {passed_by}"
+            anchored > 1_000 && by_name > 100 && passed_by > 5_000,
+            "{matched} matched, {anchored} below a folder, {by_name} by name, {passed_by} passed by"
         );
     }
 

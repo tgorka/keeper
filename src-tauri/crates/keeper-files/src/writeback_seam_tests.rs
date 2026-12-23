@@ -1470,6 +1470,110 @@ fn what_changes_elsewhere_during_a_pass_is_not_made_again() {
     assert!(!folder.path().join("deleted.txt").exists());
 }
 
+/// Files the round brings on its own thread while a pass has listed their folder
+/// already, and does not find them there: nobody deleted them (5.11). Before the
+/// file is in the drive or after, in a folder that is here or in one that was
+/// not.
+#[test]
+fn a_file_fetched_during_a_pass_is_not_deleted() {
+    for (known_before, folder_here) in [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let world = World::new();
+        let folder = TempDir::new().expect("folder");
+        let mut dev = device(&world, folder.path());
+        let _ = two_files(&world, &dev);
+        let sub = world.server.mkdir("owner", &world.root, "sub");
+        if folder_here {
+            fs::create_dir(folder.path().join("sub")).expect("sub");
+        }
+        let cid = world.store.seed(b"new");
+        let server = Arc::clone(&world.server);
+        let make = move || server.create_file("owner", &sub, "n.txt", &cid, 3);
+        let made = Arc::new(std::sync::Mutex::new(known_before.then(&make)));
+        dev._replica.pull();
+        let (replica, keep) = (Arc::clone(&dev._replica), Arc::clone(&made));
+        dev.files.seam.after_walk = Some(once(move |files: &Files| {
+            keep.lock().unwrap().get_or_insert_with(&make);
+            replica.pull();
+            files
+                .materialize(&at("sub/n.txt"), &mut |_| {})
+                .expect("fetched");
+        }));
+        let mut passes = wb();
+        for _ in 0..3 {
+            let _ = dev.files.write_back(&mut passes).expect("pass");
+            dev._replica.pull();
+        }
+        let id = made.lock().unwrap().clone().expect("made");
+        assert!(world.live(&id), "{known_before} {folder_here}: deleted");
+        assert!(folder.path().join("sub/n.txt").is_file());
+        // And gone by the person's hand it goes.
+        fs::remove_file(folder.path().join("sub/n.txt")).expect("deleted");
+        let _ = dev.files.write_back(&mut passes).expect("pass");
+        assert!(!world.live(&id), "{known_before} {folder_here}: kept");
+    }
+}
+
+/// Another device moves a file, and the round follows it here, before the walk
+/// or after it: it is not at its old place and nobody deleted it.
+#[test]
+fn a_file_the_round_moves_during_a_pass_is_not_deleted() {
+    for after_the_walk in [false, true] {
+        let world = World::new();
+        let folder = TempDir::new().expect("folder");
+        let mut dev = device(&world, folder.path());
+        let (a, b) = two_files(&world, &dev);
+        let sub = world.server.mkdir("owner", &world.root, "sub");
+        dev._replica.pull();
+        let (server, replica, moved) = (
+            Arc::clone(&world.server),
+            Arc::clone(&dev._replica),
+            a.clone(),
+        );
+        let hook = once(move |files: &Files| {
+            server.move_entry("owner", &moved, &sub, "a.txt");
+            replica.pull();
+            files.follow_remote().expect("follow");
+        });
+        match after_the_walk {
+            true => dev.files.seam.after_walk = Some(hook),
+            false => dev.files.seam.after_check = Some(hook),
+        }
+        let events = world.server.events().len();
+        for _ in 0..3 {
+            let _ = dev.files.write_back(&mut wb()).expect("pass");
+            dev._replica.pull();
+        }
+        assert!(world.live(&a) && world.live(&b), "{after_the_walk}");
+        assert_eq!(sent_since(&world, events + 1), Vec::new());
+        assert!(folder.path().join("sub/a.txt").is_file());
+        assert!(!folder.path().join("a.txt").exists());
+    }
+}
+
+/// The person deletes a file here while another device moves it: the move wins.
+#[test]
+fn a_file_moved_elsewhere_before_its_delete_is_sent_stays() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let mut dev = device(&world, folder.path());
+    let (a, _) = two_files(&world, &dev);
+    let sub = world.server.mkdir("owner", &world.root, "sub");
+    dev._replica.pull();
+    fs::remove_file(folder.path().join("a.txt")).expect("deleted");
+    let (server, replica, moved) = (
+        Arc::clone(&world.server),
+        Arc::clone(&dev._replica),
+        a.clone(),
+    );
+    dev.files.seam.before_send = Some(once(move |_| {
+        server.move_entry("owner", &moved, &sub, "a.txt");
+        replica.pull();
+    }));
+    let _ = dev.files.write_back(&mut wb()).expect("pass");
+    assert!(world.live(&a));
+}
+
 /// A drive with something of everything a pass decides about, one pass after it
 /// was recorded: a file and a folder the person made, one of each they deleted
 /// and renamed, and files deleted and moved elsewhere.
@@ -1645,9 +1749,14 @@ fn a_round_and_a_pass_cost_what_is_here() {
     let rules = ["10-notes/**", "_drive.toml"].map(str::to_owned);
     dev.files.set_pin_rules(DRIVE, &rules).expect("rules");
     let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let count = Arc::clone(&asked);
+    // Those that look at every entry's row.
+    let over_all = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (count, all) = (Arc::clone(&asked), Arc::clone(&over_all));
     dev._replica.listen(move |sql, _| {
-        count.fetch_add(usize::from(sql.contains("files_entries")), Ordering::SeqCst);
+        let entries = sql.contains("files_entries");
+        let one = sql.contains("parent_id = ?") || sql.contains("WHERE id = ?");
+        count.fetch_add(usize::from(entries), Ordering::SeqCst);
+        all.fetch_add(usize::from(entries && !one), Ordering::SeqCst);
         Ok(())
     });
     dev.files.on_round().expect("round");
@@ -1656,9 +1765,200 @@ fn a_round_and_a_pass_cost_what_is_here() {
     assert!(!folder.path().join("20-far/folder 7").exists());
     let _ = dev.files.write_back(&mut wb()).expect("pass");
     asked.store(0, Ordering::SeqCst);
+    over_all.store(0, Ordering::SeqCst);
     dev.files.on_round().expect("round");
     let round = asked.swap(0, Ordering::SeqCst);
+    let named = over_all.swap(0, Ordering::SeqCst);
     let _ = dev.files.write_back(&mut wb()).expect("pass");
     let pass = asked.load(Ordering::SeqCst);
     assert!(round < 40 && pass < 40, "{round} and {pass} for two files");
+    // One for the name a rule gives, one for the conflict copies.
+    assert_eq!((named, over_all.load(Ordering::SeqCst)), (1, 1));
+}
+
+/// A folder is read from the drive before it is listed on the disk (5.11), also
+/// one no file of this device is in: deleted elsewhere right after, it is one
+/// the drive held, and is not made again.
+#[test]
+fn a_folder_deleted_elsewhere_after_the_walk_is_not_made_again() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let docs = world.server.mkdir("owner", &world.root, "docs");
+    let sub = world.server.mkdir("owner", &docs, "sub");
+    let mut dev = device(&world, folder.path());
+    fs::create_dir_all(folder.path().join("docs/sub")).expect("here");
+    let (server, replica) = (Arc::clone(&world.server), Arc::clone(&dev._replica));
+    dev.files.seam.after_walk = Some(once(move |_| {
+        server.delete_entry("owner", &sub);
+        replica.pull();
+    }));
+    let events = world.server.events().len();
+    let _ = dev.files.write_back(&mut wb()).expect("pass");
+    assert_eq!(sent_since(&world, events + 1), Vec::new());
+}
+
+/// A round brings the files the rules pin, of any shape, and each once: those
+/// whose path a rule matches, in any folder of the drive's live tree (5.11).
+#[test]
+fn a_round_brings_what_the_rules_match() {
+    const RULES: [&str; 14] = [
+        "a/**",
+        " a/b/** ",
+        "a.md",
+        "**/a.md",
+        "*.md",
+        "b/*.md",
+        "b/**/a.md",
+        "c/a.md",
+        "{a,b}/c/*",
+        "[ab]/**",
+        "A/**",
+        "**/c/**",
+        "\ta.md",
+        "",
+    ];
+    const NAMES: [&str; 4] = ["a", "b", "c", "A b"];
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = |most: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % most as u64).expect("a number")
+    };
+    let (mut brought, mut left) = (0, 0);
+    for round in 0..40 {
+        let world = World::new();
+        let folder = TempDir::new().expect("folder");
+        let dev = device(&world, folder.path());
+        let mut dirs = vec![(world.root.clone(), String::new())];
+        let mut files = Vec::new();
+        for n in 0..14 {
+            let (parent, above) = dirs[below(dirs.len())].clone();
+            let name = NAMES[below(NAMES.len())];
+            let rel = if above.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{above}/{name}")
+            };
+            if !dirs.iter().any(|(_, known)| *known == rel) {
+                dirs.push((world.server.mkdir("owner", &parent, name), rel));
+            }
+            let (parent, above) = dirs[below(dirs.len())].clone();
+            let name = ["a.md", "b.md", "a.txt"][n % 3];
+            let rel = if above.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{above}/{name}")
+            };
+            if !files.contains(&rel) {
+                let cid = world.store.seed(rel.as_bytes());
+                let size = u64::try_from(rel.len()).expect("size");
+                world.server.create_file("owner", &parent, name, &cid, size);
+                files.push(rel);
+            }
+        }
+        dev._replica.pull();
+        let rules: Vec<String> = (0..1 + below(3))
+            .map(|_| RULES[below(RULES.len())].to_owned())
+            .collect();
+        dev.files.set_pin_rules(DRIVE, &rules).expect("rules");
+        let set = keeper_folder::exclude::PatternSet::named("pin rules", &rules).expect("rules");
+        let report = dev.files.on_round().expect("round");
+        let mut arrived: Vec<String> = report.pins.into_iter().flat_map(|p| p.arrived).collect();
+        arrived.sort();
+        let mut expected = files.clone();
+        expected.retain(|rel| set.matches(Path::new(rel)));
+        expected.sort();
+        assert_eq!(arrived, expected, "{round}: {rules:?} of {files:?}");
+        for rel in &files {
+            assert_eq!(folder.path().join(rel).is_file(), expected.contains(rel));
+        }
+        brought += expected.len();
+        left += files.len() - expected.len();
+    }
+    assert!(brought > 80 && left > 80, "{brought} brought, {left} left");
+}
+
+/// A labelled file that two rules name and a third matches is told of once.
+#[test]
+fn a_file_three_rules_match_is_one() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dir = world.server.mkdir("owner", &world.root, "dir");
+    let cid = world.store.seed(b"d");
+    let id = world
+        .server
+        .create_file("owner", &dir, "_drive.toml", &cid, 1);
+    let dev = device(&world, folder.path());
+    let rules = ["_drive.toml", "**/_drive.toml", "dir/**"].map(str::to_owned);
+    dev.files.set_pin_rules(DRIVE, &rules).expect("rules");
+    dev._replica.hold_sources(DOMAIN, &id, &["x"]);
+    let report = dev.files.on_round().expect("round");
+    assert_eq!(report.pins[0].left_out, ["dir/_drive.toml"]);
+}
+
+/// A folder another device renames while a release lets its files go: what a
+/// rule pins at its new place stays, whether or not a pass has moved it here
+/// yet, and so does what is known of it.
+#[test]
+fn a_release_lets_go_of_nothing_that_was_moved_to_a_pinned_place() {
+    for followed in [false, true] {
+        let world = World::new();
+        let folder = TempDir::new().expect("folder");
+        let dir = world.server.mkdir("owner", &world.root, "dir");
+        let mut ids = Vec::new();
+        for name in ["one", "two", "three"] {
+            let cid = world.store.seed(name.as_bytes());
+            let size = u64::try_from(name.len()).expect("size");
+            ids.push(world.server.create_file("owner", &dir, name, &cid, size));
+        }
+        let dev = device(&world, folder.path());
+        dev.files
+            .set_pin_rules(DRIVE, &["kept/**".to_owned()])
+            .expect("rules");
+        for name in ["dir/one", "dir/two", "dir/three"] {
+            dev.files.materialize(&at(name), &mut |_| {}).expect("here");
+        }
+        let _ = dev.files.write_back(&mut wb()).expect("pass");
+        let Device {
+            _replica: replica,
+            files,
+            _state,
+        } = dev;
+        let itself: Arc<std::sync::OnceLock<Arc<Files>>> = Arc::default();
+        let (server, root, inner) = (
+            Arc::clone(&world.server),
+            world.root.clone(),
+            Arc::clone(&itself),
+        );
+        let done = AtomicBool::new(false);
+        let files = Arc::new(files.with_probes(Probes {
+            clock: Arc::new(|| T0 + 3 * 24 * 60 * 60 * 1000),
+            space: Arc::new(|_| Ok(u64::MAX)),
+            open: Arc::new(move |_: &Path| {
+                if !done.swap(true, Ordering::SeqCst) {
+                    server.move_entry("owner", &dir, &root, "kept");
+                    replica.pull();
+                    if followed {
+                        let files = inner.get().expect("the files");
+                        files.follow_remote().expect("follow");
+                    }
+                }
+                OpenFileState::Closed
+            }),
+            ..Probes::default()
+        }));
+        let _ = itself.set(Arc::clone(&files));
+        let trigger = keeper_files_api::local::Trigger::Edge;
+        let reports = files.release(trigger).expect("release");
+        assert!(reports[0].released.len() <= 1, "{followed}: {reports:?}");
+        let known = |id: &String| files.local_store().row(id).expect("row").is_some();
+        assert!(ids.iter().filter(|id| known(id)).count() >= 2, "{followed}");
+        let place = if followed { "kept" } else { "dir" };
+        let here = ["one", "two", "three"].map(|name| folder.path().join(place).join(name));
+        assert!(
+            here.iter().filter(|path| path.is_file()).count() >= 2,
+            "{followed}"
+        );
+    }
 }

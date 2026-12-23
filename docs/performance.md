@@ -230,8 +230,8 @@ earlier flag is closed; a zero-wakeup idle would need the fallback removed, whic
 ## keeperd's memory after its rounds (story 5.10)
 
 keeperd looks at every drive again and again: a round every 30 seconds or so, a write-back pass at least
-every 60. For a drive with a folder here each of them may read the drive's whole list of files, which for
-175,000 of them takes some 160 MB for a few seconds. glibc keeps what a thread freed in that thread's arena,
+every 60. Until story 5.11 (the section below) each of them could read the whole list of files of a drive with
+a folder here, which for 175,000 of them took some 160 MB for a few seconds. glibc keeps what a thread freed in that thread's arena,
 and there may be eight arenas a core. So the memory grew with every thread that had once done it, and with
 the first questions of one letter on each: on a real computer from 1.5 GB after a start, the embedding model
 included, to 3.0 GB, where it stayed.
@@ -292,8 +292,11 @@ to the folder.
 | A write-back pass | 4.8 s | 0.2 s |
 | `RssAnon` of the process | 217 MB | 15 MB |
 
-This was the cause of the memory in the section before. The allocator's settings stay: other questions read much at
-once too.
+What still grows with the drive is one look at every entry's name: for the conflict copies in each pass, and in each
+round for every rule that is a name alone. For this drive that is some 40 ms each.
+
+The rounds were the larger part of the memory in the section before. The allocator's settings stay: questions of one
+letter and the window's own calls read much at once too.
 
 ## keeperd at idle on macOS (story E03 S2, E03-REQ-14)
 

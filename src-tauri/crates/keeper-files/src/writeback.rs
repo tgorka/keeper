@@ -1239,6 +1239,15 @@ impl Scan<'_> {
     }
 }
 
+/// What a pass knows of a drive before it looks at the disk.
+struct Before<'f> {
+    tree: LiveTree<'f>,
+    /// The conflict copies live in the drive.
+    copies: Vec<String>,
+    /// The files this device had, by their entries.
+    had: HashMap<String, Seen>,
+}
+
 /// The conflict copies live in `tree`, by path: files whose name carries the
 /// copy marker (`keeper_paths::conflict::originals_of`, the readers' one shape).
 fn conflict_copies_in(tree: &LiveTree<'_>) -> Result<Vec<String>, FilesError> {
@@ -1294,6 +1303,8 @@ pub(crate) struct Seam {
     pub(crate) mount_root: Option<PathBuf>,
     /// Runs after a folder's binding is proven, before it is walked.
     pub(crate) after_check: Option<Hook>,
+    /// Runs after a folder was walked, before what was found is compared.
+    pub(crate) after_walk: Option<Hook>,
     /// Runs after the scans, before the first batch is sent.
     pub(crate) before_send: Option<Hook>,
     /// Runs after a fetch read its folder's binding, before it writes.
@@ -1455,27 +1466,37 @@ fn prune(root: &DirHandle, folders: &[&str]) {
     }
 }
 
+/// How many of `folders`, one below the other, the drive no longer holds live,
+/// counted from the deepest: those a delete below them may take with it.
+fn not_live_from_below(folders: &[&str], tree: &LiveTree<'_>) -> Result<usize, FilesError> {
+    let mut count = 0;
+    for depth in (1..=folders.len()).rev() {
+        let above = folders.get(..depth).unwrap_or_default();
+        if tree.at(&above.join("/"))?.is_some() {
+            break;
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
 /// Remove the folders a local delete emptied, deepest first, each through
 /// the handle of the folder above it (`chain[i]` is the folder at
-/// `folders[..i]`): only an empty one the drive no longer holds live (a
-/// folder still on the drive stays, or its absence would read as the
-/// person's delete), never the bound folder itself, and only as high as a
-/// handle is still open. A folder holding only the system's own files
+/// `folders[..i]`): only an empty one the drive no longer holds live, `most` of
+/// them ([`not_live_from_below`]; a folder still on the drive stays, or its
+/// absence would read as the person's delete), never the bound folder itself,
+/// and only as high as a handle is still open. A folder holding only the system's own files
 /// ([`os_metadata`]) is empty: they go with it. A folder holding anything
 /// else — keeper's own folder of a drive bound inside, an excluded name, a
-/// file saved meanwhile — stays and stops the climb, and so does one the drive
-/// cannot be asked about.
-fn prune_emptied(chain: &[Option<DirHandle>], folders: &[&str], tree: &LiveTree<'_>) {
-    for depth in (1..chain.len()).rev() {
+/// file saved meanwhile — stays and stops the climb.
+fn prune_emptied(chain: &[Option<DirHandle>], folders: &[&str], most: usize) {
+    for depth in (1..chain.len()).rev().take(most) {
         let (Some(Some(parent)), Some(above)) = (chain.get(depth - 1), folders.get(..depth)) else {
             return;
         };
         let Some(name) = above.last() else {
             return;
         };
-        if !matches!(tree.at(&above.join("/")), Ok(None)) {
-            return;
-        }
         let name = OsStr::new(name);
         if parent.remove_dir(name).is_err()
             && !(clear_os_metadata(parent, name) && parent.remove_dir(name).is_ok())
@@ -1766,8 +1787,10 @@ impl Files {
             // The drive is read before the disk: where each file and each
             // folder this device had lies in it, whether or not the disk still
             // has them, and then every folder just before the walk lists it.
+            let mut had: HashMap<String, Seen> = HashMap::new();
             for seen in self.local.seen_in(&row.drive)? {
                 tree.path_of(&seen.entry_id)?;
+                had.insert(seen.entry_id.clone(), seen);
             }
             if let Ok((dev, _)) = bound.dir.id() {
                 for entry in self.local.folder_ids(&row.drive, dev)?.keys() {
@@ -1775,16 +1798,21 @@ impl Files {
                 }
             }
             let copies = conflict_copies_in(&tree)?;
+            let before = Before { tree, copies, had };
             #[cfg(test)]
             if let Some(hook) = &self.seam.after_check {
                 hook(self);
             }
-            let disk = walk(bound.dir, &state.excludes, &tree)?;
+            let disk = walk(bound.dir, &state.excludes, &before.tree)?;
+            #[cfg(test)]
+            if let Some(hook) = &self.seam.after_walk {
+                hook(self);
+            }
             let mut scan = self.scan(
                 row.drive,
                 folder,
                 bound.generation,
-                (tree, copies),
+                before,
                 disk,
                 &waiting,
                 &state.excludes,
@@ -2208,12 +2236,15 @@ impl Files {
         if self.local.folder_generation(&seen.drive)?.as_deref() != Some(generation) {
             return Ok(TakeOut::Stayed);
         }
+        // Asked while the file is still there: nothing can fail between its
+        // end and that of the folders it leaves empty.
+        let emptied = not_live_from_below(folders, &rules.tree)?;
         if !self.remove_as_seen(dir, leaf, &sync, seen, generation) {
             return Ok(TakeOut::Stayed);
         }
         self.local.forget_seen(&seen.entry_id)?;
         self.local.delete_row(&seen.entry_id)?;
-        prune_emptied(&chain, folders, &rules.tree);
+        prune_emptied(&chain, folders, emptied);
         Ok(TakeOut::Removed)
     }
 
@@ -2759,14 +2790,13 @@ impl Files {
         Ok(waiting)
     }
 
-    /// `tree` comes with the conflict copies live in it.
     #[allow(clippy::too_many_arguments)]
     fn scan<'f>(
         &'f self,
         drive: String,
         folder: PathBuf,
         generation: String,
-        (tree, copies): (LiveTree<'f>, Vec<String>),
+        Before { tree, copies, had }: Before<'f>,
         mut disk: Disk,
         waiting: &Waiting,
         excludes: &Excludes,
@@ -2796,6 +2826,12 @@ impl Files {
             let key = fold_path(&seen.path);
             if entry.lifecycle != Lifecycle::Live {
                 gone_elsewhere.insert(key, seen);
+                continue;
+            }
+            // A file the round brought, or moved to another place, since the
+            // drive was read may have come after its folder was listed: that it
+            // is not on the disk says nothing yet, and the next pass looks.
+            if had.get(&entry.id) != Some(&seen) {
                 continue;
             }
             let here = tree
@@ -3730,6 +3766,12 @@ impl Files {
                 if entry.content_id.as_deref() != Some(vanished.seen.content_id.as_str())
                     || waiting.replaces.contains_key(&entry.id)
                 {
+                    continue;
+                }
+                // Moved elsewhere since the drive was read: a deletion never
+                // overrides that either.
+                let (drive, path) = self.path_of(&entry)?;
+                if drive != scan.drive || fold_path(&path) != fold_path(&vanished.seen.path) {
                     continue;
                 }
                 ids_gone.insert(entry.id.clone());

@@ -182,10 +182,19 @@ impl<'f> LiveTree<'f> {
     /// Reads what the drive holds in its folder at `rel`, if it holds one: from
     /// then on nothing that happens to the drive changes what is answered of it.
     pub(crate) fn read(&self, rel: &str) -> Result<(), FilesError> {
-        match self.at(rel)? {
-            Some(entry) if entry.kind == Kind::Dir => self.folder(&entry.id).map(|_| ()),
-            _ => Ok(()),
+        let mut at = vec![Rc::clone(&self.root)];
+        let names = rel.split('/').filter(|_| !rel.is_empty());
+        for fold in names.map(name_fold) {
+            let mut below = Vec::new();
+            for folder in at.iter().filter(|entry| entry.kind == Kind::Dir) {
+                below.extend(self.folder(&folder.id)?.named(&fold).cloned());
+            }
+            at = below;
         }
+        for folder in at.iter().filter(|entry| entry.kind == Kind::Dir) {
+            self.folder(&folder.id)?;
+        }
+        Ok(())
     }
 
     /// The path (in the real names) of the live entry `id`; `None` for one that
@@ -265,20 +274,20 @@ impl<'f> LiveTree<'f> {
     /// How many live entries are below the folder `entry` of this tree, itself
     /// not among them. It reads all of them.
     pub(crate) fn descendants(&self, entry: &Entry) -> Result<usize, FilesError> {
-        let mut count = 0;
+        // Two folders read at two moments may each hold the other.
+        let mut counted: HashSet<String> = HashSet::from([entry.id.clone()]);
         let mut stack = Vec::new();
         if entry.kind == Kind::Dir {
             stack.push(entry.id.clone());
         }
         while let Some(id) = stack.pop() {
             for child in &self.folder(&id)?.children {
-                count += 1;
-                if child.kind == Kind::Dir {
+                if counted.insert(child.id.clone()) && child.kind == Kind::Dir {
                     stack.push(child.id.clone());
                 }
             }
         }
-        Ok(count)
+        Ok(counted.len() - 1)
     }
 
     /// The live files of this tree that `named` names, with their paths.
@@ -509,7 +518,8 @@ pub(crate) mod tests {
     /// does.
     #[test]
     fn it_answers_as_the_whole_tree_does() {
-        let mut asked = 0;
+        // How many of the questions had an answer.
+        let mut answered = [0; 5];
         for seed in 1..=3_000 {
             let manifest = random(seed);
             let mut random = Random(seed);
@@ -520,7 +530,6 @@ pub(crate) mod tests {
             let mut paths: Vec<String> = whole.path_of.values().cloned().collect();
             paths.sort();
             for _ in 0..60 {
-                asked += 1;
                 let id = &ids[random.below(ids.len())];
                 // A path there is, or one with a name more, or fewer, or in
                 // other capitals.
@@ -531,7 +540,13 @@ pub(crate) mod tests {
                     2 => rel = rel.to_uppercase(),
                     _ => {}
                 }
-                match random.below(5) {
+                let question = random.below(5);
+                let known = whole.by_fold.contains_key(&fold_path(&rel));
+                answered[question] += usize::from(match question {
+                    0 => whole.path_of.contains_key(id),
+                    _ => known,
+                });
+                match question {
                     0 => assert_eq!(
                         tree.path_of(id).expect("read").as_deref(),
                         whole.path_of.get(id).map(String::as_str),
@@ -577,7 +592,7 @@ pub(crate) mod tests {
             expected.sort();
             assert_eq!(copies, expected, "{seed}: the copies");
         }
-        assert_eq!(asked, 180_000);
+        assert!(answered.iter().all(|found| *found > 5_000), "{answered:?}");
     }
 
     /// Whichever question fails, whoever asked is told, and never that there is
@@ -640,6 +655,40 @@ pub(crate) mod tests {
         let next = manifest.tree();
         assert_eq!(next.path_of("old").expect("read"), None);
         assert!(next.at("notes/new.md").expect("read").is_some());
+    }
+
+    /// Two folders that are moved into one another between their readings hold
+    /// each other, and what is below them is still counted once.
+    #[test]
+    fn folders_that_hold_each_other_are_counted_to_an_end() {
+        let manifest = Manifest::of([
+            entry("root", "root", "drive", Kind::Dir),
+            entry("x", "root", "x", Kind::Dir),
+            entry("d", "x", "d", Kind::Dir),
+            entry("f", "x", "f", Kind::File),
+        ]);
+        let tree = manifest.tree();
+        assert!(tree.path_of("f").expect("read").is_some());
+        manifest.put(entry("d", "root", "d", Kind::Dir));
+        manifest.put(entry("x", "d", "x", Kind::Dir));
+        let x = tree.at("x").expect("read").expect("x");
+        assert_eq!(tree.descendants(&x).expect("read"), 2);
+    }
+
+    /// Of two folders of one name both are read before the disk is.
+    #[test]
+    fn every_folder_of_a_name_is_read() {
+        let manifest = Manifest::of([
+            entry("root", "root", "drive", Kind::Dir),
+            entry("one", "root", "notes", Kind::Dir),
+            entry("two", "root", "Notes", Kind::Dir),
+            entry("old", "two", "old.md", Kind::File),
+        ]);
+        let tree = manifest.tree();
+        tree.read("NOTES").expect("read");
+        manifest.delete("old");
+        let found = tree.at("notes/old.md").expect("read");
+        assert_eq!(found.map(|found| found.id.clone()).as_deref(), Some("old"));
     }
 
     /// Only the folders on the way are read, and each once.
