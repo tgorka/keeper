@@ -608,6 +608,15 @@
             "capability": null,
             "tier": null
           }
+        },
+        {
+          "id": "calendar.view",
+          "module": "app",
+          "component": "calendar.view",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
         }
       ]
     },

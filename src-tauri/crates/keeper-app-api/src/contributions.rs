@@ -341,6 +341,10 @@ pub const NODE_OPEN_SLOT: &str = "node/open/v1";
 /// component id is its own id.
 pub const RECORDINGS_VIEW_FILL: &str = "recordings.view";
 
+/// Fill: what the calendar says on a node of the module `calendar` (D-62); its
+/// component id is its own id.
+pub const CALENDAR_VIEW_FILL: &str = "calendar.view";
+
 /// The modules whose slots the app module fills: `files`, the host of
 /// Files' header (story 123.7), optional so a list without it still starts.
 pub static REQUIRES: &[Requirement] = &[Requirement {
@@ -798,7 +802,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         SlotDecl {
             id: NODE_VIEW_SLOT,
             agents: false,
-            order: &[RECORDINGS_VIEW_FILL],
+            order: &[RECORDINGS_VIEW_FILL, CALENDAR_VIEW_FILL],
         },
         SlotDecl {
             id: NODE_CREATE_SLOT,
@@ -835,6 +839,13 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             id: RECORDINGS_VIEW_FILL,
             slot: NODE_VIEW_SLOT,
             component: RECORDINGS_VIEW_FILL,
+            condition: Condition::ALWAYS,
+        },
+        // Always: without a node of its module it is not on this device.
+        SlotFill {
+            id: CALENDAR_VIEW_FILL,
+            slot: NODE_VIEW_SLOT,
+            component: CALENDAR_VIEW_FILL,
             condition: Condition::ALWAYS,
         },
     ],
@@ -914,7 +925,7 @@ mod tests {
         assert_eq!(CONTRIBUTIONS.panel_kinds.len(), 3);
         // Files' header slot is the files module's since 123.7; a node has four.
         assert_eq!(CONTRIBUTIONS.slots.len(), 5);
-        assert_eq!(CONTRIBUTIONS.fills.len(), 3);
+        assert_eq!(CONTRIBUTIONS.fills.len(), 4);
     }
 
     /// E03-REQ-01, E03-REQ-03: a node's four slots take modules' fills alone,

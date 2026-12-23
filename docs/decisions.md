@@ -3068,6 +3068,37 @@ graph-modules E03 S2: the Recordings stone lists every recording of every drive,
   view, its search and the removal; a manifest fetched for its title, which is one request a recording.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
 
+## D-62 — The calendar is read from files of a drive, and its days are joined in the window
+
+Owner, 2026-12-23: private and company calendars stand on one stone of the map, and keeper gets no client of a
+calendar service. graph-modules E10 S1 fixes the file and how it is shown: [calendar.md](calendar.md).
+
+- **An agenda is a file**, one a calendar and month, `keeper.agenda.v1`. keeper owns the format and writes none; a
+  connection (D-56) brings them. No table of the server's schema was added for it, and an event is no node of the graph.
+- **One operation, one drive.** `calendar.days` reads the agendas of the domain it is asked about, from the drive a
+  connection's folder is in: the only one, or `main`. The window asks every drive for the same days and joins the
+  answers, as the map does it (D-47), so nothing that a program can ask sees two domains.
+- **Rust puts events on days.** The window computes no date: the answer names today, when it ends, and the ranges before,
+  after and around the days shown. A month of an agenda is the calendar's own time zone's, so the months within two days of
+  a range are read with it.
+- **The stone lists the days.** A module's view is data (D-57), so a week is the map's own list of seven days with their
+  events under them, and not a grid. Nothing under `src/components/graph-journey/` was changed for it. The view is
+  `src/lib/places/calendar.tsx`, like every feed: a feature's components may not import the map's types.
+- **A cancelled event says so in words.** It is left out unless a node of the drive's graph has its address as `$locator`;
+  then its row says *Cancelled* before the time. The map's rows have no struck-through text, and a word is heard as well.
+- **How old a calendar is** comes from the rows of its connection's runs on this device, by the rule `connections ls` has,
+  and only while the server is heard and every page of runs that decides it has arrived. Until graph-modules 11.5 joins
+  documents and runs in one view model, `keeper-daemon` reads them for this alone.
+- **What is not known is not called nothing.** A drive whose rows have not arrived gives no answer rather than no events, and
+  a file that is not read is named. The window asks again after five minutes, or after one while a drive gave no answer or a
+  calendar is late.
+- **What a file says is other people's words:** a title is one line of text without letters that nobody sees or that turn
+  others around, only an `https` address is a link, and the operation tells an agent that it reads data. The people
+  invited are not in its answer.
+- **Not on a phone, nor in `keeper-cli serve`:** the module is composed where the drives' modules are, in the desktop app
+  and `keeperd`.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
 ## D-63 — One topic is one stone of every drive, and its list stands by module
 
 Owner, 2026-12-23: a topic gathers pages, files, recordings and tasks of every drive, and one stone shows them by kind.

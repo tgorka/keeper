@@ -9,6 +9,7 @@ import type { Live, PlaceVm } from "@/components/graph-journey/places/contract";
 /** The order the map offers them in, and the order of its first flags. */
 export const PLACE_ORDER = [
   "recordings",
+  "calendar",
   "messages",
   "companion",
   "people",

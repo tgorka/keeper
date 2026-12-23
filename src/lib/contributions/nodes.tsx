@@ -14,6 +14,7 @@
  * bind, and on a binding nothing names.
  */
 import type { SlotFills } from "@/components/layout/slot";
+import { CALENDAR_SIGN, laterFeed } from "@/lib/places/later";
 import type { NodeAt } from "@/lib/places/module-nodes";
 import { RecordingsPlace } from "@/lib/places/recordings";
 
@@ -34,12 +35,19 @@ export interface NodeSlotProps {
   at: readonly NodeAt[];
 }
 
+/** Its code comes once the map has drawn, and only where a drive has the module's node. */
+const LateCalendarPlace = laterFeed<NodeSlotProps>(
+  CALENDAR_SIGN,
+  async () => ({ default: (await import("@/lib/places/calendar")).CalendarPlace }),
+  ({ at }) => at.length > 0,
+);
+
 /** What a module says on its node. */
 export const NODE_VIEW_SLOT = "node/view/v1";
 
 /** Slot → fill component id → what is mounted for it. */
 export const NODE_SLOTS: Readonly<Record<string, SlotFills<NodeSlotProps>>> = {
-  [NODE_VIEW_SLOT]: { "recordings.view": RecordingsPlace },
+  [NODE_VIEW_SLOT]: { "recordings.view": RecordingsPlace, "calendar.view": LateCalendarPlace },
   "node/create/v1": {},
   "node/settings/v1": {},
   "node/open/v1": {},
