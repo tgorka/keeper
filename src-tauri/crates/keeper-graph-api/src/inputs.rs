@@ -461,6 +461,32 @@ pub struct Level {
     pub chars: u32,
 }
 
+fn thousand() -> u32 {
+    1000
+}
+
+/// `graph.notes`: what the map says of the Markdown files in one folder of a
+/// drive and below it, from this device's rows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Notes {
+    pub target: Target,
+    pub drive: String,
+    /// The folder's path in the drive; the drive itself when empty.
+    #[serde(default)]
+    pub folder: String,
+    /// The `mark` of an answer held already: where nothing moved since, only
+    /// that is said.
+    #[serde(default)]
+    pub known: Option<String>,
+    /// The page cursor the previous page answered (`next`).
+    #[serde(default)]
+    pub after: Option<String>,
+    /// The most files of a page: 1 to 2000.
+    #[serde(default = "thousand")]
+    pub limit: u32,
+}
+
 /// `graph.watch` (RJ/AD-3, KD/AD-9): a tick after each replica commit that
 /// changes the domain's graph rows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

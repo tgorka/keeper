@@ -95,6 +95,7 @@ fn the_capture_window_keeps_its_own_commands() {
         "notes_capture_set_always_on_top",
         "notes_capture_close",
         "notes_save",
+        "notes_set_fields",
         "notes_open",
         "notes_close",
         "notes_capture_draft",

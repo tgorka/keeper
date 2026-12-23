@@ -1,8 +1,8 @@
 //! The graph module's catalogue (story 123.2; A-4): one operation per verb
-//! of `keeper-cli graph` — thirty-three (113.5's seventeen, 116.5's
+//! of `keeper-cli graph` — thirty-four (113.5's seventeen, 116.5's
 //! `annotate`, 117.5's `outline` and `neighbours`, and the river journey's
 //! `river`, `view-node`, `find`, `watch` and `edit`, RJ/AD-3, its search's
-//! `search`, `cypher` and `vocabulary`, JS/AD-1, `level`, plus three
+//! `search`, `cypher` and `vocabulary`, JS/AD-1, `level`, `notes`, plus three
 //! execution-scoped context reads) — each naming
 //! the `(server, domain)` pair it addresses at `/target`.
 //!
@@ -23,6 +23,7 @@ mod gate;
 mod inputs;
 mod journey_vm;
 mod level_vm;
+mod notes_vm;
 mod river_vm;
 pub mod schemas;
 mod search_vm;
@@ -33,13 +34,14 @@ pub use context::*;
 pub use gate::{edit_gate, edit_to_proposal, propose_gate, to_proposal, wire_gate};
 pub use inputs::{
     Acknowledge, Annotate, Cypher, Direction, Discard, Edit, Entity, EventId, Find,
-    GraphSearchMode, Inspect, Level, Neighbours, Outline, Page, ProposalRead, Proposals, Query,
-    Reverse, River, Search, Sync, Target, TargetOnly, Targeted, ViewNode, Vocabulary, Watch,
+    GraphSearchMode, Inspect, Level, Neighbours, Notes, Outline, Page, ProposalRead, Proposals,
+    Query, Reverse, River, Search, Sync, Target, TargetOnly, Targeted, ViewNode, Vocabulary, Watch,
 };
 pub use journey_vm::{
     GraphEditAnswerVm, GraphFindGroupVm, GraphFindHitVm, GraphFindVm, GraphWatchEventVm,
 };
 pub use level_vm::*;
+pub use notes_vm::{GraphNoteNodeVm, GraphNoteVm, GraphNotesVm};
 pub use river_vm::{
     node_link, GraphInspectorPropertyVm, GraphLocatorVm, GraphLock, GraphRiverBankVm,
     GraphRiverEdgeVm, GraphRiverFrameVm, GraphRiverLayout, GraphRiverLinkVm, GraphRiverNodeVm,
@@ -50,7 +52,7 @@ pub use search_vm::*;
 pub use ui_vm::{
     GraphCollectionItemVm, GraphCollectionsVm, GraphConnectionVm, GraphDomainVm, GraphDomainsVm,
     GraphEditResultVm, GraphEditVm, GraphFileVm, GraphIntentVm, GraphNeighbourhoodVm,
-    GraphNodeAnswerVm, GraphNodeRefVm, GraphNodeVm, GraphPendingVm, GraphPropertyVm,
+    GraphNodeAnswerVm, GraphNodeRefVm, GraphNodeVm, GraphPendingVm, GraphPropertyVm, GraphSaidVm,
     GraphStructureEdgeVm, GraphStructureNodeVm, GraphSuggestField, GraphSuggestionsVm,
     GraphSyncLineVm, GraphTagSuggestionVm, GraphTagVm, GraphTargetVm, GraphValueInput,
     GraphValueKind,
@@ -683,6 +685,16 @@ pub static OPERATIONS: &[OperationSpec] = &[
             (lean_defs::<Level>, lean::<GraphLevelVm>),
             &["graph", "level"],
             &["/node"],
+        )
+    },
+    OperationSpec {
+        page: FOUND,
+        ..read(
+            "graph.notes",
+            "what the map says of the Markdown files in one folder of a drive: each file's entry, its newest version and its node's title, description, tags and dates, from this device's replica",
+            (lean_defs::<Notes>, lean::<GraphNotesVm>),
+            &["graph", "notes"],
+            &["/drive"],
         )
     },
     base(

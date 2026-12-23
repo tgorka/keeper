@@ -29,7 +29,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::notes::index::NoteTagTerm;
+use crate::notes::index::{IndexEntry, NoteTagTerm, FIELD_LIST_SEPARATOR};
+use crate::notes::node_facts::FIELD_WAITING;
 use crate::notes::order::NoteOrder;
 use crate::vm::RecordingNoteTargetKind;
 
@@ -725,6 +726,11 @@ pub enum NoteBodyBatch {
         /// here: `u32` already emits `number`, and forcing it would erase the
         /// `| null` the option actually carries.
         cursor: Option<u32>,
+        /// What the note's node says, where its title, tags and dates live
+        /// there; left out for a note whose file says them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        node: Option<NoteNodeVm>,
     },
     /// Someone else changed the note and the local buffer is clean, so the new
     /// text can be applied in one `external`-annotated transaction without
@@ -749,11 +755,66 @@ pub enum NoteBodyBatch {
     /// adopts the block and the revision and nothing else: its buffer, dirty
     /// or not, still descends from what is on disk.
     Block { rev: String, frontmatter: String },
+    /// The note's node says something else now, or has gone or come: no byte of
+    /// the file moved for it.
+    Node { node: Option<NoteNodeVm> },
     /// The note moved. Its id is unchanged, so the editor retargets rather than
     /// closing.
     Renamed { path: String },
     /// The note no longer exists.
     Gone,
+}
+
+/// What a note's node says of it (graph-modules E06 S3): the properties panel
+/// shows this, and says nothing of what the file's own block says of the same.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NoteNodeVm {
+    pub title: String,
+    pub description: Option<String>,
+    /// The node's own tags; the `#tags` of the text are not among them.
+    pub tags: Vec<String>,
+    /// When the note was made, ms since the Unix epoch.
+    #[ts(type = "number")]
+    pub created_ms: i64,
+    /// When its newest version was written.
+    #[ts(type = "number")]
+    pub changed_ms: i64,
+    /// A change of it waits on this device to be sent.
+    pub waiting: bool,
+}
+
+impl NoteNodeVm {
+    /// What the node of `entry` says; `None` where the note has none.
+    #[must_use]
+    pub fn of(entry: &IndexEntry) -> Option<Self> {
+        let field = |key: &str| entry.fields.get(key).cloned();
+        entry.on_node().then(|| Self {
+            title: entry.title.clone(),
+            description: field("description"),
+            tags: field("tags").map_or_else(Vec::new, |tags| {
+                let tags = tags.split(FIELD_LIST_SEPARATOR);
+                tags.map(str::to_owned).collect()
+            }),
+            created_ms: entry.created_ms,
+            changed_ms: entry.updated_ms,
+            waiting: entry.fields.contains_key(FIELD_WAITING),
+        })
+    }
+}
+
+/// What a person sets of a note on its node, all of it one change. What is left
+/// out stays.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export)]
+pub struct NoteFieldsReq {
+    pub title: Option<String>,
+    /// Empty takes it away.
+    pub description: Option<String>,
+    pub add_tags: Vec<String>,
+    pub remove_tags: Vec<String>,
 }
 
 /// A batch of note-list operations on the changes channel.
@@ -1611,6 +1672,7 @@ mod tests {
             frontmatter: "---\nid: 01AAA\n---\n".to_owned(),
             text: "hello".to_owned(),
             cursor: Some(3),
+            node: None,
         };
         let json = serde_json::to_string(&reset).expect("serialize body batch");
         assert!(json.contains("\"kind\":\"reset\""), "json: {json}");

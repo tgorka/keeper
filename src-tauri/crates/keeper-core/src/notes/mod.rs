@@ -31,6 +31,7 @@ pub mod live_editor;
 pub mod media_block;
 pub mod merge;
 pub mod naming;
+pub mod node_facts;
 pub mod note_recording;
 pub mod okf;
 pub mod order;

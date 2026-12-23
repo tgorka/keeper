@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "7b029a401ee73d5b7904fc3de45e189143cf3e75cffebb2d0d796bd5d8659cd5";
+export const CATALOGUE_DIGEST = "2a96a785da7306b3202d8b04881cc275567e0800071ad75d60c95953cf2e3695";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -1811,6 +1811,7 @@ export type GraphEditVm = {
 } | {
   entry_id: string;
   kind: "add_entry";
+  said?: Record<string, unknown> | null;
   target?: string | null;
   text?: string | null;
   written?: boolean | null;
@@ -1822,6 +1823,13 @@ export type GraphEditVm = {
   kind: "sync_document";
   node_id: string;
   text: string;
+} | {
+  add_tags?: Array<string>;
+  description?: string | null;
+  kind: "set_fields";
+  node_id: string;
+  remove_tags?: Array<string>;
+  title?: string | null;
 } | {
   kind: "archive_tree";
   node_id: string;
@@ -2022,6 +2030,62 @@ export type GraphLocatorVm = {
 };
 
 export type GraphLock = "source" | "derived" | "server" | "none";
+
+export type GraphNoteNodeVm = {
+  captured: boolean;
+  created?: string | null;
+  description?: string | null;
+  from_template?: string | null;
+  from_template_id?: string | null;
+  id: string;
+  tags: Array<string>;
+  title: string;
+  waiting: boolean;
+};
+
+export type GraphNoteVm = {
+  changed_ms?: number | null;
+  content?: string | null;
+  entry: string;
+  here: boolean;
+  node?: GraphNoteNodeVm | null;
+  path: string;
+};
+
+/**
+ * `graph.notes`: what the map says of the Markdown files in one folder of a
+ * drive and below it, from this device's rows.
+ */
+export type GraphNotesInput = {
+  /**
+   * The page cursor the previous page answered (`next`).
+   */
+  after?: string | null;
+  drive: string;
+  /**
+   * The folder's path in the drive; the drive itself when empty.
+   */
+  folder?: string;
+  /**
+   * The `mark` of an answer held already: where nothing moved since, only
+   * that is said.
+   */
+  known?: string | null;
+  /**
+   * The most files of a page: 1 to 2000.
+   */
+  limit?: number;
+  target: GraphEditTarget;
+};
+
+export type GraphNotesOutput = {
+  mark: string;
+  next?: string | null;
+  notes: Array<GraphNoteVm>;
+  ok: boolean;
+  placed: boolean;
+  unchanged: boolean;
+};
 
 export type GraphPendingOutput = {
   entries?: Array<Record<string, unknown>>;
@@ -5075,6 +5139,12 @@ export interface CoreOperations {
     effect: "read";
     input: Neighbours;
     output: GraphHistoryOutput;
+  };
+  "graph.notes": {
+    kind: "query";
+    effect: "read";
+    input: GraphNotesInput;
+    output: GraphNotesOutput;
   };
   "graph.outline": {
     kind: "query";

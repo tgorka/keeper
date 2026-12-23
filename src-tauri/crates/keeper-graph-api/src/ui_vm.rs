@@ -305,6 +305,30 @@ pub enum GraphValueInput {
     Boolean(bool),
 }
 
+/// What a person said of a note they made, whose file is its text alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(export)]
+pub struct GraphSaidVm {
+    #[serde(default)]
+    #[ts(optional)]
+    pub title: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// It came from quick capture.
+    #[serde(default)]
+    pub captured: bool,
+    /// The template it was made from: its path in the vault, and its id.
+    #[serde(default)]
+    #[ts(optional)]
+    pub from_template: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub from_template_id: Option<String>,
+}
+
 /// One edit a person asks for. Every precondition (revisions) is read by
 /// Rust from the replica; the webview never sends one. `graph.edit` takes
 /// it as its input's `edit` (RJ/AD-3).
@@ -408,6 +432,16 @@ pub enum GraphEditVm {
         #[serde(default)]
         #[ts(optional)]
         written: Option<bool>,
+        /// What the person said of the file where its text does not: a note
+        /// made in keeper's notes is its text alone. It goes before what the
+        /// text says, in `inbox` too; on a node that is there already it goes
+        /// over no more than the file gave it. The schema says no more than an
+        /// object: only keeper's own window may send it, and what every caller
+        /// reads of this operation has a budget.
+        #[serde(default)]
+        #[schemars(with = "Option<serde_json::Map<String, serde_json::Value>>")]
+        #[ts(optional)]
+        said: Option<GraphSaidVm>,
     },
     /// A file or folder moved on its drive: its node held by the collection
     /// its path gives now, and by no other folder of the drive. Every other
@@ -422,6 +456,23 @@ pub enum GraphEditVm {
         node_id: String,
         before: String,
         text: String,
+    },
+    /// What a person says of a document, in one change: the members given, and
+    /// of its tags those that come and those that go. What the node says
+    /// already is no change.
+    SetFields {
+        node_id: String,
+        #[serde(default)]
+        #[ts(optional)]
+        title: Option<String>,
+        /// Empty takes it away.
+        #[serde(default)]
+        #[ts(optional)]
+        description: Option<String>,
+        #[serde(default)]
+        add_tags: Vec<String>,
+        #[serde(default)]
+        remove_tags: Vec<String>,
     },
     /// A node taken off the map with everything only it holds: what a
     /// deleted folder leaves. A member another collection holds, or whose

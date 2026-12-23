@@ -13,6 +13,7 @@ use std::sync::Mutex;
 
 pub mod companion;
 pub mod files;
+pub mod graph;
 pub mod harness;
 pub mod hub;
 pub mod jobs;

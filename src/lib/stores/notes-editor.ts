@@ -71,7 +71,7 @@
  */
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
-import type { NoteBodyBatch, NoteWriteVm } from "@/lib/ipc/client";
+import type { NoteBodyBatch, NoteNodeVm, NoteWriteVm } from "@/lib/ipc/client";
 
 /** Which kind of arrival raised the diff bar. */
 export type NotePendingKind = "external" | "diverged";
@@ -139,6 +139,11 @@ export interface NoteDocument {
    * keeps it byte for byte (FR-121).
    */
   frontmatter: string;
+  /**
+   * What the note's node says, or null where its file says its title, tags and
+   * dates itself. The properties panel shows this and not the block's own.
+   */
+  node: NoteNodeVm | null;
   /** Whether the buffer has diverged from `base` locally. */
   dirty: boolean;
   /** The note's vault-relative path, updated in place by a `renamed` batch. */
@@ -221,6 +226,7 @@ export const EMPTY_NOTE_DOCUMENT: NoteDocument = Object.freeze({
   rev: "",
   text: "",
   frontmatter: "",
+  node: null,
   dirty: false,
   path: null,
   cursor: null,
@@ -387,6 +393,7 @@ export function applyBodyBatch(vaultId: string, noteId: string, batch: NoteBodyB
           path: batch.path ?? null,
           dirty: false,
           cursor: batch.cursor,
+          node: batch.node ?? null,
           externalEdition: document.externalEdition + 1,
           pending: null,
           gone: false,
@@ -424,6 +431,8 @@ export function applyBodyBatch(vaultId: string, noteId: string, batch: NoteBodyB
         // keeper changed the block alone (a recording's tags): the buffer,
         // dirty or not, still descends from what is on disk.
         return { frontmatter: batch.frontmatter, rev: batch.rev };
+      case "node":
+        return { node: batch.node };
       case "renamed":
         return { path: batch.path };
       case "gone":
@@ -499,6 +508,11 @@ export function markSaved(vaultId: string, noteId: string, text: string, write: 
     conflictCopy: write.conflictCopy,
     error: null,
   }));
+}
+
+/** The person set something of the note's node, and this is what it says now. */
+export function adoptNode(vaultId: string, noteId: string, node: NoteNodeVm | null): void {
+  mutate(vaultId, noteId, () => ({ node }));
 }
 
 /** A write failed. The buffer is untouched — the words stay in front of the user. */

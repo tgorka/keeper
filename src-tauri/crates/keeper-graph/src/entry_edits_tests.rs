@@ -24,7 +24,7 @@ use crate::written::DomainKinds;
 const ROOT: u32 = 1;
 const DRIVE: u32 = 2;
 pub(crate) const NOTES: u32 = 3;
-const PLAN: u32 = 4;
+pub(crate) const PLAN: u32 = 4;
 const OLD: u32 = 5;
 const DEEP: u32 = 6;
 const SHARED: u32 = 7;
@@ -32,14 +32,14 @@ const MOVED: u32 = 8;
 const LISTS: u32 = 9;
 /// The drive's entries, each [`E`] past the node standing for it.
 pub(crate) const E: u32 = 5_000;
-const NEW: u32 = E + 100;
+pub(crate) const NEW: u32 = E + 100;
 const FOLDER: u32 = E + 101;
 const INNER: u32 = E + 102;
 const INBOX: u32 = E + 103;
 const MAIL: u32 = E + 104;
 const HIDDEN: u32 = E + 105;
 const NEW_INBOX: u32 = E + 106;
-const NEW_MAIL: u32 = E + 107;
+pub(crate) const NEW_MAIL: u32 = E + 107;
 
 fn entry(n: u32, parent: u32, name: &str, kind: &str, lifecycle: &str) -> RowOp {
     holding(n, parent, name, kind, lifecycle, None)
@@ -92,7 +92,7 @@ fn file(n: u32, more: Value) -> Value {
 
 /// `main/10-notes/{plan.md, old/{deep/, moved…}}`, `old` also holding a node
 /// `Lists` holds, and one whose file was moved out of it.
-fn seeded(replica: &SyncularReplica) {
+pub(crate) fn seeded(replica: &SyncularReplica) {
     let mut s = Seed::new();
     s.node(
         ROOT,
@@ -175,7 +175,7 @@ fn seeded(replica: &SyncularReplica) {
 }
 
 /// `key: value` lines: what the composition root's OKF reader would find.
-fn reads(_: &str, text: &str, rules: &DocumentRules) -> DocumentFacts {
+pub(crate) fn reads(_: &str, text: &str, rules: &DocumentRules) -> DocumentFacts {
     let mut facts = DocumentFacts::default();
     for line in text.lines() {
         let Some((key, value)) = line.split_once(": ") else {
@@ -235,7 +235,7 @@ pub(crate) struct World {
     sender: Sender,
 }
 
-fn world(link: LinkState, serve: Option<fn(&SyncularReplica, &Value)>) -> World {
+pub(crate) fn world(link: LinkState, serve: Option<fn(&SyncularReplica, &Value)>) -> World {
     let dir = tempdir().expect("dir");
     let replica = open(dir.path());
     seeded(&replica);
@@ -939,6 +939,36 @@ async fn a_saved_document_updates_only_what_it_gave() {
                      "before": before, "text": before}))
         .await;
     assert!(same.ok && !same.kept, "{same:?}");
+}
+
+/// E06-REQ-12: another program changes a note's title. It is taken where the
+/// node still holds what the file said before, and not where a person set
+/// another one since.
+#[tokio::test(flavor = "current_thread")]
+async fn a_title_another_program_changed_is_taken_only_from_the_old_one() {
+    let save = |before: &str| {
+        json!({"kind": "sync_document", "node_id": id(PLAN), "before": before,
+               "text": "title: Tides\n# Plan\n"})
+    };
+    let w = world(LinkState::Offline, None);
+    assert!(w.edit(save("title: Plan\n# Plan\n")).await.kept);
+    let all = w.waiting().await;
+    let [update] = ops(&all, "update_node")[..] else {
+        panic!("{all:?}");
+    };
+    assert_eq!(update["set"], json!({"title": "Tides"}));
+    assert_eq!(all.len(), 1);
+
+    let w = world(LinkState::Offline, None);
+    let mine = json!({"kind": "set_fields", "node_id": id(PLAN), "title": "My own"});
+    assert!(w.edit(mine).await.kept);
+    let answer = w.edit(save("title: Plan\n# Plan\n")).await;
+    assert!(answer.ok && !answer.kept, "{answer:?}");
+    let all = w.waiting().await;
+    assert_eq!(
+        ops(&all, "update_node")[0]["set"],
+        json!({"title": "My own"})
+    );
 }
 
 /// A document is read against what its drive declares and the names its domain

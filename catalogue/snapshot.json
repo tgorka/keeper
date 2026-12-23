@@ -11168,6 +11168,13 @@
                     "const": "add_entry",
                     "type": "string"
                   },
+                  "said": {
+                    "additionalProperties": true,
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
                   "target": {
                     "type": [
                       "string",
@@ -11230,6 +11237,48 @@
                   "node_id",
                   "before",
                   "text"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "add_tags": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "description": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "const": "set_fields",
+                    "type": "string"
+                  },
+                  "node_id": {
+                    "type": "string"
+                  },
+                  "remove_tags": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "title": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node_id"
                 ],
                 "type": "object"
               },
@@ -11414,6 +11463,7 @@
           "add_entry",
           "hold_entry",
           "sync_document",
+          "set_fields",
           "archive_tree"
         ],
         "/edit/mode": [
@@ -13070,6 +13120,232 @@
         "domain": "/target"
       },
       "summary": "a node's neighbours, or the nodes carrying a tag (online only)",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/drive"
+        ],
+        "words": [
+          "graph",
+          "notes"
+        ]
+      },
+      "concise": [
+        "/ok"
+      ],
+      "effect": "read",
+      "id": "graph.notes",
+      "input": {
+        "$defs": {
+          "Target": {
+            "additionalProperties": false,
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "`graph.notes`: what the map says of the Markdown files in one folder of a\ndrive and below it, from this device's rows.",
+        "properties": {
+          "after": {
+            "description": "The page cursor the previous page answered (`next`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "drive": {
+            "type": "string"
+          },
+          "folder": {
+            "default": "",
+            "description": "The folder's path in the drive; the drive itself when empty.",
+            "type": "string"
+          },
+          "known": {
+            "description": "The `mark` of an answer held already: where nothing moved since, only\nthat is said.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": 1000,
+            "description": "The most files of a page: 1 to 2000.",
+            "type": "integer"
+          },
+          "target": {
+            "$ref": "#/$defs/Target"
+          }
+        },
+        "required": [
+          "target",
+          "drive"
+        ],
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "GraphNoteNodeVm": {
+            "properties": {
+              "captured": {
+                "type": "boolean"
+              },
+              "created": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from_template": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from_template_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "tags": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "title": {
+                "type": "string"
+              },
+              "waiting": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "tags",
+              "waiting",
+              "captured"
+            ],
+            "type": "object"
+          },
+          "GraphNoteVm": {
+            "properties": {
+              "changed_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "content": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "entry": {
+                "type": "string"
+              },
+              "here": {
+                "type": "boolean"
+              },
+              "node": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/GraphNoteNodeVm"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "entry",
+              "here"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "mark": {
+            "type": "string"
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notes": {
+            "items": {
+              "$ref": "#/$defs/GraphNoteVm"
+            },
+            "type": "array"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "placed": {
+            "type": "boolean"
+          },
+          "unchanged": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "mark",
+          "unchanged",
+          "placed",
+          "notes"
+        ],
+        "type": "object"
+      },
+      "page": {
+        "cursor": "/after",
+        "limit": "/limit",
+        "next": "/next"
+      },
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "what the map says of the Markdown files in one folder of a drive: each file's entry, its newest version and its node's title, description, tags and dates, from this device's replica",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],

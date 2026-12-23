@@ -643,6 +643,7 @@ export type { NoteDeletePlanVm } from "./gen/NoteDeletePlanVm";
 export type { NoteDiffVm } from "./gen/NoteDiffVm";
 export type { NoteEmbedPathVm } from "./gen/NoteEmbedPathVm";
 export type { NoteEmbedVm } from "./gen/NoteEmbedVm";
+export type { NoteFieldsReq } from "./gen/NoteFieldsReq";
 export type { NoteFlag } from "./gen/NoteFlag";
 export type { NoteFolderVm } from "./gen/NoteFolderVm";
 export type { NoteGalleryItemVm } from "./gen/NoteGalleryItemVm";
@@ -656,6 +657,7 @@ export type { NoteLinkTargetVm } from "./gen/NoteLinkTargetVm";
 export type { NoteListOp } from "./gen/NoteListOp";
 export type { NoteListVm } from "./gen/NoteListVm";
 export type { NoteMarksVm } from "./gen/NoteMarksVm";
+export type { NoteNodeVm } from "./gen/NoteNodeVm";
 export type { NoteOrder } from "./gen/NoteOrder";
 export type { NoteOrderSource } from "./gen/NoteOrderSource";
 export type { NoteQueryCheckVm } from "./gen/NoteQueryCheckVm";
@@ -926,6 +928,7 @@ import type { NoteDeletePlanVm } from "./gen/NoteDeletePlanVm";
 import type { NoteDiffVm } from "./gen/NoteDiffVm";
 import type { NoteEmbedPathVm } from "./gen/NoteEmbedPathVm";
 import type { NoteEmbedVm } from "./gen/NoteEmbedVm";
+import type { NoteFieldsReq } from "./gen/NoteFieldsReq";
 import type { NoteFlag } from "./gen/NoteFlag";
 import type { NoteFolderVm } from "./gen/NoteFolderVm";
 import type { NoteGalleryScope } from "./gen/NoteGalleryScope";
@@ -934,6 +937,7 @@ import type { NoteIndexProgressVm } from "./gen/NoteIndexProgressVm";
 import type { NoteLinkTargetVm } from "./gen/NoteLinkTargetVm";
 import type { NoteListVm } from "./gen/NoteListVm";
 import type { NoteMarksVm } from "./gen/NoteMarksVm";
+import type { NoteNodeVm } from "./gen/NoteNodeVm";
 import type { NoteQueryCheckVm } from "./gen/NoteQueryCheckVm";
 import type { NoteQueryReq } from "./gen/NoteQueryReq";
 import type { NoteRailVm } from "./gen/NoteRailVm";
@@ -5849,6 +5853,20 @@ export async function notesRename(
   title: string,
 ): Promise<NoteRefVm> {
   return await invoke<NoteRefVm>("notes_rename", { vaultId, noteId, title });
+}
+
+/**
+ * Set a note's title, description or tags on its node, all of it one change and
+ * none of the file. Only for a note whose `node` the body channel gave: any
+ * other says these in its own block, which `notesSave` writes. Resolves with
+ * what the node says then; rejects with keeper's own sentence.
+ */
+export async function notesSetFields(
+  vaultId: string,
+  noteId: string,
+  fields: Partial<NoteFieldsReq>,
+): Promise<NoteNodeVm | null> {
+  return await invoke<NoteNodeVm | null>("notes_set_fields", { vaultId, noteId, fields });
 }
 
 /**

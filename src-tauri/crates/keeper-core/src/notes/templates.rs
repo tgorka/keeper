@@ -795,15 +795,23 @@ pub fn render_journal_note(
         None => (format!("# {title}\n"), None),
     };
     let front = Frontmatter::serialise_new(&pairs);
+    let from = applied.as_ref().map(|(rel, _)| (*rel).to_owned());
+    let (from_id, tags, properties) = applied.map_or_else(Default::default, |(_, expanded)| {
+        (expanded.source_id, expanded.tags, expanded.properties)
+    });
     JournalNote {
         text: format!("{front}\n{body}"),
         caret,
-        from: applied.map(|(rel, _)| rel.to_owned()),
+        from,
+        from_id,
+        body,
+        tags,
+        properties,
     }
 }
 
 /// What [`render_journal_note`] produced.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct JournalNote {
     /// The whole file: frontmatter, a blank line, then the body.
     pub text: String,
@@ -815,6 +823,13 @@ pub struct JournalNote {
     pub caret: Option<usize>,
     /// The template it came from, vault-relative, when one applied.
     pub from: Option<String>,
+    /// The template's own id.
+    pub from_id: Option<String>,
+    /// The body alone, and what the template gives the note beside it: a note
+    /// whose tags live on its node is written without them.
+    pub body: String,
+    pub tags: Vec<String>,
+    pub properties: Vec<(String, FieldValue)>,
 }
 
 /// Which shipped templates to write, in [`DEFAULT_TEMPLATES`] order.

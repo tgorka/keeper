@@ -3258,3 +3258,45 @@ rules are in `syncular/README.md` (*What a page says*) and `syncular/okf-format.
   person in a drive before 0.3 and where the version is not known, as in what a model is told; from 0.3 on only
   `human:` is one.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-75 — A note's title, tags and dates are its node's, and its file says the rest
+
+graph-modules E06 S3 turns the direction round for four fields of a note in a drive: title, description, tags and
+dates are set on its node and read from it. Everything else a note's frontmatter holds stays in the file.
+
+- **The index lays the map over the file.** The shell reads what the nodes say of a vault's files (`graph.notes`) and
+  hands it to `keeper-core` as plain values (`IndexEntry::under`), so the list, `tag:`, `date:`, `text:`, the sort,
+  links and the search follow at once. The cache keeps what each file alone says. `keeper-core` knows no graph.
+- **One edit is one change** (`graph.edit`'s `set_fields`), whatever it sets, and no file is written. It is planned
+  over the edits that wait, so a tag taken back before it was sent is none.
+- **A new note is its text.** Its title and tags are kept on this device until the drive has its entry, then one
+  `add_entry` makes its node with them (`said`), also in `inbox`, where the text says nothing of itself. A page nobody
+  has written in has no node. `keeper:written` is not set here, as D-64 has it. Where the import or another device
+  made the node first, it is told the same, but for a title or a description somebody gave it since.
+- **A path is no proof.** Two devices can make the same page while one is offline, and the drive then moves one of the
+  two files aside as a conflict copy. What was said of a new note goes with its file, never to the node of the other;
+  and a new note takes no name the drive still has.
+- **What only a file holds is in the file**, also of a new note: a pin or an archive mark a space asks for, and a
+  template's own keys (`status`, …). Those alone bring a block. The template it came from and that it was captured
+  would bring one to nearly every note, so they are in the node's `okf:extra.keeper`, where the import puts them.
+- **A bare note goes by its entry's id.** It is made and opened before there is one, so it has an id of its own at
+  first; that one goes on finding it, and is its id while an editor holds the note by it.
+- **A title follows its heading on the node** after three quiet seconds, only while the two agreed before, and only
+  over the title it followed: one that was set meanwhile, here or elsewhere, stays. A person who types a heading
+  spends one change on it and not one a save.
+- **A block changed on this device is told to the node** as the map tells a save (`sync_document`), by whichever
+  program, keeper's own writes of other keys among them: else the node would hold an older `status` than the file,
+  and the next edit elsewhere would be taken for a person's own value and left. The node is told once the drive holds
+  that very version and this device sent it. A version of another device is never told from here: it does not show
+  what became of the node since, and a tag a person took off would come back from every computer that was away. So
+  what a phone changes in a block, which knows no graph, stays in the file; and so does a change made here while
+  keeper was closed, where another device wrote in the file before keeper was open again. Text alone is never told.
+- **`private` in either place hides a note**, since a node can be behind its file and a note once shown cannot be
+  taken back. Where the file says it, keeper refuses to take the tag off and says why: no file is written for a tag.
+- **Last changed** is the time of the newest version (`mtime_ms`, else its event's), or the file's own where that is
+  newer here. No save spends one of the 100,000 changes a domain has.
+- **Not for** a vault in no drive, a drive that is not on the map, a phone, a note with no node here, and a saved
+  space: its name and query are its own editor's. A recording's note keeps the block keeper writes for it.
+- **Refused:** a clean-up of the blocks that exist; an `id` written into a bare file; a title kept in both places;
+  taking a value from the file because it is newer.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.

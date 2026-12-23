@@ -39,6 +39,7 @@ use keeper_core::notes::embed::{self, NoteEmbedPathVm, NoteEmbedVm};
 use keeper_core::notes::frontmatter::{FieldValue, Frontmatter};
 use keeper_core::notes::index::{IndexEntry, IndexSnapshot, TagTerms};
 use keeper_core::notes::live_editor::{self, split_note, LiveEditor, SaveBase};
+use keeper_core::notes::node_facts::MadeNote;
 use keeper_core::notes::search_index::{self, MatchWhy, SearchIndex, SEARCH_DB_FILE};
 use keeper_core::notes::template_update::{
     self, TemplateUpdateAppliedVm, TemplateUpdateApplyReq, TemplateUpdateOfferVm,
@@ -48,11 +49,11 @@ use keeper_core::notes::vm::{EmbeddingModelVm, NoteHitVm, NoteMarksVm, NoteSearc
 use keeper_core::notes::vm::{
     NoteAttachSourceVm, NoteAttachTargetVm, NoteAttachmentVm, NoteBodyBatch, NoteBodyVm,
     NoteChangeBatch, NoteConflictChoiceReq, NoteConflictVm, NoteCreateReq, NoteCreateVm, NoteCsvVm,
-    NoteDeletePlanVm, NoteDiffVm, NoteFlag, NoteFolderVm, NoteGalleryItemVm, NoteGalleryScope,
-    NoteGalleryVm, NoteIndexProgressVm, NoteLinkTargetVm, NoteListOp, NoteListVm, NoteQueryCheckVm,
-    NoteQueryReq, NoteRefVm, NoteRevisionVm, NoteRowVm, NoteSearchBatch, NoteSearchHitVm,
-    NoteSearchReq, NoteSpaceReq, NoteSpaceTermsVm, NoteSpaceVm, NoteTagNodeVm, NoteTagTreeVm,
-    NoteTemplateVm, NoteVaultVm, NoteWriteVm,
+    NoteDeletePlanVm, NoteDiffVm, NoteFieldsReq, NoteFlag, NoteFolderVm, NoteGalleryItemVm,
+    NoteGalleryScope, NoteGalleryVm, NoteIndexProgressVm, NoteLinkTargetVm, NoteListOp, NoteListVm,
+    NoteNodeVm, NoteQueryCheckVm, NoteQueryReq, NoteRefVm, NoteRevisionVm, NoteRowVm,
+    NoteSearchBatch, NoteSearchHitVm, NoteSearchReq, NoteSpaceReq, NoteSpaceTermsVm, NoteSpaceVm,
+    NoteTagNodeVm, NoteTagTreeVm, NoteTemplateVm, NoteVaultVm, NoteWriteVm,
 };
 use keeper_core::notes::vm::{NoteReleaseReq, NoteSpaceRefReq};
 use keeper_core::notes::{
@@ -215,6 +216,8 @@ struct BodySub {
     /// `notes_close` has let it go: a save that finds it `true` writes nothing,
     /// so no save can land after the release decided (AD-304).
     released: Mutex<bool>,
+    /// What the note's node said when this editor was last told.
+    node: Mutex<Option<NoteNodeVm>>,
 }
 
 /// The release gate of one subscription, tolerating poisoning like `lock_body`.
@@ -391,6 +394,15 @@ fn remember_pristine(data_dir: Option<&Path>, vault: &Vault, note: &NoteRefVm) {
     }
 }
 
+/// Whether THIS process made the note and nobody has written in it yet: `text`
+/// is what creation wrote. A save alone does not take a note off that list.
+pub(crate) fn is_untouched(note_id: &str, text: &str) -> bool {
+    PRISTINE_HELD.load(AtomicOrdering::Acquire) > 0
+        && pristine()
+            .get(note_id)
+            .is_some_and(|(_, note)| note.document == text)
+}
+
 /// Forget a pristine note, in memory and in its drive's row. Neither is
 /// touched unless this process remembered the note, so closing an ordinary
 /// note takes no lock while nothing is pristine and never costs registry IO.
@@ -464,6 +476,7 @@ fn unlink_untouched(vault: &Vault, rel: &str) -> Result<(), NotesError> {
     let path = notes_vault::contained(vault, rel)?;
     std::fs::remove_file(&path)
         .map_err(|error| NotesError::Name(format!("remove {rel}: {error}")))?;
+    crate::notes_nodes::gone(vault, rel);
     notes_vault::touch(&vault.id, vec![rel.to_owned()]);
     notes_vault::mark_dirty(&vault.id);
     Ok(())
@@ -622,7 +635,7 @@ fn rows_of(
         .iter()
         .map(|entry| {
             let head = heads.get(&entry.path);
-            let unread = notes_vault::is_unread(platform, head, &entry.id);
+            let unread = notes_vault::is_unread(platform, head, entry);
             row_of(vault_id, entry, head, unread)
         })
         .collect()
@@ -3531,6 +3544,9 @@ pub(crate) fn create_for_space(
             let (_, body_at) = Frontmatter::parse(&source);
             let body = source.get(body_at..).unwrap_or_default();
             let entry = notes_vault::index_written(&note.path, &source, &vault.spaces_prefix());
+            // Its tags may be its node's to say.
+            let said = crate::notes_nodes::facts(vault, &note.path).unwrap_or_default();
+            let entry = entry.under(&notes_vault::filed(&source), &said);
             if let Some(sentence) = seed::verdict(
                 &space.name,
                 &space.query,
@@ -3663,6 +3679,16 @@ pub(crate) fn create_note(
         }
         TemplateChoice::None => (None, Vec::new()),
     };
+    // A template's own tags are its node's to say, where it has one.
+    let applied = applied.map(|mut applied| {
+        if let TemplateChoice::Found { rel, .. } = &choice {
+            if let Some(tags) = tags_on_node(vault, rel) {
+                applied.tags = tags;
+            }
+        }
+        applied
+    });
+    let nothing_said = body_source.trim().is_empty();
     let (body, caret) = match &applied {
         Some(applied) if body_source.trim().is_empty() => (applied.body.clone(), applied.caret),
         Some(applied) => (format!("{}\n{body_source}", applied.body), applied.caret),
@@ -3700,6 +3726,8 @@ pub(crate) fn create_note(
         account_id: None,
         retriable: false,
     })?;
+    // Nor one the drive still has, or has and this device does not yet.
+    let taken = [taken, crate::notes_nodes::names_in(vault, &dest)].concat();
     let filename = naming::note_filename(&title, &today(), &taken);
     let rel = if dest.is_empty() {
         filename
@@ -3728,6 +3756,43 @@ pub(crate) fn create_note(
             .chain(template_tags.iter())
             .map(String::as_str),
     );
+    if crate::notes_nodes::takes(vault) && !rel.starts_with(&vault.spaces_prefix()) {
+        // The note's node will say its title and tags: the file is its text, and
+        // the keys only a file can hold where a space or a template asks for one.
+        let mut own = Vec::new();
+        for (key, asked) in [("pinned", seed.pinned), ("archived", seed.archived)] {
+            if asked {
+                own.push((key.to_owned(), FieldValue::Bool(true)));
+            }
+        }
+        let made = MadeNote {
+            id: id.clone(),
+            path: rel.clone(),
+            title: title.clone(),
+            tags: note_tags,
+            captured: seed.capture,
+            from_template: match &choice {
+                TemplateChoice::Found { rel, .. } => Some(rel.clone()),
+                _ => None,
+            },
+            from_template_id: applied.as_ref().and_then(|a| a.source_id.clone()),
+            ..MadeNote::default()
+        };
+        let properties = applied
+            .map(|applied| applied.properties)
+            .unwrap_or_default();
+        let page = seed.capture && nothing_said;
+        let at = write_bare(vault, made, own, properties, &body, page, true)?;
+        if let Some(caret) = caret {
+            remember_caret(&id, caret + at);
+        }
+        return Ok(NoteRefVm {
+            vault_id: vault.id.clone(),
+            id,
+            path: rel,
+            title,
+        });
+    }
     if !note_tags.is_empty() {
         pairs.push((
             "tags".to_owned(),
@@ -3779,6 +3844,56 @@ pub(crate) fn create_note(
         path: rel,
         title,
     })
+}
+
+/// The tags a template has by its node, its own mark left out; `None` where the
+/// file at `rel` says them.
+fn tags_on_node(vault: &Vault, rel: &str) -> Option<Vec<String>> {
+    let snapshot = notes_vault::snapshot(&vault.id)?;
+    let tags = NoteNodeVm::of(snapshot.by_path(rel)?)?.tags;
+    Some(
+        tags.into_iter()
+            .filter(|tag| tag != templates::TEMPLATE_TAG)
+            .collect(),
+    )
+}
+
+/// Write a note whose node will say what `made` says: its text alone, below a
+/// block only where `own` or `properties` hold a key no node does. `page`: it is
+/// kept ready and nobody wrote in it yet; `new`: never over another file. Where
+/// `body` begins in the editor's buffer.
+fn write_bare(
+    vault: &Vault,
+    mut made: MadeNote,
+    mut own: Vec<(String, FieldValue)>,
+    properties: Vec<(String, FieldValue)>,
+    body: &str,
+    page: bool,
+    new: bool,
+) -> Result<usize, IpcError> {
+    for (key, value) in properties {
+        match (key.as_str(), &value) {
+            ("description", FieldValue::Str(text)) => made.description = Some(text.clone()),
+            _ => own.push((key, value)),
+        }
+    }
+    let (text, at) = match own.is_empty() {
+        true => (body.to_owned(), 0),
+        // The blank line between a block and a body is the body's.
+        false => (format!("{}\n{body}", Frontmatter::serialise_new(&own)), 1),
+    };
+    made.blank = page.then(|| crate::notes_nodes::content_of(text.as_bytes()));
+    let (id, rel) = (made.id.clone(), made.path.clone());
+    // Kept first: a stop in between costs a name of no file, not a note's title.
+    crate::notes_nodes::made(vault, made);
+    let written = match new {
+        // Never over another note, however close a concurrent create came.
+        true => notes_vault::write_new_note(vault, &rel, &text),
+        false => notes_vault::write_note(vault, &rel, &text),
+    };
+    crate::notes_nodes::made_is(vault, &id, written.is_ok());
+    written.map_err(notes_error)?;
+    Ok(at)
 }
 
 /// Where a captured note waits to be filed: `inbox/new` of a drive that has
@@ -3982,6 +4097,39 @@ fn create_journal(vault: &Vault, rel: &str, req: &NoteCreateReq) -> Result<NoteR
         &id,
         &now_local(),
     );
+    if crate::notes_nodes::takes(vault) && !rel.starts_with(&vault.spaces_prefix()) {
+        let tags = note
+            .from
+            .as_deref()
+            .and_then(|rel| tags_on_node(vault, rel));
+        let made = MadeNote {
+            id: id.clone(),
+            path: rel.to_owned(),
+            title: title.clone(),
+            tags: tags.unwrap_or(note.tags),
+            from_template: note.from,
+            from_template_id: note.from_id,
+            ..MadeNote::default()
+        };
+        let at = write_bare(
+            vault,
+            made,
+            Vec::new(),
+            note.properties,
+            &note.body,
+            false,
+            false,
+        )?;
+        if let Some(caret) = note.caret {
+            remember_caret(&id, caret + at);
+        }
+        return Ok(NoteRefVm {
+            vault_id: vault.id.clone(),
+            id,
+            path: rel.to_owned(),
+            title,
+        });
+    }
     notes_vault::write_note(vault, rel, &note.text).map_err(notes_error)?;
     if let Some(at) = note.caret {
         remember_caret(&id, at + 1);
@@ -4051,6 +4199,45 @@ pub async fn notes_set_flag(
         Frontmatter::remove_in(&source, key)
     };
     notes_vault::write_edited(&vault, &entry.path, &source, &updated).map_err(notes_error)
+}
+
+/// Set a note's title, description or tags on its node, all of it one change of
+/// the graph and none of the file (graph-modules E06 S3). Refused, with the
+/// reason, for a note whose file says them: the properties panel writes that.
+#[tauri::command]
+pub async fn notes_set_fields(
+    state: State<'_, AppState>,
+    vault_id: String,
+    note_id: String,
+    fields: NoteFieldsReq,
+) -> Result<Option<NoteNodeVm>, IpcError> {
+    let vault = vault_of(&vault_id)?;
+    let data_dir = state.platform.data_dir().ok();
+    let own = crate::notes_nodes::Own;
+    set_fields(&own, &vault, &note_id, &fields, data_dir.as_deref()).await
+}
+
+/// `notes_set_fields` without the command plumbing.
+pub(crate) async fn set_fields(
+    map: &dyn crate::notes_nodes::Map,
+    vault: &Vault,
+    note_id: &str,
+    fields: &NoteFieldsReq,
+    data_dir: Option<&Path>,
+) -> Result<Option<NoteNodeVm>, IpcError> {
+    let entry = entry_of_soon(&vault.id, note_id).await?;
+    let set = crate::notes_nodes::set(map, vault, &entry.path, fields).await;
+    set.map_err(|message| IpcError {
+        code: IpcErrorCode::NotesInvalid,
+        message,
+        account_id: None,
+        retriable: false,
+    })?;
+    // Somebody said something of it: it is no empty page any more.
+    forget_pristine(data_dir, &vault.id, note_id);
+    notes_vault::lay_out(&vault.id).await;
+    let entry = entry_of(&vault.id, note_id)?;
+    Ok(NoteNodeVm::of(&entry))
 }
 
 /// Place a note in its list, or return it to the default (Story 44.5, FR-159).
@@ -4200,6 +4387,7 @@ pub async fn notes_open(
             // editor puts the caret at the end of the body, which is where someone
             // continuing a note wants it.
             cursor: take_caret(&note_id),
+            node: NoteNodeVm::of(&entry),
         })
         .map_err(|error| {
             notes_error(NotesError::NotFound(format!(
@@ -4212,7 +4400,8 @@ pub async fn notes_open(
         vault_id: vault_id.clone(),
         note_id: note_id.clone(),
         channel,
-        state: Mutex::new(LiveEditor::opened(entry.path.clone(), text, rev)),
+        node: Mutex::new(NoteNodeVm::of(&entry)),
+        state: Mutex::new(LiveEditor::opened(entry.path, text, rev)),
         released: Mutex::new(false),
     });
     let watcher = Arc::clone(&sub);
@@ -4264,6 +4453,7 @@ async fn watch_body(sub: Arc<BodySub>) {
             lock_body(&sub).rel = path.clone();
             let _ = sub.channel.send(NoteBodyBatch::Renamed { path });
         }
+        tell_node(&sub, NoteNodeVm::of(entry));
         let Ok(text) = notes_vault::read_note(&vault, &entry.path) else {
             continue;
         };
@@ -4298,6 +4488,19 @@ async fn watch_body(sub: Arc<BodySub>) {
                 text: body,
             });
         }
+    }
+}
+
+/// Tell the editor what the note's node says, where that is something else than
+/// it was told last.
+fn tell_node(sub: &BodySub, node: Option<NoteNodeVm>) {
+    let mut told = sub
+        .node
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *told != node {
+        told.clone_from(&node);
+        let _ = sub.channel.send(NoteBodyBatch::Node { node });
     }
 }
 
@@ -4617,11 +4820,35 @@ fn write_through(
         None
     };
 
+    let on_node = crate::notes_nodes::on_node(vault, &rel);
     let stamped = {
         let state = lock_body(sub);
-        save_document(frontmatter.unwrap_or_else(|| state.split().0), text, &disk)
+        let block = frontmatter.unwrap_or_else(|| state.split().0);
+        match on_node {
+            // Its title and its dates are not the file's to say.
+            true => join_note(block, text),
+            false => save_document(block, text, &disk),
+        }
     };
-    notes_vault::write_edited(vault, &rel, &disk, &stamped).map_err(notes_error)?;
+    if stamped != disk || !on_node {
+        notes_vault::write_edited(vault, &rel, &disk, &stamped).map_err(notes_error)?;
+    }
+    if on_node {
+        crate::notes_nodes::saved(vault, &rel, split_note(&disk).1, text);
+        // Its title may follow its heading: the editor hears it with the save,
+        // not a moment after.
+        let title = crate::notes_nodes::facts(vault, &rel)
+            .and_then(|facts| facts.node)
+            .map(|node| node.title);
+        let told = sub
+            .node
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let (Some(node), Some(title)) = (told, title) {
+            tell_node(sub, Some(NoteNodeVm { title, ..node }));
+        }
+    }
     let rev = notes_vault::content_rev(&stamped);
     let block = split_note(&stamped).0.to_owned();
     lock_body(sub).saved(stamped, rev.clone());
@@ -4720,6 +4947,16 @@ pub(crate) fn live_texts(vault_id: &str, rel: &str) -> Vec<String> {
         }
     }
     texts
+}
+
+/// The ids the live editors of vault `vault_id` were opened under.
+pub(crate) fn open_ids(vault_id: &str) -> HashSet<String> {
+    subscriptions()
+        .values()
+        .filter_map(|sub| sub.body.as_ref())
+        .filter(|body| body.vault_id == vault_id)
+        .map(|body| body.note_id.clone())
+        .collect()
 }
 
 /// Whether a live editor has the note `rel` of vault `vault_id` open.
@@ -5221,11 +5458,14 @@ fn note_ctx(entry: &IndexEntry) -> templates::TemplateCtx {
     templates::TemplateCtx {
         title: entry.title.clone(),
         id: entry.id.clone(),
-        now_local: entry
-            .fields
-            .get("created")
-            .cloned()
-            .unwrap_or_else(now_local),
+        // A bare note has no `created`: it was made when its entry says.
+        now_local: entry.fields.get("created").cloned().unwrap_or_else(|| {
+            let made = chrono::DateTime::from_timestamp_millis(entry.created_ms);
+            match made.filter(|_| entry.on_node()) {
+                Some(made) => made.with_timezone(&chrono::Local).to_rfc3339(),
+                None => now_local(),
+            }
+        }),
     }
 }
 
@@ -5845,8 +6085,16 @@ pub async fn notes_body_write(
         notes_vault::write_conflict_copy(&vault, &rel, &disk)
     };
 
-    let stamped = save_document(split_note(&disk).0, &text, &disk);
+    let (block, was) = split_note(&disk);
+    let on_node = crate::notes_nodes::on_node(&vault, &rel);
+    let stamped = match on_node {
+        true => join_note(block, &text),
+        false => save_document(block, &text, &disk),
+    };
     notes_vault::write_edited(&vault, &rel, &disk, &stamped).map_err(notes_error)?;
+    if on_node {
+        crate::notes_nodes::saved(&vault, &rel, was, &text);
+    }
     Ok(NoteWriteVm {
         rev: notes_vault::content_rev(&stamped),
         path: rel,
@@ -7515,6 +7763,10 @@ pub async fn notes_export(
     ))
 }
 
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[path = "notes_nodes_tests.rs"]
+mod node_tests;
+
 #[cfg(test)]
 mod tests {
     use keeper_core::notes::index::NoteTagTerm;
@@ -8023,6 +8275,7 @@ mod tests {
             channel: Channel::new(|_| Ok(())),
             state: Mutex::new(LiveEditor::opened(rel.to_owned(), text, rev)),
             released: Mutex::new(false),
+            node: Mutex::new(None),
         });
         register(Some(sub), tauri::async_runtime::spawn(async {}))
     }

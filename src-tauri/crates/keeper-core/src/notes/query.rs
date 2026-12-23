@@ -1544,6 +1544,33 @@ mod tests {
         assert!(!hit("tag:project -tag:project/*", &e));
     }
 
+    /// E06-REQ-11: the file still says `old`; its node says `new`.
+    #[test]
+    fn a_note_on_its_node_is_found_by_the_nodes_tag_and_not_by_its_files() {
+        use crate::notes::node_facts::{FileFacts, Filed, NodeFacts};
+        let mut e = entry("a.md");
+        e.tags = vec!["old".to_owned(), "inline".to_owned()];
+        e.fields.insert("tags".to_owned(), "old".to_owned());
+        let filed = Filed {
+            inline_tags: vec!["inline".to_owned()],
+            ..Filed::default()
+        };
+        let facts = FileFacts {
+            node: Some(NodeFacts {
+                id: "n".to_owned(),
+                title: "A".to_owned(),
+                tags: vec!["new".to_owned()],
+                ..NodeFacts::default()
+            }),
+            ..FileFacts::default()
+        };
+        let laid = e.under(&filed, &facts);
+        assert!(hit("tag:new", &laid));
+        assert!(!hit("tag:old", &laid));
+        assert!(hit("tag:inline", &laid), "its text's own tag stays");
+        assert!(hit("tag:old", &e), "the file alone still says it");
+    }
+
     #[test]
     fn a_tag_term_is_read_as_the_one_vocabulary_and_a_non_tag_finds_nothing() {
         // Story 42.5: the `tag:` term goes through the one normalisation, so a

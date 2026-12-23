@@ -70,11 +70,14 @@ import {
   mediaBlockCheck,
   mediaBlockFindMarker,
   mediaBlockSchema,
+  type NoteFieldsReq,
+  type NoteNodeVm,
   type NoteWriteVm,
   notesBodyRead,
   notesGallery,
   notesNoteMarks,
   notesRename,
+  notesSetFields,
   notesTagTree,
   type PanelTargetVm,
   searchRecordings,
@@ -92,6 +95,7 @@ import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { noteCaretStore } from "@/lib/stores/note-caret";
 import {
+  adoptNode,
   consumeCaretHint,
   markSaved,
   notesEditorStore,
@@ -322,6 +326,15 @@ export function deriveTitle(text: string): string {
 }
 
 /**
+ * What the header calls the note. A note in a drive is called what its node
+ * says; while that is what its first line said when it was last saved, the
+ * header goes on tracking what is typed, as the node will follow it.
+ */
+export function noteTitle(node: NoteNodeVm | null, base: string, text: string): string {
+  return node === null || node.title === deriveTitle(base) ? deriveTitle(text) : node.title;
+}
+
+/**
  * Resolve a link written relative to the note into a vault-relative path.
  *
  * Rust re-derives and contains this path before reading anything (AD-59), so a
@@ -494,6 +507,8 @@ export function NoteEditor({
   // module-scoped "current".
   const rev = useNoteDocument(vaultId, noteId, (document) => document.rev);
   const frontmatter = useNoteDocument(vaultId, noteId, (document) => document.frontmatter);
+  const node = useNoteDocument(vaultId, noteId, (document) => document.node);
+  const base = useNoteDocument(vaultId, noteId, (document) => document.base);
   const path = useNoteDocument(vaultId, noteId, (document) => document.path);
   const subscriptionId = useNoteDocument(vaultId, noteId, (document) => document.subscriptionId);
   const savedAtMs = useNoteDocument(vaultId, noteId, (document) => document.savedAtMs);
@@ -1259,6 +1274,16 @@ export function NoteEditor({
     [vaultId, noteId],
   );
 
+  /** What the panel sets of a note in a drive: its node, and no file. */
+  const setFields = useCallback(
+    async (fields: Partial<NoteFieldsReq>) => {
+      if (noteId !== null) {
+        adoptNode(vaultId, noteId, await notesSetFields(vaultId, noteId, fields));
+      }
+    },
+    [vaultId, noteId],
+  );
+
   /**
    * How long the title has to hold still before the file is renamed.
    *
@@ -1273,12 +1298,17 @@ export function NoteEditor({
 
   // The title as the file currently records it. `null` for a note with no
   // `title:` — those have nothing to follow and keeper does not add the key.
+  // Nor for one whose title is its node's: a drive's file keeps its name.
+  const onNode = node !== null;
   const storedTitle = useMemo(() => {
+    if (onNode) {
+      return null;
+    }
     const entry = readFrontmatter(frontmatter).entries.find(
       (candidate) => candidate.key === "title" && !candidate.nested,
     );
     return entry === undefined || entry.nested ? null : unquote(entry.text.trim()).text;
-  }, [frontmatter]);
+  }, [frontmatter, onNode]);
 
   // What the filename was last made to say. Seeded on the first sight of a note
   // so opening one renames nothing: the file is already called what it is
@@ -1400,6 +1430,8 @@ export function NoteEditor({
   // on a `title` — an error is the one caption that can outgrow its slot.
   const saveWord = saveStateWord({ saving: body.saving, dirty: body.dirty, savedAtMs, error });
 
+  const title = noteTitle(node, base, body.text);
+
   if (noteId === null) {
     return (
       <div className="flex h-full items-center justify-center px-6 text-sm text-muted-foreground">
@@ -1457,13 +1489,13 @@ export function NoteEditor({
         // the note lives — which is the same ruling `PaneHeader` makes one
         // level up about identity against the controls.
         identity={
-          <HoverHint label={deriveTitle(body.text)} detail={path ?? undefined}>
+          <HoverHint label={title} detail={path ?? undefined}>
             <fieldset
-              aria-label={deriveTitle(body.text)}
+              aria-label={title}
               aria-description={path ?? undefined}
               className="flex min-w-0 flex-1 items-center gap-2 outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
-              <h1 className="min-w-0 truncate font-heading text-title">{deriveTitle(body.text)}</h1>
+              <h1 className="min-w-0 truncate font-heading text-title">{title}</h1>
               <span className="min-w-0 flex-1 truncate font-mono text-meta text-muted-foreground">
                 {path ?? ""}
               </span>
@@ -1576,7 +1608,7 @@ export function NoteEditor({
             // here is always below it. `NoteActions` draws the last rule and
             // puts Delete under it.
             menu={(inMenu) => (
-              <NoteActions vaultId={vaultId} noteId={noteId} title={deriveTitle(body.text)}>
+              <NoteActions vaultId={vaultId} noteId={noteId} title={title}>
                 {headerActions.map((act) =>
                   inMenu(act.id) ? (
                     // A candidate that discloses a panel is a `menuitemcheckbox`
@@ -1759,7 +1791,9 @@ export function NoteEditor({
                   subscriptionId={subscriptionId}
                   baseRev={rev}
                   onSaved={adoptPanelWrite}
-                  rename={noteId === null ? null : renameNoteFile}
+                  rename={noteId === null || onNode ? null : renameNoteFile}
+                  node={node}
+                  setFields={setFields}
                 />
               </TabsContent>
               <TabsContent value="linked-from">

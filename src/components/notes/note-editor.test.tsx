@@ -30,12 +30,20 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { NoteBodyBatch, NoteVaultVm, NoteWriteVm } from "@/lib/ipc/client";
+import type {
+  NoteBodyBatch,
+  NoteFieldsReq,
+  NoteNodeVm,
+  NoteVaultVm,
+  NoteWriteVm,
+} from "@/lib/ipc/client";
 import { settleNoteEditorBoot } from "@/test/note-editor-boot";
 
 const notesOpen =
   vi.fn<(v: string, n: string, on: (b: NoteBodyBatch) => void) => Promise<string>>();
 const notesRename = vi.fn<(v: string, n: string, title: string) => Promise<unknown>>();
+const notesSetFields =
+  vi.fn<(v: string, n: string, fields: Partial<NoteFieldsReq>) => Promise<NoteNodeVm | null>>();
 const notesNoteMarks = vi.fn(async () => ({ rev: "r0", ranges: [[2, 9]] as [number, number][] }));
 
 vi.mock("@tauri-apps/plugin-opener", () => ({
@@ -53,6 +61,8 @@ vi.mock("@/lib/ipc/client", () => ({
   notesResolveConflict: vi.fn(async () => {}),
   notesMarkRead: vi.fn(async () => {}),
   notesRename: (v: string, n: string, title: string) => notesRename(v, n, title),
+  notesSetFields: (v: string, n: string, fields: Partial<NoteFieldsReq>) =>
+    notesSetFields(v, n, fields),
   notesDiff: vi.fn(async () => null),
   notesHistory: vi.fn(async () => []),
   notesResolveLink: vi.fn(async () => null),
@@ -74,6 +84,7 @@ import {
   type PaneHeaderTitleBar,
 } from "@/components/layout/pane-header";
 import {
+  applyBodyBatch,
   beginSave,
   editBuffer,
   markSaved,
@@ -1214,6 +1225,49 @@ describe("a note's title, changed in the properties panel", () => {
     // would move a file because somebody corrected a typo in `owner:`.
     await waitFor(() => expect(field).toHaveValue("grace"));
     expect(notesRename).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * A note in a drive (graph-modules E06 S3): a title set in the panel is its
+ * node's, so no file is written and none is renamed.
+ */
+describe("a note whose title is its node's", () => {
+  const NODE: NoteNodeVm = {
+    title: "Meeting",
+    description: null,
+    tags: [],
+    createdMs: 1,
+    changedMs: 2,
+    waiting: false,
+  };
+  const tell = (node: NoteNodeVm) => act(() => applyBodyBatch("v1", "n1", { kind: "node", node }));
+  const heading = () => screen.getByRole("heading", { level: 1 });
+
+  it("is set on the node, and the file keeps its name", async () => {
+    await openEditor(undefined, "---\ntitle: Old\n---\n");
+    tell(NODE);
+    notesSetFields.mockResolvedValue({ ...NODE, title: "Kick Off" });
+    fireEvent.click(screen.getByRole("button", { name: PROPERTIES_LABEL }));
+    const field = await screen.findByRole("textbox", { name: "title" });
+    expect(field).toHaveValue("Meeting");
+    fireEvent.change(field, { target: { value: "Kick Off" } });
+    fireEvent.blur(field);
+    await waitFor(() =>
+      expect(notesSetFields).toHaveBeenCalledWith("v1", "n1", { title: "Kick Off" }),
+    );
+    // Said by the node now, whatever the first line of the text says.
+    await waitFor(() => expect(heading()).toHaveTextContent("Kick Off"));
+    expect(notesRename).not.toHaveBeenCalled();
+  });
+
+  it("tracks what is typed while the title is what the heading says", async () => {
+    await openEditor();
+    tell(NODE);
+    act(() => editBuffer("v1", "n1", "# Meeting notes\n"));
+    expect(heading()).toHaveTextContent("Meeting notes");
+    tell({ ...NODE, title: "Chosen" });
+    expect(heading()).toHaveTextContent("Chosen");
   });
 });
 

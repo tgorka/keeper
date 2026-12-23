@@ -5091,6 +5091,7 @@ dependencies = [
  "hex",
  "keeper-accounts-api",
  "keeper-files-api",
+ "keeper-graph-protocol",
  "keeper-jobs-api",
  "keeper-ports",
  "keeper-settings-api",

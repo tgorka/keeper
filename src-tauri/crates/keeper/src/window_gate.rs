@@ -106,6 +106,7 @@ pub(crate) const CAPTURE_COMMANDS: &[&str] = &[
     "notes_open",
     "notes_resolve_link",
     "notes_save",
+    "notes_set_fields",
     "notes_spaces",
     "notes_tag_tree",
     "notes_vault_active",
