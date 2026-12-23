@@ -1,6 +1,6 @@
 //! Deletions the SDK does not bring to a thread, or to its count (D-53).
 //!
-//! With more than one thread of a room in memory, matrix-sdk 0.19 gives a deletion
+//! With more than one thread of a room in memory, matrix-sdk 0.20 gives a deletion
 //! to whichever it finds first (`event_cache/caches/aggregator.rs`): the thread it
 //! was in goes on showing the message, and the room goes on counting it. The room's
 //! own copy of the event is right. So a thread's view asks the room for it
@@ -117,7 +117,7 @@ impl Deletions {
     pub(super) async fn watch(
         room: &Room,
     ) -> Result<Self, matrix_sdk::event_cache::EventCacheError> {
-        let (cache, handles) = room.event_cache().await?;
+        let (cache, handles) = super::room_cache(room).await?;
         let (_events, updates) = cache.subscribe().await?;
         Ok(Self {
             cache,

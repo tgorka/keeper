@@ -2231,46 +2231,52 @@ an owner's included — change who is in a domain.
   with story 114.2's contract rung, is the contract and its vectors; enforcement is keeper-hq's
   server side of story 114.2. Owner is the architect.
 
-## D-39 — keeper builds three upstream crates from vendored copies until their fixes are released
+## D-39 — keeper builds two upstream crates from vendored copies until their fixes are released
 
 Story 115.6 moves keeper to Syncular 0.97.0, the newest release, which the owner asked for even at
 the cost of switching Matrix off for a while. It did not come to that: two upstream crates needed
-one small change each, and keeper builds both from copies under `tools/`, wired through
-`[patch.crates-io]` in `src-tauri/Cargo.toml`, as it already does for `tools/tao`.
+one small change each, and keeper built both from copies under `tools/`, wired through
+`[patch.crates-io]` in `src-tauri/Cargo.toml`, as it already does for `tools/tao`. One of them is
+retired since, and another came.
 
-- **`tools/matrix-sdk-sqlite`** — matrix-sdk-sqlite 0.19.1 with its `rusqlite` requirement moved
-  from 0.40.2 to 0.41, and no source change. Every syncular-client from 0.58 needs rusqlite 0.41;
-  matrix-sdk 0.19.1, the newest release, needs 0.40. Both pull a `libsqlite3-sys` that declares
-  `links = "sqlite3"`, so the two cannot be resolved into one build, not even with matrix-sdk made
-  optional. The copy compiles unchanged on 0.41, so Matrix stays on: sign-in, chats, verification,
-  the bridges and push are unchanged, and so is the on-disk Matrix store. It also takes keeper off
-  `libsqlite3-sys` 0.38, retiring the RUSTSEC-2026-0459 waiver.
-  **Removal:** when a matrix-sdk release whose `matrix-sdk-sqlite` requires rusqlite 0.41 exists.
+- **`tools/matrix-sdk-sqlite`** — **retired 2026-12-23**, with matrix-sdk 0.20.1. It was
+  matrix-sdk-sqlite 0.19.1 with its `rusqlite` requirement moved from 0.40.2 to 0.41, and no source
+  change: every syncular-client from 0.58 needs rusqlite 0.41, both pull a `libsqlite3-sys` that
+  declares `links = "sqlite3"`, and two of those cannot be in one build. matrix-sdk-sqlite 0.20.1 asks
+  for 0.41 itself. **0.21.0 asks for 0.43**, so the next step of matrix-sdk waits for a
+  syncular-client on that version, or needs a copy again.
 - **`tools/syncular-client`** — syncular-client 0.97.0 with one type annotation in `scope_filter`'s
   closure (`Ok::<_, ()>(…)`). Without it the crate does not compile in keeper's dependency graph:
   rustls under reqwest 0.13 brings `aws-lc-rs`, whose `From<()>` implementations make the closure's
   error type ambiguous (E0282/E0283). Nothing else in the copy differs from the published crate.
   **Removal:** when a Syncular release carries the annotation, or otherwise compiles in keeper's
   graph.
-- **`tools/matrix-sdk-ui`** (added 2026-12-23, companion E05 S6) — matrix-sdk-ui 0.19.1 whose room
+- **`tools/matrix-sdk-ui`** (added 2026-12-23, companion E05 S6) — matrix-sdk-ui 0.20.1 whose room
   list also asks for every room's `m.bridge` and `uk.half-shot.bridge` state. A sliding sync brings
   only the state it was asked for, and upstream's list is a constant. Without it no live account
   knows which network a room is of; asking for one room's state when a person is looked up would
   tell the server who is. Accounts begin a new room list connection once, so that rooms they had
   before are brought with it.
-  **Beware of a bump:** the patch is for 0.19.1. When the workspace asks for a version it does not
+  **Beware of a bump:** the patch is for 0.20.1. When the workspace asks for a version it does not
   satisfy, Cargo builds the published crate and says only, in a warning, that the patch was not used;
   everything compiles and no room's bridge is known any more. The test
   `account::bridged::tests::a_room_from_before_is_not_known_until_the_sync_told_it` (keeper-core)
   reads what the room list asks a server for, and fails then.
   **Removal:** when a matrix-sdk-ui release lets the required state of the room list be added to.
-- **Rule for all three:** each directory's `VENDORED.md` names the published version, the sha256 of the
+- **Rule for both:** each directory's `VENDORED.md` names the published version, the sha256 of the
   `.crate` it came from and the exact diff; no other edit is made inside them. A copy is retired by
   deleting its directory and its `[patch.crates-io]` line and running `cargo update -p <crate>`.
 - **Gate:** `bun run check:one-sqlite` — the build holds exactly one `libsqlite3-sys` (0.39.x); and
   `cargo tree -i rusqlite --edges normal,build` shows one `rusqlite` (0.41.x).
-- **Revisit triggers:** any of the three upstream releases above; a second change needed inside any
+- **Revisit triggers:** either of the two upstream releases above; a second change needed inside any
   of the copies, which would make it a fork rather than a pinned patch.
+- **matrix-sdk 0.20.1, 2026-12-23** (companion E05): six advisories of 2026-12-17 name every version
+  before it, RUSTSEC-2026-0699 to 0704. 0.21.0 mends the same six and was left for its rusqlite, above.
+  The keys' store keeps its format; the rooms' store gains a table; the local cache of messages is
+  emptied once and fetched again. **Going back works:** keeper on 0.19.1 opens the same data
+  afterwards, signed in, with its keys, rooms, held sends and drafts and every message; what it lacks is
+  the count of answers under a message that begins a thread, for threads the newer one had read. 0.20.1
+  opens it again after that. `scripts/messages-e2e.sh --older` runs the two in turns.
 - **Status / owner:** the first two decided within the owner's choice of the newest Syncular release
   (story 115.6), 2026-11-19; owner is the architect. `tools/matrix-sdk-ui` accepted 2026-12-23, for
   this copy: the coordinating architect of the companion initiative. The reason is privacy, the

@@ -685,7 +685,9 @@ pub(crate) async fn bring(server: &Homeserver, client: &Client, body: Value) {
     sync_once(client).await;
     for (room, ids) in carried.into_iter().filter(|(_, ids)| !ids.is_empty()) {
         let room = client.get_room(&room).expect("the synced room");
-        let (cache, _handles) = room.event_cache().await.expect("room cache");
+        let (cache, _handles) = crate::timeline::room_cache(&room)
+            .await
+            .expect("room cache");
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let held = cache.events().await.expect("cached events");

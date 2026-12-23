@@ -7,8 +7,8 @@
 //! diff indices stay aligned) and forwards each `VectorDiff` one-to-one — no
 //! sorting or filtering here or in TypeScript (AD-9, AD-20).
 //!
-//! Back-pagination is event-cache-first (Story 5.6, FR-17): because the account
-//! activation path subscribes the SDK event cache before sync starts, older
+//! Back-pagination is event-cache-first (Story 5.6, FR-17): the SDK's event cache
+//! keeps every batch from the first sync on, so older
 //! events resolve from the on-disk persisted event cache before the homeserver
 //! is ever queried — instant and offline — and only reach the homeserver at the
 //! true gap. This module is unchanged by that: older events still arrive as
@@ -26,12 +26,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use futures_util::{Stream, StreamExt};
-use matrix_sdk::event_cache::PaginationStatus;
+use matrix_sdk::event_cache::{
+    EventCacheDropHandles, EventCacheError, PaginationStatus, RoomEventCache,
+};
 use matrix_sdk::ruma::events::room::message::MessageType;
 use matrix_sdk::ruma::{
     EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
 };
-use matrix_sdk::Client;
+use matrix_sdk::{Client, Room};
 use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
 use matrix_sdk_ui::room_list_service::RoomListService;
 use matrix_sdk_ui::timeline::{
@@ -56,6 +58,16 @@ use crate::vm::{
 /// original that is not (yet) mapped simply isn't in the index, yielding a
 /// `null` jump key on the reply preview.
 type ReplyIndex = HashMap<OwnedEventId, String>;
+
+/// What this device holds of `room`'s events, and what keeps that up to date while it
+/// is held. The SDK has it for every client but one that was built without it.
+pub(crate) async fn room_cache(
+    room: &Room,
+) -> Result<(RoomEventCache, Arc<EventCacheDropHandles>), EventCacheError> {
+    let client = room.client();
+    let cache = client.event_cache().ok_or(EventCacheError::ClientDropped)?;
+    cache.room(room.room_id()).await
+}
 
 /// Defensive upper bound on a decoded message body before it crosses IPC.
 const MAX_BODY_CHARS: usize = 4096;
@@ -270,8 +282,8 @@ fn reply_preview_from_details(
 /// Aggregate a message's emoji reactions into per-emoji [`ReactionGroupVm`]s
 /// (Story 3.5, FR-12, NFR-9).
 ///
-/// Pure: `content` and `own_user_id` are the only inputs. Reads
-/// `content.reactions()` (`ReactionsByKeyBySender`, i.e.
+/// Pure: `event` and `own_user_id` are the only inputs. Reads
+/// `event.reactions()` (`ReactionsByKeyBySender`, i.e.
 /// `IndexMap<emoji, IndexMap<OwnedUserId, ReactionInfo>>`) and emits one group per
 /// key **in the SDK's per-key insertion order**, with:
 /// - `count` = the inner sender-map length (per-sender uniqueness is guaranteed by
@@ -279,22 +291,16 @@ fn reply_preview_from_details(
 /// - `is_own` = the account's own `user_id` is a key in that emoji's inner sender
 ///   map (catches a confirmed remote reaction and a pending local one alike).
 ///
-/// Returns an empty vec for a non-reacted or non-message content. NO per-sender
+/// Returns an empty vec for an event nobody reacted to. NO per-sender
 /// user id or reaction event id crosses into the returned VMs (AD-1) — only the
 /// aggregated `{ emoji, count, is_own }`.
-pub fn reaction_groups(
-    content: &TimelineItemContent,
-    own_user_id: &UserId,
-) -> Vec<ReactionGroupVm> {
-    let Some(reactions) = content.reactions() else {
-        return Vec::new();
-    };
+pub fn reaction_groups(event: &EventTimelineItem, own_user_id: &UserId) -> Vec<ReactionGroupVm> {
     // `ReactionsByKeyBySender` derefs to `IndexMap<emoji, IndexMap<OwnedUserId,
     // ReactionInfo>>` (per-key insertion order, per-sender uniqueness). Project
     // each key's inner sender map to `(emoji, count, is_own)` via the pure,
     // dependency-free [`aggregate_reactions`] helper (the SDK types have no public
     // constructor, so the aggregation logic is tested on that plain shape).
-    let groups = reactions.iter().map(|(emoji, by_sender)| {
+    let groups = event.reactions().iter().map(|(emoji, by_sender)| {
         (
             emoji.as_str(),
             by_sender.len(),
@@ -457,7 +463,7 @@ pub fn item_to_vm(
                 send_state: ev.send_state().map(map_send_state),
                 is_edited: message.is_edited(),
                 reply: reply_preview(ev.content(), index).map(Box::new),
-                reactions: reaction_groups(ev.content(), own_user_id),
+                reactions: reaction_groups(ev, own_user_id),
                 media: media.map(Box::new),
                 readers: readers_of(ev.read_receipts().keys(), own_user_id),
                 thread: thread_of(ev, account_id, room_id).map(Box::new),
@@ -678,7 +684,7 @@ impl Shows {
                 hide_threaded_events: false,
             },
             Self::Thread(root) => TimelineFocus::Thread {
-                root_event_id: root.clone(),
+                thread_id: root.clone(),
             },
         }
     }

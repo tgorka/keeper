@@ -154,9 +154,8 @@ from `src-tauri/` after changing the dependency graph. New advisory IDs still fa
   then remove.
 - **SQLite / RUSTSEC-2026-0459** (waived 2026-11-11, **waiver removed** in story 115.6):
   the graph now links `rusqlite 0.41.1 -> libsqlite3-sys 0.39.1`, the patched line, and
-  keeper-graph-query's exact pin is `=0.39.1`. matrix-sdk 0.19.1 still asks for rusqlite
-  0.40, so `matrix-sdk-sqlite` comes from the vendored copy in `tools/matrix-sdk-sqlite`
-  (its requirement moved to 0.41 only; D-39). `libsqlite3-sys` is `links = "sqlite3"`,
+  keeper-graph-query's exact pin is `=0.39.1`. matrix-sdk-sqlite 0.20.1 asks for rusqlite
+  0.41 too (0.21 asks for 0.43; D-39). `libsqlite3-sys` is `links = "sqlite3"`,
   so the whole graph (keeper-core, syncular-client, the graph worker) still
   shares one version (`bun run check:one-sqlite`).
 
@@ -165,7 +164,6 @@ the dependency that owns it, rather than substituting an incompatible transitive
 
 | Advisory | Unmaintained crate | Pulled by | Follow-up |
 | --- | --- | --- | --- |
-| RUSTSEC-2026-0319 | `anymap2` | `matrix-sdk 0.19.1` | Upgrade Matrix SDK when it replaces the map implementation. |
 | RUSTSEC-2024-0370 | `proc-macro-error` | `glib-macros`, `gtk3-macros`, through Tauri's Linux GTK3 stack | Upgrade Tauri/GTK when their macros replace this dependency. |
 | RUSTSEC-2025-0081 | `unic-char-property` | `unic-ucd-ident -> urlpattern -> tauri-utils` | Upgrade `urlpattern` through Tauri when its Unicode implementation is replaced. |
 | RUSTSEC-2025-0075 | `unic-char-range` | `unic-char-property` / `unic-ucd-ident -> urlpattern -> tauri-utils` | Upgrade `urlpattern` through Tauri when its Unicode implementation is replaced. |

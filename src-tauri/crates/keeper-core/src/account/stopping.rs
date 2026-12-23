@@ -3,8 +3,8 @@
 //!
 //! # The fault upstream
 //!
-//! matrix-sdk-ui 0.19.1, `sync_service.rs`, `SyncTaskSupervisor::spawn_supervisor_task`,
-//! to be reported. The supervisor spawns the room list's sync and the encryption's, and
+//! matrix-sdk-ui, `sync_service.rs`, `SyncTaskSupervisor::spawn_supervisor_task`, in 0.19.1
+//! and still in 0.20.1 and 0.21.0, to be reported. The supervisor spawns the room list's sync and the encryption's, and
 //! waits for a report. When a stop comes before those two ran at all, right after a
 //! start or as the server is reached again, `stop_sync` finds nobody listening: it
 //! answers `InternalChannelIsBroken`, which is logged and passed over, and the

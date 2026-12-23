@@ -325,6 +325,7 @@ async fn register_client(
     let metadata = registration_data()?.metadata;
     let response = client
         .http_client()
+        .raw()
         .post(endpoint.clone())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(metadata.json().get().to_owned())

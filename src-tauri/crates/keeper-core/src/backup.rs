@@ -2,7 +2,7 @@
 //!
 //! This module owns **every** recovery/backup SDK call, the `RecoveryState`, and
 //! all secret-storage / backup key material for an account. It goes through
-//! matrix-sdk 0.19's high-level [`Recovery`] API exclusively
+//! matrix-sdk's high-level [`Recovery`] API exclusively
 //! (`client.encryption().recovery()`) — never the low-level `backups()` /
 //! `secret_storage()` layers, which the SDK docs forbid mixing.
 //!
@@ -336,11 +336,12 @@ mod tests {
         let key = enable(&signed_in(&server).await).await.expect("enabled");
 
         let client = signed_in(&server).await;
-        client.event_cache().subscribe().expect("the event cache");
         let settings = SyncSettings::default().timeout(Duration::ZERO);
         client.sync_once(settings).await.expect("sync");
         let room = client.joined_rooms().remove(0);
-        let (_cache, _handles) = room.event_cache().await.expect("the room's");
+        let (_cache, _handles) = crate::timeline::room_cache(&room)
+            .await
+            .expect("the room's");
         let asked = || {
             let seen = server.requests();
             seen.iter()

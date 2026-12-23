@@ -6346,39 +6346,13 @@ async fn activate(
     let notify_handler =
         notify::register_notify_handler(&client, account_id, platform.clone(), notify_config);
 
-    // Archive-first back-pagination enablement (Story 5.6, FR-17). Subscribe the
-    // SDK event cache once here — alongside the archive/redaction handlers and
-    // BEFORE `sync.start()` — so every synced batch (from the very first one)
-    // persists continuously into the on-disk `SqliteEventCacheStore` that
-    // `.sqlite_store()` already provisions in the sdk dir (SPINE persisted-event-
-    // cache storage rule: NFR-1–4 → event cache). `Timeline::paginate_backwards`
-    // then serves older events from local disk first — instant and offline —
-    // reaching the homeserver only at the true gap. `TimelineBuilder::build()`
-    // would otherwise call this lazily on first room open, so without it only
-    // rooms opened this session would persist; subscribing at activation closes
-    // that gap for any Chat. `subscribe()` is idempotent (`get_or_init`), so the
-    // later lazy call is a no-op.
-    //
-    // `subscribe()` spawns SDK-internal background tasks (room-updates writer,
-    // auto-shrink, redecryptor, thread-subscriber) held on the `Client` and
-    // aborted when its last clone drops — not by an explicit teardown in
-    // `shutdown()`. On sign-out `shutdown()` stops sync first (awaited), which
-    // quiesces the room-updates writer before `sign_out_cleanup` removes the sdk
-    // dir; tightening that ordering for the event-cache tasks is tracked as
-    // deferred work.
-    //
-    // Archive-first pagination is an enhancement, not a precondition for a usable
-    // account: a subscribe failure degrades to homeserver-only back-pagination
-    // rather than failing activation (mirrors the infallibly-registered
-    // archive/redaction handlers). In matrix-sdk 0.19 this is effectively
-    // unreachable — `subscribe()` only errors on an already-dropped client.
-    if let Err(e) = client.event_cache().subscribe() {
-        tracing::warn!(
-            account_id = %account_id,
-            error = %e,
-            "event cache subscribe failed; falling back to homeserver-only pagination"
-        );
-    }
+    // Archive-first back-pagination (Story 5.6, FR-17): the SDK's event cache takes in
+    // every batch from the first sync on and keeps it in the `SqliteEventCacheStore`
+    // that `.sqlite_store()` provisions in the sdk dir, so `Timeline::paginate_backwards`
+    // serves older events from this device first, offline too. The SDK turns that on
+    // with the client (`tests/event_cache_pagination.rs` holds it to that). Its tasks end
+    // with the client's last clone; `shutdown()` stops the sync first, which quiets the
+    // one that writes before `sign_out_cleanup` removes the sdk dir.
 
     // Re-persist the Keychain blob whenever the SDK rotates the session tokens,
     // so the (one-time-use) rotated OAuth refresh token survives a restart. A
