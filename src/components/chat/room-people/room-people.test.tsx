@@ -17,6 +17,8 @@ const rust = vi.hoisted(() => ({
   roomSetTopic: vi.fn(),
 }));
 vi.mock("@/lib/ipc/messenger/rooms", () => rust);
+const report = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/crash-report", () => ({ reportFrontendError: report }));
 vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<typeof import("@/lib/ipc/client")>()),
   roomInvite: rust.roomInvite,
@@ -57,13 +59,14 @@ async function open(room: RoomPeopleVm) {
   rust.roomPeople.mockResolvedValue(room);
   const drawn = render(<RoomPeople accountId="a" roomId="!r:h" />);
   await screen.findByRole("heading", { name: `People ${room.total}` });
-  await waitFor(() => expect(rust.roomPeople).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(rust.roomPeople).toHaveBeenCalledTimes(room.complete ? 1 : 2));
   return drawn;
 }
 const button = (name: string) => screen.getByRole("button", { name });
 const refusal = (message: string) => ({ code: "sendFailed", message, accountId: null });
 
 beforeEach(() => {
+  report.mockClear();
   for (const command of Object.values(rust)) command.mockReset().mockResolvedValue(undefined);
   timelineStore.getState().clear();
 });
@@ -77,23 +80,79 @@ describe("the open room's people", () => {
     expect(cy).toHaveTextContent(/Cy.*Invited.*@cy:h/);
   });
 
-  it("reads this device first and the server once after", async () => {
-    await open(ROOM);
+  it("reads this device first and the server once after, where that does not know everybody", async () => {
+    await open({ ...ROOM, total: 40, complete: false });
     expect(rust.roomPeople.mock.calls).toEqual([
       ["a", "!r:h", { named: undefined, ask: false }],
       ["a", "!r:h", { named: undefined, ask: true }],
     ]);
   });
 
-  it("reads again when the timeline shows a change, not for a message", async () => {
+  it("asks no server about a room this device knows, whatever its timeline shows", async () => {
     await open(ROOM);
     const add = (item: object) =>
       act(() => timelineStore.getState().applyBatch({ ops: [{ op: "pushBack", item }] } as never));
     add({ kind: "message", key: "v1-1" });
     await new Promise((resolve) => setTimeout(resolve, 250));
-    expect(rust.roomPeople).toHaveBeenCalledTimes(2);
+    expect(rust.roomPeople).toHaveBeenCalledTimes(1);
     add({ kind: "other", key: "v1-2" });
-    await waitFor(() => expect(rust.roomPeople).toHaveBeenCalledTimes(4));
+    await waitFor(() => expect(rust.roomPeople).toHaveBeenCalledTimes(2));
+    expect(rust.roomPeople.mock.calls.every(([, , { ask }]) => !ask)).toBe(true);
+  });
+
+  it("asks the server again only once somebody came or went", async () => {
+    const part = { ...ROOM, total: 40, complete: false };
+    await open(part);
+    const servers = () => rust.roomPeople.mock.calls.filter(([, , { ask }]) => ask).length;
+    const other = (key: string) =>
+      act(() =>
+        timelineStore
+          .getState()
+          .applyBatch({ ops: [{ op: "pushBack", item: { kind: "other", key } }] } as never),
+      );
+    other("v1-1");
+    await waitFor(() => expect(rust.roomPeople).toHaveBeenCalledTimes(3));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(servers()).toBe(1);
+    rust.roomPeople.mockResolvedValue({ ...part, total: 41 });
+    other("v1-2");
+    await waitFor(() => expect(servers()).toBe(2));
+  });
+
+  it("asks nothing while the window is hidden, and once when it is seen again", async () => {
+    const sight = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    rust.roomPeople.mockResolvedValue({ ...ROOM, total: 40, complete: false });
+    render(<RoomPeople accountId="a" roomId="!r:h" />);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(rust.roomPeople).not.toHaveBeenCalled();
+    sight.mockReturnValue("visible");
+    act(() => void document.dispatchEvent(new Event("visibilitychange")));
+    await waitFor(() => expect(rust.roomPeople).toHaveBeenCalledTimes(2));
+    sight.mockRestore();
+  });
+
+  it("writes the kind of a failure to the log, and neither who nor what was said", async () => {
+    await open(ROOM);
+    const told = "@ben:h was not removed. The server refused it: matrix:u/ben:h is busy.";
+    rust.roomPersonRemove.mockRejectedValue(refusal(told));
+    rust.roomInvite.mockRejectedValue(refusal(told));
+    rust.roomSetTopic.mockRejectedValue(refusal(told));
+    rust.roomPeople.mockRejectedValue(refusal(told));
+    fireEvent.change(screen.getByLabelText("Invite someone"), { target: { value: "@ben:h" } });
+    fireEvent.click(button("Invite"));
+    expect(await screen.findByRole("alert")).toHaveTextContent(told);
+    fireEvent.click(button("Change the topic"));
+    fireEvent.change(screen.getByRole("textbox", { name: /^Topic/ }), { target: { value: "x" } });
+    fireEvent.click(button("Save"));
+    await waitFor(() => expect(rust.roomSetTopic).toHaveBeenCalled());
+    fireEvent.click(button("Remove Ben, @ben:h"));
+    fireEvent.click(await screen.findByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(report.mock.calls.length).toBeGreaterThanOrEqual(3));
+    const said = report.mock.calls.map(
+      ([source, error]) => `${source} ${String(error?.message ?? JSON.stringify(error))}`,
+    );
+    expect(said.join()).toContain("sendFailed");
+    expect(said.join()).not.toMatch(/ben|matrix:|busy/);
   });
 
   it("offers a member nothing the room does not let them do", async () => {
@@ -221,7 +280,7 @@ describe("the open room's people", () => {
     expect(await screen.findByText("Invited @dee:h.")).toBeInTheDocument();
     expect(rust.roomInvite).toHaveBeenLastCalledWith("a", "!r:h", "@dee:h");
     expect(field).toHaveValue("");
-    await waitFor(() => expect(rust.roomPeople).toHaveBeenCalledTimes(4));
+    await waitFor(() => expect(rust.roomPeople).toHaveBeenCalledTimes(2));
   });
 
   it("draws what hides in a name, and keeps it from the address beside it", async () => {
@@ -317,7 +376,8 @@ describe("the open room's people", () => {
   });
 
   it("keeps the search typed while an invitation was on its way", async () => {
-    await open({ ...ROOM, total: 500, found: 500 });
+    // Somebody was invited, so this device does not know everybody.
+    await open({ ...ROOM, total: 500, found: 500, complete: false });
     let sent: () => void = () => {};
     rust.roomInvite.mockReturnValue(new Promise<void>((resolve) => (sent = resolve)));
     fireEvent.change(screen.getByLabelText("Invite someone"), { target: { value: "@dee:h" } });
