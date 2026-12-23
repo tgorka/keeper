@@ -2563,6 +2563,446 @@
       "value": "version = 1\npurpose = \"See anadrive.\"\n",
       "domains": ["anadrive", "makidrive", "teamdrive"],
       "refusal": "config.not_delegated"
+    },
+    {
+      "name": "group owner writes drive/versions.toml without a delegation",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": null
+    },
+    {
+      "name": "personal domain's owner writes it",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "personal",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = 365\nscope = \"all\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": null
+    },
+    {
+      "name": "an owner has it keep everything",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = 0\nscope = \"all\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": null
+    },
+    {
+      "name": "an owner removes it",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": null
+    },
+    {
+      "name": "admin writes it in the general domain",
+      "writer": { "kind": "admin" },
+      "domain_kind": "general",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": null
+    },
+    {
+      "name": "a general domain's owner refused it",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "general",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.writer_refused"
+    },
+    {
+      "name": "group editor refused it",
+      "writer": { "kind": "person", "role": "editor", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.writer_refused"
+    },
+    {
+      "name": "group reviewer refused its removal",
+      "writer": { "kind": "person", "role": "reviewer", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.writer_refused"
+    },
+    {
+      "name": "a delegation of it gives nothing: it is no home document",
+      "writer": {
+        "kind": "person",
+        "role": "editor",
+        "member": true,
+        "delegated": ["drive/versions.toml"]
+      },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.writer_refused"
+    },
+    {
+      "name": "agent refused it",
+      "writer": { "kind": "agent" },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.writer_refused"
+    },
+    {
+      "name": "days it does not have",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = 91\nscope = \"media\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    },
+    {
+      "name": "fewer days than it may have",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = 1\nscope = \"media\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    },
+    {
+      "name": "days below none",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = -90\nscope = \"media\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    },
+    {
+      "name": "days that are a text",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = \"90\"\nscope = \"media\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    },
+    {
+      "name": "a scope it does not have",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = 90\nscope = \"photos\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    },
+    {
+      "name": "a scope in other case",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = 90\nscope = \"All\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    },
+    {
+      "name": "a fourth key",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = 90\nscope = \"media\"\nmin_size_mb = 100\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    },
+    {
+      "name": "a folder with days of its own, which only a connection gives",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = 90\nscope = \"media\"\n\n[[folders]]\npath = \"files/code\"\nkeep_days = 7\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    },
+    {
+      "name": "version 2",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 2\nkeep_days = 90\nscope = \"media\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    },
+    {
+      "name": "no version",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "keep_days = 90\nscope = \"media\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    },
+    {
+      "name": "no scope",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = 90\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    },
+    {
+      "name": "no days",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nscope = \"media\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    },
+    {
+      "name": "a misspelt key",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeepdays = 0\nscope = \"media\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    },
+    {
+      "name": "a key twice",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = 90\nscope = \"media\"\nkeep_days = 0\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    },
+    {
+      "name": "a text that is no TOML",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "keep everything, please",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    },
+    {
+      "name": "a blank text, which is no removal",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    },
+    {
+      "name": "admin refused another value in the general domain",
+      "writer": { "kind": "admin" },
+      "domain_kind": "general",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = 91\nscope = \"media\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    },
+    {
+      "name": "days with a decimal point are no whole number",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1\nkeep_days = 90.0\nscope = \"media\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    },
+    {
+      "name": "version 1.0 is not 1",
+      "writer": { "kind": "person", "role": "owner", "member": true, "delegated": [] },
+      "domain_kind": "group",
+      "key": "drive/versions.toml",
+      "value": "version = 1.0\nkeep_days = 90\nscope = \"media\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.malformed"
+    }
+  ],
+  "versionsLayers": [
+    {
+      "name": "neither domain has one",
+      "own": null,
+      "general": null,
+      "layer": null,
+      "setting": null
+    },
+    {
+      "name": "the general domain's alone",
+      "own": null,
+      "general": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "layer": "general",
+      "setting": { "keep_days": 90, "scope": "media" }
+    },
+    {
+      "name": "the drive's own alone",
+      "own": "version = 1\nkeep_days = 365\nscope = \"all\"\n",
+      "general": null,
+      "layer": "drive",
+      "setting": { "keep_days": 365, "scope": "all" }
+    },
+    {
+      "name": "the drive's own wins whole",
+      "own": "version = 1\nkeep_days = 365\nscope = \"all\"\n",
+      "general": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "layer": "drive",
+      "setting": { "keep_days": 365, "scope": "all" }
+    },
+    {
+      "name": "the drive's own keeps everything, whatever the general one says",
+      "own": "version = 1\nkeep_days = 0\nscope = \"media\"\n",
+      "general": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "layer": "drive",
+      "setting": { "keep_days": 0, "scope": "media" }
+    },
+    {
+      "name": "the drive's own cannot be followed: the general one does not stand in for it",
+      "own": "version = 1\nkeep_days = 91\nscope = \"media\"\n",
+      "general": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "layer": "drive",
+      "setting": null
+    },
+    {
+      "name": "the drive's own is of a version no build knows",
+      "own": "version = 2\nkeep_days = 90\nscope = \"media\"\n",
+      "general": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "layer": "drive",
+      "setting": null
+    },
+    {
+      "name": "the drive's own is there and cannot be read: it is given as an empty text",
+      "own": "",
+      "general": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "layer": "drive",
+      "setting": null
+    },
+    {
+      "name": "the general one cannot be followed",
+      "own": null,
+      "general": "scope = ",
+      "layer": "general",
+      "setting": null
+    },
+    {
+      "name": "comments say nothing",
+      "own": "# ours\nscope = \"media\"   # audio and video\nversion = 1\nkeep_days = 90\n",
+      "general": null,
+      "layer": "drive",
+      "setting": { "keep_days": 90, "scope": "media" }
+    },
+    {
+      "name": "a connection to GitHub gives its folder 7 days, which it need not say",
+      "own": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "general": null,
+      "connections": {
+        "code": "version = 1\nprovider = \"github\"\naccount = \"ana\"\ninclude = [\"ana/*\"]\nrunner = \"shelf\"\ntarget = \"files/code\"\n"
+      },
+      "layer": "drive",
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [{ "path": "files/code", "keep_days": 7 }]
+      }
+    },
+    {
+      "name": "one that keeps everything",
+      "own": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "general": null,
+      "connections": {
+        "talks": "version = 1\nprovider = \"omi\"\naccount = \"ana\"\nsecret = \"op://shelf/omi\"\ninclude = [\"*\"]\nrunner = \"shelf\"\ntarget = \"media/recordings\"\nkeep_days = 0\n"
+      },
+      "layer": "drive",
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [{ "path": "media/recordings", "keep_days": 0 }]
+      }
+    },
+    {
+      "name": "one that says nothing leaves its folder to the drive's rule",
+      "own": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "general": null,
+      "connections": {
+        "people": "version = 1\nprovider = \"google\"\naccount = \"ana\"\nsecret = \"op://shelf/google\"\ninclude = [\"contacts\"]\nrunner = \"shelf\"\ntarget = \"contacts\"\n"
+      },
+      "layer": "drive",
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [{ "path": "contacts", "keep_days": null }]
+      }
+    },
+    {
+      "name": "several, in the order of their folders, beside the general domain's document",
+      "own": null,
+      "general": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "connections": {
+        "a-talks": "version = 1\nprovider = \"omi\"\naccount = \"ana\"\nsecret = \"op://shelf/omi\"\ninclude = [\"*\"]\nrunner = \"shelf\"\ntarget = \"media/recordings\"\nkeep_days = 0\n",
+        "b-code": "version = 1\nprovider = \"github\"\naccount = \"ana\"\ninclude = [\"ana/*\"]\nrunner = \"shelf\"\ntarget = \"files/code\"\n",
+        "c-people": "version = 1\nprovider = \"google\"\naccount = \"ana\"\nsecret = \"op://shelf/google\"\ninclude = [\"contacts\"]\nrunner = \"shelf\"\ntarget = \"contacts\"\n"
+      },
+      "layer": "general",
+      "setting": {
+        "keep_days": 90,
+        "scope": "media",
+        "folders": [
+          { "path": "contacts", "keep_days": null },
+          { "path": "files/code", "keep_days": 7 },
+          { "path": "media/recordings", "keep_days": 0 }
+        ]
+      }
+    },
+    {
+      "name": "a connection and no document: there is no setting",
+      "own": null,
+      "general": null,
+      "connections": {
+        "code": "version = 1\nprovider = \"github\"\naccount = \"ana\"\ninclude = [\"ana/*\"]\nrunner = \"shelf\"\ntarget = \"files/code\"\n"
+      },
+      "layer": null,
+      "setting": null
+    },
+    {
+      "name": "a connection's document that cannot be followed may be the one that keeps something",
+      "own": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "general": null,
+      "connections": {
+        "code": "version = 1\nprovider = \"github\"\naccount = \"ana\"\ninclude = [\"ana/*\"]\nrunner = \"shelf\"\ntarget = \"files/code\"\n",
+        "talks": "version = 1\nprovider = \"omi\"\naccount = \"ana\"\nsecret = \"op://shelf/omi\"\ninclude = [\"*\"]\nrunner = \"shelf\"\ntarget = \"media/recordings\"\nkeep_days = \"all\"\n"
+      },
+      "layer": "drive",
+      "setting": null
+    },
+    {
+      "name": "a connection's document that is there and cannot be read",
+      "own": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "general": null,
+      "connections": { "talks": "" },
+      "layer": "drive",
+      "setting": null
+    },
+    {
+      "name": "two connections with one folder",
+      "own": "version = 1\nkeep_days = 90\nscope = \"media\"\n",
+      "general": null,
+      "connections": {
+        "code": "version = 1\nprovider = \"github\"\naccount = \"ana\"\ninclude = [\"ana/*\"]\nrunner = \"shelf\"\ntarget = \"files/code\"\n",
+        "other": "version = 1\nprovider = \"github\"\naccount = \"ana\"\ninclude = [\"ana/*\"]\nrunner = \"shelf\"\ntarget = \"Files/Code\"\n"
+      },
+      "layer": "drive",
+      "setting": null
     }
   ],
   "templateKeys": [

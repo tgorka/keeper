@@ -1,0 +1,477 @@
+{
+  "about": "What a drive leaves out of the search (syncular/README.md, Settings; D-60): `drive/search.toml`. `documents[]`: a text and what it says, its lines in their one form, or `refused`. `folders[]` and `files[]`: what the document `text` (null: there is none) leaves of a folder's files and of one file with its tags, each in its one form, and its bytes: `nothing`, its `name`, its name and `words`, or all of it up to its `meaning`. `chosen[]`: the texts of the drive's own document and of the general domain's (null: it has none), and what the drive goes by; `says` null is a list that cannot be told, which is never an empty one. Hand-written, never generated; every implementation reproduces each entry (keeper's in keeper-settings-api, `search`).",
+  "temp": ["temp", "99-temp"],
+  "bounds": {
+    "default_max_mb": 16,
+    "most_max_mb": 1024,
+    "most_lines": 256,
+    "most_line_bytes": 512
+  },
+  "documents": [
+    {
+      "why": "both lists: what says nothing new is dropped, `temp`, and in `meaning` what `words` has; a tag in its one form",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "says": {
+        "words": ["files/Scans"],
+        "meaning": ["files/code", "tag:life/health"],
+        "max_mb": 4
+      }
+    },
+    {
+      "why": "nothing but its version",
+      "text": "version = 1\n",
+      "says": {
+        "words": [],
+        "meaning": [],
+        "max_mb": 16
+      }
+    },
+    {
+      "why": "two empty tables",
+      "text": "version = 1\n[words]\n[meaning]\n",
+      "says": {
+        "words": [],
+        "meaning": [],
+        "max_mb": 16
+      }
+    },
+    {
+      "why": "only words",
+      "text": "version = 1\n[words]\nexclude = [\"files/scans\"]\n",
+      "says": {
+        "words": ["files/scans"],
+        "meaning": [],
+        "max_mb": 16
+      }
+    },
+    {
+      "why": "only a size",
+      "text": "version = 1\n[meaning]\nmax_mb = 1024\n",
+      "says": {
+        "words": [],
+        "meaning": [],
+        "max_mb": 1024
+      }
+    },
+    {
+      "why": "one folder twice, in two cases",
+      "text": "version = 1\n[words]\nexclude = [\"Files/Code\", \"files/code\"]\n",
+      "says": {
+        "words": ["Files/Code"],
+        "meaning": [],
+        "max_mb": 16
+      }
+    },
+    {
+      "why": "a folder below temp, which nothing puts in or out",
+      "text": "version = 1\n[meaning]\nexclude = [\"99-temp/a\"]\n",
+      "says": {
+        "words": [],
+        "meaning": [],
+        "max_mb": 16
+      }
+    },
+    {
+      "why": "a tag with its #, in other case and with spaces",
+      "text": "version = 1\n[words]\nexclude = [\"tag:#Two Words\"]\n",
+      "says": {
+        "words": ["tag:two-words"],
+        "meaning": [],
+        "max_mb": 16
+      }
+    },
+    {
+      "why": "an empty text: it is no empty list",
+      "text": "",
+      "refused": true
+    },
+    {
+      "why": "no TOML",
+      "text": "version = ",
+      "refused": true
+    },
+    {
+      "why": "no version",
+      "text": "[words]\nexclude = [\"files/code\"]\n",
+      "refused": true
+    },
+    {
+      "why": "version 2",
+      "text": "version = 2\n",
+      "refused": true
+    },
+    {
+      "why": "a list at the top",
+      "text": "version = 1\nexclude = [\"files/code\"]\n",
+      "refused": true
+    },
+    {
+      "why": "a misspelt key must not look as if it counted",
+      "text": "version = 1\n[words]\nexclud = [\"files/code\"]\n",
+      "refused": true
+    },
+    {
+      "why": "`max_mb` among the words",
+      "text": "version = 1\n[words]\nmax_mb = 2\n",
+      "refused": true
+    },
+    {
+      "why": "a table no build knows",
+      "text": "version = 1\n[names]\nexclude = [\"files/code\"]\n",
+      "refused": true
+    },
+    {
+      "why": "`words` is no table",
+      "text": "version = 1\nwords = 3\n",
+      "refused": true
+    },
+    {
+      "why": "a list that is one text",
+      "text": "version = 1\n[words]\nexclude = \"files/code\"\n",
+      "refused": true
+    },
+    {
+      "why": "a line that is no text",
+      "text": "version = 1\n[words]\nexclude = [1]\n",
+      "refused": true
+    },
+    {
+      "why": "a folder with a `/` before it",
+      "text": "version = 1\n[words]\nexclude = [\"/files/code\"]\n",
+      "refused": true
+    },
+    {
+      "why": "a folder with a `/` after it",
+      "text": "version = 1\n[words]\nexclude = [\"files/code/\"]\n",
+      "refused": true
+    },
+    {
+      "why": "a folder with `..` in it",
+      "text": "version = 1\n[words]\nexclude = [\"files/../code\"]\n",
+      "refused": true
+    },
+    {
+      "why": "an empty line",
+      "text": "version = 1\n[words]\nexclude = [\"\"]\n",
+      "refused": true
+    },
+    {
+      "why": "a tag without its name",
+      "text": "version = 1\n[meaning]\nexclude = [\"tag:\"]\n",
+      "refused": true
+    },
+    {
+      "why": "one good line and one bad: the document is refused whole",
+      "text": "version = 1\n[meaning]\nexclude = [\"files/code\", \"/a\"]\n",
+      "refused": true
+    },
+    {
+      "why": "a size of 0",
+      "text": "version = 1\n[meaning]\nmax_mb = 0\n",
+      "refused": true
+    },
+    {
+      "why": "a size above 1024",
+      "text": "version = 1\n[meaning]\nmax_mb = 1025\n",
+      "refused": true
+    },
+    {
+      "why": "a size that is no whole number",
+      "text": "version = 1\n[meaning]\nmax_mb = 1.5\n",
+      "refused": true
+    },
+    {
+      "why": "a size that is a text",
+      "text": "version = 1\n[meaning]\nmax_mb = \"16\"\n",
+      "refused": true
+    }
+  ],
+  "folders": [
+    {
+      "why": "the drive's root",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "",
+      "left": "meaning"
+    },
+    {
+      "why": "a folder no line names",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "files",
+      "left": "meaning"
+    },
+    {
+      "why": "a folder of `meaning`",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "files/code",
+      "left": "words"
+    },
+    {
+      "why": "a folder below it",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "files/code/tool/src",
+      "left": "words"
+    },
+    {
+      "why": "in other case: names are compared as the drive compares them",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "Files/Code/tool",
+      "left": "words"
+    },
+    {
+      "why": "a folder whose name only begins like it",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "files/codex",
+      "left": "meaning"
+    },
+    {
+      "why": "a folder of that name elsewhere",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "wiki/files/code",
+      "left": "meaning"
+    },
+    {
+      "why": "a folder of `words`, which `meaning` names too",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "files/scans/2026",
+      "left": "name"
+    },
+    {
+      "why": "temp",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "temp",
+      "left": "nothing"
+    },
+    {
+      "why": "below temp",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "temp/worktrees/a",
+      "left": "nothing"
+    },
+    {
+      "why": "the name of temp until a drive is reshaped",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "99-temp/b",
+      "left": "nothing"
+    },
+    {
+      "why": "temp in other case",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "Temp",
+      "left": "nothing"
+    },
+    {
+      "why": "a folder called temp deeper down is like any other",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "wiki/temp",
+      "left": "meaning"
+    },
+    {
+      "why": "a folder whose name only begins like it",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "temporary",
+      "left": "meaning"
+    },
+    {
+      "why": "temp, by a document that does not name it",
+      "text": "version = 1\n",
+      "path": "temp/a",
+      "left": "nothing"
+    },
+    {
+      "why": "temp, where there is no document",
+      "text": null,
+      "path": "temp/a",
+      "left": "nothing"
+    },
+    {
+      "why": "any other folder, where there is no document",
+      "text": null,
+      "path": "files/code",
+      "left": "meaning"
+    }
+  ],
+  "files": [
+    {
+      "why": "a file no line speaks of",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "files/a.md",
+      "tags": ["work"],
+      "bytes": 1,
+      "left": "meaning"
+    },
+    {
+      "why": "a file at the top of the drive",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "a.md",
+      "tags": [],
+      "bytes": 1,
+      "left": "meaning"
+    },
+    {
+      "why": "its tag is one of `meaning`",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "files/a.md",
+      "tags": ["work", "life/health"],
+      "bytes": 1,
+      "left": "words"
+    },
+    {
+      "why": "its tag is below one",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "files/a.md",
+      "tags": ["life/health/sleep"],
+      "bytes": 1,
+      "left": "words"
+    },
+    {
+      "why": "its tag is above one",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "files/a.md",
+      "tags": ["life"],
+      "bytes": 1,
+      "left": "meaning"
+    },
+    {
+      "why": "its tag only begins like one",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "files/a.md",
+      "tags": ["life/healthy"],
+      "bytes": 1,
+      "left": "meaning"
+    },
+    {
+      "why": "its folder leaves least",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "files/scans/a.md",
+      "tags": ["life/health"],
+      "bytes": 1,
+      "left": "name"
+    },
+    {
+      "why": "as large as a file may be",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "files/a.md",
+      "tags": [],
+      "bytes": 4194304,
+      "left": "meaning"
+    },
+    {
+      "why": "a byte larger",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "files/a.md",
+      "tags": [],
+      "bytes": 4194305,
+      "left": "words"
+    },
+    {
+      "why": "larger, and in a folder of `words`",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "files/scans/a.pdf",
+      "tags": [],
+      "bytes": 5242880,
+      "left": "name"
+    },
+    {
+      "why": "in temp, whatever its tag and size",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "temp/a.md",
+      "tags": [],
+      "bytes": 1,
+      "left": "nothing"
+    },
+    {
+      "why": "a file whose own name is that of a folder of the list: a line names folders",
+      "text": "version = 1\n\n[words]\nexclude = [\"temp\", \"files/Scans\"]\n\n[meaning]\nexclude = [\"temp\", \"files/code\", \"files/scans\", \"tag:#Life/Health\"]\nmax_mb = 4\n",
+      "path": "files/code",
+      "tags": [],
+      "bytes": 1,
+      "left": "meaning"
+    },
+    {
+      "why": "16 MB, where there is no document",
+      "text": null,
+      "path": "files/a.md",
+      "tags": [],
+      "bytes": 16777216,
+      "left": "meaning"
+    },
+    {
+      "why": "a byte more, where there is no document",
+      "text": null,
+      "path": "files/a.md",
+      "tags": [],
+      "bytes": 16777217,
+      "left": "words"
+    }
+  ],
+  "chosen": [
+    {
+      "why": "neither domain has one: only temp is left out",
+      "own": null,
+      "general": null,
+      "says": {
+        "words": [],
+        "meaning": [],
+        "max_mb": 16
+      }
+    },
+    {
+      "why": "the general domain's alone",
+      "own": null,
+      "general": "version = 1\n[meaning]\nexclude = [\"files/code\"]\n",
+      "says": {
+        "words": [],
+        "meaning": ["files/code"],
+        "max_mb": 16
+      }
+    },
+    {
+      "why": "the drive's own alone",
+      "own": "version = 1\n[words]\nexclude = [\"files/scans\"]\n",
+      "general": null,
+      "says": {
+        "words": ["files/scans"],
+        "meaning": [],
+        "max_mb": 16
+      }
+    },
+    {
+      "why": "the drive's own wins whole: nothing of the general one is added",
+      "own": "version = 1\n[words]\nexclude = [\"files/scans\"]\n",
+      "general": "version = 1\n[meaning]\nexclude = [\"files/code\"]\n",
+      "says": {
+        "words": ["files/scans"],
+        "meaning": [],
+        "max_mb": 16
+      }
+    },
+    {
+      "why": "the drive's own is empty of lines, and wins too",
+      "own": "version = 1\n",
+      "general": "version = 1\n[meaning]\nexclude = [\"files/code\"]\n",
+      "says": {
+        "words": [],
+        "meaning": [],
+        "max_mb": 16
+      }
+    },
+    {
+      "why": "the drive's own cannot be followed: neither the general one nor an empty list stands in for it",
+      "own": "version = 1\n[words]\nexclud = [\"files/scans\"]\n",
+      "general": "version = 1\n[meaning]\nexclude = [\"files/code\"]\n",
+      "says": null
+    },
+    {
+      "why": "the drive's own is there and cannot be read: it is given as an empty text",
+      "own": "",
+      "general": "version = 1\n[meaning]\nexclude = [\"files/code\"]\n",
+      "says": null
+    },
+    {
+      "why": "the general one cannot be followed",
+      "own": null,
+      "general": "version = 2\n",
+      "says": null
+    }
+  ]
+}

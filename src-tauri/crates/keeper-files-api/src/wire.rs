@@ -22,6 +22,11 @@ pub const DESCRIPTORS: [&str; 10] = [
     "files.acknowledge",
 ];
 
+/// The owner's start of the removal of old versions, whose payload is a
+/// [`crate::retention::Setting`]. It changes no entry, so no manifest judges it:
+/// [`crate::retention::start`] does.
+pub const START_REMOVAL: &str = "files.start_removal";
+
 /// A job's effect identity (epic 122): accepted only from a job caller, whose
 /// attempt the server's registration point judged current (story 116.6);
 /// from anyone else `reserved_field`.

@@ -5081,6 +5081,7 @@ dependencies = [
 name = "keeper-settings-api"
 version = "0.14.4"
 dependencies = [
+ "keeper-files-api",
  "keeper-graph-protocol",
  "keeper-paths",
  "regex",

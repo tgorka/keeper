@@ -22,6 +22,7 @@ pub mod retirement;
 pub mod scope;
 pub mod search;
 pub mod travel;
+pub mod versions;
 pub mod write;
 
 pub use refusal::Refusal;

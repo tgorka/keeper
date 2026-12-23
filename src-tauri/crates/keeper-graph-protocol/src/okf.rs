@@ -13,12 +13,13 @@
 //! - `okf:importance`'s range ([`admits_importance`]);
 //! - the `keeper:` names (version 3): their values ([`admits_priority`],
 //!   [`admits_module`], [`admits_status`], [`admits_tag`],
-//!   [`admits_source_kind`], [`admits_written`]) and, over one node or one
+//!   [`admits_source_kind`], [`admits_written`], [`admits_versions`]) and, over one node or one
 //!   edge, their kinds too ([`Profile::check_node`], [`Profile::check_edge`])
 //!   — called by whoever judges a change, never by the change rules
 //!   themselves. When a text must carry [`SOURCE_KIND`] is
 //!   [`crate::generated::admit_describe`]'s;
 //! - who may set [`WRITTEN`] (version 4, D-59): [`admits_mark`];
+//! - who may take a version's name away ([`VERSIONS`], D-76): [`admits_names`];
 //! - what a page of OKF 0.3 says beside version 4's names (version 5, D-67):
 //!   [`SUPERSEDED_BY`], [`STALE_AFTER`] and [`RESOURCE`], whose text the
 //!   grammar of a `$locator` admits ([`admits_resource`]).
@@ -26,6 +27,8 @@
 //! `syncular/okf-profile.vectors.json` pins every rule here; keeper-hq's
 //! server tests read the same two files. The profile writes nothing: a domain
 //! receives it as `Vocabulary` nodes from keeper-hq's profile tool.
+
+use std::collections::BTreeSet;
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -101,6 +104,10 @@ pub const PRIORITY_MAX: i64 = 99;
 pub const MAX_MODULE_BYTES: usize = 64;
 /// The values of [`STATUS`].
 pub const STATUSES: [&str; 4] = ["open", "doing", "done", "dropped"];
+/// The most names a file's versions may have ([`VERSIONS`]).
+pub const MAX_VERSION_NAMES: usize = 50;
+/// The most characters of such a name.
+pub const MAX_VERSION_NAME_CHARS: usize = 60;
 /// [`SOURCE_KIND`]'s one value: a recording's own transcript.
 pub const CONVERSATION: &str = "conversation";
 /// The most levels (`topic/subtopic`) of a [`TAG`].
@@ -127,6 +134,7 @@ pub struct Profile {
     pub tag: Tag,
     pub written: Written,
     pub resource: Resource,
+    pub versions: Versions,
     pub names: Vec<ProfileName>,
     pub model_text: ModelText,
 }
@@ -239,6 +247,15 @@ pub struct Resource {
     pub max_bytes: usize,
 }
 
+/// `keeper:versions`' bounds: a list of `{revision, name}`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Versions {
+    pub property: String,
+    pub max_names: usize,
+    pub max_name_chars: usize,
+}
+
 /// What a name defines, as `$definition.of` states it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -344,7 +361,7 @@ impl Profile {
                 TAG => admits_tag(value),
                 SOURCE_KIND => admits_source_kind(value),
                 WRITTEN => admits_written(value),
-                // `keeper:versions`: its shape is not fixed yet.
+                VERSIONS => admits_versions(value),
                 _ => true,
             };
             if !(kind_ok && value_ok) {
@@ -498,6 +515,50 @@ pub fn admits_written(value: &Value) -> bool {
     value.is_boolean()
 }
 
+/// `keeper:versions`: a list of at most [`MAX_VERSION_NAMES`] objects
+/// `{revision, name}` and nothing beside them, each revision (the entry's, a
+/// decimal text from `"1"`) and each name once. A name has 1 to
+/// [`MAX_VERSION_NAME_CHARS`] characters, no white space at its ends and no
+/// control character; two that differ in case alone are one.
+#[must_use]
+pub fn admits_versions(value: &Value) -> bool {
+    let (mut revisions, mut names) = (BTreeSet::new(), BTreeSet::new());
+    value.as_array().is_some_and(|list| {
+        list.len() <= MAX_VERSION_NAMES
+            && list.iter().all(|entry| {
+                let text = |member| entry.get(member).and_then(Value::as_str);
+                let (Some(revision), Some(name)) = (text("revision"), text("name")) else {
+                    return false;
+                };
+                entry.as_object().is_some_and(|members| members.len() == 2)
+                    && is_revision(revision)
+                    && is_version_name(name)
+                    && revisions.insert(revision)
+                    && names.insert(lower(name))
+            })
+    })
+}
+
+/// A version's name as it is compared, each character put in lower case by
+/// itself.
+fn lower(name: &str) -> String {
+    name.chars().flat_map(char::to_lowercase).collect()
+}
+
+fn is_revision(text: &str) -> bool {
+    !text.starts_with('0')
+        && text.bytes().all(|b| b.is_ascii_digit())
+        && text.parse::<u64>().is_ok()
+}
+
+/// Whether a person may give a version this name.
+#[must_use]
+pub fn is_version_name(name: &str) -> bool {
+    (1..=MAX_VERSION_NAME_CHARS).contains(&name.chars().count())
+        && name.trim() == name
+        && !name.chars().any(char::is_control)
+}
+
 /// `okf:resource`: a text the grammar of a `$locator` admits, so an address
 /// with a credential in it never reaches the graph as one.
 #[must_use]
@@ -539,8 +600,14 @@ impl Sender {
     /// Whether this is a person's own direct change; in a personal domain,
     /// its own person's. Anything else, an unknown word included, is not.
     fn is_the_person(&self) -> bool {
+        self.basis == "direct" && self.is_a_persons_act()
+    }
+
+    /// Whether a person sent the change, directly or as the decision on a
+    /// proposal; in a personal domain, its own person.
+    fn is_a_persons_act(&self) -> bool {
         self.origin_class == "human"
-            && self.basis == "direct"
+            && matches!(self.basis.as_str(), "direct" | "proposal")
             && match self.domain_kind.as_str() {
                 "personal" => self.domain_person.as_deref() == Some(self.actor_id.as_str()),
                 "group" | "general" => true,
@@ -594,6 +661,61 @@ pub fn admits_mark(
     };
     sender.is_the_person()
         && (marked(after) == Some(&json!(false)) || before.is_none_or(comes_back))
+}
+
+// ---------------------------------------------------------------------------
+// The names of versions
+// ---------------------------------------------------------------------------
+
+/// The value of [`VERSIONS`] on a node image.
+fn versions(node: &Map<String, Value>) -> Option<&Value> {
+    node.get("properties")?.get(VERSIONS)
+}
+
+/// The names of a [`VERSIONS`] value, each with its revision, in the one form
+/// they are compared in; `None` for a value of another shape.
+fn names(value: &Value) -> Option<BTreeSet<(&str, String)>> {
+    let list = value.as_array().filter(|_| admits_versions(value))?.iter();
+    list.map(|entry| Some((entry["revision"].as_str()?, lower(entry["name"].as_str()?))))
+        .collect()
+}
+
+/// Whether a change that takes a node from the image `before` (none when it
+/// creates it) to `after` takes the name of a version away: a name is gone, or
+/// stands at another revision, or the node with its names points at another
+/// file. So does any change of a value whose names nobody can read: while it
+/// stands it keeps every version of the file.
+#[must_use]
+pub fn takes_name(before: Option<&Map<String, Value>>, after: &Map<String, Value>) -> bool {
+    let Some((before, value)) = before.and_then(|node| Some((node, versions(node)?))) else {
+        return false;
+    };
+    let same_file = file_ref::named(before) == file_ref::named(after);
+    if same_file && versions(after) == Some(value) {
+        return false;
+    }
+    let Some(names_before) = names(value) else {
+        return true;
+    };
+    let names_after = versions(after).and_then(names).unwrap_or_default();
+    !names_before.is_empty() && !(same_file && names_before.is_subset(&names_after))
+}
+
+/// Whether `sender` may bring a node from `before` to `after` as far as the
+/// names of [`VERSIONS`] go; a server refuses `forbidden` what this does not
+/// admit.
+///
+/// A name keeps its version for ever, so taking one away ([`takes_name`]) is a
+/// person's act alone, in a personal domain its own person's: their own direct
+/// change, or their approval of what an agent, a tool or a job proposed. Giving
+/// a name is anyone's who may change the node.
+#[must_use]
+pub fn admits_names(
+    before: Option<&Map<String, Value>>,
+    after: &Map<String, Value>,
+    sender: &Sender,
+) -> bool {
+    !takes_name(before, after) || sender.is_a_persons_act()
 }
 
 // ---------------------------------------------------------------------------

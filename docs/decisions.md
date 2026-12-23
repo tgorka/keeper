@@ -3053,6 +3053,8 @@ planning tree) built keeper's half; the server's passages, vectors and descripti
 - **On the map the choice is a chunk of its own**, loaded by the press. The one line of the menu had no room
   in what opening the river loads (10 bytes were left of 120 KB), so Activity's feed comes after the map now,
   as those of People and of the companion do.
+- **The rules are in the shared contract too** (`syncular/README.md`, *Settings*, and
+  `syncular/search.vectors.json`), so that the server follows the same ones.
 - **`max_mb` is 1 to 1,024 and 16 without a document.** keeper reads no text over 2 MiB, so here a smaller
   number alone changes anything; it is for what a model of media will read.
 - **Status / owner:** decided and built 2026-12-23; the owner decided `temp` and the setting, this story
@@ -3488,3 +3490,57 @@ starts the job. What a person sees of it is in [transcription.md](transcription.
   itself, it is one file, its tracks mixed, and dated by `recorded_at`.
 - **Not here:** the phone, Linux and Windows, which have no engine, and Ogg Opus, which the engine cannot read.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-76 — Old versions may go after a time, and only the owner starts it
+
+The drive's contract kept every version for ever (116.1, decision 4). Owner, 2026-12-23: old versions of large media
+may be removed after a time, with a setting. graph-modules E09 S2 writes the rule before any server removes a byte,
+because nothing brings a removed content back: `syncular/README.md`, *Which old versions may go*,
+`syncular/files-retention.vectors.json` and `keeper-files-api::retention`. This amends decision 4 and no more: without
+a setting everything is kept, as before.
+
+- **The setting is a document of the drive**, `drive/versions.toml`, as `drive/search.toml` is (D-60): 0, 30, 90, 180
+  or 365 days, for audio and video or for every file. keeper offers 90 days and media. The document itself has no
+  default, because one that leaves a key out may have meant anything.
+- **Whatever is missing, broken or not understood keeps the version.** A drive's own document that cannot be read is
+  not passed over for the general domain's, a fact nobody could read is a line of the keep list, and a time that is 0
+  is no time.
+- **A name holds on every revision the content stood at.** A file that was only moved has a new revision and the same
+  bytes, so a name on either keeps them. Names are read from every node that names the file: `kg_file_refs` leads to
+  one, and a name given on a node that was archived since would be lost.
+- **What nobody has accepted yet can be taken back**, so the versions of a file stay while an agent's, a tool's or a
+  job's event on it or on a folder above it waits for a review. The epic's keep list has ten lines and this is an
+  eleventh: without it an agent's change of many files could no longer be undone when its person looks at it after
+  the days are over.
+- **One that is kept keeps the bytes for all.** Contents are stored once, so the rule judges a content with every
+  version of the domain that has it.
+- **No version goes that was not listed for all its days.** A file that comes under the rule late, because it is moved,
+  renamed or restored, or because a setting comes to cover it or to keep it for fewer days, has all its days from then
+  on. So the first setting of an old drive removes nothing before its days are over. The moments are the file's last
+  `create`, `move` or `restore`, the last event on each folder above it, and what the server writes down of the
+  settings, because `config_values` holds no history. Any move begins the days again, also one within the scope: that
+  keeps more, and what a path was long ago need not be worked out.
+- **The server also writes down since when it lists a content.** The events tell nothing of a name that was taken away,
+  a proposal that ended or a change that was accepted after a year, and the version would go within the hour. With the
+  note such a version has all its days too.
+- **A connection's days join the same rule** (D-56) as folders with days of their own, and code from GitHub goes after
+  7. They count only where the drive's own setting removes something, and they stand in what the owner is shown and
+  starts: a new connection is a wider setting. A connection may also say that its folder keeps everything, so a
+  server that does not follow connections removes nothing where there is one.
+- **A folder's days are for what its connection brought.** The source has the history of that and not of a person's own
+  edit, so what a person or an agent wrote there goes by the drive's own setting, and so does what was moved there
+  from elsewhere, another connection's folder among it. Where the folder keeps more than the drive it keeps theirs as
+  long. Who wrote a version is the sender of its first event, a runner being a tool of a kind of its own, and where
+  nobody can tell it is kept.
+- **Only a person takes a version's name away**, or moves it to another version: by their own change, or by approving
+  what an agent, a tool or a job proposed (`okf::admits_names`). A name is what keeps a version for ever, so an agent
+  with a grant for the node must not be able to end it.
+- **What was started is the narrowest setting since.** Days that went up and come down again, and a setting switched
+  off and on, are listed again before anything goes.
+- **A name for a version** is an entry `{revision, name}` in `keeper:versions`, at most 50 a file. The name of the
+  property and its meaning stay, so the profile stays version 5.
+- **`files.history` keeps its answer.** Installed clients refuse a page with a member they do not know, so a query of
+  its own tells what was removed.
+- **Status / owner:** the owner decided the removal, the days and the scope, and on the same day to go on by the
+  recommendations for late arrivals, names and a person's edits in a connection's folder, each answered so that less
+  is removed; built 2026-12-23 for the graph-modules initiative. No server follows it yet.

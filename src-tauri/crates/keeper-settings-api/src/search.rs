@@ -18,6 +18,7 @@
 //! neither only [`TEMP`] is left out, which no document can put in.
 //!
 //! It says what is made of a file, never who may read it.
+//! `syncular/search.vectors.json` pins every rule here for the server too.
 
 use std::fmt;
 
@@ -382,6 +383,21 @@ impl SearchDoc {
             max_mb,
             ..self.clone()
         })
+    }
+}
+
+/// What a drive goes by, from the text of its own document and of the general
+/// domain's, `None` where a domain has none: its own wins whole, and with
+/// neither only [`TEMP`] is left out. `None` is a list that cannot be told, and
+/// never an empty one: the general document does not stand in for a drive's own
+/// that cannot be followed, and one that is there and cannot be read is given
+/// as an empty text. Who has gone by a list keeps to it then, and who never has
+/// makes nothing for the meaning.
+#[must_use]
+pub fn chosen(own: Option<&str>, general: Option<&str>) -> Option<SearchDoc> {
+    match own.or(general) {
+        Some(text) => SearchDoc::parse(text).ok(),
+        None => Some(SearchDoc::default()),
     }
 }
 

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::home;
 use crate::refusal::Refusal;
+use crate::versions::{self, VERSIONS_KEY};
 use crate::write::DomainKind;
 use crate::Limits;
 
@@ -148,6 +149,12 @@ pub fn check_config_write(
 
     if value.len() as u64 > limits.setting_value_max_bytes {
         return Err(Refusal::ConfigMalformed);
+    }
+
+    // The one document whose every word is judged here: what goes by it cannot
+    // be brought back.
+    if key == VERSIONS_KEY && !value.is_empty() {
+        versions::parse(value)?;
     }
 
     Ok(())
