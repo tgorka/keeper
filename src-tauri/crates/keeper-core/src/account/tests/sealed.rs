@@ -338,6 +338,15 @@ async fn what_waited_for_a_group_made_here_goes_out_encrypted() {
     assert!(!seen[0].body.contains("stone"), "{seen:?}");
 }
 
+/// Wait until whoever shows what is held was told last that nothing is sent, or that it is.
+async fn until_said(silent: &Mutex<Vec<bool>>, nothing: bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while silent.lock().expect("heard").last() != Some(&nothing) {
+        assert!(Instant::now() < deadline, "never said: {nothing}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Where the account's store does not say what waits, or does not take that a room is
 /// encrypted, the whole account sends nothing: not at its start, not after a reconnect,
 /// not in another room, and the person is told. Once the store does, it all goes.
@@ -357,6 +366,20 @@ async fn an_account_that_cannot_seal_what_waits_sends_nothing() {
         let store = rusqlite::Connection::open(store).expect("the store");
         store.execute_batch(broken).expect("broken");
         let client = start(&person).await;
+        let silent: Arc<Mutex<Vec<bool>>> = Arc::default();
+        let sink = Arc::clone(&silent);
+        let platform = person.platform();
+        let heard = person.manager.subscribe_outbox(
+            &platform,
+            "a",
+            "!mine:h",
+            Box::new(move |outbox| {
+                sink.lock().expect("heard").push(outbox.silent);
+                true
+            }),
+        );
+        heard.await.expect("what is held");
+        until_said(&silent, true).await;
         // A reconnect, and the person's own Retry and Send.
         for _ in 0..2 {
             let again = start_sending(&client).await;
@@ -373,11 +396,37 @@ async fn an_account_that_cannot_seal_what_waits_sends_nothing() {
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(server.asked("/send/").len(), 0);
 
+        // Mended, it goes by itself: nobody sends anything, and no connection was lost.
         store.execute_batch(mended).expect("mended");
-        start_sending(&client).await.expect("sends");
         let seen = server.until_asked("/send/", 1).await;
         assert!(seen[0].path.contains("/send/m.room.encrypted/"), "{seen:?}");
+        until_said(&silent, false).await;
     }
+}
+
+/// A keeper of the days between marked such a row where the earlier one reads it, and
+/// sends it: it is moved as soon as this one opens the file.
+#[test]
+fn what_was_held_back_where_the_earlier_keeper_looks_is_moved() {
+    let data = tempfile::tempdir().expect("a folder");
+    let kind = MessageKind::Text;
+    for (id, stuck) in [
+        ("one", Some("not encrypted")),
+        ("two", None),
+        ("three", Some("gone")),
+    ] {
+        registry::insert_outbox(data.path(), id, "a", "!r:h", WORDS, kind, WORDS, 1, 2)
+            .expect("held");
+        let file = rusqlite::Connection::open(data.path().join("keeper.db")).expect("the file");
+        file.execute("UPDATE outbox SET stuck = ?2 WHERE id = ?1", (id, stuck))
+            .expect("marked");
+    }
+    let held = registry::list_outbox_rows(data.path()).expect("read");
+    let one = held.iter().find(|row| row.id == "one").expect("there");
+    assert_eq!(one.stuck, Some(HeldStuck::NotEncrypted));
+    assert_eq!((held.len(), one.body.as_str()), (3, WORDS));
+    assert_eq!(held_in(data.path(), "outbox", "").0, 2);
+    assert_eq!(held_in(data.path(), "sealed_outbox", "").0, 1);
 }
 
 /// A store that does not say what the server told is no server that denied nothing.
@@ -392,6 +441,15 @@ async fn a_store_that_does_not_tell_is_no_leave_to_send() {
     let store = client.state_store();
     let written = store.set_custom_value(b"keeper.bridge-state-told", b"?".to_vec());
     written.await.expect("written");
+    let answer = check(&made).await;
+    assert!(matches!(answer, Err(SendError::NotSure)), "{answer:?}");
+
+    // A sync tells of another room: what cannot be read is not written over.
+    let more = sync(2, "!other:h", called(BEN, "Other"), Vec::new(), false);
+    bring(&server, &client, more).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let kept = store.get_custom_value(b"keeper.bridge-state-told").await;
+    assert_eq!(kept.expect("read").as_deref(), Some(b"?".as_slice()));
     let answer = check(&made).await;
     assert!(matches!(answer, Err(SendError::NotSure)), "{answer:?}");
 }

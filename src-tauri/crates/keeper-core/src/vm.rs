@@ -2806,6 +2806,11 @@ pub struct HeldFileVm {
 pub struct OutboxVm {
     /// The held sends for the subscribed Chat, oldest-first.
     pub rows: Vec<HeldSendVm>,
+    /// Whether the account sends nothing at all for now, not even what left this list
+    /// already: keeper cannot make sure that it goes out encrypted, and tries again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub silent: bool,
 }
 
 /// Which palette query mode the frontend requested (Story 9.1).

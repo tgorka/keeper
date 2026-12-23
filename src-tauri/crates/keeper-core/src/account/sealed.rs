@@ -251,6 +251,25 @@ pub(crate) async fn start_sending(client: &Client) -> Result<(), SendError> {
     Ok(())
 }
 
+/// How long an account that sends nothing waits before it is tried again.
+const TRIED_AGAIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
+
+/// While the account sends nothing, try again by time, until it goes: what waits would
+/// else wait without a word for a reconnect or for the next one the person sends.
+/// `changed` is called each time it falls silent, or speaks again.
+pub(crate) async fn keep_trying(client: Client, changed: impl Fn()) {
+    let mut silent = false;
+    loop {
+        let off = !client.send_queue().is_enabled();
+        let now = off && start_sending(&client).await.is_err();
+        if now != silent {
+            silent = now;
+            changed();
+        }
+        tokio::time::sleep(TRIED_AGAIN).await;
+    }
+}
+
 /// A message that waits in the queue, for a room made here that the SDK does not take for
 /// encrypted, is to go out encrypted. An older keeper may have left it there. Whoever
 /// writes the next one is told ([`check`]).

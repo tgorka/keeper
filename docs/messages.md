@@ -284,7 +284,8 @@ too. The server is not trusted to say which rooms those are (`keeper-core/src/ac
   believe the server until the group's encryption came.
 - **What waits in the queue goes out encrypted or not at all.** Before the queue is switched on, each such group with something
   waiting is made to be encrypted for the SDK. If keeper cannot do that, or not read what waits, the whole account sends
-  nothing, whoever sends is told, and it is tried again then and at each reconnect (`sealed::start_sending`).
+  nothing: that stands above the message field and is said to whoever sends, and it is tried again every quarter of a minute
+  (`sealed::start_sending`, `keep_trying`).
 - **What is not sent stays on this computer**, unless the room is known to be unencrypted (`drafts.rs`; next heading).
 - **The recovery key verifies no identity but the person's own**: one whose private key the server left out, or replaced, is
   not taken for theirs.

@@ -401,18 +401,26 @@ fn outbox_snapshot(data_dir: &Path, account_id: &str, room_id: &str) -> OutboxVm
             }
         })
         .collect();
-    OutboxVm { rows }
+    OutboxVm {
+        rows,
+        silent: false,
+    }
 }
 
-/// Emit one outbox snapshot for `(account_id, room_id)` into `sink`. Returns `false`
-/// when the sink is closed so the producer stops (Story 8.3).
+/// Emit one outbox snapshot for `(account_id, room_id)` into `sink`, and whether the
+/// account of `client` sends anything at all. Returns `false` when the sink is closed so
+/// the producer stops (Story 8.3).
 fn emit_outbox_snapshot(
+    client: &Client,
     data_dir: &Path,
     account_id: &str,
     room_id: &str,
     sink: &OutboxSink,
 ) -> bool {
-    sink(outbox_snapshot(data_dir, account_id, room_id))
+    sink(OutboxVm {
+        silent: !client.send_queue().is_enabled(),
+        ..outbox_snapshot(data_dir, account_id, room_id)
+    })
 }
 
 /// The interval between Undo-Send scheduler ticks (Story 8.3). Small enough that a
@@ -600,7 +608,11 @@ async fn run_outbox_scheduler(
                         CoreError::Send(SendError::NotSure) => Some(HeldStuck::NotSure),
                         _ => None,
                     };
-                    if let Some(why) = why.filter(|why| stuck != Some(*why)) {
+                    let [.., apart] = STAGED_IN;
+                    let looked_at = row.attachment.as_ref().is_some_and(|file| {
+                        !Path::new(&file.path).starts_with(data_dir.join(apart))
+                    });
+                    if let Some(why) = why.filter(|why| looked_at || stuck != Some(*why)) {
                         match hold_back(&data_dir, &row, why) {
                             Ok(()) => changed = true,
                             Err(e) => {
@@ -3770,7 +3782,7 @@ impl AccountManager {
         // Activate the account if needed, reusing the live handle, then take a receiver
         // on its outbox broadcast and a clone of its subs map — all under the manager
         // lock so a concurrent subscribe cannot build a second Client/SyncService.
-        let (mut receiver, subs_arc) = {
+        let (mut receiver, subs_arc, client) = {
             let mut accounts = self.accounts.lock().await;
             if !accounts.contains_key(account_id) {
                 let (
@@ -3823,7 +3835,11 @@ impl AccountManager {
             let handle = accounts.get(account_id).ok_or_else(|| {
                 CoreError::Internal("account handle vanished after activation".to_owned())
             })?;
-            (handle.outbox_tx.subscribe(), handle.outbox_subs.clone())
+            (
+                handle.outbox_tx.subscribe(),
+                handle.outbox_subs.clone(),
+                handle.client.clone(),
+            )
         };
 
         let subscription_id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
@@ -3835,7 +3851,8 @@ impl AccountManager {
         let task = tokio::spawn(
             async move {
                 // Initial snapshot, then re-snapshot on every broadcast signal.
-                if !emit_outbox_snapshot(&data_dir, &account_id_task, &room_id_task, &sink) {
+                if !emit_outbox_snapshot(&client, &data_dir, &account_id_task, &room_id_task, &sink)
+                {
                     reaper_subs.lock().await.remove(&subscription_id);
                     return;
                 }
@@ -3843,6 +3860,7 @@ impl AccountManager {
                     match receiver.recv().await {
                         Ok(OutboxChange) => {
                             if !emit_outbox_snapshot(
+                                &client,
                                 &data_dir,
                                 &account_id_task,
                                 &room_id_task,
@@ -3854,6 +3872,7 @@ impl AccountManager {
                         // A lagged receiver just re-snapshots from authoritative rows.
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             if !emit_outbox_snapshot(
+                                &client,
                                 &data_dir,
                                 &account_id_task,
                                 &room_id_task,
@@ -6458,11 +6477,15 @@ async fn activate(
     let drafts = platform
         .data_dir()
         .map(|data_dir| unsent::watch(&client, account_id.to_owned(), data_dir));
+    // And where the account sends nothing, it is tried again, and whoever shows what is
+    // held says so.
+    let changed = outbox_tx.clone();
+    let trying = sealed::keep_trying(client.clone(), move || drop(changed.send(OutboxChange)));
     let outbox_scheduler = tokio::spawn(
         async move {
             match drafts {
-                Ok(drafts) => drop(tokio::join!(held, drafts)),
-                Err(_) => held.await,
+                Ok(drafts) => drop(tokio::join!(held, trying, drafts)),
+                Err(_) => drop(tokio::join!(held, trying)),
             }
         }
         .instrument(tracing::info_span!("outbox_scheduler", account_id = %account_id)),

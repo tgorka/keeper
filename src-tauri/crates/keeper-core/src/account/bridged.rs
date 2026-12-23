@@ -209,23 +209,20 @@ impl Told {
         Self::read(client).await.unwrap_or_default()
     }
 
-    /// `None` where the store could not be read: nothing is to be written over it.
+    /// `None` where the store could not be read, or holds what nobody can read: that is
+    /// no "none", and nothing is to be written over it.
     async fn read(client: &Client) -> Option<Self> {
         let kept = client.state_store().get_custom_value(TOLD).await.ok()?;
-        let rooms = kept.and_then(|kept| serde_json::from_slice(&kept).ok());
-        Some(Self(rooms.unwrap_or_default()))
+        match kept {
+            Some(kept) => serde_json::from_slice(&kept).ok().map(Self),
+            None => Some(Self::default()),
+        }
     }
 
-    /// Whether `room` is among them; `None` where the store does not tell, which is no
-    /// "no".
+    /// Whether `room` is among them; `None` where the store does not tell.
     pub(super) async fn has(room: &Room) -> Option<bool> {
-        let client = room.client();
-        let kept = client.state_store().get_custom_value(TOLD).await.ok()?;
-        let told: HashSet<OwnedRoomId> = match kept {
-            Some(kept) => serde_json::from_slice(&kept).ok()?,
-            None => HashSet::new(),
-        };
-        Some(told.contains(room.room_id()))
+        let told = Self::read(&room.client()).await?;
+        Some(told.holds(room.room_id()))
     }
 
     fn holds(&self, room: &RoomId) -> bool {

@@ -67,6 +67,10 @@ struct Taken {
     used: bool,
 }
 
+/// Held from the reading of a [`Taken`] to the writing of what becomes of it: an older one
+/// is never written over a newer.
+static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Where the account's own store keeps it: whole, however long it is, and gone with the
 /// account at a sign-out.
 fn place(room: &Room) -> Vec<u8> {
@@ -98,20 +102,18 @@ async fn write(room: &Room, taken: &Taken) -> Result<(), CoreError> {
 /// offered when the room is opened ([`offered`]), and as the room's draft where there is
 /// none, so that it is listed as one. The first is whole and nothing writes over it but
 /// this; the second is cut like any draft, and a composer that is open may save over it.
-async fn keep(
+pub(crate) async fn keep(
     room: &Room,
     account_id: &str,
     data_dir: &Path,
     text: KeeperDraftEventContent,
 ) -> Result<(), CoreError> {
+    let _one = ONE.lock().await;
     let room_id = room.room_id().as_str();
     let own = registry::get_draft(data_dir, account_id, room_id)?;
-    if let Some(own) = own {
-        // This device saves what is typed before the server gets it, so what it has now
-        // is what became of its own.
-        if own.contains(&text.body) || text.origin == drafts::own_device_id(room) {
-            return Ok(());
-        }
+    // Not by whose it is: what this device kept of its own may have been cut.
+    if own.is_some_and(|own| own.contains(&text.body)) {
+        return Ok(());
     }
     let before = read(room).await?.filter(|before| !before.used);
     let body = match before {
@@ -140,6 +142,7 @@ pub(crate) async fn offered(
     account_id: &str,
     data_dir: &Path,
 ) -> Result<Option<RemoteDraftVm>, CoreError> {
+    let _one = ONE.lock().await;
     let Some(taken) = read(room).await?.filter(|taken| !taken.used) else {
         return Ok(None);
     };
@@ -160,6 +163,7 @@ async fn use_up(room: &Room, taken: Taken) -> Result<(), CoreError> {
 
 /// The person writes `body` in `room` now: what was taken back and is in it, is theirs.
 pub(crate) async fn written(room: &Room, body: &str) {
+    let _one = ONE.lock().await;
     if let Ok(Some(taken)) = read(room).await {
         if !taken.used && body.contains(&taken.body) {
             // Unwritten, it is offered once more, which loses nothing.
@@ -171,6 +175,7 @@ pub(crate) async fn written(room: &Room, body: &str) {
 /// The device `origin` sent its draft of `room`, or threw it away: what was taken from it
 /// is no draft here either, unless the person wrote on in it.
 async fn ended(room: &Room, account_id: &str, data_dir: &Path, origin: &str) {
+    let _one = ONE.lock().await;
     let Ok(Some(taken)) = read(room).await else {
         return;
     };

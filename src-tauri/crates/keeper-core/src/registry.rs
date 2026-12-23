@@ -1133,7 +1133,29 @@ fn ensure_sealed_outbox(conn: &Connection) -> Result<(), CoreError> {
             taken_back INTEGER NOT NULL DEFAULT 0\
         )",
     )
-    .map_err(|e| CoreError::Internal(format!("could not ensure sealed outbox schema: {e}")))
+    .map_err(|e| CoreError::Internal(format!("could not ensure sealed outbox schema: {e}")))?;
+    // A build between marked them where they were.
+    let failed = |e| CoreError::Internal(format!("could not move what is held back: {e}"));
+    let marked = "stuck = 'not encrypted'";
+    let there = format!(
+        "SELECT EXISTS (SELECT 1 FROM outbox WHERE {marked}) \
+         OR EXISTS (SELECT 1 FROM thread_outbox WHERE {marked})"
+    );
+    let there: bool = conn
+        .query_row(&there, [], |row| row.get(0))
+        .map_err(failed)?;
+    if !there {
+        return Ok(());
+    }
+    let moved = [("outbox", "NULL"), ("thread_outbox", "thread_root")].map(|(table, root)| {
+        format!(
+            "INSERT OR IGNORE INTO sealed_outbox({HELD}, thread_root, stuck) \
+                SELECT {HELD}, {root}, stuck FROM {table} WHERE {marked}; \
+             DELETE FROM {table} WHERE {marked};"
+        )
+    });
+    conn.execute_batch(&format!("BEGIN IMMEDIATE; {} COMMIT", moved.concat()))
+        .map_err(failed)
 }
 
 /// The `settings` key holding the global Incognito default (Story 8.1). Stored as

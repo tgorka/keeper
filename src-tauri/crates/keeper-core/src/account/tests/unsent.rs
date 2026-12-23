@@ -267,6 +267,54 @@ async fn a_long_draft_is_taken_back_whole() {
     assert_eq!(person.offered(SEALED).await, Some(long));
 }
 
+/// This device wrote it itself, and what it kept of it was cut: the rest stands nowhere
+/// but at the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_rest_of_this_devices_own_long_draft_is_not_lost() {
+    let server = Homeserver::new();
+    let (person, client, _) = person_with(&server).await;
+    let long = format!(
+        "{}{WORDS}",
+        "word ".repeat(registry::MAX_DRAFT_BODY_CHARS / 4)
+    );
+    registry::set_draft(&person.platform.data_dir, "a", SEALED, &long, 4).expect("saved");
+    arrives(&server, &client, 2, SEALED, from("MAC", &long, 5)).await;
+    until_emptied(&server, SEALED).await;
+    let own = server.data(SEALED, DRAFT).expect("emptied");
+    bring(&server, &client, told(3, SEALED, own)).await;
+    assert_eq!(person.offered(SEALED).await, Some(long));
+}
+
+/// The person takes over what was taken back while newer words are being taken back:
+/// whichever comes first, the newer ones are not written over by the older.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn taking_over_and_taking_back_at_once_lose_nothing() {
+    use crate::account::unsent::{keep, offered, written};
+    use crate::drafts::KeeperDraftEventContent;
+
+    let server = Homeserver::new();
+    let (person, client, _) = person_with(&server).await;
+    let (data, sealed) = (&person.platform.data_dir, room(&client, SEALED));
+    registry::set_draft(data, "a", SEALED, "my own", 1).expect("saved");
+    let text = |n: u32, which: &str| KeeperDraftEventContent {
+        body: format!("{which} words, {n}"),
+        updated_ts: i64::from(n),
+        origin: "PHONE".to_owned(),
+    };
+    for n in 0..150 {
+        let (old, new) = (text(n, "older"), text(n, "newer"));
+        keep(&sealed, "a", data, old.clone()).await.expect("kept");
+        let taking = tokio::spawn({
+            let (sealed, body) = (sealed.clone(), old.body);
+            async move { written(&sealed, &body).await }
+        });
+        keep(&sealed, "a", data, new.clone()).await.expect("kept");
+        taking.await.expect("ended");
+        let offer = offered(&sealed, "a", data).await.expect("read");
+        assert_eq!(offer.map(|offer| offer.body), Some(new.body));
+    }
+}
+
 /// A server that refuses is not asked at once about the next one, and what it says in
 /// its refusal, which may be the person's own words, reaches no log and no page.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
