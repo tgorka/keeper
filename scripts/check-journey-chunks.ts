@@ -114,6 +114,8 @@ export const PRESSED_PLACES: readonly RegExp[] = [
   /\/src\/lib\/places\/recordings-open\.tsx$/,
   // The frame a module opens its own in (`node/open/v1`), which that press brings too.
   /\/src\/lib\/contributions\/node-open\.tsx$/,
+  // What opens a node that stands for something outside keeper, and its address in that frame.
+  /\/src\/lib\/sources\/(open-source\.ts|source-open\.tsx)$/,
 ];
 
 const KB = 1024;

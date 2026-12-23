@@ -1,8 +1,8 @@
 /**
  * What only a press opens is loaded by that press (RJ/AD-13; `check:journey-chunks`): a feature's
  * stone, the inspector, the dialog that creates, renames and deletes, the note about a relationship,
- * a menu, the stone a search is answered on, what groups a topic's list, what makes a topic, and what
- * unfolds an overview. Nobody who only walks the river waits for them, and nothing loads them ahead of
+ * a menu, the stone a search is answered on, what groups a topic's list, what makes a topic, what
+ * unfolds an overview, and what opens a web page or another thing outside keeper. Nobody who only walks the river waits for them, and nothing loads them ahead of
  * the press.
  *
  * Not `React.lazy`: what opens such a part has the rest of the view to answer to. The view renders
@@ -92,6 +92,11 @@ export const TOPIC_DIALOG = pressedPart("this dialog", () =>
 /** An opened stone's overview, with what unfolds it: the first stone that has one loads it. */
 export const STONE_OVERVIEW = pressedPart("the whole overview", () =>
   import("./stone-overview").then((module) => module.StoneOverview),
+);
+
+/** What opens what a node stands for outside keeper, by its locator's kind (D-83). */
+export const SOURCE_OPENER = pressedPart("it", () =>
+  import("@/lib/sources/open-source").then((module) => module.openSource),
 );
 
 /** What opens `opened`, as keeper's shell brings it for its module (D-77). */

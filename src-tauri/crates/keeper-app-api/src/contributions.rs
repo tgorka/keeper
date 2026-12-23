@@ -361,6 +361,12 @@ pub const RECORDINGS_SETTINGS_FILL: &str = "recordings.settings";
 /// E03 S5); its component id is its own id.
 pub const RECORDINGS_OPEN_FILL: &str = "recordings.open";
 
+/// Fill: the address of what a node stands for outside keeper, where nothing
+/// opens it at once (graph-modules E07 S1, D-83). `source` is no module of a
+/// drive's: the map asks for it by the node's `$locator`. Its component id is
+/// its own id.
+pub const SOURCE_OPEN_FILL: &str = "source.open";
+
 /// The modules whose slots the app module fills: `files`, the host of
 /// Files' header (story 123.7), optional so a list without it still starts.
 pub static REQUIRES: &[Requirement] = &[Requirement {
@@ -833,7 +839,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         SlotDecl {
             id: NODE_OPEN_SLOT,
             agents: false,
-            order: &[RECORDINGS_OPEN_FILL],
+            order: &[RECORDINGS_OPEN_FILL, SOURCE_OPEN_FILL],
         },
     ],
     fills: &[
@@ -889,6 +895,12 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             id: RECORDINGS_OPEN_FILL,
             slot: NODE_OPEN_SLOT,
             component: RECORDINGS_OPEN_FILL,
+            condition: Condition::ALWAYS,
+        },
+        SlotFill {
+            id: SOURCE_OPEN_FILL,
+            slot: NODE_OPEN_SLOT,
+            component: SOURCE_OPEN_FILL,
             condition: Condition::ALWAYS,
         },
     ],

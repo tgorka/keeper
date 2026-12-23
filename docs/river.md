@@ -58,6 +58,13 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   its place; the next one waits again. Made on All drives, a drive's top or the inbox itself, it waits without a place. In
   a drive without an `inbox` everything goes where it always went, and a new folder always does. Files up to 2.9 MB are
   added from the map; larger ones in Files.
+- **Add a web page to …** in the menu of a stone keeps an address there under a title you give it; an address pasted on a
+  stone is offered the same way. The page opens in your browser with one press of its arrow. keeper keeps the address as it
+  is and never looks at the page. An address that stands there already is shown instead of a second one. One with a sign-in
+  in it, one that is no `https`, and one that the graph of a drive cannot keep, as with `#/settings` at its end, is refused
+  with the reason. `Undo` above the map takes a new one back; `Delete…` in its menu does later.
+- **What else stands outside keeper**, a repository, a folder of a server, a bucket or a database, shows its address with
+  `Copy` when you open it.
 - **`File` gives an item its place.** One press on the inbox's stone moves its file into the folder it is meant for, the
   same file with its history, and the map follows. `Another place` asks for a folder by its name, as `File` does for an
   item without a place. Where the folder has a file of that name, keeper asks for another one and moves nothing. A filed
@@ -159,12 +166,36 @@ settings is given, and in `opened` what a person opened, which only a fill of `n
 
 What no fill opens is opened as ever: a folder is walked into, and a file has the viewer it has (`LeafViewer`, or its own window on a
 desktop), also in a folder of a module with such a fill. A node says `keeper:module` only when it is a folder, so a row of the map
-itself never asks for a fill. A story that wants one to, for a web page or another source, decides it in `openViewer` of
-`river-view.tsx`, before a file's window is opened, and sets the same `opened`.
+itself never asks for a module's fill. What stands for something outside keeper is asked about before a file's window is opened, in
+`openViewer` of `river-view.tsx`.
 
 keeper asks each drive's graph for the nodes when the map is opened, without holding it up, and again when that graph moves.
 A graph with several nodes of one module gives the first in the map's order. A module no fill is called after is a plain list that keeps its
 properties, and so is every module on the web page and in a node's own window, which mount no fill.
+
+### What stands for something outside keeper
+
+A `Resource` whose `$locator` has another kind than `internal` stands for something outside keeper ([D-83](decisions.md)). A
+frame says the kind in the node's `source`. The press reads the address from this device and asks **one list** what opening
+does: `RESOLVERS` in `src/lib/sources/resolvers.ts`, by the kind.
+
+| A resolver answers | What the press does |
+| --- | --- |
+| `browser`, with the address | the person's browser opens it, at once (`open-source.ts`) |
+| `copy` | the address is shown with `Copy`, over the map (`source.open` of `node/open/v1`) or in the Inspector |
+| `viewer` | nothing here: a drive's file has keeper's own viewers |
+
+To add a kind, or to give one more than `Copy`:
+
+1. Give it its one entry in `RESOLVERS`. A resolver decides from the text alone: it asks nobody and connects to nothing.
+   `resolvers.test.ts` fails while a kind of the contract (`KINDS` in `keeper-graph-protocol/src/locator.rs`) has none, and
+   while the fixture (`OUTSIDE` in `dev/river-fixture.ts`, `?river=sources`) has no node of it.
+2. If it is opened in another way than those above, add that to `Opening`. What asks the person first is a part of
+   `source-card.tsx`, which stands in both places and is given its way out by whoever draws it. A webview may open web and
+   mail addresses alone: whatever else leaves through Rust.
+3. If a person may add it, let `web_page` in `keeper-graph/src/source_edits.rs` take it, by the contract's grammar as it is.
+
+Nothing is asked of an address before a person opens it, and `sources.test.tsx` holds the map to that.
 
 ### A module that says what is so now
 

@@ -110,6 +110,8 @@ export interface Opened {
   /** What that module knows it by: the map only hands it back. */
   id: string;
   title: string;
+  /** The node opened, where the map opened one: what stands for something outside keeper (D-83). */
+  at?: readonly { server: string; domain: string; node: string }[];
 }
 
 /** Where a row, a link or a tie leads. */

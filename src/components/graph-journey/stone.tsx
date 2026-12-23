@@ -5,7 +5,15 @@
  * ordered rows (*records*). On a bank the sentence stands in place of the counts and the names. A leaf
  * is a row, never a stone (INV-13). Everything written on it comes from the frame (INV-12).
  */
-import { ArrowLeft, ArrowUpRight, Database, FileText, FolderOpen, MapPin } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowUpRight,
+  Database,
+  FileText,
+  FolderOpen,
+  Link2,
+  MapPin,
+} from "lucide-react";
 import { type CSSProperties, type MouseEvent, useContext, useId } from "react";
 import type {
   GraphRiverNodeVm,
@@ -128,7 +136,11 @@ function StoneBody({
                     onRowContextMenu(event, row.node, stone.node.id);
                   }}
                 >
-                  <FileText className="journey-row-icon" aria-hidden />
+                  {row.node.source === undefined ? (
+                    <FileText className="journey-row-icon" aria-hidden />
+                  ) : (
+                    <Link2 className="journey-row-icon" aria-hidden />
+                  )}
                   <span className="journey-row-title">{row.node.title}</span>
                   <NodeDrives id={row.node.id} />
                   {date !== null && (

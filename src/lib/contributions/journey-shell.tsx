@@ -4,6 +4,7 @@
  * files cache through shell commands and loads only when a leaf opens. The Web UI binds
  * `JourneyView` without it (`src/web/views.tsx`), so the extension page holds no shell command.
  */
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { lazy, type ReactNode, Suspense } from "react";
 import type { ListedFile } from "@/components/graph-journey/drive-icons";
 import type { JourneyShell } from "@/components/graph-journey/shell-port";
@@ -101,6 +102,7 @@ export const desktopJourneyShell: JourneyShell = {
   leftOut: { read: searchLeftOut, change: searchLeaveOut },
   pictures: { read: readFile, list: filesOfTopFolder },
   openLink: openKeeperLink,
+  openAddress: openUrl,
   places: { ...keptPlaces, feeds: publishedPlaces, showing: showPlaces },
   LeafViewer,
   nodeOpen: async (module) => (await import("@/lib/contributions/node-open")).openerFor(module),

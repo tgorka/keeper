@@ -4,4 +4,9 @@
  * Where a connection's other end is: an existing node or one the same
  * edit creates.
  */
-export type GraphTargetVm = { "kind": "existing", id: string, } | { "kind": "new", title: string, node_kind: string, };
+export type GraphTargetVm = { "kind": "existing", id: string, } | { "kind": "new", title: string, node_kind: string, 
+/**
+ * The web page it stands for, by its `https` address (D-83): a
+ * `Resource` held by a collection has one, and nothing else.
+ */
+address?: string, };

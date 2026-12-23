@@ -3672,3 +3672,39 @@ levels computed when they are read, since live readings are no graph events.
 - **Refused:** a text kept for some seconds, which would be a store with an age; levels made by the window, which an agent
   does not reach; and the features and the channel among the settings, which `app.home` answers for the device as a whole.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner of the levels is AD-4.
+
+## D-83 — A node stands for a web page, and what opens it is one list by its locator's kind
+
+graph-modules E07 S1: a person puts the address of a web page on a place of the map, and its node opens it. How the next
+kind joins: [river.md](river.md), *What stands for something outside keeper*.
+
+- **keeper points and hands over.** What is behind an address is never fetched, before a press or after it: no title, no
+  icon, no preview. A synced copy is a connection, and another thing.
+- **The node is a `Resource` with a `$locator`** of the kind `https`, managed `external`, without a version. The address is
+  the locator's text and nothing is written into it: no parameter goes, no slash comes. Letters beyond ASCII are encoded
+  before it is asked for, and the dialog shows it so.
+- **It is made by `connect`**, whose new node may have an `address` where a collection comes to hold a `Resource`. A kind of
+  `graph.edit` of its own would have taken its description over the 6,000 bytes an agent is given, and an operation of its
+  own would have said the same thing twice. The edit of a program's address (E07 S5) takes this way too.
+- **One address stands once in a place.** Asked again, the edit makes nothing and answers `ok` with the node that stands
+  there in `created_node`, one that still waits on this device too; so does a proposal of it. The same text is the same
+  address: `/a` and `/a/` are two. Another place may have it as well.
+- **Rust says why an address is refused**: a sign-in in it, before the `@` or in a parameter that is named; no `https`; no
+  site; a sign that has to be written encoded. No sentence repeats the address, for it may hold a secret, and no log does. The
+  grammar is the contract's and is asked as it is. It takes no name after `?` or `#` with a sign in it, encoded or not, so
+  an address like `https://app.example/#/settings` or one with `?filter[]=1` cannot be kept; keeper says so. Only a change
+  of the contract could let them in.
+- **A person places it, and no path does.** So its place may be changed like that of any node no file is behind.
+- **A frame says of what kind outside keeper a node is** (`source` of a river's node), so a press knows the way without
+  asking first, and a file's opens as before. The address itself comes with the press, from this device's own copy.
+- **Opening is one list by the kind** (`src/lib/sources/resolvers.ts`), in which each kind of the contract stands once; a
+  test fails while one is missing. A web page goes to the browser at once, as every web link in keeper; a node of the kind
+  `https` whose text is no web address does not. Any other kind shows its address with `Copy`, in the frame of
+  `node/open/v1` (D-77) or, where nothing stands over the map, in the Inspector.
+- **Only a person opens.** No operation of the catalogue takes an address to open; an agent reads the address of a node as
+  data, as before, and may propose a page like any edit.
+- **What was added is said above the map**, with the one press that takes it back, as for a topic (D-71).
+- **It waits in no inbox.** It has no file and no text of anybody's to read, and it is put on the place it is meant for.
+- **Refused:** reading a page's title when it is added, which would be keeper's first request to an address of somebody's
+  choosing; a link in the page instead of a button, since a browser may look up a host a link names before it is pressed.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.

@@ -736,3 +736,10 @@ change = "vectors"
 reviewer = "graph-modules 8.3, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
 reason = "vectors: cases added, none changed. add_topic is gated by the collection it goes into and move_topic by the node it moves, as add_tag and connect are, so a Guidance, a Vocabulary or an unknown node is only proposed; both go to graph.propose as they are, and a member neither has is refused"
 sha256 = "64846496f1596981307d9e19489b3e32b4666516bfe3ad69599b904156642010"
+
+[[classified]]
+id = "graph.edit"
+change = "vectors"
+reviewer = "graph-modules E07 S1, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "vectors: cases added, none changed. connect's new node gains one optional member, address (the web page a Resource stands for, held by a collection; D-83): it goes to graph.propose as it is, is gated by the place as every connect is, so an unknown one is only proposed, and a locator the caller words itself is refused. The address is kept as text in the node's $locator, by the contract's grammar as it is; neither this nor any other operation opens or fetches one, and a refusal never repeats it. The answer's created_node names the node that stands there where the place has the address already. Proposal and wire_forbid unchanged"
+sha256 = "0410f7f1cebd21e7a7ab6f8b1ff2ad8b55c3b767fcf720a2c30cf85bb2c9f1c0"

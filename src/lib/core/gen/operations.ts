@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "cd1781e76b98ec79788c54d08e98072afdc85959b1e32c82bbccf1325e26f15b";
+export const CATALOGUE_DIGEST = "59b508aeae3034b80415b99d309586e0b1d3a7300cf06c5d417aa075db814bf1";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -2557,6 +2557,7 @@ export type GraphRiverNodeVm = {
   module?: string | null;
   priority: GraphRiverPriority;
   priority_number?: number | null;
+  source?: string;
   tag?: string | null;
   title: string;
 };
@@ -2728,6 +2729,7 @@ export type GraphTargetVm = {
   id: string;
   kind: "existing";
 } | {
+  address?: string;
   kind: "new";
   node_kind: string;
   title: string;

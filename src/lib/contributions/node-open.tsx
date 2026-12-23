@@ -42,6 +42,10 @@ export const NODE_OPENERS: Readonly<Record<string, PressedFill<NodeSlotProps>>> 
   "recordings.open": pressedFill<NodeSlotProps>(async () => ({
     default: (await import("@/lib/places/recordings-open")).RecordingsOpen,
   })),
+  // No module of a drive's: what a node stands for outside keeper, by its locator's kind (D-83).
+  "source.open": pressedFill<NodeSlotProps>(async () => ({
+    default: (await import("@/lib/sources/source-open")).SourceOpen,
+  })),
 };
 
 const NONE: readonly never[] = [];
@@ -75,6 +79,7 @@ export function NodeOpen({ opened, onClose }: NodeOpenProps) {
         aria-label={opened.title}
         tabIndex={-1}
         className="journey-viewer node-open"
+        data-module={opened.module}
         onKeyDown={(event) => {
           if (event.key !== "Escape" || event.defaultPrevented) return;
           event.preventDefault();
@@ -103,7 +108,13 @@ export function NodeOpen({ opened, onClose }: NodeOpenProps) {
             id={NODE_OPEN_SLOT}
             fills={NODE_OPENERS}
             only={({ id }) => id === fillOf(opened.module)}
-            props={{ module: opened.module, space: "viewer", settings: NONE, at: NONE, opened }}
+            props={{
+              module: opened.module,
+              space: "viewer",
+              settings: NONE,
+              at: opened.at ?? NONE,
+              opened,
+            }}
           />
         </div>
         <footer className="journey-viewer-foot">

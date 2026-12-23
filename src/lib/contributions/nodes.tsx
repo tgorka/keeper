@@ -38,11 +38,14 @@ export interface NodeSlotProps {
    * looked for when somebody opens the settings, and only the fill of those is given them.
    */
   settings: readonly SettingsNode[];
-  /** Its node in each drive that has one. Empty: no drive is shaped by modules, or none answered yet. */
+  /**
+   * Its node in each drive that has one. Empty: no drive is shaped by modules, or none answered yet. For a
+   * fill of `node/open/v1` it is the node opened, where the map opened one (`source.open`).
+   */
   at: readonly NodeAt[];
   /**
-   * What a person opened: only a fill of `node/open/v1` is given it, and draws that. It is given no
-   * nodes, for what it opens may have none.
+   * What a person opened: only a fill of `node/open/v1` is given it, and draws that. What a module opens
+   * may have no node.
    */
   opened?: Opened;
 }

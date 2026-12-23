@@ -122,6 +122,7 @@ function ThingLink({ thing, at, open }: { thing: Thing; at: string; open?: boole
     title,
     collection,
     extension: hit.placed?.fileExtension,
+    source: node.source,
   });
   const picked = acts.picked === hit.id;
   return (

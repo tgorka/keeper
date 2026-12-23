@@ -146,8 +146,8 @@ const NUMBER: &str = number_sql!();
 
 /// A node's columns as the river reads them (`n`): its number only when it
 /// is a valid priority, its module and its tag only when they are a
-/// collection's text, its date only when it is text or a number, its view only
-/// when it is an object.
+/// collection's text, its date only when it is text or a number, its source
+/// only when that has a kind, its view only when it is an object.
 pub(crate) const NODE: &str = concat!(
     "n.id AS id, n.kind AS kind, n.title AS title, ",
     number_sql!(),
@@ -160,6 +160,8 @@ pub(crate) const NODE: &str = concat!(
        THEN json_extract(n.properties, '$.\"keeper:tag\"') END AS tag, \
      CASE WHEN json_type(n.properties, '$.\"okf:extra\".date') IN ('text', 'integer', 'real') \
        THEN CAST(json_extract(n.properties, '$.\"okf:extra\".date') AS TEXT) END AS date, \
+     CASE WHEN json_type(n.properties, '$.\"$locator\".kind') = 'text' \
+       THEN json_extract(n.properties, '$.\"$locator\".kind') END AS source, \
      CASE WHEN json_type(n.properties, '$.\"okf:extra\".keeper.view') = 'object' \
        THEN json_extract(n.properties, '$.\"okf:extra\".keeper.view') END AS view"
 );
@@ -470,6 +472,7 @@ impl Item {
                     .and(text(row, "module")),
                 tag: text(row, "tag").and_then(|tag| defined_tag(&tag)),
                 date: text(row, "date"),
+                source: text(row, "source").filter(|kind| kind != "internal"),
                 id,
             },
             view: text(row, "view").and_then(|raw| serde_json::from_str(&raw).ok()),
@@ -1836,6 +1839,10 @@ pub fn view_node(
         None
     };
     let locator = value_of(locator::MEMBER).map(locator_vm);
+    let outside = locator
+        .as_ref()
+        .and_then(|named| named.kind.clone())
+        .filter(|kind| kind != "internal");
     let parent = reader
         .holders(std::slice::from_ref(&node.id))?
         .remove(&node.id)
@@ -1878,6 +1885,7 @@ pub fn view_node(
             module,
             tag,
             date,
+            source: outside,
         },
         description: node.description.clone(),
         sentence,

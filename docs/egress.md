@@ -42,6 +42,12 @@ servers — is keeper-hq's and its operator's to disclose, in keeper-hq's docume
 makistack's `docs/runbooks/keeper-agents.md`. From keeper the agents destinations are the agents
 server row and the object-store row above.
 
+### What stands for something outside keeper adds none
+
+A node of the map may stand for a web page, a repository, a bucket or a database (`docs/decisions.md`, D-83). keeper
+contacts none of these addresses: not when one is added, nor while the map draws, lists, searches or inspects it. A web page
+opens when you press it, in your browser, which makes the connection. The live egress list therefore gains no row.
+
 ### The local socket hands what you list to programs you run
 
 The local socket (`<data dir>/wire/wire.sock`) is not a destination keeper contacts. The live
