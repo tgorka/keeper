@@ -343,13 +343,8 @@ interface Cursor {
   dropped: number;
   /** The drives that could not be asked at all, by domain. */
   unsaid?: string[];
-}
-
-/** Where a stone's list stands: the drive listed, how far, and the drives passed over. */
-interface ListCursor {
-  at: number;
-  after: number;
-  failed: string[];
+  /** The stones of several drives given so far: each drive may have it on another page. */
+  merged?: string[];
 }
 
 const partKey = ({ drive, input }: Part<{ collection?: string | null }>): string =>
@@ -396,12 +391,6 @@ async function each<I extends { drive: DomainVm }, T>(
   for (const reason of reasons) logPart(reason);
   return out;
 }
-
-const bandOf = (members: readonly Member[]): GraphRiverPriority =>
-  members.reduce<GraphRiverPriority>(
-    (best, { node }) => (RANK[node.priority] > RANK[best] ? node.priority : best),
-    "low",
-  );
 
 const numberOf = (node: GraphRiverNodeVm): number => node.priority_number ?? UNNUMBERED;
 
@@ -735,10 +724,11 @@ export class Atlas {
     });
     const known = new Map<string, { members: Member[] }>();
     const stoneOf = new Map<GraphRiverNodeVm, { members: Member[] }>();
-    // Modules find each other first; then a folder that is none joins what has its name.
+    // Modules find each other first; then a folder that is none joins what has its name. Which of a
+    // drive's own two it is, no sort decides: the stone has one id under every one.
     for (const modules of [true, false]) {
       for (const { drive, nodes } of lists) {
-        for (const node of nodes) {
+        for (const node of [...nodes].sort((a, b) => compareHits(BY_TITLE, a, b))) {
           if ((node.module != null) !== modules) continue;
           const name = nameKey(node.title);
           // No name holds a line break.
@@ -798,14 +788,15 @@ export class Atlas {
         date: null,
       };
     }
-    const members = seen.length === 0 ? group.members : seen;
-    const number = Math.min(...members.map(({ node }) => numberOf(node)));
+    const members = (seen.length === 0 ? group.members : seen).map(({ node }) => node);
+    // One priority: the lowest, with its band.
+    const lead = members.reduce((best, node) => (numberOf(node) < numberOf(best) ? node : best));
     return {
       ...first,
       id: group.id,
-      priority: bandOf(members),
-      priority_number: number === UNNUMBERED ? null : number,
-      module: members.find(({ node }) => node.module != null)?.node.module ?? null,
+      priority: lead.priority,
+      priority_number: lead.priority_number,
+      module: members.find(({ module }) => module != null)?.module ?? null,
     };
   }
 
@@ -1081,9 +1072,7 @@ export class Atlas {
     ]);
     const all = await this.seen(focus, current.view.sort, ask.failed, ask.hidden);
     const shown = all.filter(
-      ({ members }) =>
-        RANK[bandOf(members.filter(({ drive }) => !ask.hidden.includes(driveKey(drive))))] >=
-        RANK[ask.minPriority],
+      (group) => RANK[this.nodeOf(group, ask.hidden).priority] >= RANK[ask.minPriority],
     );
     const first = ask.page * ask.pageSize;
     const drawn = shown.slice(first, first + ask.pageSize);
@@ -1272,6 +1261,9 @@ export class Atlas {
             input: { ...input, collection: id },
           }));
     if (asks.length === 0) return NOTHING;
+    if (group !== null && !group.root && group.members.length > 1) {
+      await this.under(group, BY_TITLE, new Set());
+    }
     const [only] = asks;
     const wrapped = this.trunks.get(driveKey(only.drive))?.folder != null;
     const listing = group !== null && input.direct === true && !narrowed(input);
@@ -1286,15 +1278,18 @@ export class Atlas {
       };
     }
     if (group === null || !listing) {
-      if (group !== null && !group.root && group.members.length > 1) {
-        await this.under(group, BY_TITLE, new Set());
-      }
-      return this.mixed(asks, input);
+      const found = await this.mixed(asks, input);
+      // Found by its words, a folder keeps the title it was found by; else it is the map's.
+      if (input.text != null) return found;
+      const hits = found.hits.map((hit) => {
+        const stone = this.stones.get(hit.node.id);
+        return stone === undefined ? hit : { ...hit, node: this.nodeOf(stone, hidden) };
+      });
+      return { ...found, hits };
     }
     // All that a stone of several drives holds: its folders as the map has them, and their files.
     const failed = new Set<string>();
-    const ordered = input.sort === "order";
-    const under = await this.seen(group, ordered ? "order" : BY_TITLE, failed, hidden);
+    const under = await this.seen(group, input.sort ?? BY_TITLE, failed, hidden);
     const holder = this.nodeOf(group, hidden);
     const path = this.path[this.path.length - 1]?.id === group.id ? this.path : [holder];
     const folders = under.map((one) => ({
@@ -1304,9 +1299,7 @@ export class Atlas {
       collection: holder,
       path,
     }));
-    const page = await (ordered
-      ? this.list(folders, asks, input)
-      : this.mixed(asks, input, folders));
+    const page = await this.mixed(asks, input, folders);
     for (const one of page.failed) failed.add(one);
     const stones = await each(asks, failed, (ask) =>
       this.stoneOf(ask.drive, ask.input.collection ?? "", "normal"),
@@ -1319,83 +1312,44 @@ export class Atlas {
   }
 
   /**
-   * A stone's members in the drives' own order: its folders woven together, then each drive's
-   * files. The cursor names the drive being listed and how far it got.
-   */
-  private async list(
-    folders: readonly FinderHit[],
-    asks: readonly Part[],
-    input: Omit<GraphFindInput, "target">,
-  ): Promise<Omit<AtlasAnswer, "count">> {
-    const limit = input.limit ?? PAGE;
-    const from: ListCursor =
-      input.after == null
-        ? { at: 0, after: 0, failed: [] }
-        : (JSON.parse(input.after) as ListCursor);
-    let { at, after } = from;
-    const failed = new Set(from.failed);
-    const hits: FinderHit[] = input.after == null ? [...folders] : [];
-    while (at < asks.length && hits.length < limit) {
-      const ask = asks[at];
-      try {
-        const output = await this.find(ask.drive, {
-          ...ask.input,
-          after: after === 0 ? undefined : String(after),
-        });
-        hits.push(
-          ...this.hitsOf(ask.drive, output).filter((hit) => hit.node.kind !== "Collection"),
-        );
-        if (output.next == null) [at, after] = [at + 1, 0];
-        else after = Number(output.next);
-      } catch (error: unknown) {
-        // The other drives' files are listed; this one's wait for a Retry.
-        logPart(error);
-        failed.add(ask.drive.domain);
-        [at, after] = [at + 1, 0];
-      }
-    }
-    return {
-      hits,
-      next:
-        at < asks.length
-          ? JSON.stringify({ at, after, failed: [...failed] } satisfies ListCursor)
-          : null,
-      failed: [...failed],
-    };
-  }
-
-  /**
-   * One question asked of several drives, their answers merged by priority and sort. With `folders`,
-   * those stand for the drives' own: what is one folder on the map is listed once, at its one place.
+   * One question asked of several drives, their answers merged by priority and sort. With `folders`
+   * it is all that one stone holds: those stand for the drives' own, so what is one folder on the map
+   * is listed once, at its one place; and what a sort cannot compare across drives stays in each
+   * drive's own order, the folders first and then drive by drive, within one priority.
    */
   private async mixed(
     asks: readonly Part[],
     input: Omit<GraphFindInput, "target">,
     folders?: readonly FinderHit[],
   ): Promise<AtlasAnswer> {
-    const sort = input.sort ?? "title";
+    const sort = input.sort ?? BY_TITLE;
+    const compare = folders ? compareIn : compareHits;
     const nodes = new Map<FinderHit, GraphRiverNodeVm>();
     const node = (hit: FinderHit) => nodes.get(hit) ?? hit.node;
     const all = folders ? [{ drive: asks[0].drive, input: {}, folders }, ...asks] : asks;
     const { hits, count, next, failed } = await this.merge(all, input, {
       read: async (ask, after) => {
         if (ask.folders) {
-          const hits = ask.folders.map((hit) => ({ own: hit.node.id, hit }));
+          // By its parts: a drive that failed on one page and not on the next changes a stone's id.
+          const given = new Set(ask.taken.given.flatMap((id) => id.split(JOIN)));
+          const hits = ask.folders
+            .filter(({ node }) => !node.id.split(JOIN).some((id) => given.has(id)))
+            .map((hit) => ({ own: hit.node.id, hit }));
           return { hits, count: 0, next: null };
         }
         const output = await this.find(ask.drive, { ...ask.input, limit: PAGE, after });
         const drawn = this.hitsOf(ask.drive, output);
-        // `find.rs` groups a page by collection: lay its hits in one order again.
         const laid = output.groups
           .flatMap((group) => group.hits.map((hit) => hit.node))
           .map((own, at) => {
             nodes.set(drawn[at], own);
             return { own: own.id, hit: drawn[at] };
-          })
-          .sort((a, b) => compareHits(sort, node(a.hit), node(b.hit)));
+          });
+        // `find.rs` groups a page by collection: lay its hits in one order again. One has one group.
+        if (!folders) laid.sort((a, b) => compare(sort, node(a.hit), node(b.hit)));
         return { hits: laid, count: output.count, next: output.next ?? null };
       },
-      compare: (a, b) => compareHits(sort, node(a), node(b)),
+      compare: (a, b) => compare(sort, node(a), node(b)),
       idOf: (hit) => hit.node.id,
       drop: (ask, hit) => folders && !ask.folders && hit.node.kind === "Collection",
     });
@@ -1412,7 +1366,7 @@ export class Atlas {
     asks: readonly Part<I>[],
     page: { limit?: number; after?: string | null },
     how: {
-      read(ask: Part<I>, after: string | undefined): Promise<Laid<H>>;
+      read(ask: Part<I> & { taken: Taken }, after: string | undefined): Promise<Laid<H>>;
       compare(a: H, b: H): number;
       idOf(hit: H): string;
       /** Whether a drive's hit is no row of its own. */
@@ -1472,7 +1426,7 @@ export class Atlas {
       ),
     ];
     const hits: H[] = [];
-    const seen = new Set<string>();
+    const seen = new Set<string>(cursor.merged);
     const spent = (one: (typeof pages)[number]) => one.at >= one.hits.length;
     // A drive whose page ran out has more to say before anything after it can be placed.
     const starved = () => pages.some((one) => spent(one) && one.output.next !== null);
@@ -1495,7 +1449,9 @@ export class Atlas {
         cursor.dropped += 1;
         continue;
       }
-      seen.add(how.idOf(hit));
+      const id = how.idOf(hit);
+      seen.add(id);
+      if (id.includes(JOIN)) cursor.merged = [...(cursor.merged ?? []), id];
       hits.push(hit);
     }
     for (const one of pages) {

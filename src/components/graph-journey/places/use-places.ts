@@ -5,6 +5,7 @@
  */
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { CoreClient } from "@/lib/core";
+import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { type Atlas, sameFolder } from "../atlas";
 import type { RiverTick } from "../use-river";
 import type { Live, Pin, PlacesChange, PlacesDoc, PlacesPort, PlaceVm } from "./contract";
@@ -67,11 +68,17 @@ export interface Places {
   change(change: PlacesChange): Promise<string | null>;
 }
 
-const steps = ({ hit }: Located) => [...hit.path.slice(1), hit.node];
-const sameStone = (a: Located, b: Located): boolean => {
-  const [mine, other] = [steps(a), steps(b)];
-  return mine.length === other.length && mine.every((node, at) => sameFolder(node, other[at]));
-};
+/** Whether folders of different drives are one stone: one may join by the name another of them has. */
+function areOne([first, ...rest]: readonly GraphRiverNodeVm[]): boolean {
+  const stone = [first];
+  for (let left = rest; left.length > 0; ) {
+    const next = left.filter((node) => stone.some((held) => sameFolder(node, held)));
+    if (next.length === 0) return false;
+    stone.push(...next);
+    left = left.filter((node) => !next.includes(node));
+  }
+  return true;
+}
 
 /** What to say when keeper would not keep a change. */
 function refusal(error: unknown): string {
@@ -144,9 +151,10 @@ export function usePlaces(ask: PlacesAsk): Places {
       const found = (await Promise.all(place.folders.map(links.read))).filter(
         (state): state is Located => typeof state !== "string",
       );
-      const [first, ...rest] = found;
-      if (first === undefined) return null;
-      return rest.every((one) => sameStone(one, first)) ? first : null;
+      const paths = found.map(({ hit }) => [...hit.path.slice(1), hit.node]);
+      const [first] = paths;
+      if (first === undefined || paths.some((path) => path.length !== first.length)) return null;
+      return first.every((_, at) => areOne(paths.map((path) => path[at]))) ? found[0] : null;
     },
     [links],
   );

@@ -326,9 +326,81 @@ describe("the order of what a stone holds (D-54)", () => {
     const list = { collection: frame.focus, direct: true, limit: 100 };
     expect((await atlas.search(list)).hits.map((hit) => hit.node.title)).toEqual(LISTED);
     expect((await everyHit(atlas, { ...list, limit: 2 })).titles).toEqual(LISTED);
+    // In the drives' own order the priority still goes first, then the folders, drive by drive.
+    expect((await everyHit(atlas, { ...list, limit: 2, sort: "order" })).titles).toEqual([
+      "early",
+      "first page",
+      "mid",
+      "late",
+      "any",
+      "plain page",
+    ]);
     // A low one is hidden until it is asked for, and a stone without a priority is not low.
     const usual = await children(atlas, { focus: frame.focus });
     expect(titles(usual)).toEqual(["early", "mid", "any"]);
+  });
+
+  it("follows a date over folders and files of every drive, and a property in each drive", async () => {
+    growRiver.folder("a-log", "Log", RIVER_IDS.root);
+    growRiver.folder("b-log", "Log", TEAM_IDS.folder);
+    growRiver.folder("a-none", "Alpha", "a-log");
+    growRiver.folder("b-new", "Gamma", "b-log", { date: "2026-12-25" });
+    growRiver.folder("a-old", "Beta", "a-log", { date: "2026-12-20" });
+    for (const [id, title, date, rank] of [
+      ["a-1", "a second", "2026-10-01", "2"],
+      ["a-2", "a first", "2026-11-01", "1"],
+      ["b-1", "b second", "2026-10-15", "2"],
+      ["b-2", "b first", "2026-12-22", "1"],
+    ] as const)
+      growRiver.file(id.startsWith("a") ? "a-log" : "b-log", id, title, date, {
+        properties: { "my:rank": rank },
+      });
+    const { atlas } = open();
+    const { focus } = await atlas.river({ ...ASK, focus: atlas.idOf(RIVER_DOMAIN, "a-log") });
+    const listed = async (sort: string) =>
+      (await everyHit(atlas, { collection: focus, direct: true, limit: 3, sort })).titles;
+    expect(await listed("date")).toEqual([
+      "Gamma",
+      "b first",
+      "Beta",
+      "a first",
+      "b second",
+      "a second",
+      "Alpha",
+    ]);
+    // Nothing says how two drives' ranks compare: each keeps its own order.
+    expect((await listed("my:rank")).slice(3)).toEqual([
+      "a first",
+      "a second",
+      "b first",
+      "b second",
+    ]);
+  });
+
+  it("gives nothing twice when a drive fails on one page and is back on the next", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const broken: string[] = [];
+    const { atlas } = open([RIVER_DOMAIN, TEAM_DOMAIN], broken);
+    growRiver.folder("a-shelf", "Shelf", RIVER_IDS.root);
+    growRiver.folder("b-shelf", "Shelf", TEAM_IDS.folder);
+    for (let i = 0; i < 7; i += 1) {
+      growRiver.folder(`a-${i}`, `Box ${i}`, "a-shelf");
+      growRiver.folder(`b-${i}`, `Box ${i}`, "b-shelf");
+    }
+    const { focus } = await atlas.river({ ...ASK, focus: atlas.idOf(RIVER_DOMAIN, "a-shelf") });
+    const ask = { collection: focus, direct: true, limit: 3 };
+    atlas.forget(TEAM_DOMAIN);
+    broken.push("neuradrive");
+    const first = await atlas.search(ask);
+    expect(first.failed).toEqual(["neuradrive"]);
+    broken.length = 0;
+    const given = titles(first.hits.map((hit) => hit.node));
+    for (let after = first.next; after !== null; ) {
+      const page: AtlasAnswer = await atlas.search({ ...ask, after });
+      given.push(...titles(page.hits.map((hit) => hit.node)));
+      after = page.next;
+    }
+    expect(given).toEqual([0, 1, 2, 3, 4, 5, 6].map((i) => `Box ${i}`));
   });
 
   it("is the drive's own where one drive has the stone", async () => {
@@ -430,6 +502,72 @@ describe("a module of several drives (D-54)", () => {
     // Without the drive that says 5 it stands where the other has it.
     const hidden = [driveKey(TEAM_DOMAIN)];
     expect(music(await children(atlas, { hidden }))).toEqual([4, 35, "normal"]);
+  });
+
+  it("has the band of its number, though a folder of its name has none", async () => {
+    growRiver.folder("n-old", "Attic", TEAM_IDS.folder, { module: "attic", priority: 80 });
+    growRiver.folder("t-old", "attic", RIVER_IDS.root);
+    const { atlas } = open([RIVER_DOMAIN, TEAM_DOMAIN]);
+    const attic = (nodes: GraphRiverNodeVm[]) => nodes.find((node) => node.module === "attic");
+    expect(attic(await children(atlas))).toBeUndefined();
+    const node = attic(await children(atlas, { minPriority: "low" }));
+    expect([node?.title, node?.priority_number, node?.priority]).toEqual(["attic", 80, "low"]);
+  });
+
+  it("is listed under its own title and number behind a filter, and once over the pages", async () => {
+    growRiver.folder("t-far", "zebra", RIVER_IDS.root, { module: "zoo", priority: 90 });
+    growRiver.folder("n-far", "abacus", TEAM_IDS.folder, { module: "zoo", priority: 5 });
+    const { atlas } = open([RIVER_DOMAIN, TEAM_DOMAIN]);
+    const { focus } = await atlas.river(ASK);
+    const only = { collection: focus, direct: true, kind: "Collection" };
+    const found = await everyHit(atlas, { ...only, limit: 3 });
+    expect(found.titles).toEqual([
+      "inbox",
+      "zebra",
+      "calendar",
+      "tasks",
+      "wiki",
+      "media",
+      "settings",
+      "temp",
+      "a loose folder",
+    ]);
+    // Found by its words, it is called what they found.
+    const named = await atlas.search({ text: "handbook", limit: 100 });
+    expect(named.hits.map((hit) => [hit.node.title, domains(atlas, hit.node.id)])).toEqual([
+      ["Handbook", ["tgdrive", "neuradrive"]],
+    ]);
+  });
+
+  it("keeps its id after a drive moved, while another is off the map", async () => {
+    const { atlas } = open([RIVER_DOMAIN, TEAM_DOMAIN]);
+    const { focus } = await atlas.river({
+      ...ASK,
+      focus: atlas.idOf(RIVER_DOMAIN, MODULE_IDS.wiki),
+    });
+    const ask = { collection: focus, direct: true, hidden: [driveKey(TEAM_DOMAIN)] };
+    const journal = async () =>
+      (await atlas.search(ask)).hits.find((hit) => hit.node.title === "journal")?.node.id;
+    const id = await journal();
+    expect(domains(atlas, id ?? "")).toEqual(["tgdrive", "neuradrive"]);
+    atlas.forget();
+    expect(await journal()).toBe(id);
+  });
+
+  it("is the same stone under every sort, where one drive has the module twice", async () => {
+    growRiver.folder("t-zine", "zine", MODULE_IDS.wiki, { module: "paper", date: "2026-12-24" });
+    growRiver.folder("t-book", "book", MODULE_IDS.wiki, { module: "paper", date: "2026-01-01" });
+    growRiver.folder("n-print", "print", MODULE_IDS.teamWiki, { module: "paper" });
+    const { atlas } = open([RIVER_DOMAIN, TEAM_DOMAIN]);
+    const { focus } = await atlas.river({
+      ...ASK,
+      focus: atlas.idOf(RIVER_DOMAIN, MODULE_IDS.wiki),
+    });
+    for (const sort of ["title", "date", "order"]) {
+      const { ids } = await everyHit(atlas, { collection: focus, direct: true, sort });
+      const papers = ids.filter((id) => /t-zine|t-book|n-print/.test(id));
+      expect([sort, papers.sort()]).toEqual([sort, ["t-book+n-print", "t-zine"]]);
+    }
   });
 
   it("is listed once, at its place, however far apart the drives have it", async () => {
@@ -689,10 +827,10 @@ describe("a large stone and a drive's namesake", () => {
     const { ids, count } = await everyHit(atlas, ask);
     expect([ids.length, new Set(ids).size, count]).toEqual([623, 623, 623]);
     // In the drives' own order the folders stand before the files.
-    const folders = await atlas.search({ ...ask, sort: "order" });
-    expect([folders.hits.length, folders.count]).toEqual([620, 623]);
-    const files = await atlas.search({ ...ask, sort: "order", after: folders.next });
-    expect([files.hits.length, files.count, files.next]).toEqual([3, 623, null]);
+    const ordered = await everyHit(atlas, { ...ask, sort: "order" });
+    expect([ordered.titles.length, ordered.count]).toEqual([623, 623]);
+    expect(ordered.titles.slice(0, 2)).toEqual(["Folder 0", "Folder 1"]);
+    expect(ordered.titles.slice(620)).toEqual(["Dawn survey", "Harbor review", "Standup"]);
   });
 
   it("opens a folder that only looks like the drive's own as the folder it is", async () => {

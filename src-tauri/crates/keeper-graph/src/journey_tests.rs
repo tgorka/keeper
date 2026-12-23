@@ -1083,6 +1083,31 @@ async fn a_priority_writes_its_number() {
         assert_eq!(refused.sentence, "It already has that priority.");
     }
     assert_eq!(w.queued().len(), 3);
+    // Notes moved and moved back before anything was sent: its own number,
+    // in the one edit that joins both.
+    for (priority, value) in [("low", 80), ("high", 10)] {
+        let answer = w
+            .edit(json!({"kind": "set_priority", "node_id": id(NOTES), "priority": priority}))
+            .await;
+        assert!(answer.kept, "{answer:?}");
+        let request_id = answer.request_id.expect("id");
+        let payload = w
+            .queued()
+            .into_iter()
+            .find(|q| q.0 == request_id)
+            .and_then(|q| q.1)
+            .expect("payload");
+        assert_eq!(payload["ops"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            payload["ops"][0]["set_properties"],
+            json!({"keeper:priority": value}),
+            "{priority}"
+        );
+    }
+    let refused = w
+        .edit(json!({"kind": "set_priority", "node_id": id(NOTES), "priority": "high"}))
+        .await;
+    assert_eq!(refused.sentence, "It already has that priority.");
 }
 
 // ── E01-REQ-18 ─────────────────────────────────────────────────────────

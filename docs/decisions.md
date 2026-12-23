@@ -2815,18 +2815,23 @@ one node of the map. Story 1.2 of `epic-graph-shape` (keeper-hq's planning tree)
 - **One order.** Members are listed by `keeper:priority`, lower first, then by title, folders and files
   alike; what has none comes after everything that has one, also after 99. A stone may be sorted by date,
   by a property or in the drive's own order (`order_key`) instead of by title, and the priority still goes
-  first. No sort chosen used to mean the drive's own order; it now means by title.
+  first. What no window can compare across drives, a property and the drive's own order, stays drive by
+  drive within one priority. No sort chosen used to mean the drive's own order; it now means by title. A
+  stone whose view was saved keeps the sort it was saved with.
 - **The bands follow the number:** 0–33 high, 34–66 normal, 67–99 low, and none is normal. So a low
   member is hidden until Reveal, and then stands before those without a priority.
 - **`okf:importance` is read and written no more.** keeper neither turns it into a priority nor removes
   it: it is a property like any other. Setting a band writes 20, 50 or 80, and leaves a number that is in
   that band already: a module's 00 does not become 20. The answers of `graph.river`, `graph.find`,
   `graph.view_node`, `graph.search` and `graph.cypher` say the number as `priority_number` and the module
-  as `module`; their member `importance` stays, always null, because an answer loses no member.
+  as `module`; their member `importance` stays, always null, because an answer loses no member. The
+  server's own rows, which `graph.outline` and `graph.neighbours` pass on, name `okf:importance` until
+  their contract changes.
 - **One stone a module.** Collections of one `keeper:module` at one place in several drives are one stone,
-  under the title the first of the drives gives it and with the lowest of their numbers. A folder that is
-  no module still joins the one that has its name; two modules never join by name, nor do two folders of
-  one drive. The window does this, as D-47 says: no operation sees two domains.
+  under the title the first of the drives gives it and with the lowest of their numbers and its band. A
+  folder that is no module still joins the one that has its name; two modules never join by name, nor do
+  two folders of one drive. Found by its words, one is called by the title they were found in. The window
+  does this, as D-47 says: no operation sees two domains.
 - **In a query, `n.priority` is the band's word** — `'high'`, `'normal'` or `'low'` — as before, now of
   `keeper:priority`. So every query written with it, kept ones too, still runs and still means "what
   matters". The number is the stored property, asked for by its whole name: `` n.`keeper:priority` ``,

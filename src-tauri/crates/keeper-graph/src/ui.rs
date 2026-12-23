@@ -2671,13 +2671,22 @@ pub fn plan(
         GraphEditVm::SetPriority { node_id, priority } => {
             let now = current(graph, overlay, node_id)?;
             editable(&now)?;
-            // A number inside the band is a place someone gave it: kept.
-            let number = now.node.properties.get(PRIORITY);
-            let number = number.and_then(crate::river::number);
-            if number.is_some() && crate::river::priority(number) == *priority {
+            // A number inside the band is a place someone gave it: kept, and
+            // given back when a waiting edit never sent had moved it.
+            let inside = |value: Option<&Value>| {
+                let number = value.and_then(crate::river::number);
+                number.filter(|_| crate::river::priority(number) == *priority)
+            };
+            let accepted = inside(now.node.properties.get(PRIORITY));
+            let waiting = overlay.waiting_property(node_id, PRIORITY);
+            let has = match &waiting {
+                Some(value) => inside(value.as_ref()),
+                None => accepted,
+            };
+            if has.is_some() {
                 return Err("It already has that priority.".to_owned());
             }
-            let value = json!(crate::river::number_of(*priority));
+            let value = json!(accepted.unwrap_or(crate::river::number_of(*priority)));
             let mut op = update(&now);
             if let ChangeOp::UpdateNode { set_properties, .. } = &mut op {
                 set_properties.insert(PRIORITY.to_owned(), value);
