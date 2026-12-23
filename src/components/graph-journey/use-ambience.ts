@@ -69,14 +69,19 @@ const TYPED_MS = 1_500;
 function useTyping(): boolean {
   const [typing, setTyping] = useState(false);
   useEffect(() => {
+    let began: number | undefined;
     let over: number | undefined;
     const onInput = () => {
       window.clearTimeout(over);
       over = window.setTimeout(() => setTyping(false), TYPED_MS);
-      setTyping(true);
+      // Never here: a state set by a listener of the page's own is drawn before React's hears of the
+      // same event, and a field it controls is given its old value back. The letter is gone.
+      window.clearTimeout(began);
+      began = window.setTimeout(() => setTyping(true), 0);
     };
     document.addEventListener("input", onInput, true);
     return () => {
+      window.clearTimeout(began);
       window.clearTimeout(over);
       document.removeEventListener("input", onInput, true);
     };
