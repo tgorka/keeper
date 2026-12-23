@@ -152,6 +152,13 @@ operation for any of it.
 - An address is copied as a note's `handles` writes it (`matrix:u/ana:example.org`), and `room_create` reads that form
   as well as the bare id.
 
+## The key backup
+
+*Set up backup* in Settings (`keeper-core/src/backup.rs`) keeps an account's keys on its homeserver, sealed with a recovery
+key it shows once. An account nobody used in another client has no signing identity yet, and without one the backup stays
+incomplete and asks for the very key it gave. So that identity is made here, with the backup and not at sign-in; an account
+that has one keeps it. A server that wants the password again for it says so in the log, and the backup is made without.
+
 ## Drafts from other programs
 
 Not built yet (Companion E05 S5). `crates/keeper-messages-api` (the contract), `crates/keeper-messages`,
