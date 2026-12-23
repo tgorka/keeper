@@ -22,7 +22,7 @@ use serde_json::json;
 
 use crate::command::{refusal, unreachable, Delivered, ReceiptRow};
 use crate::queue::{Pending, PendingBody, PendingOp};
-use crate::writeback::ChangeSent;
+use crate::writeback::{in_temp, ChangeSent, TEMP_SENTENCE};
 use crate::{Files, FilesError, Target};
 
 /// How many conflict copies one put may need before it gives up (each is
@@ -53,8 +53,8 @@ pub enum PutOutcome {
     /// in the queue and goes again with the next flush.
     Refused { reason: String },
     /// Its source file is gone or no longer holds the bytes it was queued
-    /// with: it was taken out of the queue unsent, so it can never hold
-    /// the puts behind it.
+    /// with, or its place is now in the drive's `temp`: it was taken out of
+    /// the queue unsent, so it can never hold the puts behind it.
     Dropped(Dropped),
 }
 
@@ -65,6 +65,9 @@ pub enum Dropped {
     SourceGone,
     /// The source file no longer hashes to the queued content id.
     SourceChanged,
+    /// Its place is in the drive's `temp` now, where files stay on their
+    /// device, and its bytes had not gone up; the source file is untouched.
+    StaysHere,
 }
 
 impl Dropped {
@@ -74,6 +77,7 @@ impl Dropped {
         match self {
             Self::SourceGone => "source_gone",
             Self::SourceChanged => "source_changed",
+            Self::StaysHere => "stays_here",
         }
     }
 }
@@ -122,8 +126,8 @@ enum Sent {
 impl Files {
     /// Put `file` where `target` names: a new file under a drive's folder,
     /// or new bytes for an existing file. Refused before any request when
-    /// `keeper-paths` refuses the path or the contract the name. `progress`
-    /// hears the upload's bytes.
+    /// `keeper-paths` refuses the path or the contract the name, or the target
+    /// lies in the drive's `temp`. `progress` hears the upload's bytes.
     pub fn put(
         &self,
         file: &Path,
@@ -253,9 +257,9 @@ impl Files {
 
     /// Commit every waiting put, oldest first; what became of each. Stops
     /// at the first that cannot reach the server (the rest wait behind it,
-    /// in order). A queued put whose source disappeared or changed is
-    /// dropped, and a refused conflict copy stays queued; neither stops
-    /// the flush.
+    /// in order). A queued put whose source disappeared or changed, or whose
+    /// place is in `temp` now, is dropped, and a refused conflict copy stays
+    /// queued; neither stops the flush.
     pub fn flush(&self) -> Result<Vec<PutReport>, FilesError> {
         self.guard_left()?;
         let _queue_guard = self
@@ -277,6 +281,8 @@ impl Files {
     }
 
     /// The drive and operation a put to `target` plans, from the replica.
+    /// [`FilesError::PathRefused`] for a target in the drive's `temp`, whose
+    /// files stay on their device.
     pub(crate) fn plan(&self, target: &Target) -> Result<(String, PendingOp), FilesError> {
         match target {
             Target::Entry(_) => {
@@ -284,7 +290,10 @@ impl Files {
                 if entry.kind != Kind::File {
                     return Err(FilesError::NotAFile(entry.id));
                 }
-                let (drive, _) = self.path_of(&entry)?;
+                let (drive, path) = self.path_of(&entry)?;
+                if in_temp(&path, false) {
+                    return Err(FilesError::PathRefused(TEMP_SENTENCE.to_owned()));
+                }
                 Ok((
                     drive,
                     PendingOp::Replace {
@@ -303,6 +312,9 @@ impl Files {
                 };
                 keeper_files_api::names::admit_name(leaf)
                     .map_err(|_| FilesError::NameRefused(leaf.to_owned()))?;
+                if in_temp(path, false) {
+                    return Err(FilesError::PathRefused(TEMP_SENTENCE.to_owned()));
+                }
                 let parent_path = path.rsplit_once('/').map_or("", |(parent, _)| parent);
                 let parent = self.resolve_path(drive, parent_path)?;
                 if parent.kind != Kind::Dir {
@@ -328,6 +340,51 @@ impl Files {
                 };
                 Ok((drive, op))
             }
+        }
+    }
+
+    /// Whether `pending` writes into its drive's `temp`, as the manifest
+    /// holds its place now: the folder may have been renamed or moved since
+    /// the put was planned. A place whose rows make no path is not known to.
+    fn goes_into_temp(&self, pending: &Pending) -> Result<bool, FilesError> {
+        let (parent_id, name) = pending.place();
+        let written = match &pending.op {
+            PendingOp::Replace { entry_id, .. } => self.entry(entry_id)?,
+            PendingOp::Create { .. } => None,
+        };
+        let place = match written {
+            Some(entry) => self.path_of(&entry).map(|(_, path)| path),
+            None => match self.entry(parent_id)? {
+                Some(parent) => self
+                    .path_of(&parent)
+                    .map(|(_, folder)| crate::writeback::join(&folder, name)),
+                None => return Ok(false),
+            },
+        };
+        match place {
+            Ok(path) => Ok(in_temp(&path, false)),
+            Err(FilesError::Row(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Take over what a commit cut short had already stored of `pending`'s
+    /// bytes, if anything; `false` when that cannot be asked now.
+    fn recover_staged(&self, pending: &mut Pending) -> Result<bool, FilesError> {
+        let Some(transfer) = &self.transfer else {
+            return Ok(false);
+        };
+        let handoff = self.queue.handoff(&pending.request_id);
+        match transfer.recover_put(&handoff, &pending.content_id, pending.size) {
+            Ok(Some(staged)) => {
+                // Historic send counters belong to the handoff, not to this replay call.
+                pending.body = PendingBody::after_stage(staged).2;
+                self.queue.settle(&pending.request_id, Some(pending))?;
+                Ok(true)
+            }
+            Ok(None) => Ok(true),
+            Err(error) if unreachable(&error) => Ok(false),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -361,6 +418,22 @@ impl Files {
                 self.queue.settle(&pending.request_id, Some(&copy))?;
                 pending = copy;
             }
+            // Asked before a folder is brought back for it: nothing is made
+            // in `temp` for bytes that stay here. Bytes already stored are
+            // finished: their source may be gone.
+            if matches!(pending.body, Some(PendingBody::Source(_)))
+                && self.goes_into_temp(&pending)?
+            {
+                if !self.recover_staged(&mut pending)? {
+                    return Ok(report);
+                }
+                if matches!(pending.body, Some(PendingBody::Source(_))) {
+                    self.queue.settle(&pending.request_id, None)?;
+                    crate::queue::Queue::release_handoff(&self.queue.handoff(&pending.request_id))?;
+                    report.outcome = PutOutcome::Dropped(Dropped::StaysHere);
+                    return Ok(report);
+                }
+            }
             match self.revive_parent(&mut pending)? {
                 Parent::Ready => {}
                 Parent::Waiting => return Ok(report),
@@ -373,20 +446,10 @@ impl Files {
                 }
             }
             let handoff = self.queue.handoff(&pending.request_id);
-            if matches!(pending.body, Some(PendingBody::Source(_))) {
-                let Some(transfer) = &self.transfer else {
-                    return Ok(report);
-                };
-                match transfer.recover_put(&handoff, &pending.content_id, pending.size) {
-                    Ok(Some(staged)) => {
-                        // Historic send counters belong to the handoff, not to this replay call.
-                        pending.body = PendingBody::after_stage(staged).2;
-                        self.queue.settle(&pending.request_id, Some(&pending))?;
-                    }
-                    Ok(None) => {}
-                    Err(error) if unreachable(&error) => return Ok(report),
-                    Err(error) => return Err(error.into()),
-                }
+            if matches!(pending.body, Some(PendingBody::Source(_)))
+                && !self.recover_staged(&mut pending)?
+            {
+                return Ok(report);
             }
             if let Some(PendingBody::Source(body)) = pending.body.as_ref() {
                 let Some(transfer) = &self.transfer else {

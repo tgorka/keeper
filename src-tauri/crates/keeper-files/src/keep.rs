@@ -314,7 +314,7 @@ impl Files {
         let labelled = self.labelled_entries()?;
         let rules = self.pin_rule_set(drive)?;
         let pins = self.local.pins(drive)?;
-        let scratch = crate::writeback::scratch_scope(&self.local.roles(drive)?);
+        let device_only = crate::writeback::DeviceOnly::of(&self.local.roles(drive)?);
         for row in self.local.rows(drive)? {
             if let Some(tmp) = row.fetch_tmp.as_deref() {
                 // A download a cut interrupted resumes while its entry is
@@ -422,8 +422,8 @@ impl Files {
                     if !upstream_moved || selected || !settled {
                         continue;
                     }
-                    // A session's scratch is the machine's: keeper does not take it out.
-                    if scratch.session_workspace_lock(&path, false) {
+                    // What stays on this device is the machine's: keeper does not take it out.
+                    if device_only.holds(&path, false) {
                         continue;
                     }
                     let Some(seen) = self.local.seen(&row.entry_id)? else {

@@ -315,6 +315,55 @@ async fn a_phrase_inside_a_file_is_found_through_keeperd() {
     drop(w.keeperd.stop().await);
 }
 
+/// `graph.level` reads a file's text through the files module this very
+/// composition binds, for an agent on the socket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_s_text_is_read_by_level_through_keeperd() {
+    const FILE: &str = "01JF0000000000000000000001";
+    const TEXT: &str = "High water is at six.";
+    let w = World::new().await;
+    let upsert = |table: &str, row: Value| {
+        let Value::Object(values) = row else {
+            panic!("a row is an object");
+        };
+        RowOp::Upsert {
+            table: table.to_owned(),
+            values,
+            base_version: None,
+        }
+    };
+    let locator = json!({"$locator": {
+        "kind": "internal", "management": "managed", "locator": format!("files:{DB}/{FILE}"),
+        "selector": null, "version": null, "format": null}});
+    let node = json!({
+        "graph": DB, "id": "n4", "kind": "Resource", "title": "Tides", "description": null,
+        "description_source_id": null, "properties": locator.to_string(),
+        "lifecycle": "active", "merged_into_id": null, "revision": "1",
+        "lifecycle_revision": "1", "created_event_id": "e", "updated_event_id": "e",
+        "author_actor": "server", "author_client": "server",
+    });
+    let file = entry(FILE, "root1", "tides.md", Some(TEXT));
+    let rows = vec![upsert("files_entries", file), upsert("kg_nodes", node)];
+    w.hq.sources()[0].replica.mutate(rows).expect("the rows");
+    let files = crate::ports::open_files_here(&w.hq, DB).expect("opens");
+    let cached = files.cache().path(&blob_id(TEXT.as_bytes()));
+    std::fs::write(cached.expect("a place"), TEXT).expect("cached");
+
+    let wire = Client::connect(w.dir.path(), "level-test")
+        .await
+        .expect("connects");
+    let options = CallOptions {
+        door: Some(Door::Mcp),
+        ..CallOptions::default()
+    };
+    let asked = json!({"target": target(), "node": "n4", "level": 2});
+    let answer = wire.call("graph.level", asked, options).await;
+    let answer = answer.expect("over the wire");
+    assert_eq!(answer["state"], "current", "{answer}");
+    assert_eq!(answer["text"], TEXT);
+    drop(w.keeperd.stop().await);
+}
+
 /// E05-REQ-08: a file edited in the folder is found by its new words within
 /// 5 s of its row's coming, and no more by the old ones.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

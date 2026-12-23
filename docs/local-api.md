@@ -685,6 +685,64 @@ yet observe what they hand to the model.
 - "Never applies" is true of this program only. An MCP client that can also run commands, as
   Claude Code can, can run `keeper-cli` and has whatever this device's setting gives.
 
+### Reading by level, `graph.level`
+
+An agent can ask what a place is before it opens it. `graph.level` answers one node of a domain at
+the level the agent names, with the node's members beside it:
+
+```json
+{"operation": "graph.level",
+ "arguments": {"target": {"server": "https://hq.example", "domain": "harbour"}, "level": 1}}
+```
+
+| `level` | what `text` is |
+|---|---|
+| 0 | one sentence: what this is |
+| 1 | an overview: what is in it. A text file of at most 4,000 characters is its own overview |
+| 2 | the thing itself: a file's text, or the notes a person wrote on a node with no file |
+
+Without `node` it answers the domain's root. Start there at level 1, go on to the one or two members
+that fit, and open level 2 only for what you will use.
+
+`state` says how that level stands. keeper never puts another level in its place, and `note` says why
+in a sentence whenever the state is not `current`.
+
+| `state` | meaning |
+|---|---|
+| `current` | the text holds |
+| `stale` | a model wrote it, and what it was made from has changed since |
+| `unchecked` | a model wrote it, and what it was made from is not known on this device |
+| `missing` | this level belongs here and nobody has written it |
+| `members` | a module or a deep folder: its members' sentences are its overview |
+| `none` | this node has no such level; for a file too large or no text, `note` names `files.get` |
+| `unreadable` | the file's text could not be had here now |
+
+- `generated` is true when a model wrote the text.
+- `members` are in the drive's own order, each with its title, its level 0 and that level's own state.
+  They are read when you ask, so a new file is there at once; no text lists them. `count` is how many
+  there are.
+- An answer comes in pages: the text first, then the members. `limit` is 0 to 50 members (20 when
+  left out, at most ten through this door's `concise`), `chars` 1 to 32,000 characters (4,000 when
+  left out). Through this door `next_cursor` gives the next page.
+- It reads this device's rows and writes nothing to the graph. A file's text is read as `files.get`
+  reads it, which may fetch the file into the cache, up to 2 MiB. `keeper-cli graph level` with a
+  `--state` of its own opens no files, so a file's text is `unreadable` there.
+- A node of another domain is answered as one that does not exist.
+
+**Measuring it.** `scripts/measure-levels.py` counts how many bytes an agent reads through this door
+before it reaches the right file. Write the questions and the ids of the right answers as in
+`scripts/measure-levels.example.json`, then compare whole files with levels:
+
+```sh
+python3 scripts/measure-levels.py --questions questions.json --read files --out before.json
+python3 scripts/measure-levels.py --questions questions.json --read levels --out after.json
+```
+
+The walk is fixed: it takes the hits of `graph.search` in order, 20 at most. Two records compare only
+while their `index` is alike. `untold` counts the hits whose level 1 was `missing`, `none` or
+`unreadable`: their few bytes told the agent nothing, so a low total with many of them is no gain.
+Keep real questions and records out of this repository.
+
 ### The atlas card
 
 A client that draws MCP Apps (revision 2026-01-26) can show stones of keeper's map inside a

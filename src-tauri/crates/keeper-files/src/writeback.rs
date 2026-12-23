@@ -41,7 +41,8 @@
 //!
 //! Names keeper cannot carry stay on disk and are named on the folder card
 //! ([`WriteBackVm`]): a name that is not text, and two names one APFS
-//! directory would merge.
+//! directory would merge. What stays on this device by its place — a session's
+//! `workspace/`, the drive's `temp` — is left where it is and named nowhere.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -73,7 +74,7 @@ use crate::local::store::FolderId;
 use crate::local::{Row, Seen, Unbound, DOMAIN_WIDE};
 use crate::queue::PendingOp;
 use crate::tree::Folders;
-use crate::{Files, FilesError, PutOutcome, Target};
+use crate::{Dropped, Files, FilesError, PutOutcome, Target};
 
 /// Tier 2's quiescence window when nothing shortens it: `keeper-sync`'s
 /// profile default (`DEFAULT_SETTLE_MS`), unchanged.
@@ -121,6 +122,9 @@ pub const KEPT_LOCALLY_SENTENCE: &str = "This folder was deleted on another devi
 /// (or holding only the system's own files), that write-back does not make
 /// again.
 pub const HELD_DELETED_SENTENCE: &str = "This folder was deleted on another device. It stays on this disk, holding nothing keeper sends, and is not made again on the drive. Put a file in it to send it again, or delete it here.";
+/// Why keeper sends nothing into a drive's `temp` folder ([`in_temp`]).
+pub const TEMP_SENTENCE: &str =
+    "Files in a drive's temp folder stay on this device, so keeper does not send them.";
 
 /// What is wrong with one path of a folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
@@ -449,7 +453,7 @@ pub(crate) fn fold_path(rel: &str) -> String {
     rel.split('/').map(name_fold).collect::<Vec<_>>().join("/")
 }
 
-fn join(prefix: &str, name: &str) -> String {
+pub(crate) fn join(prefix: &str, name: &str) -> String {
     if prefix.is_empty() {
         name.to_owned()
     } else {
@@ -918,36 +922,29 @@ impl Disk {
 }
 
 /// What a walk leaves where it is by name: the built-in excludes, compiled
-/// once per drive, and a session's `workspace/` under the drive's sessions
-/// folder (CO/AD-12, E01-REQ-21) — scratch of this machine, never uploaded.
-///
-/// The workspace is asked of [`WriteScope::session_workspace_lock`], the
-/// fence keeper's writes and the session tree already read, never a copy of
-/// its layout here: one predicate, so the three cannot drift apart.
+/// once per drive, and what stays on this device ([`DeviceOnly`]).
 pub(crate) struct Excludes {
     set: ExcludeSet,
-    /// The drive's sessions folder, as a scope that knows nothing else.
-    sessions: WriteScope<'static>,
+    device_only: DeviceOnly,
 }
 
 impl Excludes {
     fn new(set: ExcludeSet) -> Self {
         Self {
             set,
-            sessions: WriteScope::new("", None),
+            device_only: DeviceOnly::of(&DriveRoles::default()),
         }
     }
 
     /// Read the drive's sessions folder from its `roles` again; none, and
-    /// nothing is scratch.
+    /// no session has scratch.
     fn sessions_of(&mut self, roles: &DriveRoles) {
-        self.sessions = scratch_scope(roles);
+        self.device_only = DeviceOnly::of(roles);
     }
 
-    /// Whether `rel` (a folder when `is_dir`) is a session's scratch: the
-    /// `workspace` folder itself, or anything below it.
+    /// [`DeviceOnly::holds`] of `rel` (a folder when `is_dir`).
     fn is_scratch(&self, rel: &str, is_dir: bool) -> bool {
-        self.sessions.session_workspace_lock(rel, is_dir)
+        self.device_only.holds(rel, is_dir)
     }
 
     /// Whether a walk leaves `rel` alone by its name.
@@ -960,12 +957,46 @@ impl Excludes {
     }
 }
 
-/// The scope that answers whether a path of a drive with `roles` is a
-/// session's scratch ([`WriteScope::session_workspace_lock`]): it knows the
-/// drive's sessions folder and nothing else. Write-back and the Files pane's
-/// mark ask the same one.
-pub(crate) fn scratch_scope(roles: &DriveRoles) -> WriteScope<'static> {
-    WriteScope::new("", None).with_sessions(roles.get(SESSIONS))
+/// Whether a path of a drive stays on this device: a session's `workspace/`
+/// under the drive's sessions folder (CO/AD-12, E01-REQ-21), or the drive's
+/// own `temp` ([`in_temp`]). keeper sends nothing there, and what is changed
+/// or missing there changes no row there. A file moved there from elsewhere
+/// keeps the row it had only while it is still that file by identity: once it
+/// is saved again, its old place reads as deleted, as with any skipped folder.
+/// Write-back, the server folder and the Files pane's mark all ask this one,
+/// so they cannot drift apart.
+///
+/// The workspace is asked of [`WriteScope::session_workspace_lock`], the
+/// fence keeper's writes and the session tree already read, never a copy of
+/// its layout here.
+pub(crate) struct DeviceOnly {
+    /// The drive's sessions folder, as a scope that knows nothing else.
+    sessions: WriteScope<'static>,
+}
+
+impl DeviceOnly {
+    /// Of a drive with `roles`.
+    pub(crate) fn of(roles: &DriveRoles) -> Self {
+        Self {
+            sessions: WriteScope::new("", None).with_sessions(roles.get(SESSIONS)),
+        }
+    }
+
+    /// Whether `rel` (a folder when `is_dir`) stays on this device: such a
+    /// folder itself, or anything below it.
+    pub(crate) fn holds(&self, rel: &str, is_dir: bool) -> bool {
+        in_temp(rel, is_dir) || self.sessions.session_workspace_lock(rel, is_dir)
+    }
+}
+
+/// Whether `rel` (a folder when `is_dir`) is the folder `temp` at a drive's
+/// root, or anything below it. Compared under the fold: `Temp` is the same
+/// folder on a Mac. A `temp` deeper down and a file named `temp` are ordinary.
+pub(crate) fn in_temp(rel: &str, is_dir: bool) -> bool {
+    let (top, inside) = rel
+        .split_once('/')
+        .map_or((rel, false), |(top, _)| (top, true));
+    (inside || is_dir) && name_fold(top) == "temp"
 }
 
 /// What a walk does with one item it listed under a name that is text.
@@ -3610,7 +3641,9 @@ impl Files {
                     .push(WriteBackProblemVm::new(&rel, WriteBackProblem::Failed));
                 false
             }
-            PutOutcome::Dropped(_) => {
+            // Its folder became `temp` meanwhile: it stays here, and is no problem.
+            PutOutcome::Dropped(Dropped::StaysHere) => return Ok(false),
+            PutOutcome::Dropped(Dropped::SourceGone | Dropped::SourceChanged) => {
                 report.problems.push(WriteBackProblemVm::new(
                     &rel,
                     WriteBackProblem::ChangedWhileUploading,

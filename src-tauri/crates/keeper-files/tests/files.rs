@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keeper_accounts_api::Role;
-use keeper_files::{Dropped, Files, FilesError, Layout, Listing, PutOutcome, Target};
+use keeper_files::{Change, Dropped, Files, FilesError, Layout, Listing, PutOutcome, Target};
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_ports::{Replica, StoreSlot};
 use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
@@ -57,13 +57,8 @@ fn device(world: &World, actor: &str, client: &str) -> Device {
     open_device(world, actor, client, TempDir::new().expect("tempdir"))
 }
 
-fn open_device(world: &World, actor: &str, client: &str, dir: TempDir) -> Device {
-    let replica = FilesReplica::new(Arc::clone(&world.server), actor, client, Role::Editor);
-    for unit in keeper_files::units(DOMAIN, actor, client) {
-        replica.subscribe(unit).expect("subscribe unit");
-    }
-    replica.pull();
-
+/// The way to the store, its plans under `dir`.
+fn transfer(world: &World, dir: &Path) -> Arc<dyn ScopedFileTransfer> {
     let slot = StoreSlot::default();
     slot.set(
         announced_store(
@@ -82,13 +77,22 @@ fn open_device(world: &World, actor: &str, client: &str, dir: TempDir) -> Device
         )
         .expect("http grants"),
     );
-    let mut config = TransferConfig::contract(dir.path().join("plans"));
+    let mut config = TransferConfig::contract(dir.join("plans"));
     config.threshold = PART_BYTES;
     config.part_bytes = PART_BYTES;
-    let transfer: Arc<dyn ScopedFileTransfer> = Arc::new(
+    Arc::new(
         StoreTransfer::new(grants, &world.store.base_url(), slot, config).expect("store transfer"),
-    );
+    )
+}
 
+fn open_device(world: &World, actor: &str, client: &str, dir: TempDir) -> Device {
+    let replica = FilesReplica::new(Arc::clone(&world.server), actor, client, Role::Editor);
+    for unit in keeper_files::units(DOMAIN, actor, client) {
+        replica.subscribe(unit).expect("subscribe unit");
+    }
+    replica.pull();
+
+    let transfer = transfer(world, dir.path());
     let files = Files::new(
         SERVER_URL,
         replica.source(DOMAIN),
@@ -329,15 +333,22 @@ fn put_uploads_then_commits_and_one_content_is_one_blob() {
 
 #[test]
 fn interrupted_source_to_placement_handoff_recovers_before_opening_the_missing_source() {
-    interrupt_staged_put(false);
+    interrupt_staged_put(false, false);
 }
 
 #[test]
 fn interrupted_final_handoff_checkpoint_recovers_all_held_parts() {
-    interrupt_staged_put(true);
+    interrupt_staged_put(true, false);
 }
 
-fn interrupt_staged_put(block_counter_checkpoint: bool) {
+/// A put whose bytes were already stored when its folder became `temp` is
+/// finished, not dropped: its source may be gone.
+#[test]
+fn a_stored_put_whose_folder_became_temp_is_finished_without_its_source() {
+    interrupt_staged_put(false, true);
+}
+
+fn interrupt_staged_put(block_counter_checkpoint: bool, folder_becomes_temp: bool) {
     let world = World::new();
     let dev = device(&world, "ana", "ana.1");
     let layout = Layout::under(dev.dir.path());
@@ -388,6 +399,12 @@ fn interrupt_staged_put(block_counter_checkpoint: bool) {
         replica,
     } = dev;
     drop((files, replica));
+    if folder_becomes_temp {
+        world
+            .server
+            .move_entry("owner", &world.docs, &world.root, "temp");
+    }
+    let before = world.server.commands();
     let reopened = open_device(&world, "ana", "ana.1", dir);
     let recovered = reopened
         .files
@@ -1283,4 +1300,230 @@ fn an_entry_of_another_domain_is_not_served() {
         beta.cached_file("beta", &id),
         Err(FilesError::NotFound(_))
     ));
+}
+
+/// E01-REQ-08: a put or a proposal into the drive's `temp`, by path or to the
+/// entry of a row there, uploads and queues nothing, online or offline.
+#[test]
+fn a_put_or_a_proposal_into_temp_is_refused_and_sends_nothing() {
+    let world = World::new();
+    let dev = device(&world, "ana", "ana.1");
+    let local = write_local(dev.dir.path(), "payload.txt", b"stays here");
+    // Before the drive holds a `temp` at all.
+    assert!(matches!(
+        dev.files.put(&local, &path_target("temp/x"), &mut |_| {}),
+        Err(FilesError::PathRefused(_))
+    ));
+    let temp = world.server.mkdir("owner", &world.root, "temp");
+    let cid = world.store.seed(b"held");
+    let held = world.server.create_file("owner", &temp, "held", &cid, 4);
+    dev.replica.pull();
+    let row = world.server.entry(&held).expect("row");
+    let received = world.store.store_bytes_received();
+    let commands = world.server.commands();
+
+    for online in [true, false] {
+        dev.replica.set_online(online);
+        for target in [
+            path_target("temp/x"),
+            path_target("Temp/deep/x"),
+            path_target("temp/held"),
+            Target::Entry(held.clone()),
+        ] {
+            let put = dev.files.put(&local, &target, &mut |_| {});
+            let proposal = dev.files.operation(&Change::Put {
+                file: local.clone(),
+                target: target.clone(),
+            });
+            for refused in [put.err(), proposal.err()] {
+                let Some(FilesError::PathRefused(why)) = refused else {
+                    panic!("{target:?} is refused, not {refused:?}");
+                };
+                assert!(why.contains("stay on this device"), "{why}");
+            }
+        }
+    }
+    assert!(dev.files.pending().expect("queue").is_empty());
+    assert_eq!(world.store.store_bytes_received(), received);
+    assert_eq!(world.server.commands(), commands);
+    assert_eq!(world.server.entry(&held).expect("row"), row);
+}
+
+/// E01-REQ-08: puts made offline whose folder became `temp` before their
+/// bytes went up — a new file, new bytes of a held one, and one whose own
+/// folder below it was deleted — are taken out of the queue unsent, with
+/// their sources untouched; the put behind them still goes.
+#[test]
+fn queued_puts_whose_folder_became_temp_are_dropped_and_the_next_one_goes() {
+    let world = World::new();
+    let deep = world.server.mkdir("owner", &world.docs, "deep");
+    world.server.mkdir("owner", &world.root, "Other");
+    let cid = world.store.seed(b"v1");
+    let held = world
+        .server
+        .create_file("owner", &world.docs, "held", &cid, 2);
+    let dev = device(&world, "ana", "ana.1");
+    dev.replica.set_online(false);
+    let offline = Files::new(
+        SERVER_URL,
+        dev.replica.source(DOMAIN),
+        None,
+        &Layout::under(dev.dir.path()),
+    )
+    .expect("open offline files");
+    let puts = [
+        ("new", "Docs/new"),
+        ("held", "Docs/held"),
+        ("lost", "Docs/deep/lost"),
+        ("beside", "Other/beside"),
+    ];
+    for (name, target) in puts {
+        let local = write_local(dev.dir.path(), name, name.as_bytes());
+        let report = offline
+            .put(&local, &path_target(target), &mut |_| {})
+            .expect("queue offline put");
+        assert_eq!(report.outcome, PutOutcome::Queued);
+    }
+    drop(offline);
+    world.server.delete_entry("owner", &deep);
+    world
+        .server
+        .move_entry("owner", &world.docs, &world.root, "temp");
+    let row = world.server.entry(&held).expect("row");
+    let commands = world.server.commands();
+
+    dev.replica.set_online(true);
+    dev.replica.pull();
+    let outcomes: Vec<PutOutcome> = dev
+        .files
+        .flush()
+        .expect("flush")
+        .into_iter()
+        .map(|report| report.outcome)
+        .collect();
+    let dropped = PutOutcome::Dropped(Dropped::StaysHere);
+    assert_eq!(
+        outcomes,
+        [
+            dropped.clone(),
+            dropped.clone(),
+            dropped,
+            PutOutcome::Accepted
+        ]
+    );
+    assert_eq!(Dropped::StaysHere.word(), "stays_here");
+    assert!(dev.files.pending().expect("queue").is_empty());
+    assert_eq!(world.server.commands(), commands + 1, "only the last one");
+    assert_eq!(world.server.entry(&held).expect("row"), row);
+    for name in ["new", "held", "lost"] {
+        assert!(world.store.object(&sha(name.as_bytes())).is_none());
+        assert_eq!(
+            fs::read(dev.dir.path().join(name)).expect("source"),
+            name.as_bytes()
+        );
+    }
+}
+
+/// The text the graph's levels read: `files.get`'s own rules, bounded, and
+/// nothing fetched to learn that a file is too large or no text.
+#[cfg(feature = "module")]
+#[test]
+fn an_entry_s_text_is_read_under_the_rules_of_get() {
+    use keeper_files::module::{FilesBinding, FilesModule};
+    use keeper_graph_api::EntryText;
+
+    let world = World::new();
+    let make = |name: &str, body: &[u8]| {
+        let cid = world.store.seed(body);
+        let size = u64::try_from(body.len()).expect("size fits u64");
+        world
+            .server
+            .create_file("owner", &world.docs, name, &cid, size)
+    };
+    let page = make("tides.md", "Przypływ o szóstej.".as_bytes());
+    let bytes = make("tides.dat", &[b'a', 0, b'b']);
+    let latin = make("latin.txt", &[b'a', 0xE9]);
+    let photo = make("pier.jpg", b"never looked at");
+    // Texts whose types are not `text/`.
+    let drawing = make("pier.svg", b"<svg/>");
+    let table = make("tides.json", b"[6, 18]");
+    let secret = make("secret.md", b"for one label only");
+    world.server.label_entry(&secret);
+
+    let dev = Arc::new(device(&world, "ana", "ana.1"));
+    for id in [&page, &bytes, &latin, &drawing, &table] {
+        let target = Target::Entry(id.clone());
+        dev.files.get(&target, &mut |_| {}).expect("cached");
+    }
+    // Opened with no way to the store: what is not cached cannot be had.
+    let held = Arc::clone(&dev);
+    let module = FilesModule::new(vec![FilesBinding {
+        server: SERVER_URL.to_owned(),
+        domain: DOMAIN.to_owned(),
+        open: Arc::new(move || {
+            let layout = Layout::under(held.dir.path());
+            Files::new(SERVER_URL, held.replica.source(DOMAIN), None, &layout)
+                .map_err(|error| error.to_string())
+        }),
+    }]);
+    let texts = module.texts();
+    let read = |entry: &str, most: u64| texts.text(SERVER_URL, DOMAIN, entry, most);
+
+    let text = "Przypływ o szóstej.";
+    let size = u64::try_from(text.len()).expect("size");
+    assert_eq!(read(&page, size), EntryText::Text(text.to_owned()));
+    assert_eq!(read(&page, size - 1), EntryText::TooLarge);
+    assert_eq!(read(&bytes, 100), EntryText::NotText);
+    assert_eq!(read(&latin, 100), EntryText::NotText);
+    assert_eq!(read(&photo, 100), EntryText::NotText, "by its type");
+    assert_eq!(read(&drawing, 100), EntryText::Text("<svg/>".to_owned()));
+    assert_eq!(read(&table, 100), EntryText::Text("[6, 18]".to_owned()));
+    for entry in [secret.as_str(), world.docs.as_str(), "nowhere"] {
+        let answer = read(entry, 100);
+        assert!(matches!(answer, EntryText::Unreadable(_)), "{answer:?}");
+    }
+    let elsewhere = texts.text(SERVER_URL, "quayside", &page, 100);
+    let EntryText::Unreadable(why) = elsewhere else {
+        panic!("another domain's: {elsewhere:?}");
+    };
+    assert!(!why.contains("quayside"), "{why}");
+}
+
+/// A text never fetched is brought from the store once; one that is too large
+/// is not fetched to find that out.
+#[cfg(feature = "module")]
+#[test]
+fn an_entry_s_text_is_fetched_once_and_never_when_too_large() {
+    use keeper_files::module::{FilesBinding, FilesModule};
+    use keeper_graph_api::EntryText;
+
+    let world = World::new();
+    let text = "High water is at six.";
+    let cid = world.store.seed(text.as_bytes());
+    let size = u64::try_from(text.len()).expect("size fits u64");
+    let page = world
+        .server
+        .create_file("owner", &world.docs, "tides.md", &cid, size);
+    let dev = Arc::new(device(&world, "ana", "ana.1"));
+    let route = transfer(&world, dev.dir.path());
+    let held = Arc::clone(&dev);
+    let texts = FilesModule::new(vec![FilesBinding {
+        server: SERVER_URL.to_owned(),
+        domain: DOMAIN.to_owned(),
+        open: Arc::new(move || {
+            let layout = Layout::under(held.dir.path());
+            let source = held.replica.source(DOMAIN);
+            Files::new(SERVER_URL, source, Some(Arc::clone(&route)), &layout)
+                .map_err(|error| error.to_string())
+        }),
+    }])
+    .texts();
+    let read = |most: u64| texts.text(SERVER_URL, DOMAIN, &page, most);
+
+    assert_eq!(read(size - 1), EntryText::TooLarge);
+    assert_eq!(world.store.store_gets(), 0, "not fetched");
+    for _ in 0..2 {
+        assert_eq!(read(size), EntryText::Text(text.to_owned()));
+        assert_eq!(world.store.store_gets(), 1);
+    }
 }

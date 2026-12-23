@@ -4490,3 +4490,230 @@ fn a_file_renamed_out_of_workspace_goes_up_and_the_row_there_stays() {
     let _ = settle(&a, &mut wb);
     assert_eq!(world.server.entry(&held).expect("held"), row);
 }
+
+/// The paths and lines `reports` name on the card for `temp` or below it.
+fn named_in_temp(reports: &[WriteBackReport]) -> Vec<String> {
+    reports
+        .iter()
+        .filter_map(|report| report.drive(DRIVE))
+        .flat_map(|drive| {
+            drive
+                .problems
+                .iter()
+                .map(|problem| problem.path.clone())
+                .chain(drive.settling.iter().cloned())
+        })
+        .filter(|path| path.split('/').next() == Some("temp"))
+        .collect()
+}
+
+/// E01-REQ-08: what is saved in the drive's `temp` stays on this device and
+/// the card names nothing there; what is saved beside it, and in a `temp`
+/// folder deeper down, reaches the other device.
+#[test]
+fn what_is_in_temp_stays_and_what_is_beside_it_reaches_the_other_device() {
+    let world = World::new();
+    let a = device(&world);
+    let b = device_as(&world, "ana.2", Knobs::injected());
+    let stays = ["temp/a.txt", "temp/deep/b.txt"];
+    let goes = ["notes/c.txt", "notes/temp/d.txt"];
+    write_all(&a, &stays);
+    write_all(&a, &goes);
+    let mut wb = wb();
+    let reports = settle(&a, &mut wb);
+
+    let mut up = uploaded(&reports, DRIVE);
+    up.sort();
+    assert_eq!(up, goes, "only what is beside temp goes up");
+    assert_eq!(named_in_temp(&reports), Vec::<String>::new());
+    b.replica.pull();
+    for rel in stays {
+        assert!(
+            world.live_with(&sha(rel.as_bytes())).is_empty(),
+            "{rel} is not in the drive"
+        );
+        assert!(!b.files.in_drive(DRIVE, rel).expect("asked"), "{rel}");
+        assert!(a.path(rel).is_file(), "{rel} is still on this disk");
+        assert_eq!(
+            a.files.entry_status(DRIVE, rel, false),
+            keeper_files::readers::EntryStatus::Scratch
+        );
+    }
+    for rel in goes {
+        assert!(b.files.in_drive(DRIVE, rel).expect("asked"), "{rel}");
+    }
+    assert!(
+        !world
+            .server
+            .entries()
+            .iter()
+            .any(|entry| entry.parent_id == world.root && entry.name == "temp"),
+        "not even the folder is made"
+    );
+}
+
+/// E01-REQ-08: `Temp` is the same folder on a Mac, so it stays as well.
+#[test]
+fn temp_in_another_spelling_stays() {
+    let world = World::new();
+    let a = device(&world);
+    assert_eq!(
+        sent_of(&a, &["Temp/a.txt", "99-temp/b.txt", "temporary/c.txt"]),
+        ["99-temp/b.txt", "temporary/c.txt"]
+    );
+}
+
+/// E01-REQ-08: a file named `temp` at the root is an ordinary file.
+#[test]
+fn a_file_named_temp_at_the_root_goes_up() {
+    let world = World::new();
+    let a = device(&world);
+    assert_eq!(sent_of(&a, &["temp"]), ["temp"]);
+}
+
+/// E01-REQ-09: rows the drive already holds under `temp` are left alone:
+/// one edited here, one removed, then the whole folder removed.
+#[test]
+fn rows_under_temp_are_left_alone() {
+    let world = World::new();
+    let temp = world.server.mkdir("owner", &world.root, "temp");
+    let old = world.file(&temp, "old", b"old v1");
+    let gone = world.file(&temp, "gone", b"gone v1");
+    let a = device(&world);
+    fetch_all(&a, &["temp/old", "temp/gone"]);
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+    let rows = [&temp, &old, &gone].map(|id| world.server.entry(id).expect("row"));
+    let commands = world.server.commands();
+
+    fs::write(a.path("temp/old"), b"old, edited here").expect("edit");
+    fs::remove_file(a.path("temp/gone")).expect("rm");
+    a.knobs.advance(SETTLE * 2);
+    let mut reports = settle(&a, &mut wb);
+    assert_eq!(
+        a.files.entry_status(DRIVE, "temp/old", false),
+        keeper_files::readers::EntryStatus::Scratch,
+        "an edit there is not waiting"
+    );
+    fs::remove_dir_all(a.path("temp")).expect("rm temp");
+    a.knobs.advance(SETTLE * 2);
+    reports.extend(settle(&a, &mut wb));
+    reports.extend(settle(&a, &mut wb));
+
+    assert_eq!(world.server.commands(), commands, "no command is sent");
+    assert_eq!(named_in_temp(&reports), Vec::<String>::new());
+    assert_eq!(
+        [&temp, &old, &gone].map(|id| world.server.entry(id).expect("row")),
+        rows
+    );
+}
+
+/// INV-4: a file the drive holds, moved into `temp` and back, keeps its row
+/// both times, with no command.
+#[test]
+fn a_tracked_file_moved_into_temp_and_back_keeps_its_row() {
+    let world = World::new();
+    let a = device(&world);
+    let mut wb = wb();
+    write_all(&a, &["notes/a.txt"]);
+    let _ = settle(&a, &mut wb);
+    let rows = world.live_with(&sha(b"notes/a.txt"));
+    assert_eq!(rows.len(), 1, "the file is in the drive");
+    let commands = world.server.commands();
+
+    fs::create_dir_all(a.path("temp")).expect("temp");
+    for (from, to) in [("notes/a.txt", "temp/a.txt"), ("temp/a.txt", "notes/a.txt")] {
+        fs::rename(a.path(from), a.path(to)).expect("rename");
+        a.knobs.advance(SETTLE * 2);
+        let _ = settle(&a, &mut wb);
+        let reports = settle(&a, &mut wb);
+        assert_eq!(named_in_temp(&reports), Vec::<String>::new(), "to {to}");
+        assert_eq!(world.server.commands(), commands, "to {to}: nothing sent");
+        assert_eq!(world.live_with(&sha(b"notes/a.txt")), rows, "to {to}");
+        assert!(a.path(to).is_file(), "{to} is the person's to move");
+    }
+}
+
+/// E01-REQ-09: files moved out of `temp` go up as new ones, one the drive
+/// held there and one it never did; the held row is neither moved nor deleted.
+#[test]
+fn a_file_moved_out_of_temp_goes_up_and_the_row_there_stays() {
+    let world = World::new();
+    let temp = world.server.mkdir("owner", &world.root, "temp");
+    let held = world.file(&temp, "held", b"held");
+    let a = device(&world);
+    fetch_all(&a, &["temp/held"]);
+    write_all(&a, &["temp/new"]);
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+    let row = world.server.entry(&held).expect("held");
+
+    fs::create_dir_all(a.path("notes")).expect("notes");
+    for name in ["held", "new"] {
+        fs::rename(
+            a.path(&format!("temp/{name}")),
+            a.path(&format!("notes/{name}")),
+        )
+        .expect("rename out");
+    }
+    a.knobs.advance(SETTLE * 2);
+    let mut up = uploaded(&settle(&a, &mut wb), DRIVE);
+    up.sort();
+    assert_eq!(up, ["notes/held", "notes/new"]);
+    let _ = settle(&a, &mut wb);
+    assert_eq!(world.server.entry(&held).expect("held"), row);
+}
+
+/// E01-REQ-08: an edit waiting offline whose folder another device renamed to
+/// `temp` before its bytes went up: write-back takes it out of the queue, the
+/// file follows into `temp` with the person's bytes, and its row stays.
+#[test]
+fn a_waiting_edit_whose_folder_became_temp_stays_here() {
+    let world = World::new();
+    let work = world.server.mkdir("owner", &world.root, "work");
+    let file = world.file(&work, "a.txt", b"v1");
+    let a = device(&world);
+    fetch_all(&a, &["work/a.txt"]);
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+
+    a.replica.set_online(false);
+    fs::write(a.path("work/a.txt"), b"edited offline").expect("edit");
+    // No route to the store either, so the bytes do not go up.
+    let offline = Files::new(
+        SERVER_URL,
+        a.replica.source(DOMAIN),
+        None,
+        &Layout::under(a.state.path()),
+    )
+    .expect("offline files")
+    .with_probes(a.knobs.probes());
+    for _ in 0..2 {
+        a.knobs.advance(SETTLE * 2);
+        offline.write_back(&mut wb).expect("offline pass");
+    }
+    drop(offline);
+    assert_eq!(a.files.pending().expect("queue").len(), 1, "it waits");
+
+    world.server.move_entry("owner", &work, &world.root, "temp");
+    let row = world.server.entry(&file).expect("row");
+    let commands = world.server.commands();
+    a.replica.set_online(true);
+    a.replica.pull();
+    a.knobs.advance(SETTLE * 2);
+    let reports = settle(&a, &mut wb);
+
+    assert!(a.files.pending().expect("queue").is_empty());
+    assert_eq!(world.server.commands(), commands, "nothing is sent");
+    assert_eq!(world.server.entry(&file).expect("row"), row);
+    assert!(world.store.object(&sha(b"edited offline")).is_none());
+    assert_eq!(named_in_temp(&reports), Vec::<String>::new());
+    assert_eq!(
+        fs::read(a.path("temp/a.txt")).expect("the edit"),
+        b"edited offline"
+    );
+    assert_eq!(
+        a.files.entry_status(DRIVE, "temp/a.txt", false),
+        keeper_files::readers::EntryStatus::Scratch
+    );
+}
