@@ -179,6 +179,8 @@ export interface River extends RiverState {
   revisit(request: RiverRequest, bankOffset: number): Promise<Revisited>;
   /** Nothing is being read for the person: the frame on screen is where they asked to be. */
   settled(): boolean;
+  /** How many reads have failed over a map on screen: another than before, and one did since. */
+  failures(): number;
   /** Give up what is on its way: the person went to something that is no stone of the map. */
   stay(): void;
   /** How many stones the right bank draws: flags beside it may leave room for fewer than a page. */
@@ -248,6 +250,8 @@ export function useRiver(start?: RiverFocus): River {
   const bankFetching = useRef(new Set<number>());
   /** A step back that is looking its stone up, and has not asked for its frame yet. */
   const recalling = useRef(0);
+  /** Reads that failed over a map on screen; with none there, the wait or Retry goes on with it. */
+  const failures = useRef(0);
   /** The most stones the bank draws at once. */
   const bankShown = useRef(Number.POSITIVE_INFINITY);
 
@@ -330,6 +334,7 @@ export function useRiver(start?: RiverFocus): River {
       } catch (error) {
         if (mine !== seq.current) return null;
         pending.current = null;
+        if (latest.current.frame !== null) failures.current += 1;
         if (at !== undefined && isGone(error)) {
           // A step back to a stone that is gone: whoever asked goes one further, or says so.
           setState((s) => ({ ...s, asked: s.shown }));
@@ -730,6 +735,7 @@ export function useRiver(start?: RiverFocus): River {
       [load],
     ),
     settled: useCallback(() => pending.current === null && recalling.current === 0, []),
+    failures: useCallback(() => failures.current, []),
     stay: useCallback(() => {
       if (pending.current === null && recalling.current === 0) return;
       seq.current += 1;
