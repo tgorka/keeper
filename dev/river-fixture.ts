@@ -113,10 +113,20 @@ interface Pending {
   tagsRemove: Set<string>;
 }
 
+/** A topic waiting in this device's queue, by the id it was given. */
+interface Made {
+  title: string;
+  parent: string;
+  extra: Partial<Omit<FixtureNode, "id" | "title" | "members">>;
+}
+
 let NODES = new Map<string, FixtureNode>();
 let PARENT = new Map<string, string>();
 let LINKS: FixtureLink[] = [];
 let PENDING = new Map<string, Pending>();
+let MADE = new Map<string, Made>();
+/** The nodes an edit waiting there archives. */
+let GONE = new Set<string>();
 let revision = 0;
 let requests = 0;
 
@@ -226,6 +236,8 @@ export function resetRiverFixture(): void {
   PARENT = new Map();
   LINKS = [];
   PENDING = new Map();
+  MADE = new Map();
+  GONE = new Set();
   revision = 0;
   requests = 0;
 
@@ -460,7 +472,8 @@ export function topicRiver(): void {
     add(id, title, parent, { module: name, priority });
   const tags = ["events/hackathons"];
 
-  const alpha = add("a-root", "alpha", null);
+  const profile = () => ({ properties: { "okf:profile_version": 3 } });
+  const alpha = add("a-root", "alpha", null, profile());
   module("a-tasks", "tasks", alpha, "tasks", 20);
   module("a-wiki", "wiki", alpha, "wiki", 30);
   module("a-media", "media", alpha, "media", 40);
@@ -479,7 +492,7 @@ export function topicRiver(): void {
   add("a-posters", "Posters", "a-files", { tags: ["events"] });
   file("a-posters", "af-poster", "Spring poster", "2026-12-02", { extension: "png" });
 
-  const beta = add("b-root", "beta", null);
+  const beta = add("b-root", "beta", null, profile());
   module("b-tasks", "to do", beta, "tasks", 20);
   module("b-wiki", "handbook", beta, "wiki", 30);
   module("b-media", "media", beta, "media", 40);
@@ -492,6 +505,34 @@ export function topicRiver(): void {
   file("b-files", "bf-budget", "Budget", "2026-12-14", { tags, extension: "xlsx" });
   add("b-posters", "Posters", "b-files", { tags: ["events"] });
   file("b-posters", "bf-poster", "Autumn poster", "2026-12-03", { extension: "png" });
+}
+
+/**
+ * {@link topicRiver} with more topics to make and to move between (`?river=topics`; D-71): `study`
+ * with `study/languages`, and `work`, in `alpha`; `work` alone in `beta`, whose profile is version
+ * `beta` (`?profile=2`). Their pages lie in no topic's folder but one.
+ */
+export function studyRiver({ beta = 3 }: { beta?: number } = {}): void {
+  topicRiver();
+  get("b-root").properties["okf:profile_version"] = beta;
+  add("a-study", "Study", "a-wiki", { topic: "study", priority: 20 });
+  add("a-languages", "Languages", "a-study", { topic: "study/languages" });
+  add("a-work", "Work", "a-wiki", { topic: "work", priority: 30 });
+  add("b-work", "Work", "b-wiki", { topic: "work" });
+  file("a-guides", "af-words", "Words to learn", "2026-12-21", {
+    tags: ["study", "ideas"],
+    extension: "md",
+  });
+  file("a-guides", "af-verbs", "Verbs", "2026-12-15", {
+    tags: ["study/languages/polish"],
+    extension: "md",
+  });
+  file("a-guides", "af-both", "Course book", "2026-12-13", {
+    tags: ["study/courses", "study/languages"],
+    extension: "pdf",
+  });
+  file("a-study", "af-inside", "Timetable", "2026-12-10", { extension: "md" });
+  file("b-files", "bf-shift", "Shifts", "2026-12-09", { tags: ["work"], extension: "md" });
 }
 
 resetRiverFixture();
@@ -1081,6 +1122,9 @@ export function viewNode(input: ViewNode): GraphViewNodeOutput {
     parent_lock:
       "$locator" in accepted || "okf:directory" in accepted ? "Set by the drive's path." : null,
     tags,
+    ...(waiting !== undefined && waiting.tagsRemove.size > 0
+      ? { tags_removing: tags.filter((tag) => waiting.tagsRemove.has(tag)) }
+      : {}),
     properties,
     locator: locatorOf(node, locator),
     incoming,
@@ -1260,7 +1304,19 @@ function pendingOf(id: string): Pending {
 
 /** The node `edit` names, if it names one. */
 function editedNode(edit: GraphEditVm): string | null {
-  return "node_id" in edit ? edit.node_id : null;
+  return "node_id" in edit ? edit.node_id : edit.kind === "add_topic" ? edit.parent : null;
+}
+
+/** The topics of the drive `node` is in, those waiting too: the tag of each, with its title. */
+function topicsBeside(node: FixtureNode): Map<string, string> {
+  const domain = driveOf(node.id);
+  const made = [...MADE.values()].filter(({ parent }) => driveOf(parent) === domain);
+  return new Map([
+    ...[...NODES.values()]
+      .filter((one) => driveOf(one.id) === domain && !GONE.has(one.id))
+      .map((one) => [one.topic ?? "", one.title] as const),
+    ...made.map(({ extra, title }) => [extra.topic ?? "", title] as const),
+  ]);
 }
 
 /**
@@ -1276,12 +1332,77 @@ export function editNode(
 ): unknown {
   const { edit } = input;
   const refused = (sentence: string) => ({ ok: false, kept: false, sentence, request_id: null });
+  const takenBack = {
+    ok: true,
+    kept: false,
+    request_id: null,
+    sentence: "Taken back before it was sent.",
+    created_node: null,
+  };
   const id = editedNode(edit);
+  if (edit.kind === "archive_node" && id !== null && MADE.delete(id)) return takenBack;
   const node = id === null ? undefined : NODES.get(id);
   if (node === undefined) return refused("This node is not in this drive.");
   const accepted = propertiesOf(node);
   let change: (waiting: Pending) => void;
+  let created: string | null = null;
   switch (edit.kind) {
+    // The rules of `topic_edits.rs`, as far as these drives need them.
+    case "add_topic": {
+      const above = node.topic;
+      if (above === undefined && node.module !== "wiki") {
+        return refused("A topic is made in the wiki or in another topic.");
+      }
+      const tag = normaliseTag(edit.tag ?? [above, edit.title].filter(Boolean).join("/"));
+      if (tag === null) return refused("Not a tag: it needs a letter or a digit.");
+      if (tag.split("/").length > 2) {
+        return refused(
+          "A topic has at most two levels. A third one is a plain tag: write it on the page itself.",
+        );
+      }
+      const has = topicsBeside(node).get(tag);
+      if (has !== undefined) return refused(`“${has}” has the tag “${tag}” already.`);
+      created = `n-made-${requests + 1}`;
+      const made = [
+        created,
+        {
+          title: edit.title.trim(),
+          parent: node.id,
+          extra: {
+            topic: tag,
+            priority: edit.priority ?? undefined,
+            description: edit.description?.trim(),
+          },
+        },
+      ] as const;
+      change = () => void MADE.set(...made);
+      break;
+    }
+    case "move_topic": {
+      const waiting = PENDING.get(node.id);
+      const tags = [
+        ...node.tags.filter((tag) => !waiting?.tagsRemove.has(tag)),
+        ...(waiting?.tagsAdd ?? []),
+      ];
+      if (!tags.includes(edit.from)) return refused(`It has no tag “${edit.from}”.`);
+      if (tags.includes(edit.to)) return refused(`It has the tag “${edit.to}” already.`);
+      const under = (topic: string) => edit.to === topic || edit.to.startsWith(`${topic}/`);
+      if (![...topicsBeside(node).keys()].some((topic) => topic !== "" && under(topic))) {
+        return refused(`No topic of this drive has the tag “${edit.to}”.`);
+      }
+      change = (w) => {
+        if (!w.tagsAdd.delete(edit.from)) w.tagsRemove.add(edit.from);
+        if (!w.tagsRemove.delete(edit.to)) w.tagsAdd.add(edit.to);
+      };
+      if (waiting?.tagsAdd.has(edit.from) && waiting.tagsRemove.has(edit.to)) {
+        change(waiting);
+        return takenBack;
+      }
+      break;
+    }
+    case "archive_node":
+      change = () => void GONE.add(node.id);
+      break;
     case "set_priority":
       if (node.priority !== undefined && band(node) === edit.priority) {
         return refused("It already has that priority.");
@@ -1379,7 +1500,7 @@ export function editNode(
     kept: true,
     request_id: request,
     sentence: "Saved on this device.",
-    created_node: null,
+    created_node: created,
   };
 }
 
@@ -1403,6 +1524,14 @@ export function acceptRiverEdits(): string[] {
     changed.push(id);
   }
   PENDING = new Map();
+  for (const [id, { title, parent, extra }] of MADE) changed.push(add(id, title, parent, extra));
+  MADE = new Map();
+  for (const id of GONE) {
+    const holds = NODES.get(PARENT.get(id) ?? "");
+    if (holds !== undefined) holds.members = holds.members.filter((member) => member !== id);
+    NODES.delete(id);
+  }
+  GONE = new Set();
   if (changed.length > 0) bumpRiverRevision();
   return changed;
 }

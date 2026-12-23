@@ -3286,3 +3286,40 @@ graph-modules E03 S4: the settings of recordings stand on the Recordings stone, 
 - **Refused:** the settings' nodes looked for with the module's, which is a read of every drive at each opening of the map
   for what few open; and the values kept as properties of the settings node, which would be graph events.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-71 — A person makes a topic and moves a page by its tag, each as one change with one way back
+
+Owner, 2026-12-23: the wiki's topics are tags a collection defines (D-58), and one topic is one stone (D-63). Story 8.3 of
+`epic-graph-topics` (keeper-hq's planning tree) gives the person the two acts on them. Both are kinds of `graph.edit`, kept
+in the domain's own queue like every edit, so both work offline.
+
+- **`add_topic` makes one collection and the one edge that holds it**, in the collection with `keeper:module` `wiki` or in a
+  topic of one level. Its tag is typed, or its parent's with the name below it, and always exactly one level below its
+  parent's. Refused: a third level, with the sentence that this is a plain tag; a tag a topic of the domain has already, by
+  that topic's name, one that still waits to be sent included; any other place.
+- **`move_topic` replaces one tag by one.** `from` goes; where the page has only a tag below it, that one goes; where it
+  has several below it, keeper asks for the one. `to` must be a topic's tag, or lie below one. So a page leaves the topic it
+  is moved from and no other, and the same edit the other way round brings back exactly the tag it had, also one no topic
+  defines (`study/languages/polish`).
+- **No file, folder or edge changes with it.** A page that lies in a topic's own folder stays on that stone, and the act says
+  so; one that is there by its folder alone has no tag to move, and the act is off with that reason. What a document says of
+  its own tags stays as it is and may still name the old one: the map goes by the graph, and the act says it once.
+- **The way back is one press on the line above the map**: the reverse `move_topic`, or `archive_node` of the new topic. An
+  edit that undoes one never sent leaves nothing to send. The queue then withdraws that one and keeps no new change
+  (`Planned::takes_back`); whatever else waited in the same change stays. The answer is `ok` without `kept`, as for an edit
+  the graph says already. So `archive_node` of a node that only waits here takes it back too, where it used to be refused; not
+  while something made inside it waits as well, which would be left in no collection.
+- **Both need profile version 3.** Rust refuses them below it, and the menu shows them off with the version the drive has.
+- **A menu asks what it needs to know when it is opened.** Whether a row is a page of a topic, and what profile its drive has,
+  is in no frame of the map. So the two acts come into an open menu a moment later (`kind: "later"`), last of all and into
+  room kept for them, for nothing already there to move under the pointer. An entry that is off says why under its name, and
+  keys reach it. A drive that cannot be read is named with that reason, and the others keep the act.
+- **What waits is not hidden from the next act.** `graph.view_node` says which of a node's tags an edit still waiting takes
+  away (`tags_removing`), so a page moved offline is in its new topic for the next menu, though the map draws only what the
+  server took. While a move is being sent, another of the same page is refused with that reason. The dialog offers a topic
+  made offline only once it was sent; Rust would take it.
+- **Ten topics of one level are advice**, said when an eleventh is made, and never a refusal.
+- **Refused:** a third operation for undo, or the server's `graph.reverse`, which works only online and is no window's to
+  call; dropping every tag a page has below the topic it leaves, which one edit could not bring back; and the topics' tags in
+  every answer of `graph.river`, for a menu few people open.
+- **Status / owner:** decided and built 2026-12-23; the owner decided the topics, story 8.3 the rest.

@@ -1605,6 +1605,18 @@ impl GraphFacade {
                 return refused(crate::ui::SENDING);
             }
         }
+        if planned.takes_back && kept.is_ok() {
+            let answer = EditAnswer {
+                ok: true,
+                sentence: crate::ui::TAKEN_BACK.to_owned(),
+                ..refused_edit(String::new())
+            };
+            return Ok(Edited::Kept {
+                answer,
+                last: true,
+                settled: false,
+            });
+        }
         let vm = crate::ui::kept(&kept, &planned);
         let mut answer = EditAnswer {
             ok: vm.kept,
@@ -1674,6 +1686,7 @@ impl GraphFacade {
     /// Keep `planned` in `target`'s queue in one step with the withdrawal
     /// of the edits it replaces: `graph.enqueue`'s answer, or why not (a
     /// replaced edit the send driver took meanwhile is reason `moved`).
+    /// One that takes them back only withdraws them.
     async fn keep(
         &self,
         target: &api::Target,
@@ -1697,7 +1710,16 @@ impl GraphFacade {
             .map(|joined| joined.request_id.as_str())
             .collect();
         let written = planned.written.as_slice();
-        match lifecycle.with_queue(|q| q.enqueue_written(&prepared, &replaces, written, now_ms())) {
+        match lifecycle.with_queue(|q| {
+            if planned.takes_back {
+                // A marked node among them was never sent: the next look at what was written finds no
+                // such node and forgets it.
+                q.withdraw(&replaces, now_ms())
+            } else {
+                q.enqueue_written(&prepared, &replaces, written, now_ms())
+            }
+        }) {
+            Ok(()) if planned.takes_back => Ok(json!({"ok": true})),
             Ok(()) => Ok(
                 json!({"ok": true, "request_id": prepared.request().request_id,
                                 "state": State::Queued.as_str()}),

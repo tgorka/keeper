@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "7b029a401ee73d5b7904fc3de45e189143cf3e75cffebb2d0d796bd5d8659cd5";
+export const CATALOGUE_DIGEST = "ec0b15e010bed54648bbb6df64e9961884ceac347d3ee9d1369964ac81540c6f";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -1825,6 +1825,18 @@ export type GraphEditVm = {
 } | {
   kind: "archive_tree";
   node_id: string;
+} | {
+  description?: string | null;
+  kind: "add_topic";
+  parent: string;
+  priority?: number | null;
+  tag?: string | null;
+  title: string;
+} | {
+  from: string;
+  kind: "move_topic";
+  node_id: string;
+  to: string;
 };
 
 export type GraphFindGroupVm = {
@@ -2487,6 +2499,7 @@ export type GraphViewNodeOutput = {
   read_only_reason?: string | null;
   revision: string;
   tags: Array<string>;
+  tags_removing?: Array<string>;
   view?: GraphStoneViewVm | null;
 };
 

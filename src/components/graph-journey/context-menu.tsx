@@ -12,6 +12,8 @@ export type RiverMenuEntry =
       icon?: ReactNode;
       shortcut?: string;
       disabled?: boolean;
+      /** Why it is off, said under it: it can still be reached, to be read. */
+      why?: string;
       /** A choice that is on or off, and which it is. */
       checked?: boolean;
       onSelect(): void;
@@ -19,7 +21,9 @@ export type RiverMenuEntry =
   | {
       kind: "separator";
       id: string;
-    };
+    }
+  /** What has to be asked first: its entries stand here once they are known. */
+  | { kind: "later"; id: string; load(): Promise<RiverMenuEntry[]> };
 
 export interface RiverMenuState {
   /** The toggle button, if any, handles its own second click. */

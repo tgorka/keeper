@@ -5,8 +5,22 @@
  * editable fields and when text is selected.
  */
 import { Check } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { RiverMenuState } from "./context-menu";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { logFailure } from "@/lib/failure";
+import type { RiverMenuEntry, RiverMenuState } from "./context-menu";
+
+const logLater = logFailure("journey.menu");
+/** What an entry that comes later is once it was asked, by its id. */
+type Came = Readonly<Record<string, RiverMenuEntry[]>>;
+const NONE: Came = {};
+/** The room kept for an entry that comes later: its line above it, and a reason under it. */
+const LATER = 96;
+const PAD = 8;
+/** Where a menu `height` high stands when it is asked for at `y`: all of it in the window. */
+const topFor = (y: number, height: number) => {
+  const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+  return Math.max(PAD, Math.min(y, vh - height - PAD));
+};
 
 export interface RiverContextMenuProps {
   menu: RiverMenuState | null;
@@ -18,6 +32,8 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const [came, setCame] = useState(NONE);
+  const id = useId();
 
   useLayoutEffect(() => {
     if (menu === null) {
@@ -25,14 +41,31 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
       return;
     }
     const el = ref.current;
-    const pad = 8;
     const width = el?.offsetWidth || 220;
-    const height = el?.offsetHeight || 200;
+    // What comes later has its room from the start, so that nothing moves under the pointer.
+    const later = menu.entries.some((entry) => entry.kind === "later") ? LATER : 0;
     const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
-    const vh = typeof window !== "undefined" ? window.innerHeight : 800;
-    const left = Math.max(pad, Math.min(menu.x, vw - width - pad));
-    const top = Math.max(pad, Math.min(menu.y, vh - height - pad));
-    setPos({ left, top });
+    const left = Math.max(PAD, Math.min(menu.x, vw - width - PAD));
+    setPos({ left, top: topFor(menu.y, (el?.offsetHeight || 200) + later) });
+  }, [menu]);
+  useLayoutEffect(() => {
+    if (came === NONE) return;
+    // Longer than its room: then only as far up as it has to go.
+    setPos((at) => at && { ...at, top: topFor(at.top, ref.current?.offsetHeight ?? 0) });
+  }, [came]);
+
+  useEffect(() => {
+    let open = true;
+    setCame(NONE);
+    for (const entry of menu?.entries ?? []) {
+      if (entry.kind !== "later") continue;
+      entry.load().then((entries) => {
+        if (open) setCame((before) => ({ ...before, [entry.id]: entries }));
+      }, logLater);
+    }
+    return () => {
+      open = false;
+    };
   }, [menu]);
 
   useEffect(() => {
@@ -108,39 +141,56 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
         event.stopPropagation();
       }}
     >
-      {menu.entries.map((entry) =>
-        entry.kind === "separator" ? (
-          <hr key={entry.id} className="journey-context-sep" />
-        ) : (
-          <button
-            key={entry.id}
-            type="button"
-            {...(entry.checked === undefined
-              ? { role: "menuitem" }
-              : { role: "menuitemcheckbox", "aria-checked": entry.checked })}
-            disabled={entry.disabled}
-            className="journey-context-item"
-            onClick={(event) => {
-              event.stopPropagation();
-              onClose();
-              entry.onSelect();
-            }}
-          >
-            {entry.icon !== undefined && (
-              <span className="journey-context-icon" aria-hidden>
-                {entry.icon}
+      {menu.entries
+        .flatMap((entry) => (entry.kind === "later" ? (came[entry.id] ?? []) : entry))
+        .map((entry) =>
+          entry.kind === "separator" ? (
+            <hr key={entry.id} className="journey-context-sep" />
+          ) : entry.kind === "later" ? null : (
+            <button
+              key={entry.id}
+              type="button"
+              {...(entry.checked === undefined
+                ? { role: "menuitem" }
+                : { role: "menuitemcheckbox", "aria-checked": entry.checked })}
+              disabled={entry.disabled}
+              {...(entry.why === undefined
+                ? {}
+                : {
+                    "aria-disabled": true,
+                    "aria-label": entry.label,
+                    "aria-describedby": `${id}-${entry.id}`,
+                  })}
+              className="journey-context-item"
+              onClick={(event) => {
+                event.stopPropagation();
+                if (entry.why !== undefined) return;
+                onClose();
+                entry.onSelect();
+              }}
+            >
+              {entry.icon !== undefined && (
+                <span className="journey-context-icon" aria-hidden>
+                  {entry.icon}
+                </span>
+              )}
+              <span className="journey-context-label">
+                {entry.label}
+                {entry.why !== undefined && (
+                  <span id={`${id}-${entry.id}`} className="journey-context-why">
+                    {entry.why}
+                  </span>
+                )}
               </span>
-            )}
-            <span className="journey-context-label">{entry.label}</span>
-            {entry.shortcut !== undefined && (
-              <span className="journey-context-shortcut">{entry.shortcut}</span>
-            )}
-            {entry.checked === true && (
-              <Check className="journey-context-check size-3.5" aria-hidden />
-            )}
-          </button>
-        ),
-      )}
+              {entry.shortcut !== undefined && (
+                <span className="journey-context-shortcut">{entry.shortcut}</span>
+              )}
+              {entry.checked === true && (
+                <Check className="journey-context-check size-3.5" aria-hidden />
+              )}
+            </button>
+          ),
+        )}
     </div>
   );
 }
