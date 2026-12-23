@@ -584,3 +584,22 @@ async fn an_edit_that_joins_keeps_the_mark() {
     assert_eq!(hq.marked(), [made]);
     assert_eq!(content_of("abc").len(), "sha256:".len() + 64);
 }
+
+/// A marked note taken back before it was sent (D-71) leaves nothing: no node,
+/// no mark, and nothing looked at any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_note_taken_back_unsent_is_forgotten() {
+    let hq = Hq::new();
+    let w = linked(&hq, LinkState::Offline);
+    let made = w.edit(begun(ITEM)).await.created_node.expect("a node");
+    let gone = w
+        .edit(json!({"kind": "archive_node", "node_id": made}))
+        .await;
+    assert!(gone.ok, "{gone:?}");
+    go(&w, LinkState::Connected);
+    send(&w).await;
+    assert_eq!((hq.nodes(), hq.marked().len(), sent_marked(&w)), (0, 0, 0));
+    let queue = marks(&w).queue().expect("a queue").expect("a file");
+    let kept = queue.with_queue(|q| q.written()).expect("read");
+    assert!(kept.is_empty(), "{kept:?}");
+}
