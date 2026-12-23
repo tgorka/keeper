@@ -61,7 +61,7 @@ async fn attached(report: AttachReport) -> (tempfile::TempDir, Headless, String,
 }
 
 /// The window attached to `headless` over a real pair.
-async fn attach(headless: &Headless, report: AttachReport) -> ShellChannel {
+pub(crate) async fn attach(headless: &Headless, report: AttachReport) -> ShellChannel {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let digest = crate::info(String::new(), Vec::new(), Vec::new()).snapshot_digest;
     let (keeperd, channel) = tokio::join!(
@@ -72,7 +72,7 @@ async fn attach(headless: &Headless, report: AttachReport) -> ShellChannel {
     channel.expect("the window attached")
 }
 
-fn report() -> AttachReport {
+pub(crate) fn report() -> AttachReport {
     AttachReport {
         modules: vec!["notes".to_owned()],
         ..AttachReport::default()
@@ -80,7 +80,11 @@ fn report() -> AttachReport {
 }
 
 /// `window.call command args` over the pair: the output, or the refusal.
-async fn call(channel: &ShellChannel, command: &str, args: Value) -> Result<Value, Value> {
+pub(crate) async fn call(
+    channel: &ShellChannel,
+    command: &str,
+    args: Value,
+) -> Result<Value, Value> {
     let answer = channel
         .call("window.call", json!({"command": command, "args": args}))
         .await

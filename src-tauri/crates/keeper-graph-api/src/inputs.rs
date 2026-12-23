@@ -286,20 +286,22 @@ pub struct Find {
     #[serde(default)]
     pub text: Option<String>,
     /// Search under this collection only (its members, theirs and so on);
-    /// without `text`, its own members.
+    /// without `text`, its own members. A topic's members (`keeper:tag`) are
+    /// what it contains and what carries its tag or one below it.
     #[serde(default)]
     pub collection: Option<String>,
-    /// When `collection` is set, restrict matches to its direct members
-    /// (`true`, depth 1) or search its full `contains` subtree (`false`, up
-    /// to 64 levels). Omitted keeps the default: direct members when `text`
-    /// is absent, subtree when `text` is present.
+    /// When `collection` is set, restrict matches to its own members
+    /// (`true`) or search all that lies under it (`false`): its members,
+    /// theirs and so on. Omitted keeps the default: its own members when
+    /// `text` is absent, all under it when `text` is present.
     #[serde(default)]
     pub direct: Option<bool>,
     /// Only nodes of this kind.
     #[serde(default)]
     pub kind: Option<String>,
-    /// Only nodes holding every one of these tags. One `--tag` per tag on
-    /// the command line (`x-cli-flag`).
+    /// Only nodes that carry every one of these tags, or a tag below it:
+    /// `product` finds `product/benchmarks`, never `products`. One `--tag`
+    /// per tag on the command line (`x-cli-flag`).
     #[serde(default)]
     #[schemars(extend("x-cli-flag" = "tag"))]
     pub tags: Vec<String>,
@@ -322,9 +324,11 @@ pub struct Find {
     #[serde(default)]
     #[schemars(extend("x-cli-flag" = "property"))]
     pub properties: Vec<String>,
-    /// `title` (the default), `order` (the drive's own order), `date` (newest
-    /// first) or a property key (ascending), always after priority: lower
-    /// first, and what has none last.
+    /// `title`, `order` (the drive's own order), `date` (newest first) or a
+    /// property key (ascending), always after priority: lower first, and what
+    /// has none last. When absent, `title` in a search; a collection's own
+    /// members stand as `graph.river` lists them: by the sort saved on it,
+    /// else `title`, but `order` while none of them has a priority.
     #[serde(default)]
     pub sort: Option<String>,
     /// 1 to `graphFindPage`.
@@ -373,7 +377,8 @@ pub struct Search {
     /// Only nodes of this kind.
     #[serde(default)]
     pub kind: Option<String>,
-    /// Only nodes holding every one of these tags. One `--tag` per tag.
+    /// Only nodes that carry every one of these tags, or a tag below it. One
+    /// `--tag` per tag.
     #[serde(default)]
     #[schemars(extend("x-cli-flag" = "tag"))]
     pub tags: Vec<String>,

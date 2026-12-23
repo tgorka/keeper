@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use keeper_accounts_api::DomainKind;
 use keeper_files::local::Probes;
 use keeper_files::quiet::Refusals;
 use keeper_files::readers::Arrivals;
@@ -22,7 +23,7 @@ use keeper_files::{Files, Layout};
 use keeper_graph_api::GraphSearchMode;
 use keeper_graph_api::{SearchIndex, SearchQuestion, SearchRanking};
 use keeper_ports::server::ServerUrl;
-use keeper_ports::Source;
+use keeper_ports::{Replica, Source};
 use keeper_search::fetch::{Drive, Fetcher, Fetching};
 use keeper_search::{Clock, Domain, Embedder, Entry, Indexes, Lease, News, Read, Texts};
 use serde_json::{Map, Value};
@@ -87,6 +88,7 @@ fn domains(
     state: &Path,
     server: &str,
     sources: &[Source],
+    general: Option<&Arc<dyn Replica>>,
     embedder: Option<Arc<dyn Embedder>>,
     bringing: Option<&Bringing>,
 ) -> Vec<Domain> {
@@ -95,6 +97,7 @@ fn domains(
         .map(|source| Domain {
             server: server.to_owned(),
             source: source.clone(),
+            default: general.cloned(),
             file: file(state, &source.database),
             texts: Arc::new(HeldTexts::new(state, server, source, bringing)),
             embedder: embedder.clone(),
@@ -108,6 +111,9 @@ pub(crate) struct Kept {
     state: PathBuf,
     server: String,
     sources: Vec<Source>,
+    /// The organisation's domain (`--home`), for what a drive with no list of
+    /// its own leaves out of the search.
+    home: Option<Source>,
     /// What the notes that are not here are fetched with; without one none is.
     token: Option<String>,
     held: Mutex<Held>,
@@ -155,8 +161,15 @@ impl Held {
 
 impl Kept {
     /// None yet, of `sources`.
-    pub(crate) fn of(state: &Path, server: &str, sources: &[Source], token: Option<&str>) -> Self {
+    pub(crate) fn of(
+        state: &Path,
+        server: &str,
+        sources: &[Source],
+        home: Option<Source>,
+        token: Option<&str>,
+    ) -> Self {
         Self {
+            home,
             state: state.to_owned(),
             server: server.to_owned(),
             sources: sources.to_vec(),
@@ -183,10 +196,16 @@ impl Kept {
             refusals: Arc::clone(&self.refusals),
             token: token.clone(),
         });
+        // Nobody else's list than the organisation's counts here.
+        let home = self.home.as_ref().filter(|home| {
+            crate::home::kind_of(&self.state, &self.server, &home.database)
+                == Some(DomainKind::General)
+        });
         let domains = domains(
             &self.state,
             &self.server,
             &self.sources,
+            home.map(|home| &home.replica),
             embedder(),
             bringing.as_ref(),
         );
@@ -296,7 +315,8 @@ pub(crate) fn existing(
     let shared = embedder
         .clone()
         .map(|embedder| embedder as Arc<dyn Embedder>);
-    let domains = domains(state, server, std::slice::from_ref(source), shared, None);
+    let one = std::slice::from_ref(source);
+    let domains = domains(state, server, one, None, shared, None);
     let indexes = Indexes::open_existing(domains);
     // A question waits some tenths of a second for the model, and a process
     // that asks once has all of it to read first.
@@ -549,7 +569,7 @@ mod tests {
             actor: "a1".to_owned(),
             client: "c1".to_owned(),
         };
-        let kept = Kept::of(dir.path(), "http://127.0.0.1:9/", &[source], None);
+        let kept = Kept::of(dir.path(), "http://127.0.0.1:9/", &[source], None, None);
         let index = file(dir.path(), "mine");
         kept.open();
         assert!(index.exists());

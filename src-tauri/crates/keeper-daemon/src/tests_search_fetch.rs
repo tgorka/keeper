@@ -28,7 +28,7 @@ const IN_LOOSE: &str = "\"wraca na konto\"";
 
 /// Real replicas whose link is told, and the ones opened so far.
 #[derive(Default)]
-struct Linked(Mutex<Vec<Arc<Scripted>>>);
+pub(crate) struct Linked(Mutex<Vec<Arc<Scripted>>>);
 
 impl Opener for Linked {
     fn open(&self, spec: ReplicaSpec) -> Result<Arc<dyn Replica>, ReplicaError> {
@@ -43,7 +43,7 @@ impl Opener for Linked {
 }
 
 impl Linked {
-    fn last(&self) -> Arc<Scripted> {
+    pub(crate) fn last(&self) -> Arc<Scripted> {
         let opened = self.0.lock().unwrap();
         Arc::clone(opened.last().expect("a replica"))
     }

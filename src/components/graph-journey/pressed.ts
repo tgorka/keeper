@@ -1,8 +1,8 @@
 /**
  * What only a press opens is loaded by that press (RJ/AD-13; `check:journey-chunks`): a feature's
  * stone, the inspector, the dialog that creates, renames and deletes, the note about a relationship,
- * a menu, and the stone a search is answered on. Nobody who only walks the river waits for them, and nothing loads them ahead of the
- * press.
+ * a menu, the stone a search is answered on, and what groups a topic's list. Nobody who only walks the
+ * river waits for them, and nothing loads them ahead of the press.
  *
  * Not `React.lazy`: what opens such a part has the rest of the view to answer to. The view renders
  * again when the part has come, so its effects can place the focus in it and the map can see how much
@@ -55,6 +55,9 @@ export const WATER_INSPECTOR = pressedPart("the inspector", () =>
 export const ACTION_DIALOG = pressedPart("the dialog", () =>
   import("./journey-action-dialog").then((module) => module.JourneyActionDialog),
 );
+export const LEAVE_OUT = pressedPart("this dialog", () =>
+  import("./leave-out-dialog").then((module) => module.LeaveOutDialog),
+);
 export const RELATION_NOTE = pressedPart("the note on this relationship", () =>
   import("./places/relation").then((module) => module.RelationNote),
 );
@@ -69,6 +72,11 @@ export const RIVER_MENU = pressedPart("the menu", () =>
 
 /** The stone a search is answered on, and what can be done there: the first question loads it. */
 export const SEARCH_ANSWER = pressedPart("the answer", () => import("./search-stone"));
+
+/** A topic's list by module: the first topic somebody goes to loads it. */
+export const TOPIC_LIST = pressedPart("this topic's groups", () =>
+  import("./topic-list").then((module) => module.TopicList),
+);
 
 const logPart = logFailure("journey.pressedPart");
 

@@ -21,6 +21,8 @@ Press the bar, or Alt K (⌘ K on a Mac, Ctrl K elsewhere), and type. The answer
 
 - Capitals and accents never matter: `lodz` finds `Łódź`. The last word may be half written.
 - `"two words"` finds them side by side. `-word` leaves out what has that word.
+- A drive that takes long holds up no other: the stone shows what the others found, says `Still searching
+  tgdrive.`, and lays the rest in when it comes.
 - Each result shows the passage that matched, with the matched words marked, and says why it is there:
   `name`, `words` or `meaning`.
 - **Nothing narrows the search but the chips under the bar**: which drives, only under the stone you
@@ -61,8 +63,9 @@ On this device, and nowhere else:
   tables, settings, logs and source code (CSV, JSON, TOML, YAML and so on). A file over 2 MiB is found
   by its name.
 
-What lies under a folder called `node_modules`, `.git`, `.svn`, `target` or `__pycache__` is left out
-whole. Text inside PDF and Office files, pictures and sound is not searched yet: such a file is found
+What lies in `temp` (or `99-temp`) at the top of a drive is never searched, not even by its name, and
+what lies under a folder called `node_modules`, `.git`, `.svn`, `target` or `__pycache__` is left out
+whole too. For everything else you say yourself [what is left out](#what-is-left-out). Text inside PDF and Office files, pictures and sound is not searched yet: such a file is found
 by its name.
 
 **Notes that are only on the server** are searched too. keeper fetches the Markdown, Org,
@@ -107,6 +110,56 @@ words until it is read again.
 
 **Meaning** needs keeper's embedding model on this device, and the background service `keeperd`,
 which reads with it. Without either the search goes by words and says so in one sentence.
+
+### What is left out
+
+Each drive has a list of what its search leaves out. A line names a folder, with all that is in it, or a
+tag, with all below it (`tag:life/health` stands for `life/health/sleep` too), and what is left of it:
+
+| It is found | What the search makes of it |
+| --- | --- |
+| by its words, not its meaning | its words; nothing of it is given to the model |
+| by its name only | nothing but its name: no word of its text, its description, its properties or its tags |
+
+- **On the map:** `Leave out of the search…` in a stone's menu.
+- **In Settings:** Notes › What the search leaves out. It lists the lines of every drive, each with how
+  many files it stands for, and takes tags as well. There you also say how large a file may be to have
+  its meaning read (16 MB unless you say otherwise; a text over 2 MiB is found by its name in any case).
+- **`temp` is never searched**, on no device and whatever a list says.
+- A tag is one the file has on the map. In your notes it is one the note has itself, too.
+- The list is the drive's, so it holds on every device and for everybody in the drive. Its owner changes
+  it. A drive with no list of its own goes by the organisation's.
+- **No file is deleted or moved by it**, and it says nothing of who may read a file.
+
+What was made of a folder goes within seconds of your keeper server having taken the change: its words,
+its passages and its meanings. Traces of its words in the index's file are written over within the hour.
+When you include it again it comes back: where its words were kept, only its meaning is read anew, and
+otherwise its files are read again, those that are on this device or that keeper fetches for the search.
+
+The search of your [notes](notes.md#finding-text) goes by the same list. What reads the drive itself and
+no index goes by none: the search of everything (`⌘⇧F`), which reads the files, a filter in a stone's own
+list, and the map's search for the moment in which its index opens, or where there is none, by names,
+descriptions and properties. Nor do the searches of recordings, of chats and of sessions.
+
+The list is `drive/search.toml` in the drive's shared configuration, which the organisation's own drive
+holds for everybody else's:
+
+```toml
+version = 1
+
+[words]                           # not found by their words; a file's name still is
+exclude = ["files/scans"]
+
+[meaning]                         # found by their words, and by no meaning
+exclude = ["files/code", "tag:life/health"]
+max_mb = 16                       # a larger file has none
+```
+
+What `words` leaves out, `meaning` leaves out too. `temp` may stand in either and changes nothing. A key
+or a line keeper does not know has the whole document refused; what was left out before then still is,
+Settings says why, and keeper changes nothing of such a list. On a device that never could read one, and
+until the list has come to it, no meaning is read of anything. `keeper-cli serve` goes by the
+organisation's list where it is given that drive with `--home`.
 
 ### Which model reads the meanings
 

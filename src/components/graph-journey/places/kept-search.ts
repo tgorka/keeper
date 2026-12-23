@@ -234,11 +234,10 @@ export function readOnStone(
   answer: SearchAnswer,
   hidden: readonly string[],
 ): KeptAnswer | null {
-  const { question, status, count, partial, problem } = answer;
+  const { question, status, count, partial, problem, slow } = answer;
   if (answer.gone !== null) return { ...UNREAD, status: "gone" };
-  if (status !== "ready" || partial !== null || problem !== null || unfinished(question, answer)) {
-    return null;
-  }
+  if (status !== "ready" || partial !== null || problem !== null || slow.length > 0) return null;
+  if (unfinished(question, answer)) return null;
   return {
     status,
     count,

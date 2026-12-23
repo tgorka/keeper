@@ -1,0 +1,45 @@
+/* How the search has a folder: one choice a line, in the frame of the map's other dialogs. */
+.journey-leave-out {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+
+.journey-leave-out label {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.journey-leave-out label:has(input:enabled):hover {
+  background: var(--river-row-selected);
+}
+
+.journey-leave-out label:has(input:checked) {
+  border-color: var(--river-lantern);
+  background: color-mix(in srgb, var(--river-lantern) 16%, transparent);
+}
+
+.journey-leave-out label:has(input:focus-visible) {
+  outline: 2px solid var(--river-lantern);
+  outline-offset: 2px;
+}
+
+.journey-leave-out label:has(input:disabled) {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* The map's dialogs are dark in either theme. */
+.journey-leave-out input {
+  color-scheme: dark;
+  accent-color: var(--river-lantern);
+}

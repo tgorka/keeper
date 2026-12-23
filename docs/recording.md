@@ -46,11 +46,12 @@ no Recording view and no recording hotkey there.
 
 ## On Linux: audio only
 
-From the river map's **Recordings** place: choose the drive that keeps it (every
-drive whose `recordings` folder can be written now), the microphone when there are
-several, whether the computer's sound is recorded too, a title if you like, then
-*Start*. The session folder is what a Mac writes: same template, same manifest,
-same numbering, so a recording made here opens there.
+From the river map's **Recordings** place: choose the drive that keeps it (those of
+the stone; one that can take none is listed with the reason, and the one recorded
+into last is chosen when it stands there), the microphone when there are several,
+whether the computer's sound is recorded too, a title if you like, then *Start*.
+The session folder is what a Mac writes: same template, same manifest, same
+numbering, so a recording made here opens there.
 
 - **Pause** closes the segment that is being recorded: it is on disk before the
   button answers. **Go on** opens the next one in the same session. A pause has no

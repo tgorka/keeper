@@ -14,6 +14,8 @@ import type {
   GraphRiverNodeVm,
 } from "@/lib/core/gen/operations";
 import {
+  ALPHA_DOMAIN,
+  BETA_DOMAIN,
   bumpRiverRevision,
   findNodes,
   growRiver,
@@ -28,6 +30,8 @@ import {
   shapeRiver,
   TEAM_DOMAIN,
   TEAM_IDS,
+  TOPIC_DRIVES,
+  topicRiver,
 } from "../../../dev/river-fixture";
 import {
   ALL_DRIVES,
@@ -38,6 +42,7 @@ import {
   type AtlasQuestion,
   driveKey,
   isDriveFolder,
+  sameFolder,
   weave,
   withoutDriveFolder,
 } from "./atlas";
@@ -241,11 +246,11 @@ describe("a folder of one name in several drives", () => {
     expect(titles(frame.path)).toEqual([ALL_DRIVES, "Agents"]);
     expect(frame.parent).toBe(frame.path[0].id);
     const drawn = frame.stones.filter((stone) => stone.role === "child");
-    expect(titles(drawn.map((stone) => stone.node))).toEqual(["Nixi", "Templates", "Workflows"]);
-    expect(domains(atlas, drawn[2].node.id)).toEqual(["tgdrive", "neuradrive"]);
+    expect(titles(drawn.map((stone) => stone.node))).toEqual(["Workflows", "Nixi", "Templates"]);
+    expect(domains(atlas, drawn[0].node.id)).toEqual(["tgdrive", "neuradrive"]);
     expect(domains(atlas, drawn[1].node.id)).toEqual(["tgdrive"]);
     const contains = frame.edges.map((edge) => [edge.from_stone, edge.to_stone]);
-    expect(contains).toContainEqual([frame.focus, drawn[2].node.id]);
+    expect(contains).toContainEqual([frame.focus, drawn[0].node.id]);
     expect(contains).toContainEqual([frame.parent, frame.focus]);
   });
 
@@ -340,6 +345,160 @@ describe("the order of what a stone holds (D-54)", () => {
     expect(titles(usual)).toEqual(["early", "mid", "any"]);
   });
 
+  /**
+   * A stone of two drives with 130 files each and two folders, whose titles run against the drives'
+   * own orders; `a` and `b` are the priorities of each drive's last file, past every first page.
+   */
+  function pile(a?: number, b?: number, view?: { mode?: "names"; rows?: number; sort?: string }) {
+    growRiver.folder("a-pile", "Pile", RIVER_IDS.root, view === undefined ? {} : { view });
+    growRiver.folder("b-pile", "Pile", TEAM_IDS.folder);
+    for (const [drive, priority] of [
+      ["a", a],
+      ["b", b],
+    ] as const) {
+      growRiver.folder(`${drive}-z`, "zulu", `${drive}-pile`);
+      growRiver.folder(`${drive}-y`, `${drive} yankee`, `${drive}-pile`);
+      for (let i = 0; i < 130; i += 1)
+        growRiver.file(`${drive}-pile`, `${drive}-${i}`, `${drive} ${129 - i + 100}`, undefined, {
+          priority: i === 129 ? priority : undefined,
+        });
+    }
+  }
+  const run = (drive: string, from: number, to: number) =>
+    Array.from(
+      { length: Math.abs(to - from) + 1 },
+      (_, i) => `${drive} ${from + Math.sign(to - from) * i}`,
+    );
+  /** All of the stone in pages, its first rows, and its folders on the bank, each read by itself. */
+  async function piled() {
+    const reads = async (what: (atlas: Atlas, focus: string) => Promise<string[]>) => {
+      const { atlas } = open([RIVER_DOMAIN, TEAM_DOMAIN]);
+      const { focus } = await atlas.river(ASK);
+      const pile = (await atlas.search({ collection: focus, direct: true })).hits.find(
+        ({ node }) => node.title === "Pile",
+      );
+      return what(atlas, pile?.node.id ?? "");
+    };
+    return {
+      list: await reads(
+        async (atlas, id) =>
+          (await everyHit(atlas, { collection: id, direct: true, limit: 100 })).titles,
+      ),
+      rows: await reads(async (atlas, id) => {
+        const { stones } = await atlas.river({ ...ASK, focus: id });
+        return titles(stones[0].rows.map(({ node }) => node));
+      }),
+      bank: await reads(async (atlas, id) => titles(await children(atlas, { focus: id }))),
+    };
+  }
+
+  it("is each drive's own while none of its members there has a priority", async () => {
+    pile();
+    const folders = ["zulu", "a yankee", "b yankee"];
+    expect(await piled()).toEqual({
+      list: [...folders, ...run("a", 229, 100), ...run("b", 229, 100)],
+      rows: folders.slice(0, 2),
+      bank: folders,
+    });
+  });
+
+  it("keeps the own order of a drive without one beside a drive that has one", async () => {
+    // The second drive's last file is numbered: it goes by that, and then by title.
+    pile(undefined, 40);
+    const folders = ["b yankee", "zulu", "a yankee"];
+    expect(await piled()).toEqual({
+      list: ["b 100", ...folders, ...run("a", 229, 100), ...run("b", 101, 229)],
+      rows: ["b 100", "b yankee"],
+      bank: folders,
+    });
+  });
+
+  it("is by title over both drives once each has a priority, low as it may be", async () => {
+    pile(99, 40);
+    const all = [...run("a", 101, 229), "a yankee", ...run("b", 101, 229), "b yankee", "zulu"];
+    expect(await piled()).toEqual({
+      list: ["b 100", "a 100", ...all],
+      rows: ["b 100", "a 101"],
+      bank: ["a yankee", "b yankee", "zulu"],
+    });
+  });
+
+  it("stays a sort that was saved, and not one that a saved view does not name", async () => {
+    pile(undefined, undefined, { rows: 2, sort: "title" });
+    expect(await piled()).toEqual({
+      list: [...run("a", 100, 229), "a yankee", ...run("b", 100, 229), "b yankee", "zulu"],
+      rows: ["a 100", "a 101"],
+      bank: ["a yankee", "b yankee", "zulu"],
+    });
+    resetRiverFixture();
+    pile(5, 40, { sort: "order" });
+    const ordered = await piled();
+    expect(ordered.list.slice(0, 5)).toEqual(["a 100", "b 100", "zulu", "a yankee", "b yankee"]);
+    expect(ordered.list.slice(5, 7)).toEqual(["a 229", "a 228"]);
+    expect(ordered.rows).toEqual(["a 100", "b 100"]);
+    expect(ordered.bank).toEqual(["zulu", "a yankee", "b yankee"]);
+    resetRiverFixture();
+    pile(undefined, undefined, { rows: 2 });
+    const unnamed = await piled();
+    expect(unnamed.list.slice(0, 4)).toEqual(["zulu", "a yankee", "b yankee", "a 229"]);
+    expect(unnamed.rows).toEqual(["zulu", "a yankee"]);
+  });
+
+  it("shows a stone's first rows by the sort saved on it, whichever drive has them", async () => {
+    growRiver.folder("a-few", "Few", RIVER_IDS.root, { view: { rows: 3, sort: "title" } });
+    growRiver.folder("b-few", "Few", TEAM_IDS.folder);
+    for (const title of ["m two", "m one"]) growRiver.file("a-few", `a-${title}`, title);
+    for (const title of ["z", "y", "x", "b", "a"]) growRiver.file("b-few", `b-${title}`, title);
+    const { atlas } = open([RIVER_DOMAIN, TEAM_DOMAIN]);
+    const { focus, stones } = await atlas.river({
+      ...ASK,
+      focus: atlas.idOf(RIVER_DOMAIN, "a-few"),
+    });
+    const { titles: list } = await everyHit(atlas, { collection: focus, direct: true });
+    expect(list).toEqual(["a", "b", "m one", "m two", "x", "y", "z"]);
+    expect(titles(stones[0].rows.map(({ node }) => node))).toEqual(list.slice(0, 3));
+  });
+
+  it("is that of the drives on the map alone", async () => {
+    growRiver.folder("a-set", "Set", RIVER_IDS.root);
+    growRiver.folder("b-set", "Set", TEAM_IDS.folder);
+    for (const title of ["one", "two", "three"]) growRiver.folder(`a-${title}`, title, "a-set");
+    for (const title of ["three", "two", "one"]) growRiver.folder(`b-${title}`, title, "b-set");
+    const { atlas } = open([RIVER_DOMAIN, TEAM_DOMAIN]);
+    const focus = (await atlas.river({ ...ASK, focus: atlas.idOf(RIVER_DOMAIN, "a-set") })).focus;
+    const both = await children(atlas, { focus });
+    expect(titles(both)).toEqual(["one", "two", "three"]);
+    const hidden = [driveKey(RIVER_DOMAIN)];
+    const left = await children(atlas, { focus, hidden });
+    expect(titles(left)).toEqual(["three", "two", "one"]);
+    // The stones are the same ones.
+    expect(left.map(({ id }) => id).sort()).toEqual(both.map(({ id }) => id).sort());
+    const { hits } = await atlas.search({ collection: focus, direct: true, hidden });
+    expect(titles(hits.map(({ node }) => node))).toEqual(["three", "two", "one"]);
+  });
+
+  it("is the first page's on every page, though a drive with a saved sort comes back", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    pile(undefined, undefined, { sort: "title" });
+    const broken: string[] = [];
+    const { atlas } = open([RIVER_DOMAIN, TEAM_DOMAIN], broken);
+    const { focus } = await atlas.river({ ...ASK, focus: atlas.idOf(RIVER_DOMAIN, "a-pile") });
+    atlas.forget(RIVER_DOMAIN);
+    broken.push("tgdrive");
+    const ask = { collection: focus, direct: true, limit: 100 };
+    const first = await atlas.search(ask);
+    expect(first.failed).toEqual(["tgdrive"]);
+    broken.length = 0;
+    const given = first.hits.map((hit) => hit.node.id);
+    for (let after = first.next; after !== null; ) {
+      const page: AtlasAnswer = await atlas.search({ ...ask, after });
+      given.push(...page.hits.map((hit) => hit.node.id));
+      after = page.next;
+    }
+    const theirs = given.filter((id) => /^b-\d+$/.test(id));
+    expect([theirs.length, new Set(theirs).size]).toEqual([130, 130]);
+  });
+
   it("follows a date over folders and files of every drive, and a property in each drive", async () => {
     growRiver.folder("a-log", "Log", RIVER_IDS.root);
     growRiver.folder("b-log", "Log", TEAM_IDS.folder);
@@ -423,6 +582,33 @@ describe("the order of what a stone holds (D-54)", () => {
   });
 });
 
+describe("folders two drives share", () => {
+  it.each([
+    ["renamed", () => growRiver.rename(TEAM_IDS.agents, "Crew"), "Crew", "neuradrive"],
+    ["deleted", () => growRiver.remove(TEAM_IDS.agents), "Agents", "tgdrive"],
+  ])("holds one drive's folders alone once the other's is %s", async (_, move, name, drive) => {
+    const { atlas } = open();
+    const children = async (focus: string | null) =>
+      (await atlas.river({ ...ASK, focus, pageSize: 40, minPriority: "low" })).stones
+        .filter(({ role }) => role === "child")
+        .map(({ node }) => node);
+    const called = (nodes: GraphRiverNodeVm[], title: string) =>
+      nodes.find((node) => node.title === title)?.id as string;
+    const both = called(await children(null), "Agents");
+    expect(domains(atlas, called(await children(both), "Workflows"))).toHaveLength(2);
+
+    move();
+    bumpRiverRevision();
+    atlas.forget(TEAM_DOMAIN);
+    const alone = called(await children(called(await children(null), name)), "Workflows");
+    expect(domains(atlas, alone)).toEqual([drive]);
+    // Opened, it is that drive's too, and not the folder they shared.
+    const frame = await atlas.river({ ...ASK, focus: alone });
+    expect(domains(atlas, frame.focus)).toEqual([drive]);
+    expect(titles(frame.path)).toEqual([ALL_DRIVES, name, "Workflows"]);
+  });
+});
+
 describe("a module of several drives (D-54)", () => {
   beforeEach(() => shapeRiver());
 
@@ -451,12 +637,13 @@ describe("a module of several drives (D-54)", () => {
       expect(titles(frame.path)).toEqual([ALL_DRIVES, "wiki"]);
       expect(domains(atlas, frame.focus)).toEqual(["tgdrive", "neuradrive"]);
       const page = await atlas.search({ collection: frame.focus, direct: true, limit: 100 });
+      // Only the second drive has a number there, so the first keeps its own order.
       expect(titles(page.hits.map((hit) => hit.node))).toEqual([
         "Start here",
-        "Harbor notes",
         "journal",
-        "product",
         "study",
+        "product",
+        "Harbor notes",
       ]);
       expect(page.count).toBe(5);
     }
@@ -583,7 +770,12 @@ describe("a module of several drives (D-54)", () => {
       ...ASK,
       focus: atlas.idOf(RIVER_DOMAIN, MODULE_IDS.wiki),
     });
-    const listed = await everyHit(atlas, { collection: focus, direct: true, limit: 60 });
+    const listed = await everyHit(atlas, {
+      collection: focus,
+      direct: true,
+      limit: 60,
+      sort: "title",
+    });
     expect([listed.ids.length, new Set(listed.ids).size, listed.count]).toEqual([266, 266, 266]);
     // The first drive's title is the stone's, and its place in the list.
     expect(listed.titles[265]).toBe("zebra");
@@ -602,6 +794,242 @@ describe("a module of several drives (D-54)", () => {
       ({ title, kind: "Collection", module }) as GraphRiverNodeVm;
     expect(isDriveFolder(node("wiki"), node("wiki"))).toBe(true);
     expect(isDriveFolder(node("wiki"), node("wiki", "wiki"))).toBe(false);
+  });
+});
+
+describe("a topic of several drives (D-63)", () => {
+  beforeEach(() => topicRiver());
+  /** The frame of a stone, or of a node by its own id: an `a-` one is `alpha`'s. */
+  const at = (atlas: Atlas, id: string) => {
+    if (!id.includes("+")) atlas.idOf(id.startsWith("b") ? BETA_DOMAIN : ALPHA_DOMAIN, id);
+    return atlas.river({ ...ASK, focus: id });
+  };
+  const list = (atlas: Atlas, collection: string, ask: Partial<AtlasQuestion> = {}) =>
+    atlas.search({ collection, direct: true, limit: 100, ...ask });
+  const drawn = (frame: Awaited<ReturnType<Atlas["river"]>>) =>
+    frame.stones.filter((stone) => stone.role === "child");
+
+  it("is one stone whatever its titles, and so is its subtopic, with each row's drive", async () => {
+    const { atlas } = open(TOPIC_DRIVES);
+    const frame = await at(atlas, "b-events");
+    expect(titles(frame.path)).toEqual([ALL_DRIVES, "wiki", "Events"]);
+    expect(domains(atlas, frame.focus)).toEqual(["alpha", "beta"]);
+    const topic = frame.path[2];
+    expect([topic.tag, topic.priority_number]).toEqual(["events", 10]);
+    const [subtopic] = drawn(frame);
+    expect([subtopic.node.title, subtopic.node.tag]).toEqual(["Hackathons", "events/hackathons"]);
+    expect(domains(atlas, subtopic.node.id)).toEqual(["alpha", "beta"]);
+    expect(subtopic.entries).toBe(8);
+    // The rows of the opened subtopic carry two marks.
+    const page = await list(atlas, subtopic.node.id);
+    expect(page.count).toBe(8);
+    const marks = new Set(page.hits.flatMap(({ node }) => domains(atlas, node.id)));
+    expect([...marks].sort()).toEqual(["alpha", "beta"]);
+    expect(page.hits.every(({ node }) => domains(atlas, node.id).length === 1)).toBe(true);
+  });
+
+  it("asks each drive for its own part alone", async () => {
+    const { atlas, asked } = open(TOPIC_DRIVES);
+    const { focus } = await at(atlas, "a-events");
+    await list(atlas, focus);
+    for (const { operation, input } of asked) {
+      expect(["graph.river", "graph.find"]).toContain(operation);
+      const named = operation === "graph.river" ? input.focus : input.collection;
+      const drive = input.target.domain === "alpha" ? "a-" : "b-";
+      expect(named == null || named.startsWith(drive)).toBe(true);
+    }
+    const rivers = asked.filter(({ input }) => input.focus?.endsWith("-events"));
+    expect(new Set(rivers.map(({ input }) => input.target.domain))).toEqual(
+      new Set(["alpha", "beta"]),
+    );
+  });
+
+  it("stands on the drive that answers, and names the one that does not", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const broken: string[] = [];
+    const { atlas } = open(TOPIC_DRIVES, broken, "graph_failed");
+    const { focus } = await at(atlas, "a-hackathons");
+    broken.push("beta");
+    atlas.forget(BETA_DOMAIN);
+    const frame = await at(atlas, focus);
+    expect([frame.focus.split("+")[0], frame.failed]).toEqual(["a-hackathons", ["beta"]]);
+    const page = await list(atlas, focus);
+    expect(page.failed).toEqual(["beta"]);
+    expect(titles(page.hits.map((hit) => hit.node))).toEqual([
+      "Book the hall",
+      "Floor plan",
+      "How to run a hackathon",
+      "Names for the teams",
+      "Opening talk",
+    ]);
+  });
+
+  it("is the same topic by its tag before any name, and never another of its name", async () => {
+    growRiver.folder("a-talks", "Meetups", "a-wiki", { topic: "talks" });
+    growRiver.folder("b-talks", "Evenings", "b-wiki", { topic: "talks" });
+    // Two topics of one name are two; one that is none joins the first that has its name.
+    growRiver.folder("a-study", "Study", "a-wiki", { topic: "study" });
+    growRiver.folder("b-study", "Study", "b-wiki", { topic: "courses" });
+    growRiver.folder("a-plain", "Evenings", "a-wiki");
+    growRiver.folder("a-journal", "Journal", "a-wiki", { topic: "journal" });
+    growRiver.folder("b-journal", "journal", "b-wiki");
+    const { atlas } = open(TOPIC_DRIVES);
+    const all = await children(atlas, { focus: atlas.idOf(ALPHA_DOMAIN, "a-wiki") });
+    // `beta` has no priority in its wiki, so it keeps its own order in the weave.
+    expect(all.map((node) => [node.title, node.tag, domains(atlas, node.id)])).toEqual([
+      ["Events", "events", ["alpha", "beta"]],
+      ["Evenings", null, ["alpha"]],
+      ["Study", "courses", ["beta"]],
+      ["Journal", "journal", ["alpha", "beta"]],
+      ["Meetups", "talks", ["alpha", "beta"]],
+      ["Study", "study", ["alpha"]],
+      ["guides", null, ["alpha"]],
+    ]);
+  });
+
+  it("lets a module decide before a topic, and a topic before a name", () => {
+    const node = (title: string, module: string | null, tag: string | null) =>
+      ({ title, module, tag, kind: "Collection" }) as GraphRiverNodeVm;
+    expect(sameFolder(node("a", "wiki", "x"), node("b", "wiki", "y"))).toBe(true);
+    expect(sameFolder(node("a", "wiki", "x"), node("a", "media", "x"))).toBe(false);
+    expect(sameFolder(node("a", "wiki", "x"), node("b", null, "x"))).toBe(true);
+    expect(sameFolder(node("a", null, "x"), node("a", null, "y"))).toBe(false);
+    expect(sameFolder(node("a", null, "x"), node("A", null, null))).toBe(true);
+    expect(sameFolder(node("a", null, "x"), node("b", null, null))).toBe(false);
+    // A folder that says it is a topic is no drive's own, whatever it is called.
+    expect(isDriveFolder(node("a", null, null), node("a", null, "x"))).toBe(false);
+  });
+
+  it("says of each row the module it lies in, as its drive has it", async () => {
+    const { atlas } = open(TOPIC_DRIVES);
+    const { focus } = await at(atlas, "a-hackathons");
+    const page = await list(atlas, focus);
+    const lying = page.hits.map(({ node, module }) => [
+      node.title,
+      module?.node.module ?? null,
+      module?.node.title,
+      module?.drive.domain,
+    ]);
+    expect(lying).toEqual([
+      ["Book the hall", "tasks", "tasks", "alpha"],
+      ["After the event", "wiki", "handbook", "beta"],
+      ["Budget", "files", "files", "beta"],
+      ["Call with the sponsors", "recordings", "calls", "beta"],
+      ["Floor plan", "files", "files", "alpha"],
+      ["How to run a hackathon", "wiki", "wiki", "alpha"],
+      ["Names for the teams", null, undefined, undefined],
+      ["Opening talk", "recordings", "recordings", "alpha"],
+    ]);
+    // A folder of both says it too, by the first drive on the map.
+    const topic = await at(atlas, "a-events");
+    const subtopic = async (hidden: string[]) =>
+      (await list(atlas, topic.focus, { hidden })).hits.find(({ node }) => node.tag != null);
+    expect((await subtopic([]))?.module?.node.title).toBe("wiki");
+    expect((await subtopic([driveKey(ALPHA_DOMAIN)]))?.module?.node.title).toBe("handbook");
+  });
+
+  it("joins no folder it only tags by an edge, and has it as the stone it is where it lies", async () => {
+    // `Posters` lies in both drives' files; `Drafts` in the files of one and the media of the other.
+    const tags = ["events"];
+    growRiver.folder("a-drafts", "Drafts", "a-files", { tags });
+    growRiver.folder("b-drafts", "Drafts", "b-media", { tags });
+    const { atlas } = open(TOPIC_DRIVES);
+    const frame = await at(atlas, "a-events");
+    const tagged = drawn(frame).filter((stone) => stone.tagged);
+    const seen = [
+      ["Drafts", ["alpha"]],
+      ["Drafts", ["beta"]],
+      ["Posters", ["alpha", "beta"]],
+    ];
+    expect(tagged.map(({ node }) => [node.title, domains(atlas, node.id)])).toEqual(seen);
+    expect(tagged[2].entries).toBe(2);
+    expect(frame.edges.map(({ from, to }) => [from, to])).toEqual([
+      [frame.parent, frame.focus],
+      [frame.focus, drawn(frame).find((stone) => !stone.tagged)?.node.id],
+    ]);
+    // It is entered where it lies.
+    const inside = await at(atlas, tagged[2].node.id);
+    expect(inside.focus).toBe(tagged[2].node.id);
+    expect(titles(inside.path)).toEqual([ALL_DRIVES, "files", "Posters"]);
+    expect(inside.edges.map(({ to }) => to)).toEqual([inside.focus]);
+    const draft = await at(atlas, tagged[1].node.id);
+    expect(titles(draft.path)).toEqual([ALL_DRIVES, "media", "Drafts"]);
+    // The whole list has the same ones, and a filter finds them so.
+    for (const ask of [{}, { kind: "Collection" }]) {
+      const { hits } = await list(atlas, frame.focus, ask);
+      const folders = hits.filter((hit) => hit.tagged && hit.node.kind === "Collection");
+      expect(folders.map(({ node }) => [node.title, domains(atlas, node.id)])).toEqual(seen);
+    }
+  });
+
+  it("has one id for a folder it tags in one drive, whatever its own place makes of it", async () => {
+    // Both drives' files hold it; only one drive's carries the tag.
+    growRiver.folder("a-drafts", "Drafts", "a-files", { tags: ["events"] });
+    growRiver.folder("b-drafts", "Drafts", "b-files");
+    growRiver.file("a-drafts", "af-draft", "First draft");
+    growRiver.link("af-draft", "af-season");
+    const { atlas } = open(TOPIC_DRIVES);
+    const home = await at(atlas, "a-files");
+    expect(drawn(home).map(({ node }) => node.id)).toContain("a-drafts+b-drafts");
+    const { focus } = await at(atlas, "a-events");
+    const selected = atlas.idOf(ALPHA_DOMAIN, "af-season");
+    const frame = await atlas.river({ ...ASK, focus, selected });
+    const drafts = frame.stones.filter(({ node }) => node.title === "Drafts");
+    // Drawn once, also as the folder a link of the selected row comes from.
+    expect(drafts.map(({ node, tagged }) => [node.id, tagged])).toEqual([["a-drafts", true]]);
+    expect(frame.edges.map(({ from_stone }) => from_stone)).toContain("a-drafts");
+    for (const ask of [{}, { kind: "Collection" }, { hidden: [driveKey(BETA_DOMAIN)] }]) {
+      const { hits } = await list(atlas, focus, ask);
+      expect(hits.find(({ node }) => node.title === "Drafts")?.node.id).toBe("a-drafts");
+    }
+    // So it is where one drive alone has the topic.
+    growRiver.folder("a-alone", "Alone", "a-wiki", { topic: "events" });
+    atlas.forget();
+    const alone = await at(atlas, "a-alone");
+    expect(alone.focus).toBe("a-alone");
+    expect(drawn(alone).map(({ node }) => node.id)).toContain("a-drafts");
+  });
+
+  it("says the module of what a folder that is no topic brings to it", async () => {
+    growRiver.folder("a-journal", "Journal", "a-wiki", { topic: "journal" });
+    growRiver.file("a-tasks", "af-review", "Review", undefined, { tags: ["journal"] });
+    growRiver.folder("b-journal", "journal", "b-wiki");
+    growRiver.file("b-journal", "bf-day", "Tuesday");
+    growRiver.folder("b-days", "days", "b-journal");
+    const { atlas } = open(TOPIC_DRIVES);
+    const { focus } = await at(atlas, "a-journal");
+    const page = await list(atlas, focus);
+    expect(page.hits.map(({ node, module }) => [node.title, module?.node.title])).toEqual([
+      // Nothing has a priority: the folders, then each drive's files.
+      ["days", "handbook"],
+      ["Review", "tasks"],
+      ["Tuesday", "handbook"],
+    ]);
+  });
+
+  it("has a folder it only tags alone where its place cannot be read", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { atlas } = open(TOPIC_DRIVES);
+    const { focus } = await at(atlas, "a-events");
+    const call = atlas.client.call as (operation: string, input: unknown) => Promise<unknown>;
+    vi.spyOn(atlas.client, "call").mockImplementation(((operation: string, input: unknown) =>
+      (input as GraphRiverInput).focus === "b-posters"
+        ? Promise.reject(new Error("no"))
+        : call(operation, input)) as typeof atlas.client.call);
+    atlas.forget();
+    const page = await list(atlas, focus);
+    const posters = page.hits.filter(({ node }) => node.title === "Posters");
+    expect(posters.map(({ node }) => domains(atlas, node.id))).toEqual([["alpha"], ["beta"]]);
+  });
+
+  it("is joined to what it contains in one drive's frame too", async () => {
+    const { atlas } = open([ALPHA_DOMAIN]);
+    const frame = await at(atlas, "a-events");
+    expect(drawn(frame).map(({ node, tagged }) => [node.title, tagged])).toEqual([
+      ["Hackathons", false],
+      ["Posters", true],
+    ]);
+    expect(frame.edges.map(({ to }) => to)).toEqual(["a-events", "a-hackathons"]);
   });
 });
 

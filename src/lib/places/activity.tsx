@@ -16,6 +16,7 @@ import { formatFileSize } from "@/lib/file-size";
 import type { AgentSessionRowVm, JobsVm } from "@/lib/ipc/client";
 import type { DeviceFactsVm } from "@/lib/ipc/gen/DeviceFactsVm";
 import { usePlatformStore } from "@/lib/stores/platform";
+import { ACTIVITY_SIGN } from "./later";
 import { leadTo } from "./leads";
 import { publishPlace } from "./published";
 import {
@@ -195,10 +196,7 @@ export function activityVm(read: ActivityRead, nowMs: number): PlaceVm {
     return { id, verb, title, icon, target: { to: "place", id } };
   };
   return {
-    id: "activity",
-    title: "Activity",
-    icon: "pulse",
-    cloth: "plum",
+    ...ACTIVITY_SIGN,
     folders: [],
     reading: reading(read, working.length, nowMs),
     face: {

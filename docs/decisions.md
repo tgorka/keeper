@@ -2823,6 +2823,14 @@ one node of the map. Story 1.2 of `epic-graph-shape` (keeper-hq's planning tree)
   first. What no window can compare across drives, a property and the drive's own order, stays drive by
   drive within one priority. No sort chosen used to mean the drive's own order; it now means by title. A
   stone whose view was saved keeps the sort it was saved with.
+- **Until a collection has a priority, it stands as it did.** Where nobody chose a sort and no member of a
+  collection has a priority in a drive, that drive's members keep the drive's own order; one number, on any
+  of them, and they are listed as above. keeper says it from the whole collection, so every page, frame and
+  level agrees (`Reader::unchosen`), and `graph.find` without a sort lists a collection by the sort saved on
+  it. A stone of several drives goes by the sort saved in the first of them. Where that is none, each drive's
+  part stands as that drive lists it, woven together behind what is numbered, and it is by title only once
+  every drive of it goes by that. A topic's members count as D-58 has them; what it only tags has no place in
+  a drive's own order and comes after what has, by title. Changing how many rows a stone shows saves no sort.
 - **The bands follow the number:** 0–33 high, 34–66 normal, 67–99 low, and none is normal. So a low
   member is hidden until Reveal, and then stands before those without a priority.
 - **`okf:importance` is read and written no more.** keeper neither turns it into a priority nor removes
@@ -2996,6 +3004,52 @@ function both repositories are held to (`keeper-files-api::outside`). No reader 
   save alone, since what stood in it before may still stand in it.
 - **What it amends.** D-34, for the inbox alone. Messages and recordings stay outside content by their folder.
 
+## D-60 — The search leaves out temp and what a person names
+
+Owner, 2026-12-23: `temp` is never indexed or embedded, since heavy and passing things lie there on one
+device, and a setting says what else is not embedded. Story 2.9 of `epic-graph-levels` (keeper-hq's
+planning tree) built keeper's half; the server's passages, vectors and descriptions follow in 2.10.
+
+- **`temp` and `99-temp` at the top of a drive have nothing made of them**, not even their files' names,
+  and neither has a node of the map that is one of their files or folders. The two folders themselves are
+  stones and are found by their names. No setting changes that, and a folder called `temp` deeper down is
+  like any other.
+- **The setting is a document of the drive**, `drive/search.toml`: `[words] exclude`, `[meaning] exclude`
+  and `max_mb`. A line is a folder, by its path as the drive compares names, or `tag:` and a tag, in the
+  one form keeper gives tags; both stand for all below them. `keeper_settings_api::search` is the one
+  reading of it.
+- **Left out of the words** is found by its name alone: the title on the map and the file's name. Its
+  description, properties and tags go too, since a search for `health` finding all that is tagged so is
+  what the line was written against. Left out of the words is left out of the meaning.
+- **A tag leaves out what has it**, not what lies in a folder that has it.
+- **The drive's own document wins whole** over the general domain's. The window's first change of a drive
+  that has none begins with what the general one says, so nothing is let in by surprise. Of the general
+  domain nothing else is read, and of any other drive nothing (INV-1).
+- **What cannot be followed changes nothing.** An unknown key is refused, as with a connection (D-56): a
+  misspelt `exclude` must not look as if it counted. The index then keeps to the last list it went by, and
+  keeper changes nothing of such a document, since what it left out would be gone from it.
+- **Not known is not "nothing".** A list that has not come to a device yet, the drive's or the general one,
+  is waited for: the last one holds, and with none before it nothing is given to a model. A change made
+  here counts once the server has taken it, since one it refuses would cost hours of reading for nothing.
+- **Taken away at the next pass**, passages, words and vectors, the vectors at once and not after the ten
+  minutes a moved file is given; and swept from the disk as what is deleted is. What only lost its meaning
+  has it read again from the words that are held, so it comes back also where its bytes are gone.
+- **An index made before is brought up**, not made anew: a first build embeds a large drive for hours.
+- **Keeper's other index goes by it as well**, `search.db` of a drive's notes, which gives passages to the
+  model a person chose. The index of recordings holds their titles, people and tags and none of a drive's
+  text, and does not. What reads the drive itself, as `⌘⇧F` does, makes nothing of a file and is not held to it.
+- **Who may change it:** the drive's owner, by the contract's rule for shared configuration. No role reaches
+  a device, so keeper offers the change in a personal and a group's drive and says what the server
+  answered; the general domain's is the operator's. As with a home document, no operation of the catalogue
+  writes it: only keeper's own window does.
+- **On the map the choice is a chunk of its own**, loaded by the press. The one line of the menu had no room
+  in what opening the river loads (10 bytes were left of 120 KB), so Activity's feed comes after the map now,
+  as those of People and of the companion do.
+- **`max_mb` is 1 to 1,024 and 16 without a document.** keeper reads no text over 2 MiB, so here a smaller
+  number alone changes anything; it is for what a model of media will read.
+- **Status / owner:** decided and built 2026-12-23; the owner decided `temp` and the setting, this story
+  what is left of a file and what a broken document does.
+
 ## D-61 — A drive's rows name its recordings, and the index says what this disk knows of them
 
 graph-modules E03 S2: the Recordings stone lists every recording of every drive, wherever its files are.
@@ -3020,4 +3074,87 @@ graph-modules E03 S2: the Recordings stone lists every recording of every drive,
 - **keeperd answers the same command**, since in daemon mode the window holds no replica.
 - **Refused:** rows written into the index, which would then list what this disk does not have in the Recordings
   view, its search and the removal; a manifest fetched for its title, which is one request a recording.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-62 — The calendar is read from files of a drive, and its days are joined in the window
+
+Owner, 2026-12-23: private and company calendars stand on one stone of the map, and keeper gets no client of a
+calendar service. graph-modules E10 S1 fixes the file and how it is shown: [calendar.md](calendar.md).
+
+- **An agenda is a file**, one a calendar and month, `keeper.agenda.v1`. keeper owns the format and writes none; a
+  connection (D-56) brings them. No table of the server's schema was added for it, and an event is no node of the graph.
+- **One operation, one drive.** `calendar.days` reads the agendas of the domain it is asked about, from the drive a
+  connection's folder is in: the only one, or `main`. The window asks every drive for the same days and joins the
+  answers, as the map does it (D-47), so nothing that a program can ask sees two domains.
+- **Rust puts events on days.** The window computes no date: the answer names today, when it ends, and the ranges before,
+  after and around the days shown. A month of an agenda is the calendar's own time zone's, so the months within two days of
+  a range are read with it.
+- **The stone lists the days.** A module's view is data (D-57), so a week is the map's own list of seven days with their
+  events under them, and not a grid. Nothing under `src/components/graph-journey/` was changed for it. The view is
+  `src/lib/places/calendar.tsx`, like every feed: a feature's components may not import the map's types.
+- **A cancelled event says so in words.** It is left out unless a node of the drive's graph has its address as `$locator`;
+  then its row says *Cancelled* before the time. The map's rows have no struck-through text, and a word is heard as well.
+- **How old a calendar is** comes from the rows of its connection's runs on this device, by the rule `connections ls` has,
+  and only while the server is heard and every page of runs that decides it has arrived. Until graph-modules 11.5 joins
+  documents and runs in one view model, `keeper-daemon` reads them for this alone.
+- **What is not known is not called nothing.** A drive whose rows have not arrived gives no answer rather than no events, and
+  a file that is not read is named. The window asks again after five minutes, or after one while a drive gave no answer or a
+  calendar is late.
+- **What a file says is other people's words:** a title is one line of text without letters that nobody sees or that turn
+  others around, only an `https` address is a link, and the operation tells an agent that it reads data. The people
+  invited are not in its answer.
+- **Not on a phone, nor in `keeper-cli serve`:** the module is composed where the drives' modules are, in the desktop app
+  and `keeperd`.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-63 — One topic is one stone of every drive, and its list stands by module
+
+Owner, 2026-12-23: a topic gathers pages, files, recordings and tasks of every drive, and one stone shows them by kind.
+Story 8.2 of `epic-graph-topics` (keeper-hq's planning tree) made the map do it.
+
+- **Two topics are one by their tag.** Collections of one `keeper:tag` at one place in several drives are one stone, under
+  the title the first of the drives gives it and with the lowest of their numbers, as modules are (D-54). A module decides
+  first, then the tag, then the name: two modules are never one, nor are two topics, whatever they are called; a folder
+  that is neither still joins the one that has its name. No operation sees two domains: the window lays the drives'
+  answers side by side (D-47).
+- **What a topic only tags is, under the topic, the stone it is where it lies.** Two such folders of one name are one under the topic only if
+  they are one stone in their own place, for that is where a press leads. The window reads their way there when two drives
+  have one alike, and else asks nothing.
+- **The answers say what the window needs.** A node says the tag it defines (`tag`). A row of `graph.river`, and a hit
+  where `graph.find` lists a topic, say the module they lie in (`module`: the nearest collection above by `contains` that
+  has a `keeper:module`, as a node, so its title and number come with it). A child stone and a hit of a topic's list say
+  when they are there by their tag alone (`tagged`); the map then draws no line, for no edge exists. Nothing that was in
+  an answer went, and no order changed.
+- **The groups are the window's.** They stand by their modules' numbers, lower first, then by title; one without a number
+  comes after those, and `Elsewhere`, what lies in no module, last. A module inside another counts by its own number. A
+  group is called as the first of the drives with something in it calls its module. Every group has its name, also when it
+  is the only one. Inside, the rows keep the list's order.
+- **A topic's list is read whole before it is shown**, up to 1,000 rows, because a later page may bring rows of a group
+  further up. Past that it grows as it is scrolled.
+- **Refused:** ordering `graph.find` by module, which would change the order for every caller, and which two drives that
+  number their modules differently could not agree on; and groups on the small stones, which name three things.
+- **Status / owner:** decided and built 2026-12-23; the owner decided one stone and its kinds, story 8.2 the rest.
+
+## D-65 — A module's new action is data its view puts on the stone, and a stone records into its own drives
+
+graph-modules E03 S3: the start of a recording left the Recordings feed for a fill of its own, `recordings.create`.
+
+- **A fill of `node/create/v1` draws nothing.** It says its act, why that is off and what it asks first
+  (`giveCreate`), and the module's view puts that into its `PlaceVm`. So the map learns no second kind of place, and
+  `node/create/v1` is mounted beside each view with the same props. A module with a new action and no view shows none.
+- **Its code comes once the map has drawn** (`laterCreate`). Until then the act stands on the stone, off, with a
+  sentence; where the code did not come it offers to try again.
+- **A stone offers its own drives and no other:** those with a node of the module, and those it has by their
+  recordings folder. While no drive has such a node it offers every drive this device can record into, as before.
+  A drive that keeps recordings at its very top has no stone of them, so once another drive has a node it needs one
+  too to be recorded into from here.
+- **A drive that can take none is listed, off, with its reason:** Rust's own word where the drive can only be read,
+  else that it keeps no files on this device, has no recordings folder here, cannot be written or was not found.
+  What this device can record is asked again when the drives change, so no reason outlives its cause.
+- **The drive recorded into last is chosen only where it stands on the stone**, else the stone's first. What is
+  chosen, by keeper or by the person, is never swapped for another drive: if it goes away while the question is open,
+  Start is off until they choose again.
+- **No microphone** turns the act off, unless the computer's own sound can be recorded: then Start waits for that choice.
+- **Refused:** a drive of the device that is not on the stone, offered "because it could"; the start in the view with
+  only its data moved, which would keep every later module's action in the map's opening code.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
