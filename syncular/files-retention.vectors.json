@@ -2549,6 +2549,15 @@
       "due_at_ms": 1831472000000
     },
     {
+      "why": "a record of a removal, and no version at all: the history does not name the content",
+      "line": 10,
+      "with": {
+        "removed_at_ms": 1797862400000,
+        "versions": []
+      },
+      "answer": "kept"
+    },
+    {
       "why": "a record of a removal, and nothing is known of the versions",
       "line": 10,
       "with": {
