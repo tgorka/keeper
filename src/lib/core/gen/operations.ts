@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "0dbc5cca58ae1a485928e71d24b830f690dda4b68c401ec7e2664973b47fcf41";
+export const CATALOGUE_DIGEST = "7b029a401ee73d5b7904fc3de45e189143cf3e75cffebb2d0d796bd5d8659cd5";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -1811,7 +1811,12 @@ export type GraphEditVm = {
 } | {
   entry_id: string;
   kind: "add_entry";
+  target?: string | null;
   text?: string | null;
+  written?: boolean | null;
+} | {
+  kind: "hold_entry";
+  node_id: string;
 } | {
   before: string;
   kind: "sync_document";
@@ -3598,6 +3603,12 @@ export type PutInput = {
    */
   reviewers_role?: boolean;
   target: FilesDomainTarget;
+  /**
+   * Keeper's own editor wrote these bytes at the person's hand, so a note
+   * keeps the mark that its text is theirs. Keeper's own window alone says
+   * so: from any other caller it counts as false.
+   */
+  written?: boolean;
 };
 
 /**

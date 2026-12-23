@@ -2813,7 +2813,8 @@ impl Files {
     /// (`parent_id`, fold), and the entries their replaces name with base.
     fn waiting_places(&self) -> Result<Waiting, FilesError> {
         let mut waiting = Waiting::default();
-        for pending in self.queue.load()? {
+        // One the server has is no base for the next change, nor waits here.
+        for pending in self.queue.load()?.iter().filter(|put| !put.landed) {
             match &pending.op {
                 PendingOp::Create {
                     parent_id, name, ..
@@ -3584,6 +3585,7 @@ impl Files {
             }
         }
         let planned_copy = conflict_of.clone();
+        let written = self.is_the_editors(&op, &drive, &rel, &abs, &sample)?;
         // Tier 4: the bytes that went up are the file only if its identity
         // did not move between the first read and the last part.
         let still = || matches!(FileSample::of(&abs), Ok(Some(now)) if now == sample);
@@ -3599,7 +3601,15 @@ impl Files {
                 sentence: UPLOADING_SENTENCE.to_owned(),
             });
         };
-        let put = self.put_planned(&abs, drive.clone(), op, conflict_of, &mut progress, &still);
+        let put = self.put_planned(
+            &abs,
+            drive.clone(),
+            op,
+            conflict_of,
+            written,
+            &mut progress,
+            &still,
+        );
         let put = match put {
             Ok(put) => put,
             Err(error) => {
@@ -3662,6 +3672,34 @@ impl Files {
             )?;
         }
         Ok(accepted)
+    }
+
+    /// Whether keeper's own editor alone wrote what a changed file holds, since
+    /// this device last knew it to be what the drive has.
+    fn is_the_editors(
+        &self,
+        op: &PendingOp,
+        drive: &str,
+        rel: &str,
+        abs: &Path,
+        sample: &FileSample,
+    ) -> Result<bool, FilesError> {
+        let PendingOp::Replace { entry_id, .. } = op else {
+            return Ok(false);
+        };
+        let (Some(seen), Some(folder), Some(holds)) = (
+            self.local.seen(entry_id)?,
+            self.local.drive(drive)?.and_then(|row| row.folder),
+            content_of(abs, sample),
+        ) else {
+            return Ok(false);
+        };
+        Ok(crate::editor::is_the_editors(
+            &folder,
+            rel,
+            &seen.content_id,
+            &holds,
+        ))
     }
 
     /// The operation that writes a changed file of `entry`, based on the

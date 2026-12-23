@@ -344,6 +344,26 @@ fn graph_searching(
     )
 }
 
+/// Each domain's kind, from the view keeper-core keeps under `data_dir`: for
+/// the mark on a note its person writes in keeper's window, which is set only
+/// where it is theirs to set (D-59).
+#[must_use]
+pub fn domain_kinds(data_dir: &Path) -> keeper_graph::written::DomainKinds {
+    let data_dir = data_dir.to_path_buf();
+    Arc::new(move |server, domain| {
+        use keeper_accounts_api::DomainKind;
+        let kind = keeper_accounts::kept::kind_now(&data_dir, server, domain)?;
+        Some(
+            match kind {
+                DomainKind::Personal => "personal",
+                DomainKind::Group => "group",
+                DomainKind::General => "general",
+            }
+            .to_owned(),
+        )
+    })
+}
+
 /// The modules bound to `data_dir`'s domains over `shell`'s `Hq`, the
 /// runtime's info, and the wire's host. The graph ranks with `search`, which
 /// is only handed over here: nothing is opened for it.
@@ -399,7 +419,8 @@ fn bind(
         })
         .collect();
     let files = keeper_files::module::FilesModule::new(files)
-        .with_evidence(keeper_core::notes::evidence::assemble);
+        .with_evidence(keeper_core::notes::evidence::assemble)
+        .editing();
     let held = sources
         .iter()
         .map(|source| HeldDomain {
@@ -433,6 +454,7 @@ fn bind(
     );
     let calendar = crate::calendar::module(shell, hq.as_ref(), &server, &sources);
     let (info, graph) = graph_searching(&server, state, sources, Some(search), Some(files.texts()));
+    let graph = graph.editing(domain_kinds(data_dir));
     // Story 123.7: the accounts module reads the view keeper-core keeps under
     // the data directory for this device's agents server.
     let accounts = keeper_accounts::module::AccountsConfig {

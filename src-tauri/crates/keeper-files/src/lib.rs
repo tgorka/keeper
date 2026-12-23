@@ -41,6 +41,8 @@
 //!   and what *Sync now* did.
 //! - [`mirror`]: a folder that follows something outside (graph-modules E11):
 //!   a change list with staged bytes becomes the folder's content.
+//! - [`editor`]: which bytes keeper's own editor wrote, so the mark of a
+//!   person's own writing goes before any other come (D-59, D-64).
 //! - [`recordings`]: the recordings each drive's rows name, here or not.
 //! - [`organise`]: a writable drive from the Files pane: an upload planned
 //!   then run, rename, delete, a new folder, a file brought here to open.
@@ -52,6 +54,7 @@
 mod across;
 pub mod cache;
 mod command;
+pub mod editor;
 pub mod facts;
 mod fetch;
 mod folder;
@@ -86,6 +89,7 @@ use std::time::Duration;
 use keeper_files_api::refusal::Code;
 use keeper_files_api::DomainRef;
 use keeper_ports::transfer::ScopedFileTransfer;
+use keeper_ports::written::WrittenMarks;
 use keeper_ports::{ReplicaError, Source, Unit, WindowBase};
 use serde_json::Value;
 
@@ -186,6 +190,11 @@ pub enum FilesError {
     /// A row of the replica does not have the contract's shape.
     #[error("unreadable row: {0}")]
     Row(String),
+    /// The file holds a note its person wrote in keeper, and the graph did not
+    /// let keeper say that it is theirs no longer: other bytes would pass for
+    /// their own words (D-59).
+    #[error("{0}")]
+    Marked(String),
     /// The cache, the queue or a local file could not be read or written.
     #[error("storage: {0}")]
     Storage(String),
@@ -292,6 +301,9 @@ pub struct Files {
     /// container's stated ceiling); past it the least recently used bodies
     /// go. `None`: no ceiling.
     cache_ceiling: Option<u64>,
+    /// What takes the mark of a person's own writing off a file's nodes;
+    /// `None`: nobody here can, so a marked file takes no other bytes.
+    marks: Option<Arc<dyn WrittenMarks>>,
     /// The extractors' data file a listing reads facts through (122.6);
     /// `None` if the shipped file does not read, and then no facts show.
     facts: Option<Arc<keeper_files_api::facts::Catalogue>>,
@@ -327,6 +339,7 @@ impl Files {
             probes: Probes::default(),
             fetch_budget: None,
             cache_ceiling: None,
+            marks: None,
             locks: layout_locks(&layout.local_db),
             facts: facts::shipped(),
             #[cfg(test)]
@@ -339,6 +352,14 @@ impl Files {
     #[must_use]
     pub fn with_probes(mut self, probes: Probes) -> Self {
         self.probes = probes;
+        self
+    }
+
+    /// Have `marks` take the mark of a person's own writing off a file before
+    /// bytes that keeper's editor did not write go into it ([`editor`]).
+    #[must_use]
+    pub fn with_marks(mut self, marks: Arc<dyn WrittenMarks>) -> Self {
+        self.marks = Some(marks);
         self
     }
 

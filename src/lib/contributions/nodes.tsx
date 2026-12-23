@@ -14,7 +14,7 @@
  * bind, and on a binding nothing names.
  */
 import type { SlotFills } from "@/components/layout/slot";
-import { CALENDAR_SIGN, laterCreate, laterFeed } from "@/lib/places/later";
+import { CALENDAR_SIGN, INBOX_SIGN, laterCreate, laterFeed } from "@/lib/places/later";
 import type { NodeAt } from "@/lib/places/module-nodes";
 import { RecordingsPlace } from "@/lib/places/recordings";
 
@@ -47,9 +47,20 @@ export const NODE_VIEW_SLOT = "node/view/v1";
 /** What a module can make new there: said by `giveCreate` (`published.ts`), put on the stone by its view. */
 export const NODE_CREATE_SLOT = "node/create/v1";
 
+/** Its code comes once the map has drawn, and only where a drive has an inbox. */
+const LateInboxPlace = laterFeed<NodeSlotProps>(
+  INBOX_SIGN,
+  async () => ({ default: (await import("@/lib/places/inbox")).InboxPlace }),
+  ({ at }) => at.length > 0,
+);
+
 /** Slot → fill component id → what is mounted for it. */
 export const NODE_SLOTS: Readonly<Record<string, SlotFills<NodeSlotProps>>> = {
-  [NODE_VIEW_SLOT]: { "recordings.view": RecordingsPlace, "calendar.view": LateCalendarPlace },
+  [NODE_VIEW_SLOT]: {
+    "recordings.view": RecordingsPlace,
+    "calendar.view": LateCalendarPlace,
+    "inbox.view": LateInboxPlace,
+  },
   [NODE_CREATE_SLOT]: {
     "recordings.create": laterCreate<NodeSlotProps>(
       "recordings",

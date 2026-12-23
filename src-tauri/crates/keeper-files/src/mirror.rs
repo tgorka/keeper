@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::command::{code_of, refusal, unreachable, Delivered};
+use crate::editor::Unmarked;
 use crate::tree::entry_of;
 use crate::writeback::dir_create;
 use crate::{Files, FilesError, Target};
@@ -547,6 +548,8 @@ impl Files {
         change_set: &str,
         up: &mut HashSet<String>,
     ) -> Result<Went, FilesError> {
+        // A note its person wrote in keeper is theirs no longer (D-59).
+        self.unmark_replaced(batch)?;
         let uploads: Vec<&Upload> = {
             let mut seen = HashSet::new();
             batch
@@ -595,7 +598,14 @@ impl Files {
             std::thread::sleep(self.receipt_wait / 4);
         };
         match receipt.outcome {
-            Outcome::Accepted => return Ok(Went::Through),
+            Outcome::Accepted => {
+                // And one another device marked meanwhile. What cannot be asked
+                // now that device sees to itself, when its node has arrived.
+                if let Err(error) = self.unmark_replaced(batch) {
+                    tracing::warn!(%error, "files: a replaced note may still be marked");
+                }
+                return Ok(Went::Through);
+            }
             // Its receipt names the entry and no reason.
             Outcome::Conflict => return Ok(Went::Moved),
             Outcome::Rejected | Outcome::Proposed => {}
@@ -609,6 +619,21 @@ impl Files {
             }
             _ => Err(refusal(receipt.reason.as_deref(), receipt.detail)),
         }
+    }
+
+    /// Take the mark of a person's own writing off every file `batch` replaces.
+    fn unmark_replaced(&self, batch: &[Step]) -> Result<(), FilesError> {
+        for step in batch {
+            let WireOp::Replace { id, .. } = &step.op else {
+                continue;
+            };
+            if self.unmark(id)? == Unmarked::Waiting {
+                return Err(FilesError::Offline(
+                    "a note's mark is not off it yet; the same list continues".to_owned(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Let the replica hear what moved, for at most the wait of a receipt.

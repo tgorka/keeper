@@ -627,6 +627,15 @@
             "capability": null,
             "tier": null
           }
+        },
+        {
+          "id": "inbox.view",
+          "module": "app",
+          "component": "inbox.view",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
         }
       ]
     },

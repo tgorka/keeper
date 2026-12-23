@@ -76,6 +76,7 @@ use crate::runtime::{Runtime, VerifiedWorker};
 use crate::source::{revocation_with, GraphSource, Revocation, ScopeState};
 #[cfg(feature = "human-reads")]
 use crate::supervisor::Cancellation;
+use crate::written::{self, DomainKinds};
 
 /// What every domain of this module shares: where its state persists and
 /// which worker may run its queries.
@@ -185,6 +186,9 @@ struct Inner {
     search: Option<Arc<dyn api::SearchIndex>>,
     /// What reads a file's text for `graph.level`.
     texts: Option<Arc<dyn api::EntryTexts>>,
+    /// Set where this composition serves keeper's own window
+    /// ([`GraphModule::editing`]).
+    editor: std::sync::OnceLock<DomainKinds>,
 }
 
 /// The facade the graph's handlers are given: one method per verb, each
@@ -196,6 +200,7 @@ pub struct GraphFacade {
 /// Sends the edits kept in the queues of a live composition's domains
 /// ([`Sender::run`]). It holds the composition weakly: once a rebinding let
 /// go of it, the sender ends and the new composition's takes over.
+#[derive(Clone)]
 pub struct Sender {
     inner: Weak<Inner>,
 }
@@ -223,11 +228,11 @@ const ROWS_WITHIN: Duration = Duration::from_secs(5);
 /// Held while a queue's entries are resolved and sent: `graph.edit`'s own
 /// send, [`Sender::run`] and `graph.resume` never send one entry twice at
 /// once.
-static SENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static SENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Held while `graph.edit` plans and keeps an edit: two edits of this
 /// process never plan over the same waiting edits.
-static KEEPING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static KEEPING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Why a wire caller's edit of a node with an edit of this device waiting
 /// is refused: joining it would withdraw the person's edit, a decision no
@@ -288,9 +293,20 @@ impl GraphModule {
                     documents,
                     search,
                     texts,
+                    editor: std::sync::OnceLock::new(),
                 }),
             }),
         }
+    }
+
+    /// This composition with keeper's own editor in front of it: its local
+    /// caller is the person at keeper's window, whose new notes may carry the
+    /// mark `keeper:written` (D-59). `kinds` answers each domain's kind. Any
+    /// other composition, the command line's too, marks nothing.
+    #[must_use]
+    pub fn editing(self, kinds: DomainKinds) -> Self {
+        let _ = self.facade.inner.editor.set(kinds);
+        self
     }
 
     /// What sends this composition's waiting edits.
@@ -350,7 +366,14 @@ impl Module for GraphModule {
     fn bind(&self, b: &mut Bindings) {
         let f = &self.facade;
         bind!(b, f, write, "graph.apply", apply);
-        bind!(b, f, write, "graph.enqueue", enqueue);
+        // `graph.enqueue` reads who calls: only keeper's window keeps again
+        // an edit that makes a marked note.
+        let facade = Arc::clone(f);
+        b.write("graph.enqueue", move |context, input| {
+            let facade = Arc::clone(&facade);
+            let local = context.caller().is_local();
+            async move { facade.enqueue(context.witness(), local, input).await }
+        });
         bind!(b, f, write, "graph.annotate", annotate);
         bind!(b, f, read, "graph.pending", pending);
         bind!(b, f, write, "graph.resume", resume);
@@ -452,6 +475,10 @@ fn unknown_domain() -> OpError {
 const ENTRY_NODE_ELSEWHERE: &str =
     "A file's or folder's node is made from the file itself, not here.";
 
+/// Why a change that would mark a node as its person's own writing is refused
+/// to everyone but keeper's own window (D-59).
+pub const MARK_ELSEWHERE: &str = "Only keeper's own editor says that a note was written in it.";
+
 /// Whether `edit` names an entry this module cannot place ([`ENTRY_NODE_ELSEWHERE`]).
 fn entry_node(edit: &api::GraphEditVm) -> bool {
     matches!(edit, api::GraphEditVm::CreateEntryNode { .. })
@@ -463,6 +490,7 @@ fn of_a_file(edit: &api::GraphEditVm) -> bool {
     matches!(
         edit,
         api::GraphEditVm::AddEntry { .. }
+            | api::GraphEditVm::HoldEntry { .. }
             | api::GraphEditVm::SyncDocument { .. }
             | api::GraphEditVm::ArchiveTree { .. }
     )
@@ -602,14 +630,37 @@ impl GraphFacade {
     }
 
     pub async fn apply(&self, _: &Write, input: api::Targeted) -> Reply {
-        reply(self.apply_or_enqueue(input, false).await)
+        reply(self.apply_or_enqueue(input, false, false).await)
     }
 
-    pub async fn enqueue(&self, _: &Write, input: api::Targeted) -> Reply {
-        reply(self.apply_or_enqueue(input, true).await)
+    pub async fn enqueue(&self, _: &Write, local: bool, input: api::Targeted) -> Reply {
+        reply(self.apply_or_enqueue(input, true, local).await)
     }
 
-    async fn apply_or_enqueue(&self, input: api::Targeted, queue: bool) -> Value {
+    /// Whether `change` would lay the mark of a person's own writing on a node
+    /// (D-59), other than a marked note keeper's window has on its way already
+    /// (`again`), which one of its later edits joins.
+    async fn marks(source: &Source, lifecycle: &Lifecycle, change: &Change, again: bool) -> bool {
+        let (looking, ops) = (source.clone(), change.ops().to_vec());
+        let Ok(marked) =
+            tokio::task::spawn_blocking(move || written::would_mark(&looking, &ops)).await
+        else {
+            return true;
+        };
+        if marked.is_empty() {
+            return false;
+        }
+        let kept = if again {
+            lifecycle.with_queue(|q| q.written()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        !marked
+            .iter()
+            .all(|node| kept.iter().any(|written| written.node_id == *node))
+    }
+
+    async fn apply_or_enqueue(&self, input: api::Targeted, queue: bool, local: bool) -> Value {
         let Opened {
             source, lifecycle, ..
         } = match self.open(&input.target) {
@@ -620,6 +671,10 @@ impl GraphFacade {
             Ok(change) => change,
             Err(error) => return error,
         };
+        let again = local && self.inner.editor.get().is_some();
+        if Self::marks(&source, &lifecycle, &change, again).await {
+            return fail("forbidden", MARK_ELSEWHERE);
+        }
         if !queue {
             return blocking(&source, &lifecycle, move |client, lifecycle| {
                 applied(lifecycle, client.apply(&change))
@@ -668,6 +723,7 @@ impl GraphFacade {
                     }
                     Err(AnnotateError::Refused(r)) => fail(r.code(), "annotation"),
                     Err(AnnotateError::Missing(id)) => fail("not_found", &format!("entry {id}")),
+                    Err(AnnotateError::Written(_)) => fail("forbidden", MARK_ELSEWHERE),
                     Err(AnnotateError::Client(e)) => applied(lifecycle, Err(e)),
                 },
             )
@@ -744,7 +800,14 @@ impl GraphFacade {
                 for request_id in overlay.settled(&graph) {
                     let _ = held.with_queue(|q| q.acknowledge(&request_id));
                 }
-                crate::ui::should_send(looking.replica.state().link, &overlay)
+                let link = looking.replica.state().link;
+                // A marked note that arrived is looked at once more.
+                let watched = || {
+                    held.with_queue(|q| q.written())
+                        .is_ok_and(|kept| !kept.is_empty())
+                };
+                crate::ui::should_send(link, &overlay)
+                    || (link == LinkState::Connected && watched())
             })
             .await
             .unwrap_or(false);
@@ -1000,6 +1063,9 @@ impl GraphFacade {
             Ok(p) => p,
             Err(r) => return reply(fail(r.code(), "payload")),
         };
+        if Self::marks(&source, &lifecycle, &proposal.change, false).await {
+            return reply(fail("forbidden", MARK_ELSEWHERE));
+        }
         reply(
             blocking(&source, &lifecycle, move |client, lifecycle| {
                 applied(lifecycle, client.propose(&proposal))
@@ -1408,6 +1474,7 @@ impl GraphFacade {
             let graph = crate::ui::Graph::new(source.replica.as_ref(), &source.database);
             match &input.edit {
                 api::GraphEditVm::AddEntry { entry_id, .. } => graph.has_entry(entry_id),
+                api::GraphEditVm::HoldEntry { node_id } => !graph.is_held_where_it_lies(node_id),
                 api::GraphEditVm::ArchiveTree { node_id } => !graph.folder_is_live(node_id),
                 _ => true,
             }
@@ -1476,9 +1543,19 @@ impl GraphFacade {
         };
         let planning = source.clone();
         let documents = self.inner.documents;
+        // Who sits at keeper's own window, and no other caller, may have the
+        // note they begin there marked as theirs.
+        let window = self.inner.editor.get().filter(|_| local).cloned();
+        let editing = window.is_some();
+        if editing {
+            self.saved_again(input);
+        }
         let (planned, link) = tokio::task::spawn_blocking(move || {
+            let person = window
+                .and_then(|kinds| written::person(&planning, kinds(&server, &planning.database)));
             let graph = crate::ui::Graph::new(planning.replica.as_ref(), &planning.database)
                 .reading(documents)
+                .by(person)
                 .freeing(freeing);
             let overlay = crate::river::overlay(&graph, &planning, &state, &server);
             let mut mint = || ulid::Ulid::new().to_string();
@@ -1508,6 +1585,14 @@ impl GraphFacade {
         };
         if !local && !planned.replaces.is_empty() {
             return refused(WAITING_HERE);
+        }
+        if !editing {
+            let (looking, ops) = (source.clone(), planned.change.ops().to_vec());
+            let marked =
+                tokio::task::spawn_blocking(move || written::would_mark(&looking, &ops)).await;
+            if !marked.is_ok_and(|nodes| nodes.is_empty()) {
+                return refused(MARK_ELSEWHERE);
+            }
         }
         // Keeping it would lock every edit waiting here (a credential fence).
         if link == LinkState::Refused {
@@ -1565,6 +1650,27 @@ impl GraphFacade {
         })
     }
 
+    /// Keeper's editor saved a document whose marked node may still be on its
+    /// way: what it wrote last is what the file is held to
+    /// ([`written`](crate::written)).
+    fn saved_again(&self, input: &api::Edit) {
+        let api::GraphEditVm::SyncDocument {
+            node_id,
+            before,
+            text,
+        } = &input.edit
+        else {
+            return;
+        };
+        if !crate::ui::queue_file(&self.inner.config.state, &input.target.domain).exists() {
+            return;
+        }
+        let (from, to) = (crate::ui::content_of(before), crate::ui::content_of(text));
+        if let Ok(Opened { lifecycle, .. }) = self.open(&input.target) {
+            let _ = lifecycle.with_queue(|q| q.written_again(node_id, &from, &to));
+        }
+    }
+
     /// Keep `planned` in `target`'s queue in one step with the withdrawal
     /// of the edits it replaces: `graph.enqueue`'s answer, or why not (a
     /// replaced edit the send driver took meanwhile is reason `moved`).
@@ -1590,7 +1696,8 @@ impl GraphFacade {
             .iter()
             .map(|joined| joined.request_id.as_str())
             .collect();
-        match lifecycle.with_queue(|q| q.enqueue_replacing(&prepared, &replaces, now_ms())) {
+        let written = planned.written.as_slice();
+        match lifecycle.with_queue(|q| q.enqueue_written(&prepared, &replaces, written, now_ms())) {
             Ok(()) => Ok(
                 json!({"ok": true, "request_id": prepared.request().request_id,
                                 "state": State::Queued.as_str()}),
@@ -2573,17 +2680,34 @@ async fn send_all(lifecycle: &Arc<Lifecycle>, source: &Source) -> Reply {
     if let Some(error) = signals(lifecycle, source, None).await {
         return reply(error);
     }
-    let client = GraphClient::new(source.clone());
-    let held = Arc::clone(lifecycle);
+    let (held, source) = (Arc::clone(lifecycle), source.clone());
     reply(
-        match tokio::task::spawn_blocking(move || resume(&held, &client)).await {
+        match tokio::task::spawn_blocking(move || pass(&held, &source)).await {
             Ok(answer) => answer,
             Err(e) => fail("storage_unavailable", &e.to_string()),
         },
     )
 }
 
-fn resume(lifecycle: &Lifecycle, client: &GraphClient) -> Value {
+/// One pass over the domain's queue, for whoever holds [`SENDING`]: a mark
+/// whose file holds something else now is struck before it is sent, and what
+/// arrived is looked at once more ([`written`](crate::written)).
+pub(crate) fn pass(lifecycle: &Lifecycle, source: &Source) -> Value {
+    let client = GraphClient::new(source.clone());
+    let hold = if client.online().is_ok() {
+        written::before(lifecycle, &client, source)
+    } else {
+        BTreeSet::new()
+    };
+    let answer = resume(lifecycle, &client, &hold);
+    if client.online().is_ok() {
+        written::after(lifecycle, &client, source);
+    }
+    answer
+}
+
+/// Resolve or send every open entry but those in `hold`.
+fn resume(lifecycle: &Lifecycle, client: &GraphClient, hold: &BTreeSet<String>) -> Value {
     let restored = match lifecycle.with_queue(|q| q.restore(client, now_ms())) {
         Ok(restored) => restored,
         Err(error) => return lifecycle_error(&error),
@@ -2591,6 +2715,11 @@ fn resume(lifecycle: &Lifecycle, client: &GraphClient) -> Value {
     let entries: Vec<Value> = restored
         .into_iter()
         .map(|restored| match restored {
+            Restored::Ready { prepared, state }
+                if hold.contains(&prepared.request().request_id) =>
+            {
+                entry(&prepared.request().request_id, state, None, None)
+            }
             Restored::Ready { prepared, state } => resume_one(lifecycle, client, &prepared, state),
             Restored::Suspended { request_id } => entry(&request_id, State::Suspended, None, None),
             Restored::Corrupt { request_id } => json!({

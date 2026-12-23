@@ -162,6 +162,8 @@ fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), S
         utc_offset_minutes: chrono::Local::now().offset().local_minus_utc() / 60,
         ..keeper_files::local::Probes::default()
     });
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let files = files.with_marks(keeper_daemon::ports::marks(&link));
     #[cfg(not(desktop))]
     let files = files.with_fetch_budget(keeper_files::PHONE_FETCH_BUDGET_BYTES);
     Ok((link, files))

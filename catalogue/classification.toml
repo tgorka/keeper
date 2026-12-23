@@ -701,3 +701,10 @@ change = "added"
 reviewer = "graph-modules E10 S1, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
 reason = "read: the events of one named domain's agenda files by day (D-62), at most 62 days, 64 calendars and 4 MiB a file; a month only on the server is fetched into the file cache as files.get does, under the same download grant; whether a cancelled event is tied and whether its connection is late are read from that domain's rows alone; no node, job or file is written; titles and places are one line of other people's text, addresses https alone, and the people invited are left out; scope Domain, so an unlisted domain answers the bytes of an unknown one; proposal \"none\", wire_forbid []"
 sha256 = "02260825b9717f259f6bbd72324dfb46a0d6c7e4658859107f9975dad558de4c"
+
+[[classified]]
+id = "graph.edit"
+change = "enum"
+reviewer = "graph-modules E04 S3, Opus 5.6 implementer; independent review by a second lane (R-HQ-18) recorded in the pull request"
+reason = "write: add_entry gains two optional members, target (the collection an inbox item is meant for, tied by keeper:target in the same change) and written (the text was begun in keeper's own editor; the node is marked keeper:written by D-59's rules, and only for keeper's own window), and one more kind of the person's edit, hold_entry (a moved entry's node held by the folder its path gives). Each is a drive's file's doing, which only the person asks for: a wire caller's is refused at graph.edit and at graph.propose alike. An edit or a change that names keeper:written, or would mark a node without naming it, is refused from the wire; proposal and wire_forbid unchanged"
+sha256 = "8443636d4da0402a65b2014a6cc62347ce3c998d9e9bf40ea8c3afd5babe36a3"

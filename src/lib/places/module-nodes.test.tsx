@@ -147,8 +147,12 @@ describe("the nodes of a module (E03-REQ-02, E03-REQ-03)", () => {
   const last = (module = "recordings") => given.filter((props) => props.module === module).pop();
   const at = (module?: string) => last(module)?.at.map(({ domain, node }) => [domain, node]);
   const asks = (operation: string) => asked.filter((one) => one.operation === operation);
-  const finds = () =>
-    asks("graph.find").map(({ input }) => (input as { target: { domain: string } }).target.domain);
+  /** The drives a module's node was looked for in, in the order they were asked. */
+  const finds = (module = "recordings") =>
+    asks("graph.find")
+      .map(({ input }) => input as { target: { domain: string }; properties: string[] })
+      .filter(({ properties }) => properties[0] === `keeper:module=${module}`)
+      .map(({ target }) => target.domain);
 
   const move = (domain: string) =>
     frames.get(domain)?.({ type: "event", seq: 1, output: { domain } } as CoreFrame);
@@ -226,24 +230,26 @@ describe("the nodes of a module (E03-REQ-02, E03-REQ-03)", () => {
       ],
     });
     expect(asks("graph.find").map(({ input }) => input)).toEqual(
-      ["alpha", "beta"].map((domain) => ({
-        target: { domain, server: SERVER },
-        kind: "Collection",
-        properties: ["keeper:module=recordings"],
-        limit: 1,
-      })),
+      ["alpha", "beta"].flatMap((domain) =>
+        ["recordings", "inbox"].map((module) => ({
+          target: { domain, server: SERVER },
+          kind: "Collection",
+          properties: [`keeper:module=${module}`],
+          limit: 1,
+        })),
+      ),
     );
     // Each drive is listened to before it is read: a change between the two is heard.
     expect(asked.map(({ operation }) => operation)).toEqual([
       "app.domains",
       "graph.watch",
       "graph.watch",
-      "graph.find",
-      "graph.find",
+      ...Array(4).fill("graph.find"),
     ]);
     // Once: nothing polls while no graph moves.
     await pass(600_000);
     expect(finds()).toEqual(["alpha", "beta"]);
+    expect(finds("inbox")).toEqual(["alpha", "beta"]);
     expect(failures.said).toEqual([]);
   });
 

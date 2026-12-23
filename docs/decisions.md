@@ -3135,6 +3135,44 @@ Story 8.2 of `epic-graph-topics` (keeper-hq's planning tree) made the map do it.
   number their modules differently could not agree on; and groups on the small stones, which name three things.
 - **Status / owner:** decided and built 2026-12-23; the owner decided one stone and its kinds, story 8.2 the rest.
 
+## D-64 — What a person makes waits in `inbox/new`, and the mark on a note is held to its bytes
+
+D-59 says what the mark `keeper:written` means and which rules every device keeps to. graph-modules E04 S3 makes
+keeper set it, so an agent will believe it. What is new on the map waits in `inbox/new` of a drive that has one,
+tied to the place it was made on by `keeper:target`; `Put it there now` skips the wait for that one item.
+
+- **Only the map's own `New file` sets it**, in `graph.edit`'s `add_entry`, and Rust decides: the caller is
+  keeper's window, the domain is the person's own (by the kept accounts view and its directory) or shared, it
+  declares the name, the file is Markdown or plain text, and its first and only bytes are the ones the editor
+  wrote, so that undoing a later save never brings others back under the mark. Any doubt leaves the mark out. For the
+  command line and the socket `graph.apply`, `graph.enqueue`, `graph.propose` and `graph.edit` refuse it, named or
+  not, also an edit that only brings an archived marked node back. A reversal is the server's to judge (D-59).
+- **A put says whether keeper's editor wrote its bytes**, and one that does not say so, an older keeper's in the
+  queue too, takes the mark away first (`keeper_ports::written`). It asks the server, not this device's rows,
+  which may be behind. Until the mark is gone nothing is uploaded; the put waits in the queue and asks again at
+  each attempt, so the order holds when keeper stops in between. When the bytes are there it asks once more, for a
+  node another device made meanwhile, and the put is not let go of before that is answered. A server's own error is
+  no answer, and a refusal keeps the person's bytes in the queue. Rows that say no such name is declared are believed
+  only of a graph that is here whole.
+- **An approved proposal takes no mark.** Its bytes are the proposer's by its event, and one such save makes the file
+  outside content for good, whatever the mark says.
+- **A queued mark carries the content it was made over** (`graph_written` in the graph's queue file, version 4).
+  It is struck before the send when the file holds something else, the edit waits while that cannot be said, and
+  the file is looked at again when the node has arrived, by the next run of keeper if this one ended.
+- **A synced folder counts as bytes from elsewhere.** D-59 lets a program that writes there act as the person; the
+  write-back is stricter and takes the mark, because an agent on the same computer writes there too. The notes
+  editor writes there as well, so it notes what it wrote over what in the folder's `.keeper-sync/written`; an
+  unbroken line from the drive's bytes to the file's keeps the mark. Whoever forges such a note acts as the
+  person, as D-59 has it. The cost: a marked note edited in another editor is outside content from then on.
+- **Where nobody can take a mark away, a marked note takes no other bytes.** That is a phone, which has no graph
+  queue, and any opener of a drive that was not given the port.
+- **Not ready is read from the replica:** no collection with `keeper:module` `inbox` whose folder holds `new`, or no
+  declared `keeper:target`. Then everything is made in its place, as before. A drive's top, the domain's own
+  collection and the inbox itself are no place to be meant for.
+- **Refused:** marking a note made in the notes view or by quick capture, whose node the import makes (E04-REQ-23);
+  putting the mark back after an undo; trusting the file's last save.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative, story E04 S3.
+
 ## D-65 — A module's new action is data its view puts on the stone, and a stone records into its own drives
 
 graph-modules E03 S3: the start of a recording left the Recordings feed for a fill of its own, `recordings.create`.

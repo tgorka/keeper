@@ -41,6 +41,13 @@ export const CALENDAR_SIGN = {
   cloth: "plum",
 } as const satisfies PlaceSign;
 
+export const INBOX_SIGN = {
+  id: "inbox",
+  title: "Inbox",
+  icon: "download",
+  cloth: "amber",
+} as const satisfies PlaceSign;
+
 const bare = (sign: PlaceSign): Omit<PlaceVm, "reading"> => ({
   ...sign,
   folders: [],

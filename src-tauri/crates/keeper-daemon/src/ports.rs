@@ -105,6 +105,16 @@ pub fn open_files_here(hq: &Hq, domain: &str) -> Result<Files, String> {
     Files::new(&server, source, None, &Layout::under(&state_dir)).map_err(|error| error.to_string())
 }
 
+/// What takes the mark of a person's own writing off a file of `link`'s
+/// domain before other bytes go into it (D-59).
+pub fn marks(link: &DomainLink) -> Arc<dyn keeper_ports::written::WrittenMarks> {
+    Arc::new(keeper_graph::written::NodeMarks::new(
+        link.graph_state.clone(),
+        &link.server,
+        link.source.clone(),
+    ))
+}
+
 fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), String> {
     let Some(link) = hq.domain_link(domain) else {
         // A domain the person left says so rather than "no copy" (119.1).
@@ -142,7 +152,8 @@ fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), S
     .with_probes(keeper_files::local::Probes {
         utc_offset_minutes: chrono::Local::now().offset().local_minus_utc() / 60,
         ..keeper_files::local::Probes::default()
-    });
+    })
+    .with_marks(marks(&link));
     Ok((link, files))
 }
 

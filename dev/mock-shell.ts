@@ -222,6 +222,7 @@ import {
   TOPIC_DRIVES,
   topicRiver,
 } from "./river-fixture";
+import { inboxCall, shapeInbox } from "./river-inbox-fixture";
 import { growSearch } from "./river-search-fixture";
 import { riverTransport } from "./river-transport";
 import { transcriptionMockHandlers } from "./transcription-fixture";
@@ -10297,7 +10298,7 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  * `graph.view_node`, `graph.find`, `graph.edit` and the `graph.watch` stream. An edit kept in the
  * queue is accepted 1.5 s later with a watch tick, as the server's answer would land.
  * `?river=drives` holds its three drives, one map of them; `?river=modules` two drives of modules
- * that each name in their own way, with an agenda each (`dev/calendar-fixture.ts`), `?river=unnumbered` the same without a priority; `?river=topics` two with a topic; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
+ * that each name in their own way, with an agenda each (`dev/calendar-fixture.ts`), `?river=unnumbered` the same without a priority, `?river=inbox` the same with things waiting in their inboxes; `?river=topics` two with a topic; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
  * this device does; `?door=web` answers every edit as a proposal (E02-REQ-31).
  *
  * The search bar's `graph.search` answers over it too (`dev/river-search-fixture.ts`):
@@ -10306,7 +10307,8 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  * it answers no search and no query, and with `?stops=neuradrive` every query takes too long there.
  */
 const riverParam = new URLSearchParams(window.location.search).get("river");
-const modulesParam = riverParam === "modules" || riverParam === "unnumbered";
+const modulesParam =
+  riverParam === "modules" || riverParam === "unnumbered" || riverParam === "inbox";
 const RIVER_OPERATIONS = [
   "app.domains",
   "graph.river",
@@ -10316,6 +10318,10 @@ const RIVER_OPERATIONS = [
   "graph.cypher",
   "graph.vocabulary",
   "graph.edit",
+  "files.drives",
+  "files.ls",
+  "files.put",
+  "files.move",
 ];
 const searchParam = new URLSearchParams(window.location.search).get("search");
 const lateDrive = new URLSearchParams(window.location.search).get("late");
@@ -10330,6 +10336,14 @@ const riverFake = riverTransport({
       throw { code: "INTERNAL", reason: "graph_failed", message: "graph_failed", retryable: true };
     }
     if (target?.domain === stoppingDrive && run) return stopped(input as Cypher);
+    if (riverParam === "inbox") {
+      const answered = inboxCall(operation, input);
+      if (answered !== undefined) {
+        const changes = ["files.put", "files.move", "graph.edit"].includes(operation);
+        if (changes) setTimeout(() => riverFake.emit(), 0);
+        return answered;
+      }
+    }
     if (lateDrive === null || target?.domain !== lateDrive || performance.now() > LATE_MS) return;
     throw {
       code: "UNAVAILABLE",
@@ -10352,7 +10366,8 @@ const riverFake = riverTransport({
             ? TOPIC_DRIVES
             : [RIVER_DOMAIN],
 });
-if (modulesParam) shapeRiver(riverParam === "modules");
+if (riverParam === "inbox") shapeInbox();
+else if (modulesParam) shapeRiver(riverParam === "modules");
 else if (riverParam === "topics") topicRiver();
 else growSearch();
 function riverCall(operation: string, input: unknown): Promise<unknown> {

@@ -7998,6 +7998,10 @@
           },
           "target": {
             "$ref": "#/$defs/DomainTarget"
+          },
+          "written": {
+            "description": "Keeper's own editor wrote these bytes at the person's hand, so a note\nkeeps the mark that its text is theirs. Keeper's own window alone says\nso: from any other caller it counts as false.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -11164,9 +11168,21 @@
                     "const": "add_entry",
                     "type": "string"
                   },
+                  "target": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "text": {
                     "type": [
                       "string",
+                      "null"
+                    ]
+                  },
+                  "written": {
+                    "type": [
+                      "boolean",
                       "null"
                     ]
                   }
@@ -11174,6 +11190,22 @@
                 "required": [
                   "kind",
                   "entry_id"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "hold_entry",
+                    "type": "string"
+                  },
+                  "node_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node_id"
                 ],
                 "type": "object"
               },
@@ -11380,6 +11412,7 @@
           "set_priority",
           "set_view",
           "add_entry",
+          "hold_entry",
           "sync_document",
           "archive_tree"
         ],

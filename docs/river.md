@@ -12,6 +12,7 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 | --- | --- | --- | --- |
 | Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose one of the stone's drives, start, pause, finish; a drive that can take none is listed with the reason; the recordings of every drive, also those whose files are only on the server |
 | Calendar | the drives' module `calendar` | how many events are today | the days of every drive's calendars: a day, a week or a month, and the way from them; an event opens its page. Only where a drive has the module ([calendar.md](calendar.md)) |
+| Inbox | the drives' module `inbox`, whatever each calls it | how many wait, or are to be reviewed | what is new, in progress and to review in every drive, newest first, each with its drive and the place it is meant for; `Work on it` moves one to progress. Only where a drive has an `inbox` |
 | Messages | a stone of its own | unread, or who needs an answer | chats and agent conversations; each opens where it is read |
 | Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
@@ -41,6 +42,13 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   folder is entered where it lies.
 - **Leave out of the search…** in a stone's menu says how its folder is searched: in full, by its words or by its name.
   It deletes nothing; what it means is in [search.md](search.md#what-is-left-out).
+- **What you make waits in the inbox.** In a drive with an `inbox`, a new note and files you add from the map go to
+  `inbox/new`, tied to the place you made them on. The dialog says so, and `Put it there now` puts that one straight into
+  its place; the next one waits again. Made on All drives, a drive's top or the inbox itself, it waits without a place. In
+  a drive without an `inbox` everything goes where it always went, and a new folder always does. Files up to 2.9 MB are
+  added from the map; larger ones in Files.
+- **An agent may read a note you began in keeper** while it waits there (D-59), and nothing you uploaded. Once another
+  program or an upload changes that note, it counts as uploaded.
 - **Pin** what stands in the river with the control at its head or `P`, a file from its menu. Five flags fit. A slot keeps
   its place when another empties; right click a flag to move it or take it down.
 - **Back and Forward** are the arrows before the path, `Alt ←` and `Alt →`, `[` and `]`, or the mouse's own buttons. They
@@ -85,7 +93,7 @@ registry, called after the module:
 | `node/settings/v1` | `<module>.settings` | its settings |
 | `node/open/v1` | `<module>.open` | how it opens a node; the only one that draws |
 
-Views and new actions are mounted today: Recordings has both, the Calendar a view; the other two are declared, and nothing asks for
+Views and new actions are mounted today: Recordings has both, the Calendar and the Inbox a view; the other two are declared, and nothing asks for
 their fills yet. All four hand a fill the same `NodeSlotProps`: the `module`, the `space` it stands in, the nodes that hold its `settings`, and
 in `at` its node in each drive that has one. To add a module:
 

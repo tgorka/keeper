@@ -15,6 +15,7 @@ import type {
 export const PLACE_ORDER = [
   "recordings",
   "calendar",
+  "inbox",
   "messages",
   "companion",
   "people",

@@ -55,8 +55,9 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// The file's schema version (`PRAGMA user_version`). Version 2 adds the
 /// agent approval binding (`approval_id`, `tool_call_id`, `bound_args`);
 /// version 3 the fence's cause (`graph_fence.cause`; a fence written before
-/// it reads as `revocation`, the stricter).
-const SCHEMA_VERSION: i64 = 3;
+/// it reads as `revocation`, the stricter); version 4 what the editor wrote
+/// into the file of each marked node on its way (`graph_written`).
+const SCHEMA_VERSION: i64 = 4;
 
 /// The extension of every queue file ([`beside`]).
 pub const GRAPH_QUEUE_EXTENSION: &str = "graph-queue";
@@ -588,6 +589,18 @@ pub struct AuthorityRow {
     pub observed_at_ms: i64,
 }
 
+/// A node this device makes with the mark `keeper:written` (D-59), and the
+/// bytes keeper's editor wrote into its file: kept from the moment its edit is
+/// queued until the server holds the node and its file is seen to hold them
+/// still. A queued mark without its row is never sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Written {
+    pub node_id: String,
+    pub entry_id: String,
+    /// `sha256:<hex>`.
+    pub content_id: String,
+}
+
 /// One server, domain and actor's queue file, open.
 pub struct GraphQueue {
     conn: Connection,
@@ -636,6 +649,11 @@ CREATE TABLE IF NOT EXISTS graph_authority(\
     epoch TEXT NOT NULL, \
     digest TEXT NOT NULL, \
     observed_at INTEGER NOT NULL\
+);\
+CREATE TABLE IF NOT EXISTS graph_written(\
+    node_id TEXT PRIMARY KEY, \
+    entry_id TEXT NOT NULL, \
+    content_id TEXT NOT NULL\
 );";
 
 /// The columns version 2 added to `graph_intents` (the agent approval
@@ -861,6 +879,18 @@ impl GraphQueue {
         replaces: &[&str],
         now_ms: i64,
     ) -> Result<(), QueueError> {
+        self.enqueue_written(prepared, replaces, &[], now_ms)
+    }
+
+    /// [`GraphQueue::enqueue_replacing`] of a change that makes the marked
+    /// nodes `written`: what their files hold is kept in the same step.
+    pub fn enqueue_written(
+        &mut self,
+        prepared: &Prepared,
+        replaces: &[&str],
+        written: &[Written],
+        now_ms: i64,
+    ) -> Result<(), QueueError> {
         if prepared.request().context_id.is_some() {
             return Err(QueueError::Unbound);
         }
@@ -909,8 +939,56 @@ impl GraphQueue {
             }
         }
         insert_on(&tx, &self.binding, prepared, State::Queued, None, now_ms)?;
+        for made in written {
+            tx.execute(
+                "INSERT OR REPLACE INTO graph_written(node_id, entry_id, content_id) \
+                 VALUES (?1, ?2, ?3)",
+                params![made.node_id, made.entry_id, made.content_id],
+            )
+            .map_err(storage)?;
+        }
         tx.commit().map_err(storage)?;
         self.clean_payloads()
+    }
+
+    /// The marked nodes on their way, or not yet seen over what was written.
+    pub fn written(&self) -> Result<Vec<Written>, QueueError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT node_id, entry_id, content_id FROM graph_written ORDER BY node_id")
+            .map_err(storage)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(Written {
+                    node_id: row.get(0)?,
+                    entry_id: row.get(1)?,
+                    content_id: row.get(2)?,
+                })
+            })
+            .map_err(storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        Ok(rows)
+    }
+
+    /// The editor saved `node_id`'s file again: `to` over the `from` it had
+    /// written there. Nothing changes where it had written something else.
+    pub fn written_again(&self, node_id: &str, from: &str, to: &str) -> Result<(), QueueError> {
+        self.conn
+            .execute(
+                "UPDATE graph_written SET content_id = ?3 WHERE node_id = ?1 AND content_id = ?2",
+                [node_id, from, to],
+            )
+            .map(|_| ())
+            .map_err(storage)
+    }
+
+    /// `node_id` needs no watching any more: its mark is right, or gone.
+    pub fn forget_written(&self, node_id: &str) -> Result<(), QueueError> {
+        self.conn
+            .execute("DELETE FROM graph_written WHERE node_id = ?1", [node_id])
+            .map(|_| ())
+            .map_err(storage)
     }
 
     fn state_of(&self, request_id: &str) -> Result<State, QueueError> {
