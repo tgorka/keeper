@@ -45,7 +45,7 @@ import {
 } from "@/lib/ipc/client";
 import type { RecordingAudioSetupVm } from "@/lib/ipc/gen/RecordingAudioSetupVm";
 import type { RecordingClockVm } from "@/lib/ipc/gen/RecordingClockVm";
-import { formatSize } from "@/lib/recording-format";
+import { formatSize, outsideSaid, TIME_UNCERTAIN } from "@/lib/recording-format";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { REVEAL_LABEL } from "@/lib/stores/platform";
@@ -305,13 +305,23 @@ const isSession = (hit: RecordingHitVm, status: RecordingStatusVm): boolean =>
   (hit.absolutePath === status.outputPath || status.outputPath.endsWith(`/${hit.relativePath}`));
 
 function savedRow(state: RecordingsState, hit: SavedRecording): PlaceRow {
-  const playablePath = hit.elsewhere ? null : hit.playablePath;
-  const size = hit.durationMs === null ? formatSize(hit.totalBytes) : lengthOf(hit.durationMs);
+  const { outside } = hit;
+  // Where no drive was read, the disk says whether its sound is here.
+  const elsewhere = hit.elsewhere ?? outside?.here === false;
+  const playablePath = elsewhere ? null : hit.playablePath;
+  const detail = [
+    elsewhere ? "On the server" : null,
+    outside?.timeUncertain ? TIME_UNCERTAIN : null,
+    hit.durationMs === null ? formatSize(hit.totalBytes) : lengthOf(hit.durationMs),
+    ...(outside === undefined ? [] : outsideSaid(outside)),
+  ]
+    .filter((part) => part !== null)
+    .join(" · ");
   return {
     id: hit.sessionId,
     title: listedAs(hit.title, hit.startedTs, hit.relativePath),
-    detail: hit.elsewhere ? `On the server · ${size}` : size,
-    icon: playablePath !== null ? "play" : hit.elsewhere ? "drive" : "mic",
+    detail,
+    icon: playablePath !== null ? "play" : elsewhere ? "drive" : "mic",
     drive: driveOf(hit.domain ?? driveAt(state, hit.profileId)?.domain),
     atMs: hit.startedTs,
     target:

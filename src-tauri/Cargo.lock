@@ -4442,6 +4442,7 @@ dependencies = [
  "keeper-graph-protocol",
  "keeper-kce",
  "keeper-llm",
+ "keeper-paths",
  "keeper-ported",
  "keeper-ports",
  "keeper-replica",

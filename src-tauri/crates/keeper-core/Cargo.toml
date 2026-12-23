@@ -44,6 +44,8 @@ thiserror = { workspace = true }
 keeper-graph-protocol = { path = "../keeper-graph-protocol" }
 # The drive-file rules and the not-instructions sentence (117.1).
 keeper-files-api = { path = "../keeper-files-api" }
+# The one reader of an RFC 3339 stamp, which the files crates need too (D-66).
+keeper-paths = { path = "../keeper-paths" }
 # Homed here as the architectural owner (AD-6); not yet exercised in Story 1.1.
 matrix-sdk = { workspace = true }
 matrix-sdk-ui = { workspace = true }
