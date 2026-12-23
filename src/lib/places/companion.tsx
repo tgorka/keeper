@@ -37,11 +37,12 @@ import {
   watchCompanion,
 } from "@/lib/stores/companion";
 import { type DriveFolder, findSessionsFolders, useDriveFolders } from "./drive-folders";
+import { COMPANION_SIGN, loadingPlace } from "./later";
 import { leadTo } from "./leads";
 import { publishedStore, publishPlace } from "./published";
 import { useSeen } from "./views-here";
 
-const ID = "companion";
+const ID = COMPANION_SIGN.id;
 const MESSAGES = "messages";
 
 export interface CompanionGo {
@@ -243,10 +244,7 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
   ].filter((part) => part !== null);
 
   return {
-    id: ID,
-    title: "Companion",
-    icon: "agent",
-    cloth: "jade",
+    ...COMPANION_SIGN,
     folders: state.folders.flatMap(({ link }) => (link === null ? [] : [link])),
     reading,
     face: {
@@ -344,6 +342,8 @@ function useNow(ticking: boolean): number {
   return now;
 }
 
+const LOADING = loadingPlace(COMPANION_SIGN);
+
 /** Publishes Companion while the map is on screen, the companion is on and connected. */
 export function CompanionPlace() {
   const on = useCompanion((s) => s.on);
@@ -359,13 +359,15 @@ export function CompanionPlace() {
     (s) => s.places.find(({ id }) => id === MESSAGES)?.reading.text ?? null,
   );
   const seen = useSeen(ID);
+  /** The first look ended, whatever it found: until then nobody knows whether there is a place. */
+  const [looked, setLooked] = useState(false);
   const here = companionHere({ on, status, active });
   const { folders } = useDriveFolders(here ? findSessionsFolders : null);
   const nowMs = useNow(here && seen && active?.live !== true);
 
   // Coming to the map is asking whether there is a place; so is connecting in Settings over it.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `told` is the ask to look again.
-  useEffect(() => void lookAtCompanion(), [told]);
+  useEffect(() => void lookAtCompanion().finally(() => setLooked(true)), [told]);
   // Nobody sees the flag or the stone: nothing is waited for. Connected, it is asked for anew and not
   // when a failed wait would have been asked again.
   const follows = seen && on === true;
@@ -407,7 +409,8 @@ export function CompanionPlace() {
       }),
     [on, status, active, shelf, other, archived, acting, folders, messages, nowMs],
   );
-  useEffect(() => publishPlace(ID, vm), [vm]);
+  const loading = on === true && !looked;
+  useEffect(() => publishPlace(ID, vm ?? (loading ? LOADING : null)), [vm, loading]);
   useEffect(() => () => publishPlace(ID, null), []);
   return null;
 }

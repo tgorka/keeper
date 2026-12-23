@@ -1,0 +1,91 @@
+import { act, cleanup, render } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { laterFeed, loadingPlace, PEOPLE_SIGN } from "./later";
+import { drawnStore, publishedStore, publishPlace, showPlaces } from "./published";
+
+vi.mock("@/lib/failure", () => ({ logFailure: () => () => {} }));
+
+const place = () => publishedStore.getState().places.find(({ id }) => id === "people");
+const settle = () => act(() => vi.advanceTimersByTimeAsync(0));
+
+/** A feed that publishes one thing, and the promise its code comes by. */
+function late() {
+  let come: () => void = () => {};
+  let fail: () => void = () => {};
+  function Feed() {
+    publishPlace("people", { ...loadingPlace(PEOPLE_SIGN), title: "Loaded" });
+    return null;
+  }
+  const load = vi.fn(
+    () =>
+      new Promise<{ default: typeof Feed }>((resolve, reject) => {
+        come = () => resolve({ default: Feed });
+        fail = () => reject(new Error("no chunk"));
+      }),
+  );
+  return { load, Late: laterFeed(PEOPLE_SIGN, load), come: () => come(), fail: () => fail() };
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  drawnStore.setState({ drawn: false });
+});
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe("a feed that comes after the map", () => {
+  it("is not asked for before the map has drawn, and says that it is loading", async () => {
+    const { load, Late, come } = late();
+    render(<Late />);
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(load).not.toHaveBeenCalled();
+    expect(place()?.reading.text).toBe("Loading");
+    expect(place()?.face.empty).toBe("Loading People.");
+
+    // The map says that it shows no place: it has drawn all the same.
+    act(() => showPlaces([]));
+    expect(load).not.toHaveBeenCalled();
+    await settle();
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(place()?.reading.text).toBe("Loading");
+    come();
+    await settle();
+    expect(place()?.title).toBe("Loaded");
+  });
+
+  it("says that it did not come, and tries again when asked", async () => {
+    const { load, Late, come, fail } = late();
+    render(<Late />);
+    act(() => showPlaces([]));
+    await settle();
+    fail();
+    await settle();
+    expect(place()?.reading).toMatchObject({ tone: "warn", text: "Not loaded" });
+    expect(place()?.face.empty).toBe("People could not be loaded.");
+    expect(load).toHaveBeenCalledTimes(1);
+
+    act(() => void place()?.face.acts[0]?.run());
+    expect(place()?.reading.text).toBe("Loading");
+    await settle();
+    come();
+    await settle();
+    expect(place()?.title).toBe("Loaded");
+  });
+
+  it("goes with the map, and is there at once when that comes back", async () => {
+    const { load, Late, come } = late();
+    const first = render(<Late />);
+    act(() => showPlaces([]));
+    await settle();
+    first.unmount();
+    expect(place()).toBeUndefined();
+    come();
+    await settle();
+    expect(place()).toBeUndefined();
+    render(<Late />);
+    expect(place()?.title).toBe("Loaded");
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+});

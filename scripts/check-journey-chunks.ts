@@ -22,6 +22,9 @@
  * - what only a press loads (the Cypher panel, the inspector, a file's viewer): every other dynamic
  *   chunk of that folder, each by name with what it brings beside the river, against 30 KB. A person
  *   who never writes a query does not wait for the panel, and it cannot grow unseen;
+ * - what comes by itself once the map has drawn (`AFTER_MAP`: a place's feed behind `laterFeed`), each by
+ *   name with what it brings beside the river, against 30 KB: it does not hold the map up, and it
+ *   cannot grow unseen either;
  * - what such a chunk loads by an `import()` of its own from elsewhere, a library or another part of
  *   keeper: each by name and size, and only what `ELSEWHERE` below allows, with its reason. Anything
  *   else fails, so no weight leaves the count by moving out of the folder;
@@ -30,9 +33,10 @@
  * - the derived set without PNG fallbacks against 6 MB.
  *
  * What it cannot see: when an `import()` runs. It reads which chunk asks for which, so one the river
- * made by itself as it opens would be taken for a press's. There is none, and none may be added: what
- * the river loads without a press belongs in its own chunk, where it is counted. A press's parts are
- * loaded through `pressed.ts`, whose tests hold it to that.
+ * made by itself as it opens would be taken for a press's. There is none but those `AFTER_MAP` names,
+ * whose tests (`src/lib/places/later.test.tsx`) hold them to come after the map: whatever else the
+ * river loads without a press belongs in its own chunk, where it is counted. A press's parts are loaded
+ * through `pressed.ts`, whose tests hold it to that.
  *
  * Run: bun run check:journey-chunks
  */
@@ -89,13 +93,20 @@ export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string 
   },
 ];
 
+/** The feeds that come once the map has drawn, by the module `feeds.tsx` asks for. */
+export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
+  { name: "Companion", module: /\/src\/lib\/places\/companion\.tsx$/ },
+  { name: "People", module: /\/src\/lib\/places\/people\.tsx$/ },
+];
+
 const KB = 1024;
 const MB = 1024 * 1024;
 
-/** OKR-6's lines (spine RJ/AD-9, RJ/AD-13), and the most one press may load. */
+/** OKR-6's lines (spine RJ/AD-9, RJ/AD-13), and the most one press or one later feed may load. */
 export const BUDGETS = {
   lazyJs: { passable: 120 * KB, good: 90 * KB },
   pressedJs: { passable: 30 * KB },
+  laterJs: { passable: 30 * KB },
   sceneAvif: { passable: 2.5 * MB, good: 1.2 * MB },
   sceneWebp: { passable: 2.5 * MB },
   derived: { passable: 6 * MB },
@@ -125,6 +136,8 @@ export interface JourneyChunkReport {
   lazyLine: string;
   /** What only a press loads, by facade: a line each. */
   pressed: { name: string; gzipBytes: number; line: string }[];
+  /** What comes once the map has drawn, by {@link AFTER_MAP}'s names: a line each. */
+  later: { name: string; gzipBytes: number; line: string }[];
   /** What those chunks load from outside the journey's folder: a line each, and whether it may. */
   elsewhere: { name: string; gzipBytes: number; line: string; allowed: boolean }[];
   lazyOk: boolean;
@@ -213,9 +226,29 @@ export function analyseJourneyChunks(
     .sort((a, b) => b.gzipBytes - a.gzipBytes);
   lazyOk &&= pressed.every(({ gzipBytes }) => gzipBytes <= BUDGETS.pressedJs.passable);
 
+  const laterChunks = AFTER_MAP.flatMap(({ name, module }) =>
+    chunks
+      .filter((chunk) => !lazy.has(chunk.fileName) && holds(chunk, module))
+      .map((chunk) => ({ name, chunk })),
+  );
+  const later = laterChunks.map(({ name, chunk }) => {
+    const gzipBytes = gzipped(brought([chunk], lazy).values());
+    const { passable } = BUDGETS.laterJs;
+    const verdict = gzipBytes <= passable ? "OK" : "OVER";
+    return {
+      name,
+      gzipBytes,
+      line: `loaded after the map, ${name}: ${kb(gzipBytes)} gzip / ${kb(passable)} (${verdict})`,
+    };
+  });
+  lazyOk &&= later.every(({ gzipBytes }) => gzipBytes <= BUDGETS.laterJs.passable);
+
   // Everything the river, the feeds and those parts ask for by an `import()` that is none of them. What
   // such a chunk loads later is its own part of keeper's.
-  const own = new Map([...lazy, ...brought(parts, lazy)]);
+  const own = new Map([
+    ...lazy,
+    ...brought([...parts, ...laterChunks.map(({ chunk }) => chunk)], lazy),
+  ]);
   const asked = new Map<string, ChunkFacts[]>();
   for (const fileName of new Set([...own.values()].flatMap((chunk) => chunk.dynamicImports))) {
     const chunk = byFile.get(fileName);
@@ -249,6 +282,7 @@ export function analyseJourneyChunks(
     lazyGzipBytes,
     lazyLine,
     pressed,
+    later,
     elsewhere,
     lazyOk,
   };
@@ -465,7 +499,10 @@ async function main(): Promise<number> {
   if (report.lazyChunks.length > 0) {
     console.log(`journey lazy chunks: ${report.lazyChunks.join(", ")}`);
   }
-  for (const line of [report.lazyLine, ...report.pressed.map((one) => one.line)]) {
+  for (const line of [
+    report.lazyLine,
+    ...[...report.pressed, ...report.later].map((one) => one.line),
+  ]) {
     (line.endsWith("(OVER)") || line.includes("NO JOURNEY") ? console.error : console.log)(line);
   }
   for (const { line, allowed } of report.elsewhere) {

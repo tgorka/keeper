@@ -510,6 +510,14 @@ describe("the People feed", () => {
     vi.useRealTimers();
   });
 
+  it("is loading until its drives were looked at, and then no place where nobody is", async () => {
+    held = { harbor: [] };
+    render(<PeoplePlace />);
+    expect(place()?.reading.text).toBe("Loading");
+    await later();
+    expect(place()).toBeUndefined();
+  });
+
   it("looks once for whether there is a place, and follows the drives only while it is seen", async () => {
     render(<PeoplePlace />);
     await later(600_000);

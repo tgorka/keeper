@@ -320,6 +320,28 @@ describe("check:journey-chunks' analysis (INV-15, E02-REQ-07)", () => {
     expect(report.elsewhere[0]?.line).toMatch(/big\/index\.js: \d+\.\d KB gzip \(NOT ALLOWED/);
   });
 
+  it("counts a feed that comes after the map apart from the river, against a line of its own", () => {
+    const PEOPLE = "/repo/src/lib/places/people.tsx";
+    const [light, heavy] = [20, 40].map((kib) =>
+      analyse(loading(PEOPLE, { code: noise(kib) }, FEEDS)),
+    );
+    expect(light?.ok).toBe(true);
+    expect(light?.lazyChunks).not.toContain("assets/elsewhere-x.js");
+    expect(light?.elsewhere).toEqual([]);
+    expect(light?.later[0]?.line).toMatch(
+      /^loaded after the map, People: 2\d\.\d KB gzip \/ 30\.0 KB \(OK\)$/,
+    );
+    expect(heavy?.ok).toBe(false);
+    expect(heavy?.later[0]?.line).toMatch(/\(OVER\)$/);
+    // What such a feed asks for in its turn is looked at too.
+    const chunks = loading(PEOPLE, { code: "1", dynamicImports: ["assets/more-x.js"] }, FEEDS);
+    const report = analyse([
+      ...chunks,
+      chunk("assets/more-x.js", { isDynamicEntry: true, facadeModuleId: `${NM}/big/index.js` }),
+    ]);
+    expect(report.elsewhere.map(({ allowed }) => allowed)).toEqual([false]);
+  });
+
   it("fails on another part of keeper that a panel or a feature loads", () => {
     for (const from of [PANEL, FEEDS]) {
       const report = analyse(loading("/repo/src/components/notes/notes-pane.tsx", {}, from));

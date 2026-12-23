@@ -44,10 +44,11 @@ import {
 import { accountStatusStore } from "@/lib/stores/account-status";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import { useCompanion } from "@/lib/stores/companion";
+import { loadingPlace, PEOPLE_SIGN } from "./later";
 import { publishedStore, publishPlace } from "./published";
 import { useSeen } from "./views-here";
 
-const ID = "people";
+const ID = PEOPLE_SIGN.id;
 const MESSAGES = "messages";
 
 export interface PeopleGo {
@@ -341,10 +342,7 @@ export function peopleVm(state: PeoplePlaceState): PlaceVm | null {
   const over = drives.some(({ more }) => more);
   const unread = drives.flatMap(({ failed }) => (failed === null ? [] : [failed]));
   const place = {
-    id: ID,
-    title: "People",
-    icon: "person" as const,
-    cloth: "green" as const,
+    ...PEOPLE_SIGN,
     folders: [],
     reading: {
       tone: "quiet" as const,
@@ -489,6 +487,8 @@ function watchDrives(
   };
 }
 
+const LOADING = loadingPlace(PEOPLE_SIGN);
+
 /** Publishes People while the map is on screen and a drive on this device holds a person. */
 export function PeoplePlace() {
   const state = useStore(peopleStore);
@@ -510,13 +510,16 @@ export function PeoplePlace() {
   const seen = useSeen(ID);
   const { chosen, drives } = state;
   const here = peopleHere(drives);
+  /** The first look ended, whatever it found: until then nobody knows whether there is a place. */
+  const [looked, setLooked] = useState(drives !== null);
   /** Rises when a drive said that it changed. */
   const [changed, setChanged] = useState(0);
 
   // Coming to the map is asking whether there is a place; seeing it again, whether it still is so.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `changed` is the ask to read again.
   useEffect(() => {
-    if (seen || peopleStore.getState().drives === null) void lookForPeople();
+    if (!seen && peopleStore.getState().drives !== null) return;
+    void lookForPeople().finally(() => setLooked(true));
   }, [seen, changed]);
 
   const held = JSON.stringify((drives ?? []).map(({ server, domain }) => ({ server, domain })));
@@ -562,7 +565,7 @@ export function PeoplePlace() {
     const said = companionOn === false ? { ...about, conversations: null } : about;
     return peopleVm({ ...state, about: said, accounts, messages, go });
   }, [state, companionOn, accounts, messages]);
-  useEffect(() => publishPlace(ID, vm), [vm]);
+  useEffect(() => publishPlace(ID, vm ?? (looked ? null : LOADING)), [vm, looked]);
   useEffect(() => () => publishPlace(ID, null), []);
   return null;
 }

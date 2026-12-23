@@ -46,6 +46,9 @@ A feature is **data**, never a component on the map. To add one:
    `publishPlace("<id>", vm)` in an effect, `null` when the feature is not on this device. Put the making of the `PlaceVm`
    in a pure function and test that over every state.
 2. Add it to `PLACE_FEEDS` (`feeds.tsx`) and its id to `PLACE_ORDER` (`published.ts`).
+3. If `bun run check:journey-chunks` then finds that opening the river loads too much, let the feed come later: wrap it in
+   `laterFeed` (`later.tsx`) and name it in the check's `AFTER_MAP`. It is asked for once the map has drawn, and its place
+   says "Loading" until it knows what it holds.
 
 The map draws it: flag, stone, strip on its folder, neighbours with named edges. `PlaceVm` is
 `src/components/graph-journey/places/contract.ts`. Before writing one, answer five questions:
