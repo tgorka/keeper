@@ -6403,13 +6403,25 @@ async fn activate(
     // mutations are low-frequency and every subscriber re-reads authoritative rows, so
     // a `Lagged` receiver only re-snapshots.
     let (outbox_tx, _) = tokio::sync::broadcast::channel::<OutboxChange>(64);
+    //
+    // Beside it, and gone with it, the drafts are taken back that the server must not
+    // have (companion E05).
+    let held = run_outbox_scheduler(
+        client.clone(),
+        account_id.to_owned(),
+        platform.clone(),
+        outbox_tx.clone(),
+    );
+    let drafts = platform
+        .data_dir()
+        .map(|data_dir| drafts::empty_old(client.clone(), account_id.to_owned(), data_dir));
     let outbox_scheduler = tokio::spawn(
-        run_outbox_scheduler(
-            client.clone(),
-            account_id.to_owned(),
-            platform.clone(),
-            outbox_tx.clone(),
-        )
+        async move {
+            match drafts {
+                Ok(drafts) => drop(tokio::join!(held, drafts)),
+                Err(_) => held.await,
+            }
+        }
         .instrument(tracing::info_span!("outbox_scheduler", account_id = %account_id)),
     );
 

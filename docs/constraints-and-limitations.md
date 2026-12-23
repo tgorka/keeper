@@ -14,7 +14,8 @@ risk sections.
 - **iMessage without your own Mac.** Every relay/spoof approach is dead (Beeper Mini
   precedent). Supported path: `beeper/platform-imessage` (MIT) running on the user's own Mac.
 - **Cross-protocol server-side drafts.** Keeper is client-only; drafts live locally +
-  mirrored to per-room Matrix account data. A "draft bridge"/server app would be a separate
+  mirrored to per-room Matrix account data, for rooms known to be unencrypted: account data is
+  never end-to-end encrypted (`docs/messages.md`). A "draft bridge"/server app would be a separate
   project by design.
 
 ## Should not do (deliberate policy)

@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use crate::homeserver::Homeserver;
 use crate::person::{Person, View};
 use crate::steps::Asked;
-use crate::world::{until, Report, World};
+use crate::world::{found_in, until, Report, World};
 
 const GROUP: &str = "Kept over versions";
 /// Seconds keeper holds what is sent. The next build looks for it before it opens, so
@@ -154,10 +154,42 @@ impl<'a> Visit<'a> {
             went_back,
             note: world,
         };
+        visit.what_was_typed_is_taken_back(kept["typed"].as_str().expect("words"));
         visit.everything_is_read();
         visit.each_is_sent_once();
         visit.talk();
         visit
+    }
+
+    /// Builds before companion E05 left what is typed at the server, readable, in an
+    /// encrypted room too. This one empties that by itself, and keeps it for Ben where
+    /// he has no draft here.
+    fn what_was_typed_is_taken_back(&mut self, typed: &str) {
+        let held = |visit: &Self| {
+            let mut held = visit.server.drafts(&visit.ben.id);
+            held.retain(|(_, draft)| !draft.is_empty());
+            held
+        };
+        let was = held(self);
+        if was.is_empty() {
+            self.report
+                .holds("the last build left no draft at the server", true, ());
+            return;
+        }
+        let draft = |visit: &Self| {
+            let (data, account) = (&visit.ben.data, &visit.ben.account);
+            registry::get_draft(data, account, &visit.room).expect("keeper's file")
+        };
+        let own = draft(self);
+        let gone = || held(self).is_empty().then_some(());
+        let (_, took) = until("the server's draft is emptied", gone, || {
+            format!("{:?}", held(self))
+        });
+        self.report
+            .took("a draft an older build left at the server is emptied", took);
+        let wanted = own.unwrap_or_else(|| typed.to_owned());
+        self.report
+            .is("and Ben has it here", draft(self), Some(wanted));
     }
 
     /// Both read everything that was ever said, what came while no keeper ran, what
@@ -165,6 +197,7 @@ impl<'a> Visit<'a> {
     fn everything_is_read(&mut self) {
         for person in [&self.ana, &self.ben] {
             let view = person.open(&self.room);
+            person.scroll_up(&view);
             for said in &self.said {
                 self.report.quietly("read", true, view.shows(said));
             }
@@ -261,6 +294,12 @@ impl<'a> Visit<'a> {
         self.ben
             .wait(kept.mirror_draft(&self.ben.account, &self.room, &typed))
             .expect("what is typed is kept");
+        let clear = found_in(&self.note.server, &[typed.clone()]);
+        self.report.holds(
+            "what is typed and not sent is in no file of the server's",
+            clear.is_empty(),
+            clear,
+        );
         self.ben.quit();
         self.server.down();
 

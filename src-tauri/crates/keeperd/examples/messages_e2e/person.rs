@@ -370,6 +370,17 @@ impl Person {
         }
     }
 
+    /// Scroll `view` up to where its room begins, page by page as the page does.
+    #[track_caller]
+    pub fn scroll_up(&self, view: &View) {
+        let manager = self.manager();
+        let page = || manager.paginate_backwards(&self.account, &view.room, view.id, 40);
+        let begins = || self.wait(page()).expect("older messages").then_some(());
+        until("the beginning of the room", begins, || {
+            format!("{:#?}", view.lines())
+        });
+    }
+
     pub fn close(&self, view: View) {
         self.wait(self.manager().unsubscribe_timeline(&self.account, view.id));
     }

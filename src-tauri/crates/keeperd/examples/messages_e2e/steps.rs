@@ -65,6 +65,7 @@ pub fn run(world: &World, asked: &Asked) {
     run.a_bridge_tells_of_its_room();
     run.nothing_is_read_unasked();
     run.a_programs_draft_is_the_persons_to_send();
+    run.what_is_typed_stays_here();
     run.signing_out_leaves_nothing();
     run.the_logs_hold_no_words();
     run.report.end();
@@ -1647,9 +1648,56 @@ impl<'a> Run<'a> {
         self.ben.close(ben_sees);
     }
 
-    /// Step 9: signing out, and what stays in the data folder.
+    /// Step 9: what Ana types and does not send, by the call her composer makes a second
+    /// after the last key. In the encrypted group none of it leaves; in the bridge's
+    /// channel, which is not encrypted, it follows her to her other devices.
+    fn what_is_typed_stays_here(&mut self) {
+        self.report.step("9. what is typed and not sent");
+        let (group, channel) = (self.group.clone(), self.portal.clone());
+        let (ana, account) = (self.ana.id.clone(), self.ana.account.clone());
+        let typed = self.whisper("half a thought about the lamp");
+        let open = "half a word for the channel".to_owned();
+        self.said.push(open.clone());
+        let mark = self.server.mark_when_quiet(&ana);
+        let mirror = |room: &str, text: &str| {
+            let mirroring = self.ana.manager().mirror_draft(&account, room, text);
+            self.ana.wait(mirroring).expect("the page's call");
+        };
+        mirror(&group, &typed);
+        mirror(&channel, &open);
+        std::thread::sleep(Duration::from_secs(2));
+        self.report.is(
+            "the server holds what was typed in the channel, and no other draft",
+            self.server.drafts(&ana),
+            vec![(channel.clone(), open)],
+        );
+        let asked = self.server.asked(mark, &ana);
+        let drafts = asked.iter().filter(|asked| asked.path.contains("draft"));
+        let drafts: Vec<_> = drafts.map(|asked| asked.path.clone()).collect();
+        self.report.holds(
+            "it was not even told that something is typed in the group",
+            drafts.len() == 1 && !drafts[0].contains(group.trim_start_matches('!')),
+            drafts,
+        );
+        let clear = found_in(&self.world.server, &[typed]);
+        self.report.holds(
+            "and no file of the server's has a word of it",
+            clear.is_empty(),
+            clear,
+        );
+        for room in [&group, &channel] {
+            let clearing = self.ana.manager().clear_draft_mirror(&account, room);
+            self.ana.wait(clearing).expect("the page's call");
+        }
+        let held = self.server.drafts(&ana);
+        let empty = held.iter().all(|(_, draft)| draft.is_empty());
+        self.report
+            .holds("once it is sent, the server's is empty", empty, held);
+    }
+
+    /// Step 10: signing out, and what stays in the data folder.
     fn signing_out_leaves_nothing(&mut self) {
-        self.report.step("9. signing out");
+        self.report.step("10. signing out");
         let room = self.group.clone();
         let (ana, account) = (self.ana.id.clone(), self.ana.account.clone());
         let platform = self.ana.platform();
