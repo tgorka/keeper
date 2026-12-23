@@ -639,13 +639,15 @@ only what is new is written, in the next part. When the person asks for the conv
 (`companion.save`), every part of it that is missing is written again. Moving the file out of
 `conversations/`, or giving it another name, is deleting it here.
 
-**The file.** `conversations/<YYYY-MM-DD>-<HHMM>-<title slug>-<first 8 of thread id>.md`, in
-local time of when the conversation began; the whole id when another conversation holds that
-name (its beginning and its SHA-256 when it is longer than 64 characters). It is written 5 s
-after a run ends, when the conversation is settled or archived, and — after keeper starts or
-reconnects, and whenever the drives change (a drive arrives, a sessions folder is pinned) — for
-whatever ended meanwhile or could not be written, the archived and the long-settled
-conversations among it. At most once in 5 s.
+**The file.** `conversations/<YYYY-MM-DD>-<HHMM>-<title slug>-<8 characters>.md`, in local time
+of when the conversation began. The eight are the first of the conversation's id; the ids that
+agents make (`mcp:launch:…`, `thread:delegated-task:…`) all begin alike and hold what a name
+cannot, and of those they are the first of its SHA-256. When another conversation holds that name
+it is the whole id (its beginning and its SHA-256 when a name cannot hold it, or it is longer than
+64 characters). It is written 5 s after a run ends, when the conversation is settled or archived,
+and — after keeper starts or reconnects, and whenever the drives change (a drive arrives, a
+sessions folder is pinned) — for whatever ended meanwhile or could not be written, the archived
+and the long-settled conversations among it. At most once in 5 s.
 
 ```markdown
 ---

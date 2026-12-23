@@ -33,6 +33,14 @@ use command_fds::CommandFdExt as _;
 /// The variable naming the shell's end of the pair.
 pub const SHELL_FD_VAR: &str = "KEEPER_SHELL_FD";
 
+/// How keeperd's unit has glibc keep freed memory. Measured for keeperd alone,
+/// so the window it starts has none of them.
+pub(crate) const ALLOCATOR_VARS: [&str; 3] = [
+    "MALLOC_ARENA_MAX",
+    "MALLOC_MMAP_THRESHOLD_",
+    "MALLOC_TRIM_THRESHOLD_",
+];
+
 /// A debug build's override of the shell's executable, for tests.
 #[cfg(debug_assertions)]
 pub const SHELL_BIN_VAR: &str = "KEEPER_SHELL_BIN";
@@ -112,6 +120,9 @@ impl ShellStarter {
             // (`Type=notify`, E03 S1): the window never speaks for keeperd.
             .env_remove("NOTIFY_SOCKET")
             .kill_on_drop(false);
+        for ours in ALLOCATOR_VARS {
+            command.env_remove(ours);
+        }
         command.preserved_fds(vec![theirs]);
         let child = command.spawn()?;
         // The parent's copy, still owned by `command`, read back (never
@@ -227,6 +238,31 @@ mod tests {
             .unwrap()
             .expect("a line");
         assert_eq!(line, "notify=unset");
+        let mut child = started.child;
+        let _ = child.wait().await;
+    }
+
+    /// What the unit tells glibc about keeperd's memory is not the window's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_window_never_gets_keeperds_allocator_settings() {
+        // Values no child of another test is hurt by.
+        for name in ALLOCATOR_VARS {
+            std::env::set_var(name, "1048576");
+        }
+        let script = r#"echo "${MALLOC_ARENA_MAX-no} ${MALLOC_MMAP_THRESHOLD_-no} ${MALLOC_TRIM_THRESHOLD_-no}" >&"$KEEPER_SHELL_FD""#;
+        let started = ShellStarter::command("bash", &["-c", script])
+            .start()
+            .expect("the shell starts");
+        for name in ALLOCATOR_VARS {
+            std::env::remove_var(name);
+        }
+        let mut lines = BufReader::new(started.stream).lines();
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("the child writes")
+            .unwrap()
+            .expect("a line");
+        assert_eq!(line, "no no no");
         let mut child = started.child;
         let _ = child.wait().await;
     }

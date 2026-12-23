@@ -42,6 +42,7 @@ import {
   hqStatusSubscribe,
   hqStatusUnsubscribe,
 } from "@/lib/ipc/client";
+import { takeDraft, useKeptDraft } from "@/lib/kept-drafts";
 import { runAgentCommand } from "@/lib/stores/agent-commands";
 import { agentSessionsStore, useAgentSessionsStore } from "@/lib/stores/agent-sessions";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
@@ -94,6 +95,26 @@ export function SessionView({
   useBarFold(readOnlyBar, vm?.readOnly === true);
   const { phone } = useShellLayout();
   const { database, sessionId } = target;
+  const draftKey = JSON.stringify(["session", database, sessionId]);
+  const written = useRef("");
+  // While one is on its way it is not unsaved: had again, it could be sent twice.
+  const sending = useRef(0);
+  const whileSending = async <T,>(send: Promise<T>): Promise<T> => {
+    sending.current += 1;
+    try {
+      return await send;
+    } finally {
+      sending.current -= 1;
+    }
+  };
+  useKeptDraft(() =>
+    sending.current > 0 || written.current === "" ? null : { key: draftKey, text: written.current },
+  );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: once, into the composer just mounted
+  useEffect(() => {
+    const kept = takeDraft(draftKey);
+    if (kept !== null) stores.composer.getState().restore(database, sessionId, kept.text);
+  }, []);
   // Drives… in the list's right-click menu asks for this view's menu. Rust's first view of this
   // session answers it: with drives the menu opens; without (the role or the agent's profile
   // changed since the row was drawn) the request is dropped, so it never opens later on its own.
@@ -745,12 +766,16 @@ export function SessionView({
                 accountId={database}
                 roomId={sessionId}
                 disabled={!vm?.complete}
-                onSendAttachments={attach}
+                onDraftChange={(body) => {
+                  written.current = body;
+                }}
+                // A session's files carry the words as their caption, so none ever follow.
+                onSendAttachments={(files, caption) => whileSending(attach(files, caption))}
                 resolveCommand={(draft) => agentCommandPreview(target, draft)}
                 onCommand={async ({ name, args }) => {
                   try {
                     const line = `/${name}${args === null ? "" : ` ${args}`}`;
-                    const result = await runCommand(name, line);
+                    const result = await whileSending(runCommand(name, line));
                     return result.message ? { tone: "done", message: result.message } : null;
                   } catch (raw) {
                     // A refused `/stop` from under the banner is said there, once.
@@ -763,7 +788,9 @@ export function SessionView({
                 }}
                 resolveMention={resolveMention}
                 onSend={async (body) => {
-                  await fromUnderBanner(() => agentSendLine(target, body, declines, ...noted()));
+                  await whileSending(
+                    fromUnderBanner(() => agentSendLine(target, body, declines, ...noted())),
+                  );
                 }}
                 attachmentPreview={attachmentDraft.preview}
                 sendAccessory={vm && <SessionContextTrigger context={vm.context} />}

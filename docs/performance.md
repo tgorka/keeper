@@ -227,6 +227,48 @@ RSS stays flat at about 15 MiB. Wakeups fall to **about 0.6 per second** (371 sw
 about 10: the 200 ms poll is gone, and what is left is the fallback read and the runtime's timers. The
 earlier flag is closed; a zero-wakeup idle would need the fallback removed, which is the switch's to decide.
 
+## keeperd's memory after its rounds (story 5.10)
+
+keeperd looks at every drive again and again: a round every 30 seconds or so, a write-back pass at least
+every 60. For a drive with a folder here each of them may read the drive's whole list of files, which for
+175,000 of them takes some 160 MB for a few seconds. glibc keeps what a thread freed in that thread's arena,
+and there may be eight arenas a core. So the memory grew with every thread that had once done it, and with
+the first questions of one letter on each: on a real computer from 1.5 GB after a start, the embedding model
+included, to 3.0 GB, where it stayed.
+
+The unit therefore says `MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=262144 MALLOC_TRIM_THRESHOLD_=1048576`.
+
+- **Where:** a copy of that drive, no network, its folder read-only, a release build on Linux with glibc and
+  16 cores, 2026-12-22. `RssAnon` of `/proc/self/status`, without the embedding model.
+- **What:** 12 rounds one after another, 12 write-back passes on a thread of their own, then three times
+  eight rounds at once, which keeperd never does.
+
+| | as glibc does it | two arenas | two, and the thresholds | four, and the thresholds |
+| --- | --- | --- | --- | --- |
+| Before | 43 MB | 43 MB | 43 MB | 43 MB |
+| After 12 rounds | 629 MB | 397 MB | 346 MB | 496 MB |
+| After 12 passes more | 815 MB | 408 MB | 346 MB | 490 MB |
+| At rest in the end | 1,168 MB | 415 MB | 359 MB | 664 MB |
+
+On the real computer, with three drives of which this is the largest, `RssAnon` of the running service:
+
+| After a start | as glibc does it | with the settings |
+| --- | --- | --- |
+| 7 minutes | 2,352 MB | 482 MB |
+| 14 minutes | 2,652 MB | 481 MB |
+| then, with the embedding model read | included above | 1,202 MB |
+
+The model is read when it is first asked for, some 860 MB, and had been within seconds in the first case. The
+rest of the difference, 1.4 GB, is more than the copy shows, as the window's own calls read there too.
+
+What it costs, in the same setting: 160 usual searches take 0.3 to 0.5 s with and without it. 160 questions of
+one letter, which find everything, take as long one by one, and eight at once 17 to 19 s instead of 7 to 11.
+Passages are embedded as fast, within the noise of the machine, and the vectors are the same.
+
+The model was suspected first and is not the cause: 1,200 passages of every length left it at 883 MB, 18 MB
+more than when it was read. Nothing of this is needed on macOS, whose allocator has no such arenas; it was not
+measured there. keeper's window without keeperd, which does the rounds itself, does not get the settings.
+
 ## keeperd at idle on macOS (story E03 S2, E03-REQ-14)
 
 keeper's background service under its per-user LaunchAgent, idle for 10 minutes with the wire on

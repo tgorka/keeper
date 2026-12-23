@@ -375,6 +375,10 @@ pub enum GrantState {
     None,
 }
 
+/// The most characters of a conversation's id: as many as the server's own
+/// router takes in one segment of an address.
+pub const THREAD_ID_MAX: usize = 512;
+
 /// Where the companion window goes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum WindowTarget {

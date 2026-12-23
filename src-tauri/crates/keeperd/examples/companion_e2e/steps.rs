@@ -14,7 +14,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::drive;
 use crate::keeper::{bytes, connections, connections_seen, time, Keeper, Refused};
-use crate::t3::T3;
+use crate::t3::{agents_ids, T3};
 use crate::view::{View, LABEL as WINDOW_LABEL};
 use crate::world::{within, Report, World};
 
@@ -24,6 +24,9 @@ const SCOPES: [&str; 2] = ["orchestration:operate", "orchestration:read"];
 /// What the person called their project and conversations: in no status.
 const PROJECT: &str = "Harbor plan";
 const OPENING: &str = "Move the opening dates";
+/// What an agent called what it began, and the start of a title with a key in it.
+const AGENTS: &str = "Count the crates";
+const KEYED: &str = "Berth map";
 
 /// A change in T3 shows in keeper within this (E01-REQ-07).
 const SHOWN: Duration = Duration::from_secs(2);
@@ -183,10 +186,12 @@ pub fn run(asked: &Asked) -> Result<(), String> {
     run.off();
     run.connected();
     let old = run.followed();
-    let kept = run.kept(&old);
+    let mut kept = run.kept(&old);
+    let agents = run.agents(&kept[0]);
+    kept.extend(agents.iter().cloned());
     run.restarts(&old, &kept);
     run.doors();
-    run.windows(&old);
+    run.windows(&old, &agents);
     run.given_back();
     run.nothing_left(&before);
     run.report.end(&world);
@@ -490,7 +495,7 @@ impl Run<'_> {
         self.t3.say(old, "SAY: hello");
 
         let keys = planted();
-        let title = format!("Berth map {}", keys[0]);
+        let title = format!("{KEYED} {}", keys[0]);
         let text = format!(
             "The key is {} and {}. SAY: yours is {}\n\n# About\n\nand {}, and {} too",
             keys[0], keys[1], keys[2], keys[3], keys[4]
@@ -560,6 +565,52 @@ impl Run<'_> {
         vec![thread]
     }
 
+    /// The fifth: what agents begin has ids of another shape: it is listed,
+    /// organised and saved as any other, each file told apart by its name.
+    fn agents(&mut self, kept: &str) -> Vec<String> {
+        self.report.step("5. begun by agents");
+        let threads = agents_ids().map(|id| {
+            self.t3
+                .begin_as(id, &self.project, AGENTS, "SAY: forty crates")
+        });
+        let mut names = BTreeSet::new();
+        for thread in &threads {
+            let ended = self.t3.ended(thread, &Value::Null);
+            let (file, _) = saved(self.world, thread, 1, ended);
+            let (entry, text) = record(&file);
+            let field = |name: &str| entry.fields.get(name).cloned().unwrap_or_default();
+            assert!(
+                field("t3_thread") == *thread
+                    && field("t3_project") == self.project
+                    && text.contains("forty crates"),
+                "{text}"
+            );
+            let before = files_of(self.world, kept);
+            assert_eq!(file.parent(), before[0].parent(), "one session a project");
+            let name = file.file_stem().unwrap().to_string_lossy().into_owned();
+            names.insert(name.rsplit('-').next().unwrap_or_default().to_owned());
+            self.shows("active", thread, |row| !row["saved"].is_null());
+            for change in ["pin", "unpin"] {
+                let input = json!({"threadId": thread, "change": change});
+                self.keeper.get("companion.organize", &input);
+                let pinned = !at(&self.t3, thread, "pinnedAt").is_null();
+                assert_eq!(pinned, change == "pin", "{thread}");
+            }
+            let input = json!({ "threadId": thread });
+            let link = self.keeper.get("companion.save", &input)["saved"].clone();
+            assert!(link.as_str().is_some_and(|link| link.ends_with(".md")));
+        }
+        self.report.holds(
+            "one an agent began and one it delegated are listed, organised and saved",
+            files_of(self.world, &threads[0]).len() == 1,
+        );
+        self.report.holds(
+            &format!("their files are told apart by eight characters: {names:?}"),
+            names.len() == 2 && names.iter().all(|name| name.len() == 8),
+        );
+        threads.to_vec()
+    }
+
     /// No file of the drive holds a planted key, however it is escaped, and
     /// none of keeper's own logs.
     fn no_key(&mut self, keys: &[String]) {
@@ -580,10 +631,10 @@ impl Run<'_> {
             .holds("no planted key is in the drive or a log", looked > 4);
     }
 
-    /// The fifth: T3 and keeperd each stop and start: the list is whole again and what
+    /// The sixth: T3 and keeperd each stop and start: the list is whole again and what
     /// ended meanwhile is saved, with nobody doing anything.
     fn restarts(&mut self, old: &str, kept: &[String]) {
-        self.report.step("5. restarts");
+        self.report.step("6. restarts");
         let page = self.keeper.page("active").expect("a page");
         let whole = ids(&page);
         assert!(whole.contains(old) && kept.iter().all(|one| whole.contains(one)));
@@ -687,9 +738,9 @@ impl Run<'_> {
         self.report.took(what, at.duration_since(from), WHOLE);
     }
 
-    /// The sixth: what a program that is not keeper's window gets over the socket.
+    /// The seventh: what a program that is not keeper's window gets over the socket.
     fn doors(&mut self) {
-        self.report.step("6. doors");
+        self.report.step("7. doors");
         self.keeper
             .get("wire.settings_set", &json!({"enabled": true}));
         let unknown = |answer: Result<Value, keeper_wire_api::WireError>| {
@@ -780,11 +831,11 @@ impl Run<'_> {
             .get("wire.settings_set", &json!({"enabled": false}));
     }
 
-    /// The seventh: a row opens in the companion window, signed in: one code the first
+    /// The eighth: a row opens in the companion window, signed in: one code the first
     /// time, none after, none for T3's restart, and one once the session was
     /// taken back, after the person's yes.
-    fn windows(&mut self, thread: &str) {
-        self.report.step("7. the companion window");
+    fn windows(&mut self, thread: &str, agents: &[String]) {
+        self.report.step("8. the companion window");
         let Some(program) = self.window.clone() else {
             self.report.say(
                 "  --  not in this build: keeper has no companion window process yet, so a row's window is not opened",
@@ -809,6 +860,26 @@ impl Run<'_> {
         self.report
             .holds("opened again it takes no code", !asked && view.codes == 0);
         view.close();
+        for agents in agents {
+            let (mut view, asked, _) =
+                View::open(self.world, &self.keeper, &program, agents, false);
+            assert!(!asked && view.codes == 0);
+            // T3's client leaves what its server does not hold, so what it
+            // stands at it read back as it is: escaped twice it is another id.
+            let place = self
+                .keeper
+                .get("companion.window", &json!({"threadId": agents}));
+            let address = place["url"].as_str().expect("an address");
+            let twice = address
+                .replace("%25", "%2525")
+                .replace("mcp:launch", "mcp%253Alaunch");
+            assert!(twice != address && view.leaves(&twice), "{agents}");
+            view.close();
+        }
+        self.report.holds(
+            "what an agent began and what it delegated open there too, by the ids they have",
+            agents.len() == 2,
+        );
         self.t3.down(false);
         self.t3.up();
         let (view, asked, _) = open(self, false);
@@ -824,10 +895,10 @@ impl Run<'_> {
         view.close();
     }
 
-    /// The eighth: switched off every connection closes; disconnected the sessions are
+    /// The ninth: switched off every connection closes; disconnected the sessions are
     /// gone from T3.
     fn given_back(&mut self) {
-        self.report.step("8. switched off, and disconnected");
+        self.report.step("9. switched off, and disconnected");
         self.keeper
             .follow("active", WHOLE, |page| (page["live"] == true).then_some(()))
             .expect("live");
@@ -894,9 +965,9 @@ impl Run<'_> {
             .holds("and no connection stands", closed.is_some());
     }
 
-    /// The ninth: what is left behind.
+    /// The tenth: what is left behind.
     fn nothing_left(&mut self, before: &(BTreeMap<PathBuf, String>, Value)) {
-        self.report.step("9. nothing left behind");
+        self.report.step("10. nothing left behind");
         let after = t3_settings(self.world, &self.t3);
         assert!(!before.0.is_empty() && !before.1.is_null());
         assert_eq!(before.0, after.0, "T3's settings on its disk");
@@ -928,11 +999,48 @@ impl Run<'_> {
             &format!("keeper's credential is in none of the {looked} files left, {logs} logs at their most talkative among them"),
             looked > 20 && logs > 3,
         );
+        self.nothing_of_theirs();
         let pairing = World::files(&self.world.logs)
             .iter()
             .any(|log| holds(&bytes(log), "/pair#token="));
         self.report
             .holds("no log holds a one-time code's address", !pairing);
+    }
+}
+
+impl Run<'_> {
+    /// keeperd logged everything there is to log: no line of it says what the
+    /// person or T3 call a conversation or a project, nor where the project is;
+    /// and no line of the companion's own says it as a file's name.
+    fn nothing_of_theirs(&mut self) {
+        let folder = self.world.project.to_string_lossy().into_owned();
+        let theirs = [PROJECT, OPENING, AGENTS, KEYED, folder.as_str()];
+        let names = ["harbor-plan", "count-the-crates", "berth-map"];
+        let (mut lines, mut own) = (0, 0);
+        for log in World::files(&self.world.logs) {
+            let name = log.file_name().unwrap_or_default().to_string_lossy();
+            if !name.starts_with("keeperd-") {
+                continue;
+            }
+            for line in String::from_utf8_lossy(&bytes(&log)).lines() {
+                lines += 1;
+                let says = |word: &&&str| line.contains(**word);
+                let told = theirs.iter().find(says);
+                assert!(told.is_none(), "{told:?} is in {name}: {line:.300}");
+                if ["keeper_companion", "keeper_t3", "tungstenite", "companion:"]
+                    .iter()
+                    .any(|its| line.contains(its))
+                {
+                    own += 1;
+                    let told = names.iter().find(says);
+                    assert!(told.is_none(), "{told:?} is in {name}: {line:.300}");
+                }
+            }
+        }
+        self.report.holds(
+            &format!("no title, project or folder is in {lines} lines of keeperd's logs at trace, {own} of the companion's among them"),
+            lines > 100 && own > 5,
+        );
     }
 }
 

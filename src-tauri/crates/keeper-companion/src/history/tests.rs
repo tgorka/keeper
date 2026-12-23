@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use keeper_companion_api::{CompanionReason, HistoryState, KeepInput, KeepScope, SaveInput};
 use keeper_ports::companion::{
-    Consent, ConsentScope, DriveFacts, FinishedRun, History as _, Message, ProjectRecord, Reader,
-    Role, Snapshot, ThreadRecord, Transcript,
+    CompanionError, Consent, ConsentScope, DriveFacts, FinishedRun, History as _, Message,
+    ProjectRecord, Reader, Refusal, Role, Snapshot, ThreadRecord, Transcript,
 };
 use keeper_testkit::companion::{Script, ENVIRONMENT};
 use tempfile::TempDir;
@@ -105,6 +105,7 @@ impl Drive {
                 ENVIRONMENT,
                 &Consent {
                     scope,
+                    project_title: None,
                     drive: DRIVE.to_owned(),
                     readers: vec!["ana".to_owned()],
                     since_ms,
@@ -588,6 +589,121 @@ async fn ids_that_begin_alike_are_two_files() {
     assert!(files
         .iter()
         .any(|file| file.ends_with(&name_of("fix-the-login", "abcdefgh-0002"))));
+}
+
+/// What agents begin has ids that begin alike and no name can hold, in a
+/// project of such an id: each is a file told apart by its name, all in the one
+/// session that binds the project, and each file says its id as it is.
+#[tokio::test(start_paused = true)]
+async fn what_agents_begin_is_told_apart_by_its_name() {
+    let drive = Drive::new();
+    drive.choose(ConsentScope::All, SINCE);
+    let ids = [
+        format!("mcp:launch:{}", "9f2c".repeat(16)),
+        format!("mcp:launch:{}", "9f2d".repeat(16)),
+        "thread:delegated-task:command%3Amcp%3Aone".to_owned(),
+        "thread:delegated-task:command%3Amcp%3Atwo".to_owned(),
+    ];
+    let threads: Vec<ThreadRecord> = ids
+        .iter()
+        .map(|id| ThreadRecord {
+            project_id: "mcp:p, \"1\"".to_owned(),
+            ..thread(id)
+        })
+        .collect();
+    drive.list(drive.companion(), &threads);
+    for id in &ids {
+        drive.say(id, &turn(2));
+        drive.save(drive.companion(), id).await.expect("saved");
+    }
+    let files = drive.conversations();
+    let ends: std::collections::BTreeSet<&str> = files
+        .iter()
+        .filter_map(|file| file.rsplit('-').next())
+        .collect();
+    assert_eq!((files.len(), ends.len()), (4, 4), "{files:?}");
+    let folder = |file: &String| file.rsplit_once('/').map(|(at, _)| at.to_owned());
+    assert!(files.iter().all(|file| folder(file) == folder(&files[0])));
+    let said: Vec<String> = files
+        .iter()
+        .map(|file| {
+            let text = drive.read(file);
+            assert_eq!(field(&text, "t3_project"), r#""mcp:p, \"1\"""#);
+            serde_json::from_str(field(&text, "t3_thread")).expect("an id")
+        })
+        .collect();
+    assert!(ids.iter().all(|id| said.contains(id)), "{said:?}");
+}
+
+/// A conversation keeps the file it was saved in: one an earlier keeper named
+/// by the first eight characters of its id goes on there after a restart, under
+/// another title too, and gets no second file by the name it would get now.
+#[tokio::test(start_paused = true)]
+async fn an_earlier_file_name_is_kept_after_a_restart() {
+    let drive = Drive::new();
+    drive.choose(ConsentScope::All, SINCE);
+    let mut t1 = thread(&format!("mcp:launch:{}", "9f2c".repeat(16)));
+    drive.list(drive.companion(), std::slice::from_ref(&t1));
+    drive.say(&t1.id, &turn(2));
+    drive.save(drive.companion(), &t1.id).await.expect("saved");
+    let now = drive.conversations()[0].clone();
+    let (folder, _) = now.rsplit_once('/').expect("a folder");
+    let earlier = format!("{folder}/{}", name_of("fix-the-login", "mcp-laun"));
+    std::fs::rename(drive.path(&now), drive.path(&earlier)).expect("as it was named");
+    let history = &drive.bench.history;
+    let mut written = history
+        .written(ENVIRONMENT, &t1.id)
+        .expect("read")
+        .expect("one");
+    written.file = format!("conversations/{}", name_of("fix-the-login", "mcp-laun"));
+    history
+        .put_written(ENVIRONMENT, &t1.id, &written)
+        .expect("remembered");
+
+    drive.say(&t1.id, &turn(4));
+    t1.updated_at_ms += 50_000;
+    t1.title = "Renamed since".to_owned();
+    let again = drive.bench.restarted();
+    drive.list(&again, std::slice::from_ref(&t1));
+    let mut notices = again.notices().subscribe();
+    let running = again.start();
+    settle().await;
+    again.notices().say(Notice::Listed);
+    heard(&mut notices, saved(&t1.id)).await;
+    again.stop(running).await;
+    assert_eq!(drive.conversations(), std::slice::from_ref(&earlier));
+    let text = drive.read(&earlier);
+    assert!(
+        text.contains("> message 2") && text.contains("> message 4"),
+        "{text}"
+    );
+    assert_eq!(field(&text, "title"), "\"Renamed since\"");
+}
+
+/// What the server answers for another conversation, on the first page or a
+/// later one, is no part of the one asked for: nothing of it is written, under
+/// that one's name and yes least of all.
+#[tokio::test(start_paused = true)]
+async fn an_answer_of_another_conversation_is_not_written() {
+    for at in [0, 1] {
+        let drive = Drive::new();
+        drive.choose(ConsentScope::All, SINCE);
+        let t1 = thread("t1-aaaaaaaa");
+        drive.list(drive.companion(), std::slice::from_ref(&t1));
+        drive.say(&t1.id, &turn(4));
+        let other = "t2-bbbbbbbb".to_owned();
+        drive.bench.fake.script(|script| {
+            let pages = script.transcripts.get_mut(&t1.id).expect("pages");
+            pages[at].thread_id = other;
+        });
+        let refused = drive.save(drive.companion(), &t1.id).await;
+        assert!(
+            matches!(refused, Err(Fault::Refused(_))),
+            "{at}: {refused:?}"
+        );
+        assert_eq!(drive.files(), Vec::<String>::new(), "page {at}");
+        assert_eq!(drive.companion().saved(&t1.id), None);
+    }
 }
 
 /// E01-REQ-17: what was inherited from another conversation is left out and
@@ -1527,6 +1643,7 @@ async fn a_new_yes_covers_no_older_conversation() {
                 ENVIRONMENT,
                 &Consent {
                     scope: ConsentScope::All,
+                    project_title: None,
                     drive: id.to_owned(),
                     readers,
                     since_ms: BEGUN + 60_000,
@@ -1994,4 +2111,94 @@ async fn a_deleted_file_is_written_again_only_when_asked() {
         .iter()
         .any(|file| link.ends_with(file.rsplit('/').next().expect("a name")));
     assert!(named, "{link}");
+}
+
+/// A log sink shared with the test.
+#[derive(Clone, Default)]
+struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Sink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        crate::lock(&self.0).extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// No log line at any level holds a conversation's title, a project's name or
+/// its folder, whole or as a file's name: not when the server refuses with it,
+/// nor when a drive or the disk does.
+#[tokio::test(start_paused = true)]
+async fn what_the_person_calls_things_is_in_no_log() {
+    let sink = Sink::default();
+    let writer = sink.clone();
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .try_init()
+        .expect("the only subscriber in this process");
+
+    let drive = Drive::new();
+    drive.choose(ConsentScope::All, SINCE);
+    let t1 = ThreadRecord {
+        title: "Sentinel title".to_owned(),
+        ..thread("t1-aaaaaaaa")
+    };
+    let theirs = ProjectRecord {
+        title: "Sentinel project".to_owned(),
+        workspace_root: Some("/home/ana/sentinel".to_owned()),
+        ..project()
+    };
+    drive.bench.fake.script(|script| {
+        script.projects = vec![theirs];
+        script.threads = vec![t1.clone()];
+    });
+    drive.say(&t1.id, &turn(2));
+    let refusal = || CompanionError::Refused(Refusal::new("Sentinel title is busy"));
+    drive.bench.fake.fail_next("archived", refusal());
+    drive.bench.fake.fail_next("transcript", refusal());
+    let mut notices = drive.companion().notices().subscribe();
+    let running = drive.companion().start();
+    drive.bench.fake.called("transcript", 1).await;
+    settle().await;
+    drive.companion().notices().say(ended(&t1));
+    heard(&mut notices, saved(&t1.id)).await;
+    drive.companion().stop(running).await;
+
+    // The drive does not say whether it keeps the file, then the disk holds a
+    // folder where the file was.
+    let file = drive.path(&drive.conversations()[0]);
+    assert!(file.to_string_lossy().contains("sentinel-title"));
+    drive.say(&t1.id, &turn(4));
+    drive.list(drive.companion(), std::slice::from_ref(&t1));
+    for unread in [true, false] {
+        drive.bench.drives.unread(unread);
+        if !unread {
+            std::fs::remove_file(&file).expect("removed");
+            std::fs::create_dir(&file).expect("a folder in its place");
+        }
+        drive
+            .save(drive.companion(), &t1.id)
+            .await
+            .expect_err("not written");
+    }
+    drive.bench.drives.unread(true);
+    let settings = crate::settings::settings(drive.companion()).await;
+    settings.expect("Settings");
+
+    let log = String::from_utf8_lossy(&crate::lock(&sink.0)).to_lowercase();
+    for said in [
+        "the archive was not read whole",
+        "a conversation was not written",
+        "a conversation could not be written",
+        "whether a file is kept here was not read",
+        "whether a drive's sessions are kept here was not read",
+    ] {
+        assert!(log.contains(said), "not said: {said}\n{log}");
+    }
+    let leaks: Vec<&str> = log.lines().filter(|l| l.contains("sentinel")).collect();
+    assert!(leaks.is_empty(), "{leaks:#?}");
 }

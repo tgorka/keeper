@@ -34,6 +34,9 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   },
 }));
 
+const purge = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/kept-drafts", () => ({ purgeDrafts: purge }));
+
 const BOUND = SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm;
 /** The start's registry: the bound modules' views (the River view) not yet in it. */
 const AT_START: ShellRegistryVm = {
@@ -59,6 +62,16 @@ afterEach(() => {
 });
 
 describe("the registry follows the shell's bindings (E02-REQ-48)", () => {
+  it("forgets the unsaved text of drives that may be gone when the domains here change", async () => {
+    shell.answers = [AT_START, BOUND];
+    followShellRegistry();
+    await settle();
+    expect(purge).not.toHaveBeenCalled();
+    shell.notify?.(1);
+    expect(purge).toHaveBeenCalledTimes(1);
+    await settle();
+  });
+
   it("shows the River view once the shell says a binding landed, without a reload", async () => {
     shell.answers = [AT_START];
     followShellRegistry();

@@ -34,6 +34,11 @@
  *   cancels the dismissal outright — deleting a stub whose replacement never
  *   landed is the one unrecoverable move on this surface.
  *
+ * A draft neither of them wrote outlives this surface (`kept-drafts.ts`): a link
+ * from another program takes the person away with no blur of theirs, and a write
+ * can fail behind them. It is found by the recording's own id, whatever folder
+ * the recording is in by then, and goes once it is written.
+ *
  * The deletion decision itself is deliberately NOT taken here. This surface's
  * whole job is to make the disk tell the truth about what the user typed, and
  * then report which way Rust went.
@@ -45,6 +50,7 @@
  * *resolution* is swallowed rather than surfaced.
  */
 import { useEffect, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { logFailure } from "@/lib/failure";
 import type { RecordingNoteStubVm } from "@/lib/ipc/client";
@@ -53,6 +59,7 @@ import {
   recordingNoteStubDismiss,
   recordingNoteStubSave,
 } from "@/lib/ipc/client";
+import { dropDraft, keepDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 /** The stub's heading — names what the box is for, in the recording voice. */
@@ -83,6 +90,13 @@ export const NOTE_STUB_SAVED = "Saved";
 /** Last-resort message when a rejection carries no readable sentence. */
 export const NOTE_STUB_UNKNOWN_ERROR = "keeper could not save this note.";
 
+/** Over unsaved words that came back to a note someone else changed meanwhile. */
+export const NOTE_STUB_CHANGED =
+  "This note changed while you were away. Here is your unsaved text, not the note's.";
+/** The two ways out of that, each the person's own. */
+export const NOTE_STUB_SAVE_MINE = "Save my text over it";
+export const NOTE_STUB_TAKE_THEIRS = "Take the changed note";
+
 /** Test id for the editable body (the autofocus target — UX-DR51). */
 export const NOTE_STUB_BODY_TESTID = "recording-note-stub-body";
 
@@ -102,6 +116,8 @@ export interface RecordingNoteStubProps {
    *  from the manifest at this folder to the note carrying its session id. */
   folder: string;
 }
+
+const draftKey = (sessionId: string) => `recording-note ${sessionId}`;
 
 export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
   const [stub, setStub] = useState<RecordingNoteStubVm | null>(null);
@@ -127,9 +143,26 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
   // definition of "not dirty", so a second blur on committed text writes
   // nothing and an untouched stub is never saved into existence.
   const committedBody = useRef("");
-  // A write or a dismissal is in flight. A ref, not the `busy` state, because
-  // two events inside one React batch both read the pre-render state.
-  const inFlight = useRef(false);
+  // The body the person's words were begun over: another only once they are
+  // written. Unlike `committedBody` it does not move when a draft comes back.
+  const base = useRef("");
+  // The draft came back to a note that is another by now (`base`): nothing but
+  // the person's own press writes it, no blur and no Escape.
+  const [changed, setChanged] = useState(false);
+  // The recordings whose note is being written or dismissed: one write of each
+  // at a time, so an older one never lands on a newer, also when the card went
+  // to another recording and back. A ref, not the `busy` state, because two
+  // events inside one React batch both read the pre-render state.
+  const inFlight = useRef(new Set<string>());
+  // Which recording's note is shown, counted: a write of the one before that
+  // ends late says nothing of this one, and does not hold its writes up.
+  const shown = useRef(0);
+  // The folder `stub` was asked for. While the card asks for another, nobody
+  // knows whether that is this recording moved or the next one, so nothing is
+  // written: the words would go into the other recording's note.
+  const askedOf = useRef<string | null>(null);
+  const words = useRef(draft);
+  words.current = draft;
   // The folder whose stub has already been dismissed, so the resolve effect
   // does not re-fetch a note the user just closed — while a DIFFERENT folder
   // still resolves normally.
@@ -137,6 +170,14 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
   // Focus is offered once. If something else already holds it, this surface
   // does not chase it on the next render.
   const offeredFocus = useRef(false);
+
+  useKeptDraft(
+    () =>
+      stub === null || outcome !== null || draft === committedBody.current
+        ? null
+        : { key: draftKey(stub.sessionId), text: draft, base: base.current, device: true },
+    true,
+  );
 
   // Resolve the stub for the folder this card is currently showing. It arrives
   // one round trip after the card mounts (and again after a rename re-points
@@ -165,19 +206,33 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
       // session re-resolved (a rename, a re-fetch after a save) keeps whatever
       // the user has typed — Rust returns the on-disk contents, so re-seeding
       // an UNTOUCHED draft from it is always the truth.
-      const foreign = stubRef.current !== null && stubRef.current.sessionId !== resolved.sessionId;
+      const before = stubRef.current;
+      const foreign = before !== null && before.sessionId !== resolved.sessionId;
+      if (foreign && words.current !== committedBody.current) {
+        const key = draftKey(before.sessionId);
+        keepDraft({ key, text: words.current, base: base.current, device: true });
+      }
+      const kept = takeDraft(draftKey(resolved.sessionId));
       if (foreign || !touched.current) {
         committedBody.current = body;
-        setDraft(body);
+        base.current = kept?.base ?? body;
+        setDraft(kept?.text ?? body);
+        setChanged(base.current !== body && kept?.text !== body);
       }
       if (foreign) {
+        shown.current += 1;
+        setBusy(inFlight.current.has(resolved.sessionId));
         touched.current = false;
         setOutcome(null);
         setSaved(false);
         setFault(null);
         offeredFocus.current = false;
       }
+      if (kept !== null) {
+        touched.current = true;
+      }
       stubRef.current = resolved;
+      askedOf.current = folder;
       setStub(resolved);
     })();
     return () => {
@@ -213,32 +268,60 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
    * nowhere and edits never — so what Rust receives round-trips exactly as it
    * composed it, and its byte-identity check keeps meaning what it says.
    */
-  const write = async (stubNow: RecordingNoteStubVm, body: string) => {
+  const write = async (stubNow: RecordingNoteStubVm, body: string, still: () => boolean) => {
     await recordingNoteStubSave(folder, stubNow.contents.slice(0, stubNow.bodyOffset) + body);
-    committedBody.current = body;
+    dropDraft(draftKey(stubNow.sessionId), body);
+    if (still()) {
+      committedBody.current = body;
+      base.current = body;
+      setChanged(false);
+    }
+  };
+  /** The write of a recording's note is over, whichever is shown by now. */
+  const landed = (sessionId: string) => {
+    inFlight.current.delete(sessionId);
+    if (stubRef.current?.sessionId === sessionId) {
+      setBusy(false);
+    }
+  };
+  /** Whether the note shown now is still the one shown when a write began. */
+  const stillShown = () => {
+    const mine = shown.current;
+    return () => shown.current === mine;
   };
 
-  /** Blur commits a dirty draft — the approval editor's idiom. */
-  const commit = async () => {
-    if (stub === null || inFlight.current || draft === committedBody.current) {
+  /**
+   * Blur commits a dirty draft — the approval editor's idiom. Over a note that
+   * changed meanwhile only `pressed`, the person's own word for it, does.
+   */
+  const commit = async (pressed = false) => {
+    if (stub === null || inFlight.current.has(stub.sessionId) || draft === committedBody.current) {
       return;
     }
-    inFlight.current = true;
+    if ((changed && !pressed) || askedOf.current !== folder) {
+      return;
+    }
+    const still = stillShown();
+    inFlight.current.add(stub.sessionId);
     setBusy(true);
     setFault(null);
     try {
-      await write(stub, draft);
-      setSaved(true);
+      await write(stub, draft, still);
+      if (still()) {
+        setSaved(true);
+      }
     } catch (raw) {
       logFailure("recording.noteStubSave")(raw);
+      if (!still()) {
+        return;
+      }
       // `syncErrorMessage`, never `String(raw)`: an IPC rejection is a
       // `{ code, message }` object and stringifying one prints
       // "[object Object]" exactly where the reason belongs. The draft stays on
       // screen — a failed write whose text is gone loses the words twice.
       setFault(syncErrorMessage(raw, NOTE_STUB_UNKNOWN_ERROR));
     } finally {
-      inFlight.current = false;
-      setBusy(false);
+      landed(stub.sessionId);
     }
   };
 
@@ -257,28 +340,39 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
    * twice is a second dismissal against a file that is already gone.
    */
   const dismiss = async () => {
-    if (stub === null || inFlight.current) {
+    if (
+      stub === null ||
+      inFlight.current.has(stub.sessionId) ||
+      changed ||
+      askedOf.current !== folder
+    ) {
       return;
     }
-    inFlight.current = true;
+    const still = stillShown();
+    inFlight.current.add(stub.sessionId);
     setBusy(true);
     setFault(null);
     try {
       if (draft !== committedBody.current) {
-        await write(stub, draft);
+        await write(stub, draft, still);
       }
       const deleted = await recordingNoteStubDismiss(folder);
+      if (!still()) {
+        return;
+      }
       dismissedFolder.current = folder;
       setOutcome(deleted ? "deleted" : "kept");
     } catch (raw) {
       logFailure("recording.noteStubDismiss")(raw);
+      if (!still()) {
+        return;
+      }
       // Either the words never landed or the dismissal did not: the note is
       // still on disk and the draft is still on screen. Stay open rather than
       // trapping the text behind a closed surface.
       setFault(syncErrorMessage(raw, NOTE_STUB_UNKNOWN_ERROR));
     } finally {
-      inFlight.current = false;
-      setBusy(false);
+      landed(stub.sessionId);
     }
   };
 
@@ -349,10 +443,34 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
           void commit();
         }}
       />
+      {changed && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="text-destructive">{NOTE_STUB_CHANGED}</span>
+          <Button size="xs" variant="outline" disabled={busy} onClick={() => void commit(true)}>
+            {NOTE_STUB_SAVE_MINE}
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={busy}
+            onClick={() => {
+              setDraft(committedBody.current);
+              base.current = committedBody.current;
+              touched.current = false;
+              setChanged(false);
+              setFault(null);
+            }}
+          >
+            {NOTE_STUB_TAKE_THEIRS}
+          </Button>
+        </div>
+      )}
       {fault === null ? (
-        <p className="text-muted-foreground text-xs" data-testid={NOTE_STUB_HINT_TESTID}>
-          {caption}
-        </p>
+        !changed && (
+          <p className="text-muted-foreground text-xs" data-testid={NOTE_STUB_HINT_TESTID}>
+            {caption}
+          </p>
+        )
       ) : (
         <p role="alert" className="text-destructive text-xs" data-testid={NOTE_STUB_FAULT_TESTID}>
           {fault}

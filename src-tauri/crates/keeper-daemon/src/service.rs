@@ -436,6 +436,14 @@ mod tests {
         let unit_section = UNIT.split("[Service]").next().unwrap();
         assert!(unit_section.contains("StartLimitIntervalSec=60s"));
         assert!(unit_section.contains("StartLimitBurst=5"));
+        // All that the unit says to glibc is kept from the window.
+        let environment = UNIT.lines().find_map(|l| l.strip_prefix("Environment="));
+        let names: Vec<&str> = environment
+            .expect("the allocator's settings")
+            .split(' ')
+            .filter_map(|pair| Some(pair.split_once('=')?.0))
+            .collect();
+        assert_eq!(names, crate::start::ALLOCATOR_VARS);
         assert!(
             !UNIT
                 .lines()

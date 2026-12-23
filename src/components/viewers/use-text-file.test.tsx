@@ -27,7 +27,8 @@ vi.mock("@/lib/ipc/client", () => ({
     syncWriteEntry(id, subpath, content),
 }));
 
-import { useTextFile } from "./use-text-file";
+import { leaveKeepingDrafts } from "@/lib/kept-drafts";
+import { CHANGED_MEANWHILE, useTextFile } from "./use-text-file";
 
 /** An ordinary, editable text file. */
 function opened(text: string, overrides: Partial<TextFileVm> = {}): TextFileVm {
@@ -68,6 +69,174 @@ async function mounted(profileId: string | null = "p1", subpath = "notes/a.md") 
   await waitFor(() => expect(hook.result.current.loading).toBe(false));
   return hook;
 }
+
+describe("useTextFile, left with unsaved text", () => {
+  const typed = async (text: string, subpath?: string) => {
+    const hook = await mounted("p1", subpath);
+    act(() => hook.result.current.setContent(text));
+    return hook;
+  };
+
+  it("has it again, unsaved, when a link took the person away and they come back", async () => {
+    syncReadText.mockResolvedValue(opened("on disk"));
+    const { unmount } = await typed("on disk, and more");
+    leaveKeepingDrafts(unmount);
+
+    const other = await mounted("p1", "notes/b.md");
+    expect(other.result.current.content).toBe("on disk");
+    const { result } = await mounted();
+    expect(result.current.content).toBe("on disk, and more");
+    expect(result.current.dirty).toBe(true);
+    await act(() => result.current.save());
+    expect(syncWriteEntry).toHaveBeenCalledWith("p1", "notes/a.md", "on disk, and more");
+    // Saved, and so the disk's from here on.
+    syncReadText.mockResolvedValue(opened("on disk, and more"));
+    expect((await mounted()).result.current.dirty).toBe(false);
+  });
+
+  /** A read that is answered when the test says. */
+  const deferred = () => {
+    let answer: (vm: TextFileVm) => void = () => {};
+    syncReadText.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    return (text: string) => act(async () => answer(opened(text)));
+  };
+
+  it("never takes one file's text for another's, left while the other still opens", async () => {
+    syncReadText.mockResolvedValue(opened("A on disk"));
+    const at = (subpath: string) => ({ profileId: "p1", subpath });
+    const hook = renderHook(useTextFile, { initialProps: at("a.md") });
+    await waitFor(() => expect(hook.result.current.loading).toBe(false));
+    act(() => hook.result.current.setContent("A, and more"));
+    const land = deferred();
+    hook.rerender(at("b.md"));
+    leaveKeepingDrafts(hook.unmount);
+
+    syncReadText.mockResolvedValue(opened("B on disk"));
+    const { result } = await mounted("p1", "b.md");
+    expect([result.current.content, result.current.dirty]).toEqual(["B on disk", false]);
+    await land("B on disk");
+  });
+
+  it("is never saved into another file that still opens", async () => {
+    syncReadText.mockResolvedValue(opened("A on disk"));
+    const at = (subpath: string) => ({ profileId: "p1", subpath });
+    const hook = renderHook(useTextFile, { initialProps: at("a.md") });
+    await waitFor(() => expect(hook.result.current.loading).toBe(false));
+    act(() => hook.result.current.setContent("A, and more"));
+    const land = deferred();
+    hook.rerender(at("b.md"));
+    expect(await act(() => hook.result.current.save())).toBe(false);
+    expect(await act(() => hook.result.current.save(true))).toBe(false);
+    expect(syncWriteEntry).not.toHaveBeenCalled();
+    expect(declines().join()).toContain("not saving b.md — it has not finished opening.");
+    await land("B on disk");
+    act(() => hook.result.current.setContent("B, and more"));
+    expect(await act(() => hook.result.current.save())).toBe(true);
+    expect(syncWriteEntry).toHaveBeenCalledWith("p1", "b.md", "B, and more");
+  });
+
+  it.each([
+    ["landed", null],
+    ["failed", { code: "internal", message: "merope is not attached.", retriable: false }],
+  ])("is not touched by a save of the file before that %s late", async (_, failure) => {
+    syncReadText.mockImplementation(async (_id, subpath) => opened(`${subpath} on disk`));
+    const at = (subpath: string) => ({ profileId: "p1", subpath });
+    const hook = renderHook(useTextFile, { initialProps: at("a.md") });
+    const { result } = hook;
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    act(() => result.current.setContent("the same words"));
+    let settle = () => {};
+    syncWriteEntry.mockReturnValueOnce(
+      new Promise((resolve, reject) => {
+        settle = () => (failure === null ? resolve() : reject(failure));
+      }),
+    );
+    act(() => void result.current.save());
+    hook.rerender(at("b.md"));
+    await waitFor(() => expect(result.current.content).toBe("b.md on disk"));
+    act(() => result.current.setContent("the same words"));
+    await act(async () => settle());
+    expect(result.current.persisted).toBe("b.md on disk");
+    expect([result.current.dirty, result.current.error]).toEqual([true, null]);
+    // And its own draft is B's, over what B was.
+    leaveKeepingDrafts(hook.unmount);
+    const back = await mounted("p1", "b.md");
+    expect([back.result.current.content, back.result.current.error]).toEqual([
+      "the same words",
+      null,
+    ]);
+  });
+
+  it("still says that the file changed after a second time away, until it is saved", async () => {
+    syncReadText.mockResolvedValue(opened("on disk"));
+    leaveKeepingDrafts((await typed("mine")).unmount);
+    syncReadText.mockResolvedValue(opened("theirs"));
+    const first = await mounted();
+    // The first save only says so; it does not make their text what mine was written over.
+    await act(() => first.result.current.save());
+    leaveKeepingDrafts(first.unmount);
+    const { result, unmount } = await mounted();
+    expect([result.current.content, result.current.error]).toEqual(["mine", CHANGED_MEANWHILE]);
+    expect(await act(() => result.current.save())).toBe(false);
+    expect(syncWriteEntry).not.toHaveBeenCalled();
+    expect(await act(() => result.current.save())).toBe(true);
+    // Saved: from here on it is written over its own text.
+    act(() => result.current.setContent("mine, and more"));
+    leaveKeepingDrafts(unmount);
+    syncReadText.mockResolvedValue(opened("mine"));
+    const back = await mounted();
+    expect([back.result.current.content, back.result.current.error]).toEqual([
+      "mine, and more",
+      null,
+    ]);
+  });
+
+  it("is not used up by a read whose reader is gone", async () => {
+    syncReadText.mockResolvedValue(opened("on disk"));
+    leaveKeepingDrafts((await typed("on disk, and more")).unmount);
+    const land = deferred();
+    renderHook(() => useTextFile({ profileId: "p1", subpath: "notes/a.md" })).unmount();
+    await land("on disk");
+    expect((await mounted()).result.current.content).toBe("on disk, and more");
+  });
+
+  it("is shown as unsaved over a file that changed meanwhile, and says so before it is saved", async () => {
+    syncReadText.mockResolvedValue(opened("on disk"));
+    leaveKeepingDrafts((await typed("mine")).unmount);
+    syncReadText.mockResolvedValue(opened("theirs"));
+    const { result } = await mounted();
+    expect([result.current.content, result.current.persisted]).toEqual(["mine", "theirs"]);
+    expect(result.current.error).toBe(CHANGED_MEANWHILE);
+    let written = await act(() => result.current.save());
+    expect(written).toBe(false);
+    expect(syncWriteEntry).not.toHaveBeenCalled();
+    written = await act(() => result.current.save());
+    expect(written).toBe(true);
+    expect(syncWriteEntry).toHaveBeenCalledWith("p1", "notes/a.md", "mine");
+    expect(result.current.error).toBeNull();
+  });
+
+  it("is not kept once the write that was on its way landed", async () => {
+    syncReadText.mockResolvedValue(opened("on disk"));
+    const hook = await typed("saved on the way");
+    let land = () => {};
+    syncWriteEntry.mockReturnValueOnce(new Promise((resolve) => (land = resolve)));
+    act(() => void hook.result.current.save());
+    leaveKeepingDrafts(hook.unmount);
+    await act(async () => land());
+    syncReadText.mockResolvedValue(opened("someone wrote after that"));
+    const { result } = await mounted();
+    expect([result.current.dirty, result.current.error]).toEqual([false, null]);
+  });
+
+  it("reads the file anew when the person closed it, or had saved it", async () => {
+    syncReadText.mockResolvedValue(opened("on disk"));
+    (await typed("never mind")).unmount();
+    expect((await mounted()).result.current.content).toBe("on disk");
+    leaveKeepingDrafts((await mounted("p1", "clean.md")).unmount);
+    expect((await mounted("p1", "clean.md")).result.current.dirty).toBe(false);
+  });
+});
 
 describe("useTextFile, opening", () => {
   it("hands back the file's text byte for byte", async () => {

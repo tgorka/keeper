@@ -319,6 +319,7 @@ const DRIVE: &str = "files:https://hq.example/work/files";
 fn choice(scope: ConsentScope) -> Consent {
     Consent {
         scope,
+        project_title: None,
         drive: DRIVE.to_owned(),
         readers: vec!["ana".to_owned()],
         since_ms: 7,
@@ -458,6 +459,8 @@ async fn a_place_issues_no_code_and_a_code_is_asked_for_apart() {
     for (input, ends) in [
         (to(None, None), "/"),
         (to(Some("t1"), None), "/thread/t1"),
+        // As long as T3's own server takes one, in characters.
+        (to(Some(&"é".repeat(512)), None), "é"),
         (to(None, Some("write it")), "/new?prompt=write it"),
         (to(None, Some("")), "/new?prompt="),
     ] {
@@ -472,6 +475,7 @@ async fn a_place_issues_no_code_and_a_code_is_asked_for_apart() {
     for (input, field) in [
         (to(Some("t1"), Some("x")), "threadId"),
         (to(Some(" "), None), "threadId"),
+        (to(Some(&"x".repeat(513)), None), "threadId"),
         (
             to(None, Some(&"x".repeat(window::PROMPT_MAX + 1))),
             "prompt",
@@ -741,6 +745,103 @@ async fn taking_a_yes_back_needs_no_server() {
             assert!(bench.fake.calls().is_empty(), "{:?}", bench.fake.calls());
         }
     }
+}
+
+/// A project chosen by itself is told by its name while the server says
+/// nothing of it: as it was called at the yes, and as the server calls it since,
+/// one chosen by an earlier keeper among them. A yes taken back meanwhile does
+/// not come back with a name.
+#[tokio::test]
+async fn a_chosen_project_keeps_its_name_while_the_server_is_away() {
+    let project = |id: &str, title: &str| ProjectRecord {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        workspace_root: None,
+        archived: false,
+    };
+    let bench = Bench::new(Script {
+        projects: vec![project("p1", " Harbor plan "), project("mcp:2", "Ferry")],
+        ..Script::connected()
+    });
+    bench.drives.set(vec![drive(DRIVE)]);
+    let titles = || async {
+        let shown = settings::settings(&bench.companion).await;
+        let choices = shown.expect("settings").choices.into_iter();
+        choices
+            .map(|choice| (choice.project_id, choice.project_title))
+            .collect::<Vec<_>>()
+    };
+    let told = |id: &str, title: Option<&str>| (Some(id.to_owned()), title.map(str::to_owned));
+    // An earlier keeper kept no name.
+    let mut earlier = choice(ConsentScope::Project("mcp:2".to_owned()));
+    earlier.readers = vec!["ana".to_owned(), "scribe".to_owned()];
+    bench
+        .history
+        .set_consent(ENVIRONMENT, &earlier)
+        .expect("set");
+    assert_eq!(titles().await, [told("mcp:2", None)]);
+
+    let running = bench.companion.start();
+    soon(bench.fake.called("watch", 1)).await;
+    settle().await;
+    let yes = |scope, project_id: Option<&str>| KeepInput {
+        scope,
+        project_id: project_id.map(str::to_owned),
+        drive: Some(DRIVE.to_owned()),
+        readers_seen: vec!["ana".to_owned(), "scribe".to_owned()],
+    };
+    for input in [
+        yes(KeepScope::Project, Some("p1")),
+        yes(KeepScope::All, None),
+    ] {
+        history::keep(&bench.companion, input).await.expect("kept");
+    }
+    let mut named = Vec::new();
+    for _ in 0..500 {
+        named = titles().await;
+        if named[0].1.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut all = vec![
+        told("mcp:2", Some("[Ferry]")),
+        told("p1", Some("[Harbor plan]")),
+        (None, None),
+    ];
+    assert_eq!(named, all, "clean, and every project has no name");
+
+    // Called something else while keeper follows, with no new list.
+    bench
+        .fake
+        .send(Change::Project(project("mcp:2", "Night ferry")));
+    all[0] = told("mcp:2", Some("[Night ferry]"));
+    for _ in 0..500 {
+        named = titles().await;
+        if named == all {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(named, all);
+
+    // With the server away, and with the switch off.
+    bench
+        .fake
+        .script(|script| script.facts = Err(CompanionError::NotRunning));
+    assert_eq!(titles().await, all);
+    bench.companion.stop(running).await;
+    bench.switch.turn(false);
+    assert_eq!(titles().await, all);
+
+    // Its name comes late for one taken back.
+    let scope = ConsentScope::Project("p1".to_owned());
+    assert_eq!(bench.history.remove_consent(ENVIRONMENT, &scope), Ok(true));
+    bench
+        .history
+        .name_project(ENVIRONMENT, "p1", "Harbor")
+        .expect("nothing to name");
+    assert_eq!(titles().await.len(), 2);
 }
 
 /// Two homes' choices, and no server to say which is meant: the newer of each

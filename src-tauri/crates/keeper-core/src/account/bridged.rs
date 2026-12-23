@@ -275,8 +275,8 @@ fn made(room: &RoomId) -> Vec<u8> {
 /// no bridge did.
 pub(crate) async fn mark_made(room: &Room) {
     let client = room.client();
-    let store = client.state_store();
-    let marked = store.set_custom_value(&made(room.room_id()), vec![1]);
+    let key = made(room.room_id());
+    let marked = client.state_store().set_custom_value(&key, vec![1]);
     if marked.await.is_err() {
         tracing::warn!("a room made here could not be remembered as no bridge's");
     }
@@ -284,8 +284,8 @@ pub(crate) async fn mark_made(room: &Room) {
 
 async fn was_made(room: &Room) -> bool {
     let client = room.client();
-    let marked = client.state_store().get_custom_value(&made(room.room_id()));
-    let marked = marked.await;
+    let key = made(room.room_id());
+    let marked = client.state_store().get_custom_value(&key).await;
     matches!(marked, Ok(Some(_)))
 }
 

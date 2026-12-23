@@ -62,6 +62,26 @@ describe("the front funnel reads keeper's IPC envelope (R387, FIX 01)", () => {
   });
 });
 
+describe("the front funnel reads the Core API's refusals", () => {
+  it("names the code and the reason, and leaves the sentence out", () => {
+    const refused = (code: string, reason: string, retryable = false) =>
+      reportFrontendError(
+        "places.open",
+        { code, reason, message: "“Move the opening dates” is not there.", retryable },
+        null,
+      );
+    refused("NOT_FOUND", "unknown_thread");
+    refused("NOT_FOUND", "unknown_thread");
+    refused("UNAVAILABLE", "not_running", true);
+    refused("UNAVAILABLE", "off", true);
+    expect(vi.mocked(frontendErrorReport).mock.calls.map(([, message]) => message)).toEqual([
+      "CoreError NOT_FOUND unknown_thread",
+      "CoreError UNAVAILABLE not_running (retryable)",
+      "CoreError UNAVAILABLE off (retryable)",
+    ]);
+  });
+});
+
 describe("console.error and console.warn reach the funnel (102.1 #3)", () => {
   it("forwards each distinct line once per load, after the console printed it", () => {
     const printed: string[] = [];

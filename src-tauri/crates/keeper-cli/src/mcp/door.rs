@@ -20,6 +20,10 @@ pub const NOT_RUNNING: &str = "keeper is not running with its wire on";
 /// The name the door gives in its `hello` (for keeper's log only).
 const CLIENT_NAME: &str = "keeper-cli mcp";
 
+/// The sentence for a listener that has no window to open (`keeper-cli
+/// serve`).
+pub const NO_WINDOW: &str = "this keeper has no window to open";
+
 /// A tool error: keeper's code and its fixed sentence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolError {
@@ -113,32 +117,15 @@ impl Door {
         detail: Detail,
     ) -> Result<Value, ToolError> {
         let client = self.client().await?;
-        let options = CallOptions {
-            door: Some(WireDoor::Mcp),
-            detail: Some(detail),
-            ..CallOptions::default()
-        };
-        let mut answer = client
-            .call(operation, input, options)
-            .await
-            .map_err(|error| {
-                // The envelope answers a `call` of a stream with its frame's
-                // `/type`; to the door that id is not an operation.
-                if error.code == Code::InvalidArgument && error.field.as_deref() == Some("/type") {
-                    ToolError::fixed(Code::NotFound)
-                } else {
-                    ToolError::from(error)
-                }
-            })?;
-        // Generic app discovery also carries operation IDs. Filter before MCP pagination.
-        if operation == "app.capabilities" {
-            let operations = answer
-                .get_mut("operations")
-                .and_then(Value::as_array_mut)
-                .ok_or_else(|| ToolError::fixed(Code::Unavailable))?;
-            operations.retain(|op| op["id"].as_str().is_some_and(|id| !super::context_only(id)));
-        }
-        Ok(answer)
+        call_over(&client, operation, input, detail).await
+    }
+
+    /// One connection for what must happen together: the reads that decide
+    /// whether a window may open, then the opening.
+    pub async fn session(&self) -> Result<Session, ToolError> {
+        Ok(Session {
+            client: self.client().await?,
+        })
     }
 
     /// The catalogue this door may reach, one line each (no schemas).
@@ -174,5 +161,258 @@ impl Door {
             .operations
             .into_iter()
             .find(|entry| entry.id == id && entry.kind != "stream"))
+    }
+}
+
+/// Run `operation` over `client`, as this door.
+async fn call_over(
+    client: &Client,
+    operation: &str,
+    input: Value,
+    detail: Detail,
+) -> Result<Value, ToolError> {
+    let options = CallOptions {
+        door: Some(WireDoor::Mcp),
+        detail: Some(detail),
+        ..CallOptions::default()
+    };
+    let mut answer = client
+        .call(operation, input, options)
+        .await
+        .map_err(|error| {
+            // The envelope answers a `call` of a stream with its frame's
+            // `/type`; to the door that id is not an operation.
+            if error.code == Code::InvalidArgument && error.field.as_deref() == Some("/type") {
+                ToolError::fixed(Code::NotFound)
+            } else {
+                ToolError::from(error)
+            }
+        })?;
+    // Generic app discovery also carries operation IDs. Filter before MCP pagination.
+    if operation == "app.capabilities" {
+        let operations = answer
+            .get_mut("operations")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| ToolError::fixed(Code::Unavailable))?;
+        operations.retain(|op| op["id"].as_str().is_some_and(|id| !super::context_only(id)));
+    }
+    Ok(answer)
+}
+
+/// Reads and the opening they allow, over one connection that is never
+/// replaced. keeperd closes the connections of the catalogue when the wire is
+/// switched off, but keeps the socket and takes a launcher frame on any new
+/// one; so an opening on another connection than its reads could follow a
+/// switch-off. Once this connection ends, everything here is an error.
+pub struct Session {
+    client: Arc<Client>,
+}
+
+impl Session {
+    /// Run `operation` through the door, as [`Door::call`] does.
+    pub async fn call(
+        &self,
+        operation: &str,
+        input: Value,
+        detail: Detail,
+    ) -> Result<Value, ToolError> {
+        call_over(&self.client, operation, input, detail).await
+    }
+
+    /// Bring keeper's window forward at `link`, or start it there: the
+    /// launcher frame (KD/AD-17), which is no operation and carries no door.
+    /// It opens whatever it is given, so the caller builds `link` itself, and
+    /// only once this session's reads found the node (`atlas/open.rs`). What
+    /// the listener says of the window is dropped.
+    pub async fn open_window(self, link: String) -> Result<(), ToolError> {
+        match self.client.open_window(Some(link)).await {
+            Ok(_) => Ok(()),
+            // A listener with no launcher does not know the frame.
+            Err(error)
+                if error.code == Code::InvalidArgument
+                    && error.field.as_deref() == Some("/type") =>
+            {
+                Err(ToolError::new(Code::Unavailable, NO_WINDOW))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::future::Future;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::pin::Pin;
+    use std::sync::Mutex as StdMutex;
+
+    use keeper_runtime_api::{Door as RtDoor, ErrorCode, Kind, OpError, Reply};
+    use keeper_wire::{Dispatch, Hooks, Launcher, Limits, Server, Stream};
+    use keeper_wire_api::DataLock;
+    use serde_json::json;
+
+    use super::*;
+
+    const LINK: &str = "keeper://view/journey";
+
+    struct Window {
+        asked: StdMutex<Vec<Option<String>>>,
+        answer: Reply,
+    }
+
+    impl Launcher for Window {
+        fn app_version(&self) -> String {
+            "0.0.0-window".into()
+        }
+        fn open_window(
+            &self,
+            link: Option<String>,
+        ) -> Pin<Box<dyn Future<Output = Reply> + Send + 'static>> {
+            self.asked.lock().unwrap().push(link);
+            Box::pin(std::future::ready(self.answer.clone()))
+        }
+    }
+
+    /// A keeper that offers one read, on a listener with or without a window.
+    struct OneRead;
+
+    impl Dispatch for OneRead {
+        fn app_version(&self) -> String {
+            "0.0.0-one-read".into()
+        }
+        fn catalogue_digest(&self) -> String {
+            String::new()
+        }
+        fn kind(&self, _: RtDoor, _: &str) -> Option<Kind> {
+            Some(Kind::Query)
+        }
+        fn call(
+            &self,
+            _: RtDoor,
+            _: &str,
+            _: &str,
+            _: Value,
+        ) -> Pin<Box<dyn Future<Output = Reply> + Send + 'static>> {
+            Box::pin(std::future::ready(Ok(json!({"read": true}))))
+        }
+        fn watch(&self, _: RtDoor, _: &str, _: Value) -> Stream {
+            unreachable!("no stream is offered")
+        }
+        fn describe(&self, _: RtDoor, _: Detail) -> Vec<OperationEntry> {
+            Vec::new()
+        }
+    }
+
+    fn state() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    /// The answer of [`Door::open_window`] against a listener whose window
+    /// answers `answer`, and the links it was asked for.
+    async fn opened(answer: Reply) -> (Result<(), ToolError>, Vec<Option<String>>) {
+        let dir = state();
+        let window = Arc::new(Window {
+            asked: StdMutex::new(Vec::new()),
+            answer,
+        });
+        let lock = Arc::new(DataLock::acquire(dir.path(), "door test").unwrap());
+        let launcher: Arc<dyn Launcher> = window.clone();
+        let server =
+            Server::start_daemon(lock, launcher, None, Limits::default(), Hooks::default())
+                .unwrap();
+        let answered = Door::new(dir.path().to_owned())
+            .session()
+            .await
+            .unwrap()
+            .open_window(LINK.to_owned())
+            .await;
+        server.stop().await;
+        let asked = window.asked.lock().unwrap().clone();
+        (answered, asked)
+    }
+
+    /// The window is asked once with the link, and nothing it says returns.
+    #[tokio::test]
+    async fn open_window_asks_with_the_link_and_says_only_that_it_opened() {
+        let (answered, asked) = opened(Ok(json!({"window": "focused"}))).await;
+        assert_eq!(answered, Ok(()));
+        assert_eq!(asked, [Some(LINK.to_owned())]);
+        let refused = OpError::new(ErrorCode::Unavailable, "window_unstarted", "");
+        let (answered, _) = opened(Err(refused)).await;
+        assert_eq!(answered.unwrap_err().code, "UNAVAILABLE");
+    }
+
+    /// The switch goes off (or off and on again) between the read that allows
+    /// an opening and the opening: keeperd's listener stays bound and takes a
+    /// launcher frame on any new connection, so the session makes none.
+    #[tokio::test]
+    async fn a_switch_moved_after_the_read_opens_nothing() {
+        for back_on in [false, true] {
+            let dir = state();
+            let window = Arc::new(Window {
+                asked: StdMutex::new(Vec::new()),
+                answer: Ok(json!({"window": "focused"})),
+            });
+            let lock = Arc::new(DataLock::acquire(dir.path(), "door test").unwrap());
+            let server = Server::start_daemon(
+                lock,
+                window.clone(),
+                Some(Arc::new(OneRead)),
+                Limits::default(),
+                Hooks::default(),
+            )
+            .unwrap();
+            let door = Door::new(dir.path().to_owned());
+            let session = door.session().await.unwrap();
+            let read = session.call("fx.read", json!({}), Detail::Full).await;
+            assert_eq!(read, Ok(json!({"read": true})));
+
+            server.serve_launcher();
+            if back_on {
+                server.serve_catalogue(Arc::new(OneRead));
+            }
+            // The connection's end reaches this side.
+            while !session.client.is_closed() {
+                tokio::task::yield_now().await;
+            }
+            let opened = session.open_window(LINK.to_owned()).await;
+            let asked = window.asked.lock().unwrap().clone();
+            server.stop().await;
+            assert_eq!(opened.map_err(|e| e.code), Err("UNAVAILABLE"));
+            assert_eq!(asked, [], "back on: {back_on}");
+        }
+    }
+
+    /// A listener with no window (`keeper-cli serve`) says so, not that the
+    /// frame was wrong.
+    #[tokio::test]
+    async fn open_window_where_there_is_no_window_says_so() {
+        let dir = state();
+        let lock = Arc::new(DataLock::acquire(dir.path(), "door test").unwrap());
+        let server =
+            Server::start(lock, Arc::new(OneRead), Limits::default(), Hooks::default()).unwrap();
+        let answered = Door::new(dir.path().to_owned())
+            .session()
+            .await
+            .unwrap()
+            .open_window(LINK.to_owned())
+            .await;
+        server.stop().await;
+        assert_eq!(answered, Err(ToolError::new(Code::Unavailable, NO_WINDOW)));
+    }
+
+    /// Nothing listening is the sentence every call gives.
+    #[tokio::test]
+    async fn open_window_with_no_keeper_says_it_is_not_running() {
+        let dir = state();
+        let door = Door::new(dir.path().to_owned());
+        let refused = door.session().await.err();
+        assert_eq!(
+            refused,
+            Some(ToolError::new(Code::Unavailable, NOT_RUNNING))
+        );
     }
 }

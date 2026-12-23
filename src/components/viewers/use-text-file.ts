@@ -60,6 +60,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { logFailure } from "@/lib/failure";
 import { syncReadText, syncWriteEntry, type TextFileVm } from "@/lib/ipc/client";
+import { dropDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
+
+/** Over unsaved text that came back to a file someone else changed meanwhile. */
+export const CHANGED_MEANWHILE =
+  "This file changed while you were away. Here is your unsaved text, not the file's: Save twice to replace the file with it.";
 
 /**
  * Which file a buffer was read from, in whichever coordinates its surface
@@ -229,6 +234,19 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
   // a slow read for the previous file must not overwrite the current one's
   // buffer when it finally lands.
   const generation = useRef(0);
+  // Unsaved text is of the file it was loaded from, and of what that file was then: while another
+  // one loads, the buffer still holds the one before.
+  const draftKey = JSON.stringify(["file", source.profileOrVaultId, source.label]);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  /** What the file was when the person's text was begun: another base only once it is saved. */
+  const base = useRef("");
+  useKeptDraft(() =>
+    loading || loadedKey !== draftKey || content === persisted
+      ? null
+      : { key: draftKey, text: content, base: base.current },
+  );
+  /** The buffer is a draft over a file that changed since: the next save says so, and no more. */
+  const overChanged = useRef(false);
 
   const read = useCallback(async (): Promise<void> => {
     const mine = ++generation.current;
@@ -247,12 +265,17 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
         return;
       }
       setVm(next);
-      setContentState(next.text ?? "");
-      setPersisted(next.text ?? "");
+      setLoadedKey(draftKey);
+      const text = next.text ?? "";
+      const draft = next.binary || next.oversize ? null : takeDraft(draftKey);
+      base.current = draft?.base ?? text;
+      overChanged.current = base.current !== text && draft?.text !== text;
+      setContentState(draft?.text ?? text);
+      setPersisted(text);
       // `detail` is not an error — an oversize file opened fine, it just cannot
       // be edited — so only the refusal becomes one. The banner reads `detail`
       // off the VM itself.
-      setError(next.binary ? next.detail : null);
+      setError(next.binary ? next.detail : overChanged.current ? CHANGED_MEANWHILE : null);
     } catch (failure) {
       logFailure("textFile.read")(failure);
       if (generation.current !== mine) {
@@ -267,10 +290,13 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
         setLoading(false);
       }
     }
-  }, [source]);
+  }, [source, draftKey]);
 
   useEffect(() => {
     void read();
+    return () => {
+      generation.current += 1;
+    };
   }, [read]);
 
   const save = useCallback(
@@ -282,7 +308,8 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
       if (source.unreachable !== null) {
         return declined(source.unreachable.reason);
       }
-      if (vm === null) {
+      // While another file opens, the buffer still holds the text of the one before.
+      if (vm === null || loading || loadedKey !== draftKey) {
         return declined("it has not finished opening.");
       }
       if (vm.binary) {
@@ -296,8 +323,21 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
       if (content === persisted && !again) {
         return declined("nothing changed.");
       }
+      if (overChanged.current) {
+        overChanged.current = false;
+        setError(CHANGED_MEANWHILE);
+        return declined("it changed since this text was written; a second save replaces it.");
+      }
+      // Another file may be shown by the time this one is written: nothing of that one is this
+      // save's to say.
+      const mine = generation.current;
       try {
         await source.write(content);
+        dropDraft(draftKey, content);
+        if (generation.current !== mine) {
+          return true;
+        }
+        base.current = content;
         // Only now. A rejection must leave the file dirty so the next save tries
         // again, and must never roll the buffer back: losing what someone typed
         // is worse than showing text the disk does not have yet.
@@ -306,11 +346,14 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
         return true;
       } catch (failure) {
         logFailure("textFile.save")(failure);
+        if (generation.current !== mine) {
+          return false;
+        }
         setError(sentence(failure, `keeper could not save ${source.label}.`));
         return false;
       }
     },
-    [content, persisted, source, vm],
+    [content, draftKey, loadedKey, loading, persisted, source, vm],
   );
 
   // One object per file rather than one per render, so a consumer may put it in

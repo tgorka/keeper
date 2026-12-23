@@ -18,11 +18,27 @@ pub enum ConsentScope {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Consent {
     pub scope: ConsentScope,
+    /// What its project was called when the server last said so, clean: what
+    /// names the choice while the server says nothing. `None` for every
+    /// project, and where nobody said it yet.
+    pub project_title: Option<String>,
     /// The drive, as [`DriveFacts::id`] names it.
     pub drive: String,
     /// The ids of the readers the person saw ([`Reader::id`]).
     pub readers: Vec<String>,
     pub since_ms: u64,
+}
+
+impl Consent {
+    /// Whether `other` is this very yes, whatever its project is called by now.
+    #[must_use]
+    pub fn is(&self, other: &Self) -> bool {
+        let yes = |one: &Self| Self {
+            project_title: None,
+            ..one.clone()
+        };
+        yes(self) == yes(other)
+    }
 }
 
 /// What history last wrote for one conversation.
@@ -60,6 +76,10 @@ pub trait History: Send + Sync {
     fn consents(&self, environment: &str) -> Result<Vec<Consent>, StoreError>;
     /// Remember `consent`, in place of the one of its scope.
     fn set_consent(&self, environment: &str, consent: &Consent) -> Result<(), StoreError>;
+    /// Remember that the project `project` is called `title`, where a choice of
+    /// its own stands: it makes none.
+    fn name_project(&self, environment: &str, project: &str, title: &str)
+        -> Result<(), StoreError>;
     /// Forget the choice of `scope`; whether there was one.
     fn remove_consent(&self, environment: &str, scope: &ConsentScope) -> Result<bool, StoreError>;
     /// What was last written for the conversation `thread_id`, by its full id.

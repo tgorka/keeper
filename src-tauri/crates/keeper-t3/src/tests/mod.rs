@@ -1354,13 +1354,88 @@ async fn a_call_that_is_never_answered_is_bounded() {
     );
 }
 
-/// Conversation ids a URL would read as another path are refused before
-/// any request.
+/// `segment` as T3 reads one of its addresses: percent-decoded, once.
+fn read_back(segment: &str) -> String {
+    let mut bytes = Vec::new();
+    let mut rest = segment.as_bytes();
+    while let Some((byte, tail)) = rest.split_first() {
+        rest = tail;
+        if *byte == b'%' {
+            let (hex, tail) = rest.split_at(2);
+            let hex = std::str::from_utf8(hex).expect("two digits");
+            bytes.push(u8::from_str_radix(hex, 16).expect("two digits"));
+            rest = tail;
+        } else {
+            bytes.push(*byte);
+        }
+    }
+    String::from_utf8(bytes).expect("UTF-8")
+}
+
+/// T3's ids are any trimmed text: what an agent began is `mcp:launch:<hash>`,
+/// what it delegated holds a `%`. Each is one segment of an address, which
+/// T3's client and its server read back as the same id.
+#[tokio::test]
+async fn any_id_of_t3s_is_one_segment_of_its_address() {
+    let (scene, provider) = connected().await;
+    scene.server.on_http(
+        |req| match req.path().split('/').rev().collect::<Vec<_>>()[..] {
+            ["transcript", asked, ..] => {
+                let mut said = body("http-transcript");
+                said["threadId"] = json!(read_back(asked));
+                Resp::json(200, &said)
+            }
+            _ => Resp::recorded("environment"),
+        },
+    );
+    let longest = "é".repeat(512);
+    for id in [
+        "00000000-0000-4000-8000-000000000011",
+        "mcp:launch:9f2c1e0a9f2c1e0a9f2c1e0a9f2c1e0a9f2c1e0a9f2c1e0a9f2c1e0a9f2c1e0a",
+        "mcp:20000000-0000-4000-8000-000000000002",
+        "thread:delegated-task:command%3Amcp%3Adelegate%3A20000000-0000-4000-8000-000000000002",
+        "a/b/../c",
+        "a\\b",
+        "why? #1 & 100% + 1",
+        "%2e%2e",
+        "%2F",
+        "...",
+        "Żółw 日本 🚢",
+        longest.as_str(),
+    ] {
+        let place = provider
+            .window_place(WindowTarget::Thread(id.to_owned()))
+            .await
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        let url = url::Url::parse(&place.url).expect("an address");
+        assert_eq!((url.query(), url.fragment()), (None, None), "{id}");
+        let segments: Vec<&str> = url.path_segments().expect("a path").collect();
+        let [environment, thread] = segments[..] else {
+            panic!("{id}: {}", place.url);
+        };
+        assert_eq!((environment, read_back(thread)), (ENVIRONMENT, id.into()));
+
+        let said = provider.transcript(id, None).await.expect("a transcript");
+        assert_eq!(said.thread_id, id);
+        let requests = scene.server.requests();
+        let asked = requests.last().expect("a request").target.clone();
+        let segments: Vec<&str> = asked.split('/').collect();
+        let ["", "api", "orchestration", "threads", thread, "transcript"] = segments[..] else {
+            panic!("{id}: {asked}");
+        };
+        assert!(!thread.contains(['?', '#']), "{asked}");
+        assert_eq!(read_back(thread), id);
+    }
+}
+
+/// What a URL would read as another path, and what no id of T3's is, is
+/// refused before any request.
 #[tokio::test]
 async fn a_thread_id_that_is_a_path_is_refused() {
     let (scene, provider) = connected().await;
     let before = scene.server.requests().len();
-    for id in ["..", ".", "", "a/b", "t 1"] {
+    let long = "x".repeat(513);
+    for id in ["..", ".", "", "a\nb", "a\u{7f}", "a\u{85}b", long.as_str()] {
         assert_eq!(
             provider.transcript(id, None).await,
             Err(CompanionError::ThreadNotFound),
@@ -1375,6 +1450,24 @@ async fn a_thread_id_that_is_a_path_is_refused() {
         );
     }
     assert_eq!(scene.server.requests().len(), before);
+}
+
+/// The environment's id names keeper's secret: its rule stays the strict one.
+#[test]
+fn an_environment_id_that_is_not_plain_is_no_servers() {
+    let base = crate::discover::Base {
+        ip: std::net::Ipv4Addr::LOCALHOST.into(),
+        port: 1,
+    };
+    let of = |id: &str| {
+        let body = json!({ "environmentId": id, "orchestrationProtocolVersion": 2 });
+        crate::discover::facts(body.to_string().as_bytes(), &base)
+    };
+    assert!(of(ENVIRONMENT).is_ok());
+    // `.` and `..` no URL holds as a segment: the address would be another one.
+    for id in ["mcp:launch:1", "a%2Fb", "a/b", "a b", "", ".", ".."] {
+        assert_eq!(of(id), Err(CompanionError::Protocol), "{id:?}");
+    }
 }
 
 /// The 3-day line: a minute before it nothing runs; a minute after it the

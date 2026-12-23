@@ -35,6 +35,7 @@ import type { GraphNodeAnswerVm } from "@/lib/ipc/gen/GraphNodeAnswerVm";
 import type { GraphNodeVm } from "@/lib/ipc/gen/GraphNodeVm";
 import type { GraphPropertyVm } from "@/lib/ipc/gen/GraphPropertyVm";
 import type { GraphValueInput } from "@/lib/ipc/gen/GraphValueInput";
+import { takeDraft, useKeptDraft } from "@/lib/kept-drafts";
 import { showEntryInFiles } from "@/lib/stores/files-target";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
@@ -194,7 +195,7 @@ export function NodePanel({
       className={cn("flex min-w-0 flex-col gap-3 overflow-y-auto p-3 text-sm", className)}
       aria-label={`Node ${node.title}`}
     >
-      <NodeHeader node={node} busy={busy} edit={edit} />
+      <NodeHeader key={node.id} node={node} domain={domain} busy={busy} edit={edit} />
       {queueShown ? null : <QueueSentence sentence={answer.queueSentence} />}
       <Said said={said} />
       <Intents intents={node.intents} onDismiss={dismiss} onReload={reload} />
@@ -247,15 +248,38 @@ function PendingMark({ what }: { what: string | null }) {
   );
 }
 
-function NodeHeader({ node, busy, edit }: { node: GraphNodeVm; busy: boolean; edit: Edit }) {
+function NodeHeader({
+  node,
+  domain,
+  busy,
+  edit,
+}: {
+  node: GraphNodeVm;
+  domain: string;
+  busy: boolean;
+  edit: Edit;
+}) {
   const [editing, setEditing] = useState<"title" | "description" | null>(null);
   const [title, setTitle] = useState(node.title);
   const [description, setDescription] = useState(node.description ?? "");
   const [confirm, setConfirm] = useState(false);
+  // The one field that is open, when it holds another text than the node.
+  const draftKey = (field: "title" | "description") => JSON.stringify([domain, node.id, field]);
+  useKeptDraft(() => {
+    if (editing === null || busy) return null;
+    const [text, was] =
+      editing === "title" ? [title, node.title] : [description, node.description ?? ""];
+    return text === was ? null : { key: draftKey(editing), text };
+  });
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another node is another header (its key)
   useEffect(() => {
-    setTitle(node.title);
-    setDescription(node.description ?? "");
-    setEditing(null);
+    const [aTitle, aDescription] = [
+      takeDraft(draftKey("title")),
+      takeDraft(draftKey("description")),
+    ];
+    setTitle(aTitle?.text ?? node.title);
+    setDescription(aDescription?.text ?? node.description ?? "");
+    setEditing(aTitle ? "title" : aDescription ? "description" : null);
   }, [node.title, node.description]);
 
   return (

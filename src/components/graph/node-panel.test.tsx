@@ -6,6 +6,7 @@ import type { GraphIntentVm } from "@/lib/ipc/gen/GraphIntentVm";
 import type { GraphNodeAnswerVm } from "@/lib/ipc/gen/GraphNodeAnswerVm";
 import type { GraphNodeVm } from "@/lib/ipc/gen/GraphNodeVm";
 import type { GraphSuggestionsVm } from "@/lib/ipc/gen/GraphSuggestionsVm";
+import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { SUGGEST_DELAY_MS } from "./graph-combobox";
 import { NodePanel, WAITING_POLL_MS } from "./node-panel";
 
@@ -136,6 +137,55 @@ afterEach(() => {
 });
 
 describe("the node panel", () => {
+  describe("when a link takes the person away from a field", () => {
+    const FIELDS = [
+      ["Title", "Rename", "Winter revenue"],
+      ["Description", "Edit", "What the harbor earns in winter."],
+    ] as const;
+    const load = (id = "N1") =>
+      vi.fn<() => Promise<GraphNodeAnswerVm>>().mockResolvedValue(answer(node({ id })));
+    const open = async (id?: string) => {
+      const panel = render(<NodePanel load={load(id)} loadKey={id ?? "N1"} />);
+      await screen.findByRole("region", { name: "Properties" });
+      return panel;
+    };
+    const type = async (name: string, press: string, text: string) => {
+      const panel = await open();
+      fireEvent.click(screen.getAllByRole("button", { name: press })[0] as HTMLElement);
+      fireEvent.change(screen.getByRole("textbox", { name }), { target: { value: text } });
+      return panel;
+    };
+
+    it.each(
+      FIELDS,
+    )("has the %s again as it was, for this node alone", async (name, press, text) => {
+      leaveKeepingDrafts((await type(name, press, text)).unmount);
+      (await open("N2")).unmount();
+      const back = await open();
+      expect(screen.getAllByRole("textbox", { name })[0]).toHaveValue(text);
+      const other = name === "Title" ? "Description" : "Title";
+      expect(screen.queryByRole("textbox", { name: other })).toBeNull();
+      // Let go of, it is not there a second time.
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      back.unmount();
+      await open();
+      expect(screen.queryByRole("textbox", { name })).toBeNull();
+    });
+
+    it("keeps nothing of an edit that is being saved, or was not changed", async () => {
+      graphEdit.mockReturnValue(new Promise(() => {}));
+      const saving = await type(...FIELDS[0]);
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      leaveKeepingDrafts(saving.unmount);
+      const opened = await open();
+      expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+      leaveKeepingDrafts(opened.unmount);
+      await open();
+      expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull();
+    });
+  });
+
   it("adds a tag through autocomplete and shows it waiting, never as the node's own", async () => {
     const load = vi
       .fn<() => Promise<GraphNodeAnswerVm>>()

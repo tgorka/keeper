@@ -418,7 +418,11 @@ async fn changed(companion: &Companion, sequence: u64, change: Change) {
                 companion.notices().say(Notice::Archived(Box::new(row)));
             }
         }
-        Change::Project(_) | Change::ProjectGone(_) => {
+        Change::Project(_) => {
+            companion.notices().moved();
+            companion.notices().say(Notice::ProjectChanged);
+        }
+        Change::ProjectGone(_) => {
             companion.notices().moved();
         }
     }

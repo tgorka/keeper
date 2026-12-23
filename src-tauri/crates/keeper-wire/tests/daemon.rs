@@ -21,14 +21,27 @@ const WIRE_OFF: &str = "keeper's wire is off: switch it on in keeper's Settings"
 const STOPPING: &str = "keeper is stopping";
 
 /// A launcher that records the links it was asked to open.
-#[derive(Default)]
 struct TestLauncher {
     opened: Mutex<Vec<Option<String>>>,
+    /// What the setting says, whatever the listener's mode is by then.
+    switch: Mutex<Option<u64>>,
+}
+
+impl Default for TestLauncher {
+    fn default() -> Self {
+        Self {
+            opened: Mutex::default(),
+            switch: Mutex::new(Some(0)),
+        }
+    }
 }
 
 impl Launcher for TestLauncher {
     fn app_version(&self) -> String {
         "0.0.0-launcher".into()
+    }
+    fn switch(&self) -> Option<u64> {
+        *self.switch.lock().unwrap()
     }
     fn open_window(
         &self,
@@ -209,6 +222,113 @@ async fn a_mode_change_closes_the_connections_of_the_other_mode() {
     assert!(daemon.socket().exists(), "the socket stays bound");
     let (_, hello) = daemon.connect().await;
     assert_eq!(hello["state"], "launcher");
+}
+
+/// Companion E04 S4: an `open_window` that a connection of the catalogue has
+/// already sent when the switch goes off opens nothing, though its connection
+/// is still being ended: the reader meets the frame in the very read that saw
+/// the switch move. Off and on again is a move too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_sent_before_the_switch_moved_opens_nothing_after_it() {
+    for (back_on, reason) in [(false, "switched_off"), (true, "switched_on")] {
+        let switch = Arc::new(std::sync::OnceLock::<keeper_wire::Switch>::new());
+        let moved = Arc::clone(&switch);
+        let again: Arc<dyn Dispatch> = Arc::new(FixtureDispatch(Fixture::new(1)));
+        let daemon = Daemon::start_with(
+            limits(),
+            Hooks {
+                // On the reader, between the frame before and `open_window`.
+                before_attach: Some(Arc::new(move || {
+                    let switch = moved.get().expect("the listener's switch");
+                    switch.serve_launcher();
+                    if back_on {
+                        switch.serve_catalogue(Arc::clone(&again));
+                    }
+                })),
+                ..Hooks::default()
+            },
+        );
+        assert!(switch.set(daemon.server().switch()).is_ok());
+        daemon.server().serve_catalogue(daemon.catalogue());
+        let (mut raw, _) = daemon.connect().await;
+        let (stream, open) = (id(), id());
+        let both = format!(
+            "{}\n{}\n",
+            json!({"type": "watch", "call_id": stream, "operation": "fx.stream_held", "input": {}}),
+            json!({"type": "open_window", "call_id": open, "link": "keeper://view/journey"}),
+        );
+        raw.send_bytes(both.as_bytes()).await;
+        let mut frames = Vec::new();
+        let refused = raw.terminal(&open, &mut frames).await;
+        assert_eq!(refused["error"]["code"], "UNAVAILABLE", "{refused}");
+        assert_eq!(refused["error"]["reason"], reason, "{refused}");
+        assert_eq!(*daemon.launcher.opened.lock().unwrap(), []);
+    }
+}
+
+/// Companion E04 S4: the listener's mode follows the setting a little later, so
+/// an opening asks the setting itself. Off, or off and on again, since this
+/// connection of the catalogue began: nothing opens and the connection ends,
+/// while the mode still says what it did. A connection that began since opens,
+/// and one of the launcher alone has no switch to ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_opening_asks_the_setting_and_not_the_mode_that_follows_it() {
+    let daemon = Daemon::start(keeper_wire::Limits {
+        window_opens: 9,
+        ..limits()
+    });
+    let open = || json!({"type": "open_window", "call_id": id()});
+    let set = |now| *daemon.launcher.switch.lock().unwrap() = now;
+    let opened = || std::mem::take(&mut *daemon.launcher.opened.lock().unwrap()).len();
+    set(None);
+    let (mut launcher, _) = daemon.connect().await;
+    let answer = ask(&mut launcher, open()).await;
+    assert_eq!(answer["output"]["window"], "focused", "{answer}");
+    assert_eq!(opened(), 1);
+    daemon.server().serve_catalogue(daemon.catalogue());
+    for (now, reason) in [(None, "switched_off"), (Some(7), "switched_on")] {
+        set(Some(3));
+        let (mut raw, _) = daemon.connect().await;
+        assert_eq!(ask(&mut raw, open()).await["output"]["window"], "focused");
+        assert_eq!(opened(), 1);
+        set(now);
+        let refused = ask(&mut raw, open()).await;
+        assert_eq!(refused["error"]["code"], "UNAVAILABLE", "{refused}");
+        assert_eq!(refused["error"]["reason"], reason, "{refused}");
+        let close = raw.until_closed().await.pop().expect("a close frame");
+        assert_eq!(close["type"], "close", "{close}");
+        assert_eq!(close["error"]["reason"], reason, "{close}");
+        assert_eq!(opened(), 0);
+        assert!(daemon.server().switch().serves_catalogue());
+    }
+    let (mut since, _) = daemon.connect().await;
+    assert_eq!(ask(&mut since, open()).await["output"]["window"], "focused");
+}
+
+/// Companion E04 S4: one program brings keeper's window forward three times
+/// at once and then once a second, over however many connections; the refusal
+/// says so, may be asked again, and opens nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_program_cannot_keep_bringing_the_window_forward() {
+    let daemon = Daemon::start(limits());
+    let open = || json!({"type": "open_window", "call_id": id()});
+    for _ in 0..3 {
+        let (mut raw, _) = daemon.connect().await;
+        let answer = ask(&mut raw, open()).await;
+        assert_eq!(answer["output"]["window"], "focused", "{answer}");
+    }
+    let (mut raw, _) = daemon.connect().await;
+    let refused = ask(&mut raw, open()).await;
+    assert_eq!(refused["error"]["code"], "RESOURCE_EXHAUSTED", "{refused}");
+    assert_eq!(refused["error"]["reason"], "window_opens", "{refused}");
+    assert_eq!(refused["error"]["retryable"], true, "{refused}");
+    assert_eq!(daemon.launcher.opened.lock().unwrap().len(), 3);
+    tokio::time::sleep(Duration::from_millis(1_050)).await;
+    let answer = ask(&mut raw, open()).await;
+    assert_eq!(answer["output"]["window"], "focused", "{answer}");
+    let refused = ask(&mut raw, open()).await;
+    assert_eq!(refused["error"]["code"], "RESOURCE_EXHAUSTED", "{refused}");
+    assert_eq!(daemon.launcher.opened.lock().unwrap().len(), 4);
 }
 
 /// `follow_switch_daemon` meets each flip within a poll and never unbinds.

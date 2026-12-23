@@ -10,6 +10,7 @@
  */
 import { logFailure } from "@/lib/failure";
 import { type ShellRegistryVm, shellRegistry, shellRegistryFollow } from "@/lib/ipc/client";
+import { purgeDrafts } from "@/lib/kept-drafts";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 
@@ -59,9 +60,11 @@ export async function refreshShellRegistry(): Promise<void> {
 /** Read the registry now, and again whenever the shell says it may have changed. */
 export function followShellRegistry(): void {
   void refreshShellRegistry();
-  shellRegistryFollow(() => void refreshShellRegistry()).catch(
-    logFailure("app.shellRegistryFollow"),
-  );
+  shellRegistryFollow(() => {
+    // It moves whenever this device's domains change.
+    purgeDrafts();
+    void refreshShellRegistry();
+  }).catch(logFailure("app.shellRegistryFollow"));
 }
 
 /** Test-only: forget a read in flight. */

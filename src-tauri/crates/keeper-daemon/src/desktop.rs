@@ -35,7 +35,7 @@ use keeper_runtime::{system_now_ms, AppInfo, LocalDispatcher, Runtime, WireDispa
 use keeper_runtime_api::{
     BoxFuture, DomainRef, Door, Kind, Listener, Module, Reply, WireHost, WirePolicy,
 };
-use keeper_wire::{Dispatch, Limits, Stream};
+use keeper_wire::{Dispatch, Launcher, Limits, Stream};
 use keeper_wire_api::{DataLock, Detail, OperationEntry};
 use tokio::sync::watch;
 
@@ -79,6 +79,12 @@ pub trait Shell: Send + Sync + 'static {
     /// The notes vaults this process holds (AD-56: vault IO is the
     /// shell's).
     fn vaults(&self) -> Arc<dyn NotesVaults>;
+    /// This process's own window, which its socket opens at an `open_window`
+    /// frame ([`Core::follow_switch`]; companion E04 S4). A shell with none:
+    /// `None`, and the socket does not know the frame.
+    fn window(&self) -> Option<Arc<dyn Launcher>> {
+        None
+    }
 }
 
 /// Where the embedded core keeps `wire/state.db` once the app holds the
@@ -774,9 +780,9 @@ impl Core {
     /// Serve `<data dir>/wire/wire.sock` while the switch is on, under
     /// `lock` (the shell's), until `quit` turns `true`: a switch-on binds the
     /// list when it is not bound yet, subscribes the listed domains' graph,
-    /// and serves the live runtime ([`LiveDispatch`]); a switch-off stops the
-    /// socket. Neither swaps the runtime the shell reaches. Must run inside a
-    /// tokio runtime.
+    /// and serves the live runtime ([`LiveDispatch`]) and the shell's window
+    /// ([`Shell::window`]); a switch-off stops the socket. Neither swaps the
+    /// runtime the shell reaches. Must run inside a tokio runtime.
     pub async fn follow_switch(
         self: Arc<Self>,
         data_dir: PathBuf,
@@ -785,6 +791,9 @@ impl Core {
         quit: watch::Receiver<bool>,
     ) {
         let state = self.state;
+        let window = shell
+            .window()
+            .map(|window| Arc::new(WhileOn { window, state }) as Arc<dyn Launcher>);
         keeper_wire::follow_switch(
             lock,
             move || switched_on(state),
@@ -794,10 +803,39 @@ impl Core {
                 }
                 Ok(Arc::new(LiveDispatch(Arc::clone(&self))) as Arc<dyn Dispatch>)
             },
+            window,
             Limits::default(),
             quit,
         )
         .await;
+    }
+}
+
+/// The shell's window with this device's switch: a frame that comes between a
+/// switch-off and the poll that stops the socket opens nothing.
+struct WhileOn {
+    window: Arc<dyn Launcher>,
+    state: Option<StateSlot>,
+}
+
+impl Launcher for WhileOn {
+    fn app_version(&self) -> String {
+        self.window.app_version()
+    }
+
+    fn has_window(&self) -> bool {
+        self.window.has_window()
+    }
+
+    fn switch(&self) -> Option<u64> {
+        match self.state.and_then(StateSlot::get) {
+            Some(store) => store.switch(),
+            None => switched_on(self.state).then_some(0),
+        }
+    }
+
+    fn open_window(&self, link: Option<String>) -> BoxFuture<'static, Reply> {
+        self.window.open_window(link)
     }
 }
 

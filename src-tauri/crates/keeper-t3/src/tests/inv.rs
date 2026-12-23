@@ -120,6 +120,91 @@ async fn the_token_appears_nowhere_but_the_wire() {
     assert!(carried >= 5, "the token reached the server {carried} times");
 }
 
+/// What the person and T3 call things is theirs: no title, project, folder or
+/// message, and no sentence T3 refuses with, is in a log line at any level,
+/// the socket library's own among them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_t3_calls_things_is_in_no_log() {
+    const THEIRS: &str = "SENTINEL";
+    let sink = Sink::default();
+    let writer = sink.clone();
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .try_init()
+        .expect("the only subscriber in this process");
+    tracing::trace!("the log is listened to");
+
+    let row = || {
+        let mut row = body("http-shell")["threads"][0].clone();
+        row["title"] = json!(format!("{THEIRS} title"));
+        row["lastError"] = json!(format!("{THEIRS} error"));
+        row
+    };
+    let project = || {
+        json!({ "id": "p1", "title": format!("{THEIRS} project"),
+                "workspaceRoot": format!("/home/ana/{THEIRS}") })
+    };
+    let listed =
+        move || json!({ "snapshotSequence": 7, "projects": [project()], "threads": [row()] });
+    let scene = Scene::new();
+    scene.server.on_http(move |req| match req.path() {
+        "/.well-known/t3/environment" => Resp::recorded("environment"),
+        "/api/auth/session" => Resp::recorded("auth-session"),
+        "/api/orchestration/shell" => Resp::json(200, &listed()),
+        _ => {
+            let mut said = body("http-transcript");
+            said["threadId"] = json!("mcp:launch:1");
+            said["title"] = json!(THEIRS);
+            said["items"][0]["item"]["text"] = json!(THEIRS);
+            Resp::json(200, &said)
+        }
+    });
+    scene.server.on_ws(move |ws| {
+        while let Some(frame) = ws.request() {
+            let id = frame["id"].clone();
+            match frame["tag"].as_str() {
+                Some("orchestration.getArchivedShellSnapshot") => {
+                    ws.exit(&id, &listed());
+                }
+                Some("orchestration.subscribeShell") => {
+                    let moved = json!({ "kind": "thread.updated", "sequence": 8,
+                                        "location": "active", "thread": row() });
+                    ws.chunk(&id, json!([moved, { "kind": "synchronized" }]));
+                }
+                _ => {
+                    let why = format!("{THEIRS} is running");
+                    let cause = json!([{ "_tag": "Fail", "error": { "message": why } }]);
+                    ws.send(&json!({ "_tag": "Exit", "requestId": id,
+                                     "exit": { "_tag": "Failure", "cause": cause } }));
+                }
+            }
+        }
+    });
+    let provider = scene.provider();
+    provider.issue().await.expect("connected");
+    let snapshot = provider.snapshot().await.expect("a list");
+    assert!(snapshot.threads[0].title.contains(THEIRS));
+    let archived = provider.archived().await.expect("the archive");
+    assert!(archived.projects[0].title.contains(THEIRS));
+    let said = provider.transcript("mcp:launch:1", None).await;
+    assert!(said.expect("a transcript").messages[0].text == THEIRS);
+    let refused = provider.organize("mcp:launch:1", Organize::Settle).await;
+    assert!(refused.expect_err("refused").to_string().contains(THEIRS));
+    let mut watch = provider.watch(7);
+    assert!(matches!(
+        next(&mut watch).await,
+        Some(WatchEvent::Changed { .. })
+    ));
+    drop(watch);
+
+    let log = String::from_utf8_lossy(&lock(&sink.0)).into_owned();
+    assert!(log.contains("the log is listened to"));
+    let leaks: Vec<&str> = log.lines().filter(|line| line.contains(THEIRS)).collect();
+    assert!(leaks.is_empty(), "the log holds what is theirs: {leaks:#?}");
+}
+
 /// INV-2: the real provider in the module with the switch off opens no file
 /// of its home, nor its command line; switched on, `status` opens the
 /// runtime file (the positive control).

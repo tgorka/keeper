@@ -1,0 +1,263 @@
+/*
+ * The atlas card. The colours are set on the root by `theme.ts`: the host's, or keeper's. Sizes are
+ * keeper's steps (DESIGN.md, Typography): 13px for what is read, 11px for what is said about it.
+ */
+:root {
+  background-color: var(--color-background-primary);
+  color: var(--color-text-primary);
+  font: 13px / 1.5 var(--font-sans, system-ui, sans-serif);
+}
+
+body,
+p,
+ul {
+  margin: 0;
+  padding: 0;
+}
+
+ul {
+  list-style: none;
+}
+
+[hidden] {
+  display: none;
+}
+
+/* At the top: below the card it would add its own height to the page. */
+#said {
+  position: absolute;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+/* The host draws the edge around the card; the seams inside are the card's. */
+.stone:not(:last-child) {
+  border-bottom: 1px solid var(--color-border-primary);
+}
+
+.stone {
+  padding: 8px 12px;
+}
+
+.row {
+  display: grid;
+  grid-template: "kind acts" auto "facts facts" auto / minmax(0, 1fr) auto;
+  gap: 0 8px;
+  align-items: center;
+}
+
+.kind {
+  grid-area: kind;
+}
+
+.facts {
+  grid-area: facts;
+  min-width: 0;
+}
+
+.acts {
+  grid-area: acts;
+  display: flex;
+  gap: 4px;
+}
+
+.title,
+.path,
+.counts {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.title {
+  font-weight: 500;
+}
+
+.kind,
+.path,
+.counts,
+.note,
+.more,
+footer {
+  font-size: 11px;
+  line-height: 1.4;
+  letter-spacing: 0.02em;
+  color: var(--color-text-secondary);
+}
+
+.counts {
+  font-variant-numeric: tabular-nums;
+}
+
+.kind {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Twelve stones must fit a host's tallest frame, so among others a long text is cut; a path may
+   have a hundred steps, so it is cut alone too. */
+.path,
+.many :is(.title, .counts),
+.members .title {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.stones:not(.many) .path {
+  -webkit-line-clamp: 4;
+}
+
+.note {
+  color: var(--color-text-primary);
+}
+
+.note.wrong {
+  color: var(--color-text-danger);
+}
+
+.untitled,
+.unavailable,
+.sentence {
+  color: var(--color-text-secondary);
+}
+
+.sentence {
+  padding: 12px;
+}
+
+.members {
+  margin-top: 8px;
+  padding-left: 12px;
+  border-left: 1px solid var(--color-border-primary);
+}
+
+.member:not(:last-child) {
+  margin-bottom: 4px;
+}
+
+.more {
+  margin-top: 4px;
+  padding-left: 13px;
+}
+
+footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 16px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--color-border-primary);
+}
+
+.read {
+  font-variant-numeric: tabular-nums;
+}
+
+.act {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--color-border-secondary);
+  border-radius: min(var(--border-radius-md, 5px), 6px);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.act:hover {
+  background: var(--color-background-tertiary);
+  border-color: var(--color-text-secondary);
+}
+
+.act:focus-visible {
+  outline: 2px solid var(--color-ring-primary);
+  outline-offset: 1px;
+}
+
+.open[aria-busy="true"] {
+  color: var(--color-text-secondary);
+  cursor: progress;
+}
+
+/* The pick's mark is a shape: empty, dashed on its way to the host, ticked once the host took it. */
+.box {
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 12px;
+  height: 12px;
+  border: 1px solid var(--color-text-secondary);
+  border-radius: 3px;
+}
+
+.pick[aria-busy="true"] .box {
+  border-style: dashed;
+}
+
+.pick[aria-pressed="true"] {
+  border-color: var(--color-text-secondary);
+}
+
+.pick[aria-pressed="true"] .box {
+  border-color: var(--color-text-primary);
+  background: var(--color-text-primary);
+}
+
+.pick[aria-pressed="true"] .box::after {
+  content: "";
+  width: 3px;
+  height: 6px;
+  margin-top: -2px;
+  border: solid var(--color-background-primary);
+  border-width: 0 1.5px 1.5px 0;
+  rotate: 45deg;
+}
+
+/* A place while keeper reads: the height of a stone, still for everyone. */
+.place {
+  display: grid;
+  gap: 8px;
+  padding-block: 12px;
+}
+
+.bar {
+  width: 64px;
+  height: 8px;
+  border-radius: 3px;
+  background: var(--color-border-primary);
+}
+
+.bar.long {
+  width: 55%;
+}
+
+@media (min-width: 480px) {
+  .row {
+    grid-template: "kind facts acts" auto / 64px minmax(0, 1fr) auto;
+    align-items: start;
+  }
+
+  /* The kind and the title stand on the line of the acts. */
+  .kind {
+    padding-top: 4px;
+  }
+
+  .facts {
+    padding-top: 2px;
+  }
+}
+
+@media (forced-colors: active) {
+  .pick[aria-pressed="true"] .box {
+    background: CanvasText;
+  }
+}

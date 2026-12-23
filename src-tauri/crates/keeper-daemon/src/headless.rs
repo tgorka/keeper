@@ -355,6 +355,7 @@ struct Starts {
 /// acknowledgement and never what the shell said (the launcher frame carries
 /// no data).
 struct DaemonLauncher {
+    store: Arc<StateStore>,
     link: ShellLink,
     version: String,
     starts: Arc<Starts>,
@@ -363,6 +364,16 @@ struct DaemonLauncher {
 impl Launcher for DaemonLauncher {
     fn app_version(&self) -> String {
         self.version.clone()
+    }
+
+    /// None attached: the frame starts one, which [`Starting`] bounds, so the
+    /// listener's limit never stands in a start's way.
+    fn has_window(&self) -> bool {
+        self.link.attached()
+    }
+
+    fn switch(&self) -> Option<u64> {
+        self.store.switch()
     }
 
     fn open_window(&self, link: Option<String>) -> BoxFuture<'static, Reply> {
@@ -1148,6 +1159,7 @@ impl Headless {
         let pair_quit = watch::channel(false).0;
         let windows: Windows = Arc::default();
         let launcher = Arc::new(DaemonLauncher {
+            store: Arc::clone(&store),
             link: link.clone(),
             version,
             starts: Arc::new(Starts {

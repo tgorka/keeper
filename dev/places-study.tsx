@@ -74,8 +74,8 @@ function useCompanionPlace() {
     go: {
       open: () => {},
       start: done,
-      async organize(threadId, change) {
-        await companion.call("companion.organize", { threadId, change });
+      async organize(row, change) {
+        await companion.call("companion.organize", { threadId: row.id, change });
         setAsked((n) => n + 1);
         return null;
       },

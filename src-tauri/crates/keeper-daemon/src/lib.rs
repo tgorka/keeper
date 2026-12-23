@@ -109,6 +109,8 @@ pub use desktop::{
 pub use headless::{Headless, HeadlessError, ShellStarter, Stopped, STOP_WITHIN};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use keeper_daemon_api::HostState;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use keeper_wire::Launcher;
 
 /// The one committed catalogue snapshot (SR-20), as keeper-cli embeds it.
 const SNAPSHOT: &[u8] = include_bytes!("../../../../catalogue/snapshot.json");

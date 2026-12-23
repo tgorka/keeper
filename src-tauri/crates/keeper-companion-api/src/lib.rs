@@ -503,6 +503,9 @@ pub struct CompanionChoiceVm {
     pub scope: KeepScope,
     /// The project, with `project`.
     pub project_id: Option<String>,
+    /// What that project was called when the server last said so, for while it
+    /// says nothing; `null` for every project, and where nobody said it yet.
+    pub project_title: Option<String>,
     /// The drive's id ([`CompanionDriveVm`]).
     pub drive: String,
     /// The ids of the readers the person saw when they chose.

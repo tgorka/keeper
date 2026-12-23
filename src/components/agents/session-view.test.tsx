@@ -5,6 +5,7 @@ import { FILE_READ_TIMEOUT_MS } from "@/components/chat/composer";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as Ipc from "@/lib/ipc/client";
 import type { AgentChildSessionVm, AgentSessionViewVm } from "@/lib/ipc/client";
+import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
 
 const mock = vi.hoisted(() => ({
@@ -154,6 +155,35 @@ beforeEach(() => {
     escapeHint: "",
   }));
   mock.command.mockReset().mockResolvedValue({ session: null, surface: "context", message: "" });
+});
+
+it("has the message being written again when a link took the person away", async () => {
+  const message = () => screen.getByRole("textbox", { name: "Message" });
+  const { unmount } = await draw();
+  fireEvent.change(message(), { target: { value: "Look at the tide tables, then" } });
+  leaveKeepingDrafts(unmount);
+  const back = await draw();
+  expect(message()).toHaveValue("Look at the tide tables, then");
+  // Sent, there is nothing to have again.
+  fireEvent.keyDown(message(), { key: "Enter" });
+  await waitFor(() => expect(message()).toHaveValue(""));
+  leaveKeepingDrafts(back.unmount);
+  await draw();
+  expect(message()).toHaveValue("");
+});
+
+it("never offers again a message that was on its way when a link took the person away", async () => {
+  const message = () => screen.getByRole("textbox", { name: "Message" });
+  let land = () => {};
+  mock.send.mockReturnValueOnce(new Promise<void>((resolve) => (land = resolve)));
+  const { unmount } = await draw();
+  fireEvent.change(message(), { target: { value: "Cast off at six" } });
+  fireEvent.keyDown(message(), { key: "Enter" });
+  await waitFor(() => expect(mock.send).toHaveBeenCalled());
+  leaveKeepingDrafts(unmount);
+  await act(async () => land());
+  await draw();
+  expect(message()).toHaveValue("");
 });
 
 it("says Rust's quiet line under a message sent again without the note (109.28 § 9.1a)", async () => {

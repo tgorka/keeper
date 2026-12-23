@@ -109,6 +109,7 @@ fn chosen(companion: &Companion, choice: Consent) -> CompanionChoiceVm {
     CompanionChoiceVm {
         scope,
         project_id,
+        project_title: choice.project_title,
         drive: choice.drive,
         readers_seen: choice.readers,
         since_ms: choice.since_ms,
@@ -127,8 +128,8 @@ fn drive(drives: &dyn Drives, drive: DriveFacts) -> CompanionDriveVm {
         .map(|zone| format!("{zone}/{NEW_CONVERSATION}"));
     let sessions_kept = drive.root.is_some()
         && new.is_some_and(|new| {
-            drives.keeps_path(&drive.id, &new).unwrap_or_else(|error| {
-                tracing::debug!(%error, "companion: whether a drive's sessions are kept here was not read");
+            drives.keeps_path(&drive.id, &new).unwrap_or_else(|_| {
+                tracing::debug!("companion: whether a drive's sessions are kept here was not read");
                 false
             })
         });

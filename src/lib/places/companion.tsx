@@ -69,7 +69,7 @@ export interface CompanionGo {
   open(threadId: string): void;
   /** Open it at a new one. */
   start(): Promise<string | null>;
-  organize(threadId: string, change: OrganizeChange): Promise<string | null>;
+  organize(row: ThreadRowVm, change: OrganizeChange): Promise<string | null>;
   save(threadId: string): Promise<string | null>;
   file(link: string): Promise<string | null>;
   shelf(shelf: Shelf): void;
@@ -127,6 +127,8 @@ const TONE: Partial<Record<ThreadState, PlaceRow["tone"]>> = {
   failed: "warn",
 };
 
+const titleOf = ({ title }: ThreadRowVm) => title.trim() || "Untitled conversation";
+
 /** What a conversation does, in words: colour never says it alone. */
 function says(row: ThreadRowVm, nowMs: number): string | null {
   switch (row.state) {
@@ -165,7 +167,7 @@ function actsOf(
     label,
     icon,
     off,
-    run: () => go.organize(row.id, id),
+    run: () => go.organize(row, id),
   });
   const { saved } = row;
   const acts: PlaceAct[] = [];
@@ -360,7 +362,7 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
     const detail = [says(row, nowMs), folder, row.pinned ? "Pinned" : null];
     const thread: PlaceRow = {
       id: `thread:${row.id}`,
-      title: row.title.trim() || "Untitled conversation",
+      title: titleOf(row),
       detail: detail.filter(Boolean).join(" · ") || null,
       icon: "agent",
       // What was so when the list was read is not shown as going on.
@@ -465,6 +467,45 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
 // ── The feed ─────────────────────────────────────────────────────────────────────────────────
 
 const NOT_OPENED = "The companion window did not open.";
+/** How long what was done with a conversation is said, with a way back. */
+export const UNDO_MS = 8_000;
+
+/** What an act that takes a conversation off its shelf did, in a word. */
+const DID: Partial<Record<OrganizeChange, string>> = { settle: "Settled", archive: "Archived" };
+/** What was said last of each conversation: something else done with it ends that way back. */
+const said = new Map<string, string | number>();
+
+/** Put `row` back as it was before `change`: settling takes a pin and a snooze away too. */
+async function takeBack(row: ThreadRowVm, change: OrganizeChange): Promise<void> {
+  const back = change === "archive" ? "unarchive" : row.pinned ? "pin" : "unsettle";
+  const until = change === "archive" ? null : row.snoozedUntilMs;
+  let refused = await organizeConversation(row.id, back);
+  if (refused === null && until !== null && until > Date.now()) {
+    refused = await organizeConversation(row.id, "snooze", until);
+  }
+  if (refused !== null) toast.error(refused);
+}
+
+/** Change a conversation; one that left its shelf is said, for a while, with a way back. */
+async function organize(row: ThreadRowVm, change: OrganizeChange): Promise<string | null> {
+  const refused = await organizeConversation(row.id, change);
+  if (refused !== null) return refused;
+  const earlier = said.get(row.id);
+  if (earlier !== undefined) toast.dismiss(earlier);
+  said.delete(row.id);
+  const did = DID[change];
+  if (did === undefined) return null;
+  const undo = () =>
+    void takeBack(row, change).catch(
+      sayFailure("places.companion.undo", "That could not be taken back."),
+    );
+  const now = toast(`${did} “${titleOf(row)}”.`, {
+    duration: UNDO_MS,
+    action: { label: "Undo", onClick: undo },
+  });
+  said.set(row.id, now);
+  return null;
+}
 
 /** An act that is refused throws: the stone says the companion's or keeper's own sentence. */
 const go: CompanionGo = {
@@ -478,7 +519,7 @@ const go: CompanionGo = {
   },
   // T3's own page for a new conversation, with nothing written in it.
   start: async () => ((await companionShell.open({ prompt: "" })) ? null : NOT_OPENED),
-  organize: organizeConversation,
+  organize,
   save: saveConversation,
   file: async (link) =>
     (await openKeeperLink(link)) ? null : "The saved file is not on this device.",

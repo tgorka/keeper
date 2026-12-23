@@ -168,8 +168,8 @@ pub(crate) fn companion_on(state: Option<StateSlot>) -> bool {
 /// this device's, and no file or home document says it (CO/AD-13).
 struct StateHistory(Option<StateSlot>);
 
-/// The tables of [`StateHistory`], made when the store opens.
-pub(crate) const TABLES: &str = "
+/// The tables of [`StateHistory`].
+const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS companion_consents(
         environment TEXT NOT NULL,
         -- the project's id, or '' for every project
@@ -189,6 +189,24 @@ pub(crate) const TABLES: &str = "
         through TEXT NOT NULL,
         yes_ms INTEGER NOT NULL,
         PRIMARY KEY (environment, thread)) WITHOUT ROWID;";
+
+/// What a table made by an earlier keeper lacks: what a chosen project is
+/// called, or nothing where nobody said it.
+const PROJECT_TITLE: &str =
+    "ALTER TABLE companion_consents ADD COLUMN title TEXT NOT NULL DEFAULT ''";
+
+/// Bring [`StateHistory`]'s tables up, when the store opens.
+pub(crate) fn tables(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(TABLES)?;
+    let titled = conn
+        .prepare("SELECT 1 FROM pragma_table_info('companion_consents') WHERE name = 'title'")?
+        .exists([])?;
+    if titled {
+        Ok(())
+    } else {
+        conn.execute_batch(PROJECT_TITLE)
+    }
+}
 
 const WRITTEN: &str = "thread, drive, session, file, part, sha256, through, yes_ms";
 
@@ -250,7 +268,7 @@ impl History for StateHistory {
     fn consents(&self, environment: &str) -> Result<Vec<Consent>, StoreError> {
         let rows = self.sql(|conn| {
             conn.prepare(
-                "SELECT project, drive, readers, since_ms FROM companion_consents \
+                "SELECT project, drive, readers, since_ms, title FROM companion_consents \
                  WHERE environment = ?1 ORDER BY project = '', project",
             )?
             .query_map([environment], |row| {
@@ -259,13 +277,15 @@ impl History for StateHistory {
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
         })?;
         rows.into_iter()
-            .map(|(project, drive, readers, since_ms)| {
+            .map(|(project, drive, readers, since_ms, title)| {
                 Ok(Consent {
+                    project_title: Some(title).filter(|title| !title.is_empty()),
                     scope: if project.is_empty() {
                         ConsentScope::All
                     } else {
@@ -291,11 +311,37 @@ impl History for StateHistory {
             .map_err(|error| StoreError(error.to_string()))?;
         let since_ms = i64::try_from(consent.since_ms)
             .map_err(|_| StoreError(format!("a choice made at {}", consent.since_ms)))?;
+        let title = consent.project_title.as_deref().unwrap_or_default();
         self.sql(|conn| {
             conn.execute(
                 "INSERT OR REPLACE INTO companion_consents \
-                 (environment, project, drive, readers, since_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![environment, project, consent.drive, readers, since_ms],
+                 (environment, project, drive, readers, since_ms, title) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    environment,
+                    project,
+                    consent.drive,
+                    readers,
+                    since_ms,
+                    title
+                ],
+            )
+        })
+        .map(drop)
+    }
+
+    fn name_project(
+        &self,
+        environment: &str,
+        project: &str,
+        title: &str,
+    ) -> Result<(), StoreError> {
+        // Nothing is every project's own key, which is called nothing.
+        let project = project_of(&ConsentScope::Project(project.to_owned()))?.to_owned();
+        self.sql(|conn| {
+            conn.execute(
+                "UPDATE companion_consents SET title = ?3 WHERE environment = ?1 AND project = ?2",
+                [environment, &project, title],
             )
         })
         .map(drop)
