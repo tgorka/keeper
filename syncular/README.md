@@ -35,6 +35,7 @@ keeper ships no server URL).
 | `files-facts.vectors.json` | the facts contract's shared vectors: selections, overlays, facts accepted and refused, cut text values, untrusted paths, listing order and `files.record_facts` cases with every refusal code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
 | `files-facts.test-overlay.json` | a test-only overlay of `files-facts.json` adding the fixture extractor `test_text` (122.6-AC13); loaded by tests on both sides, never by a release build |
 | `settings.vectors.json` | the settings contract's shared vectors (*Settings*): record ids and keys, who may write a record, a device record and shared configuration, adoption, the `settings_owner` scope, credential-shaped values, the domain-name check and the blob rule, each accepted or refused with a stable code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-settings-api`) |
+| `connections.vectors.json` | the shared vectors of a drive's connections (*Settings*, *Jobs*): documents read or refused by the key at fault, a write beside the documents a drive has, the shapes of a credential, `keep_days` and outside content by a file's path, and when a run is due and late; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-settings-api`, keeper-hq's server tests read the same file) |
 | `settings.travel.json` | every settings key's travel class (`every_device`, `this_device`, `never`) and which layer file may set it, generated from the key registry in `keeper-settings-api` (`keys::tests::travel::regenerate`) and pinned by its test |
 | `jobs.vectors.json` | the jobs contract's shared vectors (*Jobs*): envelopes and bound checks accepted or refused with a stable code, and command transitions over a job and its claim, including the attempt cases, a second plan, two fixture kinds and the move of an ended job to its month; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-jobs-api`, keeper-hq's server tests after 122.2's re-pin) |
 | `link.vectors.json` | the `keeper://` grammar's shared vectors (KD/AD-8): links accepted with the target each reads as (`node`, `path`, `view` with its `focus`, or `app_link` naming its family — voice with what keeper-core's `voice_link` reads, pairing, setup, OAuth, and the first segments the shell routes), links refused (`INVALID_ARGUMENT` `invalid_link`), and the builders' outputs (`node_link`, `path_link`, `view_link`); a client-only contract keeper-hq does not read; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-link-api` and the webview's `src/lib/links/keeper-link.ts`) |
@@ -273,6 +274,20 @@ travel data, generated from the key registry (`keeper-settings-api`) and never e
   them (*Domains and the map*; `config.not_delegated` otherwise). The domain's owner needs a
   delegation too; the admin path needs none. A delegation admits no other key, and nothing in the
   general domain. Withdrawing one, or a member leaving, keeps what they published.
+
+- **Connections (D-56).** `connections/<name>.toml` says what one folder of the drive follows outside
+  keeper, how often, and which one machine, the `runner`, brings it: `version`, `provider`, `account`,
+  `secret`, `include`, `branch`, `direction`, `every`, `runner`, `target`, `keep_days` and `trusted`.
+  `keeper-settings-api::connections` reads it and `connections.vectors.json` pins every key. Any other
+  key is refused, so is a value shaped like a credential under any key (`secret` is a reference,
+  `op://<vault>/<item>`), and so is a second document with a `target` the drive's other documents have,
+  names compared by their fold. The server judges a write by these rules after its own and refuses it
+  `config.malformed`; a refusal names the key, never the value. A runner's credential holds no `dir`
+  value, so it reads them at `GET <mount>/connections`, answered `{"connections": [{"name", "document",
+  "revision"}]}`, `document` being the text as stored; any other credential gets there what an unknown
+  route answers. `keep_days` is the days a replaced version of a file under `target` stays (0 keeps
+  all; for `github` 7 when absent, else the drive's own rule), the deepest `target` deciding, and a
+  file under a `target` whose document does not say `trusted = true` is outside content.
 
 On a revision conflict the syncing device writes its pending value again over the newer one, so
 per key the write the server accepts last wins: still "last to sync" (D-26).
@@ -2309,6 +2324,15 @@ its `code` and the `commit_seq` of the commit that ended the job.
 | `jobs.complete` | `{job_id, attempt_id, result? \| result_blob?, effects}` | the holder | ends the job `succeeded`, releases the claim, moves both rows |
 | `jobs.fail` | `{job_id, attempt_id, error_code, sentence, retryable, effects?}` | the holder | retryable with attempts left: `queued` (a cancel request turns a re-queue into `cancelled`); otherwise ends `failed` (not retryable) or `dead`, and moves both rows |
 | `jobs.declare_capability` | `{capabilities}` | any client | replaces the caller's own `job_capabilities` row (122.5 builds on it) |
+
+**A connection's run** is a job of kind `connection.sync` placed on `node:connection`, 3 attempts at
+most, its lease 360,000 ms. `params` is `{connection, runner, reason: schedule | asked}` and at most one
+of `full` and `resolve`. A connection other than a `manual` one is due when its `every` has passed since
+its last run ended, however it ended, or at once when it never ran, and while no run of it is open; an
+`asked` run is due at once. It is late when it has been due for longer than `every`. A run that names a
+machine the document no longer names is nobody's to take and counts as open only while that machine
+holds it. The run's effects are its files' and nodes' own changes, so it reports none
+(`connections.vectors.json`, `schedule`).
 
 **References** (never inline bytes): `{type: row, table, id}`, `{type: job_blob, job_id, column:
 input_blob | plan_blob | result_blob}`, `{type: file, entry_id, content_id}` (plain ids, never a
