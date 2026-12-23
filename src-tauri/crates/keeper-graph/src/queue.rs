@@ -864,6 +864,21 @@ impl GraphQueue {
         if prepared.request().context_id.is_some() {
             return Err(QueueError::Unbound);
         }
+        self.replace(Some(prepared), replaces, now_ms)
+    }
+
+    /// Withdraw `request_ids` by the rule of [`Self::enqueue_replacing`], with
+    /// nothing in their place: what undid them leaves nothing to send.
+    pub fn withdraw(&mut self, request_ids: &[&str], now_ms: i64) -> Result<(), QueueError> {
+        self.replace(None, request_ids, now_ms)
+    }
+
+    fn replace(
+        &mut self,
+        prepared: Option<&Prepared>,
+        replaces: &[&str],
+        now_ms: i64,
+    ) -> Result<(), QueueError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -908,7 +923,9 @@ impl GraphQueue {
                 });
             }
         }
-        insert_on(&tx, &self.binding, prepared, State::Queued, None, now_ms)?;
+        if let Some(prepared) = prepared {
+            insert_on(&tx, &self.binding, prepared, State::Queued, None, now_ms)?;
+        }
         tx.commit().map_err(storage)?;
         self.clean_payloads()
     }

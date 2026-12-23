@@ -11216,6 +11216,68 @@
                   "node_id"
                 ],
                 "type": "object"
+              },
+              {
+                "properties": {
+                  "description": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "const": "add_topic",
+                    "type": "string"
+                  },
+                  "parent": {
+                    "type": "string"
+                  },
+                  "priority": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "tag": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "title": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "parent",
+                  "title"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "from": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "move_topic",
+                    "type": "string"
+                  },
+                  "node_id": {
+                    "type": "string"
+                  },
+                  "to": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node_id",
+                  "from",
+                  "to"
+                ],
+                "type": "object"
               }
             ]
           },
@@ -11381,7 +11443,9 @@
           "set_view",
           "add_entry",
           "sync_document",
-          "archive_tree"
+          "archive_tree",
+          "add_topic",
+          "move_topic"
         ],
         "/edit/mode": [
           "title",
@@ -11445,8 +11509,8 @@
       "summary": "one edit a person asks for, planned over this device's replica and kept in its queue (offline too), or proposed",
       "to_proposal": true,
       "vectors": {
-        "catalogue/vectors/graph.edit.to_proposal.json": "042643c18f24c444594f054fded4ed7a579ab9dc8b7474896c6952780fe24055",
-        "catalogue/vectors/graph.edit.wire_gate.json": "15434853e74a384bc3f4427b2f941f0a177019c2b80fabb8381d7136393593ea"
+        "catalogue/vectors/graph.edit.to_proposal.json": "3f1e632c3fb914f16c4a2ea5f09f25562b1b0f2a34fa7e812b7ac3f458154dce",
+        "catalogue/vectors/graph.edit.wire_gate.json": "f3461bf1640c723188a0f86087f842ca6b3881de53b73f52d63b29f1799a4c08"
       },
       "wire_fix": [],
       "wire_forbid": [],
@@ -16126,6 +16190,12 @@
             "type": "string"
           },
           "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "tags_removing": {
             "items": {
               "type": "string"
             },

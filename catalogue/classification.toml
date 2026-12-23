@@ -701,3 +701,17 @@ change = "added"
 reviewer = "graph-modules E10 S1, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
 reason = "read: the events of one named domain's agenda files by day (D-62), at most 62 days, 64 calendars and 4 MiB a file; a month only on the server is fetched into the file cache as files.get does, under the same download grant; whether a cancelled event is tied and whether its connection is late are read from that domain's rows alone; no node, job or file is written; titles and places are one line of other people's text, addresses https alone, and the people invited are left out; scope Domain, so an unlisted domain answers the bytes of an unknown one; proposal \"none\", wire_forbid []"
 sha256 = "02260825b9717f259f6bbd72324dfb46a0d6c7e4658859107f9975dad558de4c"
+
+[[classified]]
+id = "graph.edit"
+change = "enum"
+reviewer = "graph-modules 8.3, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "write: two more kinds of a person's edit, both of the graph alone (D-71): add_topic makes one collection with a tag, held by the wiki or a topic of one level, and move_topic replaces one tag of one node; neither names, reads or changes a file, an entry or another edge. Refused below profile version 3, past two levels, for a tag a topic of the domain has and for one no topic has. Proposal and wire_forbid unchanged: a wire caller's goes the way of every other edit"
+sha256 = "96635e3eaccc8805bc727ed3529bf36751085036fea90c8beacb30b4d15fa3ad"
+
+[[classified]]
+id = "graph.edit"
+change = "vectors"
+reviewer = "graph-modules 8.3, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "vectors: cases added, none changed. add_topic is gated by the collection it goes into and move_topic by the node it moves, as add_tag and connect are, so a Guidance, a Vocabulary or an unknown node is only proposed; both go to graph.propose as they are, and a member neither has is refused"
+sha256 = "64846496f1596981307d9e19489b3e32b4666516bfe3ad69599b904156642010"

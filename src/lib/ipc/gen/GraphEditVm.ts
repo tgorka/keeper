@@ -17,4 +17,17 @@ rows?: number,
 /**
  * `order`, `title`, `date` or a property key.
  */
-sort?: string, } | { "kind": "add_entry", entry_id: string, text?: string, } | { "kind": "sync_document", node_id: string, before: string, text: string, } | { "kind": "archive_tree", node_id: string, };
+sort?: string, } | { "kind": "add_entry", entry_id: string, text?: string, } | { "kind": "sync_document", node_id: string, before: string, text: string, } | { "kind": "archive_tree", node_id: string, } | { "kind": "add_topic", parent: string, title: string, 
+/**
+ * One sentence on what it is about.
+ */
+description?: string, 
+/**
+ * The tag it defines, all of it, one level below its parent's;
+ * without one, the parent's tag and the title.
+ */
+tag?: string, 
+/**
+ * 0 to 99, lower first.
+ */
+priority?: number, } | { "kind": "move_topic", node_id: string, from: string, to: string, };
