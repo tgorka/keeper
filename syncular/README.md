@@ -38,6 +38,7 @@ keeper ships no server URL).
 | `files-retention.vectors.json` | which old versions of a file may go (*Which old versions may go*): the facts of a content that is due (`base`), what each case changes of them, the setting or the time, and its answer, `kept`, `due` or `removed`, with the line of the keep list that keeps it (`cases[]`); what is left of an owner's start as the setting changes (`starts[]`); `files.start_removal` taken or refused (`start_removal[]`), the params and answers of `files.old_versions`, and what a refusal says of a removed content (`refusals[]`); hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
 | `files-facts.test-overlay.json` | a test-only overlay of `files-facts.json` adding the fixture extractor `test_text` (122.6-AC13); loaded by tests on both sides, never by a release build |
 | `settings.vectors.json` | the settings contract's shared vectors (*Settings*): record ids and keys, who may write a record, a device record and shared configuration, which document says how long old versions stay (`versionsLayers[]`), adoption, the `settings_owner` scope, credential-shaped values, the domain-name check and the blob rule, each accepted or refused with a stable code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-settings-api`) |
+| `search.vectors.json` | the shared vectors of what a drive leaves out of the search (*Settings*, D-60): documents read or refused whole (`documents[]`), what is left of a folder's files and of one file by its folder, tags and size (`folders[]`, `files[]`), and which document a drive goes by (`chosen[]`); hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-settings-api`) |
 | `connections.vectors.json` | the shared vectors of a drive's connections (*Settings*, *Jobs*): documents read or refused by the key at fault, a write beside the documents a drive has, the shapes of a credential, `keep_days` and outside content by a file's path, and when a run is due and late; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-settings-api`, keeper-hq's server tests read the same file) |
 | `settings.travel.json` | every settings key's travel class (`every_device`, `this_device`, `never`) and which layer file may set it, generated from the key registry in `keeper-settings-api` (`keys::tests::travel::regenerate`) and pinned by its test |
 | `jobs.vectors.json` | the jobs contract's shared vectors (*Jobs*): envelopes and bound checks accepted or refused with a stable code, and command transitions over a job and its claim, including the attempt cases, a second plan, two fixture kinds and the move of an ended job to its month; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-jobs-api`, keeper-hq's server tests after 122.2's re-pin) |
@@ -277,6 +278,40 @@ travel data, generated from the key registry (`keeper-settings-api`) and never e
   them (*Domains and the map*; `config.not_delegated` otherwise). The domain's owner needs a
   delegation too; the admin path needs none. A delegation admits no other key, and nothing in the
   general domain. Withdrawing one, or a member leaving, keeps what they published.
+- **Left out of the search (D-60).** `drive/search.toml` says of what in a drive a search makes less, on the
+  devices and on the server. `keeper-settings-api::search` reads it and `search.vectors.json` pins it.
+
+  ```toml
+  version = 1
+
+  [words]                           # not found by their words; a file's name still is
+  exclude = ["files/scans"]
+
+  [meaning]                         # found by their words, and by no meaning: no vector is made
+  exclude = ["files/code", "tag:life/health"]
+  max_mb = 16                       # a larger file has none; 1 to 1024
+  ```
+
+  - **`temp` and `99-temp` at the top of a drive have nothing made of them**: no words, no passage, no vector, no
+    description, and not a file's name. No document changes that, and naming them says nothing. A folder of that
+    name deeper down is like any other.
+  - **A line** is a folder of the drive, by its plain path and compared by the fold of its names, or `tag:` and a
+    tag in any spelling, compared by its canonical text. Either stands for all below it. A tag leaves out the
+    files that have it, not what lies in a folder that has it.
+  - What `words` leaves out, `meaning` leaves out too. Of several lines the one that leaves least counts. A list
+    has at most 256 lines of at most 512 bytes. All but `version` may be absent: no list leaves nothing out, and
+    `max_mb` is then 16, of 1,048,576 bytes each. The size is of `meaning` alone, and a file as large as it says
+    still has its meaning read.
+  - A server's describe job describes nothing that a line of either list leaves out.
+  - **Which document.** The drive's own wins whole over the general domain's, whose document is the default; with
+    neither only `temp` is left out.
+  - **A list that is missing or broken is never read as empty.** A document with an unknown key, a line that is
+    none or another `version` is refused whole, since a misspelt `exclude` must not look as if it counted. Then,
+    and while a document cannot be read or has not come yet, the general one does not stand in for the drive's
+    own: whoever has gone by a list keeps to the last one, and whoever never has gives nothing to a model.
+  - A change takes away what was made before at the next pass. No other drive's document is read but the general
+    domain's, and nothing here says who may read a file. The document's writer is that of every other key. One
+    that cannot be followed may stand there all the same, so every reader judges it.
 - **Old versions (D-76).** `drive/versions.toml` says how long the drives of a domain keep old versions
   (*Which old versions may go*). It is stored as text and is no home document: its writer is that of every
   other key, so the domain's owner needs no delegation. It has exactly three keys, `version` 1, `keep_days` 0,

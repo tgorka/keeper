@@ -3045,6 +3045,8 @@ planning tree) built keeper's half; the server's passages, vectors and descripti
 - **On the map the choice is a chunk of its own**, loaded by the press. The one line of the menu had no room
   in what opening the river loads (10 bytes were left of 120 KB), so Activity's feed comes after the map now,
   as those of People and of the companion do.
+- **The rules are in the shared contract too** (`syncular/README.md`, *Settings*, and
+  `syncular/search.vectors.json`), so that the server follows the same ones.
 - **`max_mb` is 1 to 1,024 and 16 without a document.** keeper reads no text over 2 MiB, so here a smaller
   number alone changes anything; it is for what a model of media will read.
 - **Status / owner:** decided and built 2026-12-23; the owner decided `temp` and the setting, this story
