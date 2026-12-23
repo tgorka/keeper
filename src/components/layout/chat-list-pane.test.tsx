@@ -17,6 +17,7 @@ import type {
   SpacesSnapshot,
 } from "@/lib/ipc/client";
 import { accountsStore } from "@/lib/stores/accounts";
+import { addAccountStore } from "@/lib/stores/add-account";
 import { archiveRoomsStore } from "@/lib/stores/archive-rooms";
 import { chatListFocusStore } from "@/lib/stores/chat-list-focus";
 import {
@@ -165,7 +166,7 @@ const phoneMatchMedia = ((query: string) => ({
 
 beforeEach(() => {
   accountsStore.getState().clear();
-  accountsStore.setState({ filterAccountId: null });
+  accountsStore.setState({ filterAccountId: null, hydrated: false });
   roomsStore.getState().clear();
   roomsStore.getState().selectRoom(null);
   archiveRoomsStore.getState().clear();
@@ -233,6 +234,36 @@ describe("ChatListPane", () => {
     await waitFor(() => expect([...draftsStore.getState().keys]).toEqual(["acct !begun:h"]));
     expect(listDrafts).toHaveBeenCalledTimes(2);
     listDrafts.mockResolvedValue([]);
+  });
+
+  it.each([
+    "inbox",
+    "archive",
+  ] as const)("says in the %s that there is no account, and adds one", async (view) => {
+    subscribeInbox.mockResolvedValue(1);
+    act(() => {
+      accountsStore.getState().clear();
+      accountsStore.getState().markHydrated();
+      primaryViewStore.getState().setView(view);
+    });
+    render(<ShellChatList />);
+    // No batch ever comes without an account: nothing is loading.
+    expect(screen.queryByLabelText("Loading conversations")).not.toBeInTheDocument();
+    expect(screen.getByText("No messenger account yet.")).toBeInTheDocument();
+    expect(subscribeInbox).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Add a Matrix account" }));
+    expect(addAccountStore.getState().open).toBe(true);
+    act(() => addAccountStore.getState().closeAddAccount());
+    // One was added: its chats are on their way.
+    act(() => accountsStore.getState().addAccount(account));
+    expect(screen.getByLabelText("Loading conversations")).toBeInTheDocument();
+    expect(screen.queryByText("No messenger account yet.")).not.toBeInTheDocument();
+  });
+
+  it("claims nothing before the accounts were read", () => {
+    act(() => accountsStore.setState({ accounts: [], hydrated: false }));
+    render(<ShellChatList />);
+    expect(screen.getByLabelText("Loading conversations")).toBeInTheDocument();
   });
 
   it("shows the loading skeleton before the first batch arrives", () => {

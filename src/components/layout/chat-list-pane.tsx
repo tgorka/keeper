@@ -14,6 +14,7 @@ import { ChatRow } from "@/components/chat/chat-row";
 import { FavoritesSection, hydrateFavoritesCollapsed } from "@/components/layout/favorites-section";
 import { PinsStrip } from "@/components/layout/pins-strip";
 import { type SurfaceRail, useSurfaceColumn } from "@/components/layout/surface-column";
+import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -40,6 +41,7 @@ import {
   unsubscribeDraftMirror,
 } from "@/lib/ipc/client";
 import { useAccountsStore } from "@/lib/stores/accounts";
+import { useAddAccountStore } from "@/lib/stores/add-account";
 import { useArchiveRoomsStore } from "@/lib/stores/archive-rooms";
 import { chatListFocusStore, useChatListFocusNonce } from "@/lib/stores/chat-list-focus";
 import { columnFoldStore } from "@/lib/stores/column-fold";
@@ -130,6 +132,10 @@ function MatrixChatListPane() {
   const errored = useInboxStream((s) => s.errored);
   const loadedInbox = useInboxStream((s) => s.loadedInbox);
   const loadedArchive = useInboxStream((s) => s.loadedArchive);
+  // Without an account no batch ever comes, which is not loading. Before the boot has read the
+  // accounts nobody knows that there is none.
+  const noAccount = useAccountsStore((s) => s.hydrated && s.accounts.length === 0);
+  const openAddAccount = useAddAccountStore((s) => s.openAddAccount);
   // Roving keyboard focus over the main list (Story 9.2): the stable
   // `${accountId}:${roomId}` key of the row that carries the visible focus ring +
   // `tabIndex={0}`, or `null` when no row is keyboard-focused (the ring is cleared,
@@ -682,6 +688,16 @@ function MatrixChatListPane() {
               ))}
             </ul>
           </ScrollArea>
+        ) : noAccount ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-4 text-center text-sm">
+            <div>
+              <p className="font-medium">No messenger account yet.</p>
+              <p className="text-muted-foreground">Your chats show here once you sign in to one.</p>
+            </div>
+            <Button type="button" variant="secondary" size="sm" onClick={openAddAccount}>
+              Add a Matrix account
+            </Button>
+          </div>
         ) : !activeLoaded ? (
           <div role="status" aria-label="Loading conversations" className="flex flex-col gap-1 p-3">
             {[0, 1, 2, 3, 4].map((i) => (
