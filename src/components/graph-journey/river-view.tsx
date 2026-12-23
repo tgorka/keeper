@@ -169,6 +169,8 @@ import {
   RELATION_NOTE,
   RIVER_MENU,
   SEARCH_ANSWER,
+  TOPIC_DIALOG,
+  TOPIC_ENTRIES,
   usePressed,
   WATER_INSPECTOR,
 } from "./pressed";
@@ -189,6 +191,7 @@ import { useBarRoom } from "./search-room";
 import type { JourneyShell } from "./shell-port";
 import { LaterSpike } from "./spike-later";
 import { Stone, type StonePlace } from "./stone";
+import type { TopicAsk, TopicState } from "./topics";
 import { type Ambience, useAmbience } from "./use-ambience";
 import { type Finder, type FinderHit, useFinder } from "./use-finder";
 import type { Inspector } from "./use-inspector";
@@ -1459,7 +1462,17 @@ export default function RiverView({
     refuse: (sentence) => setRefusal(sentence),
     until: "press",
   });
-  const modalOpen = openLeaf !== null || (actionDialog !== null && ActionDialog !== null);
+  /** What was asked of topics, and then what became of it, which is said above the map. */
+  const [topics, setTopics] = useState<TopicState | null>(null);
+  const TopicDialog = usePressed(TOPIC_DIALOG, topics !== null, {
+    close: () => setTopics(null),
+    refuse: (sentence) => setRefusal(sentence),
+    until: "press",
+  });
+  const modalOpen =
+    openLeaf !== null ||
+    (actionDialog !== null && ActionDialog !== null) ||
+    (topics !== null && topics.act !== "done" && TopicDialog !== null);
   const [contextMenu, setContextMenu] = useState<RiverMenuState | null>(null);
   const RiverMenu = usePressed(RIVER_MENU, contextMenu !== null, {
     close: () => setContextMenu(null),
@@ -3303,6 +3316,17 @@ export default function RiverView({
       },
     ];
   };
+  /** What can be done there with topics, which its drives are asked: last, so that nothing moves. */
+  const topicEntry = (node: GraphRiverNodeVm): RiverMenuEntry => ({
+    kind: "later",
+    id: "topics",
+    async load() {
+      await TOPIC_ENTRIES.load();
+      const places = atlas === null || atlas.isRoot(node.id) ? [] : onMap(atlas.placesOf(node.id));
+      const ask = (asked: TopicAsk) => setTopics({ ...asked, from: beforeMenu.current });
+      return (await TOPIC_ENTRIES.get()?.(client, places, node, ask)) ?? [];
+    },
+  });
   const changeEntries = (id: string, node: GraphRiverNodeVm): RiverMenuEntry[] =>
     frame?.path[0]?.id === node.id
       ? []
@@ -3393,6 +3417,7 @@ export default function RiverView({
       ...createEntries("", stone.node),
       ...changeEntries("stone", stone.node),
       ...copyEntries(stone.node),
+      topicEntry(stone.node),
     );
     setContextMenu({ x, y, label: `${stone.node.title} actions`, entries });
   };
@@ -3456,6 +3481,7 @@ export default function RiverView({
       ...(isCollection ? createEntries("row-", node) : []),
       ...changeEntries("row", node),
       ...copyEntries(node),
+      topicEntry(node),
     );
     setContextMenu({ x, y, label: `${node.title} actions`, entries });
   };
@@ -3725,6 +3751,15 @@ export default function RiverView({
               Retry
             </button>
           </div>
+        )}
+        {TopicDialog !== null && topics !== null && (
+          <TopicDialog
+            state={topics}
+            client={client}
+            onState={setTopics}
+            onChanged={refresh}
+            onRefused={setRefusal}
+          />
         )}
         <div className="journey-body" inert={modalOpen}>
           <div className="journey-map-shell">

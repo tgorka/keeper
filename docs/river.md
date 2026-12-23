@@ -39,6 +39,13 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   their numbers; what lies in no module stands last, under `Elsewhere`. Sort says the order inside each group, and a
   filter of the stone itself is grouped the same way. No line joins a topic to a folder that only carries its tag: that
   folder is entered where it lies.
+- **New topic in …** in the menu of the wiki, or of a topic of one level, makes one there: a name, a sentence, its tag and a
+  priority. A third level is no topic but a plain tag, which you write on the page itself. More than ten topics of one
+  level are advised against, not refused.
+- **Move to another topic…** in the menu of a page changes its tag and nothing else: it leaves one topic's stone and stands
+  on the other's, its file stays in its folder, and what the file says of its own tags may still name the old topic. A page
+  in several topics leaves the one you choose. The line above the map takes either act back with `Undo`, offline too. Where
+  neither can be done, in a drive whose graph has a profile older than version 3 for one, it is off, with the reason.
 - **Leave out of the search…** in a stone's menu says how its folder is searched: in full, by its words or by its name.
   It deletes nothing; what it means is in [search.md](search.md#what-is-left-out).
 - **Pin** what stands in the river with the control at its head or `P`, a file from its menu. Five flags fit. A slot keeps

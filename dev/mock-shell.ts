@@ -218,9 +218,9 @@ import {
   RIVER_DRIVES,
   riverLeafText,
   shapeRiver,
+  studyRiver,
   TEAM_DOMAIN,
   TOPIC_DRIVES,
-  topicRiver,
 } from "./river-fixture";
 import { growSearch } from "./river-search-fixture";
 import { riverTransport } from "./river-transport";
@@ -10297,7 +10297,7 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  * `graph.view_node`, `graph.find`, `graph.edit` and the `graph.watch` stream. An edit kept in the
  * queue is accepted 1.5 s later with a watch tick, as the server's answer would land.
  * `?river=drives` holds its three drives, one map of them; `?river=modules` two drives of modules
- * that each name in their own way, with an agenda each (`dev/calendar-fixture.ts`), `?river=unnumbered` the same without a priority; `?river=topics` two with a topic; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
+ * that each name in their own way, with an agenda each (`dev/calendar-fixture.ts`), `?river=unnumbered` the same without a priority; `?river=topics` two with topics, one of an older profile with `?profile=2`; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
  * this device does; `?door=web` answers every edit as a proposal (E02-REQ-31).
  *
  * The search bar's `graph.search` answers over it too (`dev/river-search-fixture.ts`):
@@ -10353,8 +10353,11 @@ const riverFake = riverTransport({
             : [RIVER_DOMAIN],
 });
 if (modulesParam) shapeRiver(riverParam === "modules");
-else if (riverParam === "topics") topicRiver();
-else growSearch();
+else if (riverParam === "topics") {
+  // `?profile=2` has the second drive at an older profile, which has no topics.
+  const beta = new URLSearchParams(window.location.search).get("profile");
+  studyRiver(beta === null ? {} : { beta: Number(beta) });
+} else growSearch();
 function riverCall(operation: string, input: unknown): Promise<unknown> {
   if (operation === "link.resolve") {
     // `link.resolve` stands in for the Rust grammar here: the TypeScript twin of it, plus the

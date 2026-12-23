@@ -2338,6 +2338,24 @@
   white-space: nowrap;
 }
 
+.journey-context-item[aria-disabled="true"] {
+  align-items: flex-start;
+  cursor: default;
+}
+
+.journey-context-item[aria-disabled="true"] > .journey-context-label {
+  color: color-mix(in srgb, var(--river-edge-contains) 72%, var(--river-jade));
+  white-space: normal;
+}
+
+/* Why it is off: read, so never fainter than the menu's other small words. */
+.journey-context-why {
+  display: block;
+  margin-top: 2px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
 .journey-context-shortcut {
   flex-shrink: 0;
   color: color-mix(in srgb, var(--river-edge-contains) 72%, var(--river-jade));
