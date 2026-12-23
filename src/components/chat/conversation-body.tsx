@@ -102,6 +102,7 @@ import { refreshIncognito, useIncognitoPolicyVersion } from "@/lib/stores/incogn
 import {
   answersForThread,
   giveBackFiles,
+  giveBackRestored,
   keepUnsent,
   outboxStore,
   undoHeldSend,
@@ -392,6 +393,8 @@ export function ConversationBody({
   // is kept when the thread closes, unless a send took it.
   const unsent = useRef("");
   const underWay = useRef(0);
+  // What it held before an edit took the field: that is what the thread keeps then.
+  const beforeEdit = useRef("");
   const threadName = useRef<string | null>(null);
   const onDraftChange = useCallback((text: string) => {
     unsent.current = text;
@@ -409,7 +412,8 @@ export function ConversationBody({
         underWay.current > 0 ||
         files.pending.length > 0 ||
         files.reading > 0 ||
-        (pending?.mode !== "edit" && unsent.current.trim() !== "")
+        // An edit's text is its message's: what it set aside is what is not sent.
+        (pending?.mode === "edit" ? beforeEdit : unsent).current.trim() !== ""
       );
     });
   }, [inThread, composer, tray]);
@@ -482,6 +486,11 @@ export function ConversationBody({
         lastBatchKind.current = classifyBatch(b);
         timeline.getState().applyBatch(b);
         threadName.current = timeline.getState().thread;
+        // What was taken back here before keeper quit: it waits for the thread's name,
+        // like all that waits for this thread.
+        if (b.givenBack !== undefined) {
+          giveBackRestored(accountId, roomId, b.givenBack, stores);
+        }
         // The back-pagination status rides on the stream: on the first batch,
         // then whenever it changed (102.6). Mirrored verbatim; Rust's own fill
         // of the window failing is the boundary's retriable error, which a
@@ -526,11 +535,12 @@ export function ConversationBody({
       if (name !== null && underWay.current === 0) {
         // An edit's text is that message's, not something to send.
         const editing = composer.getState().pending?.mode === "edit";
-        keepUnsent(accountId, roomId, name, editing ? "" : unsent.current, tray.getState().pending);
+        const text = editing ? beforeEdit.current : unsent.current;
+        keepUnsent(accountId, roomId, name, text, tray.getState().pending);
       }
       timeline.getState().clear();
     };
-  }, [accountId, roomId, threadView, threadKey, timeline, composer, tray]);
+  }, [accountId, roomId, threadView, threadKey, timeline, composer, tray, stores]);
 
   // What an Undo held in this room puts back lands here, and only in the room it
   // was held in (R447): after the switch above cleared the composer and tray, so a
@@ -1211,9 +1221,11 @@ export function ConversationBody({
         targetKey: key,
         sender: target.senderDisplayName ?? target.sender,
         bodyPreview: replyPreviewOf(target.body),
+        // Rust sends it into that message's thread; in a thread that goes without saying.
+        intoThread: !inThread && target.thread?.kind === "answer",
       });
     },
-    [items, composer],
+    [items, composer, inThread],
   );
 
   // Open the thread of a message beside the room, or begin one (D-53). The thread that
@@ -1253,13 +1265,8 @@ export function ConversationBody({
             it.thread?.kind !== "answer" &&
             (it.key === beside.key || (beside.name !== null && it.thread?.name === beside.name)),
         ) ?? null);
-  // A reply here to a message of a thread lands in that thread (Rust forwards it).
-  const replyGoesToThread =
-    !inThread &&
-    pending?.mode === "reply" &&
-    items.some(
-      (it) => it.kind === "message" && it.key === pending.targetKey && it.thread?.kind === "answer",
-    );
+  // A reply here to a message of a thread lands in that thread, loaded or not.
+  const replyGoesToThread = pending?.mode === "reply" && pending.intoThread === true;
 
   const onEdit = useCallback(
     (key: string) => {
@@ -1267,6 +1274,9 @@ export function ConversationBody({
       // Only own text messages are editable (Rust also gates on `is_editable()`).
       if (target?.kind !== "message" || !target.isOwn) {
         return;
+      }
+      if (composer.getState().pending?.mode !== "edit") {
+        beforeEdit.current = unsent.current;
       }
       composer.getState().startEdit({ targetKey: key, body: target.body }, "");
     },

@@ -6,15 +6,17 @@
 //! Send: the held row keeps the event at the thread's root, and the scheduler
 //! sends it through a timeline of that thread. The SDK writes the thread into it.
 
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, RoomId};
 
 use super::{AccountManager, TimelineSink};
 use crate::error::{CoreError, SendError};
 use crate::platform::Platform;
+use crate::registry;
 use crate::timeline::Shows;
+use crate::vm::TimelineBatch;
 
 /// A thread, by its account, its room and the event at its root.
 type Thread = (String, String, String);
@@ -57,7 +59,58 @@ fn root_named(account_id: &str, room_id: &RoomId, name: &str) -> Option<OwnedEve
     OwnedEventId::try_from(root.as_str()).ok()
 }
 
+/// The rows taken back in threads ([`crate::registry::take_back`]) that the page has:
+/// Undo handed them over, or the first view of their thread since keeper started did.
+/// Each goes to the page once, which keeps it from then on, and here it is known what a
+/// send from the thread uses up.
+#[derive(Default)]
+pub(super) struct TakenBack(Mutex<HashSet<String>>);
+
+impl TakenBack {
+    fn all(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The page has `row` now; answers whether it had not before.
+    pub(super) fn has(&self, row: &str) -> bool {
+        self.all().insert(row.to_owned())
+    }
+}
+
 impl AccountManager {
+    /// Something was sent, or held, from the thread at `thread`: what was taken back
+    /// there and handed to its composer went with it, or was dropped by the person. With
+    /// `words` that is all of it; a file alone takes the files along and leaves the rest.
+    pub(super) fn sent_in_thread(
+        &self,
+        platform: &Arc<dyn Platform>,
+        account_id: &str,
+        room_id: &RoomId,
+        thread: Option<&OwnedEventId>,
+        words: bool,
+    ) {
+        let Some(root) = thread else {
+            return;
+        };
+        let used = || -> Result<(), CoreError> {
+            let data_dir = platform.data_dir()?;
+            let rows =
+                registry::list_taken_back(&data_dir, account_id, room_id.as_str(), root.as_str())?;
+            for row in rows {
+                let had = self.taken_back.all().contains(&row.id);
+                if had && (words || row.attachment.is_some()) {
+                    registry::delete_outbox(&data_dir, &row.id)?;
+                    self.taken_back.all().remove(&row.id);
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = used() {
+            // It would come back once more after a restart: said, and no more than that.
+            tracing::warn!(account_id = %account_id, %error, "what was taken back in a thread could not be cleared");
+        }
+    }
+
     /// Open a view of a thread for view `view` of the room, and answer the new view's
     /// id; its first batch says what keeper calls the thread. `root_key` is the key of any message of the
     /// thread as `view` draws it — the one it begins with, an answer, whose first
@@ -92,6 +145,21 @@ impl AccountManager {
                     .ok_or(SendError::TargetNotFound)?
             }
         };
+        // What was taken back here before keeper last quit goes along with the first batch.
+        let data_dir = platform.data_dir()?;
+        let kept = registry::list_taken_back(&data_dir, account_id, room.as_str(), root.as_str())?;
+        let mut given_back = Vec::new();
+        for row in kept {
+            if self.taken_back.has(&row.id) {
+                given_back.push(self.given_back(row, None).await);
+            }
+        }
+        let given_back = Mutex::new(given_back);
+        let sink = Box::new(move |mut batch: TimelineBatch| {
+            let mut kept = given_back.lock().unwrap_or_else(PoisonError::into_inner);
+            batch.given_back = std::mem::take(&mut *kept);
+            sink(batch)
+        });
         self.open_view(platform, account_id, room, Shows::Thread(root), sink)
             .await
     }
