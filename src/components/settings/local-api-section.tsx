@@ -49,12 +49,13 @@ export const WIRE_WRITE_SENTENCES: Record<
   },
   propose: {
     label: "Ask me",
-    sentence: "A change becomes a proposal you approve or reject here.",
+    sentence:
+      "A change becomes a proposal you approve or reject here. An agent may also draft a message: it waits in Approvals, and only you send it.",
   },
   apply: {
     label: "Apply as mine",
     sentence:
-      "Anything running as you can change the graph in your name, except verifying a claim and changing the graph's guidance and vocabulary.",
+      "Anything running as you can change the graph in your name, except verifying a claim and changing the graph's guidance and vocabulary. A message an agent drafts still waits for you in Approvals.",
   },
 };
 export const WIRE_EGRESS =

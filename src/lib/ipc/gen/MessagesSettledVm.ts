@@ -3,4 +3,9 @@
 /**
  * `messages.settle`'s answer: the list's revision after it.
  */
-export type MessagesSettledVm = { revision: number, };
+export type MessagesSettledVm = { revision: number, 
+/**
+ * The hold on the draft that [`MessagesStep::Sending`] gives, new each time and
+ * good for 30 seconds; `null` after any other step.
+ */
+hold: string | null, };

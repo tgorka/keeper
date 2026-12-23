@@ -565,6 +565,57 @@ async fn ac6_serve_follows_the_wire_rule() {
 }
 
 /// Run `serve` with `extra` arguments to its exit: (status, first line).
+/// D-52, Companion E05 S5: `keeper-cli serve` hosts no messages module. A draft and
+/// the operations about drafts are unknown ids through either door it has, nobody
+/// names them, and no draft is kept in its state.
+#[tokio::test]
+async fn a_serve_takes_no_draft_of_a_message() {
+    let dir = fresh_state_dir();
+    let mut child = spawn_serve(dir.path());
+    let _ = wait_serving(&mut child);
+    let client = Client::connect(dir.path(), "drafts-test").await;
+    let client = client.expect("connects");
+    let through = |door| keeper_wire_api::client::CallOptions {
+        door: Some(door),
+        ..Default::default()
+    };
+    for door in [Door::Cli, Door::Mcp] {
+        let unknown = client
+            .call("messages.nope", json!({}), through(door))
+            .await
+            .expect_err("no such operation");
+        assert_eq!(unknown.code, Code::NotFound);
+        for (id, input) in [
+            (
+                "messages.draft",
+                json!({"room": "matrix:roomid/a:example.org", "text": "hi"}),
+            ),
+            ("messages.drafts", json!({})),
+            ("messages.next", json!({"revision": 0})),
+            (
+                "messages.settle",
+                json!({"draft": "d1", "step": "discarded"}),
+            ),
+        ] {
+            let refused = client.call(id, input, through(door)).await;
+            assert_eq!(refused, Err(unknown.clone()), "{id} {door:?}");
+        }
+        let described = client
+            .describe(Describe {
+                door: Some(door),
+                ..Describe::default()
+            })
+            .await
+            .expect("describe");
+        let named = described.operations.iter();
+        assert!(!named
+            .map(|entry| &entry.id)
+            .any(|id| id.starts_with("messages.")));
+    }
+    assert!(!dir.path().join("wire/state.db").exists());
+    assert!(stop(&mut child).success());
+}
+
 fn run_with(state: &Path, extra: &[&str]) -> (ExitStatus, Value) {
     let mut cmd = serve_cmd(state);
     cmd.args(extra).stdout(Stdio::piped()).stderr(Stdio::null());

@@ -93,6 +93,7 @@ import {
 } from "@/lib/stores/conversation-stores";
 import { draftsStore, useRemoteDraft } from "@/lib/stores/drafts";
 import { useIncognito } from "@/lib/stores/incognito";
+import { outboxStore } from "@/lib/stores/outbox";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 
@@ -267,6 +268,21 @@ const DRAFT_SAVE_DEBOUNCE_MS = 200;
  */
 const DRAFT_MIRROR_DEBOUNCE_MS = 1000;
 
+/** So many characters of a draft Rust keeps, with a note after them (`cap_draft_body`). */
+const DRAFT_KEEPS = 16_384;
+
+/** Whether a kept draft that reads `row` is `text`. */
+const isKeptAs = (row: string, text: string | null): boolean =>
+  row === text ||
+  (text !== null && text.length > DRAFT_KEEPS && row.startsWith(text.slice(0, DRAFT_KEEPS)));
+
+/** `back`, which Undo gave back, before `theirs`, which has it already where it stands there first. */
+const givenBack = (back: string, theirs: string): string => {
+  const rest = theirs.trim();
+  if (rest === "") return back;
+  return rest === back.trim() || rest.startsWith(`${back}\n\n`) ? theirs : `${back}\n\n${rest}`;
+};
+
 /**
  * What the composer says when its draft could not be saved (Epic 100, R387):
  * leaving the chat or reloading would lose the words, so the person is told
@@ -385,7 +401,7 @@ export function Composer({
   // Rust-resolved VM; drives the violet composer focus ring while it applies.
   const incognitoEffective = useIncognito(accountId, roomId)?.effective ?? false;
   // This conversation's composer state and tray: the chat's, or the notes dock's.
-  const { composer, attachments: tray } = useConversationStores();
+  const { composer, attachments: tray, timeline } = useConversationStores();
 
   // The textarea handle, focused programmatically when the composer store's focus
   // nonce is *bumped* (Story 6.6 — e.g. after a new chat is resolved and opened).
@@ -488,6 +504,15 @@ export function Composer({
   // finishes after a newer one for the same chat neither clears nor sets that
   // chat's failure line (R410).
   const draftWrites = useRef(new Map<string, number>());
+  // Two windows may show this chat, and both keep their text in its one kept draft
+  // (D-52). What was written here last and neither sent nor emptied; and the kept
+  // draft as this composer read or saved it, and as it is saving it: one that reads
+  // otherwise is the other window's.
+  const written = useRef<{ text: string; atMs: number } | null>(null);
+  const ownDraft = useRef<{ kept: string | null; saving: string | null }>({
+    kept: null,
+    saving: null,
+  });
   // Cross-device mirror (Story 7.2, AD-15) runs on its own looser debounce, off the
   // keystroke path. `pendingMirror` holds the body a debounced mirror will write;
   // `null` means nothing is queued. Best-effort — never blocks or fails local persistence.
@@ -551,6 +576,21 @@ export function Composer({
     [flushMirror],
   );
 
+  /** Delete this composer's kept draft, and leave there what another window wrote (D-52). */
+  const clearOwnDraft = useCallback(async (a: string, r: string) => {
+    const latest = () => draftWrites.current.get(`${a}\u0000${r}`);
+    const asked = latest();
+    const row = await loadDraft(a, r).catch(logFailure("composer.loadDraft"));
+    // Written on meanwhile, and saved: it is this composer's again.
+    if (latest() !== asked) return;
+    const { kept, saving } = ownDraft.current;
+    if (row && !isKeptAs(row, kept) && !isKeptAs(row, saving)) {
+      draftsStore.getState().mark(a, r, true);
+      return;
+    }
+    await clearDraft(a, r);
+  }, []);
+
   /** Persist the queued draft now (trimmed-empty deletes the row). Fire-and-forget. */
   const flushDraft = useCallback(() => {
     if (!matrixDrafts.current) return;
@@ -589,12 +629,16 @@ export function Composer({
       }
     };
     if (trimmed.length > 0) {
-      void saveDraft(a, r, trimmed).then(landed, failed("composer.saveDraft"));
+      ownDraft.current.saving = trimmed;
+      void saveDraft(a, r, trimmed).then(() => {
+        ownDraft.current.kept = trimmed;
+        landed();
+      }, failed("composer.saveDraft"));
     } else {
-      void clearDraft(a, r).then(landed, failed("composer.clearDraft"));
+      void clearOwnDraft(a, r).then(landed, failed("composer.clearDraft"));
     }
     draftsStore.getState().mark(a, r, trimmed.length > 0);
-  }, []);
+  }, [clearOwnDraft]);
 
   /**
    * Delete the persisted draft + its marker after a successful send / composer clear
@@ -614,20 +658,23 @@ export function Composer({
     // was lost after the message was sent.
     const key = `${a}\u0000${r}`;
     draftWrites.current.set(key, (draftWrites.current.get(key) ?? 0) + 1);
-    void clearDraft(a, r).catch(logFailure("composer.clearDraft"));
+    written.current = null;
+    void clearOwnDraft(a, r).catch(logFailure("composer.clearDraft"));
     draftsStore.getState().mark(a, r, false);
     // Nothing is left to save, so nothing is left unsaved.
     setUnsavedDraft(null);
     // Tombstone the cross-device mirror too (Story 7.2) so other devices stop showing
     // the sent/cleared draft. Best-effort — never blocks the send/clear path.
     clearMirror();
-  }, [clearMirror]);
+  }, [clearMirror, clearOwnDraft]);
 
   /** Queue `body` for a ~200 ms debounced persist, updating the marker immediately. */
   const scheduleDraftSave = useCallback(
     (body: string) => {
       if (!matrixDrafts.current) return;
       pendingDraft.current = body;
+      const text = body.trim();
+      written.current = text === "" ? null : { text, atMs: Date.now() };
       // The inbox marker reflects the live composer state at once (not after the debounce)
       // so the amber pencil never lags a keystroke; the DB write is what is debounced.
       draftsStore.getState().mark(accountIdRef.current, roomIdRef.current, body.trim().length > 0);
@@ -717,8 +764,8 @@ export function Composer({
   // returns the held body and the pill calls `composer.restore(accountId, roomId,
   // body)`, bumping `restoreNonce`. Apply it here, establishing the composer text
   // (latching `restoreConsumed` so a late mount-restore can't clobber it) and persisting
-  // it as the durable draft — replacing current composer content per the documented
-  // "restored text is the user's most recent intent" trade-off. Seeded to the current
+  // it as the durable draft. What the person is writing stays, after it (D-52): the message
+  // may have gone from Approvals, which never emptied this field. Seeded to the current
   // nonce so a fresh mount does not self-apply a stale, already-consumed restore. The
   // restore only applies when its target matches this composer's chat, so a restore that
   // resolves after the user switched rooms never lands in the wrong room's composer.
@@ -741,9 +788,27 @@ export function Composer({
       return;
     }
     restoreConsumed.current = true;
-    setDraft(body);
-    setError(null);
-    scheduleDraftSave(body);
+    const own = [body, ownDraft.current.kept, ownDraft.current.saving];
+    const isOwn = (kept: string) => own.some((text) => isKeptAs(kept, text));
+    const put = (text: string) => {
+      ownDraft.current.kept = text;
+      setDraft(text);
+      setError(null);
+      scheduleDraftSave(text);
+    };
+    const written = draftRef.current;
+    const text = givenBack(body, written);
+    put(text);
+    if (!matrixDrafts.current) return;
+    // Rust put it before what was kept for the chat (`cancel_held_send`). Written in another
+    // window, or before this one showed the chat, that stays as well.
+    loadDraft(target.accountId, target.roomId).then((row) => {
+      if (!row || isOwn(row)) return;
+      const rest = row.startsWith(`${body}\n\n`) ? row.slice(body.length + 2) : row;
+      if (isOwn(rest)) return;
+      const now = draftRef.current;
+      put(givenBack(now === written ? text : now, rest));
+    }, logFailure("composer.loadDraft"));
   }, [restoreNonce, scheduleDraftSave, composer]);
 
   // Restore the persisted draft and reconcile the remote mirror once on mount (Story
@@ -780,6 +845,7 @@ export function Composer({
         // Restore the local draft (7.1). If a differing remote exists, offer it — local
         // wins, remote is only surfaced for one-tap adoption.
         setDraft(localBody);
+        ownDraft.current.kept = localBody;
         if (remoteBody !== null && remoteBody !== localBody) {
           setRemoteOffer(remoteBody);
         }
@@ -829,6 +895,27 @@ export function Composer({
     setRemoteOffer(remoteBody);
   }, [remoteDraft, adoptRemote, inEdit]);
 
+  // What was written here may have been sent from another window, which read it from the kept
+  // draft (D-52): it shows as said since, or waits there for Undo, and is not kept again below.
+  // Asked in the layout phase: after it the open chat empties its timeline as it goes.
+  useLayoutEffect(
+    () => () => {
+      if (written.current === null) return;
+      const { text, atMs } = written.current;
+      const held = outboxStore.getState().rooms.get(`${accountIdRef.current} ${roomIdRef.current}`);
+      const said = timeline
+        .getState()
+        .items.some(
+          (item) =>
+            item.kind === "message" && item.isOwn && item.body === text && item.timestamp >= atMs,
+        );
+      if (said || held?.some((row) => row.body === text && row.heldAtMs >= atMs)) {
+        written.current = null;
+      }
+    },
+    [timeline],
+  );
+
   // Flush the pending debounced save AND the pending cross-device mirror on unmount
   // (room switch / composer close) so the latest keystroke is durable and mirrored even
   // if it fell inside a debounce window (Story 7.1 + 7.2). The mirror flush is
@@ -837,6 +924,18 @@ export function Composer({
     () => () => {
       flushDraft();
       flushMirror();
+      // A message sent from another window deleted the draft both keep, and what was written
+      // here went with it (D-52): it is kept again.
+      const text = written.current?.text;
+      if (text === undefined) return;
+      const [a, r] = [accountIdRef.current, roomIdRef.current];
+      void loadDraft(a, r)
+        .then(async (row) => {
+          if (row) return;
+          await saveDraft(a, r, text);
+          draftsStore.getState().mark(a, r, true);
+        })
+        .catch(logFailure("composer.keepWritten"));
     },
     [flushDraft, flushMirror],
   );
@@ -912,6 +1011,8 @@ export function Composer({
         draftMirrorTimer.current = null;
       }
       pendingMirror.current = null;
+      // On its way it is not unsent; a failed send queues it again in the catch below.
+      written.current = null;
     }
     // Sending stops typing (Story 3.9): clear the notice once as the message goes.
     stopTyping();

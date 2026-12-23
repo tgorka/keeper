@@ -10,6 +10,7 @@ import type { AgentApprovalVm, AgentSessionRowVm, JobsVm, WireProposalsVm } from
 import type { FailureNoticeVm } from "@/lib/ipc/gen/FailureNoticeVm";
 import type { FailureOperation } from "@/lib/ipc/gen/FailureOperation";
 import type { HomeFaultVm } from "@/lib/ipc/gen/HomeFaultVm";
+import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
 import type { UpdatePhase } from "@/lib/stores/update";
 import { driveName } from "./drive-name";
 import type { Lead } from "./leads";
@@ -52,6 +53,8 @@ export interface NoticeSignals {
   agents: Heard<readonly AgentSessionRowVm[]>;
   approvals: Heard<AgentApprovalVm[]>;
   proposals: Heard<WireProposalsVm>;
+  /** The messages programs on this computer drafted. */
+  drafts: Heard<readonly MessagesDraftVm[]>;
   sync: SyncRead;
   jobs: Heard<JobsVm>;
   recordings: readonly RecordingMoment[];
@@ -146,6 +149,30 @@ function proposalNotices({ proposals }: NoticeSignals): Notice[] {
       atMs: Math.max(...open.map(({ madeAtMs }) => madeAtMs)),
       domain: domains.length === 1 ? domains[0] : null,
       lead: { to: "section", section: "local-api" },
+      from: null,
+    },
+  ];
+}
+
+/**
+ * The messages programs on this computer drafted: how many wait, and the way to where each stands
+ * whole. None of their words are here, and nothing is sent from here.
+ */
+function draftNotices({ drafts, hidden }: NoticeSignals): Notice[] {
+  const all = drafts.value ?? [];
+  // Where Approvals is hidden there is nowhere to read or send one.
+  if (all.length === 0 || hidden.includes("approval")) return [];
+  return [
+    {
+      id: "drafts",
+      covers: all.map(({ id }) => `draft:${id}`),
+      title: `${plural(all.length, "message", "messages")} ${all.length === 1 ? "waits" : "wait"} for you to send`,
+      detail: "Drafted by a program on this computer",
+      icon: "mail",
+      tone: "warn",
+      atMs: Math.max(...all.map(({ atMs }) => atMs)),
+      domain: null,
+      lead: { to: "view", view: "approval" },
       from: null,
     },
   ];
@@ -359,6 +386,7 @@ export function noticesOf(signals: NoticeSignals): Notice[] {
   return [
     ...agentNotices(signals),
     ...proposalNotices(signals),
+    ...draftNotices(signals),
     ...syncNotices(signals),
     ...jobNotices(signals),
     ...recordingNotices(signals),

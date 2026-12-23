@@ -19,7 +19,7 @@ The app's socket is switched on in Settings › Agents › Local socket, on macO
 
 ## What it serves
 
-Only the `app` reads, `companion.status` and `describe`:
+Only the `app` reads, `companion.status`, `messages.draft` and `describe`:
 
 - `app.version`
 - `app.modules`
@@ -28,6 +28,7 @@ Only the `app` reads, `companion.status` and `describe`:
 - `app.domains` (empty for a caller on the socket)
 - `app.home` (see [This device's home](#this-devices-home-apphome))
 - `companion.status`, from keeper's background service and the desktop app only (see [The companion, `companion.status`](#the-companion-companionstatus))
+- `messages.draft`, from the same two, and not through the browser's door (see [A draft of a message](#a-draft-of-a-message-messagesdraft))
 
 Every other operation answers `NOT_FOUND`.
 
@@ -421,6 +422,33 @@ arguments or its environment, and no `KEEPER_` variable reaches it.
   so does a list it cannot read. keeper writes nothing into T3 Code's home and changes no theme of any other T3 Code
   client.
 
+## A draft of a message, `messages.draft`
+
+A program on this computer may leave the text of a message for a room. The person reads it, may change it, and sends
+it, or does not (D-52; [messages.md](messages.md#drafts-from-other-programs)):
+
+```sh
+keeper-cli messages draft --room matrix:roomid/abc:example.org --text "The build is green." --from release-bot
+```
+
+```json
+{"draft":"01JFQ7Z0M3V8T1K5R9X2W4C6D8","state":"waiting"}
+```
+
+- `room` is the room's address by its id, as a session's README lists it under `rooms`. No operation lists, finds or
+  checks a room. `text` is plain text of at most 16 KiB. `session` is the `keeper://d/` link of the session it belongs to.
+  `from` is the name the program gives itself, of at most 40 characters. The person sees it as the program's own word.
+- **It sends nothing.** It is refused (`writes_refused`) while `wire.writes` is `refuse`, and waits for the person under
+  `propose` and `apply` alike. It is a write, so it counts to the ten a minute.
+- **The answer is the same** whether there is such a room, whether the person is in it, and whatever became of any draft
+  before. keeper's module does not know rooms, so it has nothing to tell. `messages.drafts`, `messages.next` and
+  `messages.settle` answer every door the bytes of an unknown id.
+- **Refusals** are about the input or a limit: `draft_too_long`, `draft_secret` (keeper's redactor found what looks like a
+  key), `drafts_waiting` (20 wait), `drafts_unavailable`, and `INVALID_ARGUMENT` naming `/room`, `/text`, `/session` or
+  `/from`.
+- Two equal drafts are two drafts. An answer with the first one's id would say that it still waits.
+- Through the browser's door, on `keeper-cli serve` and on a phone there is no such operation.
+
 ## Graph rows of an unlisted domain
 
 A domain taken off the list keeps its graph rows until it is revoked: there is no unsubscribe yet.
@@ -482,6 +510,7 @@ The dispatcher enforces these rules on every request arriving over the local soc
 - Wire-made proposals are recorded locally in `<data dir>/wire/proposals.jsonl`. Settings lists
   them; a decision keeper-hq refused (`proposal_stale` included) says nothing was applied, and one
   it has not answered yet says it may still land.
+- A program's draft of a message is no proposal in that list: it waits in Approvals, in every mode but `refuse`.
 - Each call writes one log line recording operation, class, door, and outcome, with no input or
   output.
 - `wire.enabled`, `wire.domains`, `wire.writes`, `wire.vaults`, `wire.surfaces` and `wire.web` are
@@ -710,6 +739,12 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   change to your data; with panels allowed, an agent draws its own panels at once. An agent that
   can also run commands uses keeper-cli and gets what this device allows." Panels are A2UI
   surfaces: `present` operations, admitted only while `wire.surfaces` is `on` (A2UI/AD-8).
+- **A draft of a message (`messages.draft`, D-52).** A program running as you can put words before you that you may
+  send as your own. What stands between is your reading: Approvals shows the whole text, the room, its network, how many
+  are in it, where its links lead and whom it calls, and calls the name what the program says of itself. The program can
+  carry into the text what it read elsewhere and people in the room may not know. It learns nothing of the room or the
+  fate of a draft, with one exception: when 20 wait and it is refused, a later draft that is taken tells it that one of
+  them is gone, not which one or how. A text with a hidden or a direction character is made plain before you see it.
 - **Agent panels (`present`, A2UI/AD-8).** `a2ui.surface_upsert`, `a2ui.surface_delete` and
   `a2ui.state_patch` run at once, never as a proposal and whatever `wire.writes` says, but only
   while the person switched "Let agents on this computer draw panels in keeper" on and keeper's own

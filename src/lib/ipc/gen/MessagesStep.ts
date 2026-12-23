@@ -3,4 +3,4 @@
 /**
  * What the person, or keeper at the person's Send, did with a draft.
  */
-export type MessagesStep = "sending" | "sent" | "failed" | "discarded" | "taken";
+export type MessagesStep = "sending" | "sent" | "failed" | "discarded";

@@ -2704,18 +2704,32 @@ pub async fn list_pending_drafts(
 /// the existing timeline subscription (no echo is synthesized). An enqueue-time
 /// failure funnels through [`to_ipc_error`] to `SendFailed`; the frontend retains
 /// the draft on error so a failed send never loses unsent text.
+///
+/// `address` is the room's as a program's draft names it (D-52), `None` for the
+/// person's own: the send is refused unless the address still leads to that room on
+/// that account ([`send_drafted`](keeper_core::account::AccountManager::send_drafted)).
 #[tauri::command]
 pub async fn approve_draft(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
     body: String,
+    address: Option<String>,
 ) -> Result<(), IpcError> {
-    state
-        .accounts
-        .send_approval(&state.platform, &account_id, &room_id, &body)
-        .await
-        .map_err(to_ipc_error)
+    let (accounts, platform) = (&state.accounts, &state.platform);
+    let sent = match address {
+        Some(address) => {
+            accounts
+                .send_drafted(platform, &address, &account_id, &room_id, &body)
+                .await
+        }
+        None => {
+            accounts
+                .send_approval(platform, &account_id, &room_id, &body)
+                .await
+        }
+    };
+    sent.map_err(to_ipc_error)
 }
 
 /// Search the Local Archive with full-text search (Story 5.3, FR-34, AD-12).
