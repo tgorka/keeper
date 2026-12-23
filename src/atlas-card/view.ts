@@ -7,6 +7,8 @@ import type { AtlasCard, CardMember, CardStone, ShownStone } from "./contract";
 
 /** As a reference in keeper says it, with the same words for every cause (E04-REQ-09). */
 export const NOT_AVAILABLE = "Not available";
+/** In a title's place, where the answer's bytes left no room for one. */
+export const NO_TITLE = "No title";
 export const READING = "Reading keeper's map…";
 export const NO_CARD = "keeper could not show these stones.";
 
@@ -70,10 +72,9 @@ export function pickedText(count: number): string {
 
 const moment = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeStyle: "short" });
 
-/** When keeper read the facts, or `null` for a time beyond a calendar's. */
-function readAt(document: Document, ms: number): HTMLElement | null {
+/** When keeper read the facts; the contract holds no time a `Date` cannot show. */
+function readAt(document: Document, ms: number): HTMLElement {
   const date = new Date(ms);
-  if (Number.isNaN(date.getTime())) return null;
   const time = element(document, "time", "", [moment.format(date)]);
   time.dateTime = date.toISOString();
   return element(document, "span", "read", ["Read ", time]);
@@ -86,10 +87,15 @@ function button(document: Document, className: string, text: string, label: stri
   return made;
 }
 
-/** The kind, title and two acts of a stone or a member, with `details` below the title. */
-function drawRow(document: Document, named: Named, details: HTMLElement[]) {
+/**
+ * The kind, title and two acts of a stone or a member, with `details` below the title. `place` names
+ * its acts where it has no title.
+ */
+function drawRow(document: Document, named: Named, place: string, details: HTMLElement[]) {
   const { link, kind, title } = named;
-  const name = title === "" ? kind : title;
+  const name = title === "" ? place : title;
+  const heading = fact(document, "title", title === "" ? NO_TITLE : title);
+  heading.classList.toggle("untitled", title === "");
   const pick = button(document, "act pick", "Pick", `Pick ${name} for the agent`);
   pick.prepend(element(document, "span", "box"));
   pick.setAttribute("aria-pressed", "false");
@@ -99,13 +105,13 @@ function drawRow(document: Document, named: Named, details: HTMLElement[]) {
   const row: Row = { link, title: name, pick, open, note };
   const drawn = element(document, "div", "row", [
     fact(document, "kind", kind),
-    element(document, "div", "facts", [fact(document, "title", title), ...details, note]),
+    element(document, "div", "facts", [heading, ...details, note]),
     element(document, "div", "acts", [pick, open]),
   ]);
   return { row, drawn };
 }
 
-function drawStone(document: Document, stone: CardStone, rows: Row[]): HTMLElement {
+function drawStone(document: Document, stone: CardStone, place: number, rows: Row[]): HTMLElement {
   if (stone.state === "unavailable") {
     return element(document, "li", "stone", [
       element(document, "p", "unavailable", [NOT_AVAILABLE]),
@@ -115,14 +121,14 @@ function drawStone(document: Document, stone: CardStone, rows: Row[]): HTMLEleme
   if (stone.path.length > 0) details.push(fact(document, "path", stone.path.join(" › ")));
   const counts = [countsText(stone), stone.date ?? ""].filter((part) => part !== "").join(" · ");
   if (counts !== "") details.push(fact(document, "counts", counts));
-  const { row, drawn } = drawRow(document, stone, details);
+  const { row, drawn } = drawRow(document, stone, `stone ${place}`, details);
   rows.push(row);
   const item = element(document, "li", "stone", [drawn]);
   if (stone.members !== undefined && stone.members.length > 0) {
     const members = element(document, "ul", "members");
     members.setAttribute("aria-label", `In ${row.title}`);
-    for (const member of stone.members) {
-      const one = drawRow(document, member, []);
+    for (const [index, member] of stone.members.entries()) {
+      const one = drawRow(document, member, `member ${index + 1}`, []);
       rows.push(one.row);
       members.append(element(document, "li", "member", [one.drawn]));
     }
@@ -141,12 +147,11 @@ export function drawCard(main: HTMLElement, card: AtlasCard): Drawn {
     document,
     "ul",
     card.stones.length > 1 ? "stones many" : "stones",
-    card.stones.map((stone) => drawStone(document, stone, rows)),
+    card.stones.map((stone, index) => drawStone(document, stone, index + 1, rows)),
   );
   const picked = element(document, "span", "picked", [pickedText(0)]);
-  const read = readAt(document, card.as_of_ms);
-  const foot = [...(rows.length > 0 ? [picked] : []), ...(read === null ? [] : [read])];
-  main.replaceChildren(stones, ...(foot.length > 0 ? [element(document, "footer", "", foot)] : []));
+  const foot = [...(rows.length > 0 ? [picked] : []), readAt(document, card.as_of_ms)];
+  main.replaceChildren(stones, element(document, "footer", "", foot));
   main.removeAttribute("aria-busy");
   return { rows, picked };
 }

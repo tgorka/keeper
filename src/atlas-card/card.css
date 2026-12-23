@@ -120,6 +120,7 @@ footer {
   color: var(--color-text-danger);
 }
 
+.untitled,
 .unavailable,
 .sentence {
   color: var(--color-text-secondary);

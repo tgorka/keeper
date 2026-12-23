@@ -5,7 +5,7 @@ import { ATLAS_CARD_PAGE } from "../../vite.atlas-card.config";
 import { NOT_OPENED, NOT_TAKEN, OPENED, SESSION_OVER, startCard } from "./card";
 import vectors from "./card.vectors.json";
 import { PAGE_METHODS, readCard } from "./contract";
-import { NO_CARD, NOT_AVAILABLE, READING } from "./view";
+import { NO_CARD, NO_TITLE, NOT_AVAILABLE, READING } from "./view";
 
 interface Sent {
   jsonrpc: "2.0";
@@ -138,6 +138,16 @@ describe("the atlas card", () => {
       expect(item.textContent).toContain(stone?.title ?? NOT_AVAILABLE);
       expect(within(item).queryAllByRole("button")).toHaveLength(stone?.title ? 2 : 0);
     });
+  });
+
+  it("names each act of a stone the answer had no room to name", async () => {
+    await show(vector("twelve of the longest links with nothing left to cut"));
+    expect(page().getAllByText(NO_TITLE)).toHaveLength(12);
+    for (const act of ["Pick stone 12 for the agent", "Open stone 1 in keeper"]) button(act);
+    const names = page()
+      .getAllByRole("button")
+      .map((one) => one.getAttribute("aria-label"));
+    expect(new Set(names).size).toBe(24);
   });
 
   it("says what a collection holds, how many members are not shown and when it was read", async () => {
