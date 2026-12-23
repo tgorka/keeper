@@ -184,6 +184,11 @@ a systemd user unit, `keeperd.service` (the tarball's
   without uwsm or another session manager) never starts the enabled unit:
   start it from the compositor's autostart instead, e.g. Hyprland's
   `exec-once = systemctl --user start keeperd`.
+- `Environment=MALLOC_…`: glibc keeps freed memory for each thread, and
+  keeperd's reading of a large drive's list of files left over a gigabyte that
+  way. The three settings bound it (`docs/performance.md` § *keeperd's memory
+  after its rounds*). The window keeperd starts does not get them. A unit of
+  your own needs the same line.
 - Its log is the journal: `journalctl --user -u keeperd`.
 - There is no socket activation: an idle `keeperd` is cheap
   (`docs/performance.md`), and with it stopped `keeper-cli` says "keeper is not

@@ -27,6 +27,12 @@ KillMode=mixed
 # review). A copy the login session's keeper wrote there carries its
 # generation, so it never overrides a newer one keeperd wrote.
 KeyringMode=inherit
+# glibc keeps what a thread freed for that thread, and keeperd's threads are
+# many: each that once read a drive's whole list of files kept 165 MB of a drive
+# of 175,000. Two such keeps are enough for them all, and what they free goes
+# back to the system (docs/performance.md, "keeperd's memory after its rounds").
+# The window does not get these (keeper-daemon's start.rs).
+Environment=MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=262144 MALLOC_TRIM_THRESHOLD_=1048576
 TimeoutStopSec=45
 SyslogIdentifier=keeperd
 
