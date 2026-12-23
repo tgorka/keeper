@@ -55,10 +55,13 @@ export function GoToChat({ name, open, onOpenChange, onGo }: GoToChatProps) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, onOpenChange]);
 
+  // Each opening looks anew: what was found for the same text before may be gone.
   useEffect(() => {
     if (open) {
       picked.current = false;
+    } else {
       setTyped("");
+      setFound(null);
     }
   }, [open]);
 

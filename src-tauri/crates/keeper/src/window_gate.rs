@@ -148,6 +148,7 @@ pub(crate) const MESSAGES_COMMANDS: &[&str] = &[
     "load_remote_draft",
     "mark_room_read",
     "messages_close",
+    "messages_close_heard",
     "messages_leaving",
     "messages_ready",
     "mirror_draft",

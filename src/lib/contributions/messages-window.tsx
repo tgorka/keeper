@@ -15,7 +15,7 @@ import { GO_TO_CHAT, GoToChat } from "@/components/command-palette/go-to-chat";
 import { ConversationIncognitoChip, ConversationPane } from "@/components/layout/conversation-pane";
 import { DetailPanel } from "@/components/layout/detail-panel";
 import { AskFirst } from "@/components/messages/ask-first";
-import { leaveKeeping, leavesAtOnce, mayLeave } from "@/components/messages/unsent";
+import { drawsTheChat, leaveKeeping, leavesAtOnce, mayLeave } from "@/components/messages/unsent";
 import { WebLinks } from "@/components/messages/web-links";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
@@ -27,13 +27,13 @@ import { accountHueVar } from "@/lib/account-hue";
 import { logFailure } from "@/lib/failure";
 import type { ConversationRoomVm } from "@/lib/ipc/gen/ConversationRoomVm";
 import type { MessagesPageVm } from "@/lib/ipc/gen/MessagesPageVm";
-import { messagesClose, messagesLeaving } from "@/lib/ipc/messenger/window";
+import { messagesClose, messagesCloseHeard, messagesLeaving } from "@/lib/ipc/messenger/window";
 import { openRoomsHere } from "@/lib/open-room";
 import type { RoomRef } from "@/lib/people/contract";
 import { attachmentId, attachmentsStore, type PendingAttachment } from "@/lib/stores/attachments";
 import { composerStore } from "@/lib/stores/composer";
 import { useDetailStore } from "@/lib/stores/detail-ui";
-import { oneRoomStore, readRoomAgain, useOneRoom } from "@/lib/stores/one-room";
+import { accountEnded, oneRoomStore, readRoomAgain, useOneRoom } from "@/lib/stores/one-room";
 import { roomsStore, useRoomsStore } from "@/lib/stores/rooms";
 
 /** What the head says of a room whose name is not read yet. */
@@ -44,7 +44,7 @@ export const GONE_TITLE = "This chat is not here any more.";
 export const GONE_BODY = "You left it, or its account signed out of keeper.";
 export const NO_CHAT = "No chat is open here.";
 
-/** The longest a closing window waits for the core to take the unsent text. */
+/** The longest a closing window waits for each of the two answers it needs of the core. */
 export const PUT_AWAY_MS = 1500;
 
 /** The room this window's address names (`messages_window::page_url`), or `null`. */
@@ -64,34 +64,34 @@ export async function goTo(room: RoomRef): Promise<void> {
     roomsStore.getState().selectRoom(room);
     composerStore.getState().focusRoomWhenReady(room);
   };
+  // Before anything else: what the person was asked about an earlier wish is no question any more,
+  // also when it is this very chat they ask for.
+  const free = leavesAtOnce();
   if (last === null || (last.accountId === room.accountId && last.roomId === room.roomId)) {
     go();
-  } else if (leavesAtOnce() || (await mayLeave("chat"))) {
+  } else if (free || (await mayLeave("chat"))) {
     await leaveKeeping(last, "chat", go);
   }
 }
 
+const waited = () => new Promise<"late">((ok) => setTimeout(() => ok("late"), PUT_AWAY_MS));
+
 /**
- * Take the conversation down before the window goes, and with it save what stands in the message
- * field. A core that does not answer does not hold the window open.
+ * Close the window, once nothing is lost with it or the person said so. `rooms` is how many rooms keeper
+ * sent this page to, and `takeDown` ends the page.
+ *
+ * Each step is bounded, by the page here and by keeper around it (`messages_window.rs`): a core that does
+ * not answer, or a page that cannot, holds no window open.
  */
-export async function putAway(takeDown: () => void): Promise<void> {
-  // First of all: a chat asked for from here on needs another window.
-  await Promise.race([messagesLeaving().catch(logFailure("messages.leaving")), waited()]);
-  const room = roomsStore.getState().selected;
-  if (room === null) {
-    takeDown();
-    return;
-  }
-  await Promise.race([leaveKeeping(room, "window", takeDown), waited()]);
-}
-
-const waited = () => new Promise<void>((resolve) => setTimeout(resolve, PUT_AWAY_MS));
-
-/** Close the window, once nothing is lost with it or the person said so. `takeDown` ends the page. */
-async function close(takeDown: () => void): Promise<void> {
+async function closeWindow(rooms: () => number, takeDown: () => void): Promise<void> {
   if (!(await mayLeave("window"))) return;
-  await putAway(takeDown);
+  // From a yes on a chat asked for needs another window. A no: this one was just sent to a chat.
+  const leaves = messagesLeaving(rooms()).catch(logFailure("messages.leaving"));
+  if ((await Promise.race([leaves, waited()])) === false) return;
+  // Taking the conversation down saves what stands in the message field.
+  const room = roomsStore.getState().selected;
+  if (room === null) takeDown();
+  else await Promise.race([leaveKeeping(room, "window", takeDown), waited()]);
   await messagesClose();
 }
 
@@ -100,13 +100,20 @@ async function close(takeDown: () => void): Promise<void> {
  * closes the window after it.
  */
 export function hearing(takeDown: () => void): (said: MessagesPageVm) => void {
+  let rooms = 0;
+  /** Whether a closing is under way: asked again meanwhile, it goes on as it was. */
+  let closing = false;
   return (said) => {
     switch (said.kind) {
       case "room":
+        rooms += 1;
         void goTo({ accountId: said.accountId, roomId: said.roomId });
         return;
       case "roomEnded":
         readRoomAgain();
+        return;
+      case "accountEnded":
+        accountEnded(said.accountId);
         return;
       case "dropped":
         // Only where there is a tray to see them in.
@@ -115,7 +122,14 @@ export function hearing(takeDown: () => void): (said: MessagesPageVm) => void {
         }
         return;
       case "closeAsked":
-        close(takeDown).catch(logFailure("messages.close"));
+        messagesCloseHeard().catch(logFailure("messages.closeHeard"));
+        if (closing) return;
+        closing = true;
+        closeWindow(() => rooms, takeDown)
+          .catch(logFailure("messages.close"))
+          .finally(() => {
+            closing = false;
+          });
     }
   };
 }
@@ -215,6 +229,9 @@ function OneRoom() {
   const gone = useOneRoom((s) => s.here === false);
   useFollowedRoom(room);
   const here = room !== null && !gone;
+
+  // While this is drawn, the person can be asked about what is unsent.
+  useEffect(drawsTheChat, []);
 
   // Whatever opens a room from inside this window opens it here.
   useEffect(() => openRoomsHere((to) => void goTo(to)), []);

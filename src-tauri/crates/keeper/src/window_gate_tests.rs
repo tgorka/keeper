@@ -456,7 +456,12 @@ fn the_messengers_commands_are_the_windows_the_contract_names() {
         }
     }
     // The messages window's own, by which it hears keeper and closes itself.
-    for name in ["messages_ready", "messages_leaving", "messages_close"] {
+    for name in [
+        "messages_ready",
+        "messages_close_heard",
+        "messages_leaving",
+        "messages_close",
+    ] {
         assert!(all.iter().any(|n| n == name), "{name} is registered");
         assert!(admits("messages", name), "{name}");
         assert!(!admits("journey-0123456789abcdef", name), "{name}");

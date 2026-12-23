@@ -97,24 +97,33 @@ function Conversation({
   );
 }
 
-/** Whether the window under test is the one the person uses; `null` as it was. */
+/** What the page may ask of its document, which is not always what the window's events said last. */
+const front = { hasFocus: true, visible: true };
+
+/**
+ * The window under test comes to the front or leaves it. As in WebKit, `document.hasFocus()` still
+ * answers what was before the event while the event is heard, and here it stays wrong.
+ */
 function windowIs(at: { focused?: boolean; visible?: boolean }) {
-  if (at.focused !== undefined) front.focused = at.focused;
-  if (at.visible !== undefined) front.visible = at.visible;
   act(() => {
-    window.dispatchEvent(new Event(front.focused ? "focus" : "blur"));
-    document.dispatchEvent(new Event("visibilitychange"));
+    if (at.focused !== undefined) {
+      front.hasFocus = !at.focused;
+      window.dispatchEvent(new Event(at.focused ? "focus" : "blur"));
+    }
+    if (at.visible !== undefined) {
+      front.visible = at.visible;
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
   });
 }
-const front = { focused: true, visible: true };
 
 beforeEach(() => {
   vi.clearAllMocks();
-  Object.assign(front, { focused: true, visible: true });
-  vi.spyOn(document, "hasFocus").mockImplementation(() => front.focused);
+  vi.spyOn(document, "hasFocus").mockImplementation(() => front.hasFocus);
   vi.spyOn(document, "visibilityState", "get").mockImplementation(() =>
     front.visible ? "visible" : "hidden",
   );
+  windowIs({ focused: true, visible: true });
 });
 
 afterEach(() => {
@@ -245,6 +254,23 @@ describe("what is marked read", () => {
     expect(new Set(calls.markRoomRead.mock.calls.map((call) => String(call)))).toEqual(
       new Set([`${ACCOUNT},${ROOM},7`]),
     );
+  });
+
+  it("is looked at once more when the receipt goes out", async () => {
+    vi.useFakeTimers();
+    const arrives = room();
+    await later(1000);
+    expect(marked()).toBe(2);
+    arrives("v7-4");
+    await later(900);
+    // Hidden, and no event of it came yet.
+    front.visible = false;
+    await later(5000);
+    expect(marked()).toBe(2);
+    // Nor does one come when it is back: what arrived is marked all the same.
+    front.visible = true;
+    await later(1000);
+    expect(marked()).toBe(3);
   });
 
   it("goes by what is on screen on a phone, whose page has no focus until it is touched", async () => {

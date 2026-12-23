@@ -220,7 +220,7 @@ beforeEach(() => {
   markRoomRead.mockReset();
   markRoomRead.mockResolvedValue(undefined);
   // The window the person uses: nothing is marked read in another (D-52).
-  document.hasFocus = () => true;
+  window.dispatchEvent(new Event("focus"));
   releaseReceipt.mockReset();
   releaseReceipt.mockResolvedValue(undefined);
   couplingCaveats.mockReset();

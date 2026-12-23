@@ -99,7 +99,8 @@ export const windowHandlers: Handlers = {
       (channel as { onmessage?: (said: MessagesPageVm) => void }).onmessage?.(said);
     return null;
   },
-  messages_leaving: () => null,
+  messages_close_heard: () => null,
+  messages_leaving: () => true,
   messages_close: () => {
     window.close();
     return null;

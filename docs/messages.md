@@ -43,7 +43,7 @@ real one.
 | `messages.drafts`, `messages.next`, `messages.settle` | yes | yes | no | no | no |
 | `app.domains`, `files.ls`, `graph.cypher`, `graph.view_node` | yes | yes | yes | by the person's settings | by the person's settings |
 | `messages_open`, `room_create`, `people_rooms`, `session_links_edit`, `draft_mirror_subscribe` | yes | no | no | no | no |
-| `messages_ready`, `messages_leaving`, `messages_close` | no | yes, of itself | no | no | no |
+| `messages_ready`, `messages_close_heard`, `messages_leaving`, `messages_close` | no | yes, of itself | no | no | no |
 | `rooms_at`, `conversation_room`, `room_drafts_subscribe`, `attachment_pick`, `thread_subscribe`, `room_people`, `room_person_remove`, `room_rename` | yes | yes | no | no | no |
 
 What a door does not reach it answers as an unknown operation, and neither `describe`, `app.capabilities` nor
@@ -80,41 +80,53 @@ moves it there and brings it forward. Its size and place are not remembered.
   the device's home hides Chats it says so and opens nothing.
 - **Going there.** `messages_open` (`crates/keeper/src/messages_window.rs`) builds the window at the room, or tells its page.
   A page that is still loading is told once it listens; one that is closing is let go, and another window is built.
-- **How the two speak.** The page gives keeper a channel (`messages_ready`) and hears on it: go to this room, nothing more
-  is heard of the room, these files were dropped, the person closes the window (`MessagesPageVm`). It says that it leaves
-  (`messages_leaving`) and closes itself (`messages_close`), which closes the window that asks and no other.
-- **It reaches no other window.** Its capability grants nothing of Tauri's core. The window commands there take the label of
-  any window, the events reach every page and hear what is sent to another's, and the menu and the tray are the app's.
-  So no code of this page may use `@tauri-apps/api/window`, `/webview` or `/event`: the calls are refused.
+- **How the two speak.** The page gives keeper a channel (`messages_ready`) and hears on it: go to this room, nothing
+  more is heard of the room, this account signed out, these files were dropped, the person closes the window
+  (`MessagesPageVm`).
+- **Closing.** The page takes a close on itself, to keep what is unsent and to ask where something would be lost, and it
+  is one act however often it is asked. It never holds the window: one that does not say within two seconds that it
+  heard (`messages_close_heard`) is closed without it, and so is one that is still there four seconds after it said that
+  it leaves (`messages_leaving`). A page that crashed asks nothing. It may not leave while it was sent to a room it has
+  not heard of, and a room asked for once it leaves waits for its end and gets a window of its own. `messages_close`
+  closes the window that asks and no other.
+- **It reaches no other window.** Its capability grants nothing of Tauri's core. The window commands there take the
+  label of any window, the events reach every page and hear what is sent to another's, and the menu and the tray are the
+  app's. So no code of this page may use `@tauri-apps/api/window`, `/webview` or `/event`: the calls are refused. It
+  opens no window of its own either.
 - **What it shows.** `ConversationPane` and `DetailPanel`, the panes Chats has, under a head of its own
-  (`src/lib/contributions/messages-window.tsx`): the room, its network and the account, and the way to another room by its
-  name (`src/components/command-palette/go-to-chat.tsx`), which Rust finds in the index the main window's inbox fills
-  (`palette_query`). `roomsStore.selected` is the window's room.
+  (`src/lib/contributions/messages-window.tsx`): the room, its network and the account, and the way to another room by
+  its name (`src/components/command-palette/go-to-chat.tsx`), which Rust finds in the index the main window's inbox
+  fills (`palette_query`). `roomsStore.selected` is the window's room.
 - **What it does not start.** No inbox, no bridge health: Rust keeps one subscription of each, the main window's, so a
   bridge that dropped is said there alone. Whether the room's account is connected it follows itself. The room's row is
-  `conversation_room` (`keeper-core/src/account/one_room.rs`), read again when the room's timeline moves, when the window
-  comes to the front, and when keeper says that nothing more is heard of the room. `useSelectedRoomVm` answers that row.
-- **Gone.** What `room_drafts_subscribe` streams ends when the room's view closes, when the person is out of the room, and
-  when the account signs out; the window is then told, reads the row again, and with none it says that the chat is gone,
-  shows no composer and forgets the room's name, its account and what was written there. It asks again every few seconds,
-  so an account that comes back brings its room back.
-- **Unsent text.** Both windows keep a room's draft in the same row, and neither writes into the other's composer. A message
-  sent from one window empties the row. So when the messages window leaves a room or closes, it saves again what was typed
-  there and stands unsent, unless the row holds other text by then: one draft a room, the last one typed
-  (`src/components/messages/unsent.ts`). The main window reads the marks of its chats with a draft again when it comes to
-  the front.
+  `conversation_room` (`keeper-core/src/account/one_room.rs`), read again when the room's timeline moves, when the
+  window comes to the front, and when keeper says that nothing more is heard of the room. `useSelectedRoomVm` answers
+  that row.
+- **Gone.** What `room_drafts_subscribe` streams ends when the room's view closes and when the person is out of the
+  room; the window is then told and reads the row again. A sign-out is told from where the account ends
+  (`ipc::sign_out`), whatever the window follows by then. With no row it says that the chat is gone, shows no composer
+  and forgets the room's name, its account and what was written there. It asks again every few seconds, so a room the
+  person is in again comes back. An account that is not there keeps no draft: Rust refuses the text a composer saves as
+  it goes with its account.
+- **Unsent text.** Both windows keep a room's draft in the same row, and neither writes into the other's composer. A
+  message sent from one window empties the row. So when the messages window leaves a room or closes, it saves again what
+  was typed there and stands unsent, unless the row holds other text by then: one draft a room, the last one typed
+  (`src/components/messages/unsent.ts`). The main window reads the marks of its chats with a draft again when it comes
+  to the front.
 - **A message being sent.** Until Rust answered, nobody knows whether its text is a draft. A closing window waits for it
   (`composerStore.submitting`): it closes when the message went, stays with the reason when it failed, and after three
   seconds asks the person.
-- **Files.** They are kept nowhere, so with any in the tray or still being read the window asks before it closes or goes to
-  another room. Files chosen or pasted for a room that was left meanwhile are attached to none, in every window.
-- **Read receipts.** What arrives in a window that is minimised, hidden or not the one in use is not marked read; it is when
-  the person comes back (`src/hooks/use-in-front.ts`). The main window does the same: until now an open chat there marked
-  what arrived as read also while keeper was behind another program. A phone goes by what is on screen.
+- **Files.** They are kept nowhere, so with any in the tray or still being read the window asks before it closes or goes
+  to another room. Files chosen or pasted for a room that was left meanwhile are attached to none, in every window.
+- **Read receipts.** What arrives in a window that is minimised, hidden or not the one in use is not marked read; it is
+  when the person comes back. `isInFront` (`src/hooks/use-in-front.ts`) is the one answer, asked again as the receipt
+  goes out; it goes by the window's own events, for `document.hasFocus()` lags behind them in WebKit. The main window
+  does the same: until now an open chat there marked what arrived as read also while keeper was behind another program.
+  A phone goes by what is on screen.
 - **Narrow, and still a desktop window.** Every other window under 768 px is the phone's stack. This one opts out
   (`OnePaneWindow` in `src/hooks/use-shell-layout.ts`), so Enter sends there.
-- **Links.** The window stays on its own document. A web link drawn there opens in the browser after the person confirmed
-  its address. No message draws one yet: a message is plain text in every window.
+- **Links.** The window stays on its own document. A web link drawn there opens in the browser after the person
+  confirmed its address. No message draws one yet: a message is plain text in every window.
 
 `bun run dev` opens it at `/messages.html?account=01J8ACCOUNTMOCKAAAAAAAAAAA&room=!harbor:example.org`; `&gone=5` takes the
 room away after five seconds, and `keeperTells({ kind: "closeAsked" })` in the console is what keeper tells the page.

@@ -3,4 +3,4 @@
 /**
  * What keeper tells the messages window's page.
  */
-export type MessagesPageVm = { "kind": "room", accountId: string, roomId: string, } | { "kind": "roomEnded" } | { "kind": "dropped", paths: Array<string>, } | { "kind": "closeAsked" };
+export type MessagesPageVm = { "kind": "room", accountId: string, roomId: string, } | { "kind": "roomEnded" } | { "kind": "accountEnded", accountId: string, } | { "kind": "dropped", paths: Array<string>, } | { "kind": "closeAsked" };

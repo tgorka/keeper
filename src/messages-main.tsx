@@ -13,6 +13,7 @@ import { goTo, hearing, MessagesWindow, roomOf } from "@/lib/contributions/messa
 import { installGlobalErrorReporting, reportFrontendError } from "@/lib/crash-report";
 import { logFailure } from "@/lib/failure";
 import { messagesReady } from "@/lib/ipc/messenger/window";
+import { readRoomAgain } from "@/lib/stores/one-room";
 import "./index.css";
 
 installGlobalErrorReporting();
@@ -34,4 +35,5 @@ root.render(
 );
 
 // Outside React, so a page that could not draw still closes: keeper asks it before the window goes.
-messagesReady(hearing(() => root.unmount())).catch(logFailure("messages.ready"));
+// What happened to the chat before it listened, nobody told it: it reads that again.
+messagesReady(hearing(() => root.unmount())).then(readRoomAgain, logFailure("messages.ready"));

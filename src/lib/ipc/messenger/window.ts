@@ -18,15 +18,24 @@ export async function messagesOpen(accountId: string, roomId: string): Promise<b
 
 /**
  * The messages window's page listens from here on: `onSay` hears all that keeper tells it, and at
- * once a room it was asked for while it loaded. For that page alone, as the two below.
+ * once a room it was asked for while it loaded. For that page alone, as the three below.
  */
 export async function messagesReady(onSay: (said: MessagesPageVm) => void): Promise<void> {
   await subscribe<MessagesPageVm>("messages_ready", onSay);
 }
 
-/** The page is closing: a room asked for from now on is opened in another window. */
-export async function messagesLeaving(): Promise<void> {
-  await invoke<void>("messages_leaving");
+/** The page heard that the person closes the window, and sees to it; else keeper closes it itself. */
+export async function messagesCloseHeard(): Promise<void> {
+  await invoke<void>("messages_close_heard");
+}
+
+/**
+ * The page wants to leave, having heard of `rooms` rooms it was sent to: answers whether it may. One it
+ * has not heard of yet keeps it. A room asked for after a yes is opened in another window, and this one
+ * is gone soon, whatever the page does.
+ */
+export async function messagesLeaving(rooms: number): Promise<boolean> {
+  return await invoke<boolean>("messages_leaving", { rooms });
 }
 
 /** Close the window this page is in, without asking the page again. */

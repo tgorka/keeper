@@ -10,6 +10,7 @@ import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { APP_CRASH_TITLE } from "@/components/app-crash-boundary";
 import { FILES_NOT_ATTACHED } from "@/components/chat/composer";
 import { GO_TO_CHAT, NO_SUCH_CHAT, TYPE_A_NAME } from "@/components/command-palette/go-to-chat";
 import { MESSAGE_NOT_SENT, SENDING_MS } from "@/components/messages/unsent";
@@ -40,6 +41,20 @@ import { detailStore } from "@/lib/stores/detail-ui";
 import { draftsStore } from "@/lib/stores/drafts";
 import { oneRoomStore } from "@/lib/stores/one-room";
 import { roomsStore } from "@/lib/stores/rooms";
+
+/** A part of the page that can be made to fail, as any may. */
+const crash = vi.hoisted(() => ({ now: null as (() => void) | null }));
+vi.mock("@/components/chat/room-links/room-links", async () => {
+  const { useState } = await import("react");
+  return {
+    RoomLinks: () => {
+      const [failed, fail] = useState(false);
+      crash.now = () => fail(true);
+      if (failed) throw new Error("a part of the page failed");
+      return null;
+    },
+  };
+});
 
 const ACCOUNT = "01J8ACCOUNT";
 const TEAM = { accountId: ACCOUNT, roomId: "!team:example.org" };
@@ -93,9 +108,12 @@ class Core {
   status: Channel<ConnectionStatusBatch> | null = null;
   /** The window's page, once it listens. */
   page: Channel<MessagesPageVm> | null = null;
+  /** How many rooms the page was sent to. */
+  sent = 0;
   /** What was asked of Tauri itself, and not of keeper. */
   plugins: string[] = [];
   answers: Record<string, unknown> = {};
+  private signedOut = false;
   private views = 0;
 
   of(command: string): Record<string, unknown>[] {
@@ -112,6 +130,9 @@ class Core {
       case "messages_ready":
         this.page = given.channel as Channel<MessagesPageVm>;
         return null;
+      case "messages_leaving":
+        // As Rust: a page that has not heard of a room it was sent to stays.
+        return given.rooms === this.sent;
       case "conversation_room":
         return this.rooms.get(roomId) ?? null;
       case "timeline_subscribe": {
@@ -133,6 +154,7 @@ class Core {
       case "get_draft":
         return this.drafts.get(roomId) ?? null;
       case "set_draft":
+        if (this.signedOut) throw { code: "internal", message: "no such account" };
         this.drafts.set(roomId, String(given.body));
         return null;
       case "palette_query": {
@@ -153,7 +175,16 @@ class Core {
 
   /** Tell the page, as `messages_window.rs` does. */
   tells(said: MessagesPageVm) {
+    if (said.kind === "room") this.sent += 1;
     act(() => this.page?.onmessage(said));
+  }
+
+  /** The account signs out: its rooms and drafts are deleted, none is written after, and it is told. */
+  signsOut() {
+    this.rooms.clear();
+    this.drafts.clear();
+    this.signedOut = true;
+    this.tells({ kind: "accountEnded", accountId: ACCOUNT });
   }
 
   /** The names of what was asked for, in its order. */
@@ -222,6 +253,8 @@ afterEach(() => {
   vi.restoreAllMocks();
   roomsStore.getState().selectRoom(null);
   composerStore.getState().clear();
+  // A send one test never answered is none of the next one's: there the page is gone.
+  composerStore.setState({ submitting: null });
   draftsStore.getState().clear();
   attachmentsStore.getState().clear();
   detailStore.getState().closeDetail();
@@ -337,6 +370,25 @@ describe("the room it shows", () => {
     await waitFor(async () => expect(await field()).toHaveFocus());
   });
 
+  it("looks for a chat anew each time", async () => {
+    await opened();
+    fireEvent.keyDown(await field(), { key: "k", ctrlKey: true });
+    fireEvent.change(await screen.findByRole("combobox"), { target: { value: "ben" } });
+    expect(await screen.findByRole("option", { name: /Ben Carter/ })).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "k", ctrlKey: true });
+    await waitFor(() => expect(screen.queryByRole("combobox")).not.toBeInTheDocument());
+
+    // Opened again, the same text has no answer yet: what was found before may be gone.
+    core.holds("palette_query");
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const search = await screen.findByRole("combobox");
+    expect(search).toHaveValue("");
+    fireEvent.change(search, { target: { value: "ben" } });
+    expect(screen.queryByRole("option")).not.toBeInTheDocument();
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(await nameOf("Team")).toBeInTheDocument();
+  });
+
   it("reads its row again when the room moves or the window comes forward", async () => {
     await opened();
     await nameOf("Team");
@@ -371,28 +423,79 @@ describe("its account", () => {
 });
 
 describe("a room that is gone", () => {
-  it("says so, forgets whose it was and offers no composer, and comes back with the account", async () => {
-    await opened();
-    await nameOf("Team");
-    fireEvent.change(await field(), { target: { value: "not sent" } });
-    const team = core.rooms.get(TEAM.roomId);
-    core.rooms.delete(TEAM.roomId);
-    core.tells(PLAN);
-    act(() => draftsStore.getState().applyRemote(ACCOUNT, BEN.roomId, "from the phone", 1));
-    core.tells({ kind: "roomEnded" });
+  /** Nothing in the window says whose chat it was, or what was written in it. */
+  async function saysNothingOfIt() {
     expect(await screen.findByText(GONE_TITLE)).toBeInTheDocument();
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Toggle detail panel" })).not.toBeInTheDocument();
-    // Whose chat it was stands nowhere: its account may have signed out.
     expect(await nameOf(UNNAMED_CHAT)).toBeInTheDocument();
     expect(document.body).not.toHaveTextContent(/Team|Slack|@ana|not sent|plan\.pdf/);
     expect(document.title).toBe("keeper");
-    // Nor does this page hold what was written on it, nor a file for it. The row in keeper.db is
-    // Rust's, which deletes it at a sign-out.
     await waitFor(() => expect(draftsStore.getState().keys.size).toBe(0));
     expect(draftsStore.getState().remote.size).toBe(0);
     expect(tray()).toEqual([]);
-    expect(core.drafts.get(TEAM.roomId)).toBe("not sent");
+  }
+
+  it("with its account leaves nothing here, and nothing is written of it again", async () => {
+    await opened();
+    await nameOf("Team");
+    core.tells(PLAN);
+    act(() => draftsStore.getState().applyRemote(ACCOUNT, BEN.roomId, "from the phone", 1));
+    // Typed this moment: the composer saves it as it goes, after the sign-out deleted the drafts.
+    fireEvent.change(await field(), { target: { value: "not sent" } });
+    core.signsOut();
+    await saysNothingOfIt();
+    expect(core.names()).toContain("set_draft");
+    expect([...core.drafts]).toEqual([]);
+  });
+
+  it("with its account goes at once, also when nothing followed it yet or was still asked", async () => {
+    core.holds("room_drafts_subscribe");
+    await opened();
+    await nameOf("Team");
+    // The row is asked for once more, and the answer is of before the sign-out and comes after it.
+    const row = core.rooms.get(TEAM.roomId);
+    const reads = core.holds("conversation_room");
+    fireEvent.focus(window);
+    delete core.answers.conversation_room;
+    core.signsOut();
+    await saysNothingOfIt();
+    const shown = vi.fn();
+    const unhear = oneRoomStore.subscribe(({ one, here }) => {
+      if (one !== null || here) shown();
+    });
+    await reads.answers(row);
+    unhear();
+    expect(shown).not.toHaveBeenCalled();
+    await saysNothingOfIt();
+  });
+
+  it("without its account's end is another account's business", async () => {
+    await opened();
+    await nameOf("Team");
+    core.tells({ kind: "accountEnded", accountId: "01J8ANOTHER" });
+    await act(async () => {});
+    expect(await nameOf("Team")).toBeInTheDocument();
+  });
+
+  it("is read again once it is followed, for what happened before that nobody said", async () => {
+    const follows = core.holds("room_drafts_subscribe");
+    await opened();
+    await nameOf("Team");
+    core.rooms.delete(TEAM.roomId);
+    await follows.answers(null);
+    expect(await screen.findByText(GONE_TITLE)).toBeInTheDocument();
+  });
+
+  it("says so and offers no composer, and comes back with what was written there", async () => {
+    await opened();
+    await nameOf("Team");
+    fireEvent.change(await field(), { target: { value: "not sent" } });
+    await waitFor(() => expect(core.drafts.get(TEAM.roomId)).toBe("not sent"));
+    const team = core.rooms.get(TEAM.roomId);
+    core.rooms.delete(TEAM.roomId);
+    core.tells({ kind: "roomEnded" });
+    await saysNothingOfIt();
 
     fireEvent.click(screen.getByRole("button", { name: GO_TO_CHAT }));
     fireEvent.change(await screen.findByRole("combobox"), { target: { value: "ben" } });
@@ -400,6 +503,7 @@ describe("a room that is gone", () => {
     expect(await nameOf("Ben Carter")).toBeInTheDocument();
     await field();
 
+    // The person is in it again: its account was here all along, and so was the draft.
     act(() => void goTo(TEAM));
     expect(await screen.findByText(GONE_TITLE)).toBeInTheDocument();
     if (team !== undefined) core.rooms.set(TEAM.roomId, team);
@@ -553,6 +657,17 @@ describe("files that were not sent", () => {
     expect(roomsStore.getState().selected).toEqual(TEAM);
   });
 
+  it("are not asked about any more when the person asks for the chat that is open", async () => {
+    await opened();
+    core.tells(PLAN);
+    core.tells(roomSaid(BEN));
+    await screen.findByRole("alertdialog", { name: /Go to the other chat/ });
+    core.tells(roomSaid(TEAM));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(await nameOf("Team")).toBeInTheDocument();
+    expect(tray()).toEqual(["plan.pdf"]);
+  });
+
   it("chosen for a chat that was left meanwhile are attached to none", async () => {
     await opened();
     const picker = core.holds("attachment_pick");
@@ -584,6 +699,85 @@ describe("files that were not sent", () => {
     await act(async () => read(new ArrayBuffer(1)));
     expect(tray()).toEqual([]);
     expect(attachmentsStore.getState().reading).toBe(0);
+  });
+});
+
+describe("closing", () => {
+  it("says at once that it heard, and is one act however often it is asked", async () => {
+    await opened();
+    const at = await field();
+    fireEvent.change(at, { target: { value: "on its way" } });
+    core.holds("send_text");
+    fireEvent.keyDown(at, { key: "Enter" });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    core.tells({ kind: "closeAsked" });
+    expect(core.of("messages_close_heard")).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(SENDING_MS - 500);
+    // Asked again it is heard again, and the wait goes on as it was.
+    core.tells({ kind: "closeAsked" });
+    expect(core.of("messages_close_heard")).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(screen.getByRole("alertdialog")).toHaveTextContent(/cannot say yet whether it went/);
+    // Nor does the question go for it.
+    core.tells({ kind: "closeAsked" });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(screen.getAllByRole("alertdialog")).toHaveLength(1);
+    await press("Close");
+    await waitFor(() => expect(core.closed()).toBe(true));
+    expect(core.of("messages_close")).toHaveLength(1);
+  });
+
+  it("asks nothing where nobody would see it: the page crashed", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await opened();
+    fireEvent.change(await field(), { target: { value: "before it crashed" } });
+    core.tells(PLAN);
+    act(() => crash.now?.());
+    expect(await screen.findByText(APP_CRASH_TITLE)).toBeInTheDocument();
+    core.tells({ kind: "closeAsked" });
+    await waitFor(() => expect(core.closed()).toBe(true));
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(core.drafts.get(TEAM.roomId)).toBe("before it crashed");
+  });
+
+  it("does not wait on a question when the page crashes under it", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await opened();
+    core.tells(PLAN);
+    core.tells({ kind: "closeAsked" });
+    await screen.findByRole("alertdialog");
+    act(() => crash.now?.());
+    await waitFor(() => expect(core.closed()).toBe(true));
+  });
+
+  it("is asked again of a page that was taken down already, and closes", async () => {
+    await opened();
+    core.tells(PLAN);
+    const closes = core.holds("messages_close");
+    core.tells({ kind: "closeAsked" });
+    await press("Close");
+    await waitFor(() => expect(core.of("messages_close")).toHaveLength(1));
+    await closes.refuses({ code: "internal", message: "not closed" });
+    // The tray still has the file, and there is no page to ask in any more.
+    core.tells({ kind: "closeAsked" });
+    await waitFor(() => expect(core.of("messages_close")).toHaveLength(2));
+  });
+
+  it("gives way to a chat asked for before keeper let the window go", async () => {
+    await opened();
+    await nameOf("Team");
+    // Sent on its way as the page asks to leave: it has not heard of it yet.
+    core.sent += 1;
+    core.tells({ kind: "closeAsked" });
+    await waitFor(() => expect(core.of("messages_leaving")).toHaveLength(1));
+    await act(async () => {});
+    core.sent -= 1;
+    core.tells(roomSaid(BEN));
+    expect(await nameOf("Ben Carter")).toBeInTheDocument();
+    expect(core.closed()).toBe(false);
+    core.tells({ kind: "closeAsked" });
+    await waitFor(() => expect(core.closed()).toBe(true));
+    expect(core.of("messages_leaving").map(({ rooms }) => rooms)).toEqual([0, 1]);
   });
 });
 

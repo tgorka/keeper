@@ -119,57 +119,171 @@ fn a_page_is_told_as_soon_as_it_listens() {
     assert!(windows.did().is_empty());
 }
 
-/// A page that says it is closing is let go, and the window after it begins anew.
+/// A page that leaves is let go, and the window after it begins anew. It may not
+/// leave while it was sent to a room it has not heard of: that room would go to a
+/// window that is closing.
 #[test]
-fn a_closing_page_is_not_the_next_windows() {
+fn a_page_leaves_when_it_heard_of_every_room() {
     let (windows, page) = (Record::default(), Page::default());
     open_at(&windows, &page, room("one")).expect("opened");
+    page.listens(windows.page());
+    open_at(&windows, &page, room("two")).expect("told");
+    assert!(
+        !page.leaves(0),
+        "it was sent to a room and did not hear of it"
+    );
     assert!(!page.is_leaving());
-    page.leaves();
+    assert!(page.leaves(1));
     assert!(page.is_leaving());
     *windows.open.borrow_mut() = false;
-    open_at(&windows, &page, room("two")).expect("another");
+    open_at(&windows, &page, room("three")).expect("another");
     assert!(!page.is_leaving());
+    page.listens(windows.page());
+    assert!(page.leaves(0), "another page counts anew");
 }
 
-/// The page takes a close on itself while it listens. A window whose page does
-/// not listen, is gone, or let the window go already closes as any other.
-#[test]
-fn a_close_is_the_pages_only_while_it_listens() {
+/// The page takes a close on itself while it listens. A window whose page does not
+/// listen or is gone closes as any other; one whose page is leaving asks nothing
+/// more of it, and does not wait for it longer than it has.
+#[tokio::test(start_paused = true)]
+async fn a_close_is_the_pages_only_while_it_listens() {
     let (windows, page) = (Record::default(), Page::default());
-    assert!(!page.takes_the_close(), "still loading");
+    assert_eq!(page.close(), Close::Now, "still loading");
     page.listens(windows.page());
-    assert!(page.takes_the_close());
-    assert!(page.takes_the_close(), "asked again, it is told again");
-    assert_eq!(windows.did(), ["told CloseAsked", "told CloseAsked"]);
-    page.leaves();
-    assert!(!page.takes_the_close());
+    assert_eq!(page.close(), Close::Asked(1));
+    assert_eq!(windows.did(), ["told CloseAsked"]);
+    assert!(page.leaves(0));
+    assert_eq!(page.close(), Close::Leaving);
+    assert!(windows.did().is_empty());
+    tokio::time::advance(LEAVES_WITHIN).await;
+    assert_eq!(page.close(), Close::Now, "the page is lost");
     page.begin();
     page.listens(Box::new(|_| false));
-    assert!(!page.takes_the_close(), "the page is gone");
+    assert_eq!(page.close(), Close::Now, "the page is gone");
 }
 
-/// A file dropped on the window is told to its page; one dragged over it is not.
+/// A page that hangs or crashed says nothing: its window is closed without it, by
+/// the first time it was asked. One that heard is not hurried.
+#[tokio::test(start_paused = true)]
+async fn a_silent_page_holds_no_window() {
+    let (windows, page) = (Record::default(), Page::default());
+    page.listens(windows.page());
+    let ended = RefCell::new(0);
+    let (page, ended) = (&page, &ended);
+    let watch = |asked| {
+        end_if_held(
+            ANSWERS_WITHIN,
+            move || page.is_silent(asked),
+            || *ended.borrow_mut() += 1,
+        )
+    };
+    let (Close::Asked(first), Close::Asked(second)) = (page.close(), page.close()) else {
+        panic!("the page listens");
+    };
+    let since = Instant::now();
+    watch(first).await;
+    assert_eq!((*ended.borrow(), since.elapsed()), (1, ANSWERS_WITHIN));
+    watch(second).await;
+    assert_eq!(*ended.borrow(), 2);
+
+    let Close::Asked(third) = page.close() else {
+        panic!("the page listens");
+    };
+    page.hears_of_the_close();
+    watch(third).await;
+    assert_eq!(*ended.borrow(), 2, "it heard");
+    // The window that was closed takes its page's close with it.
+    let Close::Asked(last) = page.close() else {
+        panic!("the page listens");
+    };
+    page.begin();
+    watch(last).await;
+    assert_eq!(*ended.borrow(), 2, "no later window is closed for it");
+}
+
+/// The window that is going, for as many looks as it takes; `u32::MAX` never by
+/// itself.
+struct Goes {
+    looks: std::cell::Cell<u32>,
+    ended: std::cell::Cell<bool>,
+}
+
+impl Going for Goes {
+    fn is_there(&self) -> bool {
+        let left = self.looks.get();
+        if left != u32::MAX {
+            self.looks.set(left.saturating_sub(1));
+        }
+        left > 0 && !self.ended.get()
+    }
+
+    fn end(&self) {
+        self.ended.set(true);
+    }
+}
+
+/// A room asked for while the window closes waits until it is gone, and closes it
+/// when its page does not: it never goes to a window that is dying.
+#[tokio::test(start_paused = true)]
+async fn an_open_waits_for_a_closing_window_and_ends_one_that_stays() {
+    for (looks, ended) in [(3, false), (u32::MAX, true)] {
+        let page = Page::default();
+        assert!(page.leaves(0));
+        let window = Goes {
+            looks: looks.into(),
+            ended: false.into(),
+        };
+        let since = Instant::now();
+        let_go(&window, &page).await;
+        assert!(!window.is_there(), "{looks}");
+        assert_eq!(window.ended.get(), ended, "{looks}");
+        assert!(since.elapsed() <= LEAVES_WITHIN + LOOKED_FOR, "{looks}");
+    }
+    // A window whose page is not leaving is not waited for.
+    let window = Goes {
+        looks: u32::MAX.into(),
+        ended: false.into(),
+    };
+    let_go(&window, &Page::default()).await;
+    assert!(!window.ended.get());
+}
+
+/// The files dropped on the window, by the names its page can send back.
 #[test]
 fn a_drop_is_told_to_the_page() {
     let (windows, page) = (Record::default(), Page::default());
     page.listens(windows.page());
-    let position = tauri::PhysicalPosition::default();
-    let paths = vec![std::path::PathBuf::from("/home/ana/plan.pdf")];
-    let over = DragDropEvent::Enter {
-        paths: paths.clone(),
-        position,
-    };
-    assert!(!page.heard(&WindowEvent::DragDrop(over)));
-    assert!(!page.heard(&WindowEvent::Focused(true)));
-    assert!(windows.did().is_empty());
-    assert!(!page.heard(&WindowEvent::DragDrop(DragDropEvent::Drop {
-        paths,
-        position
-    })));
+    page.dropped(&[PathBuf::from("/home/ana/plan.pdf")]);
     assert_eq!(
         windows.did(),
         [r#"told Dropped { paths: ["/home/ana/plan.pdf"] }"#]
+    );
+}
+
+/// What stands between the page and a second window, between a window's end and its
+/// page's, and between a sign-out and what the page still shows, is one line each in
+/// the shell.
+#[test]
+fn the_shell_denies_new_windows_and_tells_of_a_sign_out() {
+    let source = include_str!("messages_window.rs");
+    let builder = &source[source.find(".on_new_window(").expect("it is handled")..];
+    let handler = &builder[..builder.find("})").expect("its end")];
+    assert!(handler.contains("NewWindowResponse::Deny"), "{handler}");
+    // A window that is gone has no page: nobody is told anything through it.
+    assert!(source.contains("WindowEvent::Destroyed => PAGE.begin(),"));
+
+    let commands = include_str!("ipc.rs");
+    let from = commands
+        .find("pub async fn sign_out(")
+        .expect("the command");
+    let body = &commands[from..];
+    let body = &body[..body.find("\n}\n").expect("its end")];
+    let ends = body.find(".sign_out(&state.platform").expect("it ends");
+    let told = body.find("messages_window::account_ended(&account_id);");
+    let fails = body.find("map_err(to_ipc_error)?").expect("it may fail");
+    assert!(
+        told.is_some_and(|told| ends < told && told < fails),
+        "{body}"
     );
 }
 
@@ -188,7 +302,12 @@ fn only_the_messages_window_speaks_for_itself() {
         assert!(itself(label).is_err(), "{label}");
     }
     let source = include_str!("messages_window.rs");
-    for command in ["messages_ready", "messages_leaving", "messages_close"] {
+    for command in [
+        "messages_ready",
+        "messages_close_heard",
+        "messages_leaving",
+        "messages_close",
+    ] {
         let from = source
             .find(&format!("pub async fn {command}("))
             .expect("the command");

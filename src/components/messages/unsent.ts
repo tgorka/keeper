@@ -38,6 +38,22 @@ export function useQuestion(): Question | null {
   return useStore(questionStore, (s) => s.question);
 }
 
+/** Whether the window draws its chat. A page that crashed, or was taken down, does not. */
+let drawn = false;
+
+/**
+ * The chat is drawn from here on, until the answered function is called. What is unsent can be asked
+ * about only while it is: a page that crashed must never keep its window open, and the text it had is
+ * saved by then, as its composer went.
+ */
+export function drawsTheChat(): () => void {
+  drawn = true;
+  return () => {
+    drawn = false;
+    questionStore.getState().question?.answer(true);
+  };
+}
+
 function ask(unsent: Unsent, leaving: Leaving): Question & { answered: Promise<boolean> } {
   let resolve = (_go: boolean) => {};
   const answered = new Promise<boolean>((settle) => {
@@ -92,10 +108,12 @@ export function leavesAtOnce(): boolean {
  */
 export async function mayLeave(leaving: Leaving): Promise<boolean> {
   const mine = wish();
+  if (!drawn) return true;
   const { submitting } = composerStore.getState();
   if (submitting !== null) {
     let settled = await Promise.race([submitting, after(SENDING_MS)]);
     if (mine !== newest) return false;
+    if (!drawn) return true;
     if (settled === "waiting" && leaving === "window") {
       const question = ask("message", leaving);
       const answer = await Promise.race([
@@ -109,6 +127,7 @@ export async function mayLeave(leaving: Leaving): Promise<boolean> {
         settled = answer.spent;
       }
       if (mine !== newest) return false;
+      if (!drawn) return true;
     }
     if (settled === false && leaving === "window") return false;
   }

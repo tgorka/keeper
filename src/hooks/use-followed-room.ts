@@ -14,7 +14,13 @@ import type { RoomRef } from "@/lib/people/contract";
 import { accountStatusStore } from "@/lib/stores/account-status";
 import { draftsStore } from "@/lib/stores/drafts";
 import { incognitoStore } from "@/lib/stores/incognito";
-import { followRoom, forgetAccount, oneRoomStore, useOneRoom } from "@/lib/stores/one-room";
+import {
+  followRoom,
+  forgetAccount,
+  oneRoomStore,
+  readRoomAgain,
+  useOneRoom,
+} from "@/lib/stores/one-room";
 import { timelineStore } from "@/lib/stores/timeline";
 
 /** A burst of messages is one read of the row, this long after its first. */
@@ -91,10 +97,15 @@ export function useFollowedRoom(room: RoomRef | null): void {
     subscribeRoomDrafts(accountId, roomId, view, (edit) => {
       if (left) return;
       draftsStore.getState().applyRemote(edit.accountId, edit.roomId, edit.body, edit.updatedTs);
-    }).catch((raw: unknown) => {
-      // A view that closed meanwhile is refused, and that is no failure.
-      if (!left) logFailure("messages.roomDrafts")(raw);
-    });
+    })
+      .catch((raw: unknown) => {
+        // A view that closed meanwhile is refused, and that is no failure.
+        if (!left) logFailure("messages.roomDrafts")(raw);
+      })
+      // Heard from here on: what happened to the room before that nobody said.
+      .then(() => {
+        if (!left) readRoomAgain();
+      });
     return () => {
       left = true;
     };

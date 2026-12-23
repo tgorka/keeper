@@ -8069,14 +8069,16 @@ pub(crate) mod tests {
         registry::set_draft(&data_dir, "acctA", "!room1:example.org", "held text", 42)
             .expect("set draft with account");
         // A draft whose account is absent from the registry → identity/hue fallback.
-        registry::set_draft(
-            &data_dir,
-            "acctGhost",
-            "!room2:example.org",
-            "orphan text",
-            7,
-        )
-        .expect("set draft without account");
+        // None is written any more, but an older keeper left some.
+        rusqlite::Connection::open(data_dir.join("keeper.db"))
+            .and_then(|db| {
+                db.execute(
+                    "INSERT INTO drafts(account_id, room_id, body, updated_ts) \
+                     VALUES ('acctGhost', '!room2:example.org', 'orphan text', 7)",
+                    [],
+                )
+            })
+            .expect("a draft without account");
 
         let mut rows = manager
             .list_pending_drafts(&platform)
@@ -8413,6 +8415,18 @@ pub(crate) mod tests {
     async fn cancel_held_send_deletes_row_and_writes_draft() {
         let data_dir = outbox_test_dir("cancel");
         let platform: Arc<dyn Platform> = Arc::new(FakePlatform::new(data_dir.clone()));
+        // An undone send becomes a draft, which only an account that is there keeps.
+        registry::insert_account(
+            &data_dir,
+            "acctA",
+            "@alice:example.org",
+            "https://example.org",
+            "DEV1",
+            10,
+            3,
+            "password",
+        )
+        .expect("insert account");
         registry::set_undo_send_window(&data_dir, 30).expect("set window 30");
         let manager = AccountManager::new(&FakePlatform::new(data_dir.clone()), &data_dir);
 
@@ -8548,6 +8562,18 @@ pub(crate) mod tests {
     async fn an_undone_send_restores_exactly_the_line_that_was_typed() {
         let data_dir = outbox_test_dir("undo-line");
         let platform: Arc<dyn Platform> = Arc::new(FakePlatform::new(data_dir.clone()));
+        // An undone send becomes a draft, which only an account that is there keeps.
+        registry::insert_account(
+            &data_dir,
+            "acctA",
+            "@alice:example.org",
+            "https://example.org",
+            "DEV1",
+            10,
+            3,
+            "password",
+        )
+        .expect("insert account");
         registry::set_undo_send_window(&data_dir, 30).expect("set window 30");
         let manager = AccountManager::new(&FakePlatform::new(data_dir.clone()), &data_dir);
         let room = "!room:example.org";

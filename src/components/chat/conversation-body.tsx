@@ -48,7 +48,7 @@ import { TypingIndicator } from "@/components/chat/typing-indicator";
 import { UndoSendPill } from "@/components/chat/undo-send-pill";
 import { UtdStub } from "@/components/chat/utd-stub";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useInFront } from "@/hooks/use-in-front";
+import { isInFront, useInFront } from "@/hooks/use-in-front";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { logFailure, sayFailure } from "@/lib/failure";
 import type {
@@ -571,10 +571,20 @@ export function ConversationBody({
     if (newestKey === null || newestKey === lastMarkedKey.current) {
       return;
     }
-    const timer = setTimeout(() => {
-      lastMarkedKey.current = newestKey;
-      markRoomRead(accountId, roomId, view).catch(logFailure("conversation.markRead"));
-    }, MARK_READ_DEBOUNCE_MS);
+    let timer: ReturnType<typeof setTimeout>;
+    const settle = () => {
+      timer = setTimeout(() => {
+        // Asked again as the receipt goes out: the window may have gone since, and no event of it
+        // come yet. Then it waits on, for one may not come when it is back either.
+        if (!isInFront()) {
+          settle();
+          return;
+        }
+        lastMarkedKey.current = newestKey;
+        markRoomRead(accountId, roomId, view).catch(logFailure("conversation.markRead"));
+      }, MARK_READ_DEBOUNCE_MS);
+    };
+    settle();
     return () => clearTimeout(timer);
   }, [items, accountId, roomId, view, inFront]);
 

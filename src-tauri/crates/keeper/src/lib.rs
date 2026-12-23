@@ -1298,6 +1298,7 @@ pub fn run_with(mode: Mode) {
                 addresses_ipc::rooms_at,
                 messages_window::messages_open,
                 messages_window::messages_ready,
+                messages_window::messages_close_heard,
                 messages_window::messages_leaving,
                 messages_window::messages_close,
                 messages_window::conversation_room,

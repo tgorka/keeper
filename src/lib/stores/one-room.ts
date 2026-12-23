@@ -38,12 +38,26 @@ export interface Followed {
   stop: () => void;
 }
 
+/** What is followed now, and how it hears that its account ended. */
+interface Following extends Followed {
+  accountId: string;
+  ended: () => void;
+}
+
 /** The room followed now: this window shows one. */
-let following: Followed | null = null;
+let following: Following | null = null;
 
 /** Read the row of the room this window shows again. */
 export function readRoomAgain(): void {
   following?.again();
+}
+
+/**
+ * `accountId` signed out: its room is gone from this window at once, whatever was asked about it and is
+ * not answered yet.
+ */
+export function accountEnded(accountId: string): void {
+  if (following?.accountId === accountId) following.ended();
 }
 
 /**
@@ -54,12 +68,15 @@ export function followRoom({ accountId, roomId }: RoomRef): Followed {
   let stopped = false;
   let reading = false;
   let asked = false;
+  /** Bumped when the account ends: an answer to an earlier question is of an account that was. */
+  let lives = 0;
   oneRoomStore.setState({ one: null, here: null });
   const read = async () => {
+    const asking = lives;
     try {
       const one = await conversationRoom(accountId, roomId);
       // Gone, and with it whose it was: its account may have signed out.
-      if (!stopped) oneRoomStore.setState({ one, here: one !== null });
+      if (!stopped && asking === lives) oneRoomStore.setState({ one, here: one !== null });
     } catch (raw: unknown) {
       if (!stopped) logFailure("messages.room")(raw);
     }
@@ -76,8 +93,14 @@ export function followRoom({ accountId, roomId }: RoomRef): Followed {
       reading = false;
     })();
   };
-  const followed: Followed = {
+  const followed: Following = {
+    accountId,
     again,
+    ended: () => {
+      lives += 1;
+      oneRoomStore.setState({ one: null, here: false });
+      again();
+    },
     stop: () => {
       stopped = true;
       if (following === followed) following = null;
