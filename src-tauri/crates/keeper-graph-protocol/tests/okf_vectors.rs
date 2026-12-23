@@ -6,13 +6,13 @@
 
 use keeper_graph_protocol::okf::{
     self, admits_importance, admits_mark, admits_module, admits_name, admits_priority,
-    admits_source_kind, admits_status, admits_tag, admits_written, between, insert_at, is_name,
-    is_order_key, later_key, seed_keys, sets_mark, shadows_reserved, title, Member, Of, On,
-    Profile, Sender,
+    admits_resource, admits_source_kind, admits_status, admits_tag, admits_written, between,
+    insert_at, is_name, is_order_key, later_key, seed_keys, sets_mark, shadows_reserved, title,
+    Member, Of, On, Profile, Sender,
 };
 use keeper_graph_protocol::value::{check_node_properties, digest};
 use keeper_graph_protocol::vocabulary::{check_definition, RESERVED_KINDS, RESERVED_RELATIONS};
-use keeper_graph_protocol::Refusal;
+use keeper_graph_protocol::{locator, Refusal};
 use serde_json::Value;
 
 const VECTORS: &str = include_str!("../../../../syncular/okf-profile.vectors.json");
@@ -101,6 +101,9 @@ fn the_profile_file_and_the_crate_agree() {
     assert_eq!(p.tag.max_levels, okf::MAX_TAG_LEVELS);
     assert_eq!(p.written.property, okf::WRITTEN);
     assert_eq!(p.written.values, [true, false]);
+    assert_eq!(p.resource.property, okf::RESOURCE);
+    assert_eq!(p.resource.grammar, locator::MEMBER);
+    assert_eq!(p.resource.max_bytes, locator::MAX_LOCATOR_BYTES);
     // The alphabet is in ASCII order, so a key's order is its byte order.
     assert!(okf::ALPHABET.windows(2).all(|pair| pair[0] < pair[1]));
 }
@@ -302,7 +305,6 @@ fn the_profile_defines_the_ten_keeper_names() {
         (okf::WRITTEN, Of::Property, node, Some(RESOURCE), None, None),
     ];
     let p = profile();
-    assert_eq!(p.version, 4);
     let keeper: Vec<_> = p
         .names
         .iter()
@@ -324,25 +326,45 @@ fn the_profile_defines_the_ten_keeper_names() {
     }
 }
 
+/// E06-REQ-01: the three names a page of OKF 0.3 needs beside version 4's.
+#[test]
+fn the_profile_defines_the_three_names_of_okf_0_3() {
+    let p = profile();
+    assert_eq!(p.version, 5);
+    let added: Vec<_> = p.names.iter().rev().take(3).rev().collect();
+    let expected = [
+        (okf::SUPERSEDED_BY, Of::Relation, None),
+        (okf::STALE_AFTER, Of::Property, Some(On::Node)),
+        (okf::RESOURCE, Of::Property, Some(On::Node)),
+    ];
+    for (entry, name) in added.into_iter().zip(expected) {
+        assert_eq!((entry.name.as_str(), entry.of, entry.on), name);
+        assert_eq!(entry.kinds, None);
+        let page = (entry.of == Of::Relation).then(|| vec!["Resource".to_owned()]);
+        assert_eq!((&entry.from, &entry.to), (&page, &page), "{}", entry.name);
+    }
+}
+
 fn list<'a>(value: &'a Value, what: &str) -> &'a Vec<Value> {
     let list = value.as_array().unwrap_or_else(|| panic!("{what}: a list"));
     assert!(!list.is_empty(), "{what} is empty");
     list
 }
 
-/// E01-REQ-01, E01-REQ-02, E02-REQ-21: the values of the `keeper:` properties that
-/// have a rule.
+/// E01-REQ-01, E01-REQ-02, E02-REQ-21, E06-REQ-01: the values of the
+/// properties that have a rule.
 #[test]
-fn keeper_values_are_accepted_and_refused_as_the_vectors_say() {
+fn values_are_accepted_and_refused_as_the_vectors_say() {
     let v = vectors();
     type Rule = (&'static str, fn(&Value) -> bool);
-    let rules: [Rule; 6] = [
+    let rules: [Rule; 7] = [
         ("priority", admits_priority),
         ("module", admits_module),
         ("status", admits_status),
         ("sourceKind", admits_source_kind),
         ("tag", admits_tag),
         ("written", admits_written),
+        ("resource", admits_resource),
     ];
     for (rule, admits) in rules {
         for value in list(&v[rule]["accepted"], rule) {
@@ -432,7 +454,7 @@ fn only_a_persons_own_change_sets_the_mark() {
 fn every_earlier_definition_stays_as_it_was() {
     let p = profile();
     let v = vectors();
-    for (version, block) in [(2, "version2"), (3, "version3")] {
+    for (version, block) in [(2, "version2"), (3, "version3"), (4, "version4")] {
         let before = &v[block];
         let names = texts(&before["names"]);
         assert!(!names.is_empty());

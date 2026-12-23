@@ -1,6 +1,6 @@
 {
   "profile": "okf",
-  "version": 4,
+  "version": 5,
   "namespace": "okf",
   "reservedNamespaces": ["okf", "keeper"],
   "grammar": {
@@ -58,6 +58,11 @@
   "written": {
     "property": "keeper:written",
     "values": [true, false]
+  },
+  "resource": {
+    "property": "okf:resource",
+    "grammar": "$locator",
+    "maxBytes": 4096
   },
   "names": [
     {
@@ -330,6 +335,25 @@
       "on": "node",
       "kinds": ["Resource"],
       "meaning": "On a Resource, true when its file's text was written in keeper's own editor at the person's hand; set by a person's own device only, with the node of a note it makes, never by an agent, a tool or an approved proposal."
+    },
+    {
+      "name": "okf:superseded_by",
+      "of": "relation",
+      "from": ["Resource"],
+      "to": ["Resource"],
+      "meaning": "The page that replaces this one; it has a meaning only beside the status deprecated."
+    },
+    {
+      "name": "okf:stale_after",
+      "of": "property",
+      "on": "node",
+      "meaning": "The frontmatter's stale_after as written: from that time on the page is to be checked again. A text that is no date of RFC 3339 is malformed, and never reads as fresh."
+    },
+    {
+      "name": "okf:resource",
+      "of": "property",
+      "on": "node",
+      "meaning": "The address of what a node is about, in a text the grammar of $locator admits: of what a page describes, as its frontmatter's resource writes it, or of the source a connection's folder follows. A page's own file stays in $locator."
     }
   ],
   "modelText": {

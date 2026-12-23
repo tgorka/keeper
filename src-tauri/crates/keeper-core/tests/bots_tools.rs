@@ -861,6 +861,30 @@ fn a_note_reviewed_by_nobody_or_by_a_model_never_reads_as_human_reviewed() {
     assert_eq!(machine.verified_actor, Some(ActorKind::Agent));
     assert!(machine.sentence().contains("checked but not by a person"));
 
+    // A person read what stood here before the last change (OKF 0.3, 5.3).
+    let before = okf_facts(
+        "---\ntype: Note\ngenerated: {by: claude/opus-5, at: 2026-02-01T00:00:00Z}\n\
+         verified:\n  - by: human:marta\n    at: 2026-01-01T00:00:00Z\n---\nbody\n",
+    )
+    .expect("facts");
+    assert!(!before.human_reviewed);
+    assert_eq!(before.verified_by, None);
+    assert!(before
+        .sentence()
+        .contains("nobody has reviewed it as it now is"));
+
+    // The one named is who read the present text, wherever it stands.
+    let after = okf_facts(
+        "---\ntype: Note\ngenerated: {by: claude/opus-5, at: 2026-02-01T00:00:00Z}\n\
+         verified:\n  - by: human:ana\n    at: 2026-02-03T00:00:00Z\n  \
+         - by: process:nightly\n    at: 2026-02-04T00:00:00Z\n  \
+         - by: human:marta\n    at: 2026-01-01T00:00:00Z\n---\nbody\n",
+    )
+    .expect("facts");
+    assert!(after
+        .sentence()
+        .contains("reviewed by a person (human:ana)"));
+
     // A plain file with no frontmatter has no provenance to claim.
     assert_eq!(okf_facts("# Just a heading\n"), None);
 }

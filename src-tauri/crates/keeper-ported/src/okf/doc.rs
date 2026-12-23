@@ -4,8 +4,11 @@
 //! The OKF digest names the parts — a YAML block between `---` lines,
 //! `title` and `description` recommended, `index.md` and `log.md` reserved;
 //! the fallbacks are the drive's answers over `tests/fixtures/okf/docs.jsonl`.
+//! What the frontmatter says by OKF 0.3 is in [`Doc::facts`].
 
-use super::yaml::{self, Value};
+use super::config::is_older;
+use super::facts::{self, Facts};
+use super::yaml::{self, Schema, Value};
 
 /// The file names OKF reserves: a listing and an update history.
 pub const RESERVED: [&str; 2] = ["index.md", "log.md"];
@@ -16,8 +19,11 @@ pub struct Doc {
     /// Drive-relative, `/`-separated.
     pub path: String,
     /// The frontmatter, a mapping; empty without one or when it does not
-    /// parse.
+    /// parse. Its plain scalars are YAML 1.1's in a drive before 0.3 and
+    /// 1.2's from there on.
     pub meta: Value,
+    /// What the frontmatter says of the page.
+    pub facts: Facts,
     /// The text after the frontmatter, the whole text without one.
     pub body: String,
     /// Why the frontmatter could not be read.
@@ -49,19 +55,47 @@ pub fn split_frontmatter(text: &str) -> Result<Option<(&str, &str)>, &'static st
     }
 }
 
+/// Whether the file at `path`, whose frontmatter names the type `kind`, is a
+/// page of the bundle (OKF 0.3, section 3.2): a Markdown file that says its
+/// type, under no name the format reserves and nowhere hidden.
+#[must_use]
+pub fn is_page(path: &str, kind: Option<&str>) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    kind.is_some()
+        && name.ends_with(".md")
+        && !RESERVED.contains(&name)
+        && !path.split('/').any(|part| part.starts_with('.'))
+}
+
 impl Doc {
-    /// Read `text` as the document at `path`.
+    /// Read `text` as the document at `path` of a drive that declares no OKF
+    /// version: as [`Doc::read_in`] reads one of 0.2.
     pub fn read(path: &str, text: &str) -> Doc {
+        Doc::read_in(path, text, None)
+    }
+
+    /// Read `text` as the document at `path` of a drive that declares
+    /// `version` ([`declared_version`](super::config::declared_version)).
+    pub fn read_in(path: &str, text: &str, version: Option<&str>) -> Doc {
         let empty = Value::Map(Vec::new());
+        let nothing = || Facts::of(&Value::Null, version);
+        let schema = if is_older(version) {
+            Schema::Yaml11
+        } else {
+            Schema::Core
+        };
         match split_frontmatter(text) {
             Ok(None) => Doc {
                 path: path.to_owned(),
                 meta: empty,
+                facts: nothing(),
                 body: text.to_owned(),
                 error: None,
             },
-            Ok(Some((meta, body))) => {
-                let (meta, error) = match yaml::parse(meta) {
+            Ok(Some((source, body))) => {
+                let facts = facts::said(source, version)
+                    .map_or_else(|_| nothing(), |said| Facts::of(&said, version));
+                let (meta, error) = match yaml::parse_as(source, schema) {
                     Ok(value @ Value::Map(_)) => (value, None),
                     Ok(Value::Null) => (empty, None),
                     Ok(_) => (empty, Some("the frontmatter is not a mapping".to_owned())),
@@ -70,6 +104,7 @@ impl Doc {
                 Doc {
                     path: path.to_owned(),
                     meta,
+                    facts,
                     body: body.to_owned(),
                     error,
                 }
@@ -77,6 +112,7 @@ impl Doc {
             Err(error) => Doc {
                 path: path.to_owned(),
                 meta: empty,
+                facts: nothing(),
                 body: text.to_owned(),
                 error: Some(error.to_owned()),
             },
@@ -95,21 +131,21 @@ impl Doc {
 
     /// The OKF `type`, when the frontmatter states one as text.
     pub fn kind(&self) -> Option<&str> {
-        self.meta.get("type").and_then(Value::as_str)
+        self.facts.kind.as_deref()
+    }
+
+    /// Whether the file is a page of the bundle ([`is_page`]). Its other facts
+    /// are given all the same.
+    pub fn is_page(&self) -> bool {
+        is_page(&self.path, self.kind())
     }
 
     /// The title: the frontmatter's `title` when it is non-blank text, else
     /// the first line of the body that starts `# `, else the file's stem
     /// with `-` and `_` read as spaces.
     pub fn title(&self) -> String {
-        if let Some(title) = self
-            .meta
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|title| !title.is_empty())
-        {
-            return title.to_owned();
+        if let Some(title) = &self.facts.title {
+            return title.trim().to_owned();
         }
         if let Some(heading) = self.body.lines().find_map(|line| line.strip_prefix("# ")) {
             return heading.trim().to_owned();
@@ -123,9 +159,9 @@ impl Doc {
     /// The description: the frontmatter's `description` when it is text,
     /// its whitespace collapsed; else empty.
     pub fn description(&self) -> String {
-        self.meta
-            .get("description")
-            .and_then(Value::as_str)
+        self.facts
+            .description
+            .as_deref()
             .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
             .unwrap_or_default()
     }

@@ -13,7 +13,7 @@ use keeper_replica::SyncularReplica;
 use serde_json::{json, Map, Value};
 use tempfile::tempdir;
 
-use super::{DocumentFacts, DocumentLink, UNCHANGED};
+use super::{DocumentFacts, DocumentLink, DocumentRules, UNCHANGED};
 use crate::journey_tests::Recording;
 use crate::module::{DomainBinding, GraphConfig, GraphModule, Sender};
 use crate::protocol::request;
@@ -83,7 +83,8 @@ fn seeded(replica: &SyncularReplica) {
         ROOT,
         "Collection",
         "tgdrive",
-        json!({"okf:profile_version": 2}),
+        json!({"okf:profile_version": 5,
+               "okf:profile_nodes": {"okf:superseded_by": id(90), "okf:type": id(91)}}),
     );
     for (owner, n, title) in [
         (ROOT, DRIVE, "main"),
@@ -91,7 +92,11 @@ fn seeded(replica: &SyncularReplica) {
         (NOTES, OLD, "old"),
         (OLD, DEEP, "deep"),
     ] {
-        s.member(owner, n, "Collection", title, folder(n), Some("00000010"));
+        let mut held = folder(n);
+        if n == DRIVE {
+            held["okf:drive_okf_version"] = json!("0.2");
+        }
+        s.member(owner, n, "Collection", title, held, Some("00000010"));
     }
     s.member(ROOT, LISTS, "Collection", "Lists", json!({}), None);
     s.member(
@@ -155,7 +160,7 @@ fn seeded(replica: &SyncularReplica) {
 }
 
 /// `key: value` lines: what the composition root's OKF reader would find.
-fn reads(_: &str, text: &str) -> DocumentFacts {
+fn reads(_: &str, text: &str, rules: &DocumentRules) -> DocumentFacts {
     let mut facts = DocumentFacts::default();
     for line in text.lines() {
         let Some((key, value)) = line.split_once(": ") else {
@@ -168,8 +173,27 @@ fn reads(_: &str, text: &str) -> DocumentFacts {
             "link" => facts.links.push(DocumentLink {
                 relation: "okf:links_to",
                 path: value.to_owned(),
+                from_root: None,
                 properties: Map::new(),
             }),
+            // A path field, from its own file and from the root.
+            "replaced" | "source" => {
+                let (path, from_root) = value.split_once('|').expect("two paths");
+                facts.links.push(DocumentLink {
+                    relation: if key == "source" {
+                        "sources"
+                    } else {
+                        "okf:superseded_by"
+                    },
+                    path: path.to_owned(),
+                    from_root: Some(from_root.to_owned()),
+                    properties: Map::new(),
+                });
+            }
+            "asked" => drop(facts.properties.insert(
+                "okf:asked".to_owned(),
+                json!({"version": rules.okf_version, "names": rules.names}),
+            )),
             "extra" => {
                 let (name, held) = value.split_once('=').expect("name=value");
                 let extra = facts
@@ -539,6 +563,80 @@ async fn a_saved_document_updates_only_what_it_gave() {
                      "before": before, "text": before}))
         .await;
     assert!(same.ok && !same.kept, "{same:?}");
+}
+
+/// A document is read against what its drive declares and the names its domain
+/// has; a path field that names no file beside it is tried from the root, and
+/// the edge goes when the file says so no more.
+#[tokio::test(flavor = "current_thread")]
+async fn a_document_is_read_by_its_drives_version() {
+    let w = world(LinkState::Offline, None);
+    let before = "title: Plan\n";
+    let after = "title: Plan\nasked: now\nreplaced: 10-notes/10-notes/moved.md|10-notes/moved.md\n";
+    let answer = w
+        .edit(json!({"kind": "sync_document", "node_id": id(PLAN),
+                     "before": before, "text": after}))
+        .await;
+    assert!(answer.kept, "{answer:?}");
+    let all = w.waiting().await;
+    assert_eq!(
+        ops(&all, "update_node")[0]["set_properties"]["okf:asked"],
+        json!({"version": "0.2", "names": ["okf:superseded_by", "okf:type"]})
+    );
+    let edge = ops(&all, "create_edge")[0];
+    assert_eq!(
+        (&edge["type"], &edge["to_id"]),
+        (&json!("okf:superseded_by"), &json!(id(MOVED)))
+    );
+
+    let w = world(LinkState::Offline, None);
+    let held = crate::river_tests::edge(90, "okf:superseded_by", PLAN, SHARED, json!({}));
+    w.replica.mutate(vec![held]).expect("written");
+    let answer = w
+        .edit(
+            json!({"kind": "sync_document", "node_id": id(PLAN), "text": before,
+                     "before": "title: Plan\nreplaced: gone.md|10-notes/old/shared.md\n"}),
+        )
+        .await;
+    assert!(answer.kept, "{answer:?}");
+    assert_eq!(ops(&w.waiting().await, "archive_edge").len(), 1);
+
+    // A folder replaces no page.
+    let w = world(LinkState::Offline, None);
+    let answer = w
+        .edit(
+            json!({"kind": "sync_document", "node_id": id(PLAN), "before": before,
+                     "text": "title: Plan\nreplaced: 10-notes/old|old\n"}),
+        )
+        .await;
+    assert!(answer.ok && !answer.kept, "{answer:?}");
+}
+
+/// Two paths of a document that lead to one file are one edge: made once, kept
+/// while one of them stands, taken off once.
+#[tokio::test(flavor = "current_thread")]
+async fn two_paths_to_one_file_are_one_edge() {
+    const TWICE: &str = "title: Plan\nsource: gone.md|10-notes/moved.md\n\
+                         source: 10-notes/moved.md|gone.md\n";
+    let save = |before: &str, text: &str| json!({"kind": "sync_document", "node_id": id(PLAN), "before": before, "text": text});
+    let w = world(LinkState::Offline, None);
+    assert!(w.edit(save("title: Plan\n", TWICE)).await.kept);
+    assert_eq!(ops(&w.waiting().await, "create_edge").len(), 1);
+    let placed = json!({"kind": "add_entry", "entry_id": id(NEW), "text": TWICE});
+    let w = world(LinkState::Offline, None);
+    assert!(w.edit(placed).await.kept);
+    let all = w.waiting().await;
+    let sources = ops(&all, "create_edge");
+    assert_eq!(sources.iter().filter(|e| e["type"] == "sources").count(), 1);
+
+    let w = world(LinkState::Offline, None);
+    let held = crate::river_tests::edge(90, "sources", PLAN, MOVED, json!({}));
+    w.replica.mutate(vec![held]).expect("written");
+    let one = "title: Plan\nsource: gone.md|10-notes/moved.md\n";
+    let answer = w.edit(save(TWICE, one)).await;
+    assert!(answer.ok && !answer.kept, "{answer:?}");
+    assert!(w.edit(save(TWICE, "title: Plan\n")).await.kept);
+    assert_eq!(ops(&w.waiting().await, "archive_edge").len(), 1);
 }
 
 /// Saved twice offline, the second save builds on the first: one change waits,

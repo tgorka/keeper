@@ -23,8 +23,9 @@ keeper ships no server URL).
 | `a2ui-catalog-graph-v1.json` | the `keeper:graph/v1` catalog (RJ/AD-6): every `keeper:a2ui/v1` component unchanged plus the reference components `NodeRef`, `NodeList` (at most 50 nodes, its schema's `maxItems`) and `PathTrail`, which carry only node links (`keeper://d/<domain>/node/<id>`) and no label, title or action: keeper renders their titles, kinds and paths from its replica; its own `digest` and `digests` history; generated from keeper's `src/components/a2ui/graph-catalog-api.ts` by `bun run gen:a2ui-catalog` beside the v1 file, never edited by hand, and checked by `bun run check:a2ui-catalog` (drift, the allowlist, and no component or function that opens a window, saves or reveals); within v1 it changes only by addition |
 | `a2ui.vectors.json` | the A2UI surfaces' shared vectors: operation steps accepted or refused with a code and an `a2ui_` reason, in groups C3 (ids, path segments, owner tokens), C4 (bounds at and past `limits.json`), I1 (atomic batches), I4 (`send_data_model`), A11Y (`@accessibility.label`), INV1 (the closed catalog) and I2 (`/state` and `/draft`); bounds are written as `{"limit", "plus"}` over `limits.json` keys, never as numbers, except the C4 batch-bytes and state-bytes cases, whose string counts, padding and number of patches are numbers (sizes derived from several bounds at once) that `keeper-a2ui-api`'s vectors test re-derives from `limits.json`; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-a2ui`, E01 story 2) |
 | `vocabulary.json` | the closed word sets both sides read: `efforts` (the reasoning efforts a session may name), `grantTiers` (the tiers a standing grant may cover), `roles` (the four roles a membership of a domain may carry, *Domains and the map*), `handle` (the word lists a session's handle is made of, with examples) and `personAgentKey` (examples of the person-agent key); hand-written, never generated |
-| `okf-profile.json` | the `okf` profile every domain's graph starts with (story 117.1), versioned by `version`: KG1's reserved kinds and relations it starts from, every `okf:` and `keeper:` name with its `of`, where it sits, the kinds that carry it (`kinds`, a `keeper:` property bound to some) and a one-line meaning, the name grammar (`<namespace>:<name>`, each part `[a-z][a-z0-9_]*`, at most 64 bytes; `order_key` exempt), the order key's alphabet, bound, between and number rules, `okf:importance`'s range (0–100), the values of `keeper:priority`, `keeper:module`, `keeper:status`, `keeper:tag`, `keeper:written` (*Modules and priorities*) and `keeper:source_kind` (*Generated text*), and the names reserved for text a model writes with the rules it obeys; the profile tool applies it as `Vocabulary` nodes and records `okf:profile_version` and `okf:profile_nodes` on the domain's root `Collection`; hand-written, never generated |
-| `okf-profile.vectors.json` | the profile's vectors: names accepted and refused, importance values, priority, module, status, tag, source kind and written values, nodes and edges admitted or refused with `invalid_change` by the `keeper:` names' rules (`nodes[]`, `edges[]`), describe proposals admitted or refused by what they were made from (`describes[]`, *Generated text*), who may set `keeper:written` (`marks.changes[]`, *Modules and priorities*), the version 2 and version 3 names in order with the digest of their definitions (`version2`, `version3`: the SHA-256 of the canonical list of their `$definition`s, `schema.version` 2 or 3), `okf:extra` values a node's properties admit (`extra.admitted`, a stone's `keeper.view` among them), keys between two neighbours, insertions that re-key only the neighbours, names turned into order keys at seed time and later, and folder and document titles; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol`) |
+| `okf-profile.json` | the `okf` profile every domain's graph starts with (story 117.1), versioned by `version`: KG1's reserved kinds and relations it starts from, every `okf:` and `keeper:` name with its `of`, where it sits, the kinds that carry it (`kinds`, a `keeper:` property bound to some) and a one-line meaning, the name grammar (`<namespace>:<name>`, each part `[a-z][a-z0-9_]*`, at most 64 bytes; `order_key` exempt), the order key's alphabet, bound, between and number rules, `okf:importance`'s range (0–100), the values of `keeper:priority`, `keeper:module`, `keeper:status`, `keeper:tag`, `keeper:written` (*Modules and priorities*) and `keeper:source_kind` (*Generated text*), the text `okf:resource` takes (*What a page says*), and the names reserved for text a model writes with the rules it obeys; the profile tool applies it as `Vocabulary` nodes and records `okf:profile_version` and `okf:profile_nodes` on the domain's root `Collection`; hand-written, never generated |
+| `okf-profile.vectors.json` | the profile's vectors: names accepted and refused, importance values, priority, module, status, tag, source kind, written and resource values, nodes and edges admitted or refused with `invalid_change` by the rules of the `keeper:` names and of `okf:resource` (`nodes[]`, `edges[]`), describe proposals admitted or refused by what they were made from (`describes[]`, *Generated text*), who may set `keeper:written` (`marks.changes[]`, *Modules and priorities*), the names of versions 2, 3 and 4 in order with the digest of their definitions (`version2`, `version3`, `version4`: the SHA-256 of the canonical list of their `$definition`s, `schema.version` 2, 3 or 4), `okf:extra` values a node's properties admit (`extra.admitted`, a stone's `keeper.view` among them), keys between two neighbours, insertions that re-key only the neighbours, names turned into order keys at seed time and later, and folder and document titles; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol`) |
+| `okf-format.vectors.json` | how a drive's Markdown page is read (*What a page says*): pages of OKF 0.1, 0.2 and 0.3 with what each says by the version its drive declares (`pages[]`), where a path leads (`paths[]`), which version a drive declares (`versions[]`) and which texts are a time (`instants[]`); hand-written, never generated, and reproduced by every reader (keeper's in `keeper-ported`, which the import uses, and `pages[]` in `keeper-core`, which reads notes) |
 | `knowledge-graph.vectors.json` | the knowledge graph's shared vectors (*The knowledge graph*): its fixed vocabulary, canonical values and their digests, typed references, tag canonicalisation, query symbols, client scopes, request digests and event-operation digests, each accepted or refused with a stable code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol` and keeper-core tests) |
 | `accounts.vectors.json` | the accounts contract's shared vectors (*Domains and the map*): `GET /databases` entries, the operator's admin requests and answers, and the refusal codes with their statuses; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-accounts-api`) |
 | `object-layout.vectors.json` | the file object-store contract's shared vectors (*Objects in parts*): file and staging prefixes, content and staging keys, refused content ids, encoded user metadata, and part-size limits; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-ports`) |
@@ -1495,13 +1496,14 @@ out of `description`.
 
 `keeper:priority` runs the other way than `okf:importance`: 0 comes first, where importance 100 ranks
 highest. A value or a kind outside the table is `invalid_change`, the bare code: it names no value and
-no id. The rules bind these ten names alone; `okf:` names, custom names and a `keeper:` name the
-profile does not define pass them, and whether a name is declared is judged elsewhere. They see one
-node, or one edge and the kinds of its two endpoints. `keeper-graph-protocol::okf` implements them
-(`Profile::check_node`, `Profile::check_edge`) for whoever judges a change, and `nodes[]` and
-`edges[]` in `okf-profile.vectors.json` pin them. A domain whose root holds `okf:profile_version` 2
-lacks the names and reads as before, and one that holds 3 lacks `keeper:written`; an upgrade adds what is
-missing and changes no earlier definition but for its `schema.version`.
+no id. The rules bind these ten names and the text of `okf:resource` (*What a page says*); every other
+`okf:` name, custom names and a `keeper:` name the profile does not define pass them, and whether a name
+is declared is judged elsewhere. They see one node, or one edge and the kinds of its two endpoints.
+`keeper-graph-protocol::okf` implements them (`Profile::check_node`, `Profile::check_edge`) for whoever
+judges a change, and `nodes[]` and `edges[]` in `okf-profile.vectors.json` pin them. A domain whose root
+holds `okf:profile_version` 2 lacks the names and reads as before, one that holds 3 lacks `keeper:written`,
+and one that holds 4 the three names of version 5 (*What a page says*); an upgrade adds what is missing and
+changes no earlier definition but for its `schema.version`.
 
 *Who may set the mark `keeper:written`.* Only keeper's own editor sets it, at the person's hand, so an
 event may set it only as a person's own direct change: `origin_class` `human`, basis `direct`, and in a
@@ -1534,9 +1536,46 @@ first. Leaving the mark as it is and taking it away are anyone's who may change 
 - What a file's text says never sets it: a frontmatter key of that name is an unknown key, held under
   `okf:extra`.
 
-A build sets no mark before it keeps to all four. The server enforces its part before profile version 4 is
-applied to any domain, and a domain gets that version only when every keeper its person uses keeps to them:
-an older one would put an upload over a marked note and leave the mark.
+A build sets no mark before it keeps to all four. The server enforces its part before profile version 4, or
+a later one, which holds the mark too, is applied to any domain, and a domain gets such a version only when
+every keeper its person uses keeps to them: an older one would put an upload over a marked note and leave the
+mark.
+
+**What a page says** (profile version 5, D-67). A drive's Markdown page says its title, tags, sources and the
+rest in its frontmatter, by the [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format/blob/main/SPEC.md)
+0.3, sections 4 to 7. Whoever writes a page's node reads the page the same way, and `okf-format.vectors.json`
+pins it. A page is read as its drive's version says: `okf_version` in `.okf/config.yaml`, else in the
+frontmatter of the `index.md` at the drive's root, and `okf:drive_okf_version` on the drive's `Collection`
+tells a device. Where a drive declares none, or one before 0.3, the page is read as before:
+
+| | 0.3 | before it, or none declared |
+| --- | --- | --- |
+| a path field without a leading `/` (`sources[].resource`, `superseded_by`) | starts at its own file | the same, and at the drive's root when that names no file |
+| `tags` written as one text | one tag | parted at commas |
+| the words of YAML | those of 1.2: `no` is a word | those of 1.1 |
+| a percent-encoded path field | decoded whole | `%20` alone |
+| `timestamp` without `generated` | an unknown key | the text's last change |
+
+In every version a path with a leading `/` starts at the drive's root and any other at its own file; a link in
+the page's body is tried nowhere else, and what lies outside the drive is never read. A null, an empty text
+and an empty list are an absent key, and one item is a list of one. A `status` outside the three words is kept
+and is not `stable`. A check holds only when it was made at or after `generated.at`, or the page has no
+`generated`; a `generated` that does not say when, in whatever shape, leaves no check standing. A `stale_after`
+that is no date of RFC 3339 is malformed, never fresh.
+
+Version 5 adds the three names a page of 0.3 needs, and changes nothing of version 4's:
+
+| name | of | on | value |
+| --- | --- | --- | --- |
+| `okf:superseded_by` | relation | `Resource` → `Resource` | the page that replaces this one; it counts only beside `okf:status` `deprecated` |
+| `okf:stale_after` | property | node | the text of `stale_after` as written, a malformed one too |
+| `okf:resource` | property | node | the address of what the page describes, or of the source a connection's folder follows: a text of at most 4,096 bytes that the grammar of `$locator` admits, so one with a credential in it is `invalid_change` |
+
+Who writes a page's node uses a name only where the domain's applied profile has it (`okf:profile_nodes` on its
+root), since the server refuses the change otherwise. Where the profile lacks it, and where `resource` is not
+such a text or `superseded_by` is no path in the drive, the key is one the profile does not name and belongs in
+`okf:extra`; a device leaves `stale_after` out there, as it always did. A path that names no page of the graph,
+a folder's among them, gives no edge.
 
 **Vectors, reserved.** Table name `kg_vectors`, key `(subject_type, subject_id, model, chunk)` and
 per-graph scope variable `kg_vectors` are reserved. Its rows will be derived and disposable, never

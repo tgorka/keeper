@@ -25,11 +25,11 @@ use serde_json::{json, Map, Value};
 
 use super::{
     collection_node, connectable, current, editable, quoted, text, update, EdgeRow, Graph, NodeRow,
-    Overlay, CONTAINS, EXTRA,
+    Overlay, CONTAINS, EXTRA, PROFILE_NODES,
 };
 use crate::annotation::resource_node;
 use crate::protocol::change::ChangeOp;
-use crate::protocol::okf::{later_key, title as okf_title, Member};
+use crate::protocol::okf::{later_key, title as okf_title, Member, SUPERSEDED_BY};
 use crate::protocol::{file_ref, is_ulid, locator};
 
 /// What a document says of itself, as the OKF reader finds it.
@@ -49,15 +49,31 @@ pub struct DocumentFacts {
 /// One link of a document to a drive-relative path.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DocumentLink {
-    /// `okf:links_to` or `sources`.
+    /// One of [`DOCUMENT_RELATIONS`].
     pub relation: &'static str,
     pub path: String,
+    /// The path tried where `path` names no file: a path field of a drive
+    /// before OKF 0.3 may start at the drive's root.
+    pub from_root: Option<String>,
     /// The edge's own properties (`okf:predicate`, `okf:source_title`, …).
     pub properties: Map<String, Value>,
 }
 
-/// Reads a document: `(drive-relative path, text)`.
-pub type DocumentReader = fn(&str, &str) -> DocumentFacts;
+/// The relations a document's own text gives.
+const DOCUMENT_RELATIONS: [&str; 3] = ["okf:links_to", "sources", SUPERSEDED_BY];
+
+/// What a document is read against.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DocumentRules {
+    /// The OKF version its drive declares, as the drive's collection holds it.
+    pub okf_version: Option<String>,
+    /// The names of the profile applied to the domain. The server refuses a
+    /// change that uses another, so a reader leaves such a key where it was.
+    pub names: BTreeSet<String>,
+}
+
+/// Reads a document: `(drive-relative path, text, what it is read against)`.
+pub type DocumentReader = fn(&str, &str, &DocumentRules) -> DocumentFacts;
 
 /// Said of an edit that would change nothing: the graph is right already.
 pub const UNCHANGED: &str = "The map already says what this file says.";
@@ -75,6 +91,7 @@ const MAX_EDIT: usize = 120;
 const INTEGRITY: &str = "okf:integrity";
 const UNTRUSTED: &str = "untrusted";
 const PROFILE_VERSION: &str = "okf:profile_version";
+const DRIVE_OKF_VERSION: &str = "okf:drive_okf_version";
 const ORDER_KEY: &str = "order_key";
 
 /// One row of the drive's manifest.
@@ -195,15 +212,46 @@ impl Graph<'_> {
             .collect())
     }
 
-    /// `from`'s active `okf:links_to` and `sources` edges, with their
+    /// What the documents of the drive whose top folder is entry `root` are
+    /// read against.
+    fn document_rules(&self, overlay: &Overlay, root: &str) -> Result<DocumentRules, String> {
+        let drive = self.bound(overlay, root)?;
+        let okf_version = drive
+            .as_ref()
+            .and_then(|drive| drive.properties.get(DRIVE_OKF_VERSION)?.as_str())
+            .map(str::to_owned);
+        let names = self
+            .query(
+                "SELECT properties FROM kg_nodes WHERE graph = ?1 AND kind = 'Collection' \
+                 AND lifecycle = 'active' AND json_type(properties, ?2) = 'object' LIMIT 1",
+                &[json!(self.domain), json!(format!("$.\"{PROFILE_NODES}\""))],
+            )
+            .map_err(|e| e.sentence())?
+            .first()
+            .and_then(|row| {
+                let properties = super::object(row.get("properties"));
+                let nodes = properties.get(PROFILE_NODES)?.as_object()?;
+                Some(nodes.keys().cloned().collect())
+            })
+            .unwrap_or_default();
+        Ok(DocumentRules { okf_version, names })
+    }
+
+    /// `from`'s active edges of [`DOCUMENT_RELATIONS`], with their
     /// properties.
     fn document_links(&self, from: &str) -> Result<Vec<LinkEdge>, String> {
         Ok(self
             .query(
                 "SELECT id, from_id, to_id, type, lifecycle, revision, properties FROM kg_edges \
                  WHERE graph = ?1 AND from_id = ?2 AND lifecycle = 'active' \
-                 AND type IN ('okf:links_to', 'sources')",
-                &[json!(self.domain), json!(from)],
+                 AND type IN (?3, ?4, ?5)",
+                &[
+                    json!(self.domain),
+                    json!(from),
+                    json!(DOCUMENT_RELATIONS[0]),
+                    json!(DOCUMENT_RELATIONS[1]),
+                    json!(DOCUMENT_RELATIONS[2]),
+                ],
             )
             .map_err(|e| e.sentence())?
             .iter()
@@ -351,7 +399,8 @@ pub(super) fn add(
     let untrusted = outside(&path);
     let facts = match (document, graph.documents) {
         (Some(document), Some(read)) if !untrusted && !entry.dir && markdown(&entry.name) => {
-            Some(read(&path, document))
+            let rules = graph.document_rules(overlay, &root.id)?;
+            Some(read(&path, document, &rules))
         }
         _ => None,
     };
@@ -431,7 +480,8 @@ pub(super) fn add(
             if ops.len() >= MAX_EDIT {
                 break;
             }
-            ops.extend(link_op(graph, overlay, &root.id, made, link, mint)?);
+            let op = link_op(graph, overlay, &root.id, made, link, mint)?;
+            ops.extend(op.filter(|op| !ops.iter().any(|made| same_edge(made, op))));
         }
     }
     Ok((Some(node_id), ops, summary))
@@ -465,19 +515,38 @@ fn link_op(
     }))
 }
 
-/// The active node at `link`'s path.
+/// Whether two operations make one edge twice: two paths of a document may
+/// lead to one file.
+fn same_edge(one: &ChangeOp, other: &ChangeOp) -> bool {
+    let of = |op: &ChangeOp| match op {
+        ChangeOp::CreateEdge {
+            to_id,
+            edge_type,
+            properties,
+            ..
+        } => Some((to_id.clone(), edge_type.clone(), properties.clone())),
+        _ => None,
+    };
+    of(one).is_some_and(|one| Some(one) == of(other))
+}
+
+/// The active node of the file `link` leads to; only a page replaces a page.
 fn target_of(
     graph: &Graph<'_>,
     overlay: &Overlay,
     root: &str,
     link: &DocumentLink,
 ) -> Result<Option<String>, String> {
-    let Some(entry) = graph.entry_at(root, &link.path)? else {
+    let mut entry = graph.entry_at(root, &link.path)?;
+    if let (None, Some(path)) = (&entry, &link.from_root) {
+        entry = graph.entry_at(root, path)?;
+    }
+    let Some(entry) = entry else {
         return Ok(None);
     };
     Ok(graph
         .bound(overlay, &entry)?
-        .filter(NodeRow::active)
+        .filter(|node| node.active() && (link.relation != SUPERSEDED_BY || node.kind == "Resource"))
         .map(|node| node.id))
 }
 
@@ -523,7 +592,8 @@ pub(super) fn sync(
     if !markdown(&file.name) || outside(&path) || held.get(INTEGRITY) == Some(&json!(UNTRUSTED)) {
         return Err(UNCHANGED.to_owned());
     }
-    let (was, is) = (read(&path, before), read(&path, after));
+    let rules = graph.document_rules(overlay, &root.id)?;
+    let (was, is) = (read(&path, before, &rules), read(&path, after, &rules));
 
     let mut op = update(&now);
     let mut changed = false;
@@ -621,15 +691,31 @@ pub(super) fn sync(
             continue;
         }
         let from = (node_id, Some(now.lifecycle_revision.as_str()));
-        ops.extend(link_op(graph, overlay, &root.id, from, link, mint)?);
+        let op = link_op(graph, overlay, &root.id, from, link, mint)?;
+        ops.extend(op.filter(|op| !ops.iter().any(|made| same_edge(made, op))));
     }
     for link in was.links.iter().filter(|link| !is.links.contains(link)) {
         let Some(to) = target_of(graph, overlay, &root.id, link)? else {
             continue;
         };
+        // Another path of the file's may still lead there.
+        let mut kept = false;
+        for other in &is.links {
+            kept |= other.relation == link.relation
+                && other.properties == link.properties
+                && target_of(graph, overlay, &root.id, other)?.as_ref() == Some(&to);
+        }
+        if kept {
+            continue;
+        }
         for (edge, _) in edges.iter().filter(|edge| same(edge, &to, link)) {
             if ops.len() >= MAX_EDIT {
                 break;
+            }
+            let gone =
+                |op: &ChangeOp| matches!(op, ChangeOp::ArchiveEdge { id, .. } if *id == edge.id);
+            if ops.iter().any(gone) {
+                continue;
             }
             let end = current(graph, overlay, &to)?;
             ops.push(ChangeOp::ArchiveEdge {
