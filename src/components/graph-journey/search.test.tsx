@@ -125,12 +125,19 @@ async function ask(text = ASKED) {
   await waitFor(() => expect(stone()).not.toBeNull());
 }
 
+/** The answer is drawn and has taken the focus: a key pressed before that goes elsewhere. */
+async function landed() {
+  await waitFor(() => expect(stone()).not.toBeNull());
+  await waitFor(() => expect(stone()).toContainElement(document.activeElement as HTMLElement));
+}
+
 /** Ask, then go down into the answer: the bar folds. */
 async function answered(text = ASKED) {
   await ask(text);
   bar().focus();
   fireEvent.keyDown(bar(), { key: "ArrowDown" });
   await waitFor(() => expect(search()).toHaveAttribute("data-state", "answer"));
+  await landed();
 }
 
 const chip = (name: string | RegExp) =>
@@ -1043,7 +1050,7 @@ describe("acting on a row (E05-REQ-17)", () => {
     // The bar folds at once, and its answer has the cursor when it lands.
     expect(search()).toHaveAttribute("data-state", "answer");
     expect(bar()).toHaveFocus();
-    await waitFor(() => expect(stone()).not.toBeNull());
+    await landed();
     expect(bar()).toHaveValue("harbor");
     expect(rows()[0]).toContainElement(document.activeElement as HTMLElement);
     row("n-search-harbor").focus();
@@ -1891,7 +1898,7 @@ describe("Cypher in the same bar", () => {
       view.dispatch({ ...view.state.replaceSelection("Harbor walk"), userEvent: "input.type" });
     });
     run(query);
-    await waitFor(() => expect(stone()).not.toBeNull());
+    await landed();
     expect(search()).toHaveAttribute("data-state", "answer");
     expect(
       screen.getByRole("heading", { name: "Files linked from Harbor walk" }),
@@ -2138,7 +2145,7 @@ describe("a query's answer, as it is", () => {
     const query = await editor();
     write(query, text);
     run(query);
-    await waitFor(() => expect(stone()).not.toBeNull());
+    await landed();
   };
 
   it("counts its rows in the head and its nodes in the list, and goes back up to the pill", async () => {
