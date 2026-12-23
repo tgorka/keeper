@@ -1,6 +1,6 @@
 {
   "profile": "okf",
-  "version": 2,
+  "version": 3,
   "namespace": "okf",
   "reservedNamespaces": ["okf", "keeper"],
   "grammar": {
@@ -32,6 +32,24 @@
     "property": "okf:importance",
     "min": 0,
     "max": 100
+  },
+  "priority": {
+    "property": "keeper:priority",
+    "min": 0,
+    "max": 99
+  },
+  "module": {
+    "property": "keeper:module",
+    "pattern": "[a-z][a-z0-9]*",
+    "maxBytes": 64
+  },
+  "status": {
+    "property": "keeper:status",
+    "values": ["open", "doing", "done", "dropped"]
+  },
+  "tag": {
+    "property": "keeper:tag",
+    "maxLevels": 2
   },
   "names": [
     {
@@ -235,6 +253,60 @@
       "of": "property",
       "on": "edge",
       "meaning": "On a sources edge, the frontmatter source entry's author as written."
+    },
+    {
+      "name": "keeper:module",
+      "of": "property",
+      "on": "node",
+      "kinds": ["Collection"],
+      "meaning": "On a Collection, the module that draws it (inbox, wiki, media, recordings, ...): one lowercase English word. An id a reader does not know is no error."
+    },
+    {
+      "name": "keeper:priority",
+      "of": "property",
+      "on": "node",
+      "meaning": "On any node, an integer 0-99, lower first, shown with two digits; it runs the other way than okf:importance."
+    },
+    {
+      "name": "keeper:target",
+      "of": "relation",
+      "from": ["Resource", "Collection"],
+      "to": ["Collection"],
+      "meaning": "Where an inbox item, a file or a folder, is meant to go."
+    },
+    {
+      "name": "keeper:configures",
+      "of": "relation",
+      "from": ["Resource", "Collection"],
+      "to": ["Collection"],
+      "meaning": "The module's node a settings node, a file or a folder, belongs to."
+    },
+    {
+      "name": "keeper:status",
+      "of": "property",
+      "on": "node",
+      "meaning": "On a task, of any kind, how far it is: open, doing, done or dropped."
+    },
+    {
+      "name": "keeper:tag",
+      "of": "property",
+      "on": "node",
+      "kinds": ["Collection"],
+      "meaning": "On a Collection, the defined tag whose members it shows: a tag in its canonical text, of one or two levels (topic/subtopic)."
+    },
+    {
+      "name": "keeper:versions",
+      "of": "property",
+      "on": "node",
+      "kinds": ["Resource"],
+      "meaning": "On a Resource, the names a person gave to revisions of its file."
+    },
+    {
+      "name": "keeper:variant_of",
+      "of": "relation",
+      "from": ["Resource"],
+      "to": ["Resource"],
+      "meaning": "A parallel version of a file, kept beside the main file it leads to."
     }
   ],
   "modelText": {

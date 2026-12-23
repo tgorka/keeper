@@ -49,7 +49,7 @@ use serde_json::{json, Map, Value as Json};
 
 use crate::find::extension_of;
 use crate::module::river_error;
-use crate::protocol::okf::{Of, On, Profile};
+use crate::protocol::okf::{Of, On, Profile, ProfileName};
 use crate::protocol::vocabulary::{
     EDGE_FIELDS, NODE_FIELDS, RESERVED_KINDS, RESERVED_RELATIONS, TAG_FIELDS,
 };
@@ -623,6 +623,10 @@ fn object(column: Option<&Json>) -> Map<String, Json> {
 /// any row is read. No field of a relation is a property of a node, nor the
 /// other way: `n.type` can only mean `okf:type`. `graph.vocabulary` writes
 /// its names by them.
+///
+/// A `keeper:` name (profile version 3) is known only once a row holds it,
+/// as a custom one is: until then it takes no short name (`status` from
+/// `okf:status`, `module` from a custom name) from a domain's queries.
 pub(crate) fn vocabulary() -> keeper_cypher::GraphBuilder {
     // The profile is part of the build: it always reads.
     let profile = Profile::pinned().map_or_else(|_| Vec::new(), |profile| profile.names);
@@ -643,7 +647,8 @@ pub(crate) fn vocabulary() -> keeper_cypher::GraphBuilder {
         graph = graph.quiet_relation_key(field);
     }
     graph = graph.knows_relation_key("order_key");
-    for name in &profile {
+    let okf = |name: &&ProfileName| !name.name.starts_with("keeper:");
+    for name in profile.iter().filter(okf) {
         graph = match (name.of, name.on) {
             (Of::Kind, _) => graph.knows_kind(&name.name),
             (Of::Relation, _) => graph.knows_relation(&name.name),

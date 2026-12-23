@@ -5,11 +5,13 @@
 //! vectors. keeper-hq's server tests read the same two files.
 
 use keeper_graph_protocol::okf::{
-    self, admits_importance, admits_name, between, insert_at, is_name, is_order_key, later_key,
-    seed_keys, shadows_reserved, title, Member, Of, On, Profile,
+    self, admits_importance, admits_module, admits_name, admits_priority, admits_status,
+    admits_tag, between, insert_at, is_name, is_order_key, later_key, seed_keys, shadows_reserved,
+    title, Member, Of, On, Profile,
 };
-use keeper_graph_protocol::value::check_node_properties;
+use keeper_graph_protocol::value::{check_node_properties, digest};
 use keeper_graph_protocol::vocabulary::{check_definition, RESERVED_KINDS, RESERVED_RELATIONS};
+use keeper_graph_protocol::Refusal;
 use serde_json::Value;
 
 const VECTORS: &str = include_str!("../../../../syncular/okf-profile.vectors.json");
@@ -82,6 +84,18 @@ fn the_profile_file_and_the_crate_agree() {
         (p.importance.min, p.importance.max),
         (okf::IMPORTANCE_MIN, okf::IMPORTANCE_MAX)
     );
+    assert_eq!(p.priority.property, okf::PRIORITY);
+    assert_eq!(
+        (p.priority.min, p.priority.max),
+        (okf::PRIORITY_MIN, okf::PRIORITY_MAX)
+    );
+    assert_eq!(p.module.property, okf::MODULE);
+    assert_eq!(p.module.pattern, "[a-z][a-z0-9]*");
+    assert_eq!(p.module.max_bytes, okf::MAX_MODULE_BYTES);
+    assert_eq!(p.status.property, okf::STATUS);
+    assert_eq!(p.status.values, okf::STATUSES);
+    assert_eq!(p.tag.property, okf::TAG);
+    assert_eq!(p.tag.max_levels, okf::MAX_TAG_LEVELS);
     // The alphabet is in ASCII order, so a key's order is its byte order.
     assert!(okf::ALPHABET.windows(2).all(|pair| pair[0] < pair[1]));
 }
@@ -97,7 +111,11 @@ fn every_profile_name_passes_the_grammar_and_shadows_nothing_reserved() {
             entry.name
         );
         assert!(!shadows_reserved(&entry.name), "{} shadows", entry.name);
-        assert!(entry.name.starts_with("okf:"), "{} not in okf:", entry.name);
+        assert!(
+            entry.name.starts_with("okf:") || entry.name.starts_with("keeper:"),
+            "{} in no namespace of the profile",
+            entry.name
+        );
         assert!(seen.insert(entry.name.as_str()), "{} twice", entry.name);
         assert!(
             !entry.meaning.trim().is_empty(),
@@ -109,9 +127,15 @@ fn every_profile_name_passes_the_grammar_and_shadows_nothing_reserved() {
                 assert!(entry.on.is_none() && entry.from.is_some() && entry.to.is_some())
             }
             Of::Property => assert!(entry.on.is_some(), "{} has no place", entry.name),
-            Of::Kind => panic!("v1 defines no kind: {}", entry.name),
+            Of::Kind => panic!("the profile defines no kind: {}", entry.name),
         }
-        for kind in entry.from.iter().chain(&entry.to).flatten() {
+        for kind in entry
+            .from
+            .iter()
+            .chain(&entry.to)
+            .chain(&entry.kinds)
+            .flatten()
+        {
             assert!(RESERVED_KINDS.contains(&kind.as_str()), "{kind}");
         }
         // Its `Vocabulary` node is one KG1 admits.
@@ -201,6 +225,177 @@ fn importance_is_an_integer_from_0_to_100() {
     for value in v["importance"]["refused"].as_array().expect("refused") {
         assert!(!admits_importance(value), "{value}");
     }
+}
+
+/// E01-REQ-01: version 3's eight `keeper:` names, each with what it
+/// defines, where it sits and the kinds that carry or join it.
+#[test]
+fn the_profile_defines_the_eight_keeper_names() {
+    type Kinds = Option<&'static [&'static str]>;
+    /// Name, what it defines, its place, then its kinds, `from` and `to`.
+    type Row = (&'static str, Of, Option<On>, Kinds, Kinds, Kinds);
+    const EITHER: &[&str] = &["Resource", "Collection"];
+    const COLLECTION: &[&str] = &["Collection"];
+    const RESOURCE: &[&str] = &["Resource"];
+    let node = Some(On::Node);
+    let expected: [Row; 8] = [
+        (
+            okf::MODULE,
+            Of::Property,
+            node,
+            Some(COLLECTION),
+            None,
+            None,
+        ),
+        (okf::PRIORITY, Of::Property, node, None, None, None),
+        (
+            okf::TARGET,
+            Of::Relation,
+            None,
+            None,
+            Some(EITHER),
+            Some(COLLECTION),
+        ),
+        (
+            okf::CONFIGURES,
+            Of::Relation,
+            None,
+            None,
+            Some(EITHER),
+            Some(COLLECTION),
+        ),
+        (okf::STATUS, Of::Property, node, None, None, None),
+        (okf::TAG, Of::Property, node, Some(COLLECTION), None, None),
+        (
+            okf::VERSIONS,
+            Of::Property,
+            node,
+            Some(RESOURCE),
+            None,
+            None,
+        ),
+        (
+            okf::VARIANT_OF,
+            Of::Relation,
+            None,
+            None,
+            Some(RESOURCE),
+            Some(RESOURCE),
+        ),
+    ];
+    let p = profile();
+    assert_eq!(p.version, 3);
+    let keeper: Vec<_> = p
+        .names
+        .iter()
+        .filter(|n| n.name.starts_with("keeper:"))
+        .collect();
+    assert_eq!(keeper.len(), expected.len());
+    let same = |got: &Option<Vec<String>>, want: Kinds| match (got, want) {
+        (None, None) => true,
+        (Some(got), Some(want)) => got == want,
+        _ => false,
+    };
+    for (entry, (name, of, on, kinds, from, to)) in keeper.into_iter().zip(expected) {
+        assert_eq!((entry.name.as_str(), entry.of, entry.on), (name, of, on));
+        assert!(same(&entry.kinds, kinds), "{name}: {:?}", entry.kinds);
+        assert!(same(&entry.from, from), "{name}: {:?}", entry.from);
+        assert!(same(&entry.to, to), "{name}: {:?}", entry.to);
+        // `kinds` is the file's alone: the server compares definitions.
+        assert!(entry.definition()["schema"].get("kinds").is_none());
+    }
+}
+
+fn list<'a>(value: &'a Value, what: &str) -> &'a Vec<Value> {
+    let list = value.as_array().unwrap_or_else(|| panic!("{what}: a list"));
+    assert!(!list.is_empty(), "{what} is empty");
+    list
+}
+
+/// E01-REQ-01, E01-REQ-02: the values of the four `keeper:` properties that
+/// have a rule.
+#[test]
+fn keeper_values_are_accepted_and_refused_as_the_vectors_say() {
+    let v = vectors();
+    type Rule = (&'static str, fn(&Value) -> bool);
+    let rules: [Rule; 4] = [
+        ("priority", admits_priority),
+        ("module", admits_module),
+        ("status", admits_status),
+        ("tag", admits_tag),
+    ];
+    for (rule, admits) in rules {
+        for value in list(&v[rule]["accepted"], rule) {
+            assert!(admits(value), "{rule}: {value} refused");
+        }
+        for value in list(&v[rule]["refused"], rule) {
+            assert!(!admits(value), "{rule}: {value} accepted");
+        }
+    }
+}
+
+/// E01-REQ-01, E01-REQ-02, INV-1: nodes and edges against the profile; a
+/// refusal is the bare code.
+#[test]
+fn nodes_and_edges_are_admitted_and_refused_as_the_vectors_say() {
+    let p = profile();
+    let v = vectors();
+    let judge = |entry: &Value, got: Result<(), Refusal>| {
+        let refusal = got.err().map(|refusal| refusal.to_string());
+        assert_eq!(refusal.as_deref(), key(&entry["refusal"]), "{entry}");
+        refusal.is_some()
+    };
+    let (mut admitted, mut refused) = (0, 0);
+    for entry in list(&v["nodes"], "nodes") {
+        let got = p.check_node(text(&entry["kind"]), &entry["properties"]);
+        *(if judge(entry, got) {
+            &mut refused
+        } else {
+            &mut admitted
+        }) += 1;
+    }
+    assert!(admitted > 0 && refused > 0, "nodes of one verdict only");
+    (admitted, refused) = (0, 0);
+    for entry in list(&v["edges"], "edges") {
+        let got = p.check_edge(
+            text(&entry["relation"]),
+            text(&entry["from"]),
+            text(&entry["to"]),
+        );
+        *(if judge(entry, got) {
+            &mut refused
+        } else {
+            &mut admitted
+        }) += 1;
+    }
+    assert!(admitted > 0 && refused > 0, "edges of one verdict only");
+}
+
+/// A version 2 domain upgrades by comparing definitions: every version 2
+/// name stands first, in its order, and its definition differs in the
+/// schema's version alone.
+#[test]
+fn every_version_2_definition_stays_as_it_was() {
+    let p = profile();
+    let v = vectors();
+    let before = &v["version2"];
+    let names = texts(&before["names"]);
+    assert!(!names.is_empty());
+    let kept = &p.names[..names.len()];
+    assert!(kept.iter().map(|n| n.name.as_str()).eq(names));
+    let definitions: Vec<Value> = kept
+        .iter()
+        .map(|name| {
+            let mut definition = name.definition();
+            assert_eq!(definition["schema"]["version"], okf::VERSION);
+            definition["schema"]["version"] = 2.into();
+            definition
+        })
+        .collect();
+    assert_eq!(
+        digest(&Value::Array(definitions)).expect("digest"),
+        text(&before["definitions"])
+    );
 }
 
 /// RJ/AD-5's assumption, E01-REQ-04: `okf:extra` admits a nested

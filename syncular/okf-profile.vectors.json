@@ -1,6 +1,6 @@
 {
   "profile": "okf",
-  "version": 2,
+  "version": 3,
   "names": {
     "accepted": [
       "okf:x",
@@ -445,5 +445,604 @@
         }
       }
     ]
+  },
+  "priority": {
+    "accepted": [0, 7, 50, 99, 50.0],
+    "refused": [100, -1, 1.5, "50", null, true, [1]]
+  },
+  "module": {
+    "accepted": [
+      "inbox",
+      "recordings",
+      "teleport",
+      "a1",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "refused": [
+      "Inbox",
+      "10-notes",
+      "two words",
+      "a.b",
+      "a_b",
+      "a-b",
+      "źródło",
+      "",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      5,
+      null,
+      ["inbox"]
+    ]
+  },
+  "status": {
+    "accepted": ["open", "doing", "done", "dropped"],
+    "refused": ["Open", "closed", "", true, null, ["open"]]
+  },
+  "tag": {
+    "accepted": ["product", "product/benchmarks", "two-words"],
+    "refused": [
+      "a/b/c",
+      "Product",
+      "#a",
+      "a//b",
+      "/a",
+      "a/",
+      " a",
+      "two words",
+      "",
+      "/",
+      5,
+      null,
+      ["product"]
+    ]
+  },
+  "nodes": [
+    {
+      "why": "a priority on a Concept",
+      "kind": "Concept",
+      "properties": { "keeper:priority": 7 }
+    },
+    {
+      "why": "a priority on a Collection",
+      "kind": "Collection",
+      "properties": { "keeper:priority": 7 }
+    },
+    {
+      "why": "a priority on a Resource",
+      "kind": "Resource",
+      "properties": { "keeper:priority": 7 }
+    },
+    {
+      "why": "a priority on a Tag",
+      "kind": "Tag",
+      "properties": { "keeper:priority": 7 }
+    },
+    {
+      "why": "a priority on a Guidance",
+      "kind": "Guidance",
+      "properties": { "keeper:priority": 7 }
+    },
+    {
+      "why": "a priority on a Vocabulary",
+      "kind": "Vocabulary",
+      "properties": { "keeper:priority": 7 }
+    },
+    {
+      "why": "a priority on a custom kind",
+      "kind": "acme:thing",
+      "properties": { "keeper:priority": 7 }
+    },
+    {
+      "why": "a module on a custom kind",
+      "kind": "acme:thing",
+      "properties": { "keeper:module": "inbox" },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "properties that are no object",
+      "kind": "Collection",
+      "properties": [],
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "the lowest priority",
+      "kind": "Collection",
+      "properties": { "keeper:priority": 0 }
+    },
+    {
+      "why": "the highest priority",
+      "kind": "Collection",
+      "properties": { "keeper:priority": 99 }
+    },
+    {
+      "why": "a priority past 99",
+      "kind": "Resource",
+      "properties": { "keeper:priority": 100 },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a priority below 0",
+      "kind": "Resource",
+      "properties": { "keeper:priority": -1 },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a priority not an integer",
+      "kind": "Resource",
+      "properties": { "keeper:priority": 1.5 },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a priority text",
+      "kind": "Resource",
+      "properties": { "keeper:priority": "50" },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a priority null",
+      "kind": "Resource",
+      "properties": { "keeper:priority": null },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a priority a boolean",
+      "kind": "Resource",
+      "properties": { "keeper:priority": true },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a priority a list",
+      "kind": "Resource",
+      "properties": { "keeper:priority": [1] },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a module",
+      "kind": "Collection",
+      "properties": { "keeper:module": "inbox" }
+    },
+    {
+      "why": "a module no build knows",
+      "kind": "Collection",
+      "properties": { "keeper:module": "teleport" }
+    },
+    {
+      "why": "a module in upper case",
+      "kind": "Collection",
+      "properties": { "keeper:module": "Inbox" },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a module that is a folder's name",
+      "kind": "Collection",
+      "properties": { "keeper:module": "10-notes" },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a module that is a number",
+      "kind": "Collection",
+      "properties": { "keeper:module": 5 },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a module on a Resource",
+      "kind": "Resource",
+      "properties": { "keeper:module": "inbox" },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a status on a Resource",
+      "kind": "Resource",
+      "properties": { "keeper:status": "open" }
+    },
+    {
+      "why": "a status on a Concept",
+      "kind": "Concept",
+      "properties": { "keeper:status": "open" }
+    },
+    {
+      "why": "a status on a Collection",
+      "kind": "Collection",
+      "properties": { "keeper:status": "open" }
+    },
+    {
+      "why": "a status no task has",
+      "kind": "Resource",
+      "properties": { "keeper:status": "closed" },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a status that is a boolean",
+      "kind": "Resource",
+      "properties": { "keeper:status": true },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a tag of one level",
+      "kind": "Collection",
+      "properties": { "keeper:tag": "product" }
+    },
+    {
+      "why": "a tag of two levels",
+      "kind": "Collection",
+      "properties": { "keeper:tag": "product/benchmarks" }
+    },
+    {
+      "why": "a tag of three levels",
+      "kind": "Collection",
+      "properties": { "keeper:tag": "a/b/c" },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a tag not in its canonical text",
+      "kind": "Collection",
+      "properties": { "keeper:tag": "Product" },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a tag on a Resource",
+      "kind": "Resource",
+      "properties": { "keeper:tag": "product" },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "versions on a Resource, their shape not judged here",
+      "kind": "Resource",
+      "properties": { "keeper:versions": { "sent": "3" } }
+    },
+    {
+      "why": "versions of another shape",
+      "kind": "Resource",
+      "properties": { "keeper:versions": [1, "a"] }
+    },
+    {
+      "why": "versions on a Collection",
+      "kind": "Collection",
+      "properties": { "keeper:versions": { "sent": "3" } },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a module with all it may carry",
+      "kind": "Collection",
+      "properties": {
+        "keeper:module": "wiki",
+        "keeper:priority": 30,
+        "keeper:status": "doing",
+        "keeper:tag": "product",
+        "okf:importance": 80
+      }
+    },
+    {
+      "why": "one wrong value beside right ones",
+      "kind": "Collection",
+      "properties": { "keeper:module": "wiki", "keeper:priority": 100, "keeper:status": "doing" },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "no properties",
+      "kind": "Concept",
+      "properties": {}
+    },
+    {
+      "why": "okf: names, the highest importance among them",
+      "kind": "Resource",
+      "properties": { "okf:importance": 100, "okf:status": "Draft" }
+    },
+    {
+      "why": "an okf: value the check does not judge",
+      "kind": "Resource",
+      "properties": { "okf:importance": 101 }
+    },
+    {
+      "why": "a custom name",
+      "kind": "Concept",
+      "properties": { "acme:priority": 100 }
+    },
+    {
+      "why": "a keeper: name this version does not define",
+      "kind": "Concept",
+      "properties": { "keeper:unheard_of": "x" }
+    }
+  ],
+  "edges": [
+    {
+      "why": "a Resource to a Collection",
+      "relation": "keeper:target",
+      "from": "Resource",
+      "to": "Collection"
+    },
+    {
+      "why": "a Collection to a Collection",
+      "relation": "keeper:target",
+      "from": "Collection",
+      "to": "Collection"
+    },
+    {
+      "why": "from a Concept",
+      "relation": "keeper:target",
+      "from": "Concept",
+      "to": "Collection",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "from a Tag",
+      "relation": "keeper:target",
+      "from": "Tag",
+      "to": "Collection",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "from a Guidance",
+      "relation": "keeper:target",
+      "from": "Guidance",
+      "to": "Collection",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "from a Vocabulary",
+      "relation": "keeper:target",
+      "from": "Vocabulary",
+      "to": "Collection",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "to a Concept",
+      "relation": "keeper:target",
+      "from": "Resource",
+      "to": "Concept",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "to a Resource",
+      "relation": "keeper:target",
+      "from": "Resource",
+      "to": "Resource",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "to a Tag",
+      "relation": "keeper:target",
+      "from": "Resource",
+      "to": "Tag",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "to a Guidance",
+      "relation": "keeper:target",
+      "from": "Resource",
+      "to": "Guidance",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "to a Vocabulary",
+      "relation": "keeper:target",
+      "from": "Resource",
+      "to": "Vocabulary",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a Resource to a Collection",
+      "relation": "keeper:configures",
+      "from": "Resource",
+      "to": "Collection"
+    },
+    {
+      "why": "a Collection to a Collection",
+      "relation": "keeper:configures",
+      "from": "Collection",
+      "to": "Collection"
+    },
+    {
+      "why": "from a Concept",
+      "relation": "keeper:configures",
+      "from": "Concept",
+      "to": "Collection",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "from a Tag",
+      "relation": "keeper:configures",
+      "from": "Tag",
+      "to": "Collection",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "from a Guidance",
+      "relation": "keeper:configures",
+      "from": "Guidance",
+      "to": "Collection",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "from a Vocabulary",
+      "relation": "keeper:configures",
+      "from": "Vocabulary",
+      "to": "Collection",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "to a Concept",
+      "relation": "keeper:configures",
+      "from": "Resource",
+      "to": "Concept",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "to a Resource",
+      "relation": "keeper:configures",
+      "from": "Resource",
+      "to": "Resource",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "to a Tag",
+      "relation": "keeper:configures",
+      "from": "Resource",
+      "to": "Tag",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "to a Guidance",
+      "relation": "keeper:configures",
+      "from": "Resource",
+      "to": "Guidance",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "to a Vocabulary",
+      "relation": "keeper:configures",
+      "from": "Resource",
+      "to": "Vocabulary",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a Resource to a Resource",
+      "relation": "keeper:variant_of",
+      "from": "Resource",
+      "to": "Resource"
+    },
+    {
+      "why": "from a Concept",
+      "relation": "keeper:variant_of",
+      "from": "Concept",
+      "to": "Resource",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "from a Collection",
+      "relation": "keeper:variant_of",
+      "from": "Collection",
+      "to": "Resource",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "from a Tag",
+      "relation": "keeper:variant_of",
+      "from": "Tag",
+      "to": "Resource",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "from a Guidance",
+      "relation": "keeper:variant_of",
+      "from": "Guidance",
+      "to": "Resource",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "from a Vocabulary",
+      "relation": "keeper:variant_of",
+      "from": "Vocabulary",
+      "to": "Resource",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "to a Concept",
+      "relation": "keeper:variant_of",
+      "from": "Resource",
+      "to": "Concept",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "to a Collection",
+      "relation": "keeper:variant_of",
+      "from": "Resource",
+      "to": "Collection",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "to a Tag",
+      "relation": "keeper:variant_of",
+      "from": "Resource",
+      "to": "Tag",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "to a Guidance",
+      "relation": "keeper:variant_of",
+      "from": "Resource",
+      "to": "Guidance",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "to a Vocabulary",
+      "relation": "keeper:variant_of",
+      "from": "Resource",
+      "to": "Vocabulary",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "from a custom kind",
+      "relation": "keeper:target",
+      "from": "acme:thing",
+      "to": "Collection",
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "an okf: relation",
+      "relation": "okf:about",
+      "from": "Resource",
+      "to": "Concept"
+    },
+    {
+      "why": "an okf: relation between kinds its definition does not name",
+      "relation": "okf:about",
+      "from": "Tag",
+      "to": "Tag"
+    },
+    {
+      "why": "a reserved relation",
+      "relation": "contains",
+      "from": "Collection",
+      "to": "Resource"
+    },
+    {
+      "why": "a custom relation",
+      "relation": "acme:target",
+      "from": "Concept",
+      "to": "Concept"
+    },
+    {
+      "why": "a keeper: relation this version does not define",
+      "relation": "keeper:unheard_of",
+      "from": "Concept",
+      "to": "Tag"
+    }
+  ],
+  "version2": {
+    "names": [
+      "okf:about",
+      "okf:related_to",
+      "okf:links_to",
+      "okf:type",
+      "okf:importance",
+      "okf:directory",
+      "okf:integrity",
+      "okf:status",
+      "okf:generated_at",
+      "okf:generated_by",
+      "okf:verified",
+      "okf:extra",
+      "okf:bundle",
+      "okf:entry",
+      "okf:index",
+      "okf:log",
+      "okf:listed",
+      "okf:drive_okf_version",
+      "okf:no_index",
+      "okf:profile_version",
+      "okf:profile_nodes",
+      "okf:summary",
+      "okf:generated_title",
+      "okf:plan",
+      "okf:model",
+      "okf:prompt",
+      "okf:generator",
+      "okf:source_content_id",
+      "okf:predicate",
+      "okf:source_id",
+      "okf:source_title",
+      "okf:source_author"
+    ],
+    "definitions": "3687789fba426be35663ab9e103998cb137f957ae60030c2a7b3758269a4027d"
   }
 }

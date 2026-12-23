@@ -1207,6 +1207,31 @@ async fn the_bands_order_and_filter_at_their_edges() {
     assert_eq!(normal.banks[0].below_priority, 1);
 }
 
+/// A domain whose root holds profile version 2 reads as one on version 3
+/// does: the root is found by the property's presence, never its number.
+#[tokio::test(flavor = "current_thread")]
+async fn a_root_of_profile_version_2_or_3_gives_the_same_frame() {
+    let mut frames = Vec::new();
+    for version in [2, 3] {
+        let w = world_with(|s| {
+            s.node(
+                ROOT,
+                "Collection",
+                "tgdrive",
+                json!({"okf:profile_version": version}),
+            );
+            // Nothing contains it and it sorts first: the root only where
+            // the profile's mark is not read.
+            s.node(690, "Collection", "Aardvark", json!({}));
+        });
+        let root = w.frame(json!({})).await;
+        assert_eq!(root.focus, id(ROOT));
+        assert!(!root.banks[0].stones.is_empty());
+        frames.push([root, w.frame(json!({"focus": id(NOTES)})).await]);
+    }
+    assert_eq!(frames[0], frames[1]);
+}
+
 /// E01-REQ-02: within a band and a sort key, title before id.
 #[tokio::test(flavor = "current_thread")]
 async fn equal_keys_order_by_title_then_id() {

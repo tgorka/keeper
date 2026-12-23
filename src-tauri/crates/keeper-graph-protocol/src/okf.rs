@@ -10,7 +10,12 @@
 //! - the number rule — a member's leading number as its key, and the only
 //!   prefix that leaves a folder's title ([`number_key`], [`seed_keys`],
 //!   [`later_key`], [`title`]);
-//! - `okf:importance`'s range ([`admits_importance`]).
+//! - `okf:importance`'s range ([`admits_importance`]);
+//! - the `keeper:` names (version 3): their values ([`admits_priority`],
+//!   [`admits_module`], [`admits_status`], [`admits_tag`]) and, over one node
+//!   or one edge, their kinds too ([`Profile::check_node`],
+//!   [`Profile::check_edge`]) — called by whoever judges a change, never by
+//!   the change rules themselves.
 //!
 //! `syncular/okf-profile.vectors.json` pins every rule here; keeper-hq's
 //! server tests read the same two files. The profile writes nothing: a domain
@@ -23,11 +28,12 @@ use crate::value::RESERVED_MEMBERS;
 use crate::vocabulary::{
     is_custom_name, is_structural_field, DEFINITION_MEMBER, RESERVED_KINDS, RESERVED_RELATIONS,
 };
+use crate::{tag, Refusal};
 
 /// The profile file, as keeper's contract pins it.
 pub const PROFILE_JSON: &str = include_str!("../../../../syncular/okf-profile.json");
 /// The profile's version, recorded on a domain's root as `okf:profile_version`.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 /// The profile's own namespace.
 pub const NAMESPACE: &str = "okf";
 /// The most bytes a profile name holds, inside KG1's 256.
@@ -51,6 +57,35 @@ pub const IMPORTANCE_MIN: i64 = 0;
 /// See [`IMPORTANCE_MIN`].
 pub const IMPORTANCE_MAX: i64 = 100;
 
+/// The namespace of keeper's own names, reserved beside [`NAMESPACE`].
+pub const KEEPER_NAMESPACE: &str = "keeper";
+/// On a `Collection`, the module that draws it.
+pub const MODULE: &str = "keeper:module";
+/// On any node, its place among others, lower first.
+pub const PRIORITY: &str = "keeper:priority";
+/// The relation from an inbox item to where it is meant to go.
+pub const TARGET: &str = "keeper:target";
+/// The relation from a settings node to the module's node it belongs to.
+pub const CONFIGURES: &str = "keeper:configures";
+/// On a task, how far it is.
+pub const STATUS: &str = "keeper:status";
+/// On a `Collection`, the defined tag whose members it shows.
+pub const TAG: &str = "keeper:tag";
+/// On a `Resource`, the names given to revisions of its file.
+pub const VERSIONS: &str = "keeper:versions";
+/// The relation from a parallel version to the main file.
+pub const VARIANT_OF: &str = "keeper:variant_of";
+/// [`PRIORITY`]'s range, both ends included.
+pub const PRIORITY_MIN: i64 = 0;
+/// See [`PRIORITY_MIN`].
+pub const PRIORITY_MAX: i64 = 99;
+/// The most bytes of a [`MODULE`] id.
+pub const MAX_MODULE_BYTES: usize = 64;
+/// The values of [`STATUS`].
+pub const STATUSES: [&str; 4] = ["open", "doing", "done", "dropped"];
+/// The most levels (`topic/subtopic`) of a [`TAG`].
+pub const MAX_TAG_LEVELS: usize = 2;
+
 const BASE: u32 = 37;
 
 /// The profile file, read.
@@ -65,6 +100,10 @@ pub struct Profile {
     pub kg1: Kg1,
     pub order_key: OrderKey,
     pub importance: Importance,
+    pub priority: Priority,
+    pub module: Module,
+    pub status: Status,
+    pub tag: Tag,
     pub names: Vec<ProfileName>,
     pub model_text: ModelText,
 }
@@ -117,6 +156,40 @@ pub struct Importance {
     pub max: i64,
 }
 
+/// `keeper:priority`'s range.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Priority {
+    pub property: String,
+    pub min: i64,
+    pub max: i64,
+}
+
+/// `keeper:module`'s grammar: an open set of one-word ids.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Module {
+    pub property: String,
+    pub pattern: String,
+    pub max_bytes: usize,
+}
+
+/// `keeper:status`'s closed set.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Status {
+    pub property: String,
+    pub values: Vec<String>,
+}
+
+/// `keeper:tag`'s bound; its text is [`tag::normalise`]'s.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Tag {
+    pub property: String,
+    pub max_levels: usize,
+}
+
 /// What a name defines, as `$definition.of` states it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -155,6 +228,10 @@ pub struct ProfileName {
     pub of: Of,
     #[serde(default)]
     pub on: Option<On>,
+    /// The kinds that may carry a property; absent, any kind may. Not part
+    /// of [`ProfileName::definition`]: the meaning says it in words.
+    #[serde(default)]
+    pub kinds: Option<Vec<String>>,
     #[serde(default)]
     pub from: Option<Vec<String>>,
     #[serde(default)]
@@ -189,6 +266,65 @@ impl Profile {
     pub fn name(&self, name: &str) -> Option<&ProfileName> {
         self.names.iter().find(|entry| entry.name == name)
     }
+
+    /// The `keeper:` name `name`, if the profile defines it as `of`.
+    fn keeper_name(&self, name: &str, of: Of) -> Option<&ProfileName> {
+        name.split_once(':')
+            .filter(|(namespace, _)| *namespace == KEEPER_NAMESPACE)?;
+        self.name(name).filter(|entry| entry.of == of)
+    }
+
+    /// Check the `keeper:` properties of one node of `kind`: each on a kind
+    /// that carries it, with a value its rule admits. Every other name
+    /// passes, a `keeper:` one the profile does not define included: whether
+    /// a name is declared is not judged here.
+    pub fn check_node(&self, kind: &str, properties: &Value) -> Result<(), Refusal> {
+        let members = properties.as_object().ok_or(Refusal::InvalidChange)?;
+        for (key, value) in members {
+            let Some(entry) = self.keeper_name(key, Of::Property) else {
+                continue;
+            };
+            let kind_ok = entry.kinds.as_deref().is_none_or(|kinds| has(kinds, kind));
+            let value_ok = match key.as_str() {
+                PRIORITY => admits_priority(value),
+                MODULE => admits_module(value),
+                STATUS => admits_status(value),
+                TAG => admits_tag(value),
+                // `keeper:versions`: its shape is not fixed yet.
+                _ => true,
+            };
+            if !(kind_ok && value_ok) {
+                return Err(Refusal::InvalidChange);
+            }
+        }
+        Ok(())
+    }
+
+    /// Check one edge of a `keeper:` relation against the kinds of its two
+    /// endpoints. Every other relation passes, as in [`Self::check_node`]:
+    /// an `okf:` relation's `from` and `to` were never enforced.
+    pub fn check_edge(
+        &self,
+        relation: &str,
+        from_kind: &str,
+        to_kind: &str,
+    ) -> Result<(), Refusal> {
+        let Some(entry) = self.keeper_name(relation, Of::Relation) else {
+            return Ok(());
+        };
+        let admits = |kinds: &Option<Vec<String>>, kind| {
+            kinds.as_deref().is_none_or(|kinds| has(kinds, kind))
+        };
+        if admits(&entry.from, from_kind) && admits(&entry.to, to_kind) {
+            Ok(())
+        } else {
+            Err(Refusal::InvalidChange)
+        }
+    }
+}
+
+fn has(kinds: &[String], kind: &str) -> bool {
+    kinds.iter().any(|k| k == kind)
 }
 
 impl ProfileName {
@@ -270,6 +406,39 @@ pub fn admits_importance(value: &Value) -> bool {
     value
         .as_i64()
         .is_some_and(|v| (IMPORTANCE_MIN..=IMPORTANCE_MAX).contains(&v))
+}
+
+/// `keeper:priority`: an integer from [`PRIORITY_MIN`] to [`PRIORITY_MAX`],
+/// `50.0` being `50` ([`crate::value`]).
+#[must_use]
+pub fn admits_priority(value: &Value) -> bool {
+    value.as_f64().is_some_and(|v| {
+        v.fract() == 0.0 && (PRIORITY_MIN as f64..=PRIORITY_MAX as f64).contains(&v)
+    })
+}
+
+/// `keeper:module`: one word `[a-z][a-z0-9]*` of at most
+/// [`MAX_MODULE_BYTES`]. The set is open: an id no build knows is admitted.
+#[must_use]
+pub fn admits_module(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|id| id.len() <= MAX_MODULE_BYTES && is_part(id) && !id.contains('_'))
+}
+
+/// `keeper:status`: one of [`STATUSES`].
+#[must_use]
+pub fn admits_status(value: &Value) -> bool {
+    value.as_str().is_some_and(|v| STATUSES.contains(&v))
+}
+
+/// `keeper:tag`: a tag already in its canonical text ([`tag::normalise`]),
+/// of at most [`MAX_TAG_LEVELS`] levels.
+#[must_use]
+pub fn admits_tag(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| {
+        tag::normalise(text).as_deref() == Some(text) && text.split('/').count() <= MAX_TAG_LEVELS
+    })
 }
 
 // ---------------------------------------------------------------------------
