@@ -15,11 +15,7 @@ import type {
 } from "@/components/graph-journey/places/contract";
 import type { SearchQuestion } from "@/components/graph-journey/search-question";
 import { logFailure } from "@/lib/failure";
-import {
-  journeyPlacesChange,
-  journeyPlacesGet,
-  listenJourneyPlacesChanged,
-} from "@/lib/ipc/client";
+import { journeyPlacesChange, journeyPlacesGet, journeyPlacesWatch } from "@/lib/ipc/client";
 import type { JourneyPlacesVm } from "@/lib/ipc/gen/JourneyPlacesVm";
 import { PIN_SLOTS } from "./pin-slots";
 
@@ -197,7 +193,7 @@ export function keepPlaces(): Pick<PlacesPort, "doc" | "change"> {
         if (!watching) {
           watching = true;
           // First the ear, then the read: nothing said between them is missed.
-          listenJourneyPlacesChanged(read).catch(logFailure("journey.places.watch")).then(read);
+          journeyPlacesWatch(read).catch(logFailure("journey.places.watch")).then(read);
         } else if (missed) {
           read();
         }

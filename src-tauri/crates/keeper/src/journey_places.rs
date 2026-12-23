@@ -1,6 +1,6 @@
 //! The river map's flags, kept searches and seen notices, kept on this device
 //! (epic-journey-places, JP/AD-2): the two commands every window that draws the
-//! map asks, and the event that tells the other windows.
+//! map asks, and the channel on which each of them hears of a change.
 //!
 //! What a document may hold and what a change does is
 //! `keeper_settings::journey_places`'; this reads the row, writes it and speaks.
@@ -17,16 +17,17 @@ use std::sync::{Mutex, PoisonError};
 use keeper_core::error::CoreError;
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_settings::journey_places::{JourneyPlacesChangeVm, JourneyPlacesVm, Refused};
-use tauri::Emitter as _;
+use tauri::ipc::Channel;
 
 use crate::ipc::AppState;
+use crate::journey_window::Listening;
 
 /// The settings row; `keeper_settings_api::keys` says who may set it (nobody).
 const JOURNEY_PLACES_KEY: &str = "ui.journey_places";
 
-/// Said to every window when what is kept changed. Payload-free: a window reads
-/// it again. Mirrors `JOURNEY_PLACES_CHANGED_EVENT` in `client.ts`.
-pub const JOURNEY_PLACES_CHANGED_EVENT: &str = "keeper://journey-places-changed";
+/// The windows that hear of a change, each on the channel its page gave. No event of
+/// Tauri's: whoever may listen to those hears what is sent to any window.
+static WATCHING: Listening = Listening::new();
 
 /// Held from the read of the row to its write.
 static KEPT: Mutex<()> = Mutex::new(());
@@ -94,7 +95,6 @@ pub async fn journey_places_get(
 /// Rejects with the sentence of a refusal, and then nothing was kept.
 #[tauri::command]
 pub async fn journey_places_change(
-    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     change: JourneyPlacesChangeVm,
 ) -> Result<JourneyPlacesVm, IpcError> {
@@ -110,11 +110,22 @@ pub async fn journey_places_change(
             failed(error, !refused)
         })?;
     if moved {
-        if let Err(error) = app.emit(JOURNEY_PLACES_CHANGED_EVENT, ()) {
-            tracing::warn!(%error, "river map: the other windows were not told of a change");
-        }
+        WATCHING.say_to_all();
     }
     Ok(kept)
+}
+
+/// The page of the window that asks hears on `channel`, from here on, that what is
+/// kept changed: it reads it again. One that loads again takes its last page's place.
+#[tauri::command]
+pub fn journey_places_watch(webview: tauri::Webview, channel: Channel<()>) {
+    let hears = Box::new(move || channel.send(()).is_ok());
+    WATCHING.listens(webview.label(), hears);
+}
+
+/// Window `label` is gone.
+pub(crate) fn forget(label: &str) {
+    WATCHING.ends(label);
 }
 
 #[cfg(test)]
