@@ -37,7 +37,7 @@ export function ThreadLine({ thread, onOpen }: { thread: ThreadVm; onOpen: () =>
       )}
     >
       <MessagesSquare aria-hidden="true" className="size-3.5 shrink-0" />
-      <span className="figures truncate">
+      <span className="truncate">
         {thread.kind === "begins" ? threadWords(thread) : IN_A_THREAD}
       </span>
     </button>
