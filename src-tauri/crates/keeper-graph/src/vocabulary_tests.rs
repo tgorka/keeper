@@ -452,6 +452,31 @@ fn a_graph_without_tags_files_or_dates_lists_none() {
     );
 }
 
+/// A `keeper:` name (profile version 3) takes a short name, from the
+/// profile or from a custom one, only where a row holds it.
+#[test]
+fn a_keeper_name_leaves_the_short_one_until_it_is_used() {
+    let mut ops = harbour();
+    ops.push(node(31, "Resource", "Hull", json!({"my:module": "a"})));
+    ops.push(edge(201, "my:target", 31, TIDES, json!({})));
+    let answer = World::of(ops.clone()).names();
+    let keys = printed_keys(&answer);
+    assert!(keys.contains(&"status"), "{keys:?}");
+    assert!(keys.contains(&"module"), "{keys:?}");
+    assert!(answer.relations.iter().any(|r| r.name == "target"));
+    ops.push(node(
+        30,
+        "Resource",
+        "Mend",
+        json!({"keeper:status": "open"}),
+    ));
+    let answer = World::of(ops).names();
+    let keys = printed_keys(&answer);
+    assert!(keys.contains(&"`okf:status`"), "{keys:?}");
+    assert!(keys.contains(&"`keeper:status`"), "{keys:?}");
+    assert!(!keys.contains(&"status"), "{keys:?}");
+}
+
 /// A name another one ends as is whole and in backticks, both of them, in
 /// any case. `okf:type` stays short: `type` is a field of relations alone.
 #[test]
