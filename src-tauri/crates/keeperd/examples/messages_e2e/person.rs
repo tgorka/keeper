@@ -673,27 +673,6 @@ impl View {
         })
     }
 
-    /// Wait until a sync has brought `body` back, so that it has its place in what this
-    /// device keeps of the room.
-    ///
-    /// Whoever closes keeper before that may miss the message here for good: the SDK keeps
-    /// how far the sync came, and hands the events to its cache on another task, which the
-    /// end cuts off (matrix-sdk 0.19.1 and 0.20.1). The server has it, and other devices.
-    /// That is a fault to mend at keeper's end, and no part of what this run is about.
-    #[track_caller]
-    pub fn settles(&self, body: &str) {
-        self.until(&format!("{body:?} has its place"), |items| {
-            items.iter().find_map(|item| match item {
-                TimelineItemVm::Message {
-                    body: said,
-                    send_state: None,
-                    ..
-                } if said == body => Some(()),
-                _ => None,
-            })
-        });
-    }
-
     /// Wait until no message here says `body`.
     #[track_caller]
     pub fn no_more(&self, body: &str) -> Duration {
