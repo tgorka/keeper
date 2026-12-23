@@ -29,6 +29,10 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   nothing in a folder has a priority, a drive's things stand in that drive's own order, until you choose a sort.
 - **One module is one stone.** Folders that say they are the same module (`keeper:module`) stand as one, whatever each
   drive calls them; so do folders of one name. The stone has the first drive's title and the lowest number.
+- **The map says more as you come closer.** A stone says in a sentence what it is. An opened stone says what is in it, a
+  few lines under its name; the arrow at their end shows all of it, of each drive the stone is in. A file shows itself in
+  the viewer. A small spark before a text says that a model wrote it, and `Out of date` that what it was made from has
+  changed since; point at the spark for more. What nobody described says nothing.
 - **A topic lists what carries its tag.** A folder with `keeper:tag` stands for that tag: beside what it contains, its
   stone lists every folder and file of its drive tagged so, or with a tag below it, once each. `product` lists what is
   tagged `product/benchmarks`, never what is tagged `products`, nor the folder the topic lies in. Nothing moves: a page

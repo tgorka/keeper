@@ -869,6 +869,27 @@ async fn unknown_is_unknown_for_find_and_watch() {
 
 // ── E01-REQ-14 ─────────────────────────────────────────────────────────
 
+/// D-72: while an edit of a description waits the inspector shows the accepted
+/// text, and that text's mark with it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_description_keeps_its_mark_while_an_edit_of_it_waits() {
+    let w = world();
+    let viewed = || async {
+        let input = json!({"target": target(), "node": id(PILOT)});
+        let node = w.d.call("graph.view_node", input).await.expect("a node");
+        (node["description"].clone(), node["sentence"].clone())
+    };
+    let (description, sentence) = viewed().await;
+    assert_eq!(description, "Near the HARBOR mouth");
+    let mark = json!({"text": "Near the HARBOR mouth", "stale": false,
+                      "generated": false, "conversation": false});
+    assert_eq!(sentence, mark);
+    let edit = json!({"kind": "set_description", "node_id": id(PILOT),
+                      "description": "My own words."});
+    assert!(w.edit(edit).await.kept);
+    assert_eq!(viewed().await, (description, mark));
+}
+
 /// E01-REQ-14: a person's edit is planned and kept in the queue (the
 /// replica unchanged, `graph.pending` listing it); a plan refused answers
 /// `ok: false` with its sentence.

@@ -15887,6 +15887,28 @@
       "kind": "query",
       "output": {
         "$defs": {
+          "GraphNodeTextVm": {
+            "properties": {
+              "conversation": {
+                "type": "boolean"
+              },
+              "generated": {
+                "type": "boolean"
+              },
+              "stale": {
+                "type": "boolean"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "text",
+              "generated",
+              "conversation"
+            ],
+            "type": "object"
+          },
           "GraphRiverBankVm": {
             "properties": {
               "below_priority": {
@@ -16092,6 +16114,9 @@
               "node": {
                 "$ref": "#/$defs/GraphRiverNodeVm"
               },
+              "overview": {
+                "$ref": "#/$defs/GraphNodeTextVm"
+              },
               "role": {
                 "$ref": "#/$defs/GraphRiverRole"
               },
@@ -16100,6 +16125,9 @@
                   "$ref": "#/$defs/GraphRiverRowVm"
                 },
                 "type": "array"
+              },
+              "sentence": {
+                "$ref": "#/$defs/GraphNodeTextVm"
               },
               "tagged": {
                 "default": false,
@@ -17105,6 +17133,28 @@
             ],
             "type": "string"
           },
+          "GraphNodeTextVm": {
+            "properties": {
+              "conversation": {
+                "type": "boolean"
+              },
+              "generated": {
+                "type": "boolean"
+              },
+              "stale": {
+                "type": "boolean"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "text",
+              "generated",
+              "conversation"
+            ],
+            "type": "object"
+          },
           "GraphRiverLinkVm": {
             "properties": {
               "collection": {
@@ -17334,6 +17384,9 @@
           },
           "revision": {
             "type": "string"
+          },
+          "sentence": {
+            "$ref": "#/$defs/GraphNodeTextVm"
           },
           "tags": {
             "items": {

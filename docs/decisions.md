@@ -3420,6 +3420,36 @@ in the domain's own queue like every edit, so both work offline.
   every answer of `graph.river`, for a menu few people open.
 - **Status / owner:** decided and built 2026-12-23; the owner decided the topics, story 8.3 the rest.
 
+## D-72 — A stone says what it is, and an opened one what is in it
+
+The map shows level 0 and level 1 of the graph (graph-modules, story 2.4 of `epic-graph-levels`); a file's own content,
+level 2, is what the viewer always showed.
+
+- **The frame says it.** `graph.river` gives every stone its `sentence` (level 0) and the current stone its `overview`
+  (level 1), read as `graph.level` reads them. So a text is there with its stone and never comes after it. A level
+  nobody wrote is absent: the map leaves no place for it, and does not say that it is missing.
+- **On a stone** the sentence stands where the names or the count of what it holds stood. A stone set to list records
+  keeps its row, and the parent its count. It has two lines, or one where the rock is low, and ends in an ellipsis; the
+  whole is there on hover and for a screen reader. A result of the search, a place and a folder that a stone's filter
+  finds beyond its bank show what they showed.
+- **On the opened stone** the overview stands under the name, three lines of it, fewer on a low map, and unfolds in place
+  when something is cut. A stone without an overview goes on saying its sentence there: it says what the stone is, and
+  is no overview. A module has none, whatever is stored on it: the sentences on its bank are its overview (AD-4). While
+  the stone is filtered, its results have that room.
+- **What a model wrote is marked** before the text, where no cut takes the mark away, and one that is out of date says so
+  in words. The mark tells in full whether it still fits and whether it was made from a conversation. The Inspector marks
+  the description the same way. `generated::read_node` alone decides, as everywhere.
+- **A map that is open learns that a text went out of date.** That takes a commit of a file alone, which touches no graph
+  row; `graph.watch` names the nodes whose texts were made from that file. No other file is a tick.
+- **In several drives** a stone says the sentence of the first drive that has one, as its title is the first drive's. The
+  opened stone unfolds to every drive's overview, each under its drive's name. `All drives` is no node and says nothing.
+  The stone of a drive whose root only holds the drive's own folder says that folder's sentence.
+- **Written as it is.** An overview is plain text on the map: no Markdown is drawn, and no link in it is one.
+- **Refused:** asking `graph.level` for each stone, which would bring the texts after the stones; a line that says a text
+  is missing; and a second line on the rows of an opened stone, whose files say more by their names and dates.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner asked for a minimal
+  interface, story 2.4 decided the rest.
+
 ## D-73 — What another program recorded is transcribed by itself, on one Mac of the person's
 
 graph-modules E13 S2: a recording from elsewhere (D-66) is transcribed once it is in the drive, on the owner's own
