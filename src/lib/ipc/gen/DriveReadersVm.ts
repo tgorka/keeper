@@ -3,7 +3,7 @@ import type { CompanionReaderVm } from "./CompanionReaderVm";
 
 /**
  * Who reads a drive, before the person writes a room or a person into a session
- * there (D-52): not of the companion's own, and answered whether it is on or off.
+ * there (D-53): not of the companion's own, and answered whether it is on or off.
  */
 export type DriveReadersVm = { 
 /**

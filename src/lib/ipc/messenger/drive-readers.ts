@@ -1,4 +1,4 @@
-/** Who reads a drive, and the person's yes to them (D-52, CO/AD-13), for keeper's main window. */
+/** Who reads a drive, and the person's yes to them (D-53, CO/AD-13), for keeper's main window. */
 import { invoke } from "@/lib/ipc/client";
 import type { DriveReadersVm } from "@/lib/ipc/gen/DriveReadersVm";
 

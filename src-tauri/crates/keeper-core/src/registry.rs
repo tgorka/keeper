@@ -780,7 +780,7 @@ pub fn set_draft(
 }
 
 /// Keep `body` as the draft of `(account_id, room_id)` where none is kept, and leave one
-/// that is. Two windows may show one room and keep its draft in this one row (D-52): what a
+/// that is. Two windows may show one room and keep its draft in this one row (D-53): what a
 /// message sent from the one took away is put back for the other, in one statement, so
 /// whoever goes has nothing to read first and nothing to wait for.
 pub fn keep_draft(

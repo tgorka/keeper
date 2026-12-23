@@ -319,7 +319,7 @@ function App() {
           submitting a link there hands over to the sheet. */}
       <AccountSetupSheet />
       <KeeperAccountDialog />
-      {/* Who reads a drive, asked before a room or a person is written into a session there (D-52):
+      {/* Who reads a drive, asked before a room or a person is written into a session there (D-53):
           from a chat and from the map alike. */}
       <ReadersQuestion />
       {content}
