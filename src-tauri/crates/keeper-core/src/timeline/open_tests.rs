@@ -519,6 +519,7 @@ async fn a_refused_deletion_says_so_and_cancel_or_retry_resolve_it() {
             &timeline,
             &after,
             MessageKind::Text,
+            None,
             SendTrigger::ComposerSend,
         )
         .await
@@ -589,6 +590,7 @@ async fn a_refused_message_says_so_and_cancel_or_retry_resolve_it() {
                 &timeline,
                 &body,
                 MessageKind::Text,
+                None,
                 SendTrigger::ComposerSend,
             )
             .await

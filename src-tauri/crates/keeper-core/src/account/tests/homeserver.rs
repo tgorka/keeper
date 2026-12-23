@@ -470,6 +470,37 @@ fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
             answers.sort_by_key(|event| std::cmp::Reverse(event["origin_server_ts"].as_u64()));
             ok(&json!({ "chunk": answers }))
         }
+        // A thread as the SDK pages it: by its root alone, `limit` answers at a time,
+        // newest first, and none that was deleted.
+        ("GET", ["relations", root]) => {
+            let deleted: HashSet<&str> = kept
+                .events
+                .values()
+                .filter(|event| event["type"] == "m.room.redaction")
+                .filter_map(|event| event["content"]["redacts"].as_str())
+                .collect();
+            let mut answers: Vec<&Value> = kept
+                .events
+                .iter()
+                .filter(|(id, event)| {
+                    let relates = &event["content"]["m.relates_to"];
+                    relates["event_id"] == *root && !deleted.contains(id.as_str())
+                })
+                .map(|(_, event)| event)
+                .collect();
+            answers.sort_by_key(|event| std::cmp::Reverse(event["origin_server_ts"].as_u64()));
+            let asked = |name: &str| seen.query.get(name).map(String::as_str);
+            let limit = asked("limit").and_then(|limit| limit.parse().ok());
+            let from = asked("from").and_then(|from| from.strip_prefix("answers-"));
+            let from: usize = from.and_then(|from| from.parse().ok()).unwrap_or(0);
+            let end = from + limit.unwrap_or(answers.len());
+            let mut said =
+                json!({ "chunk": answers.iter().skip(from).take(end - from).collect::<Vec<_>>() });
+            if end < answers.len() {
+                said["next_batch"] = json!(format!("answers-{end}"));
+            }
+            ok(&said)
+        }
         ("PUT", ["send", _, txn]) => ok(&json!({ "event_id": format!("$sent-{txn}:h") })),
         ("PUT", ["redact", ..]) => ok(&json!({ "event_id": "$redaction:h" })),
         ("PUT", ["state", ..]) => ok(&json!({ "event_id": "$state:h" })),

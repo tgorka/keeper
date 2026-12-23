@@ -2,10 +2,10 @@
 import { subscribe, type TimelineBatch } from "@/lib/ipc/client";
 
 /**
- * Open a view of the thread that begins at the message view `view` draws under `rootKey`, and answer
- * the new view: what every act in the thread names. Its batches arrive as a room's do, and
- * `unsubscribeTimeline` closes it. Rejects with the `IpcError` envelope (`code: "unsupported"`) and
- * its sentence while threads are not built.
+ * Open a view of the thread of the message view `view` draws under `rootKey` — its first message, one
+ * of its answers, or one nobody answered yet — or of the thread keeper calls `rootKey`. Answers the
+ * new view, which every act in the thread names. Its batches arrive as a room's do, the first with
+ * what keeper calls the thread, and `unsubscribeTimeline` closes it.
  */
 export async function subscribeThread(
   accountId: string,

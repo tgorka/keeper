@@ -47,4 +47,9 @@ filename: string | null,
 /**
  * Whether it is a reply (Story 101.3, R432).
  */
-reply: boolean, };
+reply: boolean, 
+/**
+ * The thread it was written in, by the name [`TimelineBatch::thread`] gives
+ * it; absent for a message of the room (D-52).
+ */
+thread?: string, };

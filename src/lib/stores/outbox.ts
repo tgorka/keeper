@@ -9,9 +9,10 @@
  * wholesale (never op-folding).
  *
  * It feeds the amber "Held" bubble at the timeline tail and the floating undo-send
- * pill(s) above the composer, both scoped to the open Chat.
+ * pill(s) above the composer, both scoped to the open Chat — and there to the thread
+ * a message was written in (D-52): {@link useHeldSends}.
  */
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import { sayFailure } from "@/lib/failure";
@@ -19,11 +20,17 @@ import type { HeldRestoreVm, HeldSendVm } from "@/lib/ipc/client";
 import { cancelHeldSend } from "@/lib/ipc/client";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
 import { replyPreviewOf } from "@/lib/stores/composer";
-import type { ConversationStores } from "@/lib/stores/conversation-stores";
+import { type ConversationStores, useConversationStores } from "@/lib/stores/conversation-stores";
 
 /** The composite key for a chat: `` `${accountId} ${roomId}` ``. */
 function roomKey(accountId: string, roomId: string): string {
   return `${accountId} ${roomId}`;
+}
+
+/** Where something written goes back to: a chat, or one thread of it by keeper's name for it. */
+function placeKey(accountId: string, roomId: string, thread: string | null): string {
+  const room = roomKey(accountId, roomId);
+  return thread === null ? room : `${room} ${thread}`;
 }
 
 /** A stable empty list so a room with no held sends returns a referentially-stable
@@ -106,34 +113,51 @@ export const outboxStore = createStore<OutboxState>()((set) => ({
 }));
 
 /** The stores an Undo puts a held send back into: one open conversation's. */
-type RestoreStores = Pick<ConversationStores, "composer" | "timeline" | "attachments">;
+type RestoreStores = Pick<ConversationStores, "composer" | "timeline" | "attachments" | "inThread">;
 
 /**
- * What waits for its room to be shown again (Story 101.3, R447), keyed by
- * `` `${accountId} ${roomId}` ``: each puts back into the conversation it is given
- * what a cancel, or a send that was refused, handed over after the person left the
- * room it was made in.
+ * What waits for its room, or its thread, to be shown again (Story 101.3, R447),
+ * keyed by {@link placeKey}: what a cancel, or a send that was refused, handed over
+ * after the person left the place it was made in, or what they had written there and
+ * not sent.
  */
-const waiting = new Map<string, ((stores: RestoreStores) => void)[]>();
-/** The room each open conversation shows, by its stores: not state anyone renders. */
+const waiting = new Map<string, GivenBack[]>();
+/** The place each open conversation shows, by its stores: not state anyone renders. */
 const showing = new Map<RestoreStores, string>();
+/** Something a place gets back: a line for its composer, and what is not text. */
+interface GivenBack {
+  line: string;
+  rest?: (stores: RestoreStores) => void;
+}
+
 /** Each shown conversation's take of the restores waiting for its room. */
 const drains = new Set<() => void>();
 
 /** How the reply banner names an original the timeline never showed (R447). */
 export const REPLY_UNSHOWN_SENDER = "an earlier message";
 
-/** Put `restored` back into `stores`, the conversation showing the room it was held in. */
+/**
+ * Put `given` back into `stores`, the conversation showing the place it is for. The
+ * composer takes one text at a time, so lines that waited together come back as one.
+ */
 function putBack(
   accountId: string,
   roomId: string,
-  restored: HeldRestoreVm,
+  given: readonly GivenBack[],
   stores: RestoreStores,
 ): void {
-  const composer = stores.composer.getState();
-  if (restored.line.length > 0) {
-    composer.restore(accountId, roomId, restored.line);
+  const lines = given.map(({ line }) => line).filter((line) => line.length > 0);
+  if (lines.length > 0) {
+    stores.composer.getState().restore(accountId, roomId, lines.join("\n"));
   }
+  for (const { rest } of given) {
+    rest?.(stores);
+  }
+}
+
+/** What an undone send had beside its line: the message it answers, its file. */
+function putBackRest(restored: HeldRestoreVm, stores: RestoreStores): void {
+  const composer = stores.composer.getState();
   const reply = restored.reply;
   if (reply !== null) {
     // Named by its event, so the draft is still a reply even when the original is
@@ -167,6 +191,10 @@ function putBack(
  * that room ({@link useHeldRestores}). A cancel resolving after a room switch never
  * lands in the room now open, so the next Send there carries nothing of it.
  *
+ * What was written in a thread goes back to that thread's composer, never the room's
+ * (D-52): undone in the room, where it shows while its thread is closed, it opens the
+ * thread.
+ *
  * `cancelHeldSend` is idempotent in Rust — an already-dispatched (window-elapsed) row
  * comes back empty, so nothing is restored. A refusal is said and logged: the message is
  * still held and will go. It never crashes the affordance and never restores stale
@@ -194,25 +222,36 @@ export async function undoHeldSend(
   ) {
     return;
   }
-  giveBack(accountId, roomId, stores, (shown) => putBack(accountId, roomId, restored, shown));
+  const thread = restored.thread ?? null;
+  const place = roomKey(accountId, roomId);
+  giveBack(accountId, roomId, thread, stores, {
+    line: restored.line,
+    rest: (shown) => putBackRest(restored, shown),
+  });
+  const { view, openBeside } = stores.timeline.getState();
+  if (thread !== null && !stores.inThread && view !== null && showing.get(stores) === place) {
+    // Its name is said once it is open: until then its held answers stay in the room.
+    openBeside({ view, key: thread, name: null });
+  }
 }
 
 /**
- * Run `put` on `stores` while they show the room, else on the next conversation that
+ * Put `given` back into `stores` while they show the place, else on the next conversation that
  * does.
  */
 function giveBack(
   accountId: string,
   roomId: string,
+  thread: string | null,
   stores: RestoreStores,
-  put: (stores: RestoreStores) => void,
+  given: GivenBack,
 ): void {
-  const key = roomKey(accountId, roomId);
+  const key = placeKey(accountId, roomId, thread);
   if (showing.get(stores) === key) {
-    put(stores);
+    putBack(accountId, roomId, [given], stores);
     return;
   }
-  waiting.set(key, [...(waiting.get(key) ?? []), put]);
+  waiting.set(key, [...(waiting.get(key) ?? []), given]);
   for (const drain of [...drains]) {
     drain();
   }
@@ -222,15 +261,41 @@ function giveBack(
  * Put `files`, which were not sent, back into the tray of the room they were
  * attached in (D-52): the person left it while the ones before them were going out,
  * its view closed, and keeper sends nothing from a closed view. They wait there for
- * the person's Send, and never land in the room now open.
+ * the person's Send, and never land in the room now open. Files attached in `thread`
+ * wait for that thread.
  */
 export function giveBackFiles(
   accountId: string,
   roomId: string,
+  thread: string | null,
   files: PendingAttachment[],
   stores: RestoreStores,
 ): void {
-  giveBack(accountId, roomId, stores, (shown) => shown.attachments.getState().addMany(files));
+  giveBack(accountId, roomId, thread, stores, {
+    line: "",
+    rest: (shown) => shown.attachments.getState().addMany(files),
+  });
+}
+
+/**
+ * Keep what was written in `thread` and not sent, when it closes (D-52): the room's
+ * draft is saved by its composer, a thread's is not, and a thread closes in many ways
+ * that do not look like throwing words away. It waits, while keeper runs, for the
+ * thread to be opened again.
+ */
+export function keepUnsent(
+  accountId: string,
+  roomId: string,
+  thread: string,
+  text: string,
+  files: PendingAttachment[],
+): void {
+  if (text.trim().length === 0 && files.length === 0) {
+    return;
+  }
+  const key = placeKey(accountId, roomId, thread);
+  const rest = (shown: RestoreStores) => shown.attachments.getState().addMany(files);
+  waiting.set(key, [...(waiting.get(key) ?? []), { line: text, rest }]);
 }
 
 /**
@@ -238,18 +303,21 @@ export function giveBackFiles(
  * receives the Undo restores held for that room — those that resolve while it shows
  * it, and those that resolved while no conversation did. Call it after the effect
  * that clears the conversation's composer and tray on a room switch, so what it
- * puts back is not cleared away.
+ * puts back is not cleared away. A thread's conversation receives what was written in
+ * that thread, once it knows which one it is.
  */
 export function useHeldRestores(
   accountId: string | null,
   roomId: string | null,
   stores: RestoreStores,
 ): void {
+  const thread = useStore(stores.timeline, (s) => s.thread);
+  const { inThread = false } = stores;
   useEffect(() => {
-    if (accountId === null || roomId === null) {
+    if (accountId === null || roomId === null || (inThread && thread === null)) {
       return;
     }
-    const key = roomKey(accountId, roomId);
+    const key = placeKey(accountId, roomId, thread);
     showing.set(stores, key);
     const drain = () => {
       const restores = waiting.get(key);
@@ -257,9 +325,7 @@ export function useHeldRestores(
         return;
       }
       waiting.delete(key);
-      for (const put of restores) {
-        put(stores);
-      }
+      putBack(accountId, roomId, restores, stores);
     };
     drain();
     drains.add(drain);
@@ -269,14 +335,29 @@ export function useHeldRestores(
         showing.delete(stores);
       }
     };
-  }, [accountId, roomId, stores]);
+  }, [accountId, roomId, stores, thread, inThread]);
 }
 
 /**
- * React selector hook: the held sends for `(accountId, roomId)`, oldest-first, or a
- * stable empty array when the Chat has none. Subscribes to just that one key's rows so
- * an unrelated room's held-send change never re-renders this Chat.
+ * React selector hook: the held sends for `(accountId, roomId)` that the conversation
+ * it is called in shows, oldest-first, or a stable empty array when it has none. A
+ * thread shows what was written in it; the room shows everything else, a thread's too
+ * while that thread is not open beside it, so an answer can always be undone (D-52).
+ * Subscribes to just that one key's rows so an unrelated room's held-send change never
+ * re-renders this Chat.
  */
 export function useHeldSends(accountId: string, roomId: string): readonly HeldSendVm[] {
-  return useStore(outboxStore, (state) => state.rooms.get(roomKey(accountId, roomId)) ?? EMPTY);
+  const { timeline, inThread = false } = useConversationStores();
+  const own = useStore(timeline, (s) => s.thread);
+  const beside = useStore(timeline, (s) => s.beside?.name ?? null);
+  const rows = useStore(
+    outboxStore,
+    (state) => state.rooms.get(roomKey(accountId, roomId)) ?? EMPTY,
+  );
+  return useMemo(() => {
+    const shown = rows.filter(({ thread }) =>
+      inThread ? own !== null && thread === own : thread === undefined || thread !== beside,
+    );
+    return shown.length === rows.length ? rows : shown;
+  }, [rows, inThread, own, beside]);
 }

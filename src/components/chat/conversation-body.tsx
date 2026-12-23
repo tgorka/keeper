@@ -19,7 +19,10 @@
  * timeline is loaded — and outgoing bubbles carry a Rust-authoritative
  * send-state caption with a persistent `Failed — Retry` (FR-9, AD-13).
  *
- * Renders a fragment: the caller's column is the flex container.
+ * Fills the caller's column. A thread open beside the room (D-52) is drawn at its
+ * right by {@link ThreadPanel}, which is this component again over the thread's own
+ * view and stores: `thread` says which, and turns off what is the room's alone — the
+ * read receipt, the draft, the typing line, a second thread.
  */
 
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -44,6 +47,7 @@ import { MediaPreviewOverlay } from "@/components/chat/media-preview-overlay";
 import { MessageBubble, type MessageVm } from "@/components/chat/message-bubble";
 import { RedactedStub } from "@/components/chat/redacted-stub";
 import { ThreadPanel } from "@/components/chat/thread/thread-panel";
+import { useTooNarrow } from "@/components/chat/thread/use-too-narrow";
 import { TypingIndicator } from "@/components/chat/typing-indicator";
 import { UndoSendPill } from "@/components/chat/undo-send-pill";
 import { UtdStub } from "@/components/chat/utd-stub";
@@ -82,6 +86,7 @@ import {
   unsubscribeTimeline,
   unsubscribeTyping,
 } from "@/lib/ipc/client";
+import { subscribeThread } from "@/lib/ipc/messenger/threads";
 import { useAccountStatus } from "@/lib/stores/account-status";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
@@ -94,17 +99,26 @@ import {
 import { refreshIncognito, useIncognitoPolicyVersion } from "@/lib/stores/incognito";
 import {
   giveBackFiles,
+  keepUnsent,
   outboxStore,
   undoHeldSend,
   useHeldRestores,
   useHeldSends,
 } from "@/lib/stores/outbox";
 import { roomsStore, useRoomsStore } from "@/lib/stores/rooms";
+import type { OpenThread } from "@/lib/stores/timeline";
 import { cn } from "@/lib/utils";
 
 /** What the person reads when they left a room before all its files were sent (D-52). */
 export const FILES_NOT_SENT =
   "Not every file was sent: you left the chat first. The rest waits there for you to send.";
+
+/** The same of a thread that was closed. */
+export const THREAD_FILES_NOT_SENT =
+  "Not every file was sent: you closed the thread first. The rest waits there for you to send.";
+
+/** Above the composer while a reply in the room answers a message of a thread (D-52). */
+export const REPLY_GOES_TO_THREAD = "Your reply goes into the thread of that message.";
 
 /** Distance from the bottom (px) still counted as "near the bottom" for auto-scroll. */
 const NEAR_BOTTOM_PX = 80;
@@ -153,6 +167,17 @@ function classifyBatch(batch: TimelineBatch): "reset" | "prepend" | "other" {
   return prepend ? "prepend" : "other";
 }
 
+/**
+ * Whether a file dropped at `at` fell on an open thread, whose tray it is for then
+ * rather than the room's. Tauri calls the position physical, but on a Mac and on Linux
+ * wry hands over the page's own points: dividing by the pixel ratio would find the
+ * wrong half of a dense screen.
+ */
+function droppedOnThread(at: { x: number; y: number } | undefined): boolean {
+  const under = at && document.elementFromPoint?.(at.x, at.y);
+  return under?.closest("[data-thread]") != null;
+}
+
 interface ConversationBodyProps {
   /** The room's owning account, or `null` when no conversation is open. */
   accountId: string | null;
@@ -170,6 +195,11 @@ interface ConversationBodyProps {
    * the note's.
    */
   acceptsWindowDrops: boolean;
+  /**
+   * The thread this conversation is, when it is one beside its room (D-52), with its
+   * first message as the room draws it, if it does.
+   */
+  thread?: OpenThread & { first: MessageVm | null };
 }
 
 /** The `utd`-variant of {@link TimelineItemVm} (rendered as an honest stub). */
@@ -254,7 +284,11 @@ export function ConversationBody({
   roomId,
   followsSearch,
   acceptsWindowDrops,
+  thread,
 }: ConversationBodyProps) {
+  const inThread = thread !== undefined;
+  const threadView = thread?.view ?? null;
+  const threadKey = thread?.key ?? null;
   const stores = useConversationStores();
   const { timeline, composer, attachments: tray } = stores;
   // Phone tier (Story 13.5): gates the composer footer's keyboard/safe-area
@@ -264,10 +298,25 @@ export function ConversationBody({
   // A pending search deep-link focus target (Story 5.4): resolved to a timeline
   // render key, scrolled to, and tinted once the target room's timeline is loaded.
   const focusEvent = useRoomsStore((s) => (followsSearch ? s.focusEvent : null));
-  const items = useConversationTimeline((s) => s.items);
+  const streamed = useConversationTimeline((s) => s.items);
+  // A thread's first message says what the room's says now (D-52): others' edits of it
+  // and reactions to it reach the room's view and not an open thread's.
+  const first = thread?.first ?? null;
+  const items = useMemo(() => {
+    const at = streamed.findIndex((it) => it.kind !== "other");
+    const own = streamed[at];
+    if (first === null || own?.kind !== "message" || own.thread?.kind === "answer") {
+      return streamed;
+    }
+    const { body, isEdited, reactions } = first;
+    const said = { ...own, body, isEdited, reactions };
+    return streamed.map((it, index) => (index === at ? said : it));
+  }, [streamed, first]);
   // The view every act below names (D-52): `null` until the subscription answered,
   // which is a moment after its first batch may have come.
   const view = useConversationTimeline((s) => s.view);
+  // The thread open beside this room.
+  const beside = useConversationTimeline((s) => s.beside);
   const pending = useConversationComposer((s) => s.pending);
   const selectedKey = useConversationComposer((s) => s.selectedKey);
   // The open conversation's account status drives the "Queued" caption. An empty
@@ -304,6 +353,8 @@ export function ConversationBody({
   const scrollRef = useRef<HTMLDivElement>(null);
   // The conversation's whole extent, for shortcuts that belong to it alone.
   const rootRef = useRef<HTMLDivElement>(null);
+  const wholeRef = useRef<HTMLDivElement>(null);
+  const covered = useTooNarrow(wholeRef, beside !== null && !phone);
   // The search deep-link focus target already handled (its `account|room|event`
   // key), so a re-render never spawns a second concurrent landing attempt (Story 5.4).
   const handledFocusRef = useRef<string | null>(null);
@@ -323,6 +374,14 @@ export function ConversationBody({
   // The newest item key already marked read, so the read receipt re-advances at
   // most once per new-content settle (debounced) while the room stays open.
   const lastMarkedKey = useRef<string | null>(null);
+  // What the thread's composer holds, and how many sends of it are under way (D-52):
+  // kept when the thread closes, unless a send took it.
+  const unsent = useRef("");
+  const underWay = useRef(0);
+  const threadName = useRef<string | null>(null);
+  const onDraftChange = useCallback((text: string) => {
+    unsent.current = text;
+  }, []);
 
   // The body to prefill the composer with when entering edit mode (the target
   // message's current body), or `null` outside edit.
@@ -391,6 +450,7 @@ export function ConversationBody({
         }
         lastBatchKind.current = classifyBatch(b);
         timeline.getState().applyBatch(b);
+        threadName.current = timeline.getState().thread;
         // The back-pagination status rides on the stream: on the first batch,
         // then whenever it changed (102.6). Mirrored verbatim; Rust's own fill
         // of the window failing is the boundary's retriable error, which a
@@ -405,7 +465,11 @@ export function ConversationBody({
         setLoaded(true);
       }
     };
-    subscribeTimeline(accountId, roomId, onBatch)
+    const opening =
+      threadView === null || threadKey === null
+        ? subscribeTimeline(accountId, roomId, onBatch)
+        : subscribeThread(accountId, roomId, threadView, threadKey, onBatch);
+    opening
       .then((id) => {
         if (cancelled) {
           // Unmounted / room changed before the id resolved — tear down now.
@@ -427,9 +491,15 @@ export function ConversationBody({
       if (subscriptionId !== null) {
         void unsubscribeTimeline(accountId, subscriptionId);
       }
+      const { thread: name } = timeline.getState();
+      if (name !== null && underWay.current === 0) {
+        // An edit's text is that message's, not something to send.
+        const editing = composer.getState().pending?.mode === "edit";
+        keepUnsent(accountId, roomId, name, editing ? "" : unsent.current, tray.getState().pending);
+      }
       timeline.getState().clear();
     };
-  }, [accountId, roomId, timeline, composer, tray]);
+  }, [accountId, roomId, threadView, threadKey, timeline, composer, tray]);
 
   // What an Undo held in this room puts back lands here, and only in the room it
   // was held in (R447): after the switch above cleared the composer and tray, so a
@@ -442,9 +512,9 @@ export function ConversationBody({
   // `outbox` table in `keeper.db` is the source of truth — the store is a pure mirror,
   // keyed by room and held per conversation showing it: tearing down drops this room's
   // rows only when no other conversation (the chat and the dock on one room) still
-  // shows them.
+  // shows them. A thread's are in its room's rows, which the room beside it holds.
   useEffect(() => {
-    if (accountId === null || roomId === null) {
+    if (accountId === null || roomId === null || inThread) {
       return;
     }
     const roomAccount = accountId;
@@ -474,14 +544,15 @@ export function ConversationBody({
       }
       outboxStore.getState().release(roomAccount, room);
     };
-  }, [accountId, roomId]);
+  }, [accountId, roomId, inThread]);
 
   // The typing subscription (Story 3.9), opened on room view and torn down on
   // room change / unmount (mirroring the timeline subscription lifecycle). The
   // typing set is a pure Rust-streamed mirror — the frontend renders it, never
-  // derives it; the back-pagination status rides on the timeline stream.
+  // derives it; the back-pagination status rides on the timeline stream. Matrix says
+  // who types in a room, not in which thread, so the room alone shows it.
   useEffect(() => {
-    if (accountId === null || roomId === null) {
+    if (accountId === null || roomId === null || inThread) {
       return;
     }
     let cancelled = false;
@@ -507,12 +578,13 @@ export function ConversationBody({
         void unsubscribeTyping(accountId, typingSub);
       }
     };
-  }, [accountId, roomId]);
+  }, [accountId, roomId, inThread]);
 
   // Mark the room read once its view is open: a read receipt (best-effort — a
   // rejection is logged) whose type — public `m.read` or private `m.read.private` —
   // the Rust core picks from the effective Incognito policy (Story 8.1); the
-  // frontend never decides it.
+  // frontend never decides it. Opening a thread sends none (D-52): its messages are in
+  // the room's view too, and that one's receipt is the room's.
   useEffect(() => {
     // On a room switch this runs once more with the last room's view, which the
     // switch above has just taken out of the store: that one is not this room's.
@@ -520,12 +592,13 @@ export function ConversationBody({
       accountId === null ||
       roomId === null ||
       view === null ||
+      inThread ||
       timeline.getState().view !== view
     ) {
       return;
     }
     markRoomRead(accountId, roomId, view).catch(logFailure("conversation.markRead"));
-  }, [accountId, roomId, view, timeline]);
+  }, [accountId, roomId, view, inThread, timeline]);
 
   // Refresh the effective Incognito VM into the mirror store on room open (Story 8.1),
   // so the header chip and composer ring reflect the resolved state for this chat.
@@ -554,7 +627,7 @@ export function ConversationBody({
   // the newest item; best-effort (swallow rejections). The mark-on-view above still
   // handles the initial open promptly.
   useEffect(() => {
-    if (accountId === null || roomId === null || view === null || items.length === 0) {
+    if (accountId === null || roomId === null || view === null || inThread || items.length === 0) {
       return;
     }
     const newestKey = items[items.length - 1]?.key ?? null;
@@ -566,7 +639,7 @@ export function ConversationBody({
       markRoomRead(accountId, roomId, view).catch(logFailure("conversation.markRead"));
     }, MARK_READ_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [items, accountId, roomId, view]);
+  }, [items, accountId, roomId, view, inThread]);
 
   // Native drag-drop ingestion (Story 3.7): while a room is open, a file dropped
   // anywhere on the window yields OS **paths** (Rust reads the files — no bytes
@@ -586,7 +659,8 @@ export function ConversationBody({
           return;
         }
         const paths = event.payload.paths;
-        if (paths.length === 0) {
+        // The room and its open thread both hear every drop; one of them takes it.
+        if (paths.length === 0 || droppedOnThread(event.payload.position) !== inThread) {
           return;
         }
         // A directory drop can't be read as a single attachment; the Rust file
@@ -616,7 +690,7 @@ export function ConversationBody({
       cancelled = true;
       unlisten?.();
     };
-  }, [accountId, roomId, acceptsWindowDrops, tray]);
+  }, [accountId, roomId, acceptsWindowDrops, inThread, tray]);
 
   // Whether the window can scroll at all (R509): one that cannot — a phone
   // showing a few short items — emits no `scroll` and on touch no `wheel`, so
@@ -755,7 +829,35 @@ export function ConversationBody({
           ? "paginating"
           : "idle";
 
-  const onSend = useCallback(
+  /**
+   * Run `send`, one from the composer. In a thread, whose text is nowhere else, a send
+   * that fails once the thread was closed keeps the text for its next opening (D-52).
+   */
+  const keepingUnsent = useCallback(
+    async (send: () => Promise<void>) => {
+      underWay.current += 1;
+      try {
+        await send();
+      } catch (raw) {
+        const name = threadName.current;
+        if (
+          accountId !== null &&
+          roomId !== null &&
+          name !== null &&
+          timeline.getState().view === null
+        ) {
+          keepUnsent(accountId, roomId, name, unsent.current, []);
+          unsent.current = "";
+        }
+        throw raw;
+      } finally {
+        underWay.current -= 1;
+      }
+    },
+    [accountId, roomId, timeline],
+  );
+
+  const sendInContext = useCallback(
     async (body: string, context: SendContext, line?: string) => {
       if (accountId === null || roomId === null || view === null) {
         return;
@@ -789,6 +891,14 @@ export function ConversationBody({
     [accountId, roomId, view, composer],
   );
 
+  const onSend = useCallback(
+    (body: string, context: SendContext, line?: string) => {
+      const send = () => sendInContext(body, context, line);
+      return context.target?.mode === "edit" ? send() : keepingUnsent(send);
+    },
+    [keepingUnsent, sendInContext],
+  );
+
   // `/me` (Story 100.5): an action through the same Rust send gate as text, into
   // the room it was typed in. It carries no reply — Rust refuses `/me` while a
   // reply is pending.
@@ -797,9 +907,9 @@ export function ConversationBody({
       if (accountId === null || roomId === null || view === null) {
         return;
       }
-      await sendEmote(context.accountId, context.roomId, view, body, line);
+      await keepingUnsent(() => sendEmote(context.accountId, context.roomId, view, body, line));
     },
-    [accountId, roomId, view],
+    [accountId, roomId, view, keepingUnsent],
   );
 
   // The room's slash commands (Story 100.5): each act through its existing IPC;
@@ -952,11 +1062,12 @@ export function ConversationBody({
   // enqueue fails so the composer keeps the tray for retry — or, when the person
   // left the room meanwhile and its tray went with it, what was not sent goes back
   // there and is said: Rust sends nothing from a closed view (D-52).
-  const onSendAttachments = useCallback(
+  const sendAttachments = useCallback(
     async (toSend: PendingAttachment[], caption?: string) => {
       if (accountId === null || roomId === null || view === null) {
         return;
       }
+      const { thread: name } = timeline.getState();
       for (const [at, attachment] of toSend.entries()) {
         try {
           if (attachment.kind === "path") {
@@ -974,8 +1085,8 @@ export function ConversationBody({
           }
         } catch (raw) {
           if (timeline.getState().view !== view) {
-            giveBackFiles(accountId, roomId, toSend.slice(at), stores);
-            toast.error(FILES_NOT_SENT);
+            giveBackFiles(accountId, roomId, name, toSend.slice(at), stores);
+            toast.error(inThread ? THREAD_FILES_NOT_SENT : FILES_NOT_SENT);
           }
           throw raw;
         }
@@ -987,7 +1098,13 @@ export function ConversationBody({
         tray.getState().remove(attachment.id);
       }
     },
-    [accountId, roomId, view, tray, timeline, stores],
+    [accountId, roomId, view, inThread, tray, timeline, stores],
+  );
+
+  const onSendAttachments = useCallback(
+    (toSend: PendingAttachment[], caption?: string) =>
+      keepingUnsent(() => sendAttachments(toSend, caption)),
+    [keepingUnsent, sendAttachments],
   );
 
   // Cancel an in-flight outgoing media echo by aborting its queued send (Story
@@ -1020,6 +1137,51 @@ export function ConversationBody({
     },
     [items, composer],
   );
+
+  // Open the thread of a message beside the room, or begin one (D-52). The thread that
+  // is open already stays as it is, with what the person wrote in it.
+  const onOpenThread = useCallback(
+    (key: string) => {
+      const { items: drawn, view: from, beside: open, openBeside } = timeline.getState();
+      const message = drawn.find((it): it is MessageVm => it.kind === "message" && it.key === key);
+      if (message === undefined || from === null) {
+        return;
+      }
+      const name = message.thread?.name ?? null;
+      if (
+        open !== null &&
+        (open.key === key || (name !== null && (open.name === name || open.key === name)))
+      ) {
+        return;
+      }
+      openBeside({ view: from, key, name: null });
+    },
+    [timeline],
+  );
+  const onCloseThread = useCallback(() => {
+    timeline.getState().openBeside(null);
+    if (!phone) {
+      composer.getState().requestFocus();
+    }
+  }, [timeline, composer, phone]);
+  // Its first message as this room draws it: for the moment before the thread has its
+  // own, and for the edits and reactions the SDK brings to the room's view alone.
+  const threadFirst =
+    beside === null
+      ? null
+      : (items.find(
+          (it): it is MessageVm =>
+            it.kind === "message" &&
+            it.thread?.kind !== "answer" &&
+            (it.key === beside.key || (beside.name !== null && it.thread?.name === beside.name)),
+        ) ?? null);
+  // A reply here to a message of a thread lands in that thread (Rust forwards it).
+  const replyGoesToThread =
+    !inThread &&
+    pending?.mode === "reply" &&
+    items.some(
+      (it) => it.kind === "message" && it.key === pending.targetKey && it.thread?.kind === "answer",
+    );
 
   const onEdit = useCallback(
     (key: string) => {
@@ -1368,8 +1530,16 @@ export function ConversationBody({
     }
   }, [items, onEdit]);
 
-  return (
-    <div ref={rootRef} className="contents">
+  const room = (
+    <div
+      ref={rootRef}
+      className={cn(
+        "flex min-h-0 min-w-0 flex-1 flex-col",
+        beside !== null && !phone && !covered && "border-border border-r last:border-r-0",
+      )}
+      // A thread that covers the room takes the keyboard with it.
+      inert={covered}
+    >
       {roomId === null ? (
         <div className="flex flex-1 items-center justify-center p-8">
           <p className="max-w-sm text-center text-muted-foreground text-sm">
@@ -1379,8 +1549,20 @@ export function ConversationBody({
       ) : errored ? (
         <div className="flex flex-1 items-center justify-center p-8">
           <p className="max-w-sm text-center text-muted-foreground text-sm">
-            Couldn't open this conversation. Check your connection and try again.
+            {inThread
+              ? "Couldn't open this thread. Check your connection and try again."
+              : "Couldn't open this conversation. Check your connection and try again."}
           </p>
+        </div>
+      ) : thread?.first != null && rows.length === 0 ? (
+        // A thread that has nothing of its own yet: what it is about, as the room has it.
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-4">
+          <MessageBubble item={thread.first} grouped={false} />
+          <HistoryBoundary
+            state={loaded ? boundaryState : "paginating"}
+            onRetry={onLoadEarlier}
+            onLoadEarlier={onLoadEarlier}
+          />
         </div>
       ) : !loaded ? (
         <div
@@ -1463,6 +1645,7 @@ export function ConversationBody({
                     offline={offline}
                     reducedCapability={reducedCapability}
                     onReply={onReply}
+                    onOpenThread={inThread ? undefined : onOpenThread}
                     onEdit={onEdit}
                     onDelete={onDelete}
                     onJumpTo={onJumpTo}
@@ -1522,6 +1705,7 @@ export function ConversationBody({
                       </span>
                       <span className="mt-0.5 block text-held text-xs">
                         {row.reply ? "Held reply" : "Held"}
+                        {!inThread && row.thread !== undefined && ", for a thread"}
                       </span>
                     </button>
                   </div>
@@ -1562,8 +1746,15 @@ export function ConversationBody({
             {/* Typing indicator (Story 3.9): "<name> is typing…" between the
                 timeline and composer; renders an empty live region when idle. */}
             <TypingIndicator typists={typists} />
-            {/* The slot of another program's draft for this room (D-52). */}
-            {accountId !== null && <DraftedLine accountId={accountId} roomId={roomId} />}
+            {/* The slot of another program's draft for this room (D-52), never a thread. */}
+            {accountId !== null && !inThread && (
+              <DraftedLine accountId={accountId} roomId={roomId} />
+            )}
+            {replyGoesToThread && (
+              <p role="status" className="mb-1 text-muted-foreground text-xs">
+                {REPLY_GOES_TO_THREAD}
+              </p>
+            )}
             <Composer
               // Key on the full (account, room) identity, not roomId alone: a draft is
               // keyed by (accountId, roomId) and roomId is not unique across accounts
@@ -1574,6 +1765,8 @@ export function ConversationBody({
               key={`${accountId ?? ""}:${roomId}`}
               accountId={accountId ?? ""}
               roomId={roomId}
+              keepsDraft={!inThread}
+              onDraftChange={inThread ? onDraftChange : undefined}
               onSend={onSend}
               onSendAttachments={onSendAttachments}
               disabled={!roomLoaded}
@@ -1587,10 +1780,6 @@ export function ConversationBody({
             />
           </div>
         </div>
-      )}
-      {/* The slot of the room's open thread (D-52), in every window that shows a room. */}
-      {accountId !== null && roomId !== null && (
-        <ThreadPanel accountId={accountId} roomId={roomId} />
       )}
       {/* Quick-Look media preview overlay (Story 3.6). Rendered once; open state
           is driven by the resolved media VM (null closes it). Esc/backdrop close
@@ -1614,6 +1803,26 @@ export function ConversationBody({
           roomId={leaveTarget.roomId}
           open
           onClose={() => setLeaveTarget(null)}
+        />
+      )}
+    </div>
+  );
+
+  return (
+    <div ref={wholeRef} className="relative flex min-h-0 min-w-0 flex-1">
+      {room}
+      {/* The room's open thread (D-52), in every window that shows a room. Outside the
+          room's own element, whose shortcuts are not the thread's. */}
+      {accountId !== null && roomId !== null && beside !== null && (
+        <ThreadPanel
+          key={`${beside.view}:${beside.key}`}
+          accountId={accountId}
+          roomId={roomId}
+          thread={beside}
+          first={threadFirst}
+          covers={covered}
+          acceptsWindowDrops={acceptsWindowDrops}
+          onClose={onCloseThread}
         />
       )}
     </div>

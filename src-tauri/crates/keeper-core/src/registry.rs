@@ -953,6 +953,8 @@ fn ensure_incognito_column(conn: &Connection) -> Result<(), CoreError> {
 /// answers — and `attachment`, a held file's JSON ([`HeldAttachment`]), so a
 /// reply or an attachment waits for the same window and comes back whole on
 /// Undo; `NULL` in both is a plain message, which every older row is.
+/// `thread_root` is the event at the root of the thread it was written in
+/// (Companion E05 S3); `NULL` is a message of the room, as every older row is.
 ///
 /// Idempotent and non-destructive, exactly like [`ensure_hue_index_column`]. A
 /// row held before the columns existed keeps `NULL` in both, which reads as
@@ -968,7 +970,7 @@ fn ensure_outbox_columns(conn: &Connection) -> Result<(), CoreError> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| CoreError::Internal(format!("could not read outbox columns: {e}")))?;
     drop(stmt);
-    for column in ["kind", "line", "reply_to", "attachment"] {
+    for column in ["kind", "line", "reply_to", "attachment", "thread_root"] {
         if !existing.iter().any(|c| c == column) {
             conn.execute(&format!("ALTER TABLE outbox ADD COLUMN {column} TEXT"), [])
                 .map_err(|e| {
@@ -3697,6 +3699,9 @@ pub struct OutboxRow {
     pub reply_to: Option<HeldReply>,
     /// A held attachment (Story 101.3, R432): `body` is then its caption.
     pub attachment: Option<HeldAttachment>,
+    /// The event at the root of the thread it was written in, which it goes to
+    /// when the window elapses; `None` for a message of the room (D-52).
+    pub thread_root: Option<String>,
 }
 
 /// A file held for Undo-Send (Story 101.3, R432): a copy keeper staged
@@ -3777,6 +3782,7 @@ pub fn insert_outbox(
             line: Some(line.to_owned()),
             reply_to: None,
             attachment: None,
+            thread_root: None,
         },
     )
 }
@@ -3800,7 +3806,8 @@ pub fn insert_held(data_dir: &Path, row: &OutboxRow) -> Result<(), CoreError> {
     let conn = open(data_dir)?;
     conn.execute(
         "INSERT INTO outbox(id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, \
-         line, reply_to, attachment) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         line, reply_to, attachment, thread_root) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         rusqlite::params![
             row.id,
             row.account_id,
@@ -3811,7 +3818,8 @@ pub fn insert_held(data_dir: &Path, row: &OutboxRow) -> Result<(), CoreError> {
             row.kind.as_stored(),
             row.line,
             reply_to,
-            attachment
+            attachment,
+            row.thread_root
         ],
     )
     .map_err(|e| CoreError::Internal(format!("could not insert outbox row: {e}")))?;
@@ -3838,7 +3846,7 @@ pub fn list_outbox_rows_for_account(
     let mut stmt = conn
         .prepare(
             "SELECT id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, line, \
-             reply_to, attachment FROM outbox WHERE account_id = ?1 ORDER BY held_at_ts ASC",
+             reply_to, attachment, thread_root FROM outbox WHERE account_id = ?1 ORDER BY held_at_ts ASC",
         )
         .map_err(|e| CoreError::Internal(format!("could not prepare outbox list: {e}")))?;
     let rows = stmt
@@ -3857,7 +3865,7 @@ pub fn list_outbox_rows(data_dir: &Path) -> Result<Vec<OutboxRow>, CoreError> {
     let mut stmt = conn
         .prepare(
             "SELECT id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, line, \
-             reply_to, attachment FROM outbox ORDER BY held_at_ts ASC",
+             reply_to, attachment, thread_root FROM outbox ORDER BY held_at_ts ASC",
         )
         .map_err(|e| CoreError::Internal(format!("could not prepare outbox list: {e}")))?;
     let rows = stmt
@@ -3871,7 +3879,7 @@ pub fn list_outbox_rows(data_dir: &Path) -> Result<Vec<OutboxRow>, CoreError> {
 }
 
 /// Map a `SELECT id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, line,
-/// reply_to, attachment` row into an [`OutboxRow`]. Shared by the two outbox list
+/// reply_to, attachment, thread_root` row into an [`OutboxRow`]. Shared by the two outbox list
 /// queries. An attachment or a reply keeper cannot read fails the read rather than
 /// letting the row leave as its bare caption or as a plain message. A `reply_to`
 /// holding a bare event id — how a build before R447 kept it — is a reply to that
@@ -3907,6 +3915,7 @@ fn map_outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRow> {
         line: r.get(7)?,
         reply_to,
         attachment,
+        thread_root: r.get(10)?,
     })
 }
 
@@ -6051,6 +6060,7 @@ mod tests {
             line: Some("caption".to_owned()),
             reply_to: None,
             attachment: None,
+            thread_root: None,
         };
         let reply = OutboxRow {
             reply_to: Some(HeldReply {
@@ -6070,16 +6080,21 @@ mod tests {
             held_at_ts: 3,
             ..row("file")
         };
+        let threaded = OutboxRow {
+            thread_root: Some("$root".to_owned()),
+            held_at_ts: 4,
+            ..row("threaded")
+        };
         let plain = OutboxRow {
             held_at_ts: 5,
             ..row("plain")
         };
-        for held in [&reply, &file, &plain] {
+        for held in [&reply, &file, &threaded, &plain] {
             insert_held(&dir, held).expect("insert");
         }
         assert_eq!(
             list_outbox_rows_for_account(&dir, "acctA").expect("list"),
-            vec![reply, file, plain]
+            vec![reply, file, threaded, plain]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

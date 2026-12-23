@@ -7,9 +7,9 @@ use tauri::State;
 
 use crate::ipc::{to_ipc_error, AppState};
 
-/// Open a view of the thread that begins at the message view `view` draws under
-/// `rootKey`, streamed over `channel` as a room's timeline is, and answer the new
-/// view's id. `timeline_unsubscribe` closes it.
+/// Open a view of the thread of the message view `view` draws under `rootKey` — or
+/// of the thread keeper calls `rootKey` — streamed over `channel` as a room's
+/// timeline is, and answer the new view's id. `timeline_unsubscribe` closes it.
 #[tauri::command]
 pub async fn thread_subscribe(
     state: State<'_, AppState>,

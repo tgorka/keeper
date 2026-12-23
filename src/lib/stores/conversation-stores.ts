@@ -25,6 +25,8 @@ export interface ConversationStores {
   timeline: StoreApi<TimelineState>;
   composer: StoreApi<ComposerState>;
   attachments: StoreApi<AttachmentsState>;
+  /** Whether the conversation is a thread's, beside its room's (D-52). */
+  inThread?: boolean;
 }
 
 /** The chat's conversation: the app's singletons. */
@@ -34,9 +36,10 @@ export const CHAT_STORES: ConversationStores = {
   attachments: attachmentsStore,
 };
 
-/** A fresh set for a conversation held open beside the chat's. */
-export function createConversationStores(): ConversationStores {
+/** A fresh set for a conversation held open beside the chat's, or for a thread. */
+export function createConversationStores({ inThread = false } = {}): ConversationStores {
   return {
+    inThread,
     timeline: createTimelineStore(),
     composer: createComposerStore(),
     attachments: createAttachmentsStore(),

@@ -77,9 +77,43 @@ Chats until then.
 
 ## Threads
 
-Not built yet (Companion E05 S3). `keeper-core/src/account/threads.rs`, `crates/keeper/src/threads_ipc.rs`,
-`src/components/chat/thread/`, `src/lib/ipc/messenger/threads.ts`. The composer takes `keepsDraft={false}` for text that
-is not the room's draft.
+A thread's messages stay in the room among the others: under the message a thread begins with the room says how many
+answered, who last and when, and each answer is marked *In a thread*. Either opens the thread beside the room — over it
+where the room is narrower than 640 px, as the whole level on a phone, where Back returns to the room. *Reply in thread*
+on a message nobody answered begins one. A bridged Slack channel's threads are Matrix threads, so this is Slack's too.
+
+- **A thread is one more view** (`Shows::Thread`), opened by `thread_subscribe {accountId, roomId, view, rootKey, channel}`
+  and closed by `timeline_unsubscribe`. `rootKey` is the key, in the room's view, of any message of the thread: the first
+  one, an answer whose first message is not loaded, or one nobody answered yet. It answers the view's id.
+- **`thread` is keeper's name for the thread** (`thread-3`), good while keeper runs. The first batch of its view says it. A message's `thread`, a held answer's
+  and an undone one's carry the same name, so the page can tell they are one thread; no event id reaches it. A thread opens
+  by its name as well.
+- **What is written there lands there.** The composer's one gate sends it with the thread's root, which keeper writes itself
+  (`send.rs`): left to the SDK, an answer after a deleted one can begin a thread of its own. The outbox row keeps the root
+  (`thread_root`), so Undo Send and a restart change nothing. In the room, Reply on a marked message also goes to that
+  message's thread, and keeper says so before it is sent. On a message that is not in a thread, Reply is a plain reply; the
+  Slack bridge makes a thread of that too, so no word in keeper promises otherwise.
+- **An undone answer goes back to its thread's composer.** While the thread is closed its held answer shows in the room, and
+  Undo there opens the thread.
+- **Its unsent text is not the room's draft.** It is neither saved nor mirrored. When the thread closes, in whatever way, the
+  page keeps text and files for its next opening (`keepUnsent` in `src/lib/stores/outbox.ts`); quitting keeper drops them.
+- **It loads to its first message.** The SDK streams no paging status for a thread, so the producer in `timeline.rs` says the
+  start itself; a page that is refused reads "Couldn't load older messages" with Retry.
+- **It marks nothing read.** Receipts are the room's, and so is who is typing: Matrix says that of a room, not of a thread.
+  `ThreadingSupport` stays off, as it would change every room's unread counts.
+
+matrix-sdk 0.19 leaves gaps that keeper closes, and some it does not. With two threads in memory it gives a deletion to
+whichever it finds first; `timeline/deleted.rs` asks the room instead, so an open thread draws the message as deleted and the
+room counts one answer less. Others' edits of a thread's first message, and reactions to it, come to the room's view alone;
+the page draws them in the thread from there. What stays: the count is of the answers this device has read, and is made anew
+only when a sync brings one, so it can lag after a gap in the sync or a deletion while the room was closed; and when the
+server refuses the first message, the SDK drops the older answers that came with it, and Retry fails the same way.
+
+Not there: a list of a room's threads, following one, notifications by thread, a link to one.
+
+`keeper-core/src/account/threads.rs`, `crates/keeper/src/threads_ipc.rs`, `src/components/chat/thread/`,
+`src/lib/ipc/messenger/threads.ts`; the page keeps the open thread in its room's timeline store (`beside`). The composer
+takes `keepsDraft={false}` for text that is not the room's draft.
 
 ## Group rooms and their people
 
