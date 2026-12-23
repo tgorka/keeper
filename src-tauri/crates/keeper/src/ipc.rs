@@ -1529,6 +1529,7 @@ pub(crate) fn to_ipc_error(err: CoreError) -> IpcError {
             SendError::RoomNotFound
             | SendError::NoOpenTimeline
             | SendError::EchoNotFound
+            | SendError::NotSure
             | SendError::Dispatch(_)
             | SendError::Upload(_),
         ) => (IpcErrorCode::SendFailed, true),
@@ -2694,7 +2695,7 @@ pub async fn load_remote_draft(
 ) -> Result<Option<RemoteDraftVm>, IpcError> {
     state
         .accounts
-        .load_remote_draft(&account_id, &room_id)
+        .load_remote_draft(&state.platform, &account_id, &room_id)
         .await
         .map_err(to_ipc_error)
 }

@@ -99,6 +99,7 @@ describe("UndoSendPill", () => {
     ["answeredGone", /^Not sent: .* is gone/],
     ["answeredUnread", /^Not sent yet: .* keeps trying/],
     ["notEncrypted", /^Not sent: .* made encrypted, .* could read this/],
+    ["notSure", /^Not sent yet: .* goes out encrypted\. It keeps trying/],
   ] as const)("says why a reply cannot leave, counts nothing, and offers Undo: %s", async (stuck, why) => {
     act(() => {
       const row = { ...held("id1", -5_000), stuck };

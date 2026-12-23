@@ -216,7 +216,19 @@ impl Told {
         Some(Self(rooms.unwrap_or_default()))
     }
 
-    pub(super) fn holds(&self, room: &RoomId) -> bool {
+    /// Whether `room` is among them; `None` where the store does not tell, which is no
+    /// "no".
+    pub(super) async fn has(room: &Room) -> Option<bool> {
+        let client = room.client();
+        let kept = client.state_store().get_custom_value(TOLD).await.ok()?;
+        let told: HashSet<OwnedRoomId> = match kept {
+            Some(kept) => serde_json::from_slice(&kept).ok()?,
+            None => HashSet::new(),
+        };
+        Some(told.contains(room.room_id()))
+    }
+
+    fn holds(&self, room: &RoomId) -> bool {
         self.0.contains(room)
     }
 

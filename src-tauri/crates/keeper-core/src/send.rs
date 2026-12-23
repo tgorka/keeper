@@ -439,7 +439,10 @@ async fn join(room: &Room) -> Result<(), SendError> {
         Err(e) if room.state() != RoomState::Joined => Err(SendError::Dispatch(format!(
             "could not join the room you were invited to: {e}"
         ))),
-        _ => Ok(()),
+        _ => {
+            sealed::joined_anew(room).await;
+            Ok(())
+        }
     }
 }
 
@@ -766,8 +769,10 @@ pub async fn cancel(timeline: &Timeline, item_key: &str) -> Result<(), SendError
     let gone = timeline.abort_send(&item, target).await;
     gone.map_err(|e| SendError::Dispatch(e.to_string()))?;
     // The SDK stops a room's queue when the server cannot be reached; what the person
-    // took back may be what it stopped at.
-    timeline.room().send_queue().set_enabled(true);
+    // took back may be what it stopped at. The account's own switch comes first.
+    if timeline.room().client().send_queue().is_enabled() {
+        timeline.room().send_queue().set_enabled(true);
+    }
     Ok(())
 }
 

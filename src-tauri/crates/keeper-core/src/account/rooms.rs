@@ -142,6 +142,11 @@ pub struct RoomPeopleVm {
     /// Whether it may change the topic (`m.room.topic`): a room may allow the one
     /// and not the other.
     pub can_set_topic: bool,
+    /// Whether the room is encrypted, which decides what somebody invited now can read of
+    /// what was written before; absent while this device does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub encrypted: Option<bool>,
 }
 
 /// The person `address` names: a Matrix id, or `matrix:u/…` as keeper copies it.
@@ -217,7 +222,7 @@ fn words(message: &str) -> String {
 
 /// What the log is told of `error`: its kind and the status, and nothing the
 /// server, the person or an address says. They are on the page.
-fn kind_of(error: &matrix_sdk::Error) -> (&'static str, Option<u16>) {
+pub(crate) fn kind_of(error: &matrix_sdk::Error) -> (&'static str, Option<u16>) {
     let matrix_sdk::Error::Http(http) = error else {
         return ("not asked", None);
     };
@@ -482,6 +487,11 @@ impl AccountManager {
             can_invite: changes && levels.user_can_invite(me),
             can_rename: changes && levels.user_can_send_state(me, StateEventType::RoomName),
             can_set_topic: changes && levels.user_can_send_state(me, StateEventType::RoomTopic),
+            encrypted: match sealed::known(&room).await {
+                _ if room.encryption_state().is_encrypted() => Some(true),
+                sealed::Known::Open => Some(false),
+                _ => None,
+            },
         })
     }
 

@@ -171,6 +171,10 @@ struct Kept {
     slides_held: bool,
     /// The bytes of each picture and upload, by its name.
     pictures: HashMap<String, String>,
+    /// Each room's account data and state as it stands now, for who asks: by the room
+    /// and the kind.
+    data: HashMap<(String, String), Value>,
+    states: HashMap<(String, String), Value>,
     /// How many files were uploaded.
     uploads: usize,
     /// How many rooms were made here.
@@ -380,6 +384,24 @@ impl Homeserver {
     pub(crate) fn picture(&self, name: &str, bytes: &str) {
         let mut kept = self.kept();
         kept.pictures.insert(name.to_owned(), bytes.to_owned());
+    }
+
+    /// `room`'s account data of `kind` is `content` now, whatever a sync said.
+    pub(crate) fn holds_data(&self, room: &str, kind: &str, content: Value) {
+        let at = (room.to_owned(), kind.to_owned());
+        self.kept().data.insert(at, content);
+    }
+
+    /// What `room`'s account data of `kind` is now.
+    pub(crate) fn data(&self, room: &str, kind: &str) -> Option<Value> {
+        let at = (room.to_owned(), kind.to_owned());
+        self.kept().data.get(&at).cloned()
+    }
+
+    /// `room`'s state of `kind` is `content` now, whatever a sync said.
+    pub(crate) fn holds_state(&self, room: &str, kind: &str, content: Value) {
+        let at = (room.to_owned(), kind.to_owned());
+        self.kept().states.insert(at, content);
     }
 
     /// Every request so far.
@@ -620,7 +642,19 @@ fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
         ("PUT", ["send", _, txn]) => ok(&json!({ "event_id": format!("$sent-{txn}:h") })),
         ("PUT", ["redact", ..]) => ok(&json!({ "event_id": "$redaction:h" })),
         ("PUT", ["state", ..]) => ok(&json!({ "event_id": "$state:h" })),
-        ("PUT", ["account_data", _]) => ok(&json!({})),
+        ("PUT", ["account_data", kind]) => {
+            let at = (room.clone(), (*kind).to_owned());
+            kept.data.insert(at, seen.json());
+            ok(&json!({}))
+        }
+        ("GET", ["account_data", kind]) => {
+            let at = (room.clone(), (*kind).to_owned());
+            kept.data.get(&at).map_or_else(not_found, ok)
+        }
+        ("GET", ["state", kind, ..]) => {
+            let at = (room.clone(), (*kind).to_owned());
+            kept.states.get(&at).map_or_else(not_found, ok)
+        }
         ("PUT", ["typing", _]) | ("POST", ["receipt", ..] | ["read_markers"]) => ok(&json!({})),
         ("POST", ["join"]) => {
             kept.move_member(&room, ME, ME, "join");

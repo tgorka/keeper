@@ -278,13 +278,18 @@ too. The server is not trusted to say which rooms those are (`keeper-core/src/ac
 
 - **A group made in keeper stays encrypted.** keeper remembers which it made, and by name which it asked for and the
   server never confirmed. If the SDK or the server does not call such a group encrypted, no message, reply, file, edit or
-  approval goes there, and the person is told: whoever runs the server could read it, and what the others answer. One held
-  for Undo stays held and says so. What an older keeper left in the queue goes out encrypted. The memory is one sign-in's:
-  after a sign-out the next one believes the server until the group's encryption came.
+  approval goes there, and the person is told: whoever runs the server could read it, and what the others answer. What is
+  held for Undo when that happens stays held, says so, and waits in a table that an earlier keeper does not read. **Only this
+  device knows that**, and only while the person is signed in: another device of theirs, and this one after a sign-out,
+  believe the server until the group's encryption came.
+- **What waits in the queue goes out encrypted or not at all.** Before the queue is switched on, each such group with something
+  waiting is made to be encrypted for the SDK. If keeper cannot do that, or not read what waits, the whole account sends
+  nothing, whoever sends is told, and it is tried again then and at each reconnect (`sealed::start_sending`).
 - **What is not sent stays on this computer**, unless the room is known to be unencrypted (`drafts.rs`; next heading).
 - **The recovery key verifies no identity but the person's own**: one whose private key the server left out, or replaced, is
   not taken for theirs.
-- **An invitation shares no history.** keeper asks for it itself and sends nobody the keys of earlier messages. It takes the
+- **An invitation shares no history.** keeper asks for it itself and sends nobody the keys of earlier messages; the details of
+  a room say so under *Invite someone*. It takes the
   ones that somebody else's client sends along with an invitation to the person.
 
 | What | Where it is at the server | Encrypted | Does the person know |
@@ -296,6 +301,7 @@ too. The server is not trusted to say which rooms those are (`keeper-core/src/ac
 | **A room's name and topic** | state of the room | **no, in an encrypted room too** | **no**: the dialog that makes a group says that the room is encrypted |
 | Who is in a room, who invited or removed whom | state of the room | no | no |
 | Pinned, archived, marked as unread | tags of the room, `m.marked_unread` | no | no |
+| Whom the person writes to directly | `m.direct`: people and rooms by their ids, written when a direct invitation is accepted | no | no |
 | What is muted | the account's push rules | no | no |
 | What was read, that somebody types | receipts, typing notices | no | yes: Incognito holds them back, but for the private mark of what was read |
 | Unsent text of a room known to be unencrypted | `dev.keeper.draft` in the room's account data | no; the room is not either | no |
@@ -311,11 +317,15 @@ on this computer alone.
 - **From the account:** the rooms, their messages, what is pinned, archived, muted, read or marked as unread.
 - **Unsent text, only of a room known to be unencrypted.** Account data is the one place a homeserver keeps such a text for
   other devices, and it is never end-to-end encrypted. In an encrypted room, in one keeper does not know enough of yet and in
-  a group it made encrypted, the text stays in this device's `keeper.db`. One function writes the event
-  (`drafts::put`) and decides that, for the composer, Approvals and Undo alike.
-- **What an older keeper put there is taken back.** Until companion E05 it did not look at whether the room is encrypted. Ten
-  seconds after each start keeper keeps such a text as this device's draft, where it has none, and empties it at the server,
-  one a second. At each start and not once: a device with an older keeper goes on writing them, until it is updated.
+  a group it made encrypted, the text stays on this device. One function writes the event (`drafts::put`), for the composer,
+  Approvals and Undo alike, and it asks the server first whether the room is unencrypted *now*: somebody may have changed that
+  while the person was out of the room or keeper was closed.
+- **What an older keeper put there is taken back** (`account/unsent.rs`). Until companion E05 keeper did not look at whether the
+  room is encrypted. Whenever a sync tells of a room's draft or of its encryption, and once after the start, keeper reads what
+  the server holds now, keeps it here whole, and only then empties the server's. It becomes the room's draft where this device
+  has none; else, or longer than a draft may be, it is offered above the message field (*Edited on another device*). Where
+  the reading or the keeping fails nothing is emptied, and it is tried again. A device with an older keeper goes on writing its
+  text there until it is updated; keeper follows it, one look a second, and lets go of the text once that device sent it.
 - **Nothing else:** the settings, the archive, held sends and drafts of programs are each device's own.
 
 ## What is deleted is gone

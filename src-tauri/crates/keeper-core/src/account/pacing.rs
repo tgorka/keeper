@@ -36,7 +36,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::Instrument as _;
 
-use super::stopping;
+use super::{sealed, stopping};
 
 /// How long a sync runs that was no failure from the start. A server that has nothing
 /// to say lets each request wait for longer than this.
@@ -153,8 +153,11 @@ async fn run(client: Client, sync: Arc<SyncService>, wanted: Wanted) {
         match state {
             State::Running if again => {
                 pace.started(Instant::now());
-                client.send_queue().set_enabled(true).await;
-                tracing::info!("reconnected: send queue re-enabled and unsent requests respawned");
+                if sealed::start_sending(&client).await.is_ok() {
+                    tracing::info!(
+                        "reconnected: send queue re-enabled and unsent requests respawned"
+                    );
+                }
             }
             State::Error(error) => {
                 let pause = pace.failed(Instant::now());

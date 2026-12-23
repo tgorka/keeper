@@ -262,6 +262,14 @@ pub enum SendError {
     )]
     NotEncrypted,
 
+    /// What waits in the account's queue could not be read, or not be made to go out
+    /// encrypted: nothing is sent on the account until it can (companion E05).
+    #[error(
+        "Nothing was sent. keeper could not make sure that what waits on this account goes out \
+         encrypted, so it sends nothing. It tries again by itself; starting keeper anew may help."
+    )]
+    NotSure,
+
     /// The SDK failed to enqueue (or re-drive) the send. The wrapped string is a
     /// non-secret description of the failure — never message plaintext.
     #[error("could not send the message: {0}")]

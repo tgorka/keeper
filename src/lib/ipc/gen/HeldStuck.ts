@@ -5,4 +5,4 @@
  * where the reply belongs, and sends nothing to the room on a guess, or the server
  * could read it where it must not. The person may always undo it.
  */
-export type HeldStuck = "answeredGone" | "answeredUnread" | "notEncrypted";
+export type HeldStuck = "answeredGone" | "answeredUnread" | "notEncrypted" | "notSure";

@@ -2739,6 +2739,9 @@ pub enum HeldStuck {
     /// The group was made here as an encrypted one, and its server says it is none:
     /// whoever runs that could read the message (companion E05).
     NotEncrypted,
+    /// keeper cannot make sure that what waits on this account goes out encrypted, and
+    /// sends nothing on it: it tries again.
+    NotSure,
 }
 
 /// What Undo hands back to the composer for a held send (Stories 8.3, 101.3,

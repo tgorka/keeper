@@ -10,8 +10,8 @@
 //!   asked for and never confirmed ([`asked_for`]). Nothing is handed to the send
 //!   queue for one that the SDK, or the server, does not call encrypted ([`check`]):
 //!   the person is told instead. What was in the queue before keeper started goes out
-//!   encrypted all the same ([`seal_queued`]); once a room is encrypted for the SDK,
-//!   no answer of a server takes that back.
+//!   encrypted all the same, or the account sends nothing ([`start_sending`]); once a room
+//!   is encrypted for the SDK, no answer of a server takes that back.
 //! - **What the person has not sent stays on this computer**, but for a room that is
 //!   known to be unencrypted ([`is_open`]): anything kept for a room at its server is
 //!   readable there.
@@ -19,10 +19,15 @@
 //! The memory is one sign-in's: a sign-out leaves nothing of the account here, and the
 //! next one believes the server until the group's encryption event has come.
 
+use std::time::Duration;
+
+use matrix_sdk::config::RequestConfig;
+use matrix_sdk::ruma::api::client::state::get_state_event_for_key;
+use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::RoomId;
-use matrix_sdk::{Client, EncryptionState, Room, RoomState};
+use matrix_sdk::{Client, EncryptionState, HttpError, Room, RoomState};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
@@ -127,46 +132,142 @@ async fn denied(room: &Room) -> Option<bool> {
         return Some(false);
     }
     // Before the first sync of the room there is nothing the server left out.
-    Some(Told::load(&room.client()).await.holds(room.room_id()))
+    Told::has(room).await
 }
 
-/// Whether a message may be handed to the queue for `room`: not where the room was
-/// made here as an encrypted one and is none by now.
+/// Whether a message may be handed to the queue for `room`: not while the account sends
+/// nothing ([`start_sending`]), nor where the room was made here as an encrypted one and is
+/// none by now.
 pub(crate) async fn check(room: &Room) -> Result<(), SendError> {
-    let unread = || {
-        let why = "keeper could not read whether the room is an encrypted one of its own";
-        SendError::Dispatch(why.to_owned())
-    };
-    if !made_here(room).await.ok_or_else(unread)? {
+    let client = room.client();
+    if !client.send_queue().is_enabled() {
+        // The person asks for it: so it is tried once more.
+        start_sending(&client).await?;
+    }
+    if !made_here(room).await.ok_or(SendError::NotSure)? {
         return Ok(());
     }
     let sealed = room.encryption_state().is_encrypted();
-    if sealed && !denied(room).await.ok_or_else(unread)? {
+    if sealed && !denied(room).await.ok_or(SendError::NotSure)? {
         return Ok(());
     }
     tracing::warn!("a room made here as encrypted is not, by its server: nothing is sent into it");
     Err(SendError::NotEncrypted)
 }
 
-/// Whether `room` is known to be unencrypted, so that its server may keep what the
-/// person has not sent. What this device does not know yet is no yes.
-pub(crate) async fn is_open(room: &Room) -> bool {
-    room.state() == RoomState::Joined
-        && room.encryption_state() == EncryptionState::NotEncrypted
-        && made_here(room).await == Some(false)
+/// What this device knows of whether a server may keep what the person has not sent into
+/// a room: only one that is unencrypted may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Known {
+    /// It is unencrypted, by the last this device was told.
+    Open,
+    /// It is encrypted, or was made here as such, or the person is not in it.
+    Sealed,
+    NotYet,
 }
 
-/// Before the queues start: a message that waits in one, for a room made here that the
-/// SDK does not take for encrypted, is to go out encrypted. An older keeper may have
-/// left it there. Whoever writes the next one is told ([`check`]).
-pub(crate) async fn seal_queued(client: &Client) {
+/// By what is on this device; no server is asked.
+pub(crate) async fn known(room: &Room) -> Known {
+    if room.state() != RoomState::Joined || room.encryption_state().is_encrypted() {
+        return Known::Sealed;
+    }
+    match made_here(room).await {
+        Some(true) => Known::Sealed,
+        Some(false) if room.encryption_state() == EncryptionState::NotEncrypted => Known::Open,
+        _ => Known::NotYet,
+    }
+}
+
+/// Whether `room` is unencrypted by the server's word now, and nothing here says other:
+/// what this device was told may be from before somebody encrypted it.
+pub(crate) async fn is_open(room: &Room) -> bool {
+    known(room).await != Known::Sealed
+        && made_here(room).await == Some(false)
+        && is_encrypted_now(room).await == Some(false)
+}
+
+/// How long a server may take to say it.
+const SAYS: Duration = Duration::from_secs(10);
+
+/// Whether the server says now that `room` is encrypted. A refusal is no "no"; `None`
+/// where nobody answered.
+pub(crate) async fn is_encrypted_now(room: &Room) -> Option<bool> {
+    let request = get_state_event_for_key::v3::Request::new(
+        room.room_id().to_owned(),
+        StateEventType::RoomEncryption,
+        String::new(),
+    );
+    let client = room.client();
+    let once = RequestConfig::new().disable_retry().timeout(SAYS);
+    match client.send(request).with_request_config(once).await {
+        Ok(_) => Some(true),
+        Err(error) if is_none_there(&error) => Some(false),
+        Err(error) => error.as_client_api_error().map(|_| true),
+    }
+}
+
+/// Whether `error` is the server's word that there is no such thing.
+pub(crate) fn is_none_there(error: &HttpError) -> bool {
+    error.client_api_error_kind() == Some(&ErrorKind::NotFound)
+}
+
+/// The person is in `room` again, or for the first time, by an act of theirs here. That
+/// it was unencrypted when they were in it last says nothing, and no sync has told of it
+/// yet: that is forgotten, so whoever sends into it asks the server first. That it was
+/// encrypted is not.
+pub(crate) async fn joined_anew(room: &Room) {
+    if room.encryption_state() != EncryptionState::NotEncrypted {
+        return;
+    }
+    let forgotten = room.update_and_save_room_info(|mut info| {
+        info.mark_encryption_state_missing();
+        (info, Default::default())
+    });
+    if forgotten.await.is_err() {
+        tracing::warn!("a room joined again is still taken for what it was");
+    }
+}
+
+/// Let the account send: the one place that switches its queue on, at its start, after a
+/// reconnect, and when the person sends while it is off.
+///
+/// Off, it is so for the whole account. What waits in it from an earlier run is sent by
+/// the SDK as soon as it is on, room by room, and a room whose encryption the SDK does not
+/// know gets it unencrypted. So first each room of keeper's own that has something waiting
+/// is made to go out encrypted ([`seal_queued`]); where that cannot be done, or not even be
+/// read, nothing is sent at all.
+pub(crate) async fn start_sending(client: &Client) -> Result<(), SendError> {
+    let queue = client.send_queue();
+    if !queue.is_enabled() {
+        if let Err(what) = seal_queued(client).await {
+            tracing::error!(
+                what,
+                "nothing is sent on this account: what waits may go unencrypted"
+            );
+            return Err(SendError::NotSure);
+        }
+    }
+    queue.set_enabled(true).await;
+    Ok(())
+}
+
+/// A message that waits in the queue, for a room made here that the SDK does not take for
+/// encrypted, is to go out encrypted. An older keeper may have left it there. Whoever
+/// writes the next one is told ([`check`]).
+async fn seal_queued(client: &Client) -> Result<(), &'static str> {
     let waiting = client.state_store().load_rooms_with_unsent_requests();
-    for id in waiting.await.unwrap_or_default() {
+    let waiting = waiting.await.map_err(|_| "what waits could not be read")?;
+    for id in waiting {
         let Some(room) = client.get_room(&id) else {
             continue;
         };
-        if room.encryption_state().is_encrypted() || made_here(&room).await == Some(false) {
+        if room.encryption_state().is_encrypted() {
             continue;
+        }
+        match made_here(&room).await {
+            Some(false) => continue,
+            Some(true) => {}
+            None => return Err("which rooms were made here could not be read"),
         }
         let sealed = room.update_and_save_room_info(|mut info| {
             let how = RoomEncryptionEventContent::with_recommended_defaults();
@@ -174,14 +275,10 @@ pub(crate) async fn seal_queued(client: &Client) {
             info.mark_encryption_state_synced();
             (info, Default::default())
         });
-        match sealed.await {
-            Ok(()) => tracing::warn!("what waited for a room made here goes out encrypted"),
-            Err(error) => {
-                tracing::error!(%error, "what waits for a room made here is held back");
-                room.send_queue().set_enabled(false);
-            }
-        }
+        sealed.await.map_err(|_| "a room could not be sealed")?;
+        tracing::warn!("what waited for a room made here goes out encrypted");
     }
+    Ok(())
 }
 
 #[cfg(test)]
