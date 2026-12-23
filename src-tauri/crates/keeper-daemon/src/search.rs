@@ -12,7 +12,8 @@
 //!   ([`HeldTexts`]): the context engine's snapshot, with the vectors it
 //!   brought and under its lease, then the drive's folder, then the file
 //!   cache. A note or a plain text that is in none of them is fetched into the
-//!   cache ([`fetch`]), quietly and as any file is; nothing else is.
+//!   cache ([`keeper_search::fetch`]), quietly and as any file is; nothing else
+//!   is.
 //! - Vectors come from the process's one embedding model, where this build
 //!   has it and the person installed it.
 
@@ -22,24 +23,24 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use keeper_core::hq::{databases, Hq};
+use keeper_files::local::Probes;
+use keeper_files::quiet::Refusals;
 use keeper_files::readers::Arrivals;
 use keeper_files::Files;
 use keeper_graph_api::{SearchIndex, SearchQuestion, SearchRanking};
 use keeper_ports::server::ServerUrl;
 use keeper_ports::{LinkState, Source};
+use keeper_search::fetch::{Drive, Fetcher, Fetching};
 use keeper_search::{Clock, Domain, Embedder, Entry, Indexes, Lease, News, Read, Texts};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 use crate::desktop::Shell;
 
-mod fetch;
 mod server;
 
-use fetch::{Drive, Fetcher, Fetching};
 use server::OnServer;
 
 /// The indexes of a core's live binding, whichever that is.
-#[derive(Default)]
 pub struct Search {
     held: Mutex<Held>,
     /// Told of a binding and of a stop.
@@ -51,6 +52,27 @@ pub struct Search {
     pub(crate) clock: Clock,
     /// What the bindings' fetchers have in common.
     fetching: Arc<Fetching>,
+    /// What no binding asks for again.
+    refusals: Arc<Refusals>,
+}
+
+impl Default for Search {
+    fn default() -> Self {
+        Self {
+            held: Mutex::default(),
+            moved: Condvar::default(),
+            changing: Mutex::default(),
+            clock: Clock::default(),
+            fetching: Arc::new(Fetching::new(Probes::default().space)),
+            refusals: Arc::default(),
+        }
+    }
+}
+
+/// How one binding's texts have what is not here brought.
+pub(crate) struct Bringing {
+    fetcher: Arc<Fetcher>,
+    refusals: Arc<Refusals>,
 }
 
 #[derive(Default)]
@@ -124,10 +146,7 @@ impl Search {
     /// From now on the indexes of what `wanted` answers, in place of those of
     /// the binding before. It returns at once: opening reads the files, tenths
     /// of a second for a large drive, and until then the names answer.
-    pub(crate) fn bind(
-        self: &Arc<Self>,
-        wanted: impl Fn(&Arc<Fetcher>) -> Wanted + Send + 'static,
-    ) {
+    pub(crate) fn bind(self: &Arc<Self>, wanted: impl Fn(&Bringing) -> Wanted + Send + 'static) {
         let Some(binding) = self.next() else {
             return;
         };
@@ -164,7 +183,7 @@ impl Search {
     fn change(
         &self,
         binding: u64,
-        wanted: &dyn Fn(&Arc<Fetcher>) -> Wanted,
+        wanted: &dyn Fn(&Bringing) -> Wanted,
     ) -> (Vec<HeldTexts>, Option<Removed>) {
         let _one_at_a_time = lock(&self.changing);
         let before = {
@@ -179,12 +198,15 @@ impl Search {
         if let Some(before) = before {
             before.stop();
         }
-        let fetcher = Fetcher::new(&self.fetching);
+        let bringing = Bringing {
+            fetcher: Fetcher::new(&self.fetching),
+            refusals: Arc::clone(&self.refusals),
+        };
         let Wanted {
             domains,
             logs,
             removed,
-        } = wanted(&fetcher);
+        } = wanted(&bringing);
         {
             let mut held = lock(&self.held);
             // Bindings follow each other while it is removed: it is one removal.
@@ -202,7 +224,7 @@ impl Search {
         if held.wants(binding) {
             Arc::clone(&indexes).follow();
             held.indexes = Some(indexes);
-            held.fetcher = Some(fetcher);
+            held.fetcher = Some(bringing.fetcher);
         }
         (logs, None)
     }
@@ -285,7 +307,7 @@ impl Search {
     /// For what is fetched, so much more time has passed.
     #[cfg(test)]
     pub(crate) fn skip(&self, time: Duration) {
-        self.fetching.clock.skip(time);
+        self.fetching.skip(time);
     }
 
     /// For what is fetched, so many bytes are free on the disk.
@@ -297,10 +319,7 @@ impl Search {
     /// Whether something is fetched, or waits for it.
     #[cfg(test)]
     pub(crate) fn fetches(&self) -> bool {
-        self.fetching
-            .threads
-            .load(std::sync::atomic::Ordering::SeqCst)
-            > 0
+        self.fetching.threads() > 0
     }
 
     /// Whether an index is open now.
@@ -328,7 +347,7 @@ pub(crate) fn domains(
     server: &str,
     hq: &Arc<Hq>,
     shell: &Arc<dyn Shell>,
-    fetcher: &Arc<Fetcher>,
+    bringing: &Bringing,
 ) -> Wanted {
     let mut wanted = Wanted::default();
     let Ok(Some(address)) = ServerUrl::parse(server) else {
@@ -351,7 +370,7 @@ pub(crate) fn domains(
         if source.replica.state().link == LinkState::Closed {
             continue;
         }
-        let texts = HeldTexts::new(address.as_str(), &source, hq, shell, fetcher);
+        let texts = HeldTexts::new(address.as_str(), &source, hq, shell, bringing);
         if texts.logs_alone() {
             wanted.logs.push(texts);
             continue;
@@ -391,15 +410,15 @@ impl HeldTexts {
         source: &Source,
         hq: &Arc<Hq>,
         shell: &Arc<dyn Shell>,
-        fetcher: &Arc<Fetcher>,
+        bringing: &Bringing,
     ) -> Self {
         let (tell, here) = unbounded_channel();
-        let server = OnServer::new(server, source, hq, shell, fetcher.common(), tell);
+        let server = OnServer::new(server, source, hq, shell, &bringing.refusals, tell);
         Self {
             #[cfg(feature = "native-kce")]
             snapshot: server.snapshot.clone(),
             server: Arc::new(server),
-            fetcher: Arc::clone(fetcher),
+            fetcher: Arc::clone(&bringing.fetcher),
             here: Mutex::new(here),
             domain: source.database.clone(),
             hq: Arc::clone(hq),
@@ -578,7 +597,7 @@ mod tests {
     const SERVER: &str = "https://hq.example/";
 
     /// The one domain `name`, its replica and its index under `dir`.
-    fn one(dir: &Path, name: &str) -> impl Fn(&Arc<Fetcher>) -> Wanted + Send + 'static {
+    fn one(dir: &Path, name: &str) -> impl Fn(&Bringing) -> Wanted + Send + 'static {
         let spec = ReplicaSpec {
             database: name.to_owned(),
             path: dir.join(format!("{name}.sqlite")),

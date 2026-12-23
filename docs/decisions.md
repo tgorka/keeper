@@ -2602,7 +2602,13 @@ this queries - it should be easy to use …)".
   keeps the index brings Markdown, Org, reStructuredText and plain text that is not on the device and
   not lent by the context engine, through the grant and the cache of every other fetch, one file at a
   time. That is a small part of what is only on the server: the rest, source code most of it, stays
-  there. `keeper-cli serve` fetches nothing for its index.
+  there.
+- **Amended 2026-12-23: `keeper-cli serve` fetches them too.** It fetched nothing, so on a computer
+  without a window only the drive its context engine follows was found by its text, and a group's drive
+  beside it by names alone. Owner, on that: "napraw wyszukiwanie po treści notatek w neuradrive na
+  nixi". `serve` keeps an index, so the rule above is its rule as well, with the token it was started
+  with; a verb run once keeps none and fetches nothing. The list of what is fetched is `keeper-search`'s
+  (`fetch`) and what a failure means `keeper-files`' (`quiet`), for both.
 - **Status / owner:** decided and built 2026-12-22; the owner.
 
 ## D-49 — What keeper does has a place on the River, and a pin is a flag

@@ -460,6 +460,8 @@ keeper-cli serve --state <dir> --url <url> --actor <actor> --client <client> \
 
 - `--group-domain` names one of the `--database`s (else exit `3`), never `--home`'s (else exit `2`).
 - It is only read: a write to it is refused under `--writes apply` too.
+- Its notes and plain texts are fetched into `<state>/<group>.files`, so `graph.search` finds them by their text, as it
+  does those of a `--domain` ([search.md](search.md#for-agents-keeper-cli-and-mcp)).
 - Its membership and kind are asked at every call, and what the group does never keeps `--domain`'s domains from being
   served: one that may not be read now is said on stderr, and is served once it may.
 - `--node-context` keeps to the one `--domain`, with or without a `--group-domain` beside it.
