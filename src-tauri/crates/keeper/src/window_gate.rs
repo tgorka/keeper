@@ -157,6 +157,7 @@ pub(crate) const MESSAGES_COMMANDS: &[&str] = &[
     "room_person_remove",
     "room_rename",
     "room_set_topic",
+    "room_uris",
     "rooms_at",
     "send_attachment_bytes",
     "send_attachment_path",

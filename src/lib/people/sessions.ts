@@ -13,7 +13,6 @@ import { toast } from "sonner";
 import { createStore } from "zustand/vanilla";
 import { coreClient, isCoreError } from "@/lib/core";
 import type { DomainVm } from "@/lib/core/gen/operations";
-import { logFailure } from "@/lib/failure";
 import {
   filesReadonlyGet,
   filesReadonlyList,
@@ -23,11 +22,15 @@ import {
 } from "@/lib/ipc/client";
 import type { AddressVm } from "@/lib/ipc/gen/AddressVm";
 import type { SessionLinkKey } from "@/lib/ipc/gen/SessionLinkKey";
-import { roomsAt } from "@/lib/ipc/messenger/addresses";
+import { roomsAt, roomUris } from "@/lib/ipc/messenger/addresses";
 import { sessionLinksEdit } from "@/lib/ipc/messenger/session-links";
 import { nodeLink, parseKeeperLink, pathLink } from "@/lib/links/keeper-link";
+import { accountsStore } from "@/lib/stores/accounts";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import type { Person, RoomRef, SessionLinks } from "./contract";
+import { logCode } from "./people";
+import { mayBeRead } from "./readers";
 
 /** A session as its drive holds it. */
 export interface SessionHere extends SessionLinks {
@@ -168,6 +171,8 @@ export async function pathOfNote({
 
 async function domainsHere(only?: string): Promise<DomainVm[]> {
   const { domains } = await coreClient().call("app.domains", {});
+  const here = new Set(domains.map(driveKey));
+  for (const drive of kept.keys()) if (!here.has(drive)) kept.delete(drive);
   return domains.filter(({ domain }) => only === undefined || domain === only);
 }
 
@@ -243,6 +248,52 @@ async function listsIn(
   return { held, whole: !more };
 }
 
+/**
+ * What was read of each drive's lists, by the revision its graph had then: another chat asks the same.
+ * It goes with the drive, and whenever this device's domains or the person's accounts change; a drive
+ * that does not answer is read anew too, for nobody says that it is the same one that comes back.
+ */
+type Kept = Map<ListKey, { revision: string; read: ReturnType<typeof listsIn> }>;
+let kept = new Map<string, Kept>();
+/** Another map, so that what is being read now, of the drives before, is not kept among the new ones. */
+const forget = () => {
+  kept = new Map();
+};
+const driveKey = ({ server, domain }: DomainVm) => JSON.stringify([server, domain]);
+shellRegistryStore.subscribe(forget);
+accountsStore.subscribe((now, before) => {
+  if (now.accounts !== before.accounts) forget();
+});
+
+/** The revision of a drive's graph on this device, from a question that is only checked and answers no row. */
+async function revisionHere(target: DomainVm): Promise<string> {
+  const { revision } = await coreClient().call("graph.cypher", {
+    target,
+    query: "RETURN 1",
+    check: true,
+  });
+  return revision;
+}
+
+/** {@link listsIn}, read again only when the drive's graph moved. */
+async function listsOf(target: DomainVm, key: ListKey): ReturnType<typeof listsIn> {
+  const drive = driveKey(target);
+  const here = kept;
+  try {
+    const revision = await revisionHere(target);
+    const had = here.get(drive)?.get(key);
+    if (had?.revision === revision) return await had.read;
+    // Kept before it is read: whoever asks meanwhile waits for the same answer. One that is newer than
+    // `revision` is read once more, and never the other way round.
+    const read = listsIn(target, key);
+    here.set(drive, (here.get(drive) ?? new Map()).set(key, { revision, read }));
+    return await read;
+  } catch (raw: unknown) {
+    here.delete(drive);
+    throw raw;
+  }
+}
+
 /** The documents with `key` in every drive here, or in `only` one domain's. */
 async function lists(
   key: ListKey,
@@ -250,12 +301,12 @@ async function lists(
 ): Promise<{ held: Candidate[]; unread: string[] }> {
   const asked = await domainsHere(only);
   if (only !== undefined && asked.length === 0) return { held: [], unread: [only] };
-  const read = await Promise.allSettled(asked.map((target) => listsIn(target, key)));
+  const read = await Promise.allSettled(asked.map((target) => listsOf(target, key)));
   const held: Candidate[] = [];
   const unread: string[] = [];
   read.forEach((one, at) => {
     if (one.status === "fulfilled") held.push(...one.value.held);
-    else logFailure("sessions.lists")(one.reason);
+    else logCode("sessions.lists")(one.reason);
     if (one.status === "rejected" || !one.value.whole) unread.push(asked[at].domain);
   });
   return { held, unread };
@@ -273,7 +324,7 @@ function zonesAsked(): Zones {
     const role = asked.get(key) ?? filesRoles(domain, drive).then((roles) => roles[SESSIONS_ROLE]);
     asked.set(key, role);
     const kept = await role.catch((raw: unknown) => {
-      logFailure("sessions.zone")(raw);
+      logCode("sessions.zone")(raw);
       return undefined;
     });
     return kept === undefined || kept === zone;
@@ -323,7 +374,7 @@ async function sessionsAmong(
       const session = await sessionOf(one, inZone);
       if (session !== null) sessions.push(session);
     } catch (raw: unknown) {
-      logFailure("sessions.folder")(raw);
+      logCode("sessions.folder")(raw);
       failed.add(one.target.domain);
     }
   }
@@ -341,10 +392,8 @@ export async function sessionsOfRoom(roomId: string): Promise<SessionsRead<RoomS
   const listing = held.filter(({ rooms }) => rooms.length > 0);
   if (listing.length === 0) return { sessions: [], unread };
   const addresses = [...new Set(listing.flatMap(({ rooms }) => rooms))];
-  const [own, ...read] = await roomsAt([roomId, ...addresses]);
-  const same = new Set(
-    read.filter(({ uri }) => uri !== null && uri === own.uri).map(({ address }) => address),
-  );
+  const [own, ...uris] = await roomUris([roomId, ...addresses]);
+  const same = new Set(addresses.filter((_, at) => uris[at] !== null && uris[at] === own));
   const leads = (rooms: readonly string[]) => [
     ...new Set(rooms.filter((address) => same.has(address))),
   ];
@@ -449,7 +498,7 @@ async function followed(
     const link = node && nodeLink(session.domain, node.id);
     return { ...entry, state: "here", name: node?.title.trim() || name, link };
   } catch (raw: unknown) {
-    logFailure("sessions.person")(raw);
+    logCode("sessions.person")(raw);
     return { ...entry, state: "unread" };
   }
 }
@@ -493,7 +542,7 @@ export async function projectLinks(projects: readonly string[]): Promise<{
   let read: AddressVm[] | null = [];
   if (addresses.size > 0) {
     read = await roomsAt([...addresses]).catch((raw: unknown) => {
-      logFailure("sessions.rooms")(raw);
+      logCode("sessions.rooms")(raw);
       return null;
     });
   }
@@ -592,7 +641,7 @@ export async function activeSessions(only?: string): Promise<{
           choices.push({ domain, drive, path: entry.path, name: entry.name });
         }
       } catch (raw: unknown) {
-        logFailure("sessions.active")(raw);
+        logCode("sessions.active")(raw);
         unread.add(domain);
       }
     }),
@@ -620,6 +669,8 @@ export async function sessionAt({
 const CHANGED =
   "This session's README has just changed. Look at what it lists now, and try once more if you still want to.";
 const ON_ITS_WAY = "Try again when it is on the drive.";
+/** The person was told who reads the drive, and said no: nothing failed, so nobody need tell them. */
+export const NOT_WANTED = "Nothing was written.";
 const NOT_BACK =
   "The last change made here has not come back from the drive yet, and this one could undo it. Try again in a moment.";
 const NOT_LISTED =
@@ -728,7 +779,7 @@ async function toWrite(
   value: string,
 ): Promise<{ entry: string } | string> {
   if (key === "rooms") {
-    const [{ uri }] = await roomsAt([value]);
+    const [uri] = await roomUris([value]);
     return uri === null ? "This is no room's address." : { entry: uri };
   }
   const outside = `keeper adds only a note of the session's own drive, ${target.domain}.`;
@@ -740,7 +791,7 @@ async function toWrite(
 }
 
 async function write(
-  { domain, node }: SessionLinks,
+  { domain, node, title }: SessionLinks,
   key: SessionLinkKey,
   value: string,
   remove: boolean,
@@ -768,6 +819,10 @@ async function write(
     readAgain();
     return null;
   }
+  // Everyone with the drive reads what is added; what is taken out they had read already.
+  if (!remove && !(await mayBeRead(target, { drive, session: title, key, entry: written.entry }))) {
+    return NOT_WANTED;
+  }
   // `files.put` takes no revision to write over, only what is there when it runs: it is read once more,
   // right before.
   const now = await readNow(target, place);
@@ -794,7 +849,7 @@ async function write(
     });
     if (!kept.ok) toast(NOT_ON_THE_MAP);
   } catch (raw: unknown) {
-    logFailure("sessions.map")(raw);
+    logCode("sessions.map")(raw);
     toast(NOT_ON_THE_MAP);
   }
   readAgain();
@@ -817,7 +872,7 @@ export function linkToSession(
     try {
       return await write(session, key, value, remove);
     } catch (raw: unknown) {
-      logFailure("sessions.link")(raw);
+      logCode("sessions.link")(raw);
       return syncErrorMessage(raw, NOT_SAVED);
     }
   });
@@ -836,7 +891,7 @@ export async function takeOut(
   if (refusal !== null) return refusal;
   const putBack = async () => {
     const why = await linkToSession(session, key, written);
-    if (why !== null) toast.error(why);
+    if (why !== null && why !== NOT_WANTED) toast.error(why);
   };
   toast(`Taken out of “${session.title}”.`, {
     action: leads ? { label: "Undo", onClick: () => void putBack() } : undefined,
@@ -847,6 +902,7 @@ export async function takeOut(
 /** Test-only: forget what was written here. */
 export function resetSessionLinksForTest(): void {
   sent.clear();
+  forget();
   writing = Promise.resolve();
   sessionLinksStore.setState({ round: 0 });
 }

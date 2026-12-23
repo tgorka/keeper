@@ -267,6 +267,8 @@ mod messages_window;
 mod people_ipc;
 mod rooms_ipc;
 mod session_links_ipc;
+// D-52: who reads a drive, and the person's yes to write a room or a person there.
+mod drive_readers_ipc;
 mod threads_ipc;
 // What the river map keeps for the person on this device: its flags, kept
 // searches and seen notices (epic-journey-places, JP/AD-2).
@@ -1302,6 +1304,7 @@ pub fn run_with(mode: Mode) {
                 companion_ipc::companion_open,
                 // D-52: the messenger beside the companion.
                 addresses_ipc::rooms_at,
+                addresses_ipc::room_uris,
                 messages_window::messages_open,
                 messages_window::conversation_room,
                 messages_window::room_drafts_subscribe,
@@ -1313,6 +1316,8 @@ pub fn run_with(mode: Mode) {
                 rooms_ipc::room_rename,
                 people_ipc::people_rooms,
                 session_links_ipc::session_links_edit,
+                drive_readers_ipc::drive_readers,
+                drive_readers_ipc::drive_readers_agree,
                 journey_places::journey_places_get,
                 journey_places::journey_places_change,
                 // Registered on every platform, unlike the rest of the sync

@@ -420,14 +420,15 @@ fn the_messages_operations_are_the_persons_two_windows() {
 }
 
 /// E05-REQ-08: the messenger's commands beside the companion, from each window:
-/// opening the messages window, making a group room, a person's rooms and a
-/// session's links are the main window's; a room, its drafts, its thread and its
+/// opening the messages window, making a group room, a person's rooms, a
+/// session's links and who reads their drive are the main window's; a room, its drafts, its thread and its
 /// people both windows'; the detached Atlas has none.
 #[test]
 fn the_messengers_commands_are_the_windows_the_contract_names() {
     let all = registered();
     let both = [
         "rooms_at",
+        "room_uris",
         "conversation_room",
         "room_drafts_subscribe",
         "attachment_pick",
@@ -441,6 +442,8 @@ fn the_messengers_commands_are_the_windows_the_contract_names() {
         "room_create",
         "people_rooms",
         "session_links_edit",
+        "drive_readers",
+        "drive_readers_agree",
     ];
     for name in both.iter().chain(&mains) {
         assert!(all.iter().any(|n| n == name), "{name} is registered");

@@ -43,8 +43,8 @@ real one.
 | `messages.draft` | no | no | no | yes | no |
 | `messages.drafts`, `messages.next`, `messages.settle` | yes | yes | no | no | no |
 | `app.domains`, `files.ls`, `graph.cypher`, `graph.view_node` | yes | yes | yes | by the person's settings | by the person's settings |
-| `messages_open`, `room_create`, `people_rooms`, `session_links_edit`, `draft_mirror_subscribe` | yes | no | no | no | no |
-| `rooms_at`, `conversation_room`, `room_drafts_subscribe`, `attachment_pick`, `thread_subscribe`, `room_people`, `room_person_remove`, `room_rename` | yes | yes | no | no | no |
+| `messages_open`, `room_create`, `people_rooms`, `session_links_edit`, `drive_readers`, `drive_readers_agree`, `draft_mirror_subscribe` | yes | no | no | no | no |
+| `rooms_at`, `room_uris`, `conversation_room`, `room_drafts_subscribe`, `attachment_pick`, `thread_subscribe`, `room_people`, `room_person_remove`, `room_rename` | yes | yes | no | no | no |
 
 What a door does not reach it answers as an unknown operation, and neither `describe`, `app.capabilities` nor
 `app.modules` names it there. The messages window's whole list is `MESSAGES_COMMANDS` and `MESSAGES_OPERATIONS` in
@@ -68,6 +68,8 @@ take an account and a room id. `rooms_at {addresses}` goes from the one to the o
 (`keeper-core/src/account/addresses.rs`, `src/lib/ipc/messenger/addresses.ts`): for each address the form keeper writes,
 and each account that is in the room, with its name, network and how many are in it. A bare room id is an address too, so
 the address of an open room is the `uri` of its id. It asks no server, and the page never reads or makes an address.
+Whether two addresses are of one room `room_uris {addresses}` tells: the written form of each alone, with no room looked
+up. A room is looked up for the row that shows it.
 
 ## The messages window
 
@@ -220,14 +222,24 @@ one:
   `<zone>/archive/<year>/<name>`. In the main window the zone is the folder the drive's `sessions` role names. The shape is
   the whole test where no role says more: in the messages window, which may not ask for one, and in the main window for a
   drive that names no such folder or did not answer for its roles.
-- Rooms are compared by the `uri` of `rooms_at`, so two ways of writing one address are one room. A path in `people` is
+- What was read of a drive's lists is kept by the revision of its graph, which each question asks for first (a
+  `graph.cypher` that is only checked): however many chats are opened, a drive is read again when its graph moved and not
+  before. It goes with the drive, and whenever this device's domains or the person's accounts change.
+- Rooms are compared by `room_uris`, so two ways of writing one address are one room. A path in `people` is
   asked for only when it is a plain one, by the rule of `keeper://` links.
 - `session_links_edit` changes the text and nothing else (`crates/keeper/src/session_links_ipc.rs`). It writes a room as
   `rooms_at` writes its `uri`, and no path with a backslash or a control character: it could not take that one out again.
 - `linkToSession` reads the README and its `revision`, has it changed, reads both again right before `files.put`, and tells
   the graph with `sync_document`. `files.put` takes no revision to write over: a change that comes between that last look
   and the put is written over, unless this device has not heard of it, and then the drive keeps both (`conflict_copy`).
-- It changes no text that is not the last one: none while a file of that folder waits in this device's queue, and none while
+- **Everyone with the drive reads what is added**, agents too, and a room's address names its server. So before
+  `linkToSession` adds a room or a person the person is told who reads that drive and says yes
+  (`src/lib/people/readers.ts`; `readers-question.tsx` shows it over whatever asked). The readers are the companion's, from
+  the domain's directory (`keeper-daemon/src/drive_readers.rs`), of the server and as the person this device is paired
+  with now. A yes is kept in `wire/state.db` for that drive and exactly those readers, by digests that name nobody: with
+  anyone more or fewer it is asked again, and also when they changed under the question. When keeper does not know who reads
+  it, it says so and asks each time. Where nobody can be asked nothing is written. Taking out asks nothing.
+- `linkToSession` changes no text that is not the last one: none while a file of that folder waits in this device's queue, and none while
   the drive still answers the revision that was last written over from here. It waits five seconds for a later one, then says
   so and writes nothing, however often it is asked. One that had waited in the queue holds the README back once: the drive may
   have refused it since.

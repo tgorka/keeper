@@ -2,16 +2,24 @@
 import type { InboxRoomVm } from "@/lib/ipc/client";
 import type { AddressVm } from "@/lib/ipc/gen/AddressVm";
 
-/** `rooms_at` over `rooms`. The rig reads the plain form alone; Rust reads the whole scheme. */
-export function roomsAtFake(rooms: readonly InboxRoomVm[], addresses: readonly string[]) {
-  return addresses.map((address): AddressVm => {
+/** `room_uris`. The rig reads the plain form alone; Rust reads the whole scheme. */
+export const roomUrisFake = (addresses: readonly string[]): (string | null)[] =>
+  addresses.map((address) => {
     const id = /^(?:matrix:roomid\/|!)([^/?#\s]+)$/.exec(address.trim())?.[1];
-    if (id === undefined) return { address, uri: null, rooms: [] };
+    return id === undefined ? null : `matrix:roomid/${id}`;
+  });
+
+/** `rooms_at` over `rooms`. */
+export function roomsAtFake(rooms: readonly InboxRoomVm[], addresses: readonly string[]) {
+  const uris = roomUrisFake(addresses);
+  return addresses.map((address, at): AddressVm => {
+    const uri = uris[at];
+    if (uri === null) return { address, uri, rooms: [] };
     return {
       address,
-      uri: `matrix:roomid/${id}`,
+      uri,
       rooms: rooms
-        .filter(({ roomId }) => roomId === `!${id}`)
+        .filter(({ roomId }) => uri === `matrix:roomid/${roomId.slice(1)}`)
         .map(({ accountId, roomId, displayName, network }) => ({
           accountId,
           roomId,

@@ -199,7 +199,7 @@ import {
   mediaBlockMockHandlers,
 } from "./media-block-fixture";
 import { messagesCall, messengerHandlers } from "./messenger";
-import { roomsAtFake } from "./messenger/addresses";
+import { roomsAtFake, roomUrisFake } from "./messenger/addresses";
 import {
   MOCK_ACTIONS,
   MOCK_LINUX,
@@ -10596,6 +10596,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   ...sessionHandlers,
   ...peopleHandlers,
   ...messengerHandlers,
+  room_uris: ({ addresses }) => roomUrisFake(addresses as string[]),
   rooms_at: ({ addresses }) => roomsAtFake(CHAT_ROWS, addresses as string[]),
   ...instanceHandlers,
   git_retirement_notice: () => mockGitRetirementNotice,

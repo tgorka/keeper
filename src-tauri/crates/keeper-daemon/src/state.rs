@@ -189,6 +189,7 @@ impl StateStore {
         )
         .and_then(|()| crate::companion::tables(&conn))
         .and_then(|()| conn.execute_batch(crate::messages::TABLES))
+        .and_then(|()| conn.execute_batch(crate::drive_readers::TABLES))
         .map_err(sqlite)?;
         let this = Self {
             conn: Mutex::new(conn),

@@ -15,7 +15,11 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   filesRoles: vi.fn(async () => ({ sessions: "60-sessions" })),
   frontendErrorReport: vi.fn(async () => undefined),
 }));
-vi.mock("@/lib/ipc/messenger/addresses", () => ({ roomsAt: vi.fn() }));
+vi.mock("@/lib/ipc/messenger/addresses", () => ({ roomsAt: vi.fn(), roomUris: vi.fn() }));
+vi.mock("@/lib/ipc/messenger/drive-readers", () => ({
+  driveReaders: vi.fn(async () => ({ readers: [], agreed: true })),
+  driveReadersAgree: vi.fn(async () => true),
+}));
 vi.mock("@/lib/ipc/messenger/session-links", () => ({ sessionLinksEdit: vi.fn() }));
 
 import { toast } from "sonner";
@@ -26,13 +30,18 @@ import {
   filesReadonlyRoots,
   filesReadonlyText,
   filesRoles,
+  frontendErrorReport,
   type InboxRoomVm,
   type ReadOnlyListingVm,
   type ReadOnlyRootVm,
+  type ShellRegistryVm,
 } from "@/lib/ipc/client";
-import { roomsAt } from "@/lib/ipc/messenger/addresses";
+import { roomsAt, roomUris } from "@/lib/ipc/messenger/addresses";
+import { driveReaders, driveReadersAgree } from "@/lib/ipc/messenger/drive-readers";
 import { sessionLinksEdit } from "@/lib/ipc/messenger/session-links";
-import { roomsAtFake } from "../../../dev/messenger/addresses";
+import { accountsStore } from "@/lib/stores/accounts";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
+import { roomsAtFake, roomUrisFake } from "../../../dev/messenger/addresses";
 import {
   editFake,
   type FakeDocument,
@@ -40,12 +49,14 @@ import {
   sessionReadme,
 } from "../../../dev/messenger/session-links";
 import type { SessionLinks } from "./contract";
+import { hostReaders, readersStore } from "./readers";
 import {
   activeSessions,
   asWritten,
   linkToSession,
   MOST_FOLLOWED,
   MOST_SENT,
+  NOT_WANTED,
   pathOfNote,
   projectLinks,
   resetSessionLinksForTest,
@@ -91,10 +102,15 @@ const sentence = (work: Promise<unknown>) =>
 
 beforeEach(() => {
   resetSessionLinksForTest();
+  vi.mocked(driveReaders).mockReset().mockResolvedValue({ readers: [], agreed: true });
+  vi.mocked(driveReadersAgree).mockReset().mockResolvedValue(true);
   vi.mocked(toast).mockClear();
   vi.mocked(roomsAt)
     .mockClear()
     .mockImplementation(async (addresses) => roomsAtFake(inbox, addresses));
+  vi.mocked(roomUris)
+    .mockClear()
+    .mockImplementation(async (addresses) => roomUrisFake(addresses));
   vi.mocked(sessionLinksEdit).mockImplementation(async (...edit) => editFake(...edit));
 });
 
@@ -166,7 +182,7 @@ describe("the sessions of a room", () => {
   it("are asked for with no address when no session lists one", async () => {
     drives(sessionReadme("harbor", HARBOR, { t3_projects: ["env/p"] }));
     expect(await sessionsOf(ROOM)).toEqual([]);
-    expect(roomsAt).not.toHaveBeenCalled();
+    expect(roomUris).not.toHaveBeenCalled();
   });
 
   it("are never said to be none while a drive could not be read", async () => {
@@ -181,6 +197,84 @@ describe("the sessions of a room", () => {
     expect(await sentence(sessionsOf(ROOM))).toBe(
       "keeper could not read every session of harbor and family.",
     );
+  });
+});
+
+describe("the lists of a drive", () => {
+  const TEN = Array.from({ length: 10 }, (_, at) => `!r${at}:h`);
+  const uri = (roomId: string) => `matrix:roomid/${roomId.slice(1)}`;
+  const two = () =>
+    drives(
+      sessionReadme("harbor", HARBOR, { rooms: TEN.map(uri) }),
+      sessionReadme("family", "active/2026-12-21-boat", { rooms: [PIER] }),
+    );
+  const titles = async (roomId = ROOM.roomId) =>
+    (await sessionsOfRoom(roomId)).sessions.map(({ title }) => title);
+
+  it("are read once for ten rooms opened in a row, and no room is looked up", async () => {
+    const fake = two();
+    for (const roomId of TEN) expect(await titles(roomId)).toEqual(["2026-12-20-harbor"]);
+    // Once a drive.
+    expect(fake.lists()).toBe(2);
+    expect(roomsAt).not.toHaveBeenCalled();
+  });
+
+  it("are read once for ten rooms asked about at once", async () => {
+    const fake = two();
+    const found = await Promise.all(TEN.map((roomId) => titles(roomId)));
+    expect(found.every(([title]) => title === "2026-12-20-harbor")).toBe(true);
+    expect(fake.lists()).toBe(2);
+  });
+
+  it("are read again at once for the drive that changed, and for no other", async () => {
+    const fake = two();
+    expect(await titles()).toEqual(["2026-12-21-boat"]);
+    const session = { domain: "harbor", node: `n:harbor:${README}`, title: "Harbor", active: true };
+    const links = { ...session, rooms: [], people: [], projects: [] };
+    expect(await linkToSession(links, "rooms", ROOM.roomId)).toBeNull();
+    expect(await titles()).toEqual(["2026-12-21-boat", "2026-12-20-harbor"]);
+    expect(await linkToSession(links, "rooms", PIER, true)).toBeNull();
+    expect(await titles()).toEqual(["2026-12-21-boat"]);
+    // Two drives, and one of them twice again.
+    expect(fake.lists()).toBe(4);
+  });
+
+  it("are not kept when they could not be read", async () => {
+    const fake = two();
+    await titles();
+    fake.away.add("family");
+    expect(await sessionsOfRoom(ROOM.roomId)).toEqual({ sessions: [], unread: ["family"] });
+    fake.away.clear();
+    expect(await titles()).toEqual(["2026-12-21-boat"]);
+    // Whether it is the same drive that came back nobody says: it is read anew.
+    expect(fake.lists()).toBe(3);
+  });
+
+  it("go with the drive", async () => {
+    const before = two();
+    expect(await titles()).toEqual(["2026-12-21-boat"]);
+    before.leave("family");
+    expect(await titles()).toEqual([]);
+    // Another drive of the same name, whose graph happens to be at the same revision.
+    const fake = drives(sessionReadme("family", "active/2026-12-22-other", { rooms: [PIER] }));
+    expect(await titles()).toEqual(["2026-12-22-other"]);
+    expect(fake.lists()).toBe(1);
+  });
+
+  it.each([
+    ["the account", () => accountsStore.getState().clear()],
+    [
+      "this device's domains",
+      () =>
+        shellRegistryStore.getState().applyRegistry({ views: [] } as unknown as ShellRegistryVm),
+    ],
+  ])("go when %s changed, though nothing was asked meanwhile", async (_, changes) => {
+    two();
+    expect(await titles()).toEqual(["2026-12-21-boat"]);
+    changes();
+    const fake = drives(sessionReadme("family", "active/2026-12-22-other", { rooms: [PIER] }));
+    expect(await titles()).toEqual(["2026-12-22-other"]);
+    expect(fake.lists()).toBe(1);
   });
 });
 
@@ -512,6 +606,165 @@ describe("adding to a session and taking out of it", () => {
       expect(await linked(6_000, of(1), "rooms", "!x:h")).toMatch(NOT_BACK);
       expect(await linked(0, of(0), "rooms", "!x:h")).toBeNull();
     });
+  });
+
+  describe("where others can read it", () => {
+    const AT = { server: "https://hq.example", domain: "harbor", drive: "harbor" };
+    const one = (id: string, name: string, agent = false) => ({ id, name, agent });
+    const [anaReads, scribe] = [one("a1", "Ana"), one("g1", "Scribe", true)];
+    const question = () => readersStore.getState().question;
+    const comes = () => vi.waitFor(() => expect(question()).not.toBeNull());
+    let leave = () => {};
+    beforeEach(() => {
+      const release = hostReaders();
+      leave = () => {
+        leave = () => {};
+        release();
+      };
+      vi.mocked(driveReaders).mockResolvedValue({ readers: [anaReads, scribe], agreed: false });
+    });
+    afterEach(() => leave());
+
+    it.each([
+      ["rooms", ROOM.roomId, PIER],
+      ["people", ANA, ANA],
+    ] as const)("names who reads the drive before it writes %s, and writes on the yes", async (key, value, entry) => {
+      const fake = harbor();
+      const writes = linkToSession(session, key, value);
+      await comes();
+      expect(question()).toMatchObject({
+        domain: "harbor",
+        drive: "harbor",
+        session: "Harbor",
+        key,
+        entry,
+        readers: [anaReads, scribe],
+        moved: false,
+      });
+      expect(puts(fake)).toEqual([]);
+      question()?.answer(true);
+      expect(await writes).toBeNull();
+      // The yes is to those who were named, on that very drive.
+      expect(vi.mocked(driveReadersAgree).mock.calls).toEqual([[AT, ["a1", "g1"]]]);
+      expect(vi.mocked(driveReaders).mock.calls).toEqual([[AT]]);
+      expect(fake.at(README)).toContain(`${key}: ["${entry}"]`);
+      expect(question()).toBeNull();
+    });
+
+    it("writes nothing on a no, and remembers none", async () => {
+      const fake = harbor();
+      const writes = linkToSession(session, "rooms", PIER);
+      await comes();
+      question()?.answer(false);
+      expect(await writes).toBe(NOT_WANTED);
+      expect(puts(fake)).toEqual([]);
+      expect(driveReadersAgree).not.toHaveBeenCalled();
+    });
+
+    it("asks nobody who said yes to them already, and nobody about what is taken out", async () => {
+      const fake = harbor();
+      vi.mocked(driveReaders).mockResolvedValue({ readers: [anaReads], agreed: true });
+      expect(await linkToSession(session, "rooms", PIER)).toBeNull();
+      // Listed already: nothing is written, so nothing is asked.
+      vi.mocked(driveReaders).mockResolvedValue({ readers: [anaReads, scribe], agreed: false });
+      expect(await linkToSession(session, "rooms", PIER)).toBeNull();
+      expect(await linkToSession(session, "rooms", PIER, true)).toBeNull();
+      expect(driveReaders).toHaveBeenCalledTimes(1);
+      expect(puts(fake)).toHaveLength(2);
+    });
+
+    it("asks again, of those who read it now, when they changed under the question", async () => {
+      const fake = harbor();
+      vi.mocked(driveReadersAgree).mockResolvedValueOnce(false);
+      const writes = linkToSession(session, "rooms", PIER);
+      await comes();
+      const bo = one("b1", "Bo");
+      vi.mocked(driveReaders).mockResolvedValue({ readers: [anaReads, bo], agreed: false });
+      question()?.answer(true);
+      await comes();
+      expect(question()).toMatchObject({ readers: [anaReads, bo], moved: true });
+      expect(puts(fake)).toEqual([]);
+      question()?.answer(true);
+      expect(await writes).toBeNull();
+      expect(vi.mocked(driveReadersAgree).mock.lastCall).toEqual([AT, ["a1", "b1"]]);
+    });
+
+    it.each([
+      ["rejects", () => Promise.reject({ message: "no directory of harbor" })],
+      ["is not known", () => Promise.resolve({ readers: null, agreed: false })],
+    ])("says so and asks each time while who reads it %s", async (_, answers) => {
+      const fake = harbor();
+      vi.mocked(driveReaders).mockImplementation(answers);
+      for (const room of [PIER, "matrix:roomid/quay:h"]) {
+        const writes = linkToSession(session, "rooms", room);
+        await comes();
+        expect(question()?.readers).toBeNull();
+        question()?.answer(true);
+        expect(await writes).toBeNull();
+      }
+      expect(puts(fake)).toHaveLength(2);
+      expect(driveReadersAgree).not.toHaveBeenCalled();
+    });
+
+    it("looks at the README once more after the yes", async () => {
+      const fake = harbor();
+      const writes = linkToSession(session, "rooms", PIER);
+      await comes();
+      fake.edit(README, `${before}more\n`);
+      question()?.answer(true);
+      expect(await writes).toMatch(/has just changed/);
+      expect(puts(fake)).toEqual([]);
+    });
+
+    it.each([
+      ["the account", () => accountsStore.getState().clear()],
+      ["the domains", () => shellRegistryStore.setState({ registry: null })],
+      ["whoever asks", () => leave()],
+    ])("takes the names off the screen, and writes nothing, when %s went", async (_, goes) => {
+      const fake = harbor();
+      const writes = linkToSession(session, "rooms", PIER);
+      await comes();
+      goes();
+      expect(question()).toBeNull();
+      expect(await writes).toBe(NOT_WANTED);
+      expect(puts(fake)).toEqual([]);
+    });
+
+    it("names nobody whose account went while they were looked up", async () => {
+      const fake = harbor();
+      let tell = (_: { readers: (typeof anaReads)[]; agreed: boolean }) => {};
+      vi.mocked(driveReaders).mockReturnValue(
+        new Promise((resolve) => {
+          tell = resolve;
+        }),
+      );
+      const writes = linkToSession(session, "rooms", PIER);
+      await vi.waitFor(() => expect(driveReaders).toHaveBeenCalled());
+      accountsStore.getState().clear();
+      tell({ readers: [anaReads], agreed: true });
+      expect(await writes).toBe(NOT_WANTED);
+      expect(puts(fake)).toEqual([]);
+      expect(question()).toBeNull();
+    });
+
+    it("writes nothing where the person cannot be asked", async () => {
+      const fake = harbor();
+      leave();
+      expect(await linkToSession(session, "rooms", PIER)).toMatch(/could not ask you/);
+      expect(puts(fake)).toEqual([]);
+    });
+  });
+
+  it("puts no word of a drive's own into the log, only what kind of failure it was", async () => {
+    const fake = harbor();
+    vi.mocked(frontendErrorReport).mockClear();
+    fake.away.add("harbor");
+    // One it has not said before: a failure is logged once.
+    fake.says = { reason: "graph_closed", words: "60-sessions/active/secret of harbor" };
+    expect((await sessionsOfRoom(ROOM.roomId)).unread).toEqual(["harbor"]);
+    const logged = JSON.stringify(vi.mocked(frontendErrorReport).mock.calls);
+    expect(logged).toContain("UNAVAILABLE/graph_closed");
+    expect(logged).not.toContain("secret");
   });
 
   it("adds nothing that leads nowhere, and no note of another drive", async () => {

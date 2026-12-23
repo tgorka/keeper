@@ -1,7 +1,7 @@
 /** When what the sessions list is read again (D-52): `sessions.ts` says what is read. */
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useStore } from "zustand";
-import { logFailure } from "@/lib/failure";
+import { logCode } from "./people";
 import { sessionLinksStore } from "./sessions";
 
 /** What could not be read is asked for again after these: just after keeper starts, a drive is late. */
@@ -69,7 +69,7 @@ export function useSessionsRead<T extends { unread: readonly string[] }>(
       },
       (raw: unknown) => {
         if (!live) return;
-        logFailure("sessions.read")(raw);
+        logCode("sessions.read")(raw);
         setState(({ found }) => ({ found, failed: true }));
         later();
       },

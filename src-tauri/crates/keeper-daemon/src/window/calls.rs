@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{hq_refusal, refusal, DeviceDirectory, WindowHost};
+use crate::drive_readers::{self, DriveAt};
 use crate::ports;
 
 /// Where the window writes a pasted attachment for `attach_bytes_file`,
@@ -108,6 +109,8 @@ pub const COMMANDS: &[&str] = &[
     "files_sync_now",
     "files_path",
     "files_readonly_roots",
+    "drive_readers",
+    "drive_readers_agree",
     "files_readonly_list",
     "files_readonly_get",
     "files_rename",
@@ -194,6 +197,7 @@ macro_rules! args {
 }
 
 args!(NoArgs {});
+args!(Agree { at: DriveAt, readers_seen: Vec<String> });
 args!(Url { url: String });
 args!(ClientId { client_id: String });
 args!(Patch {
@@ -1011,6 +1015,22 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
             read_args::<NoArgs>(args)?;
             blocking_with(host, move |hq| Ok(readonly_roots(&hq))).await
         }
+        "drive_readers" => {
+            let at: DriveAt = read_args(args)?;
+            let store = Arc::clone(&host.store);
+            blocking_with(host, move |hq| {
+                drive_readers::drive_readers(&hq, Some(&store), &at).map_err(retry)
+            })
+            .await
+        }
+        "drive_readers_agree" => {
+            let Agree { at, readers_seen } = read_args(args)?;
+            let store = Arc::clone(&host.store);
+            blocking_with(host, move |hq| {
+                drive_readers::agree(&hq, Some(&store), &at, &readers_seen).map_err(retry)
+            })
+            .await
+        }
         "files_readonly_list" => {
             let DrivePath {
                 domain,
@@ -1677,7 +1697,23 @@ fn read_staged(
 
 #[cfg(test)]
 mod tests {
-    use super::COMMANDS;
+    use serde_json::json;
+
+    use super::{read_args, Agree, DriveAt, COMMANDS};
+
+    /// What `drive_readers_ipc` sends over the pair is what is read here.
+    #[test]
+    fn a_drives_readers_are_asked_for_as_the_window_asks() {
+        let at = json!({"server": "https://hq.example", "domain": "work", "drive": "files"});
+        let read: DriveAt = read_args(at.clone()).expect("the drive");
+        assert_eq!(
+            (read.domain.as_str(), read.drive.as_str()),
+            ("work", "files")
+        );
+        let yes: Agree = read_args(json!({"at": at, "readers_seen": ["ana"]})).expect("the yes");
+        assert_eq!(yes.at.server, "https://hq.example");
+        assert_eq!(yes.readers_seen, ["ana"]);
+    }
 
     #[test]
     fn every_command_is_listed_once() {

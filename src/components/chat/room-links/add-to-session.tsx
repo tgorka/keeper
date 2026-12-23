@@ -12,10 +12,12 @@ import {
   CommandList,
 } from "@/components/ui/command";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { logFailure } from "@/lib/failure";
+import { logCode } from "@/lib/people/people";
+import { readersStore } from "@/lib/people/readers";
 import {
   activeSessions,
   linkToSession,
+  NOT_WANTED,
   type RoomSession,
   type SessionChoice,
   sessionAt,
@@ -30,7 +32,7 @@ async function add(choice: SessionChoice, roomId: string): Promise<string | null
     const session = await sessionAt(choice);
     return typeof session === "string" ? session : await linkToSession(session, "rooms", roomId);
   } catch (raw: unknown) {
-    logFailure("roomLinks.add")(raw);
+    logCode("roomLinks.add")(raw);
     return NOT_ADDED;
   }
 }
@@ -44,8 +46,12 @@ export function AddToSession({
   sessions: readonly RoomSession[];
 }) {
   const [open, setOpen] = useState(false);
+  // The question about who reads the drive takes the focus, and gives it back here.
+  const change = (next: boolean) => {
+    if (next || readersStore.getState().question === null) setOpen(next);
+  };
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover open={open} onOpenChange={change}>
       <PopoverTrigger asChild>
         <Button type="button" variant="ghost" size="xs" className="text-muted-foreground">
           <Plus aria-hidden="true" />
@@ -82,7 +88,7 @@ function Choices({
       const refusal = await add(choice, roomId);
       if (refusal === null) onDone();
       // The person may have closed this meanwhile, or gone to another room: they hear of it there.
-      else toast.error(refusal);
+      else if (refusal !== NOT_WANTED) toast.error(refusal);
     } finally {
       busy.current = false;
       setAdding(false);

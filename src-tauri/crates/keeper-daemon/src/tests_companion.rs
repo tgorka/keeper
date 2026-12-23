@@ -13,7 +13,9 @@ use keeper_core::notes::outline::heading_in;
 use keeper_core::sessions::pool::{read_one, PoolEntry, PoolFile};
 use keeper_core::sessions::shape::KindTag;
 use keeper_files_api::roles::DriveRoles;
-use keeper_ports::companion::{Message, ProjectRecord, Role, Snapshot, ThreadRecord, Transcript};
+use keeper_ports::companion::{
+    Message, ProjectRecord, Reader, Role, Snapshot, ThreadRecord, Transcript,
+};
 use keeper_testkit::companion::{FakeCompanionServer, FakeSwitch, FixedDrives, Script};
 use keeper_wire_api::DataLock;
 use serde_json::json;
