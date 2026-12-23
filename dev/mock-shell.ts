@@ -98,6 +98,7 @@ import type {
   ChatInlinePreviewVm,
   ChatInlineRowVm,
   ChoiceVm,
+  ConfigLayersVm,
   DefaultAgentVm,
   DeviceNameVm,
   DocumentVm,
@@ -1587,7 +1588,6 @@ const ANSWERS: Record<string, unknown> = {
     })),
     notices: [],
   },
-  config_layers: { overrides: [], faults: [], mainFolder: null },
   notes_capture_windows: [],
   // Sessions. Until now this whole feature fell through to `fallback`, which
   // answers `null` for `sessions_detail` and blanks the pane — so the one
@@ -11032,6 +11032,25 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // `?failure=recordingRead` refuses the read (the controls say it in place of
   // the fields), `?failure=recordingWrite` refuses every write (the control that
   // reverted says why) — R410.
+  //
+  // `?layers=file` has a settings file decide the size of a part (graph-modules E03 S4).
+  config_layers: (): ConfigLayersVm => ({
+    overrides:
+      new URLSearchParams(window.location.search).get("layers") === "file"
+        ? [
+            {
+              key: "recording.segment_mb",
+              tier: "userGlobal",
+              path: "/Users/ada/.keeper/keeper.toml",
+              folder: null,
+              source: "your settings file, for every machine and folder",
+            },
+          ]
+        : [],
+    faults: [],
+    mainFolder: null,
+    summary: "",
+  }),
   recording_settings_get: () => {
     if (failureParam.includes("recordingRead")) {
       throw {

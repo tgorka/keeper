@@ -101,6 +101,8 @@ interface FixtureLink {
   id: string;
   from: string;
   to: string;
+  /** Another relation than a document's link: only `graph.view_node` answers it. */
+  relation?: string;
 }
 
 /** One node's edits waiting in this device's queue. */
@@ -394,6 +396,7 @@ export function shapeRiver(): void {
   add("m-loose", "a loose folder", mine);
   module("m-temp", "temp", mine, "temp", 99);
   module("m-settings", "settings", mine, "settings", 80);
+  add("m-settings-recordings", "How recordings are kept", "m-settings");
   module(MODULE_IDS.media, "media", mine, "media", 40);
   module(MODULE_IDS.wiki, "wiki", mine, "wiki", 30);
   module("m-tasks", "tasks", mine, "tasks", 20);
@@ -404,6 +407,12 @@ export function shapeRiver(): void {
   file(MODULE_IDS.wiki, "mf-harbor", "Harbor notes", "2026-12-18");
   module(MODULE_IDS.recordings, "recordings", MODULE_IDS.media, "recordings", 10);
   file(MODULE_IDS.recordings, "mf-walk", "Harbor walk", "2026-12-17");
+  LINKS.push({
+    id: "l-configures",
+    from: "m-settings-recordings",
+    to: MODULE_IDS.recordings,
+    relation: "keeper:configures",
+  });
 
   add(TEAM_IDS.root, "neuradrive", null);
   const team = add(TEAM_IDS.folder, "neuradrive", TEAM_IDS.root);
@@ -585,8 +594,8 @@ function membersOf(node: FixtureNode): FixtureNode[] {
   return ordered(members, comparing(node.view?.sort ?? "title", members));
 }
 
-/** The links of `relation` ending on `id`, sources ordered as `river.rs` reads them. */
-function linksTo(id: string): FixtureLink[] {
+/** The edges of any relation ending on `id`, sources ordered as `river.rs` reads them. */
+function edgesTo(id: string): FixtureLink[] {
   const sources = new Map(LINKS.map((link) => [link.id, get(link.from)]));
   return LINKS.filter((link) => link.to === id).sort((a, b) => {
     const [x, y] = [sources.get(a.id), sources.get(b.id)];
@@ -594,6 +603,9 @@ function linksTo(id: string): FixtureLink[] {
     return byNumber(x, y) || byText(x.title, y.title);
   });
 }
+
+/** The documents' links among them. */
+const linksTo = (id: string) => edgesTo(id).filter(({ relation }) => relation === undefined);
 
 /** The collection holding `id`, if any. */
 function holder(id: string): FixtureNode | undefined {
@@ -825,6 +837,7 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
   }
   for (const stone of stones) ownerOf.set(stone.node.id, stone.node.id);
   for (const link of LINKS) {
+    if (link.relation !== undefined) continue;
     const [from, to] = [ownerOf.get(link.from), ownerOf.get(link.to)];
     if (from === undefined || to === undefined) continue;
     edges.push({
@@ -1013,12 +1026,12 @@ export function viewNode(input: ViewNode): GraphViewNodeOutput {
   const tags = [...node.tags];
   for (const tag of waiting?.tagsAdd ?? []) if (!tags.includes(tag)) tags.push(tag);
   const locator = accepted.$locator as Record<string, string> | undefined;
-  const incoming: GraphRiverLinkVm[] = linksTo(node.id).map((link) => {
+  const incoming: GraphRiverLinkVm[] = edgesTo(node.id).map((link) => {
     const source = get(link.from);
     const at = holder(source.id);
     return {
       edge_id: link.id,
-      relation: LINKS_TO,
+      relation: link.relation ?? LINKS_TO,
       source: nodeVm(source),
       collection: at === undefined ? null : nodeVm(at),
     };

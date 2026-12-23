@@ -150,9 +150,11 @@ export async function ensureCaptureSourcesHydrated(): Promise<void> {
  * A refused or unreachable write leaves the session value standing, so the
  * switch the person is looking at is still the one this session applies — it
  * simply will not survive the relaunch, which is said rather than discovered.
+ * `failed` is told in its place by a surface that says so itself.
  */
 export async function persistCaptureSources(
   patch: Partial<Record<CaptureSource, boolean>>,
+  failed = sayFailure("recording.rememberSources", "keeper couldn't remember this for next time."),
 ): Promise<void> {
   const moved = SOURCES.filter((source) => patch[source] !== undefined);
   // Before the await: a read this write races must not seed over the choice
@@ -178,7 +180,7 @@ export async function persistCaptureSources(
     }
   } catch (error) {
     // The session value stands; nothing here fails a toggle.
-    sayFailure("recording.rememberSources", "keeper couldn't remember this for next time.")(error);
+    failed(error);
   }
 }
 

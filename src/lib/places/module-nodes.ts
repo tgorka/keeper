@@ -16,6 +16,11 @@ export interface NodeAt {
   node: string;
 }
 
+/** A node that holds settings of a module, by what its drive calls it. */
+export interface SettingsNode extends NodeAt {
+  title: string;
+}
+
 /** By module, its node in each drive that has one, in the drives' order. */
 export type ModuleNodes = ReadonlyMap<string, readonly NodeAt[]>;
 
@@ -43,6 +48,25 @@ export function useModuleNodes(modules: readonly string[]): ModuleNodes {
       stop();
     };
   }, [asked, drawn]);
+  return nodes;
+}
+
+const NO_SETTINGS: readonly SettingsNode[] = [];
+
+/** The nodes that hold the settings of the module whose nodes are `at`, asked for as this mounts. */
+export function useSettingsNodes(at: readonly NodeAt[]): readonly SettingsNode[] {
+  const [nodes, setNodes] = useState(NO_SETTINGS);
+  useEffect(() => {
+    let here = true;
+    import("./follow-nodes")
+      .then(({ settingsNodes }) => settingsNodes(at))
+      .then((found) => {
+        if (here) setNodes(found);
+      }, logFailure("places.modules.settings"));
+    return () => {
+      here = false;
+    };
+  }, [at]);
   return nodes;
 }
 

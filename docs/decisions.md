@@ -3150,3 +3150,31 @@ graph-modules E03 S3: the start of a recording left the Recordings feed for a fi
 - **Refused:** a drive of the device that is not on the stone, offered "because it could"; the start in the view with
   only its data moved, which would keep every later module's action in the map's opening code.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-70 — A module's settings are rows of data on its stone, each with whose value it is
+
+graph-modules E03 S4: the settings of recordings stand on the Recordings stone, and the next module's on its own.
+
+- **The fill of `node/settings/v1` says rows, and the map draws them:** a name, the value, what changes it (a choice, a
+  number, a switch, or nothing), whose value it is, and why it cannot be changed here. The view puts one act, `Settings`, on
+  the stone; opened, they have the stone to themselves until `Done`.
+- **Everything comes with that press:** the fill's code, the values, the list of settings files and the nodes that lead to
+  the module by `keeper:configures`. It is read again each time they are opened, so no value stands with an old layer; only
+  the sound is what this launch goes by, as in the Recording view. The map's opening code gains the act alone.
+- **A change writes a setting and never the graph**, through the store that keeper's own Settings write with. So both show
+  one value, and what keeper refuses leaves the old one, with the reason on its row.
+- **Whose value it is, is said in words.** A key among the overrides of `config_layers` is its file's, in the file's own
+  sentence, and its control is off: a change would be kept and not count. Settings only marks such a control, because there a
+  value may be set for the day the file lets go. Any other value is `this device` or `keeper's own`.
+- **A switch takes one change at a time, and the numbers are written one after the other**, since their store writes them
+  together. A refusal that comes once the settings are closed is said as a notice.
+- **"Set here" means another value than keeper starts with.** The window is not told whether a key is stored, so one set by
+  hand to keeper's own value reads `keeper's own`. Where the list of files could not be read, the layer is `not known`.
+- **A layer is words** (`setting-layer.ts`), so a drive's shared document can be one without a new tier.
+- **A drive's folder is shown and not changed here:** it is one of the drive's roles, which Files sets together.
+- **What nothing here follows is not shown:** the sound of a screen recording where the screen cannot be recorded, the
+  transcript where nothing transcribes, the parts where nothing records. What the search leaves out has its own way from a stone's menu (D-60) and gets no
+  second one.
+- **Refused:** the settings' nodes looked for with the module's, which is a read of every drive at each opening of the map
+  for what few open; and the values kept as properties of the settings node, which would be graph events.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.

@@ -186,6 +186,41 @@ export interface PlaceField {
   change(value: string): void;
 }
 
+/** What changes a setting. Each answers as an act does: a sentence refuses, and the old value stands. */
+export type PlaceControl =
+  | {
+      kind: "choice";
+      value: string | null;
+      options: { id: string; label: string }[];
+      choose(id: string): Promise<string | null>;
+    }
+  | {
+      kind: "number";
+      value: number;
+      /** What it counts: `minutes`. */
+      unit: string;
+      min: number;
+      max: number;
+      put(value: number): Promise<string | null>;
+    }
+  | { kind: "switch"; on: boolean; turn(on: boolean): Promise<string | null> };
+
+/** A setting of the feature on its stone: what it is now, and where that comes from. */
+export interface PlaceSetting {
+  id: string;
+  label: string;
+  /** What it is now, in words. */
+  value: string;
+  /** The drive it is for, where each has its own: the map draws its mark. */
+  drive?: { domain: string; server?: string | null } | null;
+  /** `null`: it is only said here. */
+  control: PlaceControl | null;
+  /** Whose value it is, in words: `this device`, `keeper's own`, or the file that decides it. */
+  layer: string;
+  /** Why it cannot be changed here, as one sentence; its control is drawn disabled with it. */
+  off?: string | null;
+}
+
 /** A neighbour: drawn as a stone on the right bank, its edge named by `verb`. */
 export interface PlaceLink {
   id: string;
@@ -205,9 +240,13 @@ export interface PlaceFace {
   lead?: string | null;
   fields?: PlaceField[];
   choices?: PlaceChoice[];
+  /** Settings, each changed at once where it stands. */
+  settings?: PlaceSetting[];
   acts: PlaceAct[];
   /** While something is asked in place: Escape takes the question back before it leaves the stone. */
   cancel?: () => void;
+  /** Nothing is taken back by `cancel`: what was changed counts already, and its button says `Done`. */
+  done?: boolean;
   /** How loud it is now, 0 to 1, beside the running clock; absent when nobody can say. */
   level?: number | null;
   rows: PlaceRow[];
