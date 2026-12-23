@@ -5,6 +5,7 @@
  */
 import type { InboxRoomVm, PaletteChatVm } from "@/lib/ipc/client";
 import type { ConversationRoomVm } from "@/lib/ipc/gen/ConversationRoomVm";
+import type { MessagesPageVm } from "@/lib/ipc/gen/MessagesPageVm";
 import type { Handlers } from "./shape";
 
 const ACCOUNT = "01J8ACCOUNTMOCKAAAAAAAAAAA";
@@ -91,6 +92,17 @@ export const windowHandlers: Handlers = {
     // One name, one window: the second room goes to the same.
     window.open(`/messages.html?${at}`, "keeper-messages", "popup,width=640,height=780");
     return true;
+  },
+  // What Rust tells the page: from the console, `keeperTells({ kind: "closeAsked" })`.
+  messages_ready: ({ channel }) => {
+    (window as unknown as Record<string, unknown>).keeperTells = (said: MessagesPageVm) =>
+      (channel as { onmessage?: (said: MessagesPageVm) => void }).onmessage?.(said);
+    return null;
+  },
+  messages_leaving: () => null,
+  messages_close: () => {
+    window.close();
+    return null;
   },
   conversation_room: conversationRoom,
   // Silent: no other device drafts in the rig.

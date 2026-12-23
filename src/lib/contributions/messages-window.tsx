@@ -9,24 +9,14 @@
  */
 import { PanelRight } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useStore } from "zustand";
-import { createStore } from "zustand/vanilla";
+import { AppCrashBoundary } from "@/components/app-crash-boundary";
 import { RoomAvatar } from "@/components/chat/RoomAvatar";
 import { GO_TO_CHAT, GoToChat } from "@/components/command-palette/go-to-chat";
 import { ConversationIncognitoChip, ConversationPane } from "@/components/layout/conversation-pane";
 import { DetailPanel } from "@/components/layout/detail-panel";
-import { hasUnsentFiles, leaveKeeping } from "@/components/messages/unsent";
+import { AskFirst } from "@/components/messages/ask-first";
+import { leaveKeeping, leavesAtOnce, mayLeave } from "@/components/messages/unsent";
 import { WebLinks } from "@/components/messages/web-links";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Toaster } from "@/components/ui/sonner";
@@ -36,12 +26,14 @@ import { OnePaneWindow, useShellLayout } from "@/hooks/use-shell-layout";
 import { accountHueVar } from "@/lib/account-hue";
 import { logFailure } from "@/lib/failure";
 import type { ConversationRoomVm } from "@/lib/ipc/gen/ConversationRoomVm";
-import { listenMessagesRoom, sayLeaving } from "@/lib/messages-window";
+import type { MessagesPageVm } from "@/lib/ipc/gen/MessagesPageVm";
+import { messagesClose, messagesLeaving } from "@/lib/ipc/messenger/window";
 import { openRoomsHere } from "@/lib/open-room";
 import type { RoomRef } from "@/lib/people/contract";
+import { attachmentId, attachmentsStore, type PendingAttachment } from "@/lib/stores/attachments";
 import { composerStore } from "@/lib/stores/composer";
 import { useDetailStore } from "@/lib/stores/detail-ui";
-import { useOneRoom } from "@/lib/stores/one-room";
+import { oneRoomStore, readRoomAgain, useOneRoom } from "@/lib/stores/one-room";
 import { roomsStore, useRoomsStore } from "@/lib/stores/rooms";
 
 /** What the head says of a room whose name is not read yet. */
@@ -62,16 +54,21 @@ export function roomOf(search: string): RoomRef | null {
   return accountId && roomId ? { accountId, roomId } : null;
 }
 
-/** Go to `room`: the message field takes the focus once it can be written in. */
-export function goTo(room: RoomRef): void {
+/**
+ * Go to `room`: the message field takes the focus once it can be written in. Text that stands here is
+ * kept; where files were not sent the person is asked first.
+ */
+export async function goTo(room: RoomRef): Promise<void> {
   const last = roomsStore.getState().selected;
   const go = () => {
     roomsStore.getState().selectRoom(room);
     composerStore.getState().focusRoomWhenReady(room);
   };
-  const stays = last?.accountId === room.accountId && last.roomId === room.roomId;
-  if (last === null || stays) go();
-  else void leaveKeeping(last, go);
+  if (last === null || (last.accountId === room.accountId && last.roomId === room.roomId)) {
+    go();
+  } else if (leavesAtOnce() || (await mayLeave("chat"))) {
+    await leaveKeeping(last, "chat", go);
+  }
 }
 
 /**
@@ -80,55 +77,56 @@ export function goTo(room: RoomRef): void {
  */
 export async function putAway(takeDown: () => void): Promise<void> {
   // First of all: a chat asked for from here on needs another window.
-  sayLeaving().catch(logFailure("messages.sayLeaving"));
+  await Promise.race([messagesLeaving().catch(logFailure("messages.leaving")), waited()]);
   const room = roomsStore.getState().selected;
   if (room === null) {
     takeDown();
     return;
   }
-  await Promise.race([
-    leaveKeeping(room, takeDown),
-    new Promise((resolve) => setTimeout(resolve, PUT_AWAY_MS)),
-  ]);
+  await Promise.race([leaveKeeping(room, "window", takeDown), waited()]);
 }
 
-/** Whether the person is being asked about the files that would go with the window. */
-const closingStore = createStore<{ asking: boolean }>()(() => ({ asking: false }));
+const waited = () => new Promise<void>((resolve) => setTimeout(resolve, PUT_AWAY_MS));
+
+/** Close the window, once nothing is lost with it or the person said so. `takeDown` ends the page. */
+async function close(takeDown: () => void): Promise<void> {
+  if (!(await mayLeave("window"))) return;
+  await putAway(takeDown);
+  await messagesClose();
+}
 
 /**
- * Whether the window may close now. Files that stand in the tray are kept nowhere else, those still
- * going out one after another among them, so the person is asked first.
+ * What the page does with what keeper tells it (`messages_window.rs`). `takeDown` ends the page, which
+ * closes the window after it.
  */
-export function mayClose(): boolean {
-  if (!hasUnsentFiles()) return true;
-  closingStore.setState({ asking: true });
-  return false;
+export function hearing(takeDown: () => void): (said: MessagesPageVm) => void {
+  return (said) => {
+    switch (said.kind) {
+      case "room":
+        void goTo({ accountId: said.accountId, roomId: said.roomId });
+        return;
+      case "roomEnded":
+        readRoomAgain();
+        return;
+      case "dropped":
+        // Only where there is a tray to see them in.
+        if (roomsStore.getState().selected !== null && oneRoomStore.getState().here !== false) {
+          attachmentsStore.getState().addMany(said.paths.map(attachedPath));
+        }
+        return;
+      case "closeAsked":
+        close(takeDown).catch(logFailure("messages.close"));
+    }
+  };
 }
 
-function UnsentFiles({ onClose }: { onClose: () => void }) {
-  const asking = useStore(closingStore, (s) => s.asking);
-  const stay = (open: boolean) => {
-    if (!open) closingStore.setState({ asking: false });
+function attachedPath(path: string): PendingAttachment {
+  return {
+    id: attachmentId(),
+    kind: "path",
+    path,
+    filename: path.split(/[/\\]/).pop() || path,
   };
-  return (
-    <AlertDialog open={asking} onOpenChange={stay}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>Close without sending the files?</AlertDialogTitle>
-          <AlertDialogDescription>
-            Files you attached here were not sent yet. keeper does not keep them when this window
-            closes.
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel>Stay</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" onClick={onClose}>
-            Close
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
-  );
 }
 
 /** The room, where it is and as whom: a window beside others has to say all three. */
@@ -161,7 +159,7 @@ function Head({
               name={one?.room.displayName ?? UNNAMED_CHAT}
               open={finding}
               onOpenChange={onFinding}
-              onGo={goTo}
+              onGo={(to) => void goTo(to)}
             />
           </h1>
           {one !== null && (
@@ -218,21 +216,8 @@ function OneRoom() {
   useFollowedRoom(room);
   const here = room !== null && !gone;
 
-  // Rust sends the window to a room, and so does whatever opens one from inside it.
-  useEffect(() => {
-    const stopHere = openRoomsHere(goTo);
-    let stop: (() => void) | null = null;
-    let left = false;
-    listenMessagesRoom(goTo).then((unlisten) => {
-      if (left) unlisten();
-      else stop = unlisten;
-    }, logFailure("messages.listenRoom"));
-    return () => {
-      left = true;
-      stopHere();
-      stop?.();
-    };
-  }, []);
+  // Whatever opens a room from inside this window opens it here.
+  useEffect(() => openRoomsHere((to) => void goTo(to)), []);
 
   // The address is the room shown: a page that loads again comes back to it.
   useEffect(() => {
@@ -284,6 +269,7 @@ function OneRoom() {
         <div className="flex min-h-0 min-w-0 flex-1">
           <ConversationPane
             showHeader={false}
+            acceptsWindowDrops={false}
             detailOpen={detailOpen}
             onToggleDetail={toggleDetail}
           />
@@ -314,16 +300,20 @@ function OneRoom() {
   );
 }
 
-/** `onClose` closes the window without asking anything more. */
-export function MessagesWindow({ onClose }: { onClose: () => void }) {
+export function MessagesWindow() {
   return (
-    <OnePaneWindow value={true}>
-      <TooltipProvider>
-        <OneRoom />
-        <WebLinks />
-        <UnsentFiles onClose={onClose} />
-        <Toaster />
-      </TooltipProvider>
-    </OnePaneWindow>
+    <>
+      <AppCrashBoundary>
+        <OnePaneWindow value={true}>
+          <TooltipProvider>
+            <OneRoom />
+            <WebLinks />
+            <Toaster />
+          </TooltipProvider>
+        </OnePaneWindow>
+      </AppCrashBoundary>
+      {/* Outside the boundary: a window whose page crashed still has to ask, or it could not close. */}
+      <AskFirst />
+    </>
   );
 }

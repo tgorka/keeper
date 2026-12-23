@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use super::*;
 use crate::journey_window::AppOrigin;
@@ -10,17 +11,34 @@ fn room(id: &str) -> Asked {
     }
 }
 
-/// A test's windows: what was built, raised and told, in their order.
+/// A test's windows, and the page in the one: what was built, raised and told, in
+/// their order.
 #[derive(Default)]
 struct Record {
     open: RefCell<bool>,
-    did: RefCell<Vec<String>>,
+    did: Arc<Mutex<Vec<String>>>,
     fails: bool,
 }
 
 impl Record {
     fn did(&self) -> Vec<String> {
-        self.did.take()
+        std::mem::take(&mut *self.did.lock().expect("did"))
+    }
+
+    fn note(&self, what: impl Into<String>) {
+        self.did.lock().expect("did").push(what.into());
+    }
+
+    /// A page of this window, as `messages_ready` gives it.
+    fn page(&self) -> Hears {
+        let did = Arc::clone(&self.did);
+        Box::new(move |said| {
+            did.lock().expect("did").push(match said {
+                MessagesPageVm::Room { room_id, .. } => format!("told {room_id}"),
+                other => format!("told {other:?}"),
+            });
+            true
+        })
     }
 }
 
@@ -33,7 +51,7 @@ impl Windows for Record {
     }
 
     fn raise(&self, (): &()) {
-        self.did.borrow_mut().push("raised".to_owned());
+        self.note("raised");
     }
 
     fn build(&self, label: &str, url: &str, title: &str) -> Result<(), String> {
@@ -41,17 +59,9 @@ impl Windows for Record {
             return Err("no display".to_owned());
         }
         assert_eq!((label, title), ("messages", "keeper"));
-        self.did.borrow_mut().push(format!("built {url}"));
+        self.note(format!("built {url}"));
         *self.open.borrow_mut() = true;
         Ok(())
-    }
-}
-
-impl Tells for Record {
-    fn tell(&self, asked: &Asked) {
-        self.did
-            .borrow_mut()
-            .push(format!("told {}", asked.room_id));
     }
 }
 
@@ -63,8 +73,8 @@ const FIRST: &str = "built messages.html?account=01J8ACCOUNT&room=%21one%3Aexamp
 fn a_second_room_moves_the_one_window_there() {
     let (windows, page) = (Record::default(), Page::default());
     open_at(&windows, &page, room("one")).expect("opened");
-    assert_eq!(windows.did(), [FIRST]);
-    assert_eq!(page.listens(), None, "it was built at its room");
+    page.listens(windows.page());
+    assert_eq!(windows.did(), [FIRST], "it was built at its room");
 
     open_at(&windows, &page, room("two")).expect("moved");
     assert_eq!(windows.did(), ["raised", "told !two:example.org"]);
@@ -77,29 +87,36 @@ fn a_second_room_moves_the_one_window_there() {
     assert_eq!(windows.did(), [FIRST]);
 }
 
-/// A page that does not listen yet is told again when it does, once, and of the
-/// last room asked for; so is one that loads again.
+/// A page that does not listen yet is told when it does, once, and of the last
+/// room asked for; so is one that loads again, and one whose channel is dead.
 #[test]
-fn a_page_is_told_again_once_it_listens() {
+fn a_page_is_told_as_soon_as_it_listens() {
     let (windows, page) = (Record::default(), Page::default());
     open_at(&windows, &page, room("one")).expect("opened");
     open_at(&windows, &page, room("two")).expect("kept");
     open_at(&windows, &page, room("three")).expect("kept");
-    assert_eq!(page.listens(), Some(room("three")));
-    assert_eq!(page.listens(), None);
-    open_at(&windows, &page, room("one")).expect("told");
-    assert_eq!(page.listens(), None, "a page that listens is told once");
+    assert_eq!(windows.did(), [FIRST, "raised", "raised"]);
+    page.listens(windows.page());
+    assert_eq!(windows.did(), ["told !three:example.org"]);
+    page.listens(windows.page());
+    assert!(windows.did().is_empty(), "once");
 
     page.loads();
     open_at(&windows, &page, room("two")).expect("kept");
-    assert_eq!(page.listens(), Some(room("two")));
+    page.listens(Box::new(|_| false));
+    open_at(&windows, &page, room("one")).expect("kept");
+    assert_eq!(windows.did(), ["raised", "raised"]);
+    page.listens(windows.page());
+    assert_eq!(windows.did(), ["told !one:example.org"]);
 
     // What waited for a window that is gone is no business of the next one.
     page.loads();
     open_at(&windows, &page, room("three")).expect("kept");
     *windows.open.borrow_mut() = false;
     open_at(&windows, &page, room("one")).expect("again");
-    assert_eq!(page.listens(), None);
+    windows.did();
+    page.listens(windows.page());
+    assert!(windows.did().is_empty());
 }
 
 /// A page that says it is closing is let go, and the window after it begins anew.
@@ -113,6 +130,91 @@ fn a_closing_page_is_not_the_next_windows() {
     *windows.open.borrow_mut() = false;
     open_at(&windows, &page, room("two")).expect("another");
     assert!(!page.is_leaving());
+}
+
+/// The page takes a close on itself while it listens. A window whose page does
+/// not listen, is gone, or let the window go already closes as any other.
+#[test]
+fn a_close_is_the_pages_only_while_it_listens() {
+    let (windows, page) = (Record::default(), Page::default());
+    assert!(!page.takes_the_close(), "still loading");
+    page.listens(windows.page());
+    assert!(page.takes_the_close());
+    assert!(page.takes_the_close(), "asked again, it is told again");
+    assert_eq!(windows.did(), ["told CloseAsked", "told CloseAsked"]);
+    page.leaves();
+    assert!(!page.takes_the_close());
+    page.begin();
+    page.listens(Box::new(|_| false));
+    assert!(!page.takes_the_close(), "the page is gone");
+}
+
+/// A file dropped on the window is told to its page; one dragged over it is not.
+#[test]
+fn a_drop_is_told_to_the_page() {
+    let (windows, page) = (Record::default(), Page::default());
+    page.listens(windows.page());
+    let position = tauri::PhysicalPosition::default();
+    let paths = vec![std::path::PathBuf::from("/home/ana/plan.pdf")];
+    let over = DragDropEvent::Enter {
+        paths: paths.clone(),
+        position,
+    };
+    assert!(!page.heard(&WindowEvent::DragDrop(over)));
+    assert!(!page.heard(&WindowEvent::Focused(true)));
+    assert!(windows.did().is_empty());
+    assert!(!page.heard(&WindowEvent::DragDrop(DragDropEvent::Drop {
+        paths,
+        position
+    })));
+    assert_eq!(
+        windows.did(),
+        [r#"told Dropped { paths: ["/home/ana/plan.pdf"] }"#]
+    );
+}
+
+/// The window's own commands are its own: no other window closes it, listens for
+/// it or says that it leaves, keeper's app window among them.
+#[test]
+fn only_the_messages_window_speaks_for_itself() {
+    assert!(itself("messages").is_ok());
+    for label in [
+        "main",
+        "messages-2",
+        "Messages",
+        "journey-0123456789abcdef",
+        "",
+    ] {
+        assert!(itself(label).is_err(), "{label}");
+    }
+    let source = include_str!("messages_window.rs");
+    for command in ["messages_ready", "messages_leaving", "messages_close"] {
+        let from = source
+            .find(&format!("pub async fn {command}("))
+            .expect("the command");
+        let body = &source[from..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        let asked = body.find("itself(webview.label())?;").expect("it asks");
+        let first = body.find("PAGE.").or(body.find("destroy()"));
+        assert!(asked < first.expect("it does something"), "{command}");
+        assert!(!body.contains("label: "), "{command} names no window");
+    }
+}
+
+/// What the page is told, as it reads it.
+#[test]
+fn the_page_reads_what_it_is_told() {
+    let json = |said| serde_json::to_value::<MessagesPageVm>(said).expect("json");
+    assert_eq!(
+        json(room("one").into()),
+        serde_json::json!({
+            "kind": "room", "accountId": "01J8ACCOUNT", "roomId": "!one:example.org",
+        })
+    );
+    assert_eq!(
+        json(MessagesPageVm::CloseAsked),
+        serde_json::json!({ "kind": "closeAsked" })
+    );
 }
 
 #[test]
@@ -179,27 +281,28 @@ fn the_title_names_the_room() {
     assert_eq!(room_of("keeper"), None);
 }
 
-/// E05-REQ-08: the core, its own closing and web links in the browser, for this
-/// one label; no file dialog, which Rust opens for it.
+/// E05-REQ-08: web links in the browser, for this one label, and nothing of
+/// Tauri's core. Its window commands take the label of any window (`destroy`,
+/// `internal_toggle_maximize`), its events reach every window's page and hear what
+/// is sent to another's, and its menu and tray are the app's: a page with
+/// `core:default` could close keeper's app window past its own question, or press
+/// a menu item there.
 #[test]
-fn the_capability_is_this_windows_and_no_more() {
+fn the_capability_reaches_no_other_window() {
     let capability: serde_json::Value =
         serde_json::from_str(include_str!("../capabilities/messages.json")).expect("json");
     assert_eq!(capability["windows"], serde_json::json!([LABEL]));
+    assert_eq!(capability["webviews"], serde_json::Value::Null);
     assert_eq!(
         capability["platforms"],
         serde_json::json!(["macOS", "windows", "linux"])
     );
     assert_eq!(
         capability["permissions"],
-        serde_json::json!([
-            "core:default",
-            "core:window:allow-destroy",
-            {
-                "identifier": "opener:allow-open-url",
-                "allow": [{"url": "http://*"}, {"url": "https://*"}, {"url": "mailto:*"}]
-            }
-        ])
+        serde_json::json!([{
+            "identifier": "opener:allow-open-url",
+            "allow": [{"url": "http://*"}, {"url": "https://*"}, {"url": "mailto:*"}]
+        }])
     );
 }
 
@@ -212,13 +315,4 @@ fn the_end_is_told_when_the_last_sink_goes() {
     assert_eq!(*told.borrow(), 0);
     drop(end);
     assert_eq!(*told.borrow(), 1);
-}
-
-/// The names the page hears and says, as `messages-window.ts` spells them.
-#[test]
-fn the_page_and_the_shell_name_the_same_events() {
-    let page = include_str!("../../../../src/lib/messages-window.ts");
-    for event in [ROOM_EVENT, READY_EVENT, LEAVING_EVENT, ENDED_EVENT] {
-        assert!(page.contains(&format!("\"{event}\"")), "{event}");
-    }
 }

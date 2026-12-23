@@ -3,17 +3,20 @@
 //! page may invoke and dispatch is `window_gate`'s list, by this label.
 //!
 //! - **One window.** [`messages_open`] builds it at the room asked for, or brings
-//!   the open one forward and tells its page to go there ([`ROOM_EVENT`]). A page
-//!   that does not listen yet, because it is still loading, says so when it does
-//!   ([`READY_EVENT`]) and is told again then ([`Page`]). One that is closing
-//!   ([`LEAVING_EVENT`]) is let go first, and another is built.
+//!   the open one forward and tells its page to go there. A page that is still
+//!   loading is told as soon as it listens; one that is closing
+//!   ([`messages_leaving`]) is let go first, and another window is built.
+//! - **How the two speak.** The page gives keeper a channel ([`messages_ready`])
+//!   and hears all of [`MessagesPageVm`] on it. It has none of Tauri's events and
+//!   none of its window commands: they take the label of any window, and a page
+//!   that shows what other people wrote must not reach keeper's other windows. It
+//!   closes itself by [`messages_close`], which closes the window that asks.
 //! - **What it loads.** `messages.html?account=…&room=…`, and it stays there
 //!   ([`stays`]): the river window's rule.
 //! - **What it never does.** It holds no inbox and starts nothing the app window
 //!   starts. Its room's row is [`conversation_room`], read again when the room
 //!   moves; that the person left the room or its account signed out ends what is
-//!   heard of the room ([`room_drafts_subscribe`]), which its page is told
-//!   ([`ENDED_EVENT`]).
+//!   heard of the room ([`room_drafts_subscribe`]), which its page is told.
 //! - **Title.** Its page's, which names the room ([`title_of`]).
 //!
 //! No line logs a room, an account or a title.
@@ -28,8 +31,9 @@ use keeper_core::vm::{DraftMirrorBatch, IpcError, IpcErrorCode};
 use serde::Serialize;
 use tauri::ipc::Channel;
 #[cfg(desktop)]
-use tauri::Listener as _;
-use tauri::{Emitter as _, Manager as _, State};
+use tauri::Manager as _;
+use tauri::{DragDropEvent, State, WindowEvent};
+use ts_rs::TS;
 
 use crate::ipc::{to_ipc_error, AppState};
 use crate::journey_window::{self, Opened, Windows};
@@ -39,20 +43,6 @@ pub(crate) const LABEL: &str = "messages";
 
 /// Its own document, a Vite entry (`vite.config.ts`).
 const DOCUMENT: &str = "messages.html";
-
-/// Tells the page to go to a room: [`Asked`]. Mirrored, as the three below, in
-/// `src/lib/messages-window.ts`.
-const ROOM_EVENT: &str = "keeper://messages-room";
-
-/// The page says that it listens for [`ROOM_EVENT`].
-const READY_EVENT: &str = "keeper://messages-ready";
-
-/// The page says that it is closing: it hears nothing from here on.
-const LEAVING_EVENT: &str = "keeper://messages-leaving";
-
-/// Tells the page that nothing more will be heard of the room it follows: its
-/// view closed, the person left the room, or the account signed out.
-const ENDED_EVENT: &str = "keeper://messages-room-ended";
 
 /// What stands before the room in the page's title, as in every window's.
 const TITLE_START: &str = "keeper · ";
@@ -71,11 +61,40 @@ const LEAVES_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
 const LOOKED_FOR: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// The room the window is asked to show.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Asked {
     account_id: String,
     room_id: String,
+}
+
+/// What keeper tells the messages window's page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum MessagesPageVm {
+    /// Go to this room.
+    Room { account_id: String, room_id: String },
+    /// Nothing more will be heard of the room the page follows: its view closed,
+    /// the person left the room, or the account signed out.
+    RoomEnded,
+    /// These files were dropped on the window.
+    Dropped { paths: Vec<String> },
+    /// The person closes the window: the page lets it go, `messages_close`, once
+    /// nothing is lost with it.
+    CloseAsked,
+}
+
+impl From<Asked> for MessagesPageVm {
+    fn from(asked: Asked) -> Self {
+        Self::Room {
+            account_id: asked.account_id,
+            room_id: asked.room_id,
+        }
+    }
 }
 
 /// Where the window loads its page for `asked`.
@@ -88,16 +107,25 @@ fn page_url(asked: &Asked) -> String {
     )
 }
 
-/// Whether the window's page listens, what waits until it does, and whether it
-/// is closing.
+/// How a page is told something; `false` when it is gone.
+type Hears = Box<dyn Fn(MessagesPageVm) -> bool + Send>;
+
+/// The window's page: how it is told something once it listens, the room that
+/// waits until it does, and whether it is closing.
 #[derive(Default)]
 struct Page(Mutex<Standing>);
 
 #[derive(Default)]
 struct Standing {
-    listening: bool,
-    leaving: bool,
+    hears: Option<Hears>,
     waiting: Option<Asked>,
+    leaving: bool,
+}
+
+impl Standing {
+    fn tell(&self, said: MessagesPageVm) -> bool {
+        self.hears.as_ref().is_some_and(|hears| hears(said))
+    }
 }
 
 impl Page {
@@ -105,24 +133,34 @@ impl Page {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The page is loading, for the first time or again.
-    fn loads(&self) {
-        self.standing().listening = false;
+    /// The page listens from here on, a page that loaded again in the place of the
+    /// one before: it is told where to go if it was asked for a room meanwhile.
+    fn listens(&self, hears: Hears) {
+        let mut standing = self.standing();
+        standing.hears = Some(hears);
+        if let Some(asked) = standing.waiting.take() {
+            standing.tell(asked.into());
+        }
     }
 
-    /// The page listens from here on: what it is to be told now.
-    fn listens(&self) -> Option<Asked> {
-        let mut standing = self.standing();
-        standing.listening = true;
-        standing.waiting.take()
+    /// Tell the page `said`; whether there is one that listens.
+    fn tell(&self, said: MessagesPageVm) -> bool {
+        self.standing().tell(said)
     }
 
-    /// Keep `asked` for a page that does not listen yet.
-    fn keep(&self, asked: Asked) {
+    /// Send the page to `asked`, as soon as it listens.
+    fn go(&self, asked: Asked) {
         let mut standing = self.standing();
-        if !standing.listening {
+        if !standing.tell(asked.clone().into()) {
             standing.waiting = Some(asked);
         }
+    }
+
+    /// The person closes the window: whether its page takes that on itself. One
+    /// that does not listen, or that let the window go already, does not.
+    fn takes_the_close(&self) -> bool {
+        let standing = self.standing();
+        !standing.leaving && standing.tell(MessagesPageVm::CloseAsked)
     }
 
     /// The page is closing.
@@ -134,44 +172,81 @@ impl Page {
         self.standing().leaving
     }
 
-    /// Another window's page takes this one's place.
+    /// The page is loading, for the first time or again: nobody listens.
+    fn loads(&self) {
+        self.standing().hears = None;
+    }
+
+    /// There is no page: its window is gone, or another one's is to come.
     fn begin(&self) {
         *self.standing() = Standing::default();
+    }
+
+    /// What the window's own event means for its page. `true` keeps a window
+    /// open that would close.
+    fn heard(&self, event: &WindowEvent) -> bool {
+        match event {
+            WindowEvent::CloseRequested { .. } => self.takes_the_close(),
+            WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
+                let named = paths.iter().filter_map(|path| path.to_str());
+                self.tell(MessagesPageVm::Dropped {
+                    paths: named.map(str::to_owned).collect(),
+                });
+                false
+            }
+            _ => false,
+        }
     }
 }
 
 /// This process's messages window's page.
 static PAGE: Page = Page(Mutex::new(Standing {
-    listening: false,
-    leaving: false,
+    hears: None,
     waiting: None,
+    leaving: false,
 }));
-
-/// The windows this one is found in or built among, and how its page is told.
-trait Tells: Windows {
-    fn tell(&self, asked: &Asked);
-}
 
 /// Show `asked` in the one messages window: built at it, or brought forward and
 /// told to go there. The room it already stands at is told too: the person may
 /// have gone to another one inside it.
-fn open_at<W: Tells>(windows: &W, page: &Page, asked: Asked) -> Result<(), IpcError> {
+fn open_at<W: Windows>(windows: &W, page: &Page, asked: Asked) -> Result<(), IpcError> {
     if windows.find(LABEL).is_none() {
         page.begin();
     }
     let opened = journey_window::get_or_build(windows, LABEL, &page_url(&asked), "keeper")
-        .map_err(|_| IpcError {
-            code: IpcErrorCode::Internal,
-            message: "keeper could not open the messages window.".to_owned(),
-            account_id: None,
-            retriable: true,
-        })?;
+        .map_err(|_| failed("keeper could not open the messages window."))?;
     if opened == Opened::Focused {
-        // Kept first: a page that says it listens in between is told twice, not never.
-        page.keep(asked.clone());
-        windows.tell(&asked);
+        page.go(asked);
     }
     Ok(())
+}
+
+fn failed(message: &str) -> IpcError {
+    IpcError {
+        code: IpcErrorCode::Internal,
+        message: message.to_owned(),
+        account_id: None,
+        retriable: true,
+    }
+}
+
+/// Whether webview `label` is the messages window, which alone speaks for itself:
+/// `window_gate` lets no window but keeper's app window beside it ask at all, and
+/// that one is refused here.
+fn itself(label: &str) -> Result<(), IpcError> {
+    if label == LABEL {
+        return Ok(());
+    }
+    tracing::warn!(
+        window = label,
+        "messages: another window spoke for the messages window"
+    );
+    Err(IpcError {
+        code: IpcErrorCode::Unsupported,
+        message: "Only the messages window may do this.".to_owned(),
+        account_id: None,
+        retriable: false,
+    })
 }
 
 /// Whether the window may navigate to `url`: the river window's rule
@@ -197,23 +272,9 @@ fn title_of(said: &str) -> String {
     journey_window::window_title(room_of(said).unwrap_or_default())
 }
 
-/// Tell the messages window's page `event`; a failure is a WARN line.
-fn tell(app: &tauri::AppHandle, event: &str, payload: impl Serialize + Clone) {
-    if let Err(error) = app.emit_to(LABEL, event, payload) {
-        tracing::warn!(%error, event, "messages: the window's page was not told");
-    }
-}
-
 /// The app's own windows.
 #[cfg(desktop)]
 struct AppWindows<'a>(&'a tauri::AppHandle);
-
-#[cfg(desktop)]
-impl Tells for AppWindows<'_> {
-    fn tell(&self, asked: &Asked) {
-        tell(self.0, ROOM_EVENT, asked);
-    }
-}
 
 #[cfg(desktop)]
 impl Windows for AppWindows<'_> {
@@ -268,19 +329,10 @@ impl Windows for AppWindows<'_> {
             .min_inner_size(WINDOW_MIN_SIZE.0, WINDOW_MIN_SIZE.1)
             .build()
             .map_err(|error| error.to_string())?;
-        let app = self.0.clone();
-        let ready = window.listen(READY_EVENT, move |_| {
-            if let Some(asked) = PAGE.listens() {
-                tell(&app, ROOM_EVENT, asked);
-            }
-        });
-        let leaving = window.listen(LEAVING_EVENT, |_| PAGE.leaves());
-        // Tauri keeps what listens to a window beyond it, and the next one has the same label.
-        let app = self.0.clone();
-        window.on_window_event(move |event| {
-            if matches!(event, tauri::WindowEvent::Destroyed) {
-                app.unlisten(ready);
-                app.unlisten(leaving);
+        window.on_window_event(|event| {
+            let stays = PAGE.heard(event);
+            if let (WindowEvent::CloseRequested { api, .. }, true) = (event, stays) {
+                api.prevent_close();
             }
         });
         Ok(window)
@@ -323,6 +375,40 @@ pub async fn messages_open(
     }
 }
 
+/// The messages window's page listens on `channel` from here on, and is told at
+/// once of a room asked for while it loaded.
+#[tauri::command]
+pub async fn messages_ready(
+    webview: tauri::Webview,
+    channel: Channel<MessagesPageVm>,
+) -> Result<(), IpcError> {
+    itself(webview.label())?;
+    PAGE.listens(Box::new(move |said| channel.send(said).is_ok()));
+    Ok(())
+}
+
+/// The messages window's page is closing and hears nothing more: a room asked for
+/// from here on is opened in another window.
+#[tauri::command]
+pub async fn messages_leaving(webview: tauri::Webview) -> Result<(), IpcError> {
+    itself(webview.label())?;
+    PAGE.leaves();
+    Ok(())
+}
+
+/// Close the messages window that asks, past its own question: its page has kept
+/// what was to be kept. It names no window, so it closes no other.
+#[tauri::command]
+pub async fn messages_close(webview: tauri::Webview) -> Result<(), IpcError> {
+    itself(webview.label())?;
+    #[cfg(desktop)]
+    webview.window().destroy().map_err(|error| {
+        tracing::warn!(%error, "messages: the window was not closed");
+        failed("keeper could not close the messages window.")
+    })?;
+    Ok(())
+}
+
 /// One room and its account, for the head of a window that holds no inbox and no
 /// list of accounts; `null` when the account is not in the room.
 #[tauri::command]
@@ -351,7 +437,7 @@ impl<F: Fn()> Drop for OnEnd<F> {
 /// room open view `view` shows, and only while it shows it. `draft_mirror_subscribe`,
 /// which streams every account's, is keeper's main window's alone; this ends with
 /// the view, so there is no unsubscribing. It ends when the person is out of the
-/// room too, and the messages window is then told ([`ENDED_EVENT`]).
+/// room too, and the messages window is then told ([`MessagesPageVm::RoomEnded`]).
 #[tauri::command]
 pub async fn room_drafts_subscribe(
     webview: tauri::Webview,
@@ -361,11 +447,10 @@ pub async fn room_drafts_subscribe(
     view: u64,
     channel: Channel<DraftMirrorBatch>,
 ) -> Result<(), IpcError> {
-    let app = webview.app_handle().clone();
     let follows = webview.label() == LABEL;
     let end = OnEnd(move || {
         if follows {
-            tell(&app, ENDED_EVENT, ());
+            PAGE.tell(MessagesPageVm::RoomEnded);
         }
     });
     let sink = Box::new(move |edit: DraftMirrorBatch| {

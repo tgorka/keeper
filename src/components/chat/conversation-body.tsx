@@ -48,6 +48,7 @@ import { TypingIndicator } from "@/components/chat/typing-indicator";
 import { UndoSendPill } from "@/components/chat/undo-send-pill";
 import { UtdStub } from "@/components/chat/utd-stub";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useInFront } from "@/hooks/use-in-front";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { logFailure, sayFailure } from "@/lib/failure";
 import type {
@@ -509,6 +510,12 @@ export function ConversationBody({
     };
   }, [accountId, roomId]);
 
+  // Nobody reads what arrives in a window that is not in front (D-52): both receipts below wait
+  // until it is, and catch up then.
+  const inFront = useInFront();
+  // The view its opening was marked read for: coming to the front again marks nothing by itself.
+  const openedView = useRef<number | null>(null);
+
   // Mark the room read once its view is open: a read receipt (best-effort — a
   // rejection is logged) whose type — public `m.read` or private `m.read.private` —
   // the Rust core picks from the effective Incognito policy (Story 8.1); the
@@ -520,12 +527,15 @@ export function ConversationBody({
       accountId === null ||
       roomId === null ||
       view === null ||
+      !inFront ||
+      openedView.current === view ||
       timeline.getState().view !== view
     ) {
       return;
     }
+    openedView.current = view;
     markRoomRead(accountId, roomId, view).catch(logFailure("conversation.markRead"));
-  }, [accountId, roomId, view, timeline]);
+  }, [accountId, roomId, view, timeline, inFront]);
 
   // Refresh the effective Incognito VM into the mirror store on room open (Story 8.1),
   // so the header chip and composer ring reflect the resolved state for this chat.
@@ -554,7 +564,7 @@ export function ConversationBody({
   // the newest item; best-effort (swallow rejections). The mark-on-view above still
   // handles the initial open promptly.
   useEffect(() => {
-    if (accountId === null || roomId === null || view === null || items.length === 0) {
+    if (accountId === null || roomId === null || view === null || !inFront || items.length === 0) {
       return;
     }
     const newestKey = items[items.length - 1]?.key ?? null;
@@ -566,7 +576,7 @@ export function ConversationBody({
       markRoomRead(accountId, roomId, view).catch(logFailure("conversation.markRead"));
     }, MARK_READ_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [items, accountId, roomId, view]);
+  }, [items, accountId, roomId, view, inFront]);
 
   // Native drag-drop ingestion (Story 3.7): while a room is open, a file dropped
   // anywhere on the window yields OS **paths** (Rust reads the files — no bytes

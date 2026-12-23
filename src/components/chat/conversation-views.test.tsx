@@ -11,7 +11,7 @@ const calls = vi.hoisted(() => ({
   retrySend: vi.fn(() => Promise.resolve()),
   toggleReaction: vi.fn(() => Promise.resolve()),
   sendText: vi.fn(() => Promise.resolve()),
-  markRoomRead: vi.fn(() => Promise.resolve()),
+  markRoomRead: vi.fn((..._args: unknown[]) => Promise.resolve()),
   sendAttachmentPath: vi.fn((..._args: unknown[]) => Promise.resolve()),
   toast: vi.fn(),
 }));
@@ -36,6 +36,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 }));
 
 import { ConversationBody, FILES_NOT_SENT } from "@/components/chat/conversation-body";
+import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import {
   type ConversationStores,
   ConversationStoresProvider,
@@ -96,12 +97,29 @@ function Conversation({
   );
 }
 
+/** Whether the window under test is the one the person uses; `null` as it was. */
+function windowIs(at: { focused?: boolean; visible?: boolean }) {
+  if (at.focused !== undefined) front.focused = at.focused;
+  if (at.visible !== undefined) front.visible = at.visible;
+  act(() => {
+    window.dispatchEvent(new Event(front.focused ? "focus" : "blur"));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+}
+const front = { focused: true, visible: true };
+
 beforeEach(() => {
   vi.clearAllMocks();
+  Object.assign(front, { focused: true, visible: true });
+  vi.spyOn(document, "hasFocus").mockImplementation(() => front.focused);
+  vi.spyOn(document, "visibilityState", "get").mockImplementation(() =>
+    front.visible ? "visible" : "hidden",
+  );
 });
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 describe("a room open in two conversations", () => {
@@ -164,6 +182,80 @@ describe("a room open in two conversations", () => {
     fireEvent.click(screen.getByRole("button", { name: /retry/i }));
     expect(calls.retrySend).toHaveBeenCalledWith(ACCOUNT, ROOM, 7, "v7-3");
     expect(calls.markRoomRead).toHaveBeenCalledWith(ACCOUNT, ROOM, 7);
+  });
+});
+
+describe("what is marked read", () => {
+  /** The room open in view 7, and how a message arrives in it. */
+  function room() {
+    let stream: (batch: TimelineBatch) => void = () => {};
+    calls.subscribeTimeline.mockImplementation(
+      (_a: string, _r: string, onBatch: (batch: TimelineBatch) => void) => {
+        stream = onBatch;
+        onBatch(failed(7));
+        return Promise.resolve(7);
+      },
+    );
+    render(<Conversation stores={createConversationStores()} name="only" />);
+    return (key: string) =>
+      act(() => {
+        const [reset] = failed(7).ops;
+        if (reset?.op !== "reset" || reset.items[0] === undefined) throw new Error("no message");
+        stream({ ops: [{ op: "pushBack", item: { ...reset.items[0], key } }] });
+      });
+  }
+  const marked = () => calls.markRoomRead.mock.calls.length;
+  const later = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+  it("is only what came while the window was in front, and the rest on return", async () => {
+    vi.useFakeTimers();
+    windowIs({ focused: false });
+    const arrives = room();
+    await later(3000);
+    expect(marked()).toBe(0);
+    // In front: the opening at once, and what is there once it settled.
+    windowIs({ focused: true });
+    expect(marked()).toBe(1);
+    await later(1000);
+    expect(marked()).toBe(2);
+
+    // Behind another window nobody reads what arrives.
+    windowIs({ focused: false });
+    arrives("v7-4");
+    await later(5000);
+    expect(marked()).toBe(2);
+    windowIs({ focused: true });
+    await later(1000);
+    expect(marked()).toBe(3);
+
+    // Nor when it is minimised, even while it still counts as focused.
+    windowIs({ visible: false });
+    arrives("v7-5");
+    await later(5000);
+    expect(marked()).toBe(3);
+    windowIs({ visible: true });
+    await later(1000);
+    expect(marked()).toBe(4);
+
+    // Coming back to nothing new marks nothing.
+    windowIs({ focused: false });
+    windowIs({ focused: true });
+    await later(5000);
+    expect(marked()).toBe(4);
+    expect(new Set(calls.markRoomRead.mock.calls.map((call) => String(call)))).toEqual(
+      new Set([`${ACCOUNT},${ROOM},7`]),
+    );
+  });
+
+  it("goes by what is on screen on a phone, whose page has no focus until it is touched", async () => {
+    capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: true });
+    try {
+      windowIs({ focused: false });
+      room();
+      await waitFor(() => expect(marked()).toBe(1));
+    } finally {
+      capabilitiesStore.setState({ hydrated: false });
+    }
   });
 });
 

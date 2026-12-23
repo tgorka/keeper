@@ -10,9 +10,14 @@ import { logFailure } from "@/lib/failure";
 import type { ConversationRoomVm } from "@/lib/ipc/gen/ConversationRoomVm";
 import { conversationRoom } from "@/lib/ipc/messenger/window";
 import type { RoomRef } from "@/lib/people/contract";
+import { accountStatusStore } from "@/lib/stores/account-status";
+import { attachmentsStore } from "@/lib/stores/attachments";
+import { composerStore } from "@/lib/stores/composer";
+import { draftsStore } from "@/lib/stores/drafts";
+import { timelineStore } from "@/lib/stores/timeline";
 
 export interface OneRoomState {
-  /** The room's row as it was last read. It stays when the room is gone, so the window can name it. */
+  /** The room's row as it was last read, `null` until then and once the room is gone. */
   one: ConversationRoomVm | null;
   /**
    * Whether the account is in the room: `null` until Rust answered, and then as it answered last. A
@@ -33,6 +38,14 @@ export interface Followed {
   stop: () => void;
 }
 
+/** The room followed now: this window shows one. */
+let following: Followed | null = null;
+
+/** Read the row of the room this window shows again. */
+export function readRoomAgain(): void {
+  following?.again();
+}
+
 /**
  * Show `room` in {@link oneRoomStore} from now on. One read at a time: what is asked for while one is
  * under way is one more after it, so the last answer is never older than the last question.
@@ -45,7 +58,8 @@ export function followRoom({ accountId, roomId }: RoomRef): Followed {
   const read = async () => {
     try {
       const one = await conversationRoom(accountId, roomId);
-      if (!stopped) oneRoomStore.setState(one === null ? { here: false } : { one, here: true });
+      // Gone, and with it whose it was: its account may have signed out.
+      if (!stopped) oneRoomStore.setState({ one, here: one !== null });
     } catch (raw: unknown) {
       if (!stopped) logFailure("messages.room")(raw);
     }
@@ -62,11 +76,29 @@ export function followRoom({ accountId, roomId }: RoomRef): Followed {
       reading = false;
     })();
   };
-  again();
-  return {
+  const followed: Followed = {
     again,
     stop: () => {
       stopped = true;
+      if (following === followed) following = null;
     },
   };
+  following = followed;
+  again();
+  return followed;
+}
+
+/**
+ * Forget what this window holds of an account whose room is gone: what was written there and not sent,
+ * on this device or another, the files in the tray, the message being answered and the messages read.
+ * The main window does it at a sign-out (`use-sign-out.ts`), and tells no other window.
+ */
+export function forgetAccount(accountId: string): void {
+  draftsStore.getState().clearAccount(accountId);
+  accountStatusStore.getState().removeAccount(accountId);
+  attachmentsStore.getState().clear();
+  composerStore.getState().clear();
+  composerStore.getState().clearSelection();
+  composerStore.setState({ restoreBody: null, restoreTarget: null });
+  timelineStore.getState().clear();
 }

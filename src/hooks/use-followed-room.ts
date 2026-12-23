@@ -2,7 +2,7 @@
  * Follows the room a window without an inbox shows (D-52; Companion E05 S2): its row
  * ({@link oneRoomStore}) and the person's drafts of it on other devices. Rust streams neither on its
  * own, so the row is read again when the room's timeline moves, when the window comes to the front and
- * when Rust says that nothing more is heard of the room. Its account's connection is followed too, of
+ * when Rust says that nothing more is heard of the room (`readRoomAgain`). Its account's connection is followed too, of
  * which Rust streams any number: "Queued" and the offline notice in the chat are said from it.
  */
 import { useEffect } from "react";
@@ -10,12 +10,11 @@ import { useStore } from "zustand";
 import { logFailure } from "@/lib/failure";
 import { subscribeConnectionStatus, unsubscribeConnectionStatus } from "@/lib/ipc/client";
 import { subscribeRoomDrafts } from "@/lib/ipc/messenger/window";
-import { listenRoomEnded } from "@/lib/messages-window";
 import type { RoomRef } from "@/lib/people/contract";
 import { accountStatusStore } from "@/lib/stores/account-status";
 import { draftsStore } from "@/lib/stores/drafts";
 import { incognitoStore } from "@/lib/stores/incognito";
-import { followRoom, oneRoomStore, useOneRoom } from "@/lib/stores/one-room";
+import { followRoom, forgetAccount, oneRoomStore, useOneRoom } from "@/lib/stores/one-room";
 import { timelineStore } from "@/lib/stores/timeline";
 
 /** A burst of messages is one read of the row, this long after its first. */
@@ -47,25 +46,22 @@ export function useFollowedRoom(room: RoomRef | null): void {
       incognitoStore.getState().bumpPolicyVersion();
     };
     window.addEventListener("focus", onFocus);
-    let stopEnded: (() => void) | null = null;
-    let gone = false;
-    listenRoomEnded(followed.again).then((stop) => {
-      if (gone) stop();
-      else stopEnded = stop;
-    }, logFailure("messages.listenRoomEnded"));
     return () => {
-      gone = true;
       followed.stop();
       unhear();
       if (moved !== null) clearTimeout(moved);
       clearInterval(retry);
       window.removeEventListener("focus", onFocus);
-      stopEnded?.();
     };
   }, [accountId, roomId]);
 
-  // An account that signed out has no connection to follow, and one that came back has another.
+  // After the chat was taken down with its room, whose composer saves as it goes and marks what it saved.
   const gone = useOneRoom((s) => s.here === false);
+  useEffect(() => {
+    if (accountId !== null && gone) forgetAccount(accountId);
+  }, [accountId, gone]);
+
+  // An account that signed out has no connection to follow, and one that came back has another.
   useEffect(() => {
     if (accountId === null || gone) return;
     let left = false;

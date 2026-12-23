@@ -23,7 +23,11 @@ const DEBOUNCE_MS = 120;
 /** Rust names no chat for less. */
 const LEAST = 2;
 
-type Found = { is: "nothing" } | { is: "failed" } | { is: "chats"; chats: PaletteChatVm[] };
+/** What Rust answered for the text `of`; `null` where it could not. */
+interface Found {
+  of: string;
+  chats: PaletteChatVm[] | null;
+}
 
 interface GoToChatProps {
   /** The room the window shows, by its name. */
@@ -35,7 +39,7 @@ interface GoToChatProps {
 
 export function GoToChat({ name, open, onOpenChange, onGo }: GoToChatProps) {
   const [typed, setTyped] = useState("");
-  const [found, setFound] = useState<Found>({ is: "nothing" });
+  const [found, setFound] = useState<Found | null>(null);
   /** The chat picked takes the focus to its own message field, not back to this button. */
   const picked = useRef(false);
 
@@ -60,17 +64,16 @@ export function GoToChat({ name, open, onOpenChange, onGo }: GoToChatProps) {
 
   const needle = typed.trim();
   useEffect(() => {
-    setFound((was) => (needle.length < LEAST ? { is: "nothing" } : was));
     if (!open || needle.length < LEAST) return;
     let stale = false;
     const asking = setTimeout(() => {
       paletteQuery(needle, "default", true).then(
         ({ contacts, chats }) => {
-          if (!stale) setFound({ is: "chats", chats: [...contacts, ...chats] });
+          if (!stale) setFound({ of: needle, chats: [...contacts, ...chats] });
         },
         (raw: unknown) => {
           logFailure("messages.goToChat")(raw);
-          if (!stale) setFound({ is: "failed" });
+          if (!stale) setFound({ of: needle, chats: null });
         },
       );
     }, DEBOUNCE_MS);
@@ -80,15 +83,19 @@ export function GoToChat({ name, open, onOpenChange, onGo }: GoToChatProps) {
     };
   }, [open, needle]);
 
-  const chats = found.is === "chats" ? found.chats : [];
+  // The answer to other text is none: Enter must not open a chat the person has typed past.
+  const answer = found?.of === needle ? found : null;
+  const chats = answer?.chats ?? [];
   const says =
     needle.length < LEAST
       ? TYPE_A_NAME
-      : found.is === "failed"
-        ? CHATS_NOT_FOUND
-        : found.is === "chats" && chats.length === 0
-          ? NO_SUCH_CHAT
-          : null;
+      : answer === null
+        ? null
+        : answer.chats === null
+          ? CHATS_NOT_FOUND
+          : chats.length === 0
+            ? NO_SUCH_CHAT
+            : null;
 
   return (
     <Popover open={open} onOpenChange={onOpenChange}>

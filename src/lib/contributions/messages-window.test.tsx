@@ -6,21 +6,22 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Channel } from "@tauri-apps/api/core";
-import { emit, listen } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { FILES_NOT_ATTACHED } from "@/components/chat/composer";
 import { GO_TO_CHAT, NO_SUCH_CHAT, TYPE_A_NAME } from "@/components/command-palette/go-to-chat";
+import { MESSAGE_NOT_SENT, SENDING_MS } from "@/components/messages/unsent";
 import {
   GONE_TITLE,
   goTo,
+  hearing,
   MessagesWindow,
-  mayClose,
   NO_CHAT,
   PUT_AWAY_MS,
-  putAway,
   roomOf,
+  UNNAMED_CHAT,
 } from "@/lib/contributions/messages-window";
 import type {
   ConnectionStatusBatch,
@@ -29,12 +30,8 @@ import type {
   TimelineBatch,
 } from "@/lib/ipc/client";
 import type { ConversationRoomVm } from "@/lib/ipc/gen/ConversationRoomVm";
-import {
-  MESSAGES_LEAVING_EVENT,
-  MESSAGES_READY_EVENT,
-  MESSAGES_ROOM_ENDED_EVENT,
-  MESSAGES_ROOM_EVENT,
-} from "@/lib/messages-window";
+import type { MessagesPageVm } from "@/lib/ipc/gen/MessagesPageVm";
+import { messagesReady } from "@/lib/ipc/messenger/window";
 import { openRoom } from "@/lib/open-room";
 import { accountStatusStore } from "@/lib/stores/account-status";
 import { attachmentsStore } from "@/lib/stores/attachments";
@@ -94,6 +91,10 @@ class Core {
   mirror = new Map<number, Channel<DraftMirrorBatch>>();
   timelines = new Map<number, Channel<TimelineBatch>>();
   status: Channel<ConnectionStatusBatch> | null = null;
+  /** The window's page, once it listens. */
+  page: Channel<MessagesPageVm> | null = null;
+  /** What was asked of Tauri itself, and not of keeper. */
+  plugins: string[] = [];
   answers: Record<string, unknown> = {};
   private views = 0;
 
@@ -103,10 +104,14 @@ class Core {
 
   answer = (command: string, payload: unknown): unknown => {
     const given = (payload ?? {}) as Record<string, unknown>;
-    if (!command.startsWith("plugin:")) this.asked.push([command, given]);
+    if (command.startsWith("plugin:")) this.plugins.push(command);
+    else this.asked.push([command, given]);
     if (command in this.answers) return this.answers[command];
     const roomId = String(given.roomId);
     switch (command) {
+      case "messages_ready":
+        this.page = given.channel as Channel<MessagesPageVm>;
+        return null;
       case "conversation_room":
         return this.rooms.get(roomId) ?? null;
       case "timeline_subscribe": {
@@ -146,6 +151,32 @@ class Core {
     }
   };
 
+  /** Tell the page, as `messages_window.rs` does. */
+  tells(said: MessagesPageVm) {
+    act(() => this.page?.onmessage(said));
+  }
+
+  /** The names of what was asked for, in its order. */
+  names(): string[] {
+    return this.asked.map(([name]) => name);
+  }
+
+  closed(): boolean {
+    return this.names().includes("messages_close");
+  }
+
+  /** `command` answers when the test says. */
+  holds(command: string) {
+    let settle = { ok: (_value: unknown) => {}, refuse: (_raw: unknown) => {} };
+    this.answers[command] = new Promise((ok, refuse) => {
+      settle = { ok, refuse };
+    });
+    return {
+      answers: (value: unknown) => act(async () => settle.ok(value)),
+      refuses: (raw: unknown) => act(async () => settle.refuse(raw)),
+    };
+  }
+
   /** One message arrives in `view`. */
   says(view: number, body: string) {
     this.timelines.get(view)?.onmessage({
@@ -177,19 +208,12 @@ class Core {
 }
 
 let core: Core;
-let toldReady: number;
-/** What closes the window without asking (`messages-main.tsx`). */
-const onClose = vi.fn();
 
-beforeEach(async () => {
+beforeEach(() => {
   core = new Core();
-  toldReady = 0;
   mockWindows("messages");
-  mockIPC(core.answer, { shouldMockEvents: true });
-  // Rust's half of the handshake.
-  await listen(MESSAGES_READY_EVENT, () => {
-    toldReady += 1;
-  });
+  // No event of Tauri's is mocked: the page has none (`capabilities/messages.json`).
+  mockIPC(core.answer);
 });
 
 afterEach(() => {
@@ -200,7 +224,6 @@ afterEach(() => {
   composerStore.getState().clear();
   draftsStore.getState().clear();
   attachmentsStore.getState().clear();
-  onClose.mockReset();
   detailStore.getState().closeDetail();
   oneRoomStore.setState({ one: null, here: null });
   clearMocks();
@@ -209,11 +232,27 @@ afterEach(() => {
 
 /** The window as Rust opens it at `room`, once its chat can be written in. */
 async function opened(room = TEAM) {
-  goTo(room);
-  const page = render(<MessagesWindow onClose={onClose} />);
+  void goTo(room);
+  const page = render(<MessagesWindow />);
+  await messagesReady(hearing(page.unmount));
   await field();
   return page;
 }
+
+const roomSaid = ({ accountId, roomId }: typeof TEAM): MessagesPageVm => ({
+  kind: "room",
+  accountId,
+  roomId,
+});
+
+/** Press `name` in the question that stands. */
+async function press(name: string) {
+  const ask = await screen.findByRole("alertdialog");
+  fireEvent.click(within(ask).getByRole("button", { name }));
+}
+
+const PLAN: MessagesPageVm = { kind: "dropped", paths: ["/home/ana/plan.pdf"] };
+const tray = () => attachmentsStore.getState().pending.map(({ filename }) => filename);
 
 /** The message field, once it takes text. */
 async function field(): Promise<HTMLTextAreaElement> {
@@ -245,23 +284,22 @@ describe("the room it shows", () => {
     expect(roomOf(window.location.search)).toEqual(TEAM);
     expect(await field()).toHaveFocus();
     // A room no bridge made says so too.
-    act(() => goTo(BEN));
+    act(() => void goTo(BEN));
     expect(await nameOf("Ben Carter")).toBeInTheDocument();
     expect(head().getByText("Matrix")).toBeInTheDocument();
   });
 
   it("goes where Rust sends it, keeps what was typed, and is one view at a time", async () => {
     await opened();
-    await waitFor(() => expect(toldReady).toBe(1));
     fireEvent.change(await field(), { target: { value: "half a sentence" } });
-    await act(() => emit(MESSAGES_ROOM_EVENT, BEN));
+    core.tells(roomSaid(BEN));
     expect(await nameOf("Ben Carter")).toBeInTheDocument();
     await waitFor(() => expect(document.title).toBe("keeper · Ben Carter"));
     expect(core.drafts.get(TEAM.roomId)).toBe("half a sentence");
     expect(core.of("timeline_unsubscribe")).toHaveLength(1);
     expect(await field()).toHaveValue("");
 
-    await act(() => emit(MESSAGES_ROOM_EVENT, TEAM));
+    core.tells(roomSaid(TEAM));
     await waitFor(async () => expect(await field()).toHaveValue("half a sentence"));
     // Whatever opens a room from inside this window opens it here.
     act(() => openRoom(BEN));
@@ -281,6 +319,18 @@ describe("the room it shows", () => {
     fireEvent.change(search, { target: { value: "ben" } });
     expect(await screen.findByRole("option", { name: /Ben Carter/ })).toBeInTheDocument();
     expect(core.of("palette_query").map(({ query }) => query)).toEqual(["nobody", "ben"]);
+    // What was found is the answer to that text alone: Enter on other text opens nothing.
+    const answers = core.holds("palette_query");
+    fireEvent.change(search, { target: { value: "bena" } });
+    expect(screen.queryByRole("option")).not.toBeInTheDocument();
+    fireEvent.keyDown(search, { key: "Enter" });
+    await waitFor(() => expect(core.of("palette_query")).toHaveLength(3));
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(await nameOf("Team")).toBeInTheDocument();
+    await answers.answers({ contacts: [], chats: [], actions: [] });
+    delete core.answers.palette_query;
+    fireEvent.change(search, { target: { value: "ben" } });
+    expect(await screen.findByRole("option", { name: /Ben Carter/ })).toBeInTheDocument();
     fireEvent.keyDown(search, { key: "Enter" });
     expect(await nameOf("Ben Carter")).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByRole("combobox")).not.toBeInTheDocument());
@@ -309,7 +359,7 @@ describe("its account", () => {
     act(() => core.status?.onmessage({ status: "offline" }));
     expect(accountStatusStore.getState().statuses[ACCOUNT]).toBe("offline");
     // Another chat of the same account is the same connection.
-    act(() => goTo(BEN));
+    act(() => void goTo(BEN));
     await nameOf("Ben Carter");
     expect(core.of("connection_status_subscribe")).toHaveLength(1);
     page.unmount();
@@ -321,18 +371,27 @@ describe("its account", () => {
 });
 
 describe("a room that is gone", () => {
-  it("says so and offers no composer, and comes back with the account", async () => {
+  it("says so, forgets whose it was and offers no composer, and comes back with the account", async () => {
     await opened();
     await nameOf("Team");
     fireEvent.change(await field(), { target: { value: "not sent" } });
     const team = core.rooms.get(TEAM.roomId);
     core.rooms.delete(TEAM.roomId);
-    await act(() => emit(MESSAGES_ROOM_ENDED_EVENT));
+    core.tells(PLAN);
+    act(() => draftsStore.getState().applyRemote(ACCOUNT, BEN.roomId, "from the phone", 1));
+    core.tells({ kind: "roomEnded" });
     expect(await screen.findByText(GONE_TITLE)).toBeInTheDocument();
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Toggle detail panel" })).not.toBeInTheDocument();
-    // Which chat it was still stands in the head, and what was typed is kept.
-    expect(await nameOf("Team")).toBeInTheDocument();
+    // Whose chat it was stands nowhere: its account may have signed out.
+    expect(await nameOf(UNNAMED_CHAT)).toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent(/Team|Slack|@ana|not sent|plan\.pdf/);
+    expect(document.title).toBe("keeper");
+    // Nor does this page hold what was written on it, nor a file for it. The row in keeper.db is
+    // Rust's, which deletes it at a sign-out.
+    await waitFor(() => expect(draftsStore.getState().keys.size).toBe(0));
+    expect(draftsStore.getState().remote.size).toBe(0);
+    expect(tray()).toEqual([]);
     expect(core.drafts.get(TEAM.roomId)).toBe("not sent");
 
     fireEvent.click(screen.getByRole("button", { name: GO_TO_CHAT }));
@@ -341,7 +400,7 @@ describe("a room that is gone", () => {
     expect(await nameOf("Ben Carter")).toBeInTheDocument();
     await field();
 
-    act(() => goTo(TEAM));
+    act(() => void goTo(TEAM));
     expect(await screen.findByText(GONE_TITLE)).toBeInTheDocument();
     if (team !== undefined) core.rooms.set(TEAM.roomId, team);
     fireEvent.focus(window);
@@ -355,8 +414,8 @@ describe("a room that is gone", () => {
 
   it("never offers one for a room that was not there to begin with, nor for none", async () => {
     core.rooms.clear();
-    goTo(TEAM);
-    render(<MessagesWindow onClose={onClose} />);
+    void goTo(TEAM);
+    render(<MessagesWindow />);
     expect(await screen.findByText(GONE_TITLE)).toBeInTheDocument();
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
     act(() => roomsStore.getState().selectRoom(null));
@@ -366,29 +425,28 @@ describe("a room that is gone", () => {
 
 describe("what was typed", () => {
   it("survives closing the window right after a keystroke", async () => {
-    const page = await opened();
+    await opened();
     fireEvent.change(await field(), { target: { value: "before it closes" } });
     expect(core.of("set_draft")).toEqual([]);
-    const standing: boolean[] = [];
-    await listen(MESSAGES_LEAVING_EVENT, () => {
-      standing.push(screen.queryByRole("banner") !== null);
-    });
-    await putAway(page.unmount);
-    // Rust knew before the page was taken down.
-    expect(standing).toEqual([true]);
+    core.tells({ kind: "closeAsked" });
+    await waitFor(() => expect(core.closed()).toBe(true));
     expect(core.drafts.get(TEAM.roomId)).toBe("before it closes");
-    // The question that lets the window go is asked after the text was handed over.
-    const names = core.asked.map(([name]) => name);
-    expect(names.lastIndexOf("get_draft")).toBeGreaterThan(names.lastIndexOf("set_draft"));
+    // keeper knew first that this window opens no more chats; the question that lets the window go is
+    // asked after the text was handed over; and the window closes last.
+    const names = core.names();
+    const last = (name: string) => names.lastIndexOf(name);
+    expect(last("messages_leaving")).toBeLessThan(last("timeline_unsubscribe"));
+    expect(last("set_draft")).toBeLessThan(last("get_draft"));
+    expect(last("messages_close")).toBe(names.length - 1);
   });
 
   it("is saved again when a message sent from the main window took the row away", async () => {
-    const page = await opened();
+    await opened();
     fireEvent.change(await field(), { target: { value: "a long answer" } });
     await waitFor(() => expect(core.drafts.get(TEAM.roomId)).toBe("a long answer"));
     // "ok" typed in the main window replaces the one row, and its Send empties it.
     core.drafts.delete(TEAM.roomId);
-    act(() => goTo(BEN));
+    act(() => void goTo(BEN));
     await nameOf("Ben Carter");
     await waitFor(() => expect(core.drafts.get(TEAM.roomId)).toBe("a long answer"));
 
@@ -396,7 +454,7 @@ describe("what was typed", () => {
     fireEvent.change(await field(), { target: { value: "to Ben" } });
     await waitFor(() => expect(core.drafts.get(BEN.roomId)).toBe("to Ben"));
     core.drafts.set(BEN.roomId, "typed in the main window");
-    act(() => goTo(TEAM));
+    act(() => void goTo(TEAM));
     await waitFor(async () => expect(await field()).toHaveValue("a long answer"));
     expect(core.drafts.get(BEN.roomId)).toBe("typed in the main window");
 
@@ -404,58 +462,37 @@ describe("what was typed", () => {
     fireEvent.change(await field(), { target: { value: "a longer answer" } });
     await waitFor(() => expect(core.drafts.get(TEAM.roomId)).toBe("a longer answer"));
     core.drafts.delete(TEAM.roomId);
-    await putAway(page.unmount);
+    core.tells({ kind: "closeAsked" });
+    await waitFor(() => expect(core.closed()).toBe(true));
     expect(core.drafts.get(TEAM.roomId)).toBe("a longer answer");
   });
 
   it("is not made of text that was only read, or that was sent", async () => {
     core.drafts.set(TEAM.roomId, "typed in the main window");
-    const page = await opened();
+    await opened();
     await waitFor(async () => expect(await field()).toHaveValue("typed in the main window"));
     // Sent from there: here it only stood.
     core.drafts.delete(TEAM.roomId);
-    act(() => goTo(BEN));
+    act(() => void goTo(BEN));
     await nameOf("Ben Carter");
     fireEvent.change(await field(), { target: { value: "sent from here" } });
     fireEvent.keyDown(await field(), { key: "Enter" });
     await waitFor(() => expect(core.of("send_text")).toHaveLength(1));
     await waitFor(async () => expect(await field()).toHaveValue(""));
-    await putAway(page.unmount);
+    core.tells({ kind: "closeAsked" });
+    await waitFor(() => expect(core.closed()).toBe(true));
     expect([...core.drafts]).toEqual([]);
   });
 
-  it("asks before it closes on files that were not sent", async () => {
-    await opened();
-    expect(mayClose()).toBe(true);
-    act(() =>
-      attachmentsStore.getState().add({
-        id: "1",
-        kind: "path",
-        path: "/home/ana/plan.pdf",
-        filename: "plan.pdf",
-      }),
-    );
-    const press = async (name: string) =>
-      fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name }));
-    act(() => expect(mayClose()).toBe(false));
-    await press("Stay");
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
-    expect(onClose).not.toHaveBeenCalled();
-    act(() => expect(mayClose()).toBe(false));
-    await press("Close");
-    expect(onClose).toHaveBeenCalledOnce();
-  });
-
   it("does not keep the window open for a core that does not answer", async () => {
-    const page = await opened();
-    core.answers.get_draft = new Promise(() => {});
+    await opened();
+    core.holds("get_draft");
     vi.useFakeTimers();
-    const closed = vi.fn();
-    void putAway(page.unmount).then(closed);
+    core.tells({ kind: "closeAsked" });
     await vi.advanceTimersByTimeAsync(PUT_AWAY_MS - 1);
-    expect(closed).not.toHaveBeenCalled();
+    expect(core.closed()).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
-    expect(closed).toHaveBeenCalledOnce();
+    expect(core.closed()).toBe(true);
   });
 
   it("is never replaced by what was typed elsewhere", async () => {
@@ -468,6 +505,171 @@ describe("what was typed", () => {
     fireEvent.focus(window);
     expect(await screen.findByText(/from the phone|another device/i)).toBeInTheDocument();
     expect(await field()).toHaveValue("mine");
+  });
+});
+
+describe("files that were not sent", () => {
+  it("are asked about before the window goes to another chat", async () => {
+    await opened();
+    await nameOf("Team");
+    core.tells(PLAN);
+    expect(await screen.findByText("plan.pdf")).toBeInTheDocument();
+    core.tells(roomSaid(BEN));
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent(/without sending the files/);
+    await press("Stay");
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(await nameOf("Team")).toBeInTheDocument();
+    expect(tray()).toEqual(["plan.pdf"]);
+
+    // From inside the window it is the same.
+    act(() => openRoom(BEN));
+    await press("Go there");
+    expect(await nameOf("Ben Carter")).toBeInTheDocument();
+    await waitFor(() => expect(tray()).toEqual([]));
+  });
+
+  it("are asked about before the window closes", async () => {
+    await opened();
+    core.tells(PLAN);
+    core.tells({ kind: "closeAsked" });
+    await press("Stay");
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(core.names()).not.toContain("messages_leaving");
+    core.tells({ kind: "closeAsked" });
+    await press("Close");
+    await waitFor(() => expect(core.closed()).toBe(true));
+  });
+
+  it("are asked about once: the newest wish is the one that stands", async () => {
+    await opened();
+    core.tells(PLAN);
+    core.tells(roomSaid(BEN));
+    await screen.findByRole("alertdialog", { name: /Go to the other chat/ });
+    core.tells({ kind: "closeAsked" });
+    await screen.findByRole("alertdialog", { name: /Close without/ });
+    // The last of them went out meanwhile: nothing is lost any more, and the question goes.
+    act(() => attachmentsStore.getState().clear());
+    await waitFor(() => expect(core.closed()).toBe(true));
+    expect(roomsStore.getState().selected).toEqual(TEAM);
+  });
+
+  it("chosen for a chat that was left meanwhile are attached to none", async () => {
+    await opened();
+    const picker = core.holds("attachment_pick");
+    fireEvent.click(await screen.findByRole("button", { name: "Attach file" }));
+    core.tells(roomSaid(BEN));
+    await nameOf("Ben Carter");
+    await field();
+    await picker.answers(["/home/ana/for-the-team.pdf"]);
+    expect(await screen.findByText(FILES_NOT_ATTACHED)).toBeInTheDocument();
+    expect(tray()).toEqual([]);
+  });
+
+  it("still being read when their chat is left are attached to none", async () => {
+    await opened();
+    let read: (bytes: ArrayBuffer) => void = () => {};
+    const file = new File(["x"], "screen.png", { type: "image/png" });
+    file.arrayBuffer = () =>
+      new Promise((ok) => {
+        read = ok;
+      });
+    fireEvent.paste(await field(), {
+      clipboardData: { items: [{ kind: "file", type: "image/png", getAsFile: () => file }] },
+    });
+    expect(await screen.findByLabelText("Files being read")).toBeInTheDocument();
+    core.tells(roomSaid(BEN));
+    await press("Go there");
+    await nameOf("Ben Carter");
+    await field();
+    await act(async () => read(new ArrayBuffer(1)));
+    expect(tray()).toEqual([]);
+    expect(attachmentsStore.getState().reading).toBe(0);
+  });
+});
+
+describe("a message still being sent", () => {
+  /** Text that is saved, then sent, while keeper has not said yet whether it went. */
+  async function sending() {
+    await opened();
+    const at = await field();
+    fireEvent.change(at, { target: { value: "on its way" } });
+    await waitFor(() => expect(core.drafts.get(TEAM.roomId)).toBe("on its way"));
+    const sends = core.holds("send_text");
+    fireEvent.keyDown(at, { key: "Enter" });
+    await waitFor(() => expect(core.of("send_text")).toHaveLength(1));
+    return sends;
+  }
+  const REFUSED = { code: "sendFailed", message: "no", accountId: null, retriable: true };
+
+  it("is waited for when the window closes, and leaves no draft when it went", async () => {
+    const sends = await sending();
+    core.tells({ kind: "closeAsked" });
+    await act(async () => {});
+    expect(core.names()).not.toContain("messages_leaving");
+    await sends.answers(null);
+    await waitFor(() => expect(core.closed()).toBe(true));
+    expect([...core.drafts]).toEqual([]);
+  });
+
+  it("keeps the window open when it fails, with its text and the reason", async () => {
+    const sends = await sending();
+    core.tells({ kind: "closeAsked" });
+    await sends.refuses(REFUSED);
+    expect(await screen.findByText(/couldn.t send/i)).toBeInTheDocument();
+    expect(await field()).toHaveValue("on its way");
+    expect(core.names()).not.toContain("messages_leaving");
+    // Asked again, nothing is under way: it closes, and the text is a draft.
+    core.tells({ kind: "closeAsked" });
+    await waitFor(() => expect(core.closed()).toBe(true));
+    expect(core.drafts.get(TEAM.roomId)).toBe("on its way");
+  });
+
+  it("is the person's to decide when keeper does not say in time", async () => {
+    const sends = await sending();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    core.tells({ kind: "closeAsked" });
+    await vi.advanceTimersByTimeAsync(SENDING_MS - 200);
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(screen.getByRole("alertdialog")).toHaveTextContent(/cannot say yet whether it went/);
+    expect(core.closed()).toBe(false);
+    // It went after all: nothing is left to ask, and what was sent is no draft.
+    await sends.answers(null);
+    await waitFor(() => expect(core.closed()).toBe(true));
+    expect([...core.drafts]).toEqual([]);
+  });
+
+  it("is kept as a draft when the person closes without knowing", async () => {
+    await sending();
+    core.drafts.clear();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    core.tells({ kind: "closeAsked" });
+    await vi.advanceTimersByTimeAsync(SENDING_MS + 100);
+    await press("Close");
+    await waitFor(() => expect(core.closed()).toBe(true));
+    expect(core.drafts.get(TEAM.roomId)).toBe("on its way");
+  });
+
+  it("does not hold a move to another chat, and is no draft there if it went", async () => {
+    const sends = await sending();
+    // Sent within a moment of its last keystroke, it was in no row yet.
+    core.drafts.clear();
+    core.tells(roomSaid(BEN));
+    await nameOf("Ben Carter");
+    // Nobody knows yet: it is kept, and goes from there when it went.
+    await waitFor(() => expect(core.drafts.get(TEAM.roomId)).toBe("on its way"));
+    await sends.answers(null);
+    await waitFor(() => expect([...core.drafts]).toEqual([]));
+  });
+
+  it("is said when it failed after its chat was left, and its text waits there", async () => {
+    const sends = await sending();
+    core.drafts.clear();
+    core.tells(roomSaid(BEN));
+    await nameOf("Ben Carter");
+    await sends.refuses(REFUSED);
+    expect(await screen.findByText(MESSAGE_NOT_SENT)).toBeInTheDocument();
+    await waitFor(() => expect(core.drafts.get(TEAM.roomId)).toBe("on its way"));
   });
 });
 
@@ -495,17 +697,20 @@ describe("its limits", () => {
 
   it("asks for nothing that window_gate does not grant it", async () => {
     expect(GRANTED.size).toBeGreaterThan(40);
-    const page = await opened();
+    await opened();
     await nameOf("Team");
     fireEvent.click(screen.getByRole("button", { name: "Toggle detail panel" }));
     expect(await screen.findByRole("complementary", { name: "Details" })).toBeInTheDocument();
     await waitFor(() => expect(core.of("room_drafts_subscribe")).toHaveLength(1));
-    await act(() => emit(MESSAGES_ROOM_EVENT, BEN));
+    core.tells(roomSaid(BEN));
     await nameOf("Ben Carter");
-    await putAway(page.unmount);
-    const asked = new Set(core.asked.map(([name]) => name));
+    core.tells({ kind: "closeAsked" });
+    await waitFor(() => expect(core.closed()).toBe(true));
+    const asked = new Set(core.names());
     expect([...asked].filter((name) => !GRANTED.has(name))).toEqual([]);
     expect(asked).toContain("conversation_room");
+    // And of Tauri itself nothing: its window and event commands reach other windows.
+    expect(core.plugins).toEqual([]);
   });
 
   it("opens a web link in the browser once its address was read, and stays where it is", async () => {
@@ -518,11 +723,9 @@ describe("its limits", () => {
       expect(fireEvent.click(link)).toBe(false);
       const ask = await screen.findByRole("alertdialog");
       expect(within(ask).getByText("https://example.org/survey")).toBeInTheDocument();
-      expect(core.asked.map(([name]) => name)).not.toContain("plugin:opener|open_url");
-      const opens = vi.fn(() => null);
-      Object.defineProperty(core.answers, "plugin:opener|open_url", { get: opens });
+      expect(core.plugins).toEqual([]);
       fireEvent.click(within(ask).getByRole("button", { name: "Open" }));
-      await waitFor(() => expect(opens).toHaveBeenCalledOnce());
+      await waitFor(() => expect(core.plugins).toEqual(["plugin:opener|open_url"]));
 
       // The middle button asks for a window of its own: the same question.
       const auxclick = (button: number) =>
@@ -534,7 +737,7 @@ describe("its limits", () => {
       fireEvent.click(
         within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Cancel" }),
       );
-      expect(opens).toHaveBeenCalledOnce();
+      expect(core.plugins).toHaveLength(1);
     } finally {
       link.remove();
     }
@@ -558,7 +761,7 @@ describe("its limits", () => {
     expect(await faults()).toEqual([]);
     page.unmount();
     core.rooms.clear();
-    render(<MessagesWindow onClose={onClose} />);
+    render(<MessagesWindow />);
     await screen.findByText(GONE_TITLE);
     expect(await faults()).toEqual([]);
   });

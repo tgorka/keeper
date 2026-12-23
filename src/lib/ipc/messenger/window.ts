@@ -5,6 +5,7 @@
  */
 import { type DraftMirrorBatch, invoke, subscribe } from "@/lib/ipc/client";
 import type { ConversationRoomVm } from "@/lib/ipc/gen/ConversationRoomVm";
+import type { MessagesPageVm } from "@/lib/ipc/gen/MessagesPageVm";
 
 /**
  * Open the messages window at a room, or bring it forward and go there; answers whether it is open.
@@ -13,6 +14,24 @@ import type { ConversationRoomVm } from "@/lib/ipc/gen/ConversationRoomVm";
  */
 export async function messagesOpen(accountId: string, roomId: string): Promise<boolean> {
   return await invoke<boolean>("messages_open", { accountId, roomId });
+}
+
+/**
+ * The messages window's page listens from here on: `onSay` hears all that keeper tells it, and at
+ * once a room it was asked for while it loaded. For that page alone, as the two below.
+ */
+export async function messagesReady(onSay: (said: MessagesPageVm) => void): Promise<void> {
+  await subscribe<MessagesPageVm>("messages_ready", onSay);
+}
+
+/** The page is closing: a room asked for from now on is opened in another window. */
+export async function messagesLeaving(): Promise<void> {
+  await invoke<void>("messages_leaving");
+}
+
+/** Close the window this page is in, without asking the page again. */
+export async function messagesClose(): Promise<void> {
+  await invoke<void>("messages_close");
 }
 
 /**
