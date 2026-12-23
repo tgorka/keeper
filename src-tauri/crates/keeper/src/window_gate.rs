@@ -12,12 +12,12 @@
 //!   added later is refused there until it is listed:
 //!   - a journey window (`journey_window::is_journey_label`):
 //!     [`JOURNEY_COMMANDS`], the Core API, its own window opener and the
-//!     companion's, the leaf
+//!     companion's, the holding and closing of itself, the leaf
 //!     viewer's three reads of the files cache (`files_readonly_get`,
 //!     `files_readonly_text`, `files_readonly_bytes`), the publishing of a
 //!     settings file saved there, the map's own flags and kept searches on
-//!     this device (`journey_places_get`, `journey_places_change`) and the
-//!     error report;
+//!     this device (`journey_places_get`, `journey_places_change`,
+//!     `journey_places_watch`) and the error report;
 //!   - the print window (`print-*`): [`PRINT_COMMANDS`];
 //!   - the voice pill (`voice`): [`VOICE_COMMANDS`], none;
 //!   - a quick-capture window (`keeper_core::capture::is_capture_label`):
@@ -55,6 +55,8 @@ pub(crate) const JOURNEY_COMMANDS: &[&str] = &[
     "core_cancel",
     "core_describe",
     "journey_open_window",
+    "journey_hold_close",
+    "journey_close",
     "companion_open",
     "files_readonly_get",
     "files_readonly_text",
@@ -63,6 +65,7 @@ pub(crate) const JOURNEY_COMMANDS: &[&str] = &[
     "settings_publication",
     "journey_places_get",
     "journey_places_change",
+    "journey_places_watch",
     "frontend_error_report",
 ];
 

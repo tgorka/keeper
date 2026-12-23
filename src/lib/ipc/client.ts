@@ -8213,14 +8213,26 @@ export async function agentsDefaultChooserDismiss(): Promise<void> {
   await invoke<null>("agents_default_chooser_dismiss");
 }
 
-/** Said by Rust when what the river map keeps changed in any window. Payload-free: read it again. */
-export const JOURNEY_PLACES_CHANGED_EVENT = "keeper://journey-places-changed";
+/**
+ * From now on `onChanged` hears that what the river map keeps changed in any window: read it again. For
+ * as long as this page is there, and one listener a window: a page that asks again replaces it.
+ */
+export async function journeyPlacesWatch(onChanged: () => void): Promise<void> {
+  await subscribe<null>("journey_places_watch", onChanged);
+}
 
-/** Subscribe to {@link JOURNEY_PLACES_CHANGED_EVENT}; resolves with an unlisten function. */
-export async function listenJourneyPlacesChanged(onChanged: () => void): Promise<() => void> {
-  return await listen(JOURNEY_PLACES_CHANGED_EVENT, () => {
-    onChanged();
-  });
+/**
+ * Hold the close of the map window this page is in: `onAsked` hears of it instead, and
+ * {@link journeyClose} finishes it. With `null` the system closes the window again, and asks no page.
+ */
+export async function journeyHoldClose(onAsked: (() => void) | null): Promise<void> {
+  if (onAsked === null) await invoke<void>("journey_hold_close", { channel: null });
+  else await subscribe<null>("journey_hold_close", onAsked);
+}
+
+/** Close the map window this page is in, past its hold. */
+export async function journeyClose(): Promise<void> {
+  await invoke<void>("journey_close");
 }
 
 /** The river map's flags, saved searches and seen notices on this device (epic-journey-places). */

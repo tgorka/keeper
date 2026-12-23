@@ -1296,6 +1296,8 @@ pub fn run_with(mode: Mode) {
                 // A node of the river map in its own keeper window (journey
                 // E02 S4, RJ/AD-8): every target, `UNSUPPORTED` on a phone.
                 journey_window::journey_open_window,
+                journey_window::journey_hold_close,
+                journey_window::journey_close,
                 // The companion window's native opener (CO/AD-4): every
                 // target, `UNSUPPORTED` where keeper hosts no companion; it
                 // answers a `bool`, never an address.
@@ -1319,6 +1321,7 @@ pub fn run_with(mode: Mode) {
                 session_links_ipc::session_links_edit,
                 journey_places::journey_places_get,
                 journey_places::journey_places_change,
+                journey_places::journey_places_watch,
                 // Registered on every platform, unlike the rest of the sync
                 // surface: the report is what tells a desktop user their `git`
                 // is unusable, and a phone gets `unsupported` rather than an

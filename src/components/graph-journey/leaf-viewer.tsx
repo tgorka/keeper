@@ -55,6 +55,7 @@ import {
   filesReadonlyGet,
   filesReadonlyText,
   filesRename,
+  journeyHoldClose,
   type ReadOnlyGetVm,
 } from "@/lib/ipc/client";
 import { readOnlyFileUrl } from "@/lib/viewers/file-asset-url";
@@ -713,31 +714,18 @@ export function LeafViewer({
   const canSave = dirty || (savable && publication?.again === true);
 
   // In standalone OS windows, intercept the window close button / Cmd+W while edits are unsaved, and
-  // only then: with a listener there, Tauri leaves every close to this page, so a window with
-  // nothing to lose is closed by the system alone, whatever state the page is in.
+  // only then: while the page holds the close it is the page's to finish, so a window with nothing
+  // to lose is closed by the system alone, whatever state the page is in.
   useEffect(() => {
     if (!standalone || !dirty || !("__TAURI_INTERNALS__" in window)) return;
-    let active = true;
-    let unlisten: (() => void) | undefined;
-    void import("@tauri-apps/api/window")
-      .then(({ getCurrentWindow }) =>
-        getCurrentWindow().onCloseRequested((event) => {
-          if (dirtyRef.current) {
-            event.preventDefault();
-            setPendingNav({ kind: "close" });
-          }
-        }),
-      )
-      .then((fn) => {
-        if (active) unlisten = fn;
-        else fn();
-      })
-      .catch(logLeafFailure);
+    journeyHoldClose(() => {
+      if (dirtyRef.current) setPendingNav({ kind: "close" });
+      else onClose();
+    }).catch(logLeafFailure);
     return () => {
-      active = false;
-      unlisten?.();
+      journeyHoldClose(null).catch(logLeafFailure);
     };
-  }, [standalone, dirty]);
+  }, [standalone, dirty, onClose]);
 
   useEffect(() => {
     if (pendingNav !== null) {
