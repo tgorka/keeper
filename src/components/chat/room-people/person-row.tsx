@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { IconHint } from "@/components/ui/tooltip";
 import { logFailure } from "@/lib/failure";
 import type { RoomPersonVm } from "@/lib/ipc/gen/RoomPersonVm";
+import { Address, calledOf, whoOf } from "./who";
 
 const ROLES = { admin: "Admin", moderator: "Moderator", member: null } as const;
 
@@ -30,22 +31,24 @@ export function PersonRow({
       setCopied(false);
     }
   };
-  const copyName = `Copy ${person.name}'s address`;
+  const copyName = `Copy the address of ${whoOf(person)}`;
   const removeName = person.invited
-    ? `Take back ${person.name}'s invitation`
-    : `Remove ${person.name}`;
+    ? `Take back the invitation of ${whoOf(person)}`
+    : `Remove ${whoOf(person)}`;
 
   return (
     <li className="flex min-w-0 flex-col gap-0.5 border-border border-b py-1.5 last:border-b-0">
       <div className="flex min-w-0 items-center gap-1">
         <div className="min-w-0 flex-1">
           <p className="flex min-w-0 items-center gap-1.5 text-sm">
-            <span className="truncate">{person.name}</span>
+            <bdi className="truncate">{calledOf(person)}</bdi>
             {person.own && <span className="shrink-0 text-muted-foreground text-xs">you</span>}
             {role !== null && <Badge variant="outline">{role}</Badge>}
             {person.invited && <Badge variant="secondary">Invited</Badge>}
           </p>
-          <p className="select-text break-all text-muted-foreground text-xs">{person.userId}</p>
+          <p className="select-text text-muted-foreground text-xs">
+            <Address>{person.userId}</Address>
+          </p>
         </div>
         <IconHint label={copyName}>
           <Button
@@ -75,8 +78,8 @@ export function PersonRow({
         )}
       </div>
       {copied === true && (
-        <p role="status" className="break-all text-muted-foreground text-xs">
-          Copied {person.handle}
+        <p role="status" className="text-muted-foreground text-xs">
+          Copied <Address>{person.handle}</Address>
         </p>
       )}
       {copied === false && (

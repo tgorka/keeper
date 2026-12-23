@@ -6,7 +6,7 @@
  * and again when the timeline shows something that is no message, as a membership is.
  */
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { chatInvited, chatInviteFailed } from "@/components/chat/chat-commands";
+import { chatInvited, chatInviteFailed, roomActRefusal } from "@/components/chat/chat-commands";
 import { InlineEdit } from "@/components/chat/room-people/inline-edit";
 import { PersonRow } from "@/components/chat/room-people/person-row";
 import { RemovePersonDialog } from "@/components/chat/room-people/remove-person-dialog";
@@ -18,9 +18,11 @@ import { roomInvite, roomSetTopic } from "@/lib/ipc/client";
 import type { RoomPeopleVm } from "@/lib/ipc/gen/RoomPeopleVm";
 import type { RoomPersonVm } from "@/lib/ipc/gen/RoomPersonVm";
 import { roomPeople, roomRename } from "@/lib/ipc/messenger/rooms";
+import { plain } from "@/lib/people/people";
 import { useConversationTimeline } from "@/lib/stores/conversation-stores";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import type { TimelineState } from "@/lib/stores/timeline";
+import { calledOf } from "./who";
 
 export interface RoomPeopleProps {
   accountId: string;
@@ -31,10 +33,12 @@ export interface RoomPeopleProps {
 const READ_DELAY_MS = 150;
 
 export const PEOPLE_FAILED = "keeper couldn't read who is in this room.";
+export const UNSETTLED =
+  "Nothing can be changed here yet: keeper could not find out whether a bridge made this room.";
 export const TOPIC_FAILED =
   "The topic was not changed: the server refused it or could not be reached.";
 export const bridgedSentence = (network: string) =>
-  `This room is ${network}'s. Its people and its name are changed in ${network}.`;
+  `This room is ${plain(network)}'s. Its people and its name are changed there.`;
 /** Which of the room's people are drawn, when not all of them are. */
 export function shownSentence(room: RoomPeopleVm, searched: boolean): string | null {
   const { people, found, total, complete } = room;
@@ -76,35 +80,48 @@ function OpenRoom({ accountId, roomId }: RoomPeopleProps) {
   const [drawn, setDrawn] = useState({ named: "", asked: false });
   const named = search.trim();
 
-  /** Read the list, from this device and then the server. Only the newest read is drawn. */
+  /** The server is to be asked again: at first, after an act, and when the room changed. */
+  const due = useRef(true);
+  /**
+   * Read the list, from this device and, when that is due, the server after. A search alone asks the
+   * device: it has everybody by then. Only the newest read is drawn.
+   */
   const read = useCallback(async () => {
     asked.current += 1;
     const turn = asked.current;
-    for (const ask of [false, true]) {
+    for (const ask of due.current ? [false, true] : [false]) {
       try {
         const vm = await roomPeople(accountId, roomId, { named: named || undefined, ask });
         if (turn !== asked.current) return;
+        if (ask) due.current = false;
         setRoom(vm);
-        setDrawn({ named, asked: ask });
+        setDrawn((held) => ({ named, asked: ask || held.asked }));
         setFailed(null);
       } catch (raw) {
         logFailure("roomPeople.read")(raw);
         if (turn !== asked.current) return;
-        setFailed(syncErrorMessage(raw, PEOPLE_FAILED));
+        setFailed(plain(syncErrorMessage(raw, PEOPLE_FAILED)));
       }
     }
   }, [accountId, roomId, named]);
 
   // An act that ends later reads what is searched for then, not what was when it began.
-  const readNow = useRef(read);
+  const newest = useRef(read);
   useEffect(() => {
-    readNow.current = read;
+    newest.current = read;
   }, [read]);
+  const readAgain = () => {
+    due.current = true;
+    void newest.current();
+  };
 
   // The first read is at once; a later one waits for the typing or the sync to settle.
   const first = useRef(true);
+  const known = useRef(change);
   // biome-ignore lint/correctness/useExhaustiveDependencies: `change` is what says to read again.
   useEffect(() => {
+    if (known.current !== change) due.current = true;
+    known.current = change;
     const wait = first.current ? 0 : READ_DELAY_MS;
     first.current = false;
     const timer = setTimeout(() => void read(), wait);
@@ -130,7 +147,7 @@ function OpenRoom({ accountId, roomId }: RoomPeopleProps) {
   const setTopic = async (topic: string) => {
     await roomSetTopic(accountId, roomId, topic).catch((raw: unknown) => {
       logFailure("roomPeople.topic")(raw);
-      throw { message: TOPIC_FAILED };
+      throw { message: roomActRefusal(raw, TOPIC_FAILED) };
     });
     setRoom((held) => held && { ...held, topic });
     setDone("The topic is changed for everyone.");
@@ -143,6 +160,14 @@ function OpenRoom({ accountId, roomId }: RoomPeopleProps) {
       <section aria-label="Room" className="flex flex-col gap-3 border-border border-b p-3">
         {room.network !== null && (
           <p className="text-muted-foreground text-xs">{bridgedSentence(room.network)}</p>
+        )}
+        {drawn.asked && !room.settled && (
+          <div role="alert" className="flex flex-col items-start gap-1.5">
+            <p className="text-muted-foreground text-xs">{UNSETTLED}</p>
+            <Button type="button" variant="outline" size="sm" onClick={readAgain}>
+              Try again
+            </Button>
+          </div>
         )}
         <InlineEdit
           label="Name"
@@ -176,7 +201,7 @@ function OpenRoom({ accountId, roomId }: RoomPeopleProps) {
             roomId={roomId}
             onInvited={(user) => {
               setDone(chatInvited(user));
-              void readNow.current();
+              readAgain();
             }}
           />
         )}
@@ -221,8 +246,8 @@ function OpenRoom({ accountId, roomId }: RoomPeopleProps) {
         person={removing}
         onClose={(removed) => {
           if (removed && removing !== null) {
-            setDone(`${removing.name} is removed.`);
-            void readNow.current();
+            setDone(`${calledOf(removing)} is removed.`);
+            readAgain();
           }
           setRemoving(null);
         }}
@@ -242,9 +267,12 @@ function Invite({
   const [inviting, setInviting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const user = address.trim();
+  /** Set at once, where the state is a render late: a second press in the same tick does nothing. */
+  const acting = useRef(false);
 
   const invite = async () => {
-    if (user === "" || inviting) return;
+    if (user === "" || acting.current) return;
+    acting.current = true;
     setInviting(true);
     setError(null);
     try {
@@ -253,8 +281,9 @@ function Invite({
       onInvited(user);
     } catch (raw) {
       logFailure("roomPeople.invite")(raw);
-      setError(chatInviteFailed(user));
+      setError(roomActRefusal(raw, chatInviteFailed(user)));
     } finally {
+      acting.current = false;
       setInviting(false);
     }
   };

@@ -6,7 +6,7 @@ import type { RoomPeopleVm } from "@/lib/ipc/gen/RoomPeopleVm";
 import type { RoomPersonVm } from "@/lib/ipc/gen/RoomPersonVm";
 import { timelineStore } from "@/lib/stores/timeline";
 import { COPY_FAILED } from "./person-row";
-import { bridgedSentence, RoomPeople, shownSentence, TOPIC_FAILED } from "./room-people";
+import { bridgedSentence, RoomPeople, shownSentence, TOPIC_FAILED, UNSETTLED } from "./room-people";
 
 const rust = vi.hoisted(() => ({
   roomPeople: vi.fn(),
@@ -36,6 +36,7 @@ const ROOM: RoomPeopleVm = {
   total: 3,
   found: 3,
   complete: true,
+  settled: true,
   network: null,
   name: "Trip",
   topic: "Plans",
@@ -98,7 +99,11 @@ describe("the open room's people", () => {
     await open(locked(ROOM));
     expect(screen.queryByLabelText("Invite someone")).toBeNull();
     const names = screen.getAllByRole("button").map((one) => one.getAttribute("aria-label"));
-    expect(names).toEqual(["Copy Ana's address", "Copy Ben's address", "Copy Cy's address"]);
+    expect(names).toEqual([
+      "Copy the address of Ana, @ana:h",
+      "Copy the address of Ben, @ben:h",
+      "Copy the address of Cy, @cy:h",
+    ]);
   });
 
   it("offers the topic by its own permission", async () => {
@@ -113,19 +118,38 @@ describe("the open room's people", () => {
     expect(screen.queryByRole("button", { name: /Change|Remove|Invite/ })).toBeNull();
   });
 
+  it("says why nothing can be changed while nobody knows whose room it is, and tries again", async () => {
+    await open(locked({ ...ROOM, settled: false }));
+    const said = await screen.findByRole("alert");
+    expect(said).toHaveTextContent(UNSETTLED);
+    rust.roomPeople.mockResolvedValue(ROOM);
+    fireEvent.click(within(said).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("button", { name: "Change the name" })).toBeInTheDocument();
+    expect(screen.queryByText(UNSETTLED)).toBeNull();
+  });
+
+  it("asks the device alone, once, for each search", async () => {
+    await open({ ...ROOM, total: 500, found: 500 });
+    rust.roomPeople.mockClear();
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "be" } });
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "ben" } });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(rust.roomPeople.mock.calls).toEqual([["a", "!r:h", { named: "ben", ask: false }]]);
+  });
+
   it("asks before it removes somebody, by name and address", async () => {
     await open(ROOM);
-    button("Remove Ben").focus();
-    fireEvent.click(button("Remove Ben"));
+    button("Remove Ben, @ben:h").focus();
+    fireEvent.click(button("Remove Ben, @ben:h"));
     const dialog = await screen.findByRole("alertdialog", { name: "Remove Ben?" });
     expect(dialog).toHaveTextContent("@ben:h");
     expect(rust.roomPersonRemove).not.toHaveBeenCalled();
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
-    await waitFor(() => expect(button("Remove Ben")).toHaveFocus());
+    await waitFor(() => expect(button("Remove Ben, @ben:h")).toHaveFocus());
     expect(rust.roomPersonRemove).not.toHaveBeenCalled();
 
-    fireEvent.click(button("Remove Ben"));
+    fireEvent.click(button("Remove Ben, @ben:h"));
     rust.roomPeople.mockResolvedValue({ ...ROOM, people: [ANA, CY], total: 2 });
     fireEvent.click(await screen.findByRole("button", { name: "Remove" }));
     await waitFor(() => expect(screen.queryByText("@ben:h")).toBeNull());
@@ -137,11 +161,12 @@ describe("the open room's people", () => {
   it("says a refused removal and keeps the list", async () => {
     await open(ROOM);
     rust.roomPersonRemove.mockRejectedValue(refusal("@cy:h was not removed. No."));
-    fireEvent.click(button("Take back Cy's invitation"));
+    fireEvent.click(button("Take back the invitation of Cy, @cy:h"));
     fireEvent.click(await screen.findByRole("button", { name: "Take back" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("@cy:h was not removed. No.");
     expect(screen.getByRole("alertdialog")).toBeInTheDocument();
-    expect(screen.getByText("@cy:h")).toBeInTheDocument();
+    // In the question, and in the list still.
+    expect(screen.getAllByText("@cy:h")).toHaveLength(2);
   });
 
   it("changes the name for everyone, and says a refusal beside what was typed", async () => {
@@ -172,18 +197,25 @@ describe("the open room's people", () => {
     expect(rust.roomSetTopic).not.toHaveBeenCalled();
     fireEvent.click(button("Change the topic"));
     fireEvent.change(field(), { target: { value: "New" } });
-    rust.roomSetTopic.mockRejectedValueOnce(refusal("could not send the message: 403"));
+    rust.roomSetTopic.mockRejectedValueOnce({ code: "internal", message: "?" });
     fireEvent.click(button("Save"));
     expect(await screen.findByRole("alert")).toHaveTextContent(TOPIC_FAILED);
+    rust.roomSetTopic.mockRejectedValueOnce(refusal("The topic was not changed. No."));
+    fireEvent.click(button("Save"));
+    expect(await screen.findByText("The topic was not changed. No.")).toBeInTheDocument();
   });
 
   it("invites somebody and reads the list again, or names who was not invited", async () => {
     await open(ROOM);
     const field = screen.getByLabelText("Invite someone");
     fireEvent.change(field, { target: { value: " @dee:h " } });
-    rust.roomInvite.mockRejectedValueOnce(refusal("no"));
+    rust.roomInvite.mockRejectedValueOnce(
+      refusal("@dee:h was not invited. The server refused it."),
+    );
     fireEvent.click(button("Invite"));
-    expect(await screen.findByRole("alert")).toHaveTextContent("couldn't invite @dee:h");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "@dee:h was not invited. The server refused it.",
+    );
     fireEvent.click(button("Invite"));
     expect(await screen.findByText("Invited @dee:h.")).toBeInTheDocument();
     expect(rust.roomInvite).toHaveBeenLastCalledWith("a", "!r:h", "@dee:h");
@@ -191,15 +223,67 @@ describe("the open room's people", () => {
     await waitFor(() => expect(rust.roomPeople).toHaveBeenCalledTimes(4));
   });
 
+  it("draws what hides in a name, and keeps it from the address beside it", async () => {
+    // A name that would turn the letters after it around, and one of nothing that is seen.
+    const lying = person("@eve:h", "Ben\u202e \u200b)h:nab@(");
+    const blank = person("@mal:h", " \u2003 ");
+    await open({ ...ROOM, people: [ANA, lying, blank] });
+    const [, eve, mal] = screen.getAllByRole("listitem");
+    expect(eve?.textContent).not.toMatch(/[\u202e\u200b]/);
+    expect(within(eve as HTMLElement).getByText(/^Ben\ufffd/).tagName).toBe("BDI");
+    const address = within(eve as HTMLElement).getByText("@eve:h");
+    expect(address).toHaveAttribute("dir", "ltr");
+    expect(address).toHaveClass("font-mono");
+    expect(within(mal as HTMLElement).getAllByText("@mal:h")).toHaveLength(2);
+    const remove = within(eve as HTMLElement).getByRole("button", { name: /^Remove/ });
+    expect(remove.getAttribute("aria-label")).toMatch(/^Remove Ben\ufffd.*, @eve:h$/);
+
+    rust.roomPersonRemove.mockRejectedValue(refusal("The server refused it: \u202eno."));
+    fireEvent.click(remove);
+    const dialog = await screen.findByRole("alertdialog");
+    expect(within(dialog).getByText("@eve:h")).toHaveAttribute("dir", "ltr");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("refused it: \ufffdno.");
+    expect(dialog.textContent).not.toMatch(/[\u202e\u200b]/);
+  });
+
+  it("does an act once, though it is asked for twice in the same tick", async () => {
+    await open(ROOM);
+    const never = new Promise<void>(() => {});
+    rust.roomRename.mockReturnValue(never);
+    rust.roomInvite.mockReturnValue(never);
+    rust.roomPersonRemove.mockReturnValue(never);
+    const twice = (press: () => void) =>
+      act(() => {
+        press();
+        press();
+      });
+    fireEvent.click(button("Change the name"));
+    const name = screen.getByRole("textbox", { name: /^Name/ });
+    fireEvent.change(name, { target: { value: "Crew" } });
+    twice(() => name.closest("form")?.requestSubmit());
+    expect(rust.roomRename).toHaveBeenCalledTimes(1);
+
+    const invite = screen.getByLabelText("Invite someone");
+    fireEvent.change(invite, { target: { value: "@dee:h" } });
+    twice(() => invite.closest("form")?.requestSubmit());
+    expect(rust.roomInvite).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(button("Remove Ben, @ben:h"));
+    const remove = await screen.findByRole("button", { name: "Remove" });
+    twice(() => remove.click());
+    expect(rust.roomPersonRemove).toHaveBeenCalledTimes(1);
+  });
+
   it("copies an address as a note's handles writes it, and says when it could not", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
     await open(ROOM);
-    fireEvent.click(button("Copy Ben's address"));
-    expect(await screen.findByText("Copied matrix:u/ben:h")).toBeInTheDocument();
+    fireEvent.click(button("Copy the address of Ben, @ben:h"));
+    expect(await screen.findByText("matrix:u/ben:h")).toBeInTheDocument();
     expect(writeText).toHaveBeenCalledWith("matrix:u/ben:h");
     writeText.mockRejectedValue(new Error("no"));
-    fireEvent.click(button("Copy Cy's address"));
+    fireEvent.click(button("Copy the address of Cy, @cy:h"));
     expect(await screen.findByText(COPY_FAILED)).toBeInTheDocument();
     vi.unstubAllGlobals();
   });
@@ -255,6 +339,13 @@ describe("the open room's people", () => {
     fireEvent.keyDown(screen.getByRole("textbox", { name: /^Topic/ }), { key: "Escape" });
     expect(screen.queryByRole("textbox", { name: /^Topic/ })).toBeNull();
     expect(screen.getByRole("dialog", { name: "Details" })).toBeInTheDocument();
+    // From its buttons too.
+    for (const name of ["Save", "Cancel"]) {
+      fireEvent.click(button("Change the topic"));
+      fireEvent.keyDown(button(name), { key: "Escape" });
+      expect(screen.queryByRole("textbox", { name: /^Topic/ })).toBeNull();
+      expect(screen.getByRole("dialog", { name: "Details" })).toBeInTheDocument();
+    }
   });
 
   it("says why there is no list", async () => {

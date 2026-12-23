@@ -1,7 +1,8 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import axe from "axe-core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NewChatDialog } from "@/components/chat/new-chat-dialog";
+import { NotInvited } from "@/components/chat/room-people/new-group";
 import type { AccountVm } from "@/lib/ipc/client";
 import { accountsStore } from "@/lib/stores/accounts";
 import { composerStore } from "@/lib/stores/composer";
@@ -88,10 +89,14 @@ describe("a new group", () => {
     expect(said).toHaveTextContent("“Trip” is made. Not invited:@cy:hThe server refused it: no.");
     expect(roomsStore.getState().selected).toEqual(MADE);
 
-    rust.roomInvite.mockResolvedValueOnce(undefined).mockRejectedValueOnce({ message: "no" });
+    rust.roomInvite.mockResolvedValueOnce(undefined).mockRejectedValueOnce({
+      code: "sendFailed",
+      message: "@dee:h was not invited. The server refused it: still no.",
+    });
     fireEvent.click(button("Try again"));
     await waitFor(() => expect(screen.queryByText("@cy:h")).toBeNull());
     expect(screen.getByText("@dee:h")).toBeInTheDocument();
+    expect(screen.getByText(/still no\./)).toBeInTheDocument();
     fireEvent.click(button("Try again"));
     await waitFor(() => expect(newChatStore.getState().isOpen).toBe(false));
     expect(rust.roomInvite.mock.calls.map(([, , user]) => user)).toEqual([
@@ -114,6 +119,53 @@ describe("a new group", () => {
     expect(rust.roomCreate).toHaveBeenCalledTimes(1);
     answer({ ...MADE, refused: [] });
     await waitFor(() => expect(newChatStore.getState().isOpen).toBe(false));
+  });
+
+  it("makes one room, though it is asked for twice in the same tick", async () => {
+    rust.roomCreate.mockReturnValue(new Promise(() => {}));
+    await openGroup();
+    fill("Trip", "@ben:h");
+    const form = screen.getByLabelText("Group name").closest("form");
+    act(() => {
+      form?.requestSubmit();
+      form?.requestSubmit();
+    });
+    expect(rust.roomCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("stays while the refused are invited again, each of them once", async () => {
+    const refused = ["@cy:h", "@dee:h"].map((userId) => ({ userId, reason: "No." }));
+    rust.roomCreate.mockResolvedValue({ ...MADE, refused });
+    await openGroup();
+    fill("Trip", "@cy:h @dee:h");
+    fireEvent.click(button("Make group"));
+    await screen.findByRole("alert");
+    let answer: () => void = () => {};
+    rust.roomInvite.mockReturnValueOnce(new Promise<void>((resolve) => (answer = resolve)));
+    act(() => {
+      button("Try again").click();
+      button("Try again").click();
+    });
+    expect(rust.roomInvite).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    fireEvent.click(button("Open the group"));
+    expect(newChatStore.getState().isOpen).toBe(true);
+    answer();
+    await waitFor(() => expect(newChatStore.getState().isOpen).toBe(false));
+    expect(rust.roomInvite).toHaveBeenCalledTimes(2);
+  });
+
+  it("invites nobody more once its dialog is gone", async () => {
+    const refused = ["@cy:h", "@dee:h"].map((userId) => ({ userId, reason: "No." }));
+    let answer: () => void = () => {};
+    rust.roomInvite.mockReturnValueOnce(new Promise<void>((resolve) => (answer = resolve)));
+    newChatStore.setState({ busy: false });
+    const { unmount } = render(<NotInvited name="Trip" room={{ ...MADE, refused }} />);
+    fireEvent.click(button("Try again"));
+    unmount();
+    await act(async () => answer());
+    expect(rust.roomInvite).toHaveBeenCalledTimes(1);
+    expect(newChatStore.getState().busy).toBe(false);
   });
 
   it("names everything it offers", async () => {

@@ -16,7 +16,9 @@ import {
 import { logFailure } from "@/lib/failure";
 import type { RoomPersonVm } from "@/lib/ipc/gen/RoomPersonVm";
 import { roomPersonRemove } from "@/lib/ipc/messenger/rooms";
+import { plain } from "@/lib/people/people";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { Address, calledOf } from "./who";
 
 export const REMOVE_FAILED = "They were not removed.";
 
@@ -47,9 +49,12 @@ export function RemovePersonDialog({
   }, [person]);
   const who = person ?? asked;
   const gone = useRef(false);
+  /** Set at once, where the state is a render late: a second press in the same tick does nothing. */
+  const acting = useRef(false);
 
   const remove = async () => {
-    if (person === null || removing) return;
+    if (person === null || acting.current) return;
+    acting.current = true;
     setRemoving(true);
     setError(null);
     try {
@@ -58,8 +63,9 @@ export function RemovePersonDialog({
       onClose(true);
     } catch (raw) {
       logFailure("roomPeople.remove")(raw);
-      setError(syncErrorMessage(raw, REMOVE_FAILED));
+      setError(plain(syncErrorMessage(raw, REMOVE_FAILED)));
     } finally {
+      acting.current = false;
       setRemoving(false);
     }
   };
@@ -80,12 +86,14 @@ export function RemovePersonDialog({
       >
         <AlertDialogHeader>
           <AlertDialogTitle className="break-words">
-            {who?.invited ? `Take back ${who.name}'s invitation?` : `Remove ${who?.name}?`}
+            {who?.invited ? "Take back the invitation of " : "Remove "}
+            <bdi>{who && calledOf(who)}</bdi>?
           </AlertDialogTitle>
           <AlertDialogDescription className="break-words">
+            <Address>{who?.userId ?? ""}</Address>
             {who?.invited
-              ? `${who.userId} will no longer be invited to this room.`
-              : `${who?.userId} will leave this room and stop receiving its messages.`}
+              ? " will no longer be invited to this room."
+              : " will leave this room and stop receiving its messages."}
           </AlertDialogDescription>
         </AlertDialogHeader>
         {error !== null && (

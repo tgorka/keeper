@@ -4,6 +4,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { IconHint } from "@/components/ui/tooltip";
+import { plain } from "@/lib/people/people";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 export function InlineEdit({
@@ -43,11 +44,11 @@ export function InlineEdit({
   };
   // The details may float in a sheet that Escape closes, and it listens on the document before
   // anything in it does: the window comes before both.
-  const field = useRef<HTMLInputElement>(null);
+  const form = useRef<HTMLFormElement>(null);
   useEffect(() => {
     if (!editing) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.target !== field.current) return;
+      if (event.key !== "Escape" || !form.current?.contains(event.target as Node)) return;
       event.preventDefault();
       event.stopPropagation();
       if (saving) return;
@@ -57,20 +58,24 @@ export function InlineEdit({
     window.addEventListener("keydown", onKeyDown, { capture: true });
     return () => window.removeEventListener("keydown", onKeyDown, { capture: true });
   }, [editing, saving]);
+  /** Set at once, where the state is a render late: a second press in the same tick does nothing. */
+  const acting = useRef(false);
   const submit = async () => {
-    if (save === null || saving || (required && text === "")) return;
+    if (save === null || acting.current || (required && text === "")) return;
     if (text === (value ?? "")) {
       close();
       return;
     }
+    acting.current = true;
     setSaving(true);
     setError(null);
     try {
       await save(text);
       close();
     } catch (raw) {
-      setError(syncErrorMessage(raw, `The ${label.toLowerCase()} was not changed.`));
+      setError(plain(syncErrorMessage(raw, `The ${label.toLowerCase()} was not changed.`)));
     } finally {
+      acting.current = false;
       setSaving(false);
     }
   };
@@ -86,7 +91,7 @@ export function InlineEdit({
               value ? "whitespace-pre-wrap break-words text-sm" : "text-muted-foreground text-sm"
             }
           >
-            {value || empty}
+            <bdi>{value ? plain(value) : empty}</bdi>
           </p>
         </div>
         {save !== null && (
@@ -109,6 +114,7 @@ export function InlineEdit({
   }
   return (
     <form
+      ref={form}
       className="flex flex-col gap-1.5"
       onSubmit={(event) => {
         event.preventDefault();
@@ -119,7 +125,6 @@ export function InlineEdit({
         {label}, for everyone in the room
       </label>
       <Input
-        ref={field}
         id={`${id}-field`}
         autoFocus
         value={draft}

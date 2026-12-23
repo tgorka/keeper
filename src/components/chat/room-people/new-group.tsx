@@ -4,7 +4,7 @@
  * there; whom the server would not invite is named here, with the reason and another try.
  */
 import { useEffect, useId, useRef, useState } from "react";
-import { chatInviteFailed } from "@/components/chat/chat-commands";
+import { chatInviteFailed, roomActRefusal } from "@/components/chat/chat-commands";
 import { Button } from "@/components/ui/button";
 import { DialogFooter } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -15,10 +15,12 @@ import { goToView } from "@/lib/go-to-view";
 import { roomInvite } from "@/lib/ipc/client";
 import type { RoomCreatedVm } from "@/lib/ipc/gen/RoomCreatedVm";
 import { roomCreate } from "@/lib/ipc/messenger/rooms";
+import { plain } from "@/lib/people/people";
 import { composerStore } from "@/lib/stores/composer";
 import { newChatStore, useNewChatStore } from "@/lib/stores/new-chat";
 import { roomsStore } from "@/lib/stores/rooms";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { Address } from "./who";
 
 export const GROUP_FAILED = "The group was not made.";
 
@@ -47,7 +49,8 @@ export function NewGroup({
   const ready = name.trim() !== "" && typed(people).length > 0 && accountId !== "";
 
   const make = async () => {
-    if (!ready || busy) return;
+    // Asked of the store, which is set at once: a second press in the same tick makes no second room.
+    if (!ready || newChatStore.getState().busy) return;
     newChatStore.getState().setBusy(true);
     setError(null);
     try {
@@ -60,7 +63,7 @@ export function NewGroup({
       else onNotInvited({ name: name.trim(), room });
     } catch (raw) {
       logFailure("newGroup.make")(raw);
-      setError(syncErrorMessage(raw, GROUP_FAILED));
+      setError(plain(syncErrorMessage(raw, GROUP_FAILED)));
     } finally {
       newChatStore.getState().setBusy(false);
     }
@@ -128,8 +131,8 @@ function done({ accountId, roomId }: RoomCreatedVm) {
 
 /** The group stands, and these people are not invited to it. */
 export function NotInvited({ name, room }: MadeGroup) {
-  // The dialog may be closed meanwhile: who was not invited has been said.
-  const [inviting, setInviting] = useState(false);
+  // The dialog stays while they are invited: nobody is invited behind a closed one.
+  const busy = useNewChatStore((s) => s.busy);
   const here = useRef(true);
   useEffect(() => {
     here.current = true;
@@ -143,19 +146,20 @@ export function NotInvited({ name, room }: MadeGroup) {
   useEffect(() => heading.current?.focus(), []);
 
   const again = async () => {
-    if (inviting) return;
-    setInviting(true);
+    if (newChatStore.getState().busy) return;
+    newChatStore.getState().setBusy(true);
     const still: typeof refused = [];
     for (const { userId } of refused) {
+      if (!here.current) break;
       try {
         await roomInvite(room.accountId, room.roomId, userId);
       } catch (raw) {
         logFailure("newGroup.invite")(raw);
-        still.push({ userId, reason: chatInviteFailed(userId) });
+        still.push({ userId, reason: roomActRefusal(raw, chatInviteFailed(userId)) });
       }
     }
+    newChatStore.getState().setBusy(false);
     if (!here.current) return;
-    setInviting(false);
     setRefused(still);
     if (still.length === 0) done(room);
   };
@@ -169,22 +173,17 @@ export function NotInvited({ name, room }: MadeGroup) {
         <ul className="flex max-h-60 flex-col gap-2 overflow-y-auto">
           {refused.map(({ userId, reason }) => (
             <li key={userId} className="min-w-0 text-sm">
-              <p className="break-all">{userId}</p>
-              <p className="break-words text-destructive text-xs">{reason}</p>
+              <Address>{userId}</Address>
+              <p className="break-words text-destructive text-xs">{plain(reason)}</p>
             </li>
           ))}
         </ul>
       </div>
       <DialogFooter>
-        <Button
-          type="button"
-          variant="outline"
-          aria-disabled={inviting}
-          onClick={() => void again()}
-        >
-          {inviting ? "Inviting…" : "Try again"}
+        <Button type="button" variant="outline" aria-disabled={busy} onClick={() => void again()}>
+          {busy ? "Inviting…" : "Try again"}
         </Button>
-        <Button type="button" onClick={() => done(room)}>
+        <Button type="button" aria-disabled={busy} onClick={() => busy || done(room)}>
           Open the group
         </Button>
       </DialogFooter>
