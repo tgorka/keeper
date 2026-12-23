@@ -183,8 +183,12 @@ pub struct GraphStoneViewVm {
     /// 1 to [`RiverLimits::max_rows`].
     pub rows: u32,
     /// `title`, `order` (the drive's own order), `date` (newest first) or a
-    /// property key (ascending), always after the members' priority.
+    /// property key (ascending), always after the members' priority. Where
+    /// nobody chose, `title`; `order` while no member has a priority.
     pub sort: String,
+    /// Whether `sort` was chosen: stored on the node, or asked for.
+    #[serde(default)]
+    pub sort_chosen: bool,
     /// Whether the node carries a view of its own (`okf:extra.keeper.view`
     /// is an object).
     pub stored: bool,

@@ -324,9 +324,11 @@ pub struct Find {
     #[serde(default)]
     #[schemars(extend("x-cli-flag" = "property"))]
     pub properties: Vec<String>,
-    /// `title` (the default), `order` (the drive's own order), `date` (newest
-    /// first) or a property key (ascending), always after priority: lower
-    /// first, and what has none last.
+    /// `title`, `order` (the drive's own order), `date` (newest first) or a
+    /// property key (ascending), always after priority: lower first, and what
+    /// has none last. When absent, `title` in a search; a collection's own
+    /// members stand as `graph.river` lists them: by the sort saved on it,
+    /// else `title`, but `order` while none of them has a priority.
     #[serde(default)]
     pub sort: Option<String>,
     /// 1 to `graphFindPage`.

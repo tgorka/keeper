@@ -10297,7 +10297,7 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  * `graph.view_node`, `graph.find`, `graph.edit` and the `graph.watch` stream. An edit kept in the
  * queue is accepted 1.5 s later with a watch tick, as the server's answer would land.
  * `?river=drives` holds its three drives, one map of them; `?river=modules` two drives of modules
- * that each name in their own way, with an agenda each (`dev/calendar-fixture.ts`); `?river=topics` two with a topic; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
+ * that each name in their own way, with an agenda each (`dev/calendar-fixture.ts`), `?river=unnumbered` the same without a priority; `?river=topics` two with a topic; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
  * this device does; `?door=web` answers every edit as a proposal (E02-REQ-31).
  *
  * The search bar's `graph.search` answers over it too (`dev/river-search-fixture.ts`):
@@ -10306,6 +10306,7 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  * it answers no search and no query, and with `?stops=neuradrive` every query takes too long there.
  */
 const riverParam = new URLSearchParams(window.location.search).get("river");
+const modulesParam = riverParam === "modules" || riverParam === "unnumbered";
 const RIVER_OPERATIONS = [
   "app.domains",
   "graph.river",
@@ -10345,13 +10346,13 @@ const riverFake = riverTransport({
       ? []
       : riverParam === "drives"
         ? [...RIVER_DRIVES]
-        : riverParam === "modules"
+        : modulesParam
           ? [RIVER_DOMAIN, TEAM_DOMAIN]
           : riverParam === "topics"
             ? TOPIC_DRIVES
             : [RIVER_DOMAIN],
 });
-if (riverParam === "modules") shapeRiver();
+if (modulesParam) shapeRiver(riverParam === "modules");
 else if (riverParam === "topics") topicRiver();
 else growSearch();
 function riverCall(operation: string, input: unknown): Promise<unknown> {

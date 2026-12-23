@@ -91,7 +91,7 @@ pub struct GraphLevelVm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub note: Option<String>,
-    /// In the drive's own order, from the page the text ends on.
+    /// In the order the map lists them, from the page the text ends on.
     pub members: Vec<GraphLevelMemberVm>,
     /// How many members there are, on every page.
     pub count: u32,

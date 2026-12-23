@@ -24,7 +24,8 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 
 - **What matters most comes first.** Folders and files are listed by their priority, 00 to 99, lower first, and then
   by title; what has none comes last. 00 to 33 is high, 67 to 99 low, and low folders wait behind Reveal. The Inspector
-  shows the number and sets high, normal or low (20, 50, 80); a stone's Sort says what follows the priority.
+  shows the number and sets high, normal or low (20, 50, 80); a stone's Sort says what follows the priority. While
+  nothing in a folder has a priority, a drive's things stand in that drive's own order, until you choose a sort.
 - **One module is one stone.** Folders that say they are the same module (`keeper:module`) stand as one, whatever each
   drive calls them; so do folders of one name. The stone has the first drive's title and the lowest number.
 - **A topic lists what carries its tag.** A folder with `keeper:tag` stands for that tag: beside what it contains, its
