@@ -345,6 +345,21 @@ describe("what is saved where", () => {
     expect(screen.queryByText(/You have not chosen any/)).toBeNull();
   });
 
+  it("does not call a drive gone that keeper has not opened yet", async () => {
+    changed = {
+      drives: [],
+      status: {
+        ...companionStatus(null),
+        history: "starting",
+        sentence: "keeper is still opening.",
+      },
+    };
+    await section("zone");
+    const list = screen.getByRole("list", { name: "Saved conversations" });
+    expect(list).toHaveTextContent(/All projects: waiting\. keeper is still opening its drive/);
+    expect(list).not.toHaveTextContent(/not on this device|not saved/);
+  });
+
   it("says that a drive is gone, and claims no saving where the folder is not kept", async () => {
     changed = { drives: [] };
     await section("zone");

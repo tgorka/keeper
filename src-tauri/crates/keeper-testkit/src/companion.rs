@@ -852,6 +852,7 @@ pub struct FixedDrives {
     drives: Mutex<Vec<DriveFacts>>,
     kept: Mutex<Vec<(String, String)>>,
     unread: AtomicBool,
+    opening: AtomicBool,
 }
 
 impl FixedDrives {
@@ -871,6 +872,12 @@ impl FixedDrives {
         self.unread.store(unread, Ordering::SeqCst);
     }
 
+    /// From now on whether what is not among the drives may still come, as
+    /// right after keeper started.
+    pub fn opening(&self, opening: bool) {
+        self.opening.store(opening, Ordering::SeqCst);
+    }
+
     /// This device keeps nothing of the drive `id` any more.
     pub fn let_go(&self, id: &str) {
         lock(&self.kept).retain(|(drive, _)| drive != id);
@@ -880,6 +887,10 @@ impl FixedDrives {
 impl Drives for FixedDrives {
     fn drives(&self) -> Vec<DriveFacts> {
         lock(&self.drives).clone()
+    }
+
+    fn opening(&self, id: &str) -> bool {
+        self.opening.load(Ordering::SeqCst) && self.drive(id).is_none()
     }
 
     fn keeps_path(&self, id: &str, path: &str) -> Result<bool, DriveError> {
