@@ -23,8 +23,8 @@ keeper ships no server URL).
 | `a2ui-catalog-graph-v1.json` | the `keeper:graph/v1` catalog (RJ/AD-6): every `keeper:a2ui/v1` component unchanged plus the reference components `NodeRef`, `NodeList` (at most 50 nodes, its schema's `maxItems`) and `PathTrail`, which carry only node links (`keeper://d/<domain>/node/<id>`) and no label, title or action: keeper renders their titles, kinds and paths from its replica; its own `digest` and `digests` history; generated from keeper's `src/components/a2ui/graph-catalog-api.ts` by `bun run gen:a2ui-catalog` beside the v1 file, never edited by hand, and checked by `bun run check:a2ui-catalog` (drift, the allowlist, and no component or function that opens a window, saves or reveals); within v1 it changes only by addition |
 | `a2ui.vectors.json` | the A2UI surfaces' shared vectors: operation steps accepted or refused with a code and an `a2ui_` reason, in groups C3 (ids, path segments, owner tokens), C4 (bounds at and past `limits.json`), I1 (atomic batches), I4 (`send_data_model`), A11Y (`@accessibility.label`), INV1 (the closed catalog) and I2 (`/state` and `/draft`); bounds are written as `{"limit", "plus"}` over `limits.json` keys, never as numbers, except the C4 batch-bytes and state-bytes cases, whose string counts, padding and number of patches are numbers (sizes derived from several bounds at once) that `keeper-a2ui-api`'s vectors test re-derives from `limits.json`; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-a2ui`, E01 story 2) |
 | `vocabulary.json` | the closed word sets both sides read: `efforts` (the reasoning efforts a session may name), `grantTiers` (the tiers a standing grant may cover), `roles` (the four roles a membership of a domain may carry, *Domains and the map*), `handle` (the word lists a session's handle is made of, with examples) and `personAgentKey` (examples of the person-agent key); hand-written, never generated |
-| `okf-profile.json` | the `okf` profile every domain's graph starts with (story 117.1), versioned by `version`: KG1's reserved kinds and relations it starts from, every `okf:` and `keeper:` name with its `of`, where it sits, the kinds that carry it (`kinds`, a `keeper:` property bound to some) and a one-line meaning, the name grammar (`<namespace>:<name>`, each part `[a-z][a-z0-9_]*`, at most 64 bytes; `order_key` exempt), the order key's alphabet, bound, between and number rules, `okf:importance`'s range (0–100), the values of `keeper:priority`, `keeper:module`, `keeper:status` and `keeper:tag` (*Modules and priorities*), and the names reserved for text a model writes with the rules it obeys; the profile tool applies it as `Vocabulary` nodes and records `okf:profile_version` and `okf:profile_nodes` on the domain's root `Collection`; hand-written, never generated |
-| `okf-profile.vectors.json` | the profile's vectors: names accepted and refused, importance values, priority, module, status and tag values, nodes and edges admitted or refused with `invalid_change` by the `keeper:` names' rules (`nodes[]`, `edges[]`), the version 2 names in order with the digest of their definitions (`version2`: the SHA-256 of the canonical list of their `$definition`s, `schema.version` 2), `okf:extra` values a node's properties admit (`extra.admitted`, a stone's `keeper.view` among them), keys between two neighbours, insertions that re-key only the neighbours, names turned into order keys at seed time and later, and folder and document titles; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol`) |
+| `okf-profile.json` | the `okf` profile every domain's graph starts with (story 117.1), versioned by `version`: KG1's reserved kinds and relations it starts from, every `okf:` and `keeper:` name with its `of`, where it sits, the kinds that carry it (`kinds`, a `keeper:` property bound to some) and a one-line meaning, the name grammar (`<namespace>:<name>`, each part `[a-z][a-z0-9_]*`, at most 64 bytes; `order_key` exempt), the order key's alphabet, bound, between and number rules, `okf:importance`'s range (0–100), the values of `keeper:priority`, `keeper:module`, `keeper:status`, `keeper:tag` (*Modules and priorities*) and `keeper:source_kind` (*Generated text*), and the names reserved for text a model writes with the rules it obeys; the profile tool applies it as `Vocabulary` nodes and records `okf:profile_version` and `okf:profile_nodes` on the domain's root `Collection`; hand-written, never generated |
+| `okf-profile.vectors.json` | the profile's vectors: names accepted and refused, importance values, priority, module, status, tag and source kind values, nodes and edges admitted or refused with `invalid_change` by the `keeper:` names' rules (`nodes[]`, `edges[]`), describe proposals admitted or refused by what they were made from (`describes[]`, *Generated text*), the version 2 names in order with the digest of their definitions (`version2`: the SHA-256 of the canonical list of their `$definition`s, `schema.version` 2), `okf:extra` values a node's properties admit (`extra.admitted`, a stone's `keeper.view` among them), keys between two neighbours, insertions that re-key only the neighbours, names turned into order keys at seed time and later, and folder and document titles; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol`) |
 | `knowledge-graph.vectors.json` | the knowledge graph's shared vectors (*The knowledge graph*): its fixed vocabulary, canonical values and their digests, typed references, tag canonicalisation, query symbols, client scopes, request digests and event-operation digests, each accepted or refused with a stable code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol` and keeper-core tests) |
 | `accounts.vectors.json` | the accounts contract's shared vectors (*Domains and the map*): `GET /databases` entries, the operator's admin requests and answers, and the refusal codes with their statuses; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-accounts-api`) |
 | `object-layout.vectors.json` | the file object-store contract's shared vectors (*Objects in parts*): file and staging prefixes, content and staging keys, refused content ids, encoded user metadata, and part-size limits; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-ports`) |
@@ -1409,6 +1409,40 @@ reviewer's approval of such a proposal (or a reversal).
 | `okf:source_content_id` | `{entry_id, revision}` of the document read |
 | `okf:plan` | `<job_id>/<ordinal>`, the job's effect identity (the meaning *Jobs* already gives it) |
 | `okf:generated_title` | the proposed title's text |
+| `keeper:source_kind` | `conversation` when the text was made from a recording's own transcript; no such property otherwise (profile version 3) |
+
+*What it may be made from.* Nothing is generated from outside content (the drive's untrusted globs),
+from a labelled file, or from or for anything whose path starts with `inbox/` or `00-inbox/`. There is
+one exception: a recording's `description` and `okf:summary` may be proposed from its own transcript,
+although other people speak in it, under these conditions:
+
+- The node is the recording's folder, one that directly holds `manifest.json`, or a `recording.json`
+  whose `schema` is `keeper.recording.v1`, and the source is a file directly in it named
+  `transcript.json`, `transcript.md`, `<name>.transcript.json` or `<name>.transcript.md`. A loose
+  media file with a transcript beside it is no recording.
+- The node's image after the change carries `keeper:source_kind` `conversation`, whether the untrusted
+  globs hold the transcript or not. No text from another source may carry the property, one left from
+  an earlier text included.
+- The proposal's own operation sets the property, also when the node carries it already, so that a
+  reviewer reads it in the proposal. The caller checks this: the images do not show it.
+- The title stays as it was and no `okf:generated_title` stands: a title is never made from a
+  transcript. While the title is a generated one, from another source, the proposal is refused: the
+  title would lose its marker and read as a person's.
+- No description or summary generated from another source stands beside the new text: the property
+  speaks for both, so the proposal replaces or removes them.
+
+The transcript itself stays outside content wherever it lies, the untrusted globs or not: nothing is
+made for its own node, and a file with one of the four names above is no source for any node but its
+own recording. The exception grants no
+right to replace a text a person wrote. `keeper-graph-protocol::generated::admit_describe` judges a
+proposal by the node's images before and after it and by facts the caller establishes (the two paths,
+whether the folder is a recording, whether the source is outside content or labelled); a refusal is
+the bare code `invalid_change`, and `describes[]` in `okf-profile.vectors.json` pins it. Only a
+describe approval or a reversal writes `keeper:source_kind`, as the other names of the table, and it
+is never removed while a text it covers stands: a proposal from another source is refused unless it
+replaces or removes the description and the summary that came from the conversation. The images do not
+show that a person rewrote a summary, since its reference stays as it was: such a summary counts as
+standing, and the proposal is refused.
 
 *How a reader tells:*
 
@@ -1423,6 +1457,9 @@ reviewer's approval of such a proposal (or a reversal).
   `okf:generated_title`.
 - Any of them is stale when the entry's revision is not the one in `okf:source_content_id`
   (`{entry_id, revision}`).
+- The generated texts come from a conversation while any of the three is generated and
+  `keeper:source_kind` is `conversation`; once a person has rewritten them all, the mark says nothing.
+  `graph.inspect` says so with the node and with its summary's content.
 - A content is a person's note only while its `generated_by` is null.
 
 A content's `generated_by` marker says where a content came from, not whose its present text is; a
@@ -1430,14 +1467,15 @@ content holding it is never listed, shown or exported as a person's note. A cons
 state from the events derives it: a content is marked from the first event in which its owner's
 after-image holds `okf:generator` `okf.describe` and an `okf:summary` naming it
 (`keeper-graph-protocol::generated`, vectors `generated_marks[]`). A walking read's row carries
-`generated: {fields, stale}` when any of the three is generated (`fields` strictly ascending of
-`description`, `summary`, `title`; `stale` when the entry's revision is not the one in
-`okf:source_content_id`); a node with none has no `generated` member; `walks.rows[]` and
+`generated: {fields, stale, conversation?}` when any of the three is generated (`fields` strictly
+ascending of `description`, `summary`, `title`; `stale` when the entry's revision is not the one in
+`okf:source_content_id`; `conversation` is `true` when the texts come from a conversation, and absent
+otherwise); a node with none has no `generated` member; `walks.rows[]` and
 `walks.invalid_rows[]` pin it. A hand-written note is a content (`kg_contents`) whose
 `generated_by` is null and which no reserved property and no `description_source_id` names, kept
 out of `description`.
 
-**Modules and priorities** (profile version 3). The reserved namespace `keeper:` holds eight names. A
+**Modules and priorities** (profile version 3). The reserved namespace `keeper:` holds nine names. A
 module's node is a `Collection` with `keeper:module`, not a kind of its own.
 
 | name | of | on | value |
@@ -1447,13 +1485,14 @@ module's node is a `Collection` with `keeper:module`, not a kind of its own.
 | `keeper:status` | property | any kind | `open`, `doing`, `done` or `dropped` |
 | `keeper:tag` | property | `Collection` | the defined tag whose members it shows, in its canonical text, of one or two levels (`product/benchmarks`) |
 | `keeper:versions` | property | `Resource` | the names a person gave to revisions of its file; its shape is not fixed yet |
+| `keeper:source_kind` | property | `Resource` or `Collection` | `conversation`; reserved for generated text (*Generated text*) |
 | `keeper:target` | relation | `Resource` or `Collection` → `Collection` | where an inbox item is meant to go |
 | `keeper:configures` | relation | `Resource` or `Collection` → `Collection` | the module's node a settings node belongs to |
 | `keeper:variant_of` | relation | `Resource` → `Resource` | the main file a parallel version is kept beside |
 
 `keeper:priority` runs the other way than `okf:importance`: 0 comes first, where importance 100 ranks
 highest. A value or a kind outside the table is `invalid_change`, the bare code: it names no value and
-no id. The rules bind these eight names alone; `okf:` names, custom names and a `keeper:` name the
+no id. The rules bind these nine names alone; `okf:` names, custom names and a `keeper:` name the
 profile does not define pass them, and whether a name is declared is judged elsewhere. They see one
 node, or one edge and the kinds of its two endpoints. `keeper-graph-protocol::okf` implements them
 (`Profile::check_node`, `Profile::check_edge`) for whoever judges a change, and `nodes[]` and

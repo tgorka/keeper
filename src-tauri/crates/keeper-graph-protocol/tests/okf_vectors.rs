@@ -5,9 +5,9 @@
 //! vectors. keeper-hq's server tests read the same two files.
 
 use keeper_graph_protocol::okf::{
-    self, admits_importance, admits_module, admits_name, admits_priority, admits_status,
-    admits_tag, between, insert_at, is_name, is_order_key, later_key, seed_keys, shadows_reserved,
-    title, Member, Of, On, Profile,
+    self, admits_importance, admits_module, admits_name, admits_priority, admits_source_kind,
+    admits_status, admits_tag, between, insert_at, is_name, is_order_key, later_key, seed_keys,
+    shadows_reserved, title, Member, Of, On, Profile,
 };
 use keeper_graph_protocol::value::{check_node_properties, digest};
 use keeper_graph_protocol::vocabulary::{check_definition, RESERVED_KINDS, RESERVED_RELATIONS};
@@ -94,6 +94,8 @@ fn the_profile_file_and_the_crate_agree() {
     assert_eq!(p.module.max_bytes, okf::MAX_MODULE_BYTES);
     assert_eq!(p.status.property, okf::STATUS);
     assert_eq!(p.status.values, okf::STATUSES);
+    assert_eq!(p.source_kind.property, okf::SOURCE_KIND);
+    assert_eq!(p.source_kind.values, [okf::CONVERSATION]);
     assert_eq!(p.tag.property, okf::TAG);
     assert_eq!(p.tag.max_levels, okf::MAX_TAG_LEVELS);
     // The alphabet is in ASCII order, so a key's order is its byte order.
@@ -174,6 +176,10 @@ fn the_names_for_model_text_are_reserved_and_admitted() {
     assert_eq!(p.model_text.summary, text(&reserved["summary"]));
     assert_eq!(p.model_text.title, text(&reserved["title"]));
     assert_eq!(p.model_text.provenance, texts(&reserved["provenance"]));
+    assert_eq!(
+        p.model_text.provenance,
+        keeper_graph_protocol::file_ref::PROVENANCE
+    );
     assert_eq!(p.model_text.note_property, None, "no property for a note");
     assert!(!p.model_text.rules.is_empty());
     let mut names = vec![p.model_text.summary.as_str(), p.model_text.title.as_str()];
@@ -227,10 +233,10 @@ fn importance_is_an_integer_from_0_to_100() {
     }
 }
 
-/// E01-REQ-01: version 3's eight `keeper:` names, each with what it
+/// E01-REQ-01, E02-REQ-21: version 3's nine `keeper:` names, each with what it
 /// defines, where it sits and the kinds that carry or join it.
 #[test]
-fn the_profile_defines_the_eight_keeper_names() {
+fn the_profile_defines_the_nine_keeper_names() {
     type Kinds = Option<&'static [&'static str]>;
     /// Name, what it defines, its place, then its kinds, `from` and `to`.
     type Row = (&'static str, Of, Option<On>, Kinds, Kinds, Kinds);
@@ -238,7 +244,7 @@ fn the_profile_defines_the_eight_keeper_names() {
     const COLLECTION: &[&str] = &["Collection"];
     const RESOURCE: &[&str] = &["Resource"];
     let node = Some(On::Node);
-    let expected: [Row; 8] = [
+    let expected: [Row; 9] = [
         (
             okf::MODULE,
             Of::Property,
@@ -282,6 +288,14 @@ fn the_profile_defines_the_eight_keeper_names() {
             Some(RESOURCE),
             Some(RESOURCE),
         ),
+        (
+            okf::SOURCE_KIND,
+            Of::Property,
+            node,
+            Some(EITHER),
+            None,
+            None,
+        ),
     ];
     let p = profile();
     assert_eq!(p.version, 3);
@@ -312,16 +326,17 @@ fn list<'a>(value: &'a Value, what: &str) -> &'a Vec<Value> {
     list
 }
 
-/// E01-REQ-01, E01-REQ-02: the values of the four `keeper:` properties that
+/// E01-REQ-01, E01-REQ-02, E02-REQ-21: the values of the `keeper:` properties that
 /// have a rule.
 #[test]
 fn keeper_values_are_accepted_and_refused_as_the_vectors_say() {
     let v = vectors();
     type Rule = (&'static str, fn(&Value) -> bool);
-    let rules: [Rule; 4] = [
+    let rules: [Rule; 5] = [
         ("priority", admits_priority),
         ("module", admits_module),
         ("status", admits_status),
+        ("sourceKind", admits_source_kind),
         ("tag", admits_tag),
     ];
     for (rule, admits) in rules {
