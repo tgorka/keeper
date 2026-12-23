@@ -79,7 +79,6 @@ import { coreClient } from "@/lib/core";
 import type {
   DomainVm,
   GraphRiverBankVm,
-  GraphRiverEdgeVm,
   GraphRiverLinkVm,
   GraphRiverNodeVm,
   GraphRiverOutput,
@@ -174,6 +173,7 @@ import {
   WATER_INSPECTOR,
 } from "./pressed";
 import {
+  containsEdge,
   type DrawnEdge,
   drawnEdges,
   FOUND_IN,
@@ -286,6 +286,7 @@ function syntheticChildStone(
     node: hit.node,
     role: "child",
     bank: focusId,
+    tagged: hit.tagged,
     view: { mode: "title", rows: 1, sort: "order", stored: false },
     collections: -1,
     entries: -1,
@@ -663,16 +664,12 @@ function JourneyMap(
           const slot = landscape.right[i];
           return slot === undefined ? [] : [{ stone, place: "right" as const, slot }];
         });
-        const childEdges: GraphRiverEdgeVm[] = visible
-          .filter((stone) => filteredDirectIds === null || filteredDirectIds.has(stone.node.id))
-          .map((stone) => ({
-            id: `contains:${frame.focus}:${stone.node.id}`,
-            relation: "contains",
-            from: frame.focus,
-            to: stone.node.id,
-            from_stone: frame.focus,
-            to_stone: stone.node.id,
-          }));
+        const childEdges = visible
+          .filter(
+            ({ node, tagged }) =>
+              !tagged && (filteredDirectIds === null || filteredDirectIds.has(node.id)),
+          )
+          .map(({ node }) => containsEdge(frame.focus, node.id));
         const bank: GraphRiverBankVm = {
           owner: frame.focus,
           stones: visible.map((s) => s.node.id),
@@ -734,14 +731,9 @@ function JourneyMap(
         const slot = landscape.right[i];
         return slot === undefined ? [] : [{ stone, place: "right" as const, slot }];
       });
-      const childEdges: GraphRiverEdgeVm[] = windowStones.map((stone) => ({
-        id: `contains:${frame.focus}:${stone.node.id}`,
-        relation: "contains",
-        from: frame.focus,
-        to: stone.node.id,
-        from_stone: frame.focus,
-        to_stone: stone.node.id,
-      }));
+      const childEdges = windowStones
+        .filter(({ tagged }) => !tagged)
+        .map(({ node }) => containsEdge(frame.focus, node.id));
       const bank: GraphRiverBankVm = {
         ...ownBank,
         stones: windowStones.map((s) => s.node.id),

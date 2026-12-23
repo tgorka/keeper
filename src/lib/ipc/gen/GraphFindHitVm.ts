@@ -6,6 +6,16 @@ import type { GraphRiverNodeVm } from "./GraphRiverNodeVm";
  */
 export type GraphFindHitVm = { node: GraphRiverNodeVm, 
 /**
+ * The module it lies in, as a row of `graph.river` says it; in a topic's
+ * list alone.
+ */
+module?: GraphRiverNodeVm, 
+/**
+ * It is a member of the topic listed by its tag alone: the topic does not
+ * contain it.
+ */
+tagged: boolean, 
+/**
  * How many active `okf:links_to` edges from active nodes end on it.
  */
 incoming: number, file_extension?: string, };

@@ -10078,6 +10078,12 @@
                   "null"
                 ]
               },
+              "tag": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "title": {
                 "type": "string"
               }
@@ -11703,14 +11709,14 @@
             ]
           },
           "collection": {
-            "description": "Search under this collection only (its members, theirs and so on);\nwithout `text`, its own members.",
+            "description": "Search under this collection only (its members, theirs and so on);\nwithout `text`, its own members. A topic's members (`keeper:tag`) are\nwhat it contains and what carries its tag or one below it.",
             "type": [
               "string",
               "null"
             ]
           },
           "direct": {
-            "description": "When `collection` is set, restrict matches to its direct members\n(`true`, depth 1) or search its full `contains` subtree (`false`, up\nto 64 levels). Omitted keeps the default: direct members when `text`\nis absent, subtree when `text` is present.",
+            "description": "When `collection` is set, restrict matches to its own members\n(`true`) or search all that lies under it (`false`): its members,\ntheirs and so on. Omitted keeps the default: its own members when\n`text` is absent, all under it when `text` is present.",
             "type": [
               "boolean",
               "null"
@@ -11773,7 +11779,7 @@
           },
           "tags": {
             "default": [],
-            "description": "Only nodes holding every one of these tags. One `--tag` per tag on\nthe command line (`x-cli-flag`).",
+            "description": "Only nodes that carry every one of these tags, or a tag below it:\n`product` finds `product/benchmarks`, never `products`. One `--tag`\nper tag on the command line (`x-cli-flag`).",
             "items": {
               "type": "string"
             },
@@ -11848,8 +11854,22 @@
               "incoming": {
                 "type": "integer"
               },
+              "module": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/GraphRiverNodeVm"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "node": {
                 "$ref": "#/$defs/GraphRiverNodeVm"
+              },
+              "tagged": {
+                "default": false,
+                "type": "boolean"
               }
             },
             "required": [
@@ -11893,6 +11913,12 @@
               "priority_number": {
                 "type": [
                   "integer",
+                  "null"
+                ]
+              },
+              "tag": {
+                "type": [
+                  "string",
                   "null"
                 ]
               },
@@ -14316,6 +14342,12 @@
                   "null"
                 ]
               },
+              "tag": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "title": {
                 "type": "string"
               }
@@ -14350,6 +14382,16 @@
             "properties": {
               "incoming": {
                 "type": "integer"
+              },
+              "module": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/GraphRiverNodeVm"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "node": {
                 "$ref": "#/$defs/GraphRiverNodeVm"
@@ -14399,6 +14441,10 @@
                   "$ref": "#/$defs/GraphRiverRowVm"
                 },
                 "type": "array"
+              },
+              "tagged": {
+                "default": false,
+                "type": "boolean"
               },
               "unfolded": {
                 "type": "boolean"
@@ -14663,7 +14709,7 @@
           },
           "tags": {
             "default": [],
-            "description": "Only nodes holding every one of these tags. One `--tag` per tag.",
+            "description": "Only nodes that carry every one of these tags, or a tag below it. One\n`--tag` per tag.",
             "items": {
               "type": "string"
             },
@@ -14772,6 +14818,12 @@
               "priority_number": {
                 "type": [
                   "integer",
+                  "null"
+                ]
+              },
+              "tag": {
+                "type": [
+                  "string",
                   "null"
                 ]
               },
@@ -15454,6 +15506,12 @@
               "priority_number": {
                 "type": [
                   "integer",
+                  "null"
+                ]
+              },
+              "tag": {
+                "type": [
+                  "string",
                   "null"
                 ]
               },

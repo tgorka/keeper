@@ -15,7 +15,9 @@
 //! type, and each property read as text.
 //!
 //! **A topic's members** ([`crate::river::held`]) are what carries its tag too,
-//! so they are listed with it, and lie under it and under what it lies in.
+//! so they are listed with it, and lie under it and under what it lies in. In
+//! its list each says which module it lies in ([`Reader::modules`]), and whether
+//! it is there by its tag alone (`tagged`).
 //!
 //! **Order and pages.** Priority (lower first, none last), then the sort
 //! (`title` unless asked), then title, then id; a page is at most `graphFindPage` hits, and `next` is the offset of the
@@ -216,7 +218,7 @@ fn under(reader: &Reader<'_>, collection: &Item) -> Result<String, RiverError> {
     // Each topic as its id, its tag and the tag as `LIKE` takes it.
     let topics = reader.topics()?;
     let topics = topics.iter().filter_map(|topic| {
-        let tag = topic.tag.as_deref()?;
+        let tag = topic.node.tag.as_deref()?;
         Some(json!([topic.id(), tag, ui::like(tag)]))
     });
     let sql = format!(
@@ -405,6 +407,17 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
     let incoming = reader.links_in(&ids)?;
     let mut extensions = file_extensions(&reader, &ids)?;
     let holders = shown_in(&reader, parsed, scope.as_ref(), &ids)?;
+    // Of a topic's list: the module of each, and which of them it contains; what
+    // else is in it carries its tag.
+    let topic = scope.as_ref().map(|scope| &scope.collection);
+    let (mut modules, contained) =
+        match topic.filter(|topic| parsed.direct && topic.node.tag.is_some()) {
+            Some(topic) => {
+                let own = holders_in(&reader, &json!([topic.id()]).to_string(), &ids)?;
+                (reader.modules(&ids)?, Some(own))
+            }
+            None => (HashMap::new(), None),
+        };
     let root = reader.root()?;
     let mut groups: Vec<GraphFindGroupVm> = Vec::new();
     let mut at: HashMap<Option<String>, usize> = HashMap::new();
@@ -434,6 +447,10 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
         groups[index].hits.push(GraphFindHitVm {
             incoming: incoming.get(hit.id()).copied().unwrap_or(0),
             file_extension: extensions.remove(hit.id()),
+            module: modules.remove(hit.id()),
+            tagged: contained
+                .as_ref()
+                .is_some_and(|contained| !contained.contains_key(hit.id())),
             node: hit.node,
         });
     }

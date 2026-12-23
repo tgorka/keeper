@@ -19,7 +19,11 @@
 //! that tag or one below it ([`held`]), each once; the counts, the bands and
 //! the pages are over them all. Neither the topic nor what contains it is one:
 //! that is drawn as its parent. Nothing else about such a node changes: its
-//! path stays that of the collection containing it.
+//! path stays that of the collection containing it, and a child stone that is
+//! only tagged says so (`tagged`), for no edge joins it to the topic.
+//!
+//! **A row says the module it lies in** (D-63, [`Reader::modules`]): the
+//! nearest collection above it, by `contains`, that has a `keeper:module`.
 //!
 //! **A stone's view** (RJ/AD-5) is its `okf:extra.keeper.view`: `mode`
 //! (`title`, `names`, `records`), `rows` (clamped to 1..=`graphRiverMaxRows`)
@@ -31,7 +35,7 @@
 //! that is not here answers [`RiverError::Unknown`], which the module words
 //! exactly as the wire words a domain out of reach.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::time::Instant;
 
@@ -206,7 +210,7 @@ pub(crate) fn held(owner: &Item, domain: &str) -> (String, Vec<Value>) {
          AND c.lifecycle = 'active'"
         .to_owned();
     let mut params = vec![json!(domain), json!(owner.id())];
-    if let Some(tag) = &owner.tag {
+    if let Some(tag) = &owner.node.tag {
         let (carrying, bound) = carrying(domain, tag);
         sql.push_str(&format!(
             " AND c.to_id <> c.from_id \
@@ -435,13 +439,11 @@ fn defined_tag(value: &str) -> Option<String> {
     normalise(value).filter(|tag| tag.split('/').count() <= MAX_TAG_LEVELS)
 }
 
-/// A node as the river reads it, with its stored view and, of a topic, the
-/// tag it defines.
+/// A node as the river reads it, with its stored view.
 #[derive(Clone, Debug)]
 pub(crate) struct Item {
     pub(crate) node: GraphRiverNodeVm,
     view: Option<Value>,
-    pub(crate) tag: Option<String>,
 }
 
 impl Item {
@@ -460,11 +462,11 @@ impl Item {
                     .get("module")
                     .filter(|module| admits_module(module))
                     .and(text(row, "module")),
+                tag: text(row, "tag").and_then(|tag| defined_tag(&tag)),
                 date: text(row, "date"),
                 id,
             },
             view: text(row, "view").and_then(|raw| serde_json::from_str(&raw).ok()),
-            tag: text(row, "tag").and_then(|tag| defined_tag(&tag)),
         })
     }
 
@@ -591,7 +593,7 @@ impl Reader<'_> {
              AND {ACTIVE} AND json_type(n.properties, '$.\"{TAG}\"') = 'text'"
         );
         let mut topics = self.items(&self.query(&sql, &[json!(self.domain)])?);
-        topics.retain(|topic| topic.tag.is_some());
+        topics.retain(|topic| topic.node.tag.is_some());
         Ok(topics)
     }
 
@@ -628,6 +630,58 @@ impl Reader<'_> {
             out.entry(child).or_insert(parent);
         }
         Ok(out)
+    }
+
+    /// The module each of `nodes` lies in: the nearest collection above it that
+    /// has a `keeper:module`, of two as near the first by title, id. One below
+    /// no module has none.
+    pub(crate) fn modules(
+        &self,
+        nodes: &[String],
+    ) -> Result<HashMap<String, GraphRiverNodeVm>, ReadError> {
+        // What holds each node reached, read once however many lie below it. A
+        // module is where the way up ends.
+        let mut above: HashMap<String, Vec<Item>> = HashMap::new();
+        let mut frontier = nodes.to_vec();
+        for _ in 0..MAX_DEPTH {
+            if frontier.is_empty() {
+                break;
+            }
+            let mut next = BTreeSet::new();
+            for id in &frontier {
+                above.entry(id.clone()).or_default();
+            }
+            for (child, holder) in self.parents(&frontier)? {
+                if holder.node.module.is_none() {
+                    next.insert(holder.node.id.clone());
+                }
+                above.entry(child).or_default().push(holder);
+            }
+            next.retain(|id| !above.contains_key(id));
+            frontier = next.into_iter().collect();
+        }
+        let nearest = |node: &String| {
+            let mut seen: HashSet<&str> = HashSet::from([node.as_str()]);
+            let mut level = vec![node.as_str()];
+            while !level.is_empty() {
+                let mut holders: Vec<&Item> = level
+                    .iter()
+                    .filter_map(|id| above.get(*id))
+                    .flatten()
+                    .collect();
+                holders.sort_by(|a, b| (&a.node.title, a.id()).cmp(&(&b.node.title, b.id())));
+                if let Some(module) = holders.iter().find(|one| one.node.module.is_some()) {
+                    return Some(module.node.clone());
+                }
+                level = holders.iter().map(|holder| holder.id()).collect();
+                level.retain(|id| seen.insert(id));
+            }
+            None
+        };
+        Ok(nodes
+            .iter()
+            .filter_map(|node| Some((node.clone(), nearest(node)?)))
+            .collect())
     }
 
     /// From `root` to `focus` by `contains` edges, the shortest way; a focus
@@ -767,7 +821,7 @@ impl Reader<'_> {
         let columns = Counts::columns();
         let mut out = HashMap::new();
         let (topics, plain): (Vec<&Item>, Vec<&Item>) =
-            owners.iter().partition(|owner| owner.tag.is_some());
+            owners.iter().partition(|owner| owner.node.tag.is_some());
         let plain: Vec<String> = plain.iter().map(|owner| owner.node.id.clone()).collect();
         for chunk in plain.chunks(CHUNK) {
             let sql = format!(
@@ -1500,6 +1554,7 @@ fn compute(
     let owners: Vec<&Item> = placed.iter().map(|p| &p.item).collect();
     let counts = reader.counts(&owners, threshold)?;
     let incoming = reader.links_in(&row_ids)?;
+    let modules = reader.modules(&row_ids)?;
     let out_of = reader.links_out_of(&shown)?;
     let mut hidden_edges_of: HashMap<&str, u32> = HashMap::new();
     for (node, n) in &out_of {
@@ -1520,10 +1575,16 @@ fn compute(
                 ),
             };
             let rows_below = len(p.rows.iter().filter(|r| r.below(threshold)).count());
+            let held = |bank: &String| {
+                edges
+                    .iter()
+                    .any(|e| e.relation == "contains" && &e.from == bank && e.to == p.item.id())
+            };
             GraphRiverStoneVm {
                 node: p.item.node.clone(),
                 role: p.role,
                 bank: p.bank.clone(),
+                tagged: p.bank.as_ref().is_some_and(|bank| !held(bank)),
                 view: p.view.clone(),
                 collections: c.collections,
                 entries: c.entries,
@@ -1533,6 +1594,7 @@ fn compute(
                     .map(|r| GraphRiverRowVm {
                         incoming: incoming.get(r.id()).copied().unwrap_or(0),
                         selected: selected_id == Some(r.id()),
+                        module: modules.get(r.id()).cloned(),
                         node: r.node.clone(),
                     })
                     .collect(),
@@ -1681,6 +1743,10 @@ pub fn view_node(
         .filter(|module| node.kind == "Collection" && admits_module(module))
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let tag = value_of(TAG)
+        .filter(|_| node.kind == "Collection")
+        .and_then(Value::as_str)
+        .and_then(defined_tag);
     let extra = value_of("okf:extra");
     let date = extra.and_then(|e| e.get("date")).and_then(|d| match d {
         Value::String(text) => Some(text.clone()),
@@ -1729,6 +1795,7 @@ pub fn view_node(
             priority_number: number,
             importance: None,
             module,
+            tag,
             date,
         },
         description: node.description.clone(),
