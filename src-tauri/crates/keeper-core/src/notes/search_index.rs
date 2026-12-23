@@ -220,6 +220,7 @@ CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY, path TEXT, title TEXT, tex
 CREATE TABLE IF NOT EXISTS chunks(rowid INTEGER PRIMARY KEY, note_id TEXT REFERENCES notes(id) ON DELETE CASCADE,
  ordinal INTEGER, heading TEXT, byte_start INTEGER, byte_end INTEGER, text TEXT, text_hash TEXT, UNIQUE(note_id, ordinal));
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(title, text, tokenize='unicode61');
+CREATE TABLE IF NOT EXISTS silent(note_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS vectors(chunk_rowid INTEGER PRIMARY KEY REFERENCES chunks(rowid) ON DELETE CASCADE, model TEXT, dim INTEGER, vec BLOB);
 CREATE TRIGGER IF NOT EXISTS chunks_delete_fts AFTER DELETE ON chunks BEGIN
  DELETE FROM chunks_fts WHERE rowid=old.rowid; END;";
@@ -415,7 +416,7 @@ impl SearchIndex {
     }
 
     pub fn stats(&self) -> Result<IndexStats, SearchIndexError> {
-        Ok(self.conn.query_row("SELECT (SELECT count(*) FROM notes),(SELECT count(*) FROM chunks),(SELECT count(*) FROM vectors),(SELECT model FROM vectors LIMIT 1)", [], |r| Ok(IndexStats { notes:r.get(0)?,chunks:r.get(1)?,vectors:r.get(2)?,model:r.get(3)? }))?)
+        Ok(self.conn.query_row("SELECT (SELECT count(*) FROM notes),(SELECT count(*) FROM chunks WHERE note_id NOT IN (SELECT note_id FROM silent)),(SELECT count(*) FROM vectors),(SELECT model FROM vectors LIMIT 1)", [], |r| Ok(IndexStats { notes:r.get(0)?,chunks:r.get(1)?,vectors:r.get(2)?,model:r.get(3)? }))?)
     }
 
     pub fn chunk_text(&self, rowid: i64) -> Result<Option<String>, SearchIndexError> {
@@ -510,12 +511,33 @@ impl SearchIndex {
         Ok(hits)
     }
 
+    /// From now on the meaning of the notes `ids` is not read, and what was read
+    /// of it goes: the drive leaves them out of it (D-60). Of any other it is.
+    pub fn leave_meaning_out(&mut self, ids: &HashSet<&str>) -> Result<(), SearchIndexError> {
+        let held = {
+            let mut stmt = self.conn.prepare("SELECT note_id FROM silent")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<HashSet<_>, _>>()?
+        };
+        if held.len() == ids.len() && held.iter().all(|id| ids.contains(id.as_str())) {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM silent", [])?;
+        for id in ids {
+            tx.execute("INSERT INTO silent(note_id) VALUES(?1)", [id])?;
+        }
+        tx.execute("DELETE FROM vectors WHERE chunk_rowid IN (SELECT c.rowid FROM chunks c JOIN silent s ON s.note_id=c.note_id)", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn chunks_without_vectors(
         &self,
         model: &str,
         limit: usize,
     ) -> Result<Vec<PendingChunk>, SearchIndexError> {
-        let mut stmt = self.conn.prepare("SELECT c.rowid,n.title,c.heading,c.text,c.text_hash FROM chunks c JOIN notes n ON n.id=c.note_id WHERE NOT EXISTS(SELECT 1 FROM vectors v WHERE v.chunk_rowid=c.rowid AND v.model=?1) ORDER BY c.rowid LIMIT ?2")?;
+        let mut stmt = self.conn.prepare("SELECT c.rowid,n.title,c.heading,c.text,c.text_hash FROM chunks c JOIN notes n ON n.id=c.note_id WHERE c.note_id NOT IN (SELECT note_id FROM silent) AND NOT EXISTS(SELECT 1 FROM vectors v WHERE v.chunk_rowid=c.rowid AND v.model=?1) ORDER BY c.rowid LIMIT ?2")?;
         let rows = stmt.query_map(params![model, limit], |r| {
             let title: String = r.get(1)?;
             let c = Chunk {
@@ -550,7 +572,7 @@ impl SearchIndex {
                 }
             };
             let bytes: Vec<u8> = normalized.iter().flat_map(|x| x.to_le_bytes()).collect();
-            stored += tx.execute("INSERT INTO vectors(chunk_rowid,model,dim,vec) SELECT rowid,?2,?3,?4 FROM chunks WHERE rowid=?1 AND text_hash=?5 ON CONFLICT(chunk_rowid) DO UPDATE SET model=excluded.model,dim=excluded.dim,vec=excluded.vec",params![rowid,model,normalized.len(),bytes,hash])?;
+            stored += tx.execute("INSERT INTO vectors(chunk_rowid,model,dim,vec) SELECT rowid,?2,?3,?4 FROM chunks WHERE rowid=?1 AND text_hash=?5 AND note_id NOT IN (SELECT note_id FROM silent) ON CONFLICT(chunk_rowid) DO UPDATE SET model=excluded.model,dim=excluded.dim,vec=excluded.vec",params![rowid,model,normalized.len(),bytes,hash])?;
         }
         tx.commit()?;
         Ok(stored)
@@ -1088,6 +1110,49 @@ mod tests {
                 .collect::<HashSet<_>>(),
             HashSet::from(["many", "other"])
         );
+    }
+
+    /// E02-REQ-23, E02-REQ-24: a note the drive leaves out of the meaning is found
+    /// by its words, has no vector and is given to no model, until it is let in.
+    #[test]
+    fn a_note_left_out_of_the_meaning_keeps_its_words_alone() {
+        let scratch = Scratch::new();
+        let mut index = scratch.index();
+        add(&mut index, "out", "needle in here");
+        add(&mut index, "in", "needle in there");
+        let vectors = |index: &mut SearchIndex| {
+            let pending = index.chunks_without_vectors("m", 10).expect("pending");
+            let rows: Vec<_> = pending
+                .into_iter()
+                .map(|chunk| (chunk.rowid, chunk.text_hash, vec![1.0, 0.0]))
+                .collect();
+            let stored = index.put_vectors("m", &rows).expect("stored");
+            (rows, stored)
+        };
+        let (rows, all) = vectors(&mut index);
+        assert_eq!(all, index.stats().expect("stats").chunks as usize);
+        index
+            .leave_meaning_out(&HashSet::from(["out"]))
+            .expect("left out");
+        let stats = index.stats().expect("stats");
+        assert_eq!((stats.chunks, stats.vectors), (2, 2), "of the other one");
+        assert!(index
+            .chunks_without_vectors("m", 10)
+            .expect("pending")
+            .is_empty());
+        assert_eq!(index.query("needle", 10).expect("words").len(), 2);
+        let near = index.cosine_top_k("m", &[1.0, 0.0], 10).expect("nearest");
+        assert!(near.iter().all(|hit| hit.note_id == "in"));
+        // What was on its way as it was left out is not kept, nor an edit's.
+        assert_eq!(index.put_vectors("m", &rows).expect("stored"), 2);
+        add(&mut index, "out", "another needle");
+        assert_eq!(vectors(&mut index).1, 0);
+        // It holds when the index is opened again, and ends with the rule.
+        drop(index);
+        let mut index = scratch.index();
+        assert_eq!(vectors(&mut index).1, 0);
+        index.leave_meaning_out(&HashSet::new()).expect("let in");
+        assert_eq!(vectors(&mut index).1, 2);
     }
 
     #[test]

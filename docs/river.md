@@ -31,6 +31,8 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   tagged `product/benchmarks`, never what is tagged `products`, nor the folder the topic lies in. Nothing moves: a page
   stays in its folder, and its path leads there. The tag has one level or two (`product`, `product/benchmarks`); a
   folder whose `keeper:tag` is anything else is an ordinary one.
+- **Leave out of the search…** in a stone's menu says how its folder is searched: in full, by its words or by its name.
+  It deletes nothing; what it means is in [search.md](search.md#what-is-left-out).
 - **Pin** what stands in the river with the control at its head or `P`, a file from its menu. Five flags fit. A slot keeps
   its place when another empties; right click a flag to move it or take it down.
 - **Back and Forward** are the arrows before the path, `Alt ←` and `Alt →`, `[` and `]`, or the mouse's own buttons. They

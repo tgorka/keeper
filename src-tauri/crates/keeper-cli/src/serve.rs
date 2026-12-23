@@ -350,6 +350,7 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
             tracing::info!(%domain, %error, "graph: a domain's graph is not subscribed");
         }
     }
+    let organisation = home_held.first().map(|held| held.source.clone());
     let home: keeper_runtime::HomeProvider = if args.home.is_some() && home_held.is_empty() {
         Arc::new(|| None)
     } else {
@@ -368,7 +369,7 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         let (state, url) = (args.state.clone(), args.url.clone());
         let (sources, token) = (listed_sources.clone(), token.clone());
         let opened = tokio::task::spawn_blocking(move || {
-            let kept = Kept::of(&state, &url, &sources, token.as_deref());
+            let kept = Kept::of(&state, &url, &sources, organisation, token.as_deref());
             match removed {
                 true => kept.removed(),
                 false => kept.open(),

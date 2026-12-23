@@ -55,6 +55,9 @@ export const WATER_INSPECTOR = pressedPart("the inspector", () =>
 export const ACTION_DIALOG = pressedPart("the dialog", () =>
   import("./journey-action-dialog").then((module) => module.JourneyActionDialog),
 );
+export const LEAVE_OUT = pressedPart("this dialog", () =>
+  import("./leave-out-dialog").then((module) => module.LeaveOutDialog),
+);
 export const RELATION_NOTE = pressedPart("the note on this relationship", () =>
   import("./places/relation").then((module) => module.RelationNote),
 );

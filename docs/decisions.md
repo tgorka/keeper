@@ -2996,6 +2996,52 @@ function both repositories are held to (`keeper-files-api::outside`). No reader 
   save alone, since what stood in it before may still stand in it.
 - **What it amends.** D-34, for the inbox alone. Messages and recordings stay outside content by their folder.
 
+## D-60 — The search leaves out temp and what a person names
+
+Owner, 2026-12-23: `temp` is never indexed or embedded, since heavy and passing things lie there on one
+device, and a setting says what else is not embedded. Story 2.9 of `epic-graph-levels` (keeper-hq's
+planning tree) built keeper's half; the server's passages, vectors and descriptions follow in 2.10.
+
+- **`temp` and `99-temp` at the top of a drive have nothing made of them**, not even their files' names,
+  and neither has a node of the map that is one of their files or folders. The two folders themselves are
+  stones and are found by their names. No setting changes that, and a folder called `temp` deeper down is
+  like any other.
+- **The setting is a document of the drive**, `drive/search.toml`: `[words] exclude`, `[meaning] exclude`
+  and `max_mb`. A line is a folder, by its path as the drive compares names, or `tag:` and a tag, in the
+  one form keeper gives tags; both stand for all below them. `keeper_settings_api::search` is the one
+  reading of it.
+- **Left out of the words** is found by its name alone: the title on the map and the file's name. Its
+  description, properties and tags go too, since a search for `health` finding all that is tagged so is
+  what the line was written against. Left out of the words is left out of the meaning.
+- **A tag leaves out what has it**, not what lies in a folder that has it.
+- **The drive's own document wins whole** over the general domain's. The window's first change of a drive
+  that has none begins with what the general one says, so nothing is let in by surprise. Of the general
+  domain nothing else is read, and of any other drive nothing (INV-1).
+- **What cannot be followed changes nothing.** An unknown key is refused, as with a connection (D-56): a
+  misspelt `exclude` must not look as if it counted. The index then keeps to the last list it went by, and
+  keeper changes nothing of such a document, since what it left out would be gone from it.
+- **Not known is not "nothing".** A list that has not come to a device yet, the drive's or the general one,
+  is waited for: the last one holds, and with none before it nothing is given to a model. A change made
+  here counts once the server has taken it, since one it refuses would cost hours of reading for nothing.
+- **Taken away at the next pass**, passages, words and vectors, the vectors at once and not after the ten
+  minutes a moved file is given; and swept from the disk as what is deleted is. What only lost its meaning
+  has it read again from the words that are held, so it comes back also where its bytes are gone.
+- **An index made before is brought up**, not made anew: a first build embeds a large drive for hours.
+- **Keeper's other index goes by it as well**, `search.db` of a drive's notes, which gives passages to the
+  model a person chose. The index of recordings holds their titles, people and tags and none of a drive's
+  text, and does not. What reads the drive itself, as `⌘⇧F` does, makes nothing of a file and is not held to it.
+- **Who may change it:** the drive's owner, by the contract's rule for shared configuration. No role reaches
+  a device, so keeper offers the change in a personal and a group's drive and says what the server
+  answered; the general domain's is the operator's. As with a home document, no operation of the catalogue
+  writes it: only keeper's own window does.
+- **On the map the choice is a chunk of its own**, loaded by the press. The one line of the menu had no room
+  in what opening the river loads (10 bytes were left of 120 KB), so Activity's feed comes after the map now,
+  as those of People and of the companion do.
+- **`max_mb` is 1 to 1,024 and 16 without a document.** keeper reads no text over 2 MiB, so here a smaller
+  number alone changes anything; it is for what a model of media will read.
+- **Status / owner:** decided and built 2026-12-23; the owner decided `temp` and the setting, this story
+  what is left of a file and what a broken document does.
+
 ## D-61 — A drive's rows name its recordings, and the index says what this disk knows of them
 
 graph-modules E03 S2: the Recordings stone lists every recording of every drive, wherever its files are.

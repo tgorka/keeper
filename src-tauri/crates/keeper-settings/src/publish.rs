@@ -21,9 +21,10 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use keeper_ports::{LinkState, RowOp, Source, CONFLICT};
-use keeper_settings_api::config::{check_config_write, ConfigWriter};
+use keeper_settings_api::config::{check_config_write, ConfigWriter, Role};
 use keeper_settings_api::home::{HomeFault, LayerKind, CHANNELS_KEY, FEATURES_KEY, KEYS};
 use keeper_settings_api::publish::check_document;
+use keeper_settings_api::search::SEARCH_KEY;
 use keeper_settings_api::write::DomainKind;
 use keeper_settings_api::{limits, Refusal};
 use serde::{Deserialize, Serialize};
@@ -34,7 +35,13 @@ use crate::seed::row_text;
 use crate::SettingsError;
 
 /// The table of a domain's shared documents.
-const TABLE: &str = "config_values";
+pub(crate) const TABLE: &str = "config_values";
+
+/// The documents this device publishes: those of a drive's home, and what the
+/// drive leaves out of the search ([`crate::left_out`]).
+fn documents() -> impl Iterator<Item = &'static str> {
+    KEYS.into_iter().chain([SEARCH_KEY])
+}
 
 /// How a settings file stands with its domain, as the editor shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -77,6 +84,8 @@ pub enum NotPublished {
     OperatorOnly,
     /// The person holds no delegation of this key.
     NotDelegated(&'static str),
+    /// The document is its drive's owner's alone, and that is somebody else.
+    NotOwner,
     Fault(HomeFault),
     /// The text names a domain of the person's own list.
     NamesDrive,
@@ -123,6 +132,9 @@ impl NotPublished {
                     _ => "card",
                 }
             ),
+            Self::NotOwner => {
+                "Not published. Only the owner of that drive can change this.".to_owned()
+            }
             Self::Fault(fault) => format!("Not published. {fault}"),
             Self::NamesDrive => "Not published. The text names a drive, and settings may not, \
                                  even in a comment."
@@ -198,9 +210,11 @@ pub fn refusal(target: &Target<'_>, key: &'static str, text: &str) -> Option<Not
     if target.removed {
         return Some(NotPublished::DeviceRemoved);
     }
-    // The contract's own rule, as a member: discovery listed the domain.
+    // The contract's own rule, as a member: discovery listed the domain. What
+    // the drive leaves out is its owner's to say, and whether that is this
+    // person no device is told: the server judges it.
     let writer = ConfigWriter::Person {
-        role: None,
+        role: (key == SEARCH_KEY).then_some(Role::Owner),
         member: true,
         delegated: target.delegated.to_vec(),
     };
@@ -208,13 +222,17 @@ pub fn refusal(target: &Target<'_>, key: &'static str, text: &str) -> Option<Not
     if ruled == Err(Refusal::ConfigNotDelegated) {
         return Some(NotPublished::NotDelegated(key));
     }
-    if let Err(fault) = check_document(key, text, layer) {
-        return Some(NotPublished::Fault(fault));
+    // The other is written by keeper itself.
+    if key != SEARCH_KEY {
+        if let Err(fault) = check_document(key, text, layer) {
+            return Some(NotPublished::Fault(fault));
+        }
     }
     match ruled {
         Ok(()) => None,
         Err(Refusal::ConfigNamesDomain) => Some(NotPublished::NamesDrive),
-        // The key is one of three and well formed: only the length is left.
+        // The key is one of [`documents`] and well formed: only the length is
+        // left.
         Err(Refusal::ConfigMalformed) => Some(NotPublished::TooLong),
         Err(_) => Some(NotPublished::Refused),
     }
@@ -275,7 +293,7 @@ pub fn send_waiting(source: &Source, waiting: &Path, now_ms: i64) -> Result<(), 
     if !connected(source) {
         return Ok(());
     }
-    for key in KEYS {
+    for key in documents() {
         let Some(held) = held(waiting, key)? else {
             continue;
         };
@@ -379,13 +397,13 @@ pub fn publication(
     Ok(why.into())
 }
 
-fn connected(source: &Source) -> bool {
+pub(crate) fn connected(source: &Source) -> bool {
     source.replica.state().link == LinkState::Connected
 }
 
 /// The row of a key as this device sees it, its own unsent writes included.
-struct Row {
-    text: Option<String>,
+pub(crate) struct Row {
+    pub(crate) text: Option<String>,
     revision: i64,
     /// The server's version of the row; 0 when the server holds none, which
     /// as a base means "only if there is still none".
@@ -393,7 +411,7 @@ struct Row {
 }
 
 impl Row {
-    fn read(source: &Source, key: &str) -> Result<Row, SettingsError> {
+    pub(crate) fn read(source: &Source, key: &str) -> Result<Row, SettingsError> {
         let rows = source.replica.query(
             "SELECT key, value, value_blob, revision, _sync_version AS version \
              FROM config_values WHERE key = ?1",
@@ -420,7 +438,7 @@ impl Row {
 
 /// The document a row holds; `None` for one with no readable text, which is no
 /// document.
-fn text_of(source: &Source, row: &Map<String, Value>) -> Option<String> {
+pub(crate) fn text_of(source: &Source, row: &Map<String, Value>) -> Option<String> {
     row_text(row, |blob| source.replica.cached_blob(blob)).ok()
 }
 
@@ -462,9 +480,9 @@ fn commit(
 
 /// One document waiting for the link.
 #[derive(Debug, Serialize, Deserialize)]
-struct Waiting {
+pub(crate) struct Waiting {
     key: String,
-    text: String,
+    pub(crate) text: String,
     /// The row's version at the Save ([`Row::version`]).
     base_version: i64,
     /// The text of this device's own commit that was on its way at the Save.
@@ -476,7 +494,7 @@ fn waiting_file(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{}.json", key.replace('/', "-")))
 }
 
-fn held(dir: &Path, key: &str) -> Result<Option<Waiting>, SettingsError> {
+pub(crate) fn held(dir: &Path, key: &str) -> Result<Option<Waiting>, SettingsError> {
     match std::fs::read(waiting_file(dir, key)) {
         Ok(bytes) => serde_json::from_slice::<Waiting>(&bytes)
             .map(|held| (held.key == key).then_some(held))

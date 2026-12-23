@@ -38,6 +38,7 @@ because the sync engine already stamps every commit with its origin.
     .keeper/                           # keeper's own cache. NEVER synced.
       index.json                       # the index cache — safe to delete
       search.db                        # the search index (Epic 76) — derived, safe to delete
+      left-out.json                    # what the drive leaves out of it, as last read — derived
       trash/<id>/<original path>       # deleted notes, recoverable
     .obsidian/                         # yours. keeper never reads or writes it.
 ```
@@ -376,6 +377,10 @@ the background, never blocking the list — and a query is answered by words and
 together: a note that says *taxes* can answer `podatki`. Such a row says *matched by meaning*
 and carries no marks, because there is no word to mark. With no model chosen search is words
 only and the bar says so. keeper ships no model and downloads none (D-4, D-21).
+
+**What a drive leaves out of the search is left out here too** (D-60,
+[search.md](search.md#what-is-left-out)): a note in such a folder, or with such a tag, is found by its
+words alone or by its title alone, and is given to no model. It stays in the list and in its spaces.
 
 **Service files.** The eye toggle in the bar hides `index.md`, `agents.md`, `claude.md` and
 `log.md` from the list, and the space definitions in each drive's spaces folder

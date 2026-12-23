@@ -122,6 +122,8 @@ pub enum SettingsSectionId {
     Capture,
     /// Notes search settings section.
     NotesSearch,
+    /// What each drive leaves out of the search (D-60).
+    Search,
     /// Model providers settings section.
     ModelProviders,
     /// Sync settings section.
@@ -148,7 +150,7 @@ pub enum SettingsSectionId {
 
 impl SettingsSectionId {
     /// All settings sections in declaration order.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::Account,
         Self::DeviceName,
         Self::Encryption,
@@ -166,6 +168,7 @@ impl SettingsSectionId {
         Self::Sessions,
         Self::Capture,
         Self::NotesSearch,
+        Self::Search,
         Self::ModelProviders,
         Self::Sync,
         Self::Jobs,
@@ -200,6 +203,7 @@ impl SettingsSectionId {
             Self::Sessions => "sessions",
             Self::Capture => "capture",
             Self::NotesSearch => "notes-search",
+            Self::Search => "search",
             Self::ModelProviders => "model-providers",
             Self::Sync => "sync",
             Self::Jobs => "jobs",
@@ -545,6 +549,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             sections: &[
                 SettingsSectionId::Capture.id(),
                 SettingsSectionId::NotesSearch.id(),
+                SettingsSectionId::Search.id(),
                 SettingsSectionId::ModelProviders.id(),
             ],
         },
@@ -687,6 +692,12 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             id: SettingsSectionId::NotesSearch.id(),
             category: SettingsCategoryId::Notes.id(),
             component: SettingsSectionId::NotesSearch.id(),
+            condition: Condition::ALWAYS,
+        },
+        SettingsSectionContribution {
+            id: SettingsSectionId::Search.id(),
+            category: SettingsCategoryId::Notes.id(),
+            component: SettingsSectionId::Search.id(),
             condition: Condition::ALWAYS,
         },
         SettingsSectionContribution {
@@ -897,8 +908,8 @@ mod tests {
         assert_eq!(SettingsCategoryId::ALL.len(), 10);
         assert_eq!(CONTRIBUTIONS.category_order.len(), 10);
         assert_eq!(CONTRIBUTIONS.categories.len(), 10);
-        assert_eq!(SettingsSectionId::ALL.len(), 28);
-        assert_eq!(CONTRIBUTIONS.sections.len(), 28);
+        assert_eq!(SettingsSectionId::ALL.len(), 29);
+        assert_eq!(CONTRIBUTIONS.sections.len(), 29);
         assert_eq!(PanelKind::ALL.len(), 3);
         assert_eq!(CONTRIBUTIONS.panel_kinds.len(), 3);
         // Files' header slot is the files module's since 123.7; a node has four.

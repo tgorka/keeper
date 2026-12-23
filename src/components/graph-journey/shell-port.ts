@@ -5,6 +5,7 @@
  * imports no shell command and the extension page bundles none (`check:web-extension`).
  */
 import type { ComponentType } from "react";
+import type { LeftOutPort } from "@/hooks/use-left-out";
 import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
 import type { DrivePictures } from "./drive-icons";
 import type { LeafViewerProps } from "./leaf-viewer";
@@ -35,6 +36,11 @@ export interface JourneyShell {
   canOpenFileWindow?(): boolean;
   /** Desktop drive-organise bridges (subtree delete, Rust delete plans, validated rename). */
   files?: JourneyFilesShell;
+  /**
+   * What a drive leaves out of the search (D-60), for a stone's menu. Absent in a node's own window and
+   * on the web: the menu then says nothing of it.
+   */
+  leftOut?: LeftOutPort;
   /** The drives' own pictures (`drive-icons.ts`), from the device's files. */
   pictures?: DrivePictures;
   /**
