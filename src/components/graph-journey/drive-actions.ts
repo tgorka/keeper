@@ -4,8 +4,10 @@
  * embeddings follow by themselves), then the graph's, which the river map draws and nothing else
  * updates at once:
  * - Save a file: `files.put`, then `sync_document` (title, description, tags, properties, links);
- * - Create a file (`.md` default, guarded against silent overwrite) or a folder (stone): `files.put`
- *   / `files.mkdir`, then `add_entry` (its node, its place and what the document says of itself);
+ * - Create a file (`.md` default, guarded against silent overwrite), add files, or create a folder
+ *   (stone): `files.put` / `files.mkdir`, then `add_entry` (its node, its place and what the document
+ *   says of itself). In a drive with an `inbox` a file waits there, tied to the place it was made on
+ *   (graph-modules E04), unless it is put there now; a folder never waits;
  * - Rename: the drive entry, its extension kept, then the node's title;
  * - Delete: the entry (desktop `keeper_files::organise` deletes a folder with everything in it),
  *   then `archive_tree` (the node and what only it holds).
@@ -22,6 +24,7 @@ import type {
   GraphRiverNodeVm,
   GraphViewNodeOutput,
 } from "@/lib/core/gen/operations";
+import { directoryEntry, inboxOf, liesIn } from "@/lib/drive-inbox";
 import { logFailure } from "@/lib/failure";
 import type { JourneyFilesShell } from "./shell-port";
 import { verdictOf } from "./use-inspector";
@@ -31,8 +34,6 @@ const logDriveAction = logFailure("journey.driveActions");
 /** Inline put byte ceiling from `keeper-files` (`3 MiB - 64 KiB`). */
 export const INLINE_PUT_MAX_BYTES = 3 * 1024 * 1024 - 64 * 1024;
 const MAX_NAME_UTF8_BYTES = 255;
-
-const DIRECTORY_KEY = "okf:directory";
 
 /** Resolved drive coordinates for a graph node backed by a drive file or folder. */
 export interface NodeDriveTarget {
@@ -64,6 +65,15 @@ export interface SavedDocument {
   nodeId: string;
   before: string;
 }
+
+/** Where something new goes. */
+export interface Placing {
+  /** Straight into the place, whether or not the drive has an inbox (E04-REQ-03). */
+  now?: boolean;
+}
+
+/** A file picked to be added: its name and its bytes. */
+export type PickedFile = Pick<File, "name" | "arrayBuffer">;
 
 export interface CreatedItem {
   kind: "file" | "folder";
@@ -108,11 +118,15 @@ export function actionErrorSentence(error: unknown, fallback: string): string {
   return fallback;
 }
 
-/** Encode a UTF-8 string into standard padded base64 without overflowing the call stack. */
-export function utf8ToBase64(text: string): string {
-  const bytes = new TextEncoder().encode(text);
+/** Encode a UTF-8 string into standard padded base64. */
+export const utf8ToBase64 = (text: string): string => toBase64(new TextEncoder().encode(text));
+
+/** Standard padded base64, without overflowing the call stack. */
+function toBase64(bytes: Uint8Array): string {
   if (bytes.byteLength > INLINE_PUT_MAX_BYTES) {
-    throw new Error("This file is too large to save inline (maximum 2.9 MiB).");
+    throw new Error(
+      "This file is too large to send from the map (maximum 2.9 MiB). Add it in Files instead.",
+    );
   }
   const chunkSize = 0x8000;
   let binary = "";
@@ -125,17 +139,6 @@ export function utf8ToBase64(text: string): string {
     binary += part;
   }
   return btoa(binary);
-}
-
-/** Parse the entry id out of an `okf:directory` value like `"files:tgdrive/<entry_id>"`. */
-export function extractEntryIdFromDirRef(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  if (!trimmed.startsWith("files:")) return null;
-  const slash = trimmed.lastIndexOf("/");
-  if (slash < 0) return null;
-  const id = trimmed.slice(slash + 1).trim();
-  return id === "" ? null : id;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -201,18 +204,6 @@ function siblingDrivePath(currentPath: string, newName: string): string {
   return slash < 0 ? newName : `${clean.slice(0, slash)}/${newName}`;
 }
 
-function directoryEntryIdOf(view: GraphViewNodeOutput): string | null {
-  for (const prop of view.properties) {
-    if (prop.key === DIRECTORY_KEY) {
-      const fromVal = extractEntryIdFromDirRef(prop.value);
-      if (fromVal !== null) return fromVal;
-      const fromDisplay = extractEntryIdFromDirRef(prop.display);
-      if (fromDisplay !== null) return fromDisplay;
-    }
-  }
-  return null;
-}
-
 function isProtectedRootView(view: GraphViewNodeOutput): boolean {
   return view.parent == null && view.node.kind === "Collection";
 }
@@ -241,7 +232,7 @@ async function resolveFileTargetWithoutDownload(
   if (view.parent != null) {
     try {
       const parentView = await client.call("graph.view_node", { target, node: view.parent.id });
-      const parentDirId = directoryEntryIdOf(parentView);
+      const parentDirId = directoryEntry(parentView);
       if (parentDirId !== null) {
         const listed = await client.call("files.ls", { target, entry: parentDirId });
         const found = readListedEntries(listed).find((e) => e.entryId === fileEntryId);
@@ -364,7 +355,7 @@ export async function resolveNodeDriveTarget(
     throw new Error("keeper could not locate this file on the drive.");
   }
 
-  const dirEntryId = directoryEntryIdOf(view);
+  const dirEntryId = directoryEntry(view);
   if (dirEntryId !== null) {
     // Do NOT swallow errors here: a folder backed by a drive directory must not silently fall back
     // to the drive root or pure-graph mode when `files.ls` fails.
@@ -417,6 +408,8 @@ export async function saveFileText(
     target,
     entry: entryId,
     content: utf8ToBase64(text),
+    // Typed in keeper's own editor: a note keeps the mark that its text is the person's (D-59).
+    written: true,
   });
   const outcome =
     isRecord(answer) && typeof answer.outcome === "string" ? answer.outcome : "accepted";
@@ -488,19 +481,23 @@ export async function saveFileText(
       };
 }
 
-/** Place a new drive entry on the map, with what its text says when it is a document. */
+/**
+ * Place a new drive entry on the map, with what its text says when it is a document, where it is
+ * meant to go, and whether it was begun in keeper's own editor: one change for all of it.
+ */
 async function placeOnMap(
   client: CoreClient,
   target: { server: string; domain: string },
   entryId: string | null,
   text?: string,
+  more: { target?: string; written?: true } = {},
 ): Promise<{ nodeId: string | null; notice?: string }> {
   if (entryId === null) return { nodeId: null, notice: AFTER_SYNC };
   let nodeId: string | null = null;
   const refused = await graphStep(
     client,
     target,
-    { kind: "add_entry", entry_id: entryId, text },
+    { kind: "add_entry", entry_id: entryId, text, ...more },
     (id) => {
       nodeId = id;
     },
@@ -510,61 +507,114 @@ async function placeOnMap(
     : { nodeId, notice: `It is on the drive, but the map does not show it yet: ${refused}` };
 }
 
+/** Where a new file is written, and the place it is meant for when that is another. */
+interface Destination {
+  folder: Pick<NodeDriveTarget, "entryId" | "drive" | "path">;
+  /** The node of the place the person stood on, while it waits for it. */
+  meantFor: string | null;
+  waits: boolean;
+}
+
 /**
- * Create a new file (defaulting to `.md` when no extension is typed) inside `parentNodeId`.
- * Checks existing entries first so an existing file is never silently overwritten, writes to the
- * drive via `files.put` and places the entry on the map, or creates a graph `Resource` node when no
- * drive backs the collection.
+ * Where something new made on `placeId` goes: `inbox/new` of its drive, meant for the place, or the
+ * place's own folder when it is to go there now or the drive has no inbox. `null` for a collection no
+ * folder is behind, in a drive without one.
+ *
+ * A drive's top, the domain's own collection and the inbox itself are no place to be meant for.
+ */
+export async function destinationOf(
+  client: CoreClient,
+  domain: DomainVm,
+  placeId: string,
+  { now = false }: Placing = {},
+): Promise<Destination | null> {
+  const { view, driveTarget } = await resolveNodeDriveTarget(client, domain, placeId, true);
+  const place = driveTarget?.kind === "dir" && driveTarget.drive !== "" ? driveTarget : null;
+  const inbox = now
+    ? null
+    : // A drive that cannot say whether it has one is as it always was.
+      await inboxOf(client, domain, place?.drive ?? null).catch((error: unknown) => {
+        logDriveAction(error);
+        return null;
+      });
+  if (inbox === null) {
+    return place === null ? null : { folder: place, meantFor: null, waits: false };
+  }
+  const none =
+    isProtectedRootView(view) || place?.isRoot === true || (place && liesIn(inbox, place.path));
+  return { folder: inbox.lists.new, meantFor: none ? null : placeId, waits: true };
+}
+
+/** Put `bytes` on the drive as `name` in `folder`, never over a file that is there. */
+async function putNew(
+  client: CoreClient,
+  target: { server: string; domain: string },
+  { folder, waits }: Destination,
+  name: string,
+  bytes: Uint8Array,
+): Promise<{ made: CreatedItem; outcome: string }> {
+  const listed = await client.call("files.ls", { target, entry: folder.entryId });
+  // As the drive compares names: one written in another Unicode form is the same.
+  const fold = (one: string) => one.normalize("NFC").toLowerCase();
+  const folded = fold(name);
+  const collision = readListedEntries(listed).find((e) => fold(e.name) === folded);
+  if (collision !== undefined) {
+    throw new Error(
+      waits
+        ? `“${collision.name}” already waits in the inbox. Give this one another name.`
+        : `“${collision.name}” already exists in this folder.`,
+    );
+  }
+  const path = joinDrivePath(folder.path, name);
+  const answer: unknown = await client.call("files.put", {
+    target,
+    drive: folder.drive,
+    path,
+    content: toBase64(bytes),
+  });
+  const outcome =
+    isRecord(answer) && typeof answer.outcome === "string" ? answer.outcome : "accepted";
+  if (outcome === "refused" || outcome === "dropped") {
+    throw new Error(
+      stringField(answer, "refused") ??
+        stringField(answer, "dropped") ??
+        "keeper could not create this file on the drive.",
+    );
+  }
+  const entryId = stringField(answer, "entry_id");
+  const proposed = outcome === "proposed";
+  return { made: { kind: "file", name, entryId, nodeId: null, path, proposed }, outcome };
+}
+
+/**
+ * Begin a new file on the place `placeId` (`.md` when no extension is typed): a note of keeper's own
+ * editor. It waits in the drive's inbox with the place it is meant for, or goes there at once
+ * ({@link destinationOf}); an existing file is never overwritten. In a collection no folder is behind
+ * it is a graph `Resource` alone.
  */
 export async function createDriveFile(
   client: CoreClient,
   domain: DomainVm,
-  parentNodeId: string,
+  placeId: string,
   rawName: string,
-  initialContent?: string,
+  placing: Placing = {},
 ): Promise<CreatedItem> {
   const fileName = normalizeSingleName(rawName, "md");
   const target = { server: domain.server, domain: domain.domain };
-  const { driveTarget } = await resolveNodeDriveTarget(client, domain, parentNodeId, true);
-
-  if (driveTarget !== null && driveTarget.kind === "dir" && driveTarget.drive !== "") {
-    // Guard against silent overwrite: refuse if a child with the same case-folded name exists.
-    const listed = await client.call("files.ls", { target, entry: driveTarget.entryId });
-    const folded = fileName.toLowerCase();
-    const collision = readListedEntries(listed).find((e) => e.name.toLowerCase() === folded);
-    if (collision !== undefined) {
-      throw new Error(`“${collision.name}” already exists in this folder.`);
-    }
-
-    const childPath = joinDrivePath(driveTarget.path, fileName);
+  const to = await destinationOf(client, domain, placeId, placing);
+  if (to !== null) {
     const stem = fileName.replace(/\.[^.]+$/, "");
-    const body = initialContent ?? (fileName.toLowerCase().endsWith(".md") ? `# ${stem}\n\n` : "");
-    const answer: unknown = await client.call("files.put", {
-      target,
-      drive: driveTarget.drive,
-      path: childPath,
-      content: utf8ToBase64(body),
+    const body = fileName.toLowerCase().endsWith(".md") ? `# ${stem}\n\n` : "";
+    const bytes = new TextEncoder().encode(body);
+    const { made, outcome } = await putNew(client, target, to, fileName, bytes);
+    if (made.proposed) return made;
+    // Another file took the name first, or it came back from a delete: not the note begun here.
+    const begun = outcome !== "conflict_copy" && outcome !== "recreated";
+    const placed = await placeOnMap(client, target, made.entryId, body, {
+      ...(to.meantFor === null ? {} : { target: to.meantFor }),
+      ...(begun ? { written: true } : {}),
     });
-    const outcome =
-      isRecord(answer) && typeof answer.outcome === "string" ? answer.outcome : "accepted";
-    if (outcome === "refused" || outcome === "dropped") {
-      throw new Error(
-        stringField(answer, "refused") ??
-          stringField(answer, "dropped") ??
-          "keeper could not create this file on the drive.",
-      );
-    }
-    const entryId = stringField(answer, "entry_id");
-    const made: CreatedItem = {
-      kind: "file",
-      name: fileName,
-      entryId,
-      nodeId: null,
-      path: childPath,
-      proposed: outcome === "proposed",
-    };
-    if (outcome === "proposed") return made;
-    return { ...made, ...(await placeOnMap(client, target, entryId, body)) };
+    return { ...made, ...placedFor(placed, to.meantFor) };
   }
 
   // Pure graph collection fallback (no backing drive directory).
@@ -572,7 +622,7 @@ export async function createDriveFile(
     target,
     edit: {
       kind: "connect",
-      node_id: parentNodeId,
+      node_id: placeId,
       relation: "contains",
       outgoing: true,
       target: { kind: "new", node_kind: "Resource", title: fileName },
@@ -586,6 +636,55 @@ export async function createDriveFile(
     nodeId: createdNode,
     path: null,
   };
+}
+
+/** `placed`, saying too that the place it was made on is not kept where the map did not take it. */
+function placedFor<P extends { notice?: string }>(placed: P, meantFor: string | null): P {
+  if (meantFor === null || placed.notice === undefined) return placed;
+  return { ...placed, notice: `${placed.notice} In the inbox it stands without its place then.` };
+}
+
+/** The files added, and those that were not, each with why. */
+export interface AddedFiles {
+  items: CreatedItem[];
+  refused: { name: string; why: string }[];
+}
+
+/**
+ * Add `files` on the place `placeId`, each an item of its own that goes where a new note would. Their
+ * text is nobody's of keeper's own editor, so none is marked as the person's writing (E04-REQ-01).
+ */
+export async function addDriveFiles(
+  client: CoreClient,
+  domain: DomainVm,
+  placeId: string,
+  files: readonly PickedFile[],
+  placing: Placing = {},
+): Promise<AddedFiles> {
+  const target = { server: domain.server, domain: domain.domain };
+  const to = await destinationOf(client, domain, placeId, placing);
+  if (to === null) throw new Error("This collection has no folder on a drive to put files in.");
+  const added: AddedFiles = { items: [], refused: [] };
+  // One after another: two of one name are told apart by the drive.
+  for (const file of files) {
+    try {
+      const name = normalizeSingleName(file.name);
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const { made } = await putNew(client, target, to, name, bytes);
+      const meant = to.meantFor === null ? {} : { target: to.meantFor };
+      if (made.proposed) {
+        added.items.push(made);
+        continue;
+      }
+      const placed = await placeOnMap(client, target, made.entryId, undefined, meant);
+      added.items.push({ ...made, ...placedFor(placed, to.meantFor) });
+    } catch (error: unknown) {
+      logDriveAction(error);
+      const why = actionErrorSentence(error, "keeper could not add this file.");
+      added.refused.push({ name: file.name, why });
+    }
+  }
+  return added;
 }
 
 /**

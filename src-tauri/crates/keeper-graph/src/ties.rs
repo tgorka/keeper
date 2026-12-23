@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 
-use super::entry_edits::add;
+use super::entry_edits::{add, Adding};
 use super::{
     connectable, current, editable, find, object, placeholders, quoted, text, Graph, NodeRow,
     Overlay, ReadError, CHUNK, CONTAINS, EXTRA, UNCHANGED,
@@ -191,8 +191,15 @@ pub(super) fn plan(
             }
             bound => {
                 // Its node, or the one it had before its file came back.
-                let (made, placed, _) = add(graph, overlay, entry, None, mint)?;
-                let found = match (made, bound) {
+                let asked = Adding {
+                    entry,
+                    text: None,
+                    target: None,
+                    written: false,
+                };
+                let added = add(graph, overlay, &asked, mint)?;
+                let placed = added.ops;
+                let found = match (added.node, bound) {
                     (Some(id), _) => {
                         let title = placed.iter().find_map(|op| match op {
                             ChangeOp::CreateNode {
@@ -550,6 +557,21 @@ fn made_by(op: &ChangeOp) -> Option<Option<String>> {
     };
     let rule = properties.get(PREDICATE).and_then(Value::as_str);
     (*id == relation_id(from_id, to_id, rule)).then(|| rule.map(str::to_owned))
+}
+
+/// The nodes of outside things that `ops` make and tie to something.
+pub(super) fn tied_stands(ops: &[ChangeOp]) -> BTreeSet<String> {
+    let made = |id: &str| {
+        ops.iter()
+            .any(|op| matches!(op, ChangeOp::CreateNode { id: node, .. } if node == id))
+    };
+    ops.iter()
+        .filter(|op| made_by(op).is_some())
+        .filter_map(|op| match op {
+            ChangeOp::CreateEdge { from_id, .. } if made(from_id) => Some(from_id.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// One end of a relation: the node, and its lifecycle revision unless the same

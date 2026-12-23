@@ -83,6 +83,7 @@ pub fn sentence(error: &FilesError) -> String {
         FilesError::NameRefused(name) => format!("“{name}” is not a name a drive allows."),
         FilesError::PathRefused(_) => "That path is not one a drive allows.".to_owned(),
         FilesError::NotFound(_) => "It is no longer in this drive.".to_owned(),
+        FilesError::Marked(why) => why.clone(),
         FilesError::NotAFolder(_) => "That is a file, not a folder.".to_owned(),
         FilesError::NotAFile(_) => "That is a folder, not a file.".to_owned(),
         other => other.to_string(),
@@ -992,6 +993,7 @@ impl Files {
                     drive.clone(),
                     op,
                     None,
+                    false,
                     &mut |step| report(step.done, step.total),
                     &|| true,
                 );

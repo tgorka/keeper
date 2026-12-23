@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "5a1029d03616f359bfeb124fd44ae90b9cfe3ed3931911591e1703492639c22d";
+export const CATALOGUE_DIGEST = "6cf96ef5d57e20e93af75589a63e668af1e3ec172e530e32eebd5382eac2a51b";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -2056,7 +2056,12 @@ export type GraphEditVm = {
 } | {
   entry_id: string;
   kind: "add_entry";
+  target?: string | null;
   text?: string | null;
+  written?: boolean | null;
+} | {
+  kind: "hold_entry";
+  node_id: string;
 } | {
   before: string;
   kind: "sync_document";
@@ -2065,6 +2070,18 @@ export type GraphEditVm = {
 } | {
   kind: "archive_tree";
   node_id: string;
+} | {
+  description?: string | null;
+  kind: "add_topic";
+  parent: string;
+  priority?: number | null;
+  tag?: string | null;
+  title: string;
+} | {
+  from: string;
+  kind: "move_topic";
+  node_id: string;
+  to: string;
 };
 
 export type GraphFindGroupVm = {
@@ -2131,9 +2148,11 @@ export type GraphFindInput = {
    */
   properties?: Array<string>;
   /**
-   * `title` (the default), `order` (the drive's own order), `date` (newest
-   * first) or a property key (ascending), always after priority: lower
-   * first, and what has none last.
+   * `title`, `order` (the drive's own order), `date` (newest first) or a
+   * property key (ascending), always after priority: lower first, and what
+   * has none last. When absent, `title` in a search; a collection's own
+   * members stand as `graph.river` lists them: by the sort saved on it,
+   * else `title`, but `order` while none of them has a priority.
    */
   sort?: string | null;
   /**
@@ -2674,6 +2693,7 @@ export type GraphStoneViewVm = {
   mode: GraphStoneMode;
   rows: number;
   sort: string;
+  sort_chosen?: boolean;
   stored: boolean;
 };
 
@@ -2724,6 +2744,7 @@ export type GraphViewNodeOutput = {
   read_only_reason?: string | null;
   revision: string;
   tags: Array<string>;
+  tags_removing?: Array<string>;
   view?: GraphStoneViewVm | null;
 };
 
@@ -3840,6 +3861,12 @@ export type PutInput = {
    */
   reviewers_role?: boolean;
   target: FilesDomainTarget;
+  /**
+   * Keeper's own editor wrote these bytes at the person's hand, so a note
+   * keeps the mark that its text is theirs. Keeper's own window alone says
+   * so: from any other caller it counts as false.
+   */
+  written?: boolean;
 };
 
 /**

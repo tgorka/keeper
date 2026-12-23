@@ -183,8 +183,12 @@ pub struct GraphStoneViewVm {
     /// 1 to [`RiverLimits::max_rows`].
     pub rows: u32,
     /// `title`, `order` (the drive's own order), `date` (newest first) or a
-    /// property key (ascending), always after the members' priority.
+    /// property key (ascending), always after the members' priority. Where
+    /// nobody chose, `title`; `order` while no member has a priority.
     pub sort: String,
+    /// Whether `sort` was chosen: stored on the node, or asked for.
+    #[serde(default)]
+    pub sort_chosen: bool,
     /// Whether the node carries a view of its own (`okf:extra.keeper.view`
     /// is an object).
     pub stored: bool,
@@ -374,6 +378,11 @@ pub struct GraphViewNodeVm {
     pub parent: Option<GraphRiverNodeVm>,
     pub properties: Vec<GraphInspectorPropertyVm>,
     pub tags: Vec<String>,
+    /// Those of `tags` that an edit of this device takes away and that is still
+    /// waiting to sync.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<String>>")]
+    pub tags_removing: Vec<String>,
     pub locator: Option<GraphLocatorVm>,
     /// Its incoming links (`contains` aside), the first
     /// [`GraphViewNodeVm::incoming_total`] of them at most a page.

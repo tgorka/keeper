@@ -11,6 +11,7 @@ import { emit } from "@tauri-apps/api/event";
 import type { PlacesChange } from "@/components/graph-journey/places/contract";
 import { KEEPER_WINDOWS_CHANGED_EVENT } from "@/lib/ipc/client";
 import type { DeviceFactsVm } from "@/lib/ipc/gen/DeviceFactsVm";
+import type { DriveRecordingVm } from "@/lib/ipc/gen/DriveRecordingVm";
 import type { JourneyPlacesVm } from "@/lib/ipc/gen/JourneyPlacesVm";
 import type { KeeperWindowVm } from "@/lib/ipc/gen/KeeperWindowVm";
 import type { RecordingAudioDestinationVm } from "@/lib/ipc/gen/RecordingAudioDestinationVm";
@@ -109,7 +110,9 @@ function facts(): DeviceFactsVm {
 
 /**
  * What the drives' rows name (`keeper_files::recordings`): two recordings of one drive and one of the
- * other, of which one alone is not on this device, and this week's that the calendar knows. `?recordings=unread`: the other cannot be read.
+ * other, of which one alone is not on this device, this week's that the calendar knows among them; and
+ * beside them what another program made: one that is here, and one that is not and whose time is
+ * uncertain. `?recordings=unread`: the other drive cannot be read.
  */
 function recordingsInDrives(): RecordingsInDriveVm[] {
   const [mine, others] = DESTINATIONS;
@@ -133,6 +136,30 @@ function recordingsInDrives(): RecordingsInDriveVm[] {
     total: recordings.length,
     unread: false,
   });
+  /** What another program made, as its document says. */
+  const heard = (
+    { folder }: RecordingAudioDestinationVm,
+    source: string,
+    recordedAt: string,
+    here: boolean,
+  ): DriveRecordingVm => ({
+    folder: `${folder}/2026/${recordedAt.slice(0, 10)} ${source}`,
+    folderId: `heard-${source}`,
+    mediaIds: [`sound-${source}`],
+    sizeBytes: 37_000_000,
+    title: null,
+    recordedAt,
+    changedMs: null,
+    here,
+    sessionId: `outside.${source}.${recordedAt.slice(0, 10)}`,
+    durationMs: 2_327_640,
+    outside: { source, device: "Omi", timeUncertain: !here, revision: 1, here },
+  });
+  const withHeard = (drive: RecordingsInDriveVm, one: DriveRecordingVm): RecordingsInDriveVm => ({
+    ...drive,
+    recordings: [...drive.recordings, one],
+    total: drive.total + 1,
+  });
   const review = { name: "2026-12-20 1400", title: "weekly-review", here: true };
   const talks = ({ domain }: RecordingAudioDestinationVm) =>
     TALKS[domain].map(({ title, on, time }) => ({
@@ -142,13 +169,19 @@ function recordingsInDrives(): RecordingsInDriveVm[] {
       sizeBytes: 46_000_000,
     }));
   return [
-    recorded(mine, [
-      ...talks(mine),
-      { name: "2026-12-19 1730", title: "ferry-office", here: false, sizeBytes: 29_000_000 },
-    ]),
+    withHeard(
+      recorded(mine, [
+        ...talks(mine),
+        { name: "2026-12-19 1730", title: "ferry-office", here: false, sizeBytes: 29_000_000 },
+      ]),
+      heard(mine, "omi", "2026-12-22T14:03:07.480+02:00", true),
+    ),
     new URLSearchParams(window.location.search).get("recordings") === "unread"
       ? { ...recorded(others, []), unread: true }
-      : recorded(others, [...talks(others), { ...review, sizeBytes: 61_000_000 }]),
+      : withHeard(
+          recorded(others, [...talks(others), { ...review, sizeBytes: 61_000_000 }]),
+          heard(others, "omi-cloud", "2026-12-21T12:30:00.000+00:00", false),
+        ),
   ];
 }
 

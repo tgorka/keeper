@@ -6,7 +6,8 @@
  *
  * `?audio=live` finds a recording under way, `?audio=paused` a paused one, `?audio=mac` a machine
  * that cannot pause, `?audio=none` one that cannot record, `?audio=lost` a microphone pulled out
- * eight seconds after the start.
+ * eight seconds after the start, `?audio=one` a device where the first drive takes no recording, and
+ * `?audio=unplugged` one with no microphone and nothing else to hear.
  */
 import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
 import type {
@@ -85,7 +86,8 @@ export function recordingMockHandlers(
   audio = new URLSearchParams(window.location.search).get("audio"),
 ): Record<string, (payload: Record<string, unknown>) => unknown> {
   const canPause = audio !== "mac";
-  let last: string | null = DESTINATIONS[0].profileId;
+  const open = audio === "one" ? DESTINATIONS.slice(1) : DESTINATIONS;
+  let last: string | null = open[0].profileId;
   let session: Session | null = null;
 
   /** End the present run: what it recorded is a closed segment. */
@@ -177,13 +179,14 @@ export function recordingMockHandlers(
   return {
     recording_audio_setup: (): RecordingAudioSetupVm => {
       const available = audio !== "none";
+      const hears = available && audio !== "unplugged";
       return {
         available,
         sentence: available
           ? null
           : "No sound server answers. keeper records through PipeWire (with its PulseAudio service) or PulseAudio.",
-        systemAudio: available,
-        sources: available
+        systemAudio: hears,
+        sources: hears
           ? [
               {
                 id: "alsa_input.pci-0000_00_1f.3.analog-stereo",
@@ -193,13 +196,13 @@ export function recordingMockHandlers(
               { id: "alsa_input.usb-Desk", name: "Desk microphone", isDefault: false },
             ]
           : [],
-        destinations: DESTINATIONS,
+        destinations: open,
         lastProfileId: last,
       };
     },
     recording_audio_start: (payload) => {
       const { profileId, title } = payload.start as RecordingAudioStartVm;
-      const into = DESTINATIONS.find((one) => one.profileId === profileId);
+      const into = open.find((one) => one.profileId === profileId);
       if (into === undefined) {
         return refuse("That drive is not on this device now. Choose another one.");
       }

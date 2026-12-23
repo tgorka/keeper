@@ -309,6 +309,7 @@ fn session_row(i: i64) -> RecordingRow {
         fps: Some(if i % 2 == 0 { 30 } else { 60 }),
         durability: durability_label(durability).to_owned(),
         manifest_version: 1,
+        outside_json: None,
     }
 }
 

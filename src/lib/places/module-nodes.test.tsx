@@ -4,12 +4,21 @@
  * nobody knows, on the real map; and that no feed of the map writes to a graph.
  */
 import { clearMocks } from "@tauri-apps/api/mocks";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import RiverView from "@/components/graph-journey/river-view";
-import { type NodeSlotProps, NODE_VIEW_SLOT as VIEW } from "@/lib/contributions/nodes";
+import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import {
   type CoreFrame,
   type CoreTransport,
@@ -26,8 +35,9 @@ import { growRiver, RIVER_IDS, resetRiverFixture, TEAM_IDS } from "../../../dev/
 import { placesPort } from "../../../dev/river-places-fixture";
 import { CHANGED_WAIT_MS } from "./drive-folders";
 import PlaceFeeds, { ModuleViews } from "./feeds";
-import { laterFeed, type PlaceSign } from "./later";
+import { laterFeed, laterSettings, type PlaceSign } from "./later";
 import { stonesOf } from "./module-nodes";
+import { giveSettings, settingsStore, useSettingsHere } from "./module-settings";
 import {
   drawnStore,
   PLACE_ORDER,
@@ -38,7 +48,11 @@ import {
 } from "./published";
 
 /** What a test binds beside keeper's own, or in place of it. */
-const bound = vi.hoisted(() => ({ views: {} as Record<string, unknown> }));
+const bound = vi.hoisted(() => ({
+  views: {} as Record<string, unknown>,
+  creates: {} as Record<string, unknown>,
+  settings: {} as Record<string, unknown>,
+}));
 vi.mock("@/lib/contributions/nodes", async (original) => {
   const real = await original<typeof import("@/lib/contributions/nodes")>();
   return {
@@ -47,6 +61,12 @@ vi.mock("@/lib/contributions/nodes", async (original) => {
       ...real.NODE_SLOTS,
       get [real.NODE_VIEW_SLOT]() {
         return { ...real.NODE_SLOTS[real.NODE_VIEW_SLOT], ...bound.views };
+      },
+      get [real.NODE_CREATE_SLOT]() {
+        return { ...real.NODE_SLOTS[real.NODE_CREATE_SLOT], ...bound.creates };
+      },
+      get [real.NODE_SETTINGS_SLOT]() {
+        return { ...real.NODE_SLOTS[real.NODE_SETTINGS_SLOT], ...bound.settings };
       },
     },
   };
@@ -58,7 +78,7 @@ vi.mock("@/lib/failure", async (original) => ({
   logFailure: (source: string) => () => void failures.said.push(source),
 }));
 
-/** The registry with one more fill of `node/view/v1`, as another module's manifest brings it. */
+/** The registry with more fills of a node's slots, as another module's manifest brings them. */
 function declare(...fills: string[]): void {
   const { registry } = shellRegistryStore.getState();
   if (registry === null) throw new Error("no registry");
@@ -67,12 +87,14 @@ function declare(...fills: string[]): void {
     registry: {
       ...registry,
       slots: registry.slots.map((slot) =>
-        slot.id === VIEW
+        slot.id.startsWith("node/")
           ? {
               ...slot,
               fills: [
                 ...slot.fills,
-                ...fills.map((id) => ({ id, module: "app", component: id, condition })),
+                ...fills
+                  .filter((id) => slot.id === `node/${id.split(".")[1]}/v1`)
+                  .map((id) => ({ id, module: "app", component: id, condition })),
               ],
             }
           : slot,
@@ -86,7 +108,9 @@ function declareOnly(fill: string): void {
   const { registry } = shellRegistryStore.getState();
   if (registry === null) throw new Error("no registry");
   const slots = registry.slots.map((slot) =>
-    slot.id === VIEW ? { ...slot, fills: slot.fills.filter(({ id }) => id === fill) } : slot,
+    slot.id === "node/view/v1"
+      ? { ...slot, fills: slot.fills.filter(({ id }) => id === fill) }
+      : slot,
   );
   shellRegistryStore.setState({ registry: { ...registry, slots } });
 }
@@ -101,6 +125,8 @@ const pass = (ms: number) =>
 
 beforeEach(() => {
   bound.views = {};
+  bound.creates = {};
+  bound.settings = {};
   failures.said = [];
   drawnStore.setState({ drawn: false });
 });
@@ -114,6 +140,8 @@ describe("the nodes of a module (E03-REQ-02, E03-REQ-03)", () => {
   const SERVER = "https://hq.example";
   /** By drive, its collections: title → id and module. */
   let drives: Record<string, Record<string, { node: string; module?: string }>>;
+  /** By module's node, the edges that end on it: relation → the node it comes from. */
+  let edges: Record<string, Record<string, string>>;
   /** Drives whose graph is not on this device. */
   let away: Set<string>;
   let asked: { operation: string; input: unknown }[];
@@ -136,8 +164,12 @@ describe("the nodes of a module (E03-REQ-02, E03-REQ-03)", () => {
   const last = (module = "recordings") => given.filter((props) => props.module === module).pop();
   const at = (module?: string) => last(module)?.at.map(({ domain, node }) => [domain, node]);
   const asks = (operation: string) => asked.filter((one) => one.operation === operation);
+  /** The drives a module's node was looked for in, in the order they were asked. */
   const finds = () =>
-    asks("graph.find").map(({ input }) => (input as { target: { domain: string } }).target.domain);
+    asks("graph.find")
+      .map(({ input }) => input as { target: { domain: string }; properties: string[] })
+      .filter(({ properties }) => properties[0] === "keeper:module=recordings")
+      .map(({ target }) => target.domain);
 
   const move = (domain: string) =>
     frames.get(domain)?.({ type: "event", seq: 1, output: { domain } } as CoreFrame);
@@ -148,6 +180,7 @@ describe("the nodes of a module (E03-REQ-02, E03-REQ-03)", () => {
       alpha: { Audio: { node: "a1", module: "recordings" }, recordings: { node: "a2" } },
       beta: { recordings: { node: "b1", module: "recordings" } },
     };
+    edges = {};
     away = new Set();
     asked = [];
     frames = new Map();
@@ -168,6 +201,17 @@ describe("the nodes of a module (E03-REQ-02, E03-REQ-03)", () => {
           properties: string[];
         };
         if (away.has(target.domain)) throw new Error("graph_unavailable");
+        if (operation === "graph.view_node") {
+          const from = Object.entries(edges[(input as { node: string }).node] ?? {});
+          return {
+            ok: true,
+            incoming: from.map(([relation, id]) => ({
+              edge_id: `e-${id}`,
+              relation,
+              source: { id, title: `Titled ${id}` },
+            })),
+          };
+        }
         const hits = Object.values(drives[target.domain])
           .filter(({ module }) => properties[0] === `keeper:module=${module}`)
           .map(({ node }) => ({ node: { id: node }, incoming: 0 }));
@@ -227,13 +271,129 @@ describe("the nodes of a module (E03-REQ-02, E03-REQ-03)", () => {
       "app.domains",
       "graph.watch",
       "graph.watch",
-      "graph.find",
-      "graph.find",
+      ...Array(2).fill("graph.find"),
     ]);
     // Once: nothing polls while no graph moves.
     await pass(600_000);
     expect(finds()).toEqual(["alpha", "beta"]);
     expect(failures.said).toEqual([]);
+  });
+
+  it("are given to what a module makes new beside its view, to that module's alone (E03 S3)", async () => {
+    declare("tides.view", "tides.create", "wind.create");
+    const made: NodeSlotProps[] = [];
+    bound.views = { "recordings.view": Probe, "tides.view": Probe };
+    bound.creates = {
+      "recordings.create": () => null,
+      "tides.create": (props: NodeSlotProps) => {
+        made.push(props);
+        return null;
+      },
+      // A module without a view has no stone to put it on.
+      "wind.create": (props: NodeSlotProps) => {
+        made.push(props);
+        return null;
+      },
+    };
+    drives.beta.Tides = { node: "b2", module: "tides" };
+    render(<ModuleViews />);
+    await pass(0);
+    expect(new Set(made.map(({ module }) => module))).toEqual(new Set(["tides"]));
+    expect(made[made.length - 1]).toEqual(last("tides"));
+    expect(made[made.length - 1]?.at.map(({ domain, node }) => [domain, node])).toEqual([
+      ["beta", "b2"],
+    ]);
+  });
+
+  it("bring its settings by a press alone, with the nodes that configure it in each drive (E03 S4)", async () => {
+    declare("tides.view", "wind.settings");
+    edges = {
+      a1: { "keeper:configures": "a7", "okf:links_to": "a8" },
+      b1: { "okf:links_to": "b8" },
+    };
+    const opened: NodeSlotProps[] = [];
+    let mounted = 0;
+    function Settings(props: NodeSlotProps) {
+      opened.push(props);
+      useEffect(() => {
+        mounted += 1;
+        giveSettings(props.module, { settings: [], links: [] });
+        return () => {
+          mounted -= 1;
+        };
+      }, [props.module]);
+      return null;
+    }
+    bound.views = { "recordings.view": Probe, "tides.view": Probe };
+    bound.settings = { "recordings.settings": Settings };
+    const { unmount } = render(<ModuleViews />);
+    await pass(0);
+    // A module without such a fill has none to offer, and nobody looked for the nodes of the other's.
+    expect(settingsStore.getState()).toEqual({ recordings: null, wind: null });
+    expect(opened).toEqual([]);
+    expect(asks("graph.view_node")).toEqual([]);
+
+    const { result } = renderHook(() => useSettingsHere("recordings"));
+    const answer = vi.fn();
+    act(() => void Promise.resolve(result.current?.act.run()).then(answer));
+    await pass(0);
+    expect(mounted).toBe(1);
+    expect(answer).toHaveBeenCalledWith(null);
+    expect(result.current?.face?.done).toBe(true);
+    expect(opened[opened.length - 1]).toEqual({
+      ...last(),
+      settings: [{ domain: "alpha", server: SERVER, node: "a7", title: "Titled a7" }],
+    });
+    // Nothing writes, and each drive is asked for its own node alone.
+    expect(asks("graph.view_node").map(({ input }) => input)).toEqual([
+      { target: { domain: "alpha", server: SERVER }, node: "a1" },
+      { target: { domain: "beta", server: SERVER }, node: "b1" },
+    ]);
+
+    act(() => result.current?.face?.cancel?.());
+    expect(mounted).toBe(0);
+    expect(result.current?.face).toBeNull();
+    unmount();
+    expect(settingsStore.getState()).toEqual({});
+  });
+
+  it("stand without the settings node of a drive that cannot be read", async () => {
+    edges = { a1: { "keeper:configures": "a7" }, b1: { "keeper:configures": "b7" } };
+    const opened: NodeSlotProps[] = [];
+    bound.settings = {
+      "recordings.settings": (props: NodeSlotProps) => {
+        opened.push(props);
+        return null;
+      },
+    };
+    render(<ModuleViews />);
+    await pass(0);
+    away.add("beta");
+    const { result } = renderHook(() => useSettingsHere("recordings"));
+    act(() => void result.current?.act.run());
+    await pass(0);
+    expect(opened[opened.length - 1].settings.map(({ node }) => node)).toEqual(["a7"]);
+    expect(failures.said).toContain("places.modules.settings");
+  });
+
+  it("say when the settings could not be loaded, and the next press asks again", async () => {
+    const load = vi
+      .fn<() => Promise<{ default: () => null }>>()
+      .mockRejectedValueOnce(new Error("no chunk"))
+      .mockResolvedValue({ default: () => null });
+    bound.settings = { "recordings.settings": laterSettings("recordings", load) };
+    render(<ModuleViews />);
+    await pass(0);
+    expect(load).not.toHaveBeenCalled();
+    const { result } = renderHook(() => useSettingsHere("recordings"));
+    const answer = vi.fn();
+    act(() => void Promise.resolve(result.current?.act.run()).then(answer));
+    await pass(0);
+    expect(answer).toHaveBeenCalledWith("These settings could not be loaded. Try again.");
+    expect(result.current?.face).toBeNull();
+    act(() => void result.current?.act.run());
+    await pass(0);
+    expect(load).toHaveBeenCalledTimes(2);
   });
 
   it("are each module's own, and a view that is given the same is not drawn again", async () => {

@@ -858,6 +858,98 @@ fn the_replica_tells_the_gate_what_never_lands_directly() {
     assert_eq!(gate(update_edge(E2)), Gate::Pass);
 }
 
+/// E04-REQ-20: no program on the socket has a word in the mark that a note is
+/// its person's own writing, by whichever operation, named or not; nothing is
+/// queued, sent or proposed.
+#[tokio::test(flavor = "current_thread")]
+async fn no_program_marks_a_note() {
+    use crate::river_tests::{id, node, target};
+    const OWN: u32 = 930;
+    let w = crate::journey_tests::wire();
+    let held = json!({"keeper:written": true, "$locator": {"kind": "internal",
+        "management": "managed", "locator": format!("files:tgdrive/{}", id(931)),
+        "selector": null, "version": null, "format": null}});
+    let mut own = node(OWN, "Resource", "Mine", held);
+    if let RowOp::Upsert { values, .. } = &mut own {
+        values.insert("lifecycle".into(), json!("archived"));
+    }
+    w.replica
+        .mutate(vec![own, node(932, "Resource", "Theirs", json!({}))])
+        .unwrap();
+
+    let create = json!({"op": "create_node", "id": id(940), "kind": "Resource", "title": "T",
+                        "properties": {"keeper:written": true}});
+    let update = |set: Value, remove: Value| {
+        json!({"op": "update_node", "id": id(932), "expected_revision": "1", "set": {},
+               "set_properties": set, "remove_properties": remove})
+    };
+    let back = json!({"op": "unarchive_node", "id": id(OWN), "expected_revision": "1"});
+    let named = [
+        create,
+        update(json!({"keeper:written": true}), json!([])),
+        update(json!({"keeper:written": false}), json!([])),
+        update(json!({}), json!(["keeper:written"])),
+    ];
+    let mut asked = 0;
+    for door in [Door::Cli, Door::Mcp, Door::Web] {
+        for op in named.iter().chain([&back]) {
+            for (operation, member) in [
+                ("graph.apply", None),
+                ("graph.enqueue", None),
+                ("graph.propose", Some("change")),
+            ] {
+                let mut input = match member {
+                    None => json!({"ops": [op]}),
+                    Some(member) => json!({member: {"ops": [op]}}),
+                };
+                input["target"] = target();
+                let answer = w.wire.call(door, "c1", operation, input).await;
+                assert!(refuses(&answer), "{door:?} {operation} {op}: {answer:?}");
+                asked += 1;
+            }
+        }
+        let value = json!({"kind": "boolean", "value": true});
+        for edit in [
+            json!({"kind": "set_property", "node_id": id(932), "key": "keeper:written", "value": value}),
+            json!({"kind": "set_property", "node_id": id(932), "key": " keeper:written ", "value": value}),
+            json!({"kind": "remove_property", "node_id": id(932), "key": "keeper:written"}),
+            json!({"kind": "restore_node", "node_id": id(OWN)}),
+            json!({"kind": "add_entry", "entry_id": id(931), "text": "t", "written": true}),
+            json!({"kind": "hold_entry", "node_id": id(932)}),
+        ] {
+            for (operation, extra) in [("graph.edit", None), ("graph.propose", Some(()))] {
+                let input = json!({"target": target(), "edit": edit});
+                let answer = w.wire.call(door, "c1", operation, input).await;
+                assert!(refuses(&answer), "{door:?} {operation} {edit}: {answer:?}");
+                asked += usize::from(extra.is_none());
+            }
+        }
+    }
+    assert_eq!(asked, 63);
+    assert!(
+        w.recording.commands().is_empty(),
+        "nothing sent or proposed"
+    );
+    assert!(
+        !crate::ui::queue_file(w.dir.path(), "tgdrive").exists() || {
+            let pending = w
+                .local
+                .call("graph.pending", json!({"target": target()}))
+                .await
+                .unwrap();
+            pending["entries"] == json!([])
+        }
+    );
+}
+
+/// Refused, as an error or as an edit's own answer.
+fn refuses(answer: &keeper_runtime_api::Reply) -> bool {
+    match answer {
+        Err(_) => true,
+        Ok(answer) => answer["ok"] == false,
+    }
+}
+
 fn made<'a>(
     domain: &'a DomainRef,
     door: Door,

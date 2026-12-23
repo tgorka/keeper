@@ -140,7 +140,9 @@ impl Told {
                     entry: format!("entry-{name}"),
                     folder: format!("media/recordings/2026/{name}"),
                     title: (*name).to_owned(),
+                    same: Vec::new(),
                     span: Some(*span),
+                    uncertain: false,
                     decided: false,
                 })
                 .collect(),
@@ -505,6 +507,113 @@ fn what_a_person_took_away_is_not_tied_by_time() {
     assert_eq!(drive.meetings().recordings, []);
     drive.forget();
     assert_eq!(drive.meetings().recordings, []);
+    assert_eq!(drive.changes(), before);
+}
+
+/// A time its source does not vouch for ties nothing by itself, however well it fits: the
+/// event is offered, with that word, and a person may say so. A source that vouches for
+/// it later has the rule asked, as by the memory of the device.
+#[test]
+fn an_uncertain_time_is_offered_and_never_tied_by_itself() {
+    let mut drive = Told::new(
+        &[event_at("plan", "10:00", "11:00")],
+        &[("talk", span("10:05:00", "10:55:00"))],
+    );
+    drive.recordings[0].uncertain = true;
+    assert_eq!(
+        (drive.ruled_at(now()), drive.ruled_at(now())),
+        ((0, 1), (0, 0))
+    );
+    assert_eq!(said(&drive.listed_at(now())), (None, vec!["Event plan"]));
+    let of = opened(&drive, "plan");
+    assert!(of.tied.is_empty());
+    assert_eq!(of.offered[0].when, "10:05–10:55, time uncertain");
+    assert_eq!(drive.changes(), [""; 0]);
+    let input = CalendarTieInput {
+        target: target("alpha"),
+        event: at("plan"),
+        entry: Some("entry-talk".to_owned()),
+        node: None,
+    };
+    assert!(tie(&drive, &Writes(&drive), &input, &Utc).expect("tied").ok);
+    assert_eq!(said(&drive.meetings()), (Some("Event plan"), vec![]));
+
+    let mut drive = Told::new(
+        &[event_at("plan", "10:00", "11:00")],
+        &[("talk", span("10:05:00", "10:55:00"))],
+    );
+    drive.recordings[0].uncertain = true;
+    drive.meetings();
+    drive.recordings[0].uncertain = false;
+    drive.forget();
+    assert_eq!(said(&drive.meetings()), (Some("Event plan"), vec![]));
+}
+
+/// A drive with two events, whose recording was tied to the first while another folder of
+/// it counted; `by_time` as the rule or a person did.
+fn corrected(by_time: bool) -> Told {
+    let events = [
+        event_at("plan", "10:00", "11:00"),
+        event_at("standup", "12:00", "13:00"),
+    ];
+    let mut drive = Told::new(&events, &[("old", span("10:05:00", "10:55:00"))]);
+    if by_time {
+        assert_eq!(drive.ruled_at(now()), (1, 0));
+    } else {
+        let input = CalendarTieInput {
+            target: target("alpha"),
+            event: at("plan"),
+            entry: Some("entry-old".to_owned()),
+            node: None,
+        };
+        assert!(tie(&drive, &Writes(&drive), &input, &Utc).expect("tied").ok);
+    }
+    drive.recordings[0] = Recording {
+        entry: "entry-new".to_owned(),
+        folder: "media/recordings/2026/new".to_owned(),
+        title: "new".to_owned(),
+        same: vec!["entry-old".to_owned()],
+        span: Some(span("12:05:00", "12:55:00")),
+        uncertain: false,
+        decided: false,
+    };
+    drive
+}
+
+/// Of two folders of one recording the one that counts is tied: what the rule tied of the
+/// other goes to it, by its own time. What a person said of the other they said of it.
+#[test]
+fn of_two_folders_of_one_recording_the_one_that_counts_is_tied() {
+    let drive = corrected(true);
+    // Until the rule was asked the meeting it had is the one it has.
+    assert_eq!(said(&drive.listed_at(now())).0, Some("Event plan"));
+    assert_eq!(
+        (drive.ruled_at(now()), drive.ruled_at(now())),
+        ((1, 0), (0, 0))
+    );
+    assert_eq!(
+        said(&drive.listed_at(now())),
+        (Some("Event standup"), vec![])
+    );
+    assert!(opened(&drive, "plan").tied.is_empty());
+    let [tied] = &opened(&drive, "standup").tied[..] else {
+        panic!("one tie");
+    };
+    assert_eq!(tied.node, "node-entry-new");
+
+    let drive = corrected(false);
+    let before = drive.changes();
+    assert_eq!(said(&drive.meetings()), (Some("Event plan"), vec![]));
+    assert_eq!(drive.changes(), before);
+
+    // Taken away of the one, it is not tied of the other.
+    let drive = corrected(true);
+    let edge = opened(&drive, "plan").tied[0].edge.clone();
+    assert!(Writes(&drive).untie(&edge).0);
+    let before = drive.changes();
+    drive.meetings();
+    drive.forget();
+    drive.meetings();
     assert_eq!(drive.changes(), before);
 }
 

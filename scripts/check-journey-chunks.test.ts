@@ -360,6 +360,18 @@ describe("check:journey-chunks' analysis (INV-15, E02-REQ-07)", () => {
     expect(report.elsewhere.map(({ allowed }) => allowed)).toEqual([false]);
   });
 
+  it("counts the settings a feature's stone opens as a press, not as another part of keeper", () => {
+    const SETTINGS = "/repo/src/lib/places/recordings-settings.ts";
+    const [light, heavy] = [20, 40].map((kib) =>
+      analyse(loading(SETTINGS, { code: noise(kib) }, FEEDS)),
+    );
+    expect(light?.ok).toBe(true);
+    expect(light?.elsewhere).toEqual([]);
+    expect(light?.later).toEqual([]);
+    expect(light?.pressed.map(({ name }) => name)).toContain("elsewhere");
+    expect(heavy?.ok).toBe(false);
+  });
+
   it("counts what the river loads by itself once it has drawn with the feeds that do, not as a press", () => {
     const SPIKE = "/repo/src/components/graph-journey/spike.tsx";
     const [light, heavy] = [20, 40].map((kib) => analyse(loading(SPIKE, { code: noise(kib) })));

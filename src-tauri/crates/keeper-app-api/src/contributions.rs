@@ -345,6 +345,18 @@ pub const RECORDINGS_VIEW_FILL: &str = "recordings.view";
 /// component id is its own id.
 pub const CALENDAR_VIEW_FILL: &str = "calendar.view";
 
+/// Fill: the start of a recording on such a node, into the drive the person
+/// chooses (graph-modules E03 S3); its component id is its own id.
+pub const RECORDINGS_CREATE_FILL: &str = "recordings.create";
+
+/// Fill: what waits in the drives' inboxes, said on a node of the module
+/// `inbox` (graph-modules E04 S3); its component id is its own id.
+pub const INBOX_VIEW_FILL: &str = "inbox.view";
+
+/// Fill: the settings of recordings on such a node, each with the layer its
+/// value comes from (graph-modules E03 S4); its component id is its own id.
+pub const RECORDINGS_SETTINGS_FILL: &str = "recordings.settings";
+
 /// The modules whose slots the app module fills: `files`, the host of
 /// Files' header (story 123.7), optional so a list without it still starts.
 pub static REQUIRES: &[Requirement] = &[Requirement {
@@ -802,17 +814,17 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         SlotDecl {
             id: NODE_VIEW_SLOT,
             agents: false,
-            order: &[RECORDINGS_VIEW_FILL, CALENDAR_VIEW_FILL],
+            order: &[RECORDINGS_VIEW_FILL, CALENDAR_VIEW_FILL, INBOX_VIEW_FILL],
         },
         SlotDecl {
             id: NODE_CREATE_SLOT,
             agents: false,
-            order: &[],
+            order: &[RECORDINGS_CREATE_FILL],
         },
         SlotDecl {
             id: NODE_SETTINGS_SLOT,
             agents: false,
-            order: &[],
+            order: &[RECORDINGS_SETTINGS_FILL],
         },
         SlotDecl {
             id: NODE_OPEN_SLOT,
@@ -846,6 +858,26 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             id: CALENDAR_VIEW_FILL,
             slot: NODE_VIEW_SLOT,
             component: CALENDAR_VIEW_FILL,
+            condition: Condition::ALWAYS,
+        },
+        // Always, as its view: where nothing can be recorded it says why.
+        SlotFill {
+            id: RECORDINGS_CREATE_FILL,
+            slot: NODE_CREATE_SLOT,
+            component: RECORDINGS_CREATE_FILL,
+            condition: Condition::ALWAYS,
+        },
+        SlotFill {
+            id: INBOX_VIEW_FILL,
+            slot: NODE_VIEW_SLOT,
+            component: INBOX_VIEW_FILL,
+            condition: Condition::ALWAYS,
+        },
+        // Always: a setting that only some devices follow says so by itself.
+        SlotFill {
+            id: RECORDINGS_SETTINGS_FILL,
+            slot: NODE_SETTINGS_SLOT,
+            component: RECORDINGS_SETTINGS_FILL,
             condition: Condition::ALWAYS,
         },
     ],
@@ -925,7 +957,9 @@ mod tests {
         assert_eq!(CONTRIBUTIONS.panel_kinds.len(), 3);
         // Files' header slot is the files module's since 123.7; a node has four.
         assert_eq!(CONTRIBUTIONS.slots.len(), 5);
-        assert_eq!(CONTRIBUTIONS.fills.len(), 4);
+        // A file's export and attach, what Recordings, the Calendar and Inbox say on a node, a new recording and
+        // the settings of recordings.
+        assert_eq!(CONTRIBUTIONS.fills.len(), 7);
     }
 
     /// E03-REQ-01, E03-REQ-03: a node's four slots take modules' fills alone,

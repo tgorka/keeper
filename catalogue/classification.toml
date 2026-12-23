@@ -722,3 +722,17 @@ change = "added"
 reviewer = "graph-modules E10 S3, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
 reason = "read: the note of one named domain's drive that is the journal page of one day (D-69): its title, its node and its path, or the sentence of why none can be made; read from that domain's rows and, for a page not sent yet, whether a file stands at its path in the drive's folder; the page's text is not read and nothing is written; scope Domain; proposal \"none\", wire_forbid []"
 sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "graph.edit"
+change = "enum"
+reviewer = "graph-modules E04 S3 and 8.3, each by its own Opus 5.6 implementer, joined by the coordinating thread; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "write: two additions by two stories. First: add_entry gains two optional members, target (the collection an inbox item is meant for, tied by keeper:target in the same change) and written (the text was begun in keeper's own editor; the node is marked keeper:written by D-59's rules, and only for keeper's own window), and one more kind of the person's edit, hold_entry (a moved entry's node held by the folder its path gives). Each is a drive's file's doing, which only the person asks for: a wire caller's is refused at graph.edit and at graph.propose alike. An edit or a change that names keeper:written, or would mark a node without naming it, is refused from the wire; proposal and wire_forbid unchanged Second: two more kinds of a person's edit, both of the graph alone (D-71): add_topic makes one collection with a tag, held by the wiki or a topic of one level, and move_topic replaces one tag of one node; neither names, reads or changes a file, an entry or another edge. Refused below profile version 3, past two levels, for a tag a topic of the domain has and for one no topic has. Proposal and wire_forbid unchanged: a wire caller's goes the way of every other edit"
+sha256 = "79c1731fbf7438b649bffe971cd95a738b92c90ebb33010286d179e0ac0599ca"
+
+[[classified]]
+id = "graph.edit"
+change = "vectors"
+reviewer = "graph-modules 8.3, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "vectors: cases added, none changed. add_topic is gated by the collection it goes into and move_topic by the node it moves, as add_tag and connect are, so a Guidance, a Vocabulary or an unknown node is only proposed; both go to graph.propose as they are, and a member neither has is refused"
+sha256 = "64846496f1596981307d9e19489b3e32b4666516bfe3ad69599b904156642010"

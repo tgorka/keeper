@@ -26,6 +26,15 @@
 //! from the best of those down, until as many as are asked for stand above
 //! the most that any other could. The answer is the same as if all had been
 //! read. A passage is cut and marked for those alone that are answered.
+//!
+//! **Source code** has a hundred times the words of a drive's notes, and changes
+//! nothing of which of those are found, nor of how they are ranked. Its words
+//! are in a table of their own; a file of it that has every word leaves out no
+//! note that lacks one; and what is found by such words alone has the places the
+//! others leave, stands after what has the same score, and is worth no more for
+//! having them in several passages. Two common words may stand in most of these
+//! files, and only reading one says how near: [`CODE_READ`] are read, the best by
+//! the lists, and the answer goes by those.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -47,6 +56,9 @@ use crate::store::{names_row, thing_of, Trouble};
 /// The things read at once before it is looked whether they are enough. In
 /// the file's order, so its pages are read once.
 const AT_ONCE: usize = 64;
+
+/// The files of source code that are read at most, where no more are asked for.
+const CODE_READ: usize = 1_000;
 
 /// What a word is worth by where it stands.
 const TITLE: f32 = 0.9;
@@ -139,7 +151,13 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
         let bounds = Bounds::new(&asked, question.mode);
         let candidates = candidates(drive, &bounds, worded.as_ref(), &near);
         let mut judge = Judge::new(db, &asked, question.mode)?;
-        let best = judge.best(candidates, question.most, &in_time)?;
+        let (code, others) = candidates.into_iter().partition(Candidate::is_code);
+        let mut best = judge.best(others, question.most, usize::MAX, &in_time)?;
+        let left = question.most.saturating_sub(best.len());
+        if left > 0 {
+            best.extend(judge.best(code, left, left.max(CODE_READ), &in_time)?);
+            best.sort_unstable_by(|a, b| b.cmp(a));
+        }
         let mut ranked = Vec::with_capacity(best.len());
         for candidate in best {
             ranked.extend(judge.shown(candidate)?);
@@ -190,6 +208,9 @@ pub(crate) fn shut_out(
     for unit in &asked.without {
         (wanted.in_time)()?;
         listed(db, "words", &unit.expression(), |row| rows.push(row))?;
+        if !unit.letter() {
+            listed(db, "code", &unit.expression(), |row| rows.push(row))?;
+        }
     }
     let folders: HashSet<i64> = folders(db, &asked.without)?.into_keys().collect();
     let memory = drive.memory();
@@ -209,6 +230,8 @@ pub(crate) fn shut_out(
 #[derive(Clone, Copy, Default)]
 struct Side {
     home: i64,
+    /// It is a file of source code.
+    code: bool,
     names: Has,
     /// Those of `names` that may stand in a title, not only among the tags
     /// or in a description, and the most a word of that title is worth.
@@ -216,7 +239,9 @@ struct Side {
     title: f32,
     text: Has,
     folder: u32,
-    /// The passages with any of them.
+    /// Those that stand in a text that is no source code.
+    noted: u32,
+    /// The passages with any of them; those of source code are one.
     passages: u32,
     /// `bm25()` over all its rows, the greater the better.
     order: f32,
@@ -224,6 +249,8 @@ struct Side {
     /// headings, then the first; 0 for none.
     best: i64,
     best_weight: (f32, f32),
+    /// It is of source code: of a node's files one may be, and no other.
+    in_code: bool,
     /// The words it has, and those of them in its headings.
     in_best: Has,
     headings: u32,
@@ -270,6 +297,14 @@ impl Side {
         self.names.any | self.text.any | self.folder
     }
 
+    /// Those it has without the text of any source code.
+    fn apart_from_code(&self) -> u32 {
+        match self.code {
+            true => 0,
+            false => self.names.any | self.noted | self.folder,
+        }
+    }
+
     /// A thing of this one has the units `bits` among its names: what its
     /// title makes of them at most.
     fn title_of(&mut self, known: Known, bits: u32, asked: &Question) {
@@ -292,8 +327,9 @@ impl Side {
 /// The things that have some of the words, and none that is shut out.
 struct Worded {
     sides: Vec<Side>,
-    /// Some thing has every one of them.
+    /// Some thing has every one of them, and some without any source code.
     whole: bool,
+    whole_note: bool,
 }
 
 impl Worded {
@@ -347,12 +383,14 @@ impl Worded {
                 continue;
             };
             if *at == 0 {
-                if !wanted.has(home, memory.known(home)) {
+                let known = memory.known(home);
+                if !wanted.has(home, known) {
                     *at = PASSED;
                     continue;
                 }
                 sides.push(Side {
                     home,
+                    code: known.code,
                     ..Side::default()
                 });
                 *at = sides.len() as u32;
@@ -370,16 +408,23 @@ impl Worded {
                 side.title_of(memory.known(thing), has.any, asked);
                 continue;
             }
+            let in_code = memory.known(thing).code;
             side.text.add(has);
-            side.passages += 1;
+            if !in_code {
+                side.noted |= has.any;
+            }
+            side.passages += u32::from(!in_code || side.passages == 0);
             let weight = (has.weight(asked), has.but(!headings).weight(asked));
             if side.best == 0 || weight > side.best_weight {
                 (side.best, side.best_weight) = (row, weight);
+                side.in_code = in_code;
                 (side.in_best, side.headings) = (has, headings);
             }
         }
+        let all = asked.all();
         Ok(Self {
-            whole: sides.iter().any(|side| side.all() == asked.all()),
+            whole: sides.iter().any(|side| side.all() == all),
+            whole_note: sides.iter().any(|side| side.apart_from_code() == all),
             sides,
         })
     }
@@ -420,11 +465,12 @@ fn near(drive: &Drive, asked: &SearchQuestion, question: &[i8], wanted: &Wanted<
     Near::new(near, asked.nearest, asked.mode)
 }
 
-/// Where a thing stands among the others: by its score, then by what
-/// `bm25()` makes of it, then the last changed first.
+/// Where a thing stands among the others: by its score, source code last, then
+/// by what `bm25()` makes of it, then the last changed first.
 #[derive(Clone, Copy, Debug)]
 struct Place {
     score: u32,
+    code: bool,
     order: f32,
     changed: i64,
     home: i64,
@@ -433,6 +479,7 @@ struct Place {
 impl Ord for Place {
     fn cmp(&self, other: &Self) -> Ordering {
         (self.score.cmp(&other.score))
+            .then_with(|| other.code.cmp(&self.code))
             .then_with(|| self.order.total_cmp(&other.order))
             .then_with(|| self.changed.cmp(&other.changed))
             .then_with(|| self.home.cmp(&other.home))
@@ -464,6 +511,16 @@ struct Candidate<'a> {
     alone: bool,
     /// What reading it came to.
     read: Option<Box<Read<'a>>>,
+}
+
+impl Candidate<'_> {
+    /// Whether it is found by the text of source code and by nothing else.
+    fn is_code(&self) -> bool {
+        let words = self
+            .side
+            .is_some_and(|side| side.names.any | side.noted == 0);
+        words && self.near.is_none()
+    }
 }
 
 impl Ord for Candidate<'_> {
@@ -571,6 +628,7 @@ impl<'a> Bounds<'a> {
         let most = score(self.mode, words, near) + 1e-5;
         Place {
             score: thousandths(most),
+            code: known.code,
             order: side.map_or(0.0, |side| side.order),
             // Its files may have changed since the node did.
             changed: if known.node { i64::MAX } else { known.changed },
@@ -589,7 +647,7 @@ fn candidates<'a>(
     bounds: &Bounds<'_>,
     worded: Option<&'a Worded>,
     near: &Near,
-) -> BinaryHeap<Candidate<'a>> {
+) -> Vec<Candidate<'a>> {
     let memory = drive.memory();
     let candidate = |home: i64, side: Option<&'a Side>, near: Option<(f32, i64)>| {
         let known = memory.known(home);
@@ -616,7 +674,12 @@ fn candidates<'a>(
     for side in &worded.sides {
         let (near, found) = (near.get(side.home), near.finds(side.home));
         // Even without every word, a thing that means the question is one.
-        let enough = !worded.whole || side.all() == asked.all();
+        let whole = if side.code {
+            worded.whole
+        } else {
+            worded.whole_note
+        };
+        let enough = !whole || side.all() == asked.all();
         if (enough || found) && side.all() & quoted == quoted {
             candidates.push(Candidate {
                 alone: !enough,
@@ -631,7 +694,7 @@ fn candidates<'a>(
         let near = near.found().filter(|(home, _)| !known.contains(home));
         candidates.extend(near.map(|(home, near)| candidate(home, None, Some(near))));
     }
-    candidates.into()
+    candidates
 }
 
 /// A thing's row, or one of its files'.
@@ -670,11 +733,14 @@ struct Read<'a> {
     worth: Worth<'a>,
     passage: Option<(String, Vec<Mark>)>,
 }
-const ORDINARY: usize = 4 << 10;
+
+const ORDINARY: usize = 10 << 10;
 const FEW_MARKS: usize = 32;
 
 struct Judge<'a> {
     asked: &'a Question,
+    /// As source code is asked it.
+    of_code: Question,
     /// How the two sides make one score.
     mode: GraphSearchMode,
     words: Words,
@@ -758,6 +824,15 @@ impl<'a> Worth<'a> {
     }
 }
 
+/// Where what is `asked` stands in `text`, which is of source `code` or not.
+fn marks_in(words: &mut Words, text: &str, asked: &Question, code: bool) -> Vec<Mark> {
+    match code {
+        true => words.read_code(text, asked),
+        false => words.read(text, asked),
+    }
+    asked.marks(words)
+}
+
 impl<'a> Judge<'a> {
     fn new(
         db: &'a Connection,
@@ -767,6 +842,7 @@ impl<'a> Judge<'a> {
         const COLUMNS: &str = "id, node, entry, title, tags, about, changed";
         Ok(Self {
             asked,
+            of_code: asked.of_code(),
             mode,
             words: Words::default(),
             thing: db.prepare_cached(&format!("SELECT {COLUMNS} FROM things WHERE id = ?1"))?,
@@ -778,15 +854,16 @@ impl<'a> Judge<'a> {
     }
 
     fn marks(&mut self, text: &str) -> Vec<Mark> {
-        self.words.read(text, self.asked);
-        self.asked.marks(&self.words)
+        marks_in(&mut self.words, text, self.asked, false)
     }
 
-    /// The `most` best of `left`, best first, each read and at its own place.
+    /// The `most` best of `left`, best first, each read and at its own place. No
+    /// more than `read` of them are, those that may be the best.
     fn best(
         &mut self,
         mut left: BinaryHeap<Candidate<'a>>,
         most: usize,
+        mut read: usize,
         in_time: InTime<'_>,
     ) -> Result<Vec<Candidate<'a>>, Trouble> {
         let mut best: Vec<Candidate<'a>> = Vec::new();
@@ -799,11 +876,11 @@ impl<'a> Judge<'a> {
                 left.peek().is_none_or(|next| next < last)
             };
             best.truncate(most);
-            if enough || left.is_empty() {
+            if enough || left.is_empty() || read == 0 {
                 best.sort_unstable_by(|a, b| b.cmp(a));
                 return Ok(best);
             }
-            let next = std::iter::from_fn(|| left.pop()).take(many);
+            let next = std::iter::from_fn(|| left.pop()).take(many.min(read));
             let mut next: Vec<Candidate<'a>> = next.collect();
             next.sort_unstable_by_key(|candidate| candidate.place.home);
             for mut candidate in next {
@@ -813,6 +890,7 @@ impl<'a> Judge<'a> {
                     best.push(candidate);
                 }
             }
+            read = read.saturating_sub(many);
             many = (many / 4).max(AT_ONCE);
         }
     }
@@ -904,8 +982,12 @@ impl<'a> Judge<'a> {
         let text = row.get_ref(1)?.as_str().unwrap_or_default();
         self.words.read(heading, self.asked);
         worth.add(&self.asked.marks(&self.words), HEADING, WORDS);
-        self.words.read(text, self.asked);
-        let marks = self.asked.marks(&self.words);
+        let asked = if side.in_code {
+            &self.of_code
+        } else {
+            self.asked
+        };
+        let marks = marks_in(&mut self.words, text, asked, side.in_code);
         worth.add(&marks, TEXT, WORDS);
         let ordinary = text.len() <= ORDINARY && marks.len() <= FEW_MARKS;
         Ok(ordinary.then(|| (text.to_owned(), marks)))
@@ -935,15 +1017,22 @@ impl<'a> Judge<'a> {
             (Some(side), _) if side.best != 0 => side.best,
             (_, near) => near.map_or(0, |(_, row)| row),
         };
+        let in_code = side.is_some_and(|side| side.in_code);
+        let excerpt = match in_code {
+            true => excerpt::lines,
+            false => excerpt::around,
+        };
         let mut passage = match (side, read.passage) {
-            (_, Some((text, marks))) => excerpt::around(&text, &marks, self.asked),
+            (_, Some((text, marks))) => excerpt(&text, &marks, self.asked),
             (Some(side), None) if side.best != 0 => {
                 let text: Option<String> = self
                     .passage
                     .query_row([side.best], |row| row.get(1))
                     .optional()?;
                 let text = text.unwrap_or_default();
-                excerpt::around(&text, &self.marks(&text), self.asked)
+                let asked = if in_code { &self.of_code } else { self.asked };
+                let marks = marks_in(&mut self.words, &text, asked, in_code);
+                excerpt(&text, &marks, self.asked)
             }
             _ => Vec::new(),
         };

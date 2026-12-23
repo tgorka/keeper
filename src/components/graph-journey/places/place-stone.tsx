@@ -14,12 +14,16 @@ import {
   type MouseEvent,
   type ReactNode,
   type RefObject,
+  useEffect,
   useId,
   useLayoutEffect,
   useRef,
   useState,
 } from "react";
+import { toast } from "sonner";
 import type { DomainVm } from "@/lib/core/gen/operations";
+import { logFailure } from "@/lib/failure";
+import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 import { artSources } from "../art";
 import { DriveMark } from "../drive-marks";
@@ -28,11 +32,13 @@ import type { DrawnEdge } from "../river-edges";
 import { PlaceClothArt } from "./cloth";
 import type {
   PlaceChoice,
+  PlaceControl,
   PlaceFace,
   PlaceField,
   PlaceLink,
   PlaceReading,
   PlaceRow,
+  PlaceSetting,
   PlaceTarget,
   PlaceVm,
 } from "./contract";
@@ -66,13 +72,15 @@ interface RadiosProps extends Pick<FromPlace, "driveOf"> {
   onOff(reason: string): void;
   /** Two halves of one control, its label for a screen reader alone. */
   joined?: boolean;
+  /** The id of what else is said of it. */
+  of?: string;
 }
 
 /**
  * One choice of a few, as a radio group: one stop for Tab, the arrow keys move and choose. An
  * option that cannot be chosen is still reached, so its reason is heard.
  */
-function Radios({ choice, driveOf, onOff, joined = false }: RadiosProps) {
+function Radios({ choice, driveOf, onOff, joined = false, of }: RadiosProps) {
   const id = useId();
   const { label, options, value } = choice;
   // Where the arrow keys stand when that is not what is chosen.
@@ -95,6 +103,7 @@ function Radios({ choice, driveOf, onOff, joined = false }: RadiosProps) {
     <div
       role="radiogroup"
       aria-labelledby={`${id}-label`}
+      aria-describedby={of}
       className={cn("place-stone-choice", joined && "place-stone-choice-joined")}
       onKeyDown={onKeyDown}
       onBlur={(event) => {
@@ -172,10 +181,174 @@ function Field({ field }: { field: PlaceField }) {
   );
 }
 
-const asksFor = ({ choices, fields }: PlaceFace) =>
-  (choices?.length ?? 0) + (fields?.length ?? 0) > 0;
+// ── Settings ─────────────────────────────────────────────────────────────────────────────────
 
-/** What a stone asks in place: its choices, then what may be written. */
+interface ControlProps<K extends PlaceControl["kind"]> {
+  control: Extract<PlaceControl, { kind: K }>;
+  off: boolean;
+  /** A change of it is on its way. */
+  busy: boolean;
+  /** The ids of its label, and of whose value it is and why it is off. */
+  label: string;
+  of: string;
+  change(does: () => Promise<string | null>): Promise<void>;
+}
+
+/**
+ * A number, taken when the person leaves it or presses Enter, and kept within its bounds. What is
+ * typed stands until it was answered; Escape takes it back first, and only then leaves the settings.
+ */
+function NumberControl({ control, off, busy, label, of, change }: ControlProps<"number">) {
+  const { value, unit, min, max } = control;
+  const id = useId();
+  const [typed, setTyped] = useState<string | null>(null);
+  const take = () => {
+    if (typed === null) return;
+    const asked = typed.trim() === "" ? Number.NaN : Number(typed);
+    const next = Math.min(max, Math.max(min, Math.round(asked)));
+    if (Number.isNaN(next) || next === value) setTyped(null);
+    else
+      void change(() => control.put(next)).then(() =>
+        setTyped((now) => (now === typed ? null : now)),
+      );
+  };
+  return (
+    <span className="place-setting-number">
+      <input
+        type="text"
+        inputMode="numeric"
+        autoComplete="off"
+        aria-labelledby={`${label} ${id}`}
+        aria-describedby={off ? of : `${of} ${id}-within`}
+        aria-disabled={off || undefined}
+        aria-busy={busy || undefined}
+        readOnly={off}
+        title={`${min} to ${max} ${unit}`}
+        value={typed ?? String(value)}
+        onChange={(event) => setTyped(event.target.value)}
+        onBlur={take}
+        onKeyDown={(event) => {
+          if (event.ctrlKey || event.metaKey || event.altKey) return;
+          if (event.key === "Escape") {
+            if (typed === null) return;
+            event.preventDefault();
+            setTyped(null);
+          } else if (event.key === "Enter") take();
+          event.stopPropagation();
+        }}
+      />
+      <span id={id}>{unit}</span>
+      <span id={`${id}-within`} hidden>
+        {min} to {max} {unit}
+      </span>
+    </span>
+  );
+}
+
+function SwitchControl({ control, off, busy, label, of, change }: ControlProps<"switch">) {
+  const { on } = control;
+  return (
+    <button
+      type="button"
+      role="switch"
+      className="place-setting-switch"
+      aria-checked={on}
+      aria-labelledby={label}
+      aria-describedby={of}
+      aria-disabled={off || undefined}
+      aria-busy={busy || undefined}
+      onClick={(event) => {
+        event.stopPropagation();
+        // What it stands at is not settled while a change is on its way: a second press waits for it.
+        if (!off && !busy) void change(() => control.turn(!on));
+      }}
+    >
+      <span className="place-setting-knob" aria-hidden />
+      <span aria-hidden>{on ? "On" : "Off"}</span>
+    </button>
+  );
+}
+
+/**
+ * One setting: its name, whose value it is, and what changes it. A control that is off is still
+ * reached by Tab, so that whose value it is, and why it cannot be changed, is heard there.
+ */
+function Setting({ setting, driveOf }: { setting: PlaceSetting } & Pick<FromPlace, "driveOf">) {
+  const { label, value, control, layer } = setting;
+  const id = useId();
+  const [refusal, setRefusal] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const turn = useRef(0);
+  const here = useRef(false);
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+    };
+  }, []);
+  const change = async (does: () => Promise<string | null>) => {
+    turn.current += 1;
+    const mine = turn.current;
+    setBusy(true);
+    setRefusal(null);
+    const said = await does().catch((raw: unknown) => {
+      logFailure("river.place-setting")(raw);
+      return syncErrorMessage(raw, "This setting could not be changed. Try again.");
+    });
+    // An older change that is answered later says nothing of the newer one.
+    if (mine !== turn.current) return;
+    setBusy(false);
+    setRefusal(said);
+    // The settings were closed meanwhile, and their row with them: it is said all the same.
+    if (said !== null && !here.current) toast.error(`${label}: ${said}`);
+  };
+  const off = Boolean(setting.off);
+  const shared = { off, busy, label: `${id}-label`, of: `${id}-of`, change };
+  const drive = setting.drive == null ? undefined : driveOf(setting.drive);
+  return (
+    <li className="place-setting" data-setting={setting.id}>
+      <span id={shared.label} className="place-setting-label">
+        {drive !== undefined && <DriveMark drive={drive} />}
+        {label}
+      </span>
+      {control === null && <span className="place-setting-value">{value}</span>}
+      {control?.kind === "number" && <NumberControl control={control} {...shared} />}
+      {control?.kind === "switch" && <SwitchControl control={control} {...shared} />}
+      {control?.kind === "choice" && (
+        <Radios
+          joined
+          driveOf={driveOf}
+          onOff={() => {}}
+          of={shared.of}
+          choice={{
+            ...control,
+            id: setting.id,
+            label,
+            options: control.options.map((option) => ({ ...option, off: setting.off })),
+            choose: (chosen) => {
+              if (!busy) void change(() => control.choose(chosen));
+            },
+          }}
+        />
+      )}
+      <p id={shared.of} className="place-setting-of">
+        <span>{layer}</span>{" "}
+        {setting.off && <span className="place-setting-off">{setting.off}</span>}
+      </p>
+      {refusal !== null && (
+        <p className="place-stone-refusal" role="alert">
+          <PlaceGlyph icon="warning" className="place-stone-state-icon" />
+          <span>{refusal}</span>
+        </p>
+      )}
+    </li>
+  );
+}
+
+const asksFor = ({ choices, fields, settings }: PlaceFace) =>
+  (choices?.length ?? 0) + (fields?.length ?? 0) + (settings?.length ?? 0) > 0;
+
+/** What a stone asks in place: its choices, then what may be written, or its settings. */
 function Asked({
   face,
   driveOf,
@@ -189,6 +362,13 @@ function Asked({
       {face.fields?.map((field) => (
         <Field key={field.id} field={field} />
       ))}
+      {face.settings !== undefined && face.settings.length > 0 && (
+        <ul className="place-settings" aria-label="Settings">
+          {face.settings.map((setting) => (
+            <Setting key={setting.id} setting={setting} driveOf={driveOf} />
+          ))}
+        </ul>
+      )}
     </>
   );
 }
@@ -318,7 +498,7 @@ function ActsOf({
             onCancel();
           }}
         >
-          Cancel
+          {place.face.done ? "Done" : "Cancel"}
         </button>
       )}
       {[...all.filter((act) => !act.main), ...main].map((act) => (
@@ -357,7 +537,7 @@ function useKeptFocus(root: RefObject<HTMLElement | null>, rows: readonly PlaceR
       next = el.querySelector<HTMLElement>(".place-stone-pin button");
     } else if (row === null) {
       next = el.querySelector<HTMLElement>(
-        '.place-stone-choice:not(.place-stone-choice-joined) [tabindex="0"], .place-stone-field input',
+        '.place-stone-choice:not(.place-stone-choice-joined) [tabindex="0"], .place-stone-field input, .place-setting :is(input, [role="switch"], [tabindex="0"])',
       );
     } else {
       const drawn = [...el.querySelectorAll<HTMLElement>("[data-place-row]")];
@@ -627,6 +807,7 @@ export function PlaceStrip({
   place,
   pin,
   driveOf,
+  onTarget,
   onAll,
 }: FromPlace & { place: PlaceVm; pin: ReactNode; onAll?: () => void }) {
   const acts = useActs();
@@ -662,9 +843,37 @@ export function PlaceStrip({
         </div>
         <div className="place-stone-pin">{pin}</div>
       </div>
+      {/* Elsewhere the note is the whole stone's; of settings it says what could not be read. */}
+      {face.settings !== undefined && face.note && (
+        <p className="place-setting-note" role="status">
+          {face.note}
+        </p>
+      )}
       {asksFor(face) && (
         <div className="place-strip-choices">
           <Asked face={face} driveOf={driveOf} onOff={acts.refuse} />
+          {/* The bank here is the folder's own: what the settings lead to stands with them. */}
+          {face.settings !== undefined &&
+            face.links.map((link) => {
+              const drive = link.drive == null ? undefined : driveOf(link.drive);
+              return (
+                <button
+                  key={link.id}
+                  type="button"
+                  className="place-stone-act place-stone-act-quiet place-setting-link"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onTarget(link.target);
+                  }}
+                >
+                  <PlaceGlyph icon={link.icon} className="place-stone-act-icon" />
+                  <span className="sr-only">{link.verb}:</span>{" "}
+                  <span className="place-stone-act-label">{link.title}</span>
+                  {drive !== undefined && <DriveMark drive={drive} />}
+                  <PlaceGlyph icon="arrow" className="place-stone-act-icon" />
+                </button>
+              );
+            })}
         </div>
       )}
       {(face.acts.length > 0 || takeBack !== null || onAll !== undefined) && (

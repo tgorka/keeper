@@ -78,7 +78,10 @@ export async function readIndex(profiles: readonly RecordingProfileVm[]): Promis
   };
 }
 
-/** The moment a folder's name says, on this device's clock: the name says no zone. */
+/**
+ * The moment a folder's name says, on this device's clock: the name says no zone. What another program's
+ * document says has one, and is the moment itself.
+ */
 function recordedMs({ recordedAt }: DriveRecordingVm): number | null {
   const ms = recordedAt === null ? Number.NaN : Date.parse(recordedAt);
   return Number.isNaN(ms) ? null : ms;
@@ -86,13 +89,14 @@ function recordedMs({ recordedAt }: DriveRecordingVm): number | null {
 
 /** What stands in the list for a recording that only its drive's rows know. */
 const ofRows = (at: RecordingsInDriveVm, row: DriveRecordingVm): SavedRecording => ({
+  // By its folder, though its document may say an id: another drive may hold the same recording.
   sessionId: `${at.domain}/${row.folderId}`,
   relativePath: row.folder,
   absolutePath: "",
   title: row.title,
   startedTs: recordedMs(row),
   endedTs: null,
-  durationMs: null,
+  durationMs: row.durationMs ?? null,
   totalBytes: row.sizeBytes,
   durability: "",
   tags: [],
@@ -103,6 +107,7 @@ const ofRows = (at: RecordingsInDriveVm, row: DriveRecordingVm): SavedRecording 
   domain: at.domain,
   elsewhere: !row.here,
   entry: row.folderId,
+  outside: row.outside,
 });
 
 const missing = (names: readonly string[]) =>
@@ -148,6 +153,9 @@ export function joined(
     for (const hit of index.rows) {
       if (hit.profileId === at.profileId) known.set(spelled(`${root}/${hit.relativePath}`), hit);
     }
+    // Of two folders with one recording from elsewhere each side may have taken another: its id says it.
+    const same = (id: string | undefined) =>
+      id === undefined ? undefined : [...known].find(([, hit]) => hit.sessionId === id);
     // Which drive a recording is in may not be known: then where it lies on this disk says it.
     const lies = (folder: string) =>
       index.rows.find(
@@ -160,26 +168,48 @@ export function joined(
     let found = 0;
     let oldest = Number.POSITIVE_INFINITY;
     for (const row of at.recordings) {
-      const folder = spelled(row.folder);
-      const hit = known.get(folder) ?? lies(folder);
+      const [folder, hit] = same(row.sessionId) ?? [
+        spelled(row.folder),
+        known.get(spelled(row.folder)) ?? lies(spelled(row.folder)),
+      ];
       const ms = recordedMs(row) ?? row.changedMs;
       oldest = Math.min(oldest, ms ?? Number.NEGATIVE_INFINITY);
       if (hit === undefined) {
         add(ofRows(at, row), ms);
-        if (row.here) doubtful.push(`${at.profileId}/${folder}`);
+        // Of one from elsewhere its document is enough for the index, and that is on this device.
+        if (row.here || row.outside) doubtful.push(`${at.profileId}/${folder}`);
       } else {
         const { domain, profileId } = at;
+        const named = spelled(row.folder);
+        // Of two folders the index took its own, and what plays is in that one.
+        const here = folder === named || !hit.outside ? row.here : hit.outside.here;
+        // The calendar goes by the drive's rows: the folder that counts there is what is tied.
         const entry = row.folderId;
-        add({ ...hit, domain, profileId, elsewhere: !row.here, entry }, hit.startedTs ?? ms);
+        add({ ...hit, domain, profileId, elsewhere: !here, entry }, hit.startedTs ?? ms);
         taken.add(hit);
         found += 1;
         known.delete(folder);
+        // Written anew by its source, under another name now, or its sound came since: the index has
+        // not read the folder again.
+        const revision = row.outside?.revision;
+        const doubt = `${at.profileId}/${named}`;
+        if (revision !== undefined && revision !== hit.outside?.revision) {
+          doubtful.push(`${doubt}@${revision}`);
+        } else if (folder !== named) doubtful.push(doubt);
+        else if (row.here && hit.outside?.here === false) doubtful.push(`${doubt} came`);
       }
     }
     // What is left is on this disk alone, not sent yet; or, of more than a page, older than the page.
     const cut = at.recordings.length < at.total;
     let unsent = 0;
+    let nowhere = 0;
     for (const [folder, hit] of known) {
+      // Its document is here and its audio is in no folder of the drive: that is no recording.
+      if (hit.outside?.here === false && !cut && !at.unread) {
+        nowhere += 1;
+        taken.add(hit);
+        continue;
+      }
       if (!cut || (hit.startedTs ?? Number.NEGATIVE_INFINITY) > oldest) {
         unsent += 1;
         if (!at.unread) doubtful.push(`${at.profileId}/${folder}`);
@@ -187,9 +217,9 @@ export function joined(
       add({ ...hit, domain: at.domain }, hit.startedTs);
       taken.add(hit);
     }
-    const inIndex = index.inDrive.get(at.profileId) ?? found;
+    const inIndex = index.inDrive.get(at.profileId) ?? found + nowhere;
     // The index lists a page: it may hold more of the drive than was compared here.
-    total += Math.max(at.total + unsent, inIndex) - inIndex;
+    total += Math.max(at.total + unsent, inIndex - nowhere) - inIndex;
   }
   for (const hit of index.rows) if (!taken.has(hit)) add(hit, hit.startedTs);
 

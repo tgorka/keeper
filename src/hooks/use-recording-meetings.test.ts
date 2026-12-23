@@ -101,6 +101,20 @@ describe("the meetings of the Recordings view", () => {
     await waitFor(() => expect(result.current.size).toBe(0));
   });
 
+  it("are found by its id where the index has the other folder of a recording from elsewhere", async () => {
+    const id = "outside.omi.one";
+    const beta = drive("beta");
+    beta.recordings[0].sessionId = id;
+    device.recordingsInDrives.mockResolvedValue([drive("alpha"), beta]);
+    const { result } = renderHook(() =>
+      useMeetingsOf([hit(id, "/home/ada/beta/media/recordings/2026/an older copy")]),
+    );
+    await waitFor(() => expect(result.current.get(id)?.title).toBe("Planning"));
+    const { result: elsewhere } = renderHook(() => useMeetingsOf([hit(id, "/home/ada/alpha/x")]));
+    await waitFor(() => expect(readMeetings).toHaveBeenCalledTimes(2));
+    expect(elsewhere.current.size).toBe(0);
+  });
+
   it("asks no calendar where no drive keeps a recording", async () => {
     device.recordingsInDrives.mockResolvedValue([]);
     const { result } = renderHook(() => useMeetingsOf([hit("a", "/tmp/a")]));

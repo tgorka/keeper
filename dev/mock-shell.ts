@@ -98,6 +98,7 @@ import type {
   ChatInlinePreviewVm,
   ChatInlineRowVm,
   ChoiceVm,
+  ConfigLayersVm,
   DefaultAgentVm,
   DeviceNameVm,
   DocumentVm,
@@ -220,10 +221,11 @@ import {
   RIVER_DRIVES,
   riverLeafText,
   shapeRiver,
+  studyRiver,
   TEAM_DOMAIN,
   TOPIC_DRIVES,
-  topicRiver,
 } from "./river-fixture";
+import { inboxCall, shapeInbox } from "./river-inbox-fixture";
 import { growSearch } from "./river-search-fixture";
 import { riverTransport } from "./river-transport";
 import { transcriptionMockHandlers } from "./transcription-fixture";
@@ -1589,7 +1591,6 @@ const ANSWERS: Record<string, unknown> = {
     })),
     notices: [],
   },
-  config_layers: { overrides: [], faults: [], mainFolder: null },
   notes_capture_windows: [],
   // Sessions. Until now this whole feature fell through to `fallback`, which
   // answers `null` for `sessions_detail` and blanks the pane — so the one
@@ -10299,7 +10300,7 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  * `graph.view_node`, `graph.find`, `graph.edit` and the `graph.watch` stream. An edit kept in the
  * queue is accepted 1.5 s later with a watch tick, as the server's answer would land.
  * `?river=drives` holds its three drives, one map of them; `?river=modules` two drives of modules
- * that each name in their own way, with an agenda each (`dev/calendar-fixture.ts`); `?river=topics` two with a topic; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
+ * that each name in their own way, with an agenda each (`dev/calendar-fixture.ts`), `?river=unnumbered` the same without a priority, `?river=inbox` the same with things waiting in their inboxes; `?river=topics` two with topics, one of an older profile with `?profile=2`; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
  * this device does; `?door=web` answers every edit as a proposal (E02-REQ-31).
  *
  * The search bar's `graph.search` answers over it too (`dev/river-search-fixture.ts`):
@@ -10308,6 +10309,8 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  * it answers no search and no query, and with `?stops=neuradrive` every query takes too long there.
  */
 const riverParam = new URLSearchParams(window.location.search).get("river");
+const modulesParam =
+  riverParam === "modules" || riverParam === "unnumbered" || riverParam === "inbox";
 const RIVER_OPERATIONS = [
   "app.domains",
   "graph.river",
@@ -10317,6 +10320,10 @@ const RIVER_OPERATIONS = [
   "graph.cypher",
   "graph.vocabulary",
   "graph.edit",
+  "files.drives",
+  "files.ls",
+  "files.put",
+  "files.move",
 ];
 const searchParam = new URLSearchParams(window.location.search).get("search");
 const lateDrive = new URLSearchParams(window.location.search).get("late");
@@ -10331,6 +10338,14 @@ const riverFake = riverTransport({
       throw { code: "INTERNAL", reason: "graph_failed", message: "graph_failed", retryable: true };
     }
     if (target?.domain === stoppingDrive && run) return stopped(input as Cypher);
+    if (riverParam === "inbox") {
+      const answered = inboxCall(operation, input);
+      if (answered !== undefined) {
+        const changes = ["files.put", "files.move", "graph.edit"].includes(operation);
+        if (changes) setTimeout(() => riverFake.emit(), 0);
+        return answered;
+      }
+    }
     if (lateDrive === null || target?.domain !== lateDrive || performance.now() > LATE_MS) return;
     throw {
       code: "UNAVAILABLE",
@@ -10347,18 +10362,22 @@ const riverFake = riverTransport({
       ? []
       : riverParam === "drives"
         ? [...RIVER_DRIVES]
-        : riverParam === "modules"
+        : modulesParam
           ? [RIVER_DOMAIN, TEAM_DOMAIN]
           : riverParam === "topics"
             ? TOPIC_DRIVES
             : [RIVER_DOMAIN],
 });
-if (riverParam === "modules") {
-  shapeRiver();
+if (riverParam === "inbox") shapeInbox();
+else if (modulesParam) {
+  shapeRiver(riverParam === "modules");
   // What the calendar's fixture says was recorded during its Planning.
-  growRiver.folder("mt-talk", "planning-talk", MODULE_IDS.calls);
-} else if (riverParam === "topics") topicRiver();
-else growSearch();
+  if (riverParam === "modules") growRiver.folder("mt-talk", "planning-talk", MODULE_IDS.calls);
+} else if (riverParam === "topics") {
+  // `?profile=2` has the second drive at an older profile, which has no topics.
+  const beta = new URLSearchParams(window.location.search).get("profile");
+  studyRiver(beta === null ? {} : { beta: Number(beta) });
+} else growSearch();
 function riverCall(operation: string, input: unknown): Promise<unknown> {
   if (operation === "link.resolve") {
     // `link.resolve` stands in for the Rust grammar here: the TypeScript twin of it, plus the
@@ -10966,9 +10985,9 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // --- Recordings browser -----------------------------------------------------
   //
   // Two sessions: one already transcribed (Show transcript), one with media and
-  // no transcript yet (Transcribe, whose job the transcription mock drives).
-  // Both are in a plain folder: a search in one drive finds neither, but the talk of the drives
-  // shaped by modules, which is of a meeting.
+  // no transcript yet (Transcribe, whose job the transcription mock drives); and
+  // two another program made. All are in a plain folder: a search in one drive finds none, but the
+  // talk of the drives shaped by modules, which is of a meeting.
   search_recordings: (payload) => {
     const profileId =
       (payload.filter as { profileId?: string | null } | undefined)?.profileId ?? null;
@@ -11008,6 +11027,27 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
         transcript: null,
         transcribable: true,
       },
+      // Made by another program: one whose audio is here, and one whose is on the server.
+      ...[true, false].map((here) => {
+        const source = here ? "omi" : "omi-cloud";
+        const folder = `2026/2026-09-23 1403 ${source}`;
+        return {
+          sessionId: `outside.${source}.one`,
+          relativePath: folder,
+          absolutePath: `/Users/alice/Movies/keeper/${folder}`,
+          title: here ? null : "Harbor walk",
+          startedTs: 1_790_164_987_480,
+          endedTs: 1_790_167_315_120,
+          durationMs: 2_327_640,
+          totalBytes: here ? 37_000_000 : 0,
+          durability: "pushed",
+          tags: [],
+          playablePath: here ? `/Users/alice/Movies/keeper/${folder}/audio.mp3` : null,
+          transcript: null,
+          transcribable: false,
+          outside: { source, device: "Omi", timeUncertain: !here, revision: 1, here },
+        };
+      }),
     ].filter((row) => !removedRecordings.has(row.sessionId));
     return { rows, total: rows.length } satisfies RecordingSearchVm;
   },
@@ -11042,6 +11082,25 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // `?failure=recordingRead` refuses the read (the controls say it in place of
   // the fields), `?failure=recordingWrite` refuses every write (the control that
   // reverted says why) — R410.
+  //
+  // `?layers=file` has a settings file decide the size of a part (graph-modules E03 S4).
+  config_layers: (): ConfigLayersVm => ({
+    overrides:
+      new URLSearchParams(window.location.search).get("layers") === "file"
+        ? [
+            {
+              key: "recording.segment_mb",
+              tier: "userGlobal",
+              path: "/Users/ada/.keeper/keeper.toml",
+              folder: null,
+              source: "your settings file, for every machine and folder",
+            },
+          ]
+        : [],
+    faults: [],
+    mainFolder: null,
+    summary: "",
+  }),
   recording_settings_get: () => {
     if (failureParam.includes("recordingRead")) {
       throw {

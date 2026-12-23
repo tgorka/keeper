@@ -298,6 +298,106 @@ describe("where its files are (E03-REQ-09)", () => {
   });
 });
 
+describe("a recording another program made (graph-modules E13 S1)", () => {
+  const outside = {
+    source: "omi",
+    device: "Omi",
+    timeUncertain: false,
+    revision: 1,
+    here: false,
+  };
+  const ID = "outside.omi.one";
+  const made = (name: string, parts: Partial<DriveRecordingVm> = {}) =>
+    row(name, {
+      title: null,
+      recordedAt: "2026-12-21T09:05:00.000+02:00",
+      sessionId: ID,
+      durationMs: 1_200_000,
+      outside,
+      ...parts,
+    });
+
+  it("stands at the moment its document says, whatever zone that was in (E13-REQ-02)", async () => {
+    drives = [
+      drive("alpha", [
+        made("2024-01-01 0000 omi"),
+        row("2026-12-20 0905 not-fetched", { title: "2026-12-20 0905 omi", recordedAt: null }),
+      ]),
+    ];
+    const { saved, doubtful } = await both();
+    const { rows } = saved;
+    expect(rows[0]).toMatchObject({
+      title: null,
+      startedTs: Date.UTC(2026, 11, 21, 7, 5),
+      durationMs: 1_200_000,
+      elsewhere: true,
+      outside,
+    });
+    // Before its document is here its folder's name is a name, and no time.
+    expect(rows[1]).toMatchObject({ title: "2026-12-20 0905 omi", startedTs: null });
+    // The index can list what a document says before the sound is here, and knows nothing of the other.
+    expect(doubtful).toEqual([`files-alpha/${KEPT}/2026/2024-01-01 0000 omi`]);
+  });
+
+  it("is one row where each side took another of its two folders (INV-2)", async () => {
+    index = [hit("alpha", "2026-12-21 0905 omi", { sessionId: ID, outside })];
+    drives = [drive("alpha", [made("2026-12-21 0905 omi (2)")])];
+    const { saved, doubtful } = await both();
+    expect(saved.rows.map(({ sessionId }) => sessionId)).toEqual([ID]);
+    expect(saved.total).toBe(1);
+    // Or the folder has another name now, and what the index would play is gone: it reads it again.
+    expect(doubtful).toEqual([`files-alpha/${KEPT}/2026/2026-12-21 0905 omi (2)`]);
+  });
+
+  it("plays what the index has in its own folder, though the other's audio is not here", async () => {
+    const own = { ...outside, here: true };
+    index = [hit("alpha", "2026-12-21 0905 omi", { sessionId: ID, outside: own })];
+    drives = [drive("alpha", [made("2026-12-21 0905 omi (2)")])];
+    expect((await read()).rows).toMatchObject([{ elsewhere: false }]);
+  });
+
+  it("has the index read again once the audio it did not find has come", async () => {
+    const name = "2026-12-21 0905 omi";
+    index = [hit("alpha", name, { sessionId: ID, playablePath: null, outside })];
+    drives = [drive("alpha", [made(name)])];
+    expect((await both()).doubtful).toEqual([]);
+    drives = [drive("alpha", [made(name, { here: true })])];
+    expect((await both()).doubtful).toEqual([`files-alpha/${KEPT}/2026/${name} came`]);
+  });
+
+  it("is none where the drive has no audio for its document (E13-REQ-03)", async () => {
+    const name = "2026-12-21 0905 omi";
+    index = [hit("alpha", name, { sessionId: ID, playablePath: null, outside })];
+    drives = [drive("alpha", [])];
+    expect(await read()).toMatchObject({ rows: [], total: 0 });
+    // What could not be read whole says nothing of what is missing.
+    drives = [drive("alpha", [], { unread: true })];
+    expect(await read()).toMatchObject({ rows: [{ sessionId: ID }], total: 1 });
+  });
+
+  it("is a row of each drive that holds it, and no two rows share an id (INV-1)", async () => {
+    const name = "2026-12-21 0905 omi";
+    index = [hit("alpha", name, { sessionId: ID, outside })];
+    drives = ["alpha", "beta"].map((domain) => drive(domain, [made(name)]));
+    const { rows, total } = await read();
+    expect(rows.map(({ domain }) => domain).sort()).toEqual(["alpha", "beta"]);
+    expect(new Set(rows.map(({ sessionId }) => sessionId)).size).toBe(2);
+    expect(total).toBe(2);
+  });
+
+  it("has the index read a folder again whose document is of another revision", async () => {
+    const name = "2026-12-21 0905 omi";
+    index = [hit("alpha", name, { sessionId: ID, outside: { ...outside, here: true } })];
+    drives = [drive("alpha", [made(name, { here: true })])];
+    expect((await both()).doubtful).toEqual([]);
+    const second = { ...outside, revision: 2 };
+    drives = [drive("alpha", [made(name, { here: true, outside: second })])];
+    const { saved, doubtful } = await both();
+    expect(doubtful).toEqual([`files-alpha/${KEPT}/2026/${name}@2`]);
+    expect(saved.rows).toHaveLength(1);
+  });
+});
+
 describe("a drive that cannot be read (E03-REQ-10)", () => {
   it("is named, and the others are listed", async () => {
     index = [hit("beta", "2026-12-19 0905")];
@@ -400,6 +500,22 @@ describe("the meeting a recording is of (E10-REQ-14, E10-REQ-15)", () => {
     const [waits] = await under(of({ meeting: { ...planning, waiting: true } }));
     expect(waits.detail).toBe(`Its meeting by time, waiting to sync, ${WHEN}`);
     expect(waits.acts?.[0].off).toMatch(/not on the server yet/);
+  });
+
+  it("stands under a recording from elsewhere whose other folder the index took", async () => {
+    const outside = {
+      source: "omi",
+      device: "Omi",
+      timeUncertain: false,
+      revision: 1,
+      here: true,
+    };
+    const sessionId = "outside.omi.talk";
+    const counts = row(TALK, { sessionId, outside: { ...outside, revision: 2, here: false } });
+    drives = [drive("beta", [counts])];
+    index = [hit("beta", "2026-12-23 1001 omi", { sessionId, outside })];
+    const { rows } = withMeetings(await read(), new Map([[`beta/${of().entry}`, of()]]), go());
+    expect(rows.map(({ under }) => under?.map(({ title }) => title))).toEqual([["Planning"]]);
   });
 
   it("leads to the node of an event the calendar has no more", async () => {

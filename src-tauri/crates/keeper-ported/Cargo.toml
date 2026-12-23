@@ -13,6 +13,8 @@ workspace = true
 # AD-396: no keeper dependency, no network, no async runtime, no tauri.
 # `bun run check:ported-pure` asserts it over `cargo tree`.
 [dependencies]
+# `okf::facts` compares the times of RFC 3339; already in the lock.
+chrono = { workspace = true }
 # `bmad::render` hashes a generation's identity and writes its manifest as
 # BMAD's renderer does; both already in the workspace's lock.
 serde_json = { workspace = true }

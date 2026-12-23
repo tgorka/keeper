@@ -23,7 +23,7 @@ use crate::queue::{Binding, GraphQueue, Intent, Resolution, State};
 use crate::ui::{
     collections, entry_answer, intent_sentence, keep, neighbourhood, node_answer,
     plan as plan_over, queue_file, suggest, waiting, Graph, Overlay, Planned, Remembered,
-    ACCOUNT_CHANGED, BESIDE, MAX_CONNECTIONS, REFUSED_DEVICE, SENDING,
+    ACCOUNT_CHANGED, BESIDE, MAX_CONNECTIONS, REFUSED_DEVICE, SENDING, TAKEN_BACK,
 };
 
 /// `edit` planned where the manifest says every entry is a file.
@@ -518,6 +518,60 @@ async fn an_offline_second_edit_joins_the_waiting_one_on_the_accepted_revision()
         .properties
         .iter()
         .any(|p| p.key == "ex:status" && p.pending.as_deref() == Some("setting")));
+}
+
+/// A node made offline and archived before it was sent was never made: both are
+/// gone from the queue, with every connection made to it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_node_archived_before_it_was_sent_was_never_made() {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let d = dispatcher(dir.path(), &replica);
+    let graph = Graph::new(replica.as_ref(), DB);
+    let waits = || {
+        let intents = queue(dir.path()).intents().expect("intents");
+        Overlay::new(&graph, intents, &BTreeMap::new())
+    };
+    let make = GraphEditVm::Connect {
+        node_id: id(4),
+        relation: "contains".to_owned(),
+        outgoing: true,
+        target: GraphTargetVm::New {
+            title: "New".to_owned(),
+            node_kind: "Collection".to_owned(),
+        },
+    };
+    let mut mint = minter();
+    let made = plan(&graph, &Overlay::empty(), &make, &mut mint).expect("planned");
+    assert!(kept(&made, LinkState::Offline, &d).await.kept);
+    let gone = GraphEditVm::ArchiveNode {
+        node_id: made.created_node.clone().expect("a node"),
+    };
+    let back = plan(&graph, &waits(), &gone, &mut mint).expect("planned");
+    assert!(back.takes_back);
+    let answer = kept(&back, LinkState::Offline, &d).await;
+    assert_eq!(
+        (answer.kept, answer.request_id, answer.sentence.as_str()),
+        (true, None, TAKEN_BACK)
+    );
+    assert!(open_entries(dir.path()).is_empty());
+
+    // A connection made to it meanwhile goes with it.
+    let made = plan(&graph, &Overlay::empty(), &make, &mut mint).expect("planned");
+    assert!(kept(&made, LinkState::Offline, &d).await.kept);
+    let node = made.created_node.clone().expect("a node");
+    let linked = GraphEditVm::Connect {
+        node_id: id(2),
+        relation: "ex:about".to_owned(),
+        outgoing: true,
+        target: GraphTargetVm::Existing { id: node.clone() },
+    };
+    let linked = plan(&graph, &waits(), &linked, &mut mint).expect("joins");
+    assert!(kept(&linked, LinkState::Offline, &d).await.kept);
+    let gone = GraphEditVm::ArchiveNode { node_id: node };
+    let back = plan(&graph, &waits(), &gone, &mut mint).expect("planned");
+    assert!(back.takes_back, "{:?}", back.change.ops());
 }
 
 /// A in flight: B of the same node is refused with Rust's sentence and

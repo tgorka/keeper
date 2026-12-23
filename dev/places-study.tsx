@@ -6,7 +6,8 @@
  *
  * `stone=companion` is the companion's own feed over `companion-fixture.ts`; `companion` names its
  * state (`on`, `down`, `readers`…) and `shelf` its shelf. `stone=people` is the People place over
- * `messenger/people-place.ts`.
+ * `messenger/people-place.ts`. `stone=inbox` is the inbox over the two drives of
+ * `river-inbox-fixture.ts`; `away` names one that is not reached.
  */
 import "@/index.css";
 import "@/components/graph-journey/river.css";
@@ -22,12 +23,17 @@ import { type Flag, PinButton, PlaceFlags } from "@/components/graph-journey/pla
 import { PlaceBank, PlaceStone } from "@/components/graph-journey/places/place-stone";
 import { placesLayout } from "@/components/graph-journey/places/slots";
 import { VisitControls } from "@/components/graph-journey/places/visit-controls";
+import type { CoreClient } from "@/lib/core";
+import { readInbox, workOn } from "@/lib/drive-inbox";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { Shelf } from "@/lib/ipc/gen/Shelf";
 import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
 import { companionVm } from "@/lib/places/companion";
+import { type InboxRead, inboxVm } from "@/lib/places/inbox";
 import { companionFake } from "./companion-fixture";
 import { usePeoplePlace } from "./messenger/people-place";
+import { RIVER_DOMAIN, TEAM_DOMAIN } from "./river-fixture";
+import { inboxAnswer, shapeInbox } from "./river-inbox-fixture";
 import { placesFixture } from "./river-places-fixture";
 
 const params = new URLSearchParams(window.location.search);
@@ -92,14 +98,44 @@ function useCompanionPlace() {
   });
 }
 
+const drives = {
+  call: async (operation: string, input: unknown) => inboxAnswer(operation, input),
+} as unknown as CoreClient;
+shapeInbox();
+
+/** The inbox as its feed makes it, over the two drives of the fixture. */
+function useInboxPlace() {
+  const [read, setRead] = useState<InboxRead[] | null>(null);
+  const [asked, setAsked] = useState(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `asked` is the ask to read again.
+  useEffect(() => {
+    const at = [
+      { ...RIVER_DOMAIN, node: "m-inbox" },
+      { ...TEAM_DOMAIN, node: "mt-inbox" },
+    ];
+    const one = async (drive: (typeof at)[number]): Promise<InboxRead> => {
+      if (params.get("away") === drive.domain) return { at: drive, held: null, failed: true };
+      return { at: drive, held: await readInbox(drives, drive, drive.node), failed: false };
+    };
+    void Promise.all(at.map(one)).then(setRead);
+  }, [asked]);
+  if (read === null) return null;
+  return inboxVm(read, async (inbox, item) => {
+    const said = await workOn(drives, inbox, item);
+    setAsked((n) => n + 1);
+    return said;
+  });
+}
+
 function Study() {
   const own = useCompanionPlace();
+  const inbox = useInboxPlace();
   const people = usePeoplePlace();
   const [recordings, messages, ...others] = placesFixture();
   const places = [
     recordings,
     messages,
-    ...[own, people].filter((place) => place !== null),
+    ...[own, people, inbox].filter((place) => place !== null),
     ...others,
   ];
   const shown = places.find((place) => place.id === stoneId);

@@ -1,7 +1,9 @@
 //! An OKF drive's own rules, as the drive's `.okf/bin/` tools apply them
 //! (AD-396, AD-403): its YAML, its `config.yaml`, which paths a bundle holds
 //! and which it excludes, a document's title and description, the listings
-//! `okf index` writes, and where a link points.
+//! `okf index` writes, and where a link points. And what a page says of
+//! itself by OKF 0.3, or by the version before it that its drive declares
+//! ([`facts`], [`Doc::read_in`]).
 //!
 //! Written from the drive's `OKF-0.2-digest.md` and its config's comments;
 //! the drive's scripts carry no licence, so none of their code was read.
@@ -10,14 +12,16 @@
 
 pub mod config;
 pub mod doc;
+pub mod facts;
 pub mod index;
 pub mod links;
 pub mod matcher;
 pub mod yaml;
 
-pub use config::{load_config, Bundle, Config, ConfigError, Listed};
+pub use config::{declared_version, load_config, Bundle, Config, ConfigError, Listed};
 pub use doc::Doc;
-pub use links::{resolve, Link};
+pub use facts::Facts;
+pub use links::{resolve, Lead, Link};
 pub use matcher::{bundle_for, is_excluded};
 
 #[cfg(test)]

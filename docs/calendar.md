@@ -106,6 +106,13 @@ Looking writes nothing: an event that is only looked at is no node of the graph.
   made is read from the document in its folder, which is brought here for that when only the server has it. keeper asks as it
   opens and every five minutes, whatever is on screen: showing a recording, an event or the map ties nothing. Until it was
   asked, the event a recording fits is offered. So it is where the server does not let this person change the graph.
+- **A recording another program made** ([recording.md](recording.md)) is tied by the time its own `recording.json` says,
+  whatever its folder is called. A time its source does not vouch for (`time_quality` `uncertain`, or a word keeper does not
+  know) ties nothing by itself: the event offers the recording as *time uncertain*, for a person to say. When the source
+  corrects the time, the rule is asked once more.
+- **Two folders that hold one recording are one here too.** The one that counts in the list of recordings is tied. When that
+  is another one later, a tie by time goes over to it; what a person tied, or anybody took away, of the one holds for the
+  other.
 - **What was tied by time says so**, with *Not this meeting*. That is one change of the graph, which archives the relation:
   the event then offers the recording again, and no device ties the two by time any more, whatever it has forgotten. The
   same holds for a tie a person made and took away.

@@ -38,17 +38,25 @@ export function meetingsOf(
   profiles: readonly RecordingProfileVm[],
 ): ReadonlyMap<string, RecordingMeeting> {
   const byPath = new Map<string, RecordingOf>();
+  /** By a drive's root: of two folders with one recording from elsewhere the index may have the other. */
+  const byId = new Map<string, Map<string, RecordingOf>>();
   for (const at of drives) {
     const root = rootOf(at, profiles);
     if (root === null) continue;
-    for (const { folder, folderId } of at.recordings) {
+    const ids = new Map<string, RecordingOf>();
+    byId.set(`${spelled(root)}/`, ids);
+    for (const { folder, folderId, sessionId } of at.recordings) {
       const of = found.find((one) => one.at.domain === at.domain && one.entry === folderId);
-      if (of !== undefined) byPath.set(spelled(`${root}/${folder}`), of);
+      if (of === undefined) continue;
+      byPath.set(spelled(`${root}/${folder}`), of);
+      if (sessionId !== undefined) ids.set(sessionId, of);
     }
   }
   const out = new Map<string, RecordingMeeting>();
   for (const { sessionId, absolutePath } of hits) {
-    const of = byPath.get(spelled(absolutePath));
+    const path = spelled(absolutePath);
+    const inDrive = [...byId].find(([root]) => path.startsWith(root))?.[1];
+    const of = byPath.get(path) ?? inDrive?.get(sessionId);
     const node = of?.meeting?.node;
     if (of?.meeting == null || node == null) continue;
     const link = nodeLink(of.at.domain, node);

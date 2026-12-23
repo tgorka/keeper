@@ -35,6 +35,8 @@ const LISTED: usize = 50;
 /// A recording that says it is longer was written down wrong: it is of no meeting, and
 /// the agendas of all the months it names are not read.
 const LONGEST: TimeDelta = TimeDelta::days(2);
+/// Said beside a time that whoever wrote it down does not vouch for.
+const UNCERTAIN: &str = "time uncertain";
 /// What a recording nobody gave a title is called.
 const UNTITLED: &str = "Recording";
 /// Said of an event the drive's agendas do not have on that day.
@@ -133,8 +135,13 @@ pub struct Recording {
     pub entry: String,
     pub folder: String,
     pub title: String,
+    /// The folders that hold the same recording and do not count, as its other
+    /// revisions: what was said of them was said of it.
+    pub same: Vec<String>,
     /// When it was made; `None` while that is not known, or it is not finished.
     pub span: Option<Span>,
+    /// Whoever wrote that down does not vouch for it: a person may say what it is of.
+    pub uncertain: bool,
     /// The rule has decided for it on this device.
     pub decided: bool,
 }
@@ -353,8 +360,7 @@ fn offers<Z: TimeZone>(
         })
         .collect();
     near.sort_by_key(|(_, span)| span.from_ms);
-    let entries: Vec<String> = near.iter().map(|(one, _)| one.entry.clone()).collect();
-    let mut ties = drive.meetings_of(&entries).map_err(not_open)?;
+    let mut ties = ties_by_recording(drive, near.iter().map(|(one, _)| one))?;
     Ok(near
         .into_iter()
         .filter_map(|(recording, of)| {
@@ -366,8 +372,30 @@ fn offers<Z: TimeZone>(
                 taken_away: taken_away(&ties, event),
                 entry: recording.entry,
                 title: titled(&recording.title, UNTITLED),
-                when: clocked(of, zone, false),
+                when: match clocked(of, zone, false) {
+                    when if recording.uncertain => format!("{when}, {UNCERTAIN}"),
+                    when => when,
+                },
             })
+        })
+        .collect())
+}
+
+/// What each of `recordings` is tied to, by its entry: itself, and the folders that hold
+/// the same one.
+fn ties_by_recording<'a>(
+    drive: &dyn Drive,
+    recordings: impl IntoIterator<Item = &'a Recording>,
+) -> Result<BTreeMap<String, Vec<Tie>>, OpError> {
+    let recordings: Vec<&Recording> = recordings.into_iter().collect();
+    let folders = |one: &'a Recording| std::iter::once(&one.entry).chain(&one.same).cloned();
+    let entries: Vec<String> = recordings.iter().flat_map(|one| folders(one)).collect();
+    let mut ties = drive.meetings_of(&entries).map_err(not_open)?;
+    Ok(recordings
+        .into_iter()
+        .map(|one| {
+            let of = folders(one).filter_map(|entry| ties.remove(&entry));
+            (one.entry.clone(), of.flatten().collect())
         })
         .collect())
 }
@@ -387,8 +415,7 @@ impl Listed {
         zone: &Z,
         wanted: impl Fn(&Recording, Span, &[Tie]) -> bool,
     ) -> Result<Self, OpError> {
-        let entries: Vec<String> = recordings.iter().map(|one| one.entry.clone()).collect();
-        let ties = drive.meetings_of(&entries).map_err(not_open)?;
+        let ties = ties_by_recording(drive, &recordings)?;
         let day = |ms| DateTime::from_timestamp_millis(ms).map(|at| moment::day_of(at, zone));
         let mut months = BTreeSet::new();
         for recording in &recordings {
@@ -443,11 +470,19 @@ pub fn tie_by_time<Z: TimeZone>(
     zone: &Z,
     now: DateTime<Utc>,
 ) -> Result<CalendarByTimeVm, OpError> {
+    // The rule's own tie of a folder that counts no more is no answer: it goes to the one
+    // that does.
+    let outdated = |recording: &Recording, tie: &Tie| {
+        tie.by_time && tie.active && tie.entry.as_ref() != Some(&recording.entry)
+    };
     // A tie of the rule that was taken away stays so on every device.
-    let answered = |ties: &[Tie]| is_tied(ties) || ties.iter().any(|tie| tie.by_time);
+    let answered = |recording: &Recording, ties: &[Tie]| {
+        ties.iter()
+            .any(|tie| (tie.active || tie.by_time) && !outdated(recording, tie))
+    };
     let recordings = drive.recordings(true).map_err(not_open)?;
     let listed = Listed::of(drive, recordings, zone, |recording, _, ties| {
-        !recording.decided && !answered(ties)
+        !recording.decided && !answered(recording, ties)
     })?;
     let events = meetings_in(&listed.agendas);
     let spans: Vec<Span> = events.iter().map(|meeting| meeting.span).collect();
@@ -462,9 +497,14 @@ pub fn tie_by_time<Z: TimeZone>(
         let ties = listed.ties(recording);
         // Its meeting may come with the calendar's next reading.
         let late = !events.is_empty() && !within(now, span, WAITS);
-        let concluded = answered(ties)
+        let concluded = answered(recording, ties)
             || match fit(span, &spans) {
                 Fit::Nothing => whole && late,
+                // A time nobody vouches for ties nothing by itself.
+                _ if recording.uncertain => {
+                    said.left += 1;
+                    whole
+                }
                 Fit::Parts(_) => {
                     said.left += 1;
                     whole && late
@@ -486,6 +526,9 @@ pub fn tie_by_time<Z: TimeZone>(
                     {
                         Some(Made::Tied(_)) => {
                             said.tied += 1;
+                            for tie in ties.iter().filter(|tie| outdated(recording, tie)) {
+                                hand.untie(&tie.edge);
+                            }
                             true
                         }
                         Some(Made::Later(_)) => {

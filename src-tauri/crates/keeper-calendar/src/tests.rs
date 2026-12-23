@@ -151,6 +151,7 @@ pub(crate) fn document(calendar: &str, month: &str, events: &[Value]) -> String 
     json!({
         "schema": "keeper.agenda.v1",
         "calendar": {
+            // design-allow color: a calendar service's own colour, in invented data.
             "id": calendar, "title": "Work", "color": "#3f51b5",
             "url": "https://calendar.example/"
         },

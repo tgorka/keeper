@@ -219,6 +219,11 @@ pub struct PutInput {
     /// The drive-relative path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Keeper's own editor wrote these bytes at the person's hand, so a note
+    /// keeps the mark that its text is theirs. Keeper's own window alone says
+    /// so: from any other caller it counts as false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub written: bool,
     /// Submit the change as a proposal instead of applying it directly.
     #[serde(default)]
     pub propose: bool,

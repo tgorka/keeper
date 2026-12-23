@@ -17,6 +17,12 @@ use crate::store::Trouble;
 pub const TARGET: usize = 1_200;
 pub const MOST: usize = 4_000;
 
+/// The same for source code, which is found by its words alone and has nothing
+/// to give a model. A drive may have a hundred times as much of it as of notes:
+/// so a common word is in a quarter as many passages, and the index is smaller.
+const TARGET_OF_CODE: usize = 8_000;
+const MOST_OF_CODE: usize = 9_000;
+
 /// The white space that may stand between two blocks of one passage.
 const BLANK: usize = 64;
 
@@ -63,8 +69,14 @@ pub fn pieces(
         return Ok(Vec::new());
     }
     let blocks = blocks(text, kind);
+    let (target, most) = match kind {
+        Kind::Code => (TARGET_OF_CODE, MOST_OF_CODE),
+        _ => (TARGET, MOST),
+    };
     let mut cutter = Cutter {
         text,
+        target,
+        most,
         headings: Vec::new(),
         start: 0,
         held: 0,
@@ -85,6 +97,8 @@ pub fn pieces(
 
 struct Cutter<'a> {
     text: &'a str,
+    target: usize,
+    most: usize,
     /// The headings above, outermost first, with their levels.
     headings: Vec<(usize, String)>,
     /// Where the open passage begins, and its characters so far.
@@ -103,7 +117,7 @@ impl Cutter<'_> {
         let whole = &self.text[block.start..end];
         let held = whole.trim_end();
         let blank = whole.len() - held.len();
-        let most = if self.left == 0 { TARGET } else { BLANK };
+        let most = if self.left == 0 { self.target } else { BLANK };
         self.gather(block, end - blank, blank.min(most));
         if blank > most {
             // A page of nothing parts what is on either side of it.
@@ -117,7 +131,7 @@ impl Cutter<'_> {
         if let Some((level, title)) = block.heading.as_ref().filter(|_| self.left > 0) {
             // Headings with nothing between them stay together, so a passage
             // never holds a title alone.
-            if self.body || self.held + length > TARGET {
+            if self.body || self.held + length > self.target {
                 self.close(block.start);
             }
             self.headings.retain(|(above, _)| above < level);
@@ -125,13 +139,14 @@ impl Cutter<'_> {
             self.held += length;
             return;
         }
-        if self.body && self.held + length > TARGET {
+        if self.body && self.held + length > self.target {
             self.close(block.start);
         }
         let mut from = block.start;
         let mut length = length;
-        while self.held + length > MOST {
-            let cut = cut_at(self.text, from, TARGET.saturating_sub(self.held).max(1));
+        while self.held + length > self.most {
+            let budget = self.target.saturating_sub(self.held).max(1);
+            let cut = cut_at(self.text, from, budget);
             length -= self.text[from..cut].chars().count();
             self.close(cut);
             from = cut;
@@ -345,12 +360,16 @@ pub mod tests {
 
     /// Every word of `text` is in one piece, and none is over the most.
     pub fn whole(text: &str, pieces: &[Piece]) {
+        whole_of(text, pieces, MOST);
+    }
+
+    fn whole_of(text: &str, pieces: &[Piece], most: usize) {
         let mut at = 0;
         for piece in pieces {
             assert!(text[at..piece.start].trim().is_empty(), "{text:.80}");
             let part = &text[piece.start..piece.end];
             assert!(!part.is_empty() && part == part.trim());
-            assert!(part.chars().count() <= MOST, "{}", part.len());
+            assert!(part.chars().count() <= most, "{}", part.len());
             at = piece.end;
         }
         assert!(text[at..].trim().is_empty());
@@ -394,6 +413,21 @@ pub mod tests {
 
         let text = "ł".repeat(10_000);
         whole(&text, &pieces(&text, Kind::Plain));
+    }
+
+    #[test]
+    fn source_code_has_longer_passages_and_no_headings() {
+        let part = "# comment\nfn a() {\n    call(b);\n}\n\n".repeat(900);
+        let cut = pieces(&part, Kind::Code);
+        whole_of(&part, &cut, TARGET_OF_CODE);
+        assert_eq!(cut.len(), part.len() / TARGET_OF_CODE + 1);
+        assert!(cut.iter().all(|p| p.heading.is_empty()));
+        // One with no empty line is cut after a line.
+        let text = "    call(the, same, again);\n".repeat(1_000);
+        let cut = pieces(&text, Kind::Code);
+        whole_of(&text, &cut, MOST_OF_CODE);
+        assert_eq!(cut.len(), text.len() / TARGET_OF_CODE + 1);
+        assert!(cut.iter().all(|p| text[p.start..p.end].ends_with(';')));
     }
 
     #[test]

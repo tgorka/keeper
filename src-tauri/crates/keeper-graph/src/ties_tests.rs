@@ -679,6 +679,33 @@ async fn a_rule_adds_nothing_to_what_a_person_said() {
     }
 }
 
+/// A note that waits with its tie, taken back before it was sent (D-71): nothing is left
+/// to send, the meeting's node neither, which was to be made only for it. One that
+/// something else is tied to is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_meeting_nothing_is_tied_to_any_more_is_not_made() {
+    for tied_twice in [false, true] {
+        let server = Server::new();
+        let laptop = Device::new(&server, "dev1", LinkState::Offline);
+        assert!(laptop.tie(To::Entry(id(TALK)), None).await.kept);
+        let talk = laptop.meetings_of(TALK)[0].node.clone();
+        if tied_twice {
+            assert!(laptop.tie(To::Node(id(PAGE)), None).await.kept);
+        }
+        let asked = Asked::Edit(GraphEditVm::ArchiveNode { node_id: talk });
+        let answer = laptop.facade.decided(&Device::target(), asked).await;
+        assert!(answer.expect("an answer").ok);
+        assert_eq!(
+            titles(&laptop.ties()),
+            if tied_twice { vec!["Minutes"] } else { vec![] }
+        );
+        laptop.sync().await;
+        let rows = server.rows.lock().expect("the rows");
+        assert_eq!(rows.nodes.contains_key(&planning().id), tied_twice);
+        assert!(!rows.refs.contains_key(&id(TALK)));
+    }
+}
+
 /// What the server refuses is told from what this device cannot do now: only the second
 /// is worth asking again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

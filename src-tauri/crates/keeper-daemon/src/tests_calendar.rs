@@ -556,6 +556,7 @@ const WIKI: &str = "01JNDE0000000000000000WXKX";
 const MINUTES: &str = "01JNDE000000000000000MXNTS";
 const TAGGED: &str = "01JNDE00000000000000JRNA1D";
 const TALK: &str = "01JENTRY000000000000000TKK";
+const OLD_TALK: &str = "01JENTRY00000000000000VDTK";
 const THERE: &str = "01JENTRY00000000000THERE00";
 
 fn node(id: &str, kind: &str, title: &str, properties: &Value) -> Value {
@@ -590,16 +591,25 @@ fn manifest() -> String {
 /// The drive with a meeting, a talk recorded during it that only the server has, a page of
 /// the wiki, and the folders of the calendar's, the recordings' and the wiki's modules.
 async fn a_meeting() -> World {
-    let work = agenda("primary", &json!([at_ten("plan")]));
     let talk = manifest();
+    a_meeting_with(
+        &[
+            entry(TALK, "sound", "2026-12-23 1002 harbor-talk", None),
+            entry("talk-manifest", TALK, "manifest.json", Some(&talk)),
+        ],
+        &[&talk],
+    )
+    .await
+}
+
+/// The same with `recorded` for entries below its recordings' folder, whose `texts` the
+/// server has.
+async fn a_meeting_with(recorded: &[Value], texts: &[&str]) -> World {
+    let work = agenda("primary", &json!([at_ten("plan")]));
     let mut there = entry(THERE, "root2", "there.md", Some("elsewhere"));
     there["drive_key"] = json!("tgdrive/papers");
-    let more = [
-        entry("sound", "root1", "recordings", None),
-        entry(TALK, "sound", "2026-12-23 1002 harbor-talk", None),
-        entry("talk-manifest", TALK, "manifest.json", Some(&talk)),
-        there,
-    ];
+    let mut more = vec![entry("sound", "root1", "recordings", None), there];
+    more.extend_from_slice(recorded);
     let w = World::with_rows(&[("work", &work)], &more, |db| {
         pulled(db, &json!({"files_domain": DB}));
         pulled(db, &json!({"files_drive": DRIVE}));
@@ -630,7 +640,9 @@ async fn a_meeting() -> World {
         }
     })
     .await;
-    w.server.seed(talk.as_bytes());
+    for text in texts {
+        w.server.seed(text.as_bytes());
+    }
     w
 }
 
@@ -708,6 +720,107 @@ async fn a_recording_made_during_a_meeting_is_reached_from_it() {
         (&tied["kind"], &tied["by_time"], &tied["edge"]),
         (&json!("recording"), &json!(true), &meeting["edge"])
     );
+}
+
+/// What another program says of the talk (D-66), in a folder that says another time.
+fn heard(changes: &Value) -> String {
+    let mut one = json!({
+        "schema": "keeper.recording.v1", "source": "omi", "source_id": "talk", "revision": 1,
+        "audio": "audio.mp3", "recorded_at": "2026-12-23T09:02:00.480+00:00",
+        "ended_at": "2026-12-23T09:17:00+00:00", "duration_ms": 899_520,
+        "time_quality": "good", "device": {"name": "Omi"}, "overlaps": [],
+    });
+    for (key, value) in changes.as_object().expect("keys") {
+        one[key] = value.clone();
+    }
+    one.to_string()
+}
+
+/// The entries of a folder with `document` and its audio.
+fn heard_in(folder: &str, name: &str, document: &str) -> Vec<Value> {
+    let mut audio = entry(&format!("{folder}-a"), folder, "audio.mp3", Some("sound"));
+    audio["media_type"] = json!("audio/mpeg");
+    let document = entry(
+        &format!("{folder}-d"),
+        folder,
+        "recording.json",
+        Some(document),
+    );
+    vec![entry(folder, "sound", name, None), audio, document]
+}
+
+/// A recording another program made is tied by the time its own document says, whatever
+/// its folder is called. One whose time nobody vouches for is offered with that word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recording_from_elsewhere_is_tied_by_its_documents_time() {
+    for (quality, tied) in [("good", 1_usize), ("corrected", 1), ("uncertain", 0)] {
+        let document = heard(&json!({"time_quality": quality}));
+        let recorded = heard_in(TALK, "2024-01-01 0000 omi", &document);
+        let w = a_meeting_with(&recorded, &[&document]).await;
+        let core = w.core();
+        for tied in [tied, 0] {
+            let ruled = w.ask(&core, "calendar.tie_by_time", json!({})).await;
+            assert_eq!(ruled.expect("the rule")["tied"], json!(tied), "{quality}");
+        }
+        assert_eq!(w.kept(&core).await, tied, "{quality}");
+        let said = w.ask(&core, "calendar.meetings", json!({})).await;
+        let said = said.expect("the meetings")["recordings"][0].clone();
+        assert_eq!(said["entry"], TALK);
+        let of = w
+            .ask(&core, "calendar.event", json!({"event": plan()}))
+            .await;
+        let of = of.expect("the event");
+        if tied == 1 {
+            assert_eq!(said["meeting"]["at"]["id"], "plan");
+            assert_eq!(of["tied"][0]["kind"], "recording");
+            assert_eq!(of["offered"], json!([]));
+        } else {
+            assert_eq!(
+                (&said["meeting"], &said["offered"][0]["title"]),
+                (&Value::Null, &json!("Planning"))
+            );
+            assert_eq!(of["tied"], json!([]));
+            assert_eq!(of["offered"][0]["title"], "Omi");
+            let when = of["offered"][0]["when"].as_str().expect("a time");
+            assert!(when.ends_with(", time uncertain"), "{when}");
+        }
+    }
+}
+
+/// Two folders hold one recording: the one that counts is tied, by its own time, and the
+/// other is nowhere said, whichever of the two is met first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_folders_of_one_recording_from_elsewhere_one_is_tied() {
+    // The first revision had the time wrong: by it the talk is of no meeting.
+    let old =
+        heard(&json!({"recorded_at": "2026-12-23T09:40:00Z", "ended_at": "2026-12-23T11:00:00Z"}));
+    let new = heard(&json!({"revision": 2, "time_quality": "corrected"}));
+    for names in [["a", "b"], ["b", "a"]] {
+        let mut recorded = heard_in(OLD_TALK, names[0], &old);
+        recorded.extend(heard_in(TALK, names[1], &new));
+        let w = a_meeting_with(&recorded, &[&old, &new]).await;
+        let core = w.core();
+        let ruled = w.ask(&core, "calendar.tie_by_time", json!({})).await;
+        assert_eq!(ruled.expect("the rule"), json!({"tied": 1, "left": 0}));
+        let said = w.ask(&core, "calendar.meetings", json!({})).await;
+        let said = said.expect("the meetings");
+        let [one] = &said["recordings"].as_array().expect("recordings")[..] else {
+            panic!("one recording: {said}");
+        };
+        assert_eq!(
+            (&one["entry"], &one["meeting"]["title"]),
+            (&json!(TALK), &json!("Planning"))
+        );
+        let of = w
+            .ask(&core, "calendar.event", json!({"event": plan()}))
+            .await;
+        let of = of.expect("the event");
+        assert_eq!(
+            (of["tied"].as_array().map(Vec::len), &of["offered"]),
+            (Some(1), &json!([]))
+        );
+        assert_eq!(w.kept(&core).await, 1);
+    }
 }
 
 /// Offline, what is tied to one meeting waits as one change: the event has its one node,

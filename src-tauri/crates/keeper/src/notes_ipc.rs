@@ -3163,8 +3163,8 @@ pub async fn notes_widget_move(
         widget::WIDGET_STATUS_KEY,
         FieldValue::Str(status.clone()),
     );
-    notes_vault::write_note(&vault, &moved.path, &order::set_order_in(&updated, placed))
-        .map_err(notes_error)
+    let updated = order::set_order_in(&updated, placed);
+    notes_vault::write_edited(&vault, &moved.path, &source, &updated).map_err(notes_error)
 }
 
 /// Every template in the vault (FR-100).
@@ -3677,6 +3677,7 @@ pub(crate) fn create_note(
         .dest
         .clone()
         .or_else(|| seed.dest.clone())
+        .or_else(|| capture_folder(vault, seed.capture))
         .unwrap_or_default()
         .trim_matches('/')
         .to_owned();
@@ -3779,6 +3780,17 @@ pub(crate) fn create_note(
         title,
     })
 }
+
+/// Where a captured note waits to be filed: `inbox/new` of a drive that has
+/// it (graph-modules E04), when the vault is the whole drive. Nowhere else: a
+/// drive not shaped so keeps the place it had.
+fn capture_folder(vault: &Vault, capture: bool) -> Option<String> {
+    (capture && vault.root == vault.local_path && vault.root.join(CAPTURED).is_dir())
+        .then(|| CAPTURED.to_owned())
+}
+
+/// The folder new things wait in.
+const CAPTURED: &str = "inbox/new";
 
 /// What a create resolved its template to.
 ///
@@ -4038,7 +4050,7 @@ pub async fn notes_set_flag(
     } else {
         Frontmatter::remove_in(&source, key)
     };
-    notes_vault::write_note(&vault, &entry.path, &updated).map_err(notes_error)
+    notes_vault::write_edited(&vault, &entry.path, &source, &updated).map_err(notes_error)
 }
 
 /// Place a note in its list, or return it to the default (Story 44.5, FR-159).
@@ -4064,7 +4076,7 @@ pub async fn notes_set_order(
         Some(order) => keeper_core::notes::order::set_order_in(&source, order),
         None => keeper_core::notes::order::clear_order_in(&source),
     };
-    notes_vault::write_note(&vault, &entry.path, &updated).map_err(notes_error)
+    notes_vault::write_edited(&vault, &entry.path, &source, &updated).map_err(notes_error)
 }
 
 /// What deleting this note would remove, in the words the confirmation shows
@@ -4609,7 +4621,7 @@ fn write_through(
         let state = lock_body(sub);
         save_document(frontmatter.unwrap_or_else(|| state.split().0), text, &disk)
     };
-    notes_vault::write_note(vault, &rel, &stamped).map_err(notes_error)?;
+    notes_vault::write_edited(vault, &rel, &disk, &stamped).map_err(notes_error)?;
     let rev = notes_vault::content_rev(&stamped);
     let block = split_note(&stamped).0.to_owned();
     lock_body(sub).saved(stamped, rev.clone());
@@ -5834,7 +5846,7 @@ pub async fn notes_body_write(
     };
 
     let stamped = save_document(split_note(&disk).0, &text, &disk);
-    notes_vault::write_note(&vault, &rel, &stamped).map_err(notes_error)?;
+    notes_vault::write_edited(&vault, &rel, &disk, &stamped).map_err(notes_error)?;
     Ok(NoteWriteVm {
         rev: notes_vault::content_rev(&stamped),
         path: rel,
@@ -8013,6 +8025,58 @@ mod tests {
             released: Mutex::new(false),
         });
         register(Some(sub), tauri::async_runtime::spawn(async {}))
+    }
+
+    /// graph-modules E04: a captured note waits in `inbox/new` of a drive that
+    /// has it; anywhere else, and any note not captured, stays where it was.
+    #[test]
+    fn a_captured_note_waits_in_the_inbox_of_a_drive_that_has_one() {
+        let vault = test_vault("capture-inbox");
+        let make = |capture: bool, dest: Option<&str>| {
+            let seed = seed::Seed {
+                capture,
+                ..seed::Seed::default()
+            };
+            let req = NoteCreateReq {
+                body: Some("A thought".to_owned()),
+                dest: dest.map(str::to_owned),
+                ..nothing_asked()
+            };
+            let made = create_note(&vault, &req, &seed, None, &mut Vec::new());
+            let path = made.expect("a note").path;
+            path.rsplit_once('/').map(|(folder, _)| folder.to_owned())
+        };
+        assert_eq!(make(true, None), None, "a drive without an inbox");
+        std::fs::create_dir_all(vault.root.join("inbox/new")).expect("an inbox");
+        assert_eq!(make(true, None).as_deref(), Some("inbox/new"));
+        assert_eq!(make(true, Some("kept")).as_deref(), Some("kept"));
+        assert_eq!(make(false, None), None, "not captured");
+    }
+
+    /// D-64: what the person saves in the editor is noted down for the drive,
+    /// save after save; what keeper writes from elsewhere is not.
+    #[test]
+    fn the_editors_saves_are_noted_down_for_the_drive() {
+        let vault = test_vault("editor-noted");
+        let noted = vault.local_path.join(".keeper-sync");
+        std::fs::create_dir(&noted).expect("keeper's own folder");
+        let led = || -> Vec<String> {
+            let files = std::fs::read_dir(noted.join("written"));
+            let mut files = files.into_iter().flatten().flatten();
+            let Some(file) = files.next() else {
+                return Vec::new();
+            };
+            assert!(files.next().is_none(), "one note, one file");
+            serde_json::from_slice(&std::fs::read(file.path()).expect("read")).expect("contents")
+        };
+        let rel = "editor-noted.md";
+        notes_vault::write_note(&vault, rel, "# Idea\n").expect("a note");
+        assert!(led().is_empty(), "not the editor's");
+        let sub = open_on(&vault, "01NOTED", rel);
+        save(&vault, &sub, "# Idea\n\nmore\n", &rev_of(&sub));
+        assert_eq!(led().len(), 2, "what it was, and what it is");
+        save(&vault, &sub, "# Idea\n\nand more\n", &rev_of(&sub));
+        assert_eq!(led().len(), 3);
     }
 
     #[test]

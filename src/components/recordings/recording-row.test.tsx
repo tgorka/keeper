@@ -22,6 +22,7 @@ import {
   RECORDINGS_COPIED_LABEL,
   RECORDINGS_COPY_ID_LABEL,
   RECORDINGS_MEETING_LABEL,
+  RECORDINGS_ON_SERVER_LABEL,
   RECORDINGS_PLAY_LABEL,
   RECORDINGS_REVEAL_LABEL,
   RECORDINGS_ROW_DURABILITY_TESTID,
@@ -58,6 +59,7 @@ function hit(p: Partial<RecordingHitVm> & Pick<RecordingHitVm, "sessionId">): Re
       p.playablePath === undefined ? `${ROOT}/${relativePath}/screen-0001.mp4` : p.playablePath,
     transcript: p.transcript === undefined ? null : p.transcript,
     transcribable: p.transcribable ?? true,
+    outside: p.outside,
   };
 }
 
@@ -157,6 +159,56 @@ describe("RecordingRow", () => {
     expect(screen.getByText("Date unknown · keeper-rec 2026-07-19 14.23.45")).toBeInTheDocument();
     // No duration to print either — the meta line is the size alone.
     expect(screen.getByText("412 MB")).toBeInTheDocument();
+  });
+
+  describe("of a recording another program made (E13-REQ-02, E13-REQ-03)", () => {
+    const outside = {
+      source: "omi-cloud",
+      device: "Omi",
+      timeUncertain: false,
+      revision: 1,
+      here: true,
+    };
+    const moment = new Date(STARTED_TS).toLocaleString();
+
+    it("says what it was heard with and where it comes from, as its document has them", () => {
+      renderRow(hit({ sessionId: "s1", title: "Harbor walk", outside }));
+      expect(
+        screen.getByText(`${moment} · 1:00 · 412 MB · Omi · from omi-cloud`),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Play/ })).toBeInTheDocument();
+    });
+
+    it("marks a time its source does not vouch for", () => {
+      renderRow(
+        hit({
+          sessionId: "s1",
+          title: "Harbor walk",
+          outside: { ...outside, device: null, timeUncertain: true },
+        }),
+      );
+      expect(
+        screen.getByText(`${moment} · time uncertain · 1:00 · 412 MB · from omi-cloud`),
+      ).toBeInTheDocument();
+    });
+
+    it("says that its audio is on the server, and has nothing to play", () => {
+      renderRow(
+        hit({
+          sessionId: "s1",
+          title: "Harbor walk",
+          totalBytes: 0,
+          playablePath: null,
+          outside: { ...outside, here: false },
+        }),
+      );
+      expect(
+        screen.getByText(`${moment} · 1:00 · ${RECORDINGS_ON_SERVER_LABEL} · Omi · from omi-cloud`),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Play/ })).toBeNull();
+      // Nor does it say "on this Mac" of bytes that are not.
+      expect(screen.queryByTestId(RECORDINGS_ROW_DURABILITY_TESTID)).toBeNull();
+    });
   });
 
   it("renders each indexed tag as its own chip, re-shaping nothing", () => {

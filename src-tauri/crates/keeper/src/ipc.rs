@@ -19260,6 +19260,7 @@ mod tests {
             fps: None,
             durability: "local".to_owned(),
             manifest_version: 1,
+            outside_json: None,
         }
     }
 

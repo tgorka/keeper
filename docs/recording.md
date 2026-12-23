@@ -46,11 +46,12 @@ no Recording view and no recording hotkey there.
 
 ## On Linux: audio only
 
-From the river map's **Recordings** place: choose the drive that keeps it (every
-drive whose `recordings` folder can be written now), the microphone when there are
-several, whether the computer's sound is recorded too, a title if you like, then
-*Start*. The session folder is what a Mac writes: same template, same manifest,
-same numbering, so a recording made here opens there.
+From the river map's **Recordings** place: choose the drive that keeps it (those of
+the stone; one that can take none is listed with the reason, and the one recorded
+into last is chosen when it stands there), the microphone when there are several,
+whether the computer's sound is recorded too, a title if you like, then *Start*.
+The session folder is what a Mac writes: same template, same manifest, same
+numbering, so a recording made here opens there.
 
 - **Pause** closes the segment that is being recorded: it is on disk before the
   button answers. **Go on** opens the next one in the same session. A pause has no
@@ -318,8 +319,68 @@ save, not after. Move them yourself first if you want to keep them listed.
 
 The river map's **Recordings** stone lists the recordings of every drive on this device, newest first, also
 those whose files are not here: the drive's rows name them (D-61). One whose sound is not here says *On the
-server* and has nothing to play. A drive that could not be read is named above the list. The Recordings view
-and its search know only what is on this disk:
+server* and has nothing to play. One that another program made and whose `recording.json` is not here either is
+called by its folder's name. A drive that could not be read is named above the list. The Recordings view
+and its search know only what is on this disk (*Every synced folder that holds recordings is indexed*, below).
+
+### A recording made by another program
+
+Any program may put a recording into a drive. It needs no part of keeper, only one folder below the drive's
+recordings folder with an audio file and a `recording.json` (D-66):
+
+```
+<recordings folder>/<yyyy>/<yyyy-mm-dd HHMM> <source>/     with " (2)" and up when the name is taken
+  audio.mp3
+  recording.json      written last
+```
+
+```json
+{
+  "schema": "keeper.recording.v1",
+  "source": "omi",
+  "source_id": "0192f0c4-6b1e-7d2a-9c3b-5e8f1a2b3c4d",
+  "revision": 1,
+  "audio": "audio.mp3",
+  "recorded_at": "2026-10-20T14:03:07.480+02:00",
+  "ended_at": "2026-10-20T14:41:55.120+02:00",
+  "duration_ms": 2327640,
+  "time_quality": "good",
+  "device": { "name": "Omi", "model": "Omi CV 1" },
+  "overlaps": []
+}
+```
+
+| key | meaning |
+|---|---|
+| `schema` | `keeper.recording.v1`; any other value is no recording |
+| `source` | who made it, a word of the program's own, shown as it stands |
+| `source_id` | with `source` the recording's identity; the folder's name is a label and may change |
+| `revision` | a whole number that rises when the source corrects the same recording |
+| `audio` | the name of the file in this folder: one plain name, of a type that keeper's table of media types calls audio |
+| `recorded_at`, `ended_at` | RFC 3339 with an offset: the truth about when it was heard |
+| `duration_ms` | how long the audio is |
+| `time_quality` | `good` or `corrected`; `uncertain`, or any other word, is shown as *time uncertain* |
+| `device` | `name`, else `model`, is shown |
+| `overlaps` | `source_id`s of recordings that hold part of the same minutes; keeper does not use it yet |
+| `title` | keeper's own: what a person called it |
+
+- **A folder without `recording.json` is no recording yet**, so it is written last, and written anew after the audio
+  when a revision changes both. A folder whose name begins with a dot is passed over: build it under such a name and
+  rename it.
+- **Time, length, device and source come from the document alone**, never from the files' dates or the folder's name,
+  and the time is shown in the reader's own zone.
+- **One identity is one recording.** Of two folders with one `source` and `source_id` the higher `revision` counts,
+  and of one revision the document that changed last, on this disk for the index and in the drive for the stone. The
+  log names both. Removing one of the two leaves the other, which is then the one listed.
+- **Until the audio is on this device** the recording says *On the server*, has nothing to play and cannot be removed
+  here, since its audio would stay in the drive. In a plain folder, where there is no server, a document without its
+  audio is no recording.
+- A key keeper does not know is passed over, and kept when keeper writes a title. Every text is cut at 256 bytes, and a
+  document over 1 MiB is none.
+- A folder with a `manifest.json` is keeper's own recording and is never read by this rule. keeper writes no
+  `manifest.json` into another program's folder.
+
+It is listed, searched (by its title, source and device), played and removed as any other recording.
 
 ### Every synced folder that holds recordings is indexed
 
@@ -427,8 +488,9 @@ place it is". keeper deletes; it does not move the folder to a trash.
   under a recordings root keeper follows now. Refused outside one, for a root
   itself, for a stored path with an empty, `.` or `..` component (refused, not
   dropped), when — every symlink resolved on both sides — the folder is not
-  inside its root, and when its `manifest.json` is missing or names another
-  session (a stale row never aims a deletion at whatever now sits at its path).
+  inside its root, and when neither a `manifest.json` nor another program's
+  `recording.json` in it names this session (a stale row never aims a deletion
+  at whatever now sits at its path).
   The index row, its segments and its search entry go too, before the command
   answers, so the Recordings pane's re-read no longer lists it.
 - **The drive.** Before deleting, keeper declares the folder to the sync

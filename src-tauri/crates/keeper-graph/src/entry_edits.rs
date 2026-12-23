@@ -15,6 +15,11 @@
 //!   itself: its node carries `okf:integrity: untrusted` and the name the
 //!   person gave it.
 //!
+//! An item in `inbox` may be tied to the place it is meant for
+//! (`keeper:target`), and a note begun in keeper's own editor gets the mark
+//! `keeper:written`, by the contract's rules and only with the node it is
+//! made with (D-59, D-64: [`marked`]).
+//!
 //! The manifest is read from the same replica (`files_entries`), never from
 //! the caller.
 
@@ -24,13 +29,17 @@ use keeper_files_api::drive_file::{is_untrusted, DEFAULT_UNTRUSTED};
 use serde_json::{json, Map, Value};
 
 use super::{
-    collection_node, connectable, current, editable, quoted, text, update, EdgeRow, Graph, NodeRow,
-    Overlay, CONTAINS, EXTRA,
+    collection_node, connectable, current, editable, quoted, text, update, Current, EdgeRow, Graph,
+    NodeRow, Overlay, CONTAINS, EXTRA, PROFILE_NODES,
 };
 use crate::annotation::resource_node;
 use crate::protocol::change::ChangeOp;
-use crate::protocol::okf::{later_key, title as okf_title, Member};
+use crate::protocol::generated::revision_text;
+use crate::protocol::okf::{
+    admits_mark, later_key, title as okf_title, Member, SUPERSEDED_BY, TARGET, WRITTEN,
+};
 use crate::protocol::{file_ref, is_ulid, locator};
+use crate::queue::Written;
 
 /// What a document says of itself, as the OKF reader finds it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -49,15 +58,31 @@ pub struct DocumentFacts {
 /// One link of a document to a drive-relative path.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DocumentLink {
-    /// `okf:links_to` or `sources`.
+    /// One of [`DOCUMENT_RELATIONS`].
     pub relation: &'static str,
     pub path: String,
+    /// The path tried where `path` names no file: a path field of a drive
+    /// before OKF 0.3 may start at the drive's root.
+    pub from_root: Option<String>,
     /// The edge's own properties (`okf:predicate`, `okf:source_title`, …).
     pub properties: Map<String, Value>,
 }
 
-/// Reads a document: `(drive-relative path, text)`.
-pub type DocumentReader = fn(&str, &str) -> DocumentFacts;
+/// The relations a document's own text gives.
+const DOCUMENT_RELATIONS: [&str; 3] = ["okf:links_to", "sources", SUPERSEDED_BY];
+
+/// What a document is read against.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DocumentRules {
+    /// The OKF version its drive declares, as the drive's collection holds it.
+    pub okf_version: Option<String>,
+    /// The names of the profile applied to the domain. The server refuses a
+    /// change that uses another, so a reader leaves such a key where it was.
+    pub names: BTreeSet<String>,
+}
+
+/// Reads a document: `(drive-relative path, text, what it is read against)`.
+pub type DocumentReader = fn(&str, &str, &DocumentRules) -> DocumentFacts;
 
 /// Said of an edit that would change nothing: the graph is right already.
 pub const UNCHANGED: &str = "The map already says what this file says.";
@@ -75,6 +100,7 @@ const MAX_EDIT: usize = 120;
 const INTEGRITY: &str = "okf:integrity";
 const UNTRUSTED: &str = "untrusted";
 const PROFILE_VERSION: &str = "okf:profile_version";
+const DRIVE_OKF_VERSION: &str = "okf:drive_okf_version";
 const ORDER_KEY: &str = "order_key";
 
 /// One row of the drive's manifest.
@@ -84,6 +110,28 @@ struct Entry {
     name: String,
     dir: bool,
     live: bool,
+    /// What the drive holds of a file: `sha256:<hex>`.
+    content: Option<String>,
+    revision: Option<String>,
+}
+
+/// What a caller asks of [`add`].
+pub(super) struct Adding<'a> {
+    pub entry: &'a str,
+    pub text: Option<&'a str>,
+    /// The collection it is meant for.
+    pub target: Option<&'a str>,
+    /// `text` was begun in keeper's own editor, and is all the file holds.
+    pub written: bool,
+}
+
+/// What [`add`] came to.
+pub(super) struct Added {
+    pub node: Option<String>,
+    pub ops: Vec<ChangeOp>,
+    pub summary: String,
+    /// Set where the node carries the mark.
+    pub written: Option<Written>,
 }
 
 /// An edge a document gave, with its properties.
@@ -93,7 +141,7 @@ impl Graph<'_> {
     fn entry(&self, id: &str) -> Result<Option<Entry>, String> {
         Ok(self
             .query(
-                "SELECT id, parent_id, name, kind, lifecycle FROM files_entries \
+                "SELECT id, parent_id, name, kind, lifecycle, content_id, revision FROM files_entries \
                  WHERE domain = ?1 AND id = ?2",
                 &[json!(self.domain), json!(id)],
             )
@@ -106,6 +154,8 @@ impl Graph<'_> {
                     name: text(row, "name").unwrap_or_default(),
                     dir: text(row, "kind")? == "dir",
                     live: text(row, "lifecycle")? == "live",
+                    content: text(row, "content_id"),
+                    revision: row.get("revision").and_then(revision_text),
                     id,
                 })
             }))
@@ -124,6 +174,47 @@ impl Graph<'_> {
                 .iter()
                 .any(|entry| matches!(self.entry(entry), Ok(Some(entry)) if entry.live))
         })
+    }
+
+    /// Whether this domain's graph declares `name`, as this device holds it: a
+    /// change that uses a name it does not declare is refused whole.
+    pub(crate) fn declares(&self, name: &str) -> bool {
+        self.query(
+            "SELECT 1 AS one FROM kg_nodes WHERE graph = ?1 AND kind = 'Vocabulary' \
+             AND lifecycle = 'active' AND json_valid(properties) \
+             AND json_extract(properties, '$.\"$definition\".defines') = ?2 LIMIT 1",
+            &[json!(self.domain), json!(name)],
+        )
+        .is_ok_and(|rows| !rows.is_empty())
+    }
+
+    /// Whether `node` is held by the collection of the folder its entry lies
+    /// in now, as this device has both.
+    pub(crate) fn is_held_where_it_lies(&self, node: &str) -> bool {
+        let folder = || -> Option<String> {
+            let entries = self.entries_of(node).ok()?;
+            let entry = self.entry(entries.first()?).ok()??;
+            self.node_of_entry(&entry.parent?).ok()?
+        };
+        folder().is_some_and(|folder| self.holders(node).is_ok_and(|held| held.contains(&folder)))
+    }
+
+    /// The active `contains` edges into `node` from the collections of
+    /// folders.
+    fn folder_edges(&self, node: &str) -> Result<Vec<EdgeRow>, String> {
+        Ok(self
+            .query(
+                "SELECT e.id AS id, e.from_id AS from_id, e.to_id AS to_id, e.type AS type, \
+                 e.lifecycle AS lifecycle, e.revision AS revision FROM kg_edges e \
+                 JOIN kg_file_refs r ON r.graph = e.graph AND r.node_id = e.from_id \
+                 WHERE e.graph = ?1 AND e.to_id = ?2 AND e.type = 'contains' \
+                 AND e.lifecycle = 'active' ORDER BY e.id",
+                &[json!(self.domain), json!(node)],
+            )
+            .map_err(|e| e.sentence())?
+            .iter()
+            .filter_map(EdgeRow::of)
+            .collect())
     }
 
     /// `id` and the folders above it, the drive's root last.
@@ -195,15 +286,46 @@ impl Graph<'_> {
             .collect())
     }
 
-    /// `from`'s active `okf:links_to` and `sources` edges, with their
+    /// What the documents of the drive whose top folder is entry `root` are
+    /// read against.
+    fn document_rules(&self, overlay: &Overlay, root: &str) -> Result<DocumentRules, String> {
+        let drive = self.bound(overlay, root)?;
+        let okf_version = drive
+            .as_ref()
+            .and_then(|drive| drive.properties.get(DRIVE_OKF_VERSION)?.as_str())
+            .map(str::to_owned);
+        let names = self
+            .query(
+                "SELECT properties FROM kg_nodes WHERE graph = ?1 AND kind = 'Collection' \
+                 AND lifecycle = 'active' AND json_type(properties, ?2) = 'object' LIMIT 1",
+                &[json!(self.domain), json!(format!("$.\"{PROFILE_NODES}\""))],
+            )
+            .map_err(|e| e.sentence())?
+            .first()
+            .and_then(|row| {
+                let properties = super::object(row.get("properties"));
+                let nodes = properties.get(PROFILE_NODES)?.as_object()?;
+                Some(nodes.keys().cloned().collect())
+            })
+            .unwrap_or_default();
+        Ok(DocumentRules { okf_version, names })
+    }
+
+    /// `from`'s active edges of [`DOCUMENT_RELATIONS`], with their
     /// properties.
     fn document_links(&self, from: &str) -> Result<Vec<LinkEdge>, String> {
         Ok(self
             .query(
                 "SELECT id, from_id, to_id, type, lifecycle, revision, properties FROM kg_edges \
                  WHERE graph = ?1 AND from_id = ?2 AND lifecycle = 'active' \
-                 AND type IN ('okf:links_to', 'sources')",
-                &[json!(self.domain), json!(from)],
+                 AND type IN (?3, ?4, ?5)",
+                &[
+                    json!(self.domain),
+                    json!(from),
+                    json!(DOCUMENT_RELATIONS[0]),
+                    json!(DOCUMENT_RELATIONS[1]),
+                    json!(DOCUMENT_RELATIONS[2]),
+                ],
             )
             .map_err(|e| e.sentence())?
             .iter()
@@ -283,19 +405,196 @@ fn plain_title(name: &str, dir: bool) -> String {
     if title.trim().is_empty() { name } else { title }.to_owned()
 }
 
-/// Place `entry_id` on the map: its node, a collection for each folder above
-/// it that has none, their `contains` edges, and what its text says.
+/// The folders between an entry and the nearest one the map holds, and that
+/// one: an active collection a member may be put in.
+struct Way<'l> {
+    holder: Current,
+    /// From the entry's own folder up.
+    missing: Vec<&'l Entry>,
+}
+
+fn way<'l>(graph: &Graph<'_>, overlay: &Overlay, folders: &'l [Entry]) -> Result<Way<'l>, String> {
+    let mut missing = Vec::new();
+    for folder in folders {
+        // The drive's own collection is its import's to make, never a file's.
+        match graph.bound(overlay, &folder.id)?.filter(NodeRow::active) {
+            Some(node) => {
+                let holder = current(graph, overlay, &node.id)?;
+                editable(&holder)?;
+                connectable(overlay, &holder)?;
+                return Ok(Way { holder, missing });
+            }
+            None => missing.push(folder),
+        }
+    }
+    Err("The drive's import has not placed it on the map yet.".to_owned())
+}
+
+/// The collection a member is put in: its id, and its lifecycle revision
+/// unless this change makes it.
+type Holder = (String, Option<String>);
+
+/// The `contains` edge that puts `item`, whose node is `member`, in `holder`,
+/// in the order its name gives.
+fn holds(
+    graph: &Graph<'_>,
+    holder: Holder,
+    item: &Entry,
+    path: &str,
+    (member, lifecycle): (&str, Option<String>),
+    mint: &mut dyn FnMut() -> String,
+) -> Result<ChangeOp, String> {
+    let siblings = match &holder.1 {
+        Some(_) => graph.order_keys(&holder.0)?,
+        None => Vec::new(),
+    };
+    let siblings: Vec<&str> = siblings.iter().map(String::as_str).collect();
+    let mut properties = Map::new();
+    if !outside(path) {
+        if let Some(key) = later_key(&item.name, &siblings) {
+            properties.insert(ORDER_KEY.to_owned(), json!(key));
+        }
+    }
+    Ok(ChangeOp::CreateEdge {
+        id: mint(),
+        from_id: holder.0,
+        to_id: member.to_owned(),
+        edge_type: CONTAINS.to_owned(),
+        properties,
+        from_lifecycle_revision: holder.1,
+        to_lifecycle_revision: lifecycle,
+    })
+}
+
+/// The path of `item`, one of `lineage`.
+fn path_in(lineage: &[Entry], item: &Entry) -> String {
+    path_of(&lineage[lineage.iter().position(|e| e.id == item.id).unwrap_or(0)..])
+}
+
+/// The collections of the folders `missing`, from the top, each in the one
+/// above it; and the holder the entry itself goes into. A change creates a
+/// node before the edges that name it.
+fn made_folders(
+    graph: &Graph<'_>,
+    lineage: &[Entry],
+    way: &Way<'_>,
+    ops: &mut Vec<ChangeOp>,
+    mint: &mut dyn FnMut() -> String,
+) -> Result<Holder, String> {
+    let held = &way.holder;
+    let mut holder = (held.node.id.clone(), Some(held.lifecycle_revision.clone()));
+    for item in way.missing.iter().rev() {
+        let id = mint();
+        let path = path_in(lineage, item);
+        let mut node = collection_node(&id, graph.domain, &item.id, &plain_title(&item.name, true));
+        distrust(&mut node, &path);
+        ops.push(node);
+        ops.push(holds(graph, holder, item, &path, (&id, None), mint)?);
+        holder = (id, None);
+    }
+    Ok(holder)
+}
+
+/// What a node made for something at `path` says of a zone it lies in.
+fn distrust(node: &mut ChangeOp, path: &str) {
+    if let ChangeOp::CreateNode { properties, .. } = node {
+        if outside(path) {
+            properties.insert(INTEGRITY.to_owned(), json!(UNTRUSTED));
+        }
+    }
+}
+
+/// `sha256:<hex>` of `text`, as the drive names a content.
+pub(crate) fn content_of(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(text.as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("sha256:{hex}")
+}
+
+/// Put the mark `keeper:written` on `node`, just made for file `entry`, where
+/// every rule of D-59 allows it: the person at keeper's own window made it,
+/// in a domain where the mark is theirs to set; the domain declares the name;
+/// the file is a text; and its first and only bytes are the very ones the
+/// editor wrote, so that no undo ever brings others back under the mark.
+/// Whatever is not so, or not known, leaves the mark out.
+fn marked(graph: &Graph<'_>, entry: &Entry, text: &str, node: &mut ChangeOp) -> Option<Written> {
+    let sender = graph.person.as_ref()?;
+    let media = keeper_files_api::names::media_type(&entry.name);
+    let content = content_of(text);
+    let ChangeOp::CreateNode {
+        id,
+        kind,
+        properties,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    if entry.dir
+        || !matches!(media, "text/markdown" | "text/plain")
+        || entry.content.as_deref() != Some(content.as_str())
+        || entry.revision.as_deref() != Some("1")
+        || !graph.declares(WRITTEN)
+    {
+        return None;
+    }
+    let mut with = properties.clone();
+    with.insert(WRITTEN.to_owned(), json!(true));
+    let image = json!({"id": id, "kind": kind, "lifecycle": "active", "properties": with});
+    if !admits_mark(None, image.as_object()?, sender) {
+        return None;
+    }
+    *properties = with;
+    Some(Written {
+        node_id: id.clone(),
+        entry_id: entry.id.clone(),
+        content_id: content,
+    })
+}
+
+/// The `keeper:target` edge from the node `from`, made in this change unless
+/// `lifecycle` names its revision, to the collection `target`.
+fn meant_for(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    (from, lifecycle): (&str, Option<String>),
+    target: &str,
+    mint: &mut dyn FnMut() -> String,
+) -> Result<ChangeOp, String> {
+    if !graph.declares(TARGET) {
+        return Err("This drive does not know yet where an item is meant to go.".to_owned());
+    }
+    let place = current(graph, overlay, target)?;
+    editable(&place)?;
+    connectable(overlay, &place)?;
+    if place.node.kind != "Collection" {
+        return Err("Only a folder or another collection can be an item's place.".to_owned());
+    }
+    Ok(ChangeOp::CreateEdge {
+        id: mint(),
+        from_id: from.to_owned(),
+        to_id: target.to_owned(),
+        edge_type: TARGET.to_owned(),
+        properties: Map::new(),
+        from_lifecycle_revision: lifecycle,
+        to_lifecycle_revision: Some(place.lifecycle_revision),
+    })
+}
+
+/// Place an entry on the map: its node, a collection for each folder above
+/// it that has none, their `contains` edges, what its text says, and where it
+/// is meant to go.
 pub(super) fn add(
     graph: &Graph<'_>,
     overlay: &Overlay,
-    entry_id: &str,
-    document: Option<&str>,
+    asked: &Adding<'_>,
     mint: &mut dyn FnMut() -> String,
-) -> Result<(Option<String>, Vec<ChangeOp>, String), String> {
-    if !is_ulid(entry_id) {
+) -> Result<Added, String> {
+    if !is_ulid(asked.entry) {
         return Err("This item cannot have a node.".to_owned());
     }
-    let lineage = graph.lineage(entry_id)?;
+    let lineage = graph.lineage(asked.entry)?;
     let [entry, folders @ ..] = lineage.as_slice() else {
         return Err(NOT_HERE_YET.to_owned());
     };
@@ -312,108 +611,92 @@ pub(super) fn add(
         return Err("It is on the drive; hidden items are not shown on the map.".to_owned());
     }
     let summary = format!("Add {}", quoted(&entry.name));
-    if let Some(node) = graph.bound(overlay, entry_id)? {
+    if let Some(node) = graph.bound(overlay, asked.entry)? {
         if node.active() {
-            return Err(UNCHANGED.to_owned());
+            // The import was first. Its node stays as it is, unmarked, and is
+            // told where the item is meant to go.
+            let Some(target) = asked.target else {
+                return Err(UNCHANGED.to_owned());
+            };
+            let same = |edge: &EdgeRow| {
+                edge.from == node.id && edge.to == target && edge.relation == TARGET
+            };
+            let held = graph
+                .edge_between(&node.id, target, TARGET)
+                .map_err(|e| e.sentence())?;
+            if held || overlay.created_edges().iter().any(same) {
+                return Err(UNCHANGED.to_owned());
+            }
+            let now = current(graph, overlay, &node.id)?;
+            let from = (node.id.as_str(), Some(now.lifecycle_revision));
+            return Ok(Added {
+                node: None,
+                ops: vec![meant_for(graph, overlay, from, target, mint)?],
+                summary,
+                written: None,
+            });
         }
         // Its file came back: the node, its tags and its edges with it.
         let now = current(graph, overlay, &node.id)?;
-        return Ok((
-            None,
-            vec![ChangeOp::UnarchiveNode {
+        return Ok(Added {
+            node: None,
+            ops: vec![ChangeOp::UnarchiveNode {
                 id: node.id,
                 expected_revision: now.revision,
             }],
             summary,
-        ));
+            written: None,
+        });
     }
 
     // Up to the nearest folder the map already holds.
-    let mut missing = vec![entry];
-    let mut holder = None;
-    for folder in folders {
-        // The drive's own collection is its import's to make, never a file's.
-        match graph.bound(overlay, &folder.id)?.filter(NodeRow::active) {
-            Some(node) => {
-                holder = Some(node.id);
-                break;
-            }
-            None => missing.push(folder),
-        }
-    }
-    let holder =
-        holder.ok_or_else(|| "The drive's import has not placed it on the map yet.".to_owned())?;
-    let held = current(graph, overlay, &holder)?;
-    editable(&held)?;
-    connectable(overlay, &held)?;
-
+    let way = way(graph, overlay, folders)?;
     let path = path_of(&lineage);
     let untrusted = outside(&path);
-    let facts = match (document, graph.documents) {
+    let facts = match (asked.text, graph.documents) {
         (Some(document), Some(read)) if !untrusted && !entry.dir && markdown(&entry.name) => {
-            Some(read(&path, document))
+            let rules = graph.document_rules(overlay, &root.id)?;
+            Some(read(&path, document, &rules))
         }
         _ => None,
     };
 
     let mut ops = Vec::new();
-    let mut parent = (holder, Some(held.lifecycle_revision));
-    let mut node_id = String::new();
-    // The folders first, from the top: a change creates a node before the
-    // edges that name it.
-    for item in missing.iter().rev() {
-        let id = mint();
-        let place = path_of(&lineage[lineage.iter().position(|e| e.id == item.id).unwrap_or(0)..]);
-        let itself = item.id == entry.id;
-        let title = facts
-            .as_ref()
-            .filter(|_| itself)
-            .map(|facts| facts.title.clone())
-            .filter(|title| !title.trim().is_empty())
-            .unwrap_or_else(|| plain_title(&item.name, item.dir));
-        let mut node = if item.dir {
-            collection_node(&id, graph.domain, &item.id, &title)
-        } else {
-            resource_node(&id, graph.domain, &item.id, &title)
-        };
-        let outside = outside(&place);
-        if let ChangeOp::CreateNode {
+    let holder = made_folders(graph, &lineage, &way, &mut ops, mint)?;
+    let node_id = mint();
+    let title = facts
+        .as_ref()
+        .map(|facts| facts.title.clone())
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| plain_title(&entry.name, entry.dir));
+    let mut node = if entry.dir {
+        collection_node(&node_id, graph.domain, &entry.id, &title)
+    } else {
+        resource_node(&node_id, graph.domain, &entry.id, &title)
+    };
+    distrust(&mut node, &path);
+    if let (
+        ChangeOp::CreateNode {
             description,
             properties,
             ..
-        } = &mut node
-        {
-            if outside {
-                properties.insert(INTEGRITY.to_owned(), json!(UNTRUSTED));
-            }
-            if let Some(facts) = facts.as_ref().filter(|_| itself) {
-                description.clone_from(&facts.description);
-                properties.extend(facts.properties.clone());
-            }
-        }
-        ops.push(node);
-        let siblings = match &parent.1 {
-            Some(_) => graph.order_keys(&parent.0)?,
-            None => Vec::new(),
-        };
-        let siblings: Vec<&str> = siblings.iter().map(String::as_str).collect();
-        let mut properties = Map::new();
-        if !outside {
-            if let Some(key) = later_key(&item.name, &siblings) {
-                properties.insert(ORDER_KEY.to_owned(), json!(key));
-            }
-        }
-        ops.push(ChangeOp::CreateEdge {
-            id: mint(),
-            from_id: parent.0,
-            to_id: id.clone(),
-            edge_type: CONTAINS.to_owned(),
-            properties,
-            from_lifecycle_revision: parent.1,
-            to_lifecycle_revision: None,
-        });
-        node_id.clone_from(&id);
-        parent = (id, None);
+        },
+        Some(facts),
+    ) = (&mut node, &facts)
+    {
+        description.clone_from(&facts.description);
+        properties.extend(facts.properties.clone());
+        // What a text says of itself never vouches for it.
+        properties.remove(WRITTEN);
+    }
+    let written = asked
+        .text
+        .filter(|_| asked.written)
+        .and_then(|text| marked(graph, entry, text, &mut node));
+    ops.push(node);
+    ops.push(holds(graph, holder, entry, &path, (&node_id, None), mint)?);
+    if let Some(target) = asked.target {
+        ops.push(meant_for(graph, overlay, (&node_id, None), target, mint)?);
     }
     if let Some(facts) = &facts {
         for tag in &facts.tags {
@@ -431,10 +714,79 @@ pub(super) fn add(
             if ops.len() >= MAX_EDIT {
                 break;
             }
-            ops.extend(link_op(graph, overlay, &root.id, made, link, mint)?);
+            let op = link_op(graph, overlay, &root.id, made, link, mint)?;
+            ops.extend(op.filter(|op| !ops.iter().any(|made| same_edge(made, op))));
         }
     }
-    Ok((Some(node_id), ops, summary))
+    Ok(Added {
+        node: Some(node_id),
+        ops,
+        summary,
+        written,
+    })
+}
+
+/// `node_id` held by the collection of the folder its entry lies in now, and
+/// by no other folder's: what a move on the drive changes of the map.
+pub(super) fn hold(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    node_id: &str,
+    mint: &mut dyn FnMut() -> String,
+) -> Result<(Vec<ChangeOp>, String), String> {
+    let now = current(graph, overlay, node_id)?;
+    editable(&now)?;
+    connectable(overlay, &now)?;
+    if now.node.pending {
+        return Err("This node is not on the server yet: wait for it to sync.".to_owned());
+    }
+    let entries = graph.entries_of(node_id).map_err(|e| e.sentence())?;
+    let [entry] = entries.as_slice() else {
+        return Err("This node stands for no single file or folder.".to_owned());
+    };
+    let lineage = graph.lineage(entry)?;
+    let [item, folders @ ..] = lineage.as_slice() else {
+        return Err(NOT_HERE_YET.to_owned());
+    };
+    if folders.is_empty() || lineage.iter().any(|e| !e.live) {
+        return Err("This item is no longer on the drive.".to_owned());
+    }
+    let way = way(graph, overlay, folders)?;
+    let leaving = overlay.archived_edges();
+    let mut held = false;
+    let mut ops = Vec::new();
+    for edge in graph.folder_edges(node_id)? {
+        if leaving.contains(edge.id.as_str()) {
+            continue;
+        }
+        if way.missing.is_empty() && edge.from == way.holder.node.id && !held {
+            held = true;
+            continue;
+        }
+        let from = current(graph, overlay, &edge.from)?;
+        ops.push(ChangeOp::ArchiveEdge {
+            expected_revision: super::latest(
+                &edge.revision,
+                overlay.accepted(|m| &m.edges, &edge.id),
+            ),
+            id: edge.id,
+            from_lifecycle_revision: from.lifecycle_revision,
+            to_lifecycle_revision: now.lifecycle_revision.clone(),
+        });
+    }
+    let waits = overlay.created_edges().iter().any(|edge| {
+        edge.to == node_id && edge.relation == CONTAINS && edge.from == way.holder.node.id
+    });
+    if !held && !waits {
+        let holder = made_folders(graph, &lineage, &way, &mut ops, mint)?;
+        let path = path_of(&lineage);
+        let member = (node_id, Some(now.lifecycle_revision.clone()));
+        ops.push(holds(graph, holder, item, &path, member, mint)?);
+    }
+    if ops.is_empty() {
+        return Err(UNCHANGED.to_owned());
+    }
+    Ok((ops, format!("Move {}", quoted(&now.node.title))))
 }
 
 /// The edge `link` gives from node `from`, or none where its path names no
@@ -465,19 +817,38 @@ fn link_op(
     }))
 }
 
-/// The active node at `link`'s path.
+/// Whether two operations make one edge twice: two paths of a document may
+/// lead to one file.
+fn same_edge(one: &ChangeOp, other: &ChangeOp) -> bool {
+    let of = |op: &ChangeOp| match op {
+        ChangeOp::CreateEdge {
+            to_id,
+            edge_type,
+            properties,
+            ..
+        } => Some((to_id.clone(), edge_type.clone(), properties.clone())),
+        _ => None,
+    };
+    of(one).is_some_and(|one| Some(one) == of(other))
+}
+
+/// The active node of the file `link` leads to; only a page replaces a page.
 fn target_of(
     graph: &Graph<'_>,
     overlay: &Overlay,
     root: &str,
     link: &DocumentLink,
 ) -> Result<Option<String>, String> {
-    let Some(entry) = graph.entry_at(root, &link.path)? else {
+    let mut entry = graph.entry_at(root, &link.path)?;
+    if let (None, Some(path)) = (&entry, &link.from_root) {
+        entry = graph.entry_at(root, path)?;
+    }
+    let Some(entry) = entry else {
         return Ok(None);
     };
     Ok(graph
         .bound(overlay, &entry)?
-        .filter(NodeRow::active)
+        .filter(|node| node.active() && (link.relation != SUPERSEDED_BY || node.kind == "Resource"))
         .map(|node| node.id))
 }
 
@@ -523,7 +894,8 @@ pub(super) fn sync(
     if !markdown(&file.name) || outside(&path) || held.get(INTEGRITY) == Some(&json!(UNTRUSTED)) {
         return Err(UNCHANGED.to_owned());
     }
-    let (was, is) = (read(&path, before), read(&path, after));
+    let rules = graph.document_rules(overlay, &root.id)?;
+    let (was, is) = (read(&path, before, &rules), read(&path, after, &rules));
 
     let mut op = update(&now);
     let mut changed = false;
@@ -546,7 +918,12 @@ pub(super) fn sync(
             set.description = Some(is.description.clone());
             changed = true;
         }
-        let keys: BTreeSet<&String> = was.properties.keys().chain(is.properties.keys()).collect();
+        let keys: BTreeSet<&String> = was
+            .properties
+            .keys()
+            .chain(is.properties.keys())
+            .filter(|key| *key != WRITTEN)
+            .collect();
         for key in keys {
             let (old, new) = (was.properties.get(key), is.properties.get(key));
             if key == EXTRA {
@@ -621,15 +998,31 @@ pub(super) fn sync(
             continue;
         }
         let from = (node_id, Some(now.lifecycle_revision.as_str()));
-        ops.extend(link_op(graph, overlay, &root.id, from, link, mint)?);
+        let op = link_op(graph, overlay, &root.id, from, link, mint)?;
+        ops.extend(op.filter(|op| !ops.iter().any(|made| same_edge(made, op))));
     }
     for link in was.links.iter().filter(|link| !is.links.contains(link)) {
         let Some(to) = target_of(graph, overlay, &root.id, link)? else {
             continue;
         };
+        // Another path of the file's may still lead there.
+        let mut kept = false;
+        for other in &is.links {
+            kept |= other.relation == link.relation
+                && other.properties == link.properties
+                && target_of(graph, overlay, &root.id, other)?.as_ref() == Some(&to);
+        }
+        if kept {
+            continue;
+        }
         for (edge, _) in edges.iter().filter(|edge| same(edge, &to, link)) {
             if ops.len() >= MAX_EDIT {
                 break;
+            }
+            let gone =
+                |op: &ChangeOp| matches!(op, ChangeOp::ArchiveEdge { id, .. } if *id == edge.id);
+            if ops.iter().any(gone) {
+                continue;
             }
             let end = current(graph, overlay, &to)?;
             ops.push(ChangeOp::ArchiveEdge {
@@ -818,4 +1211,4 @@ fn elsewhere(graph: &Graph<'_>, folder: Option<&str>, node: &str) -> Result<bool
 
 #[cfg(test)]
 #[path = "entry_edits_tests.rs"]
-mod tests;
+pub(crate) mod tests;

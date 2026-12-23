@@ -279,7 +279,7 @@ pub struct EntryLine {
 /// The OKF facts a note read carries alongside its body (FR-391).
 ///
 /// **The one thing keeper can offer here that a generic filesystem tool
-/// cannot.** `keeper_core::notes::okf` already parses OKF v0.2, and its trust
+/// cannot.** `keeper_core::notes::okf` already parses OKF, and its trust
 /// family carries the question a reader actually asks — did a *person* look at
 /// this, or only a model (`notes/okf.rs:22-25`). Handing that to the model
 /// beside the body is provenance separation of exactly the kind the injection
@@ -299,11 +299,13 @@ pub struct OkfFacts {
     pub generated_by: Option<String>,
     /// What kind of actor that was.
     pub generated_actor: Option<ActorKind>,
-    /// The most recent reviewer, where there is one.
+    /// Who reviewed the text as it now is ([`okf::OkfDoc::best_check`]), where
+    /// somebody did: a review of what stood there before counts for nothing.
     pub verified_by: Option<String>,
     /// What kind of actor reviewed it.
     pub verified_actor: Option<ActorKind>,
-    /// Whether any review was by a person. The one bit a reader wants.
+    /// Whether a person reviewed the text as it now is
+    /// ([`okf::OkfDoc::human_reviewed`]). The one bit a reader wants.
     pub human_reviewed: bool,
 }
 
@@ -326,7 +328,7 @@ impl OkfFacts {
         } else if self.verified_actor.is_some() {
             ", checked but not by a person".to_owned()
         } else {
-            ", nobody has reviewed it".to_owned()
+            ", nobody has reviewed it as it now is".to_owned()
         };
         format!("Provenance: {kind}{generated}{reviewed}.")
     }
@@ -363,7 +365,7 @@ pub fn okf_facts(body: &str) -> Option<OkfFacts> {
         return None;
     }
     let doc = okf::read(&frontmatter);
-    let latest = doc.verified.last();
+    let best = doc.best_check();
     Some(OkfFacts {
         doc_type: doc.doc_type.clone(),
         generated_by: doc
@@ -372,12 +374,9 @@ pub fn okf_facts(body: &str) -> Option<OkfFacts> {
             .map(|g| g.by.clone())
             .filter(|by| !by.is_empty()),
         generated_actor: doc.generated.as_ref().map(okf::Generated::actor_kind),
-        verified_by: latest.map(|v| v.by.clone()).filter(|by| !by.is_empty()),
-        verified_actor: latest.map(okf::Verification::actor_kind),
-        human_reviewed: doc
-            .verified
-            .iter()
-            .any(|v| v.actor_kind() == ActorKind::Person),
+        verified_by: best.map(|v| v.by.clone()).filter(|by| !by.is_empty()),
+        verified_actor: best.map(okf::Verification::actor_kind),
+        human_reviewed: doc.human_reviewed(),
     })
 }
 

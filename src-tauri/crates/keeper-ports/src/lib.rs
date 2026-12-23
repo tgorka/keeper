@@ -12,7 +12,8 @@
 //! in it, and [`server`], the agents server's address grammar every
 //! replica path and request reads the same way. And [`companion`], the
 //! port between keeper's companion module and the person's own
-//! coding-agent server (CO/AD-3).
+//! coding-agent server (CO/AD-3). And [`written`], how the files side has the
+//! graph take the mark of a person's own writing off a file (D-59).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -25,6 +26,7 @@ pub mod companion;
 pub mod layout;
 pub mod server;
 pub mod transfer;
+pub mod written;
 
 pub use transfer::{StoreOrigin, StoreSlot};
 

@@ -6,6 +6,8 @@ use keeper_graph_api::GraphSearchMode;
 use keeper_settings_api::search::SearchDoc;
 use rusqlite::params;
 
+mod code;
+
 use super::*;
 use crate::store::{self, Trouble};
 use crate::write;
@@ -326,7 +328,8 @@ fn the_largest_drive_in_numbers() {
             graph: true,
         };
         let none = SearchDoc::default();
-        let (moved, _) = write::pass(drive, &mut db, both, &none, None, &go_on).expect("a pass");
+        let (moved, _) =
+            write::pass(drive, &mut db, both, (&none, true), None, &go_on).expect("a pass");
         assert!(!moved.any);
         let looking = Instant::now();
         write::look(drive, &go_on).expect("a look");
@@ -414,12 +417,13 @@ fn the_largest_drive_in_numbers() {
     // What a revoked file costs: the word index written anew, a step at a
     // time.
     let db = store::open(&world.index_file()).expect("the file");
-    let (began, mut longest, mut begin) = (Instant::now(), Duration::ZERO, true);
+    store::set(&db, "sweep", "1").expect("something went");
+    let mut sweep = write::Sweep::new(&db).expect("a sweep");
+    let (began, mut longest) = (Instant::now(), Duration::ZERO);
     loop {
         let step = Instant::now();
-        let done = write::sweep(&db, begin, false).expect("a sweep");
+        let done = sweep.go_on(&db, false).expect("a sweep");
         longest = longest.max(step.elapsed());
-        begin = false;
         if done {
             break;
         }

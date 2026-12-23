@@ -497,9 +497,16 @@ pub(crate) fn to_fetch(
     else {
         return Ok(None);
     };
-    files_over(server, source, Some(&transfer), &Layout::under(&dir), None)
-        .map(Some)
-        .map_err(said)
+    files_over(
+        server,
+        source,
+        Some(&transfer),
+        &Layout::under(&dir),
+        state,
+        None,
+    )
+    .map(Some)
+    .map_err(said)
 }
 
 /// Delete the SQLite database at `path`, of a domain that was left or a device
@@ -720,16 +727,21 @@ pub(crate) fn transfer_from(
 }
 
 /// The domain's [`Files`] over `source` (`url` trimmed), with a test
-/// build's facts overlay.
+/// build's facts overlay. `graph` is where the domain's graph queue is kept:
+/// a note its person wrote in keeper loses that mark before other bytes go
+/// into it (D-59).
 pub(crate) fn files_over(
     url: &str,
     source: &Source,
     transfer: Option<&Arc<dyn ScopedFileTransfer>>,
     layout: &Layout,
+    graph: &Path,
     cache_bytes: Option<u64>,
 ) -> Result<Files, Value> {
+    let marks = keeper_graph::written::NodeMarks::new(graph.to_path_buf(), url, source.clone());
     let files = Files::new(url, source.clone(), transfer.cloned(), layout)
-        .map_err(|e| files_failure(&e))?;
+        .map_err(|e| files_failure(&e))?
+        .with_marks(Arc::new(marks));
     let files = match cache_bytes {
         Some(bytes) => files.with_cache_ceiling(bytes),
         None => files,
@@ -746,10 +758,12 @@ fn opener(
     source: Source,
     transfer: Option<Arc<dyn ScopedFileTransfer>>,
     layout: Layout,
+    graph: PathBuf,
     cache_bytes: Option<u64>,
 ) -> Opener {
     Arc::new(move || {
-        let files = files_over(&url, &source, transfer.as_ref(), &layout, cache_bytes)
+        let transfer = transfer.as_ref();
+        let files = files_over(&url, &source, transfer, &layout, &graph, cache_bytes)
             .map_err(|answer| answer["error"].as_str().unwrap_or_default().to_owned())?;
         if let Err(error) = files.subscribe_drives() {
             tracing::info!(domain = %source.database, %error, "files: the drives are not subscribed");
@@ -1073,6 +1087,7 @@ fn run(args: &Args, command: &Command) -> Value {
             &source,
             transfer.as_ref(),
             &Layout::under(&args.state),
+            &args.state,
             args.opening.cache_bytes,
         )?;
         settle(&source, &files, args.opening.wait);
@@ -1461,6 +1476,7 @@ async fn dispatch(
             source,
             transfer.as_ref(),
             &layout,
+            &args.state,
             args.opening.cache_bytes,
         )?;
         settle(source, &first, args.opening.wait);
@@ -1482,6 +1498,7 @@ async fn dispatch(
             source.clone(),
             transfer,
             layout,
+            args.state.clone(),
             args.opening.cache_bytes,
         ),
     };
@@ -1558,7 +1575,7 @@ pub(crate) fn bindings_over(
                 std::sync::Mutex::new(None);
             let (url, base) = (url.to_owned(), base.to_owned());
             let (token, source, plans) = (token.map(str::to_owned), source.clone(), dir.join("plans"));
-            let layout = Layout::under(&dir);
+            let (layout, graph) = (Layout::under(&dir), state.to_path_buf());
             let domain = source.database.clone();
             let open: Opener = Arc::new(move || {
                 let held = {
@@ -1575,7 +1592,14 @@ pub(crate) fn bindings_over(
                     }
                     found.clone()
                 };
-                opener(base.clone(), source.clone(), held, layout.clone(), None)()
+                opener(
+                    base.clone(),
+                    source.clone(),
+                    held,
+                    layout.clone(),
+                    graph.clone(),
+                    None,
+                )()
             });
             FilesBinding {
                 server: url,

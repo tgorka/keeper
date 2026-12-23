@@ -72,7 +72,7 @@ pub trait Drive: Send + Sync {
     /// The recordings of this drive, and of no other. With `look` the newest it lists now:
     /// when one that is new to this device was made is read from the document in its
     /// folder, which is brought here when only the server has it. Else those already
-    /// known here.
+    /// known here. Of the folders that hold one recording only the one that counts.
     ///
     /// # Errors
     /// The drive itself cannot be read: one sentence.
