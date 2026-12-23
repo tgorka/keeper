@@ -26,6 +26,11 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   shows the number and sets high, normal or low (20, 50, 80); a stone's Sort says what follows the priority.
 - **One module is one stone.** Folders that say they are the same module (`keeper:module`) stand as one, whatever each
   drive calls them; so do folders of one name. The stone has the first drive's title and the lowest number.
+- **A topic lists what carries its tag.** A folder with `keeper:tag` stands for that tag: beside what it contains, its
+  stone lists every folder and file of its drive tagged so, or with a tag below it, once each. `product` lists what is
+  tagged `product/benchmarks`, never what is tagged `products`, nor the folder the topic lies in. Nothing moves: a page
+  stays in its folder, and its path leads there. The tag has one level or two (`product`, `product/benchmarks`); a
+  folder whose `keeper:tag` is anything else is an ordinary one.
 - **Pin** what stands in the river with the control at its head or `P`, a file from its menu. Five flags fit. A slot keeps
   its place when another empties; right click a flag to move it or take it down.
 - **Back and Forward** are the arrows before the path, `Alt ←` and `Alt →`, `[` and `]`, or the mouse's own buttons. They
