@@ -16,6 +16,7 @@ use std::sync::{
 use std::time::Duration;
 
 const MSG_REFUSE: &str = "this device's wire does not accept changes";
+const MSG_GROUP: &str = "a group's domain is only read through this device's wire, never changed";
 const MSG_NO_FORM: &str = "this change cannot be made as a proposal";
 const MSG_SERVE: &str =
     "keeper-cli serve makes no proposals: they are made where keeper itself listens.";
@@ -456,6 +457,83 @@ async fn app_domains_lists_the_visible_set_only() {
     .await;
     assert_not_found(&nf_after);
     assert_eq!(served.recorder.ran().len(), before + 1);
+}
+
+/// D-52: a listed group's domain is read through every door and changed
+/// through none, whatever the write mode, on every listener; nothing runs and
+/// nothing is proposed. The person's own domain keeps its write mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listed_groups_domain_is_read_and_never_changed() {
+    let group = DomainRef::new(SERVER, UNLISTED);
+    for listener in [Listener::App, Listener::Daemon, Listener::Serve] {
+        for writes in [WriteMode::Refuse, WriteMode::Propose, WriteMode::Apply] {
+            let host = TestHost::new(listener, writes);
+            host.groups.lock().unwrap().insert(group.clone());
+            host.policy.lock().unwrap().group_domains = vec![group.clone()];
+            let served = serve(Arc::clone(&host));
+            let mut raw = served.raw().await;
+
+            let frame = call(&mut raw, "mcp", "app.domains", json!({})).await;
+            assert_eq!(
+                frame["output"]["domains"],
+                json!([{"server": SERVER, "domain": LISTED}, {"server": SERVER, "domain": UNLISTED}])
+            );
+            for door in ["cli", "mcp"] {
+                let input = json!({"target": target(SERVER, UNLISTED)});
+                let read = call(&mut raw, door, "fx.read", input.clone()).await;
+                assert!(read.get("output").is_some(), "{door}: {read}");
+                let ran = served.recorder.ran().len();
+                for op in ["fx.write", "fx.propose", "fx.plain"] {
+                    let frame = call(&mut raw, door, op, input.clone()).await;
+                    let error = &frame["error"];
+                    assert_eq!(
+                        error["code"], "REFUSED",
+                        "{listener:?} {writes:?} {door} {op}"
+                    );
+                    // Read-only is said where a change would else be made.
+                    if writes == WriteMode::Apply && door == "cli" {
+                        assert_eq!(error["message"], MSG_GROUP, "{listener:?} {op}");
+                    }
+                }
+                assert_eq!(served.recorder.ran().len(), ran, "nothing ran");
+            }
+            assert!(host.proposals.lock().unwrap().is_empty());
+
+            if writes == WriteMode::Apply {
+                let own = json!({"target": target(SERVER, LISTED)});
+                let frame = call(&mut raw, "cli", "fx.write", own).await;
+                assert!(frame.get("output").is_some(), "{frame}");
+            }
+        }
+    }
+}
+
+/// D-52: neither list stands in for the other. A group's domain in the
+/// person's own list, the person's own in the groups' list, and a listed
+/// group's that stopped being one are all an unknown domain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_domain_is_reached_only_through_the_list_of_its_kind() {
+    let group = DomainRef::new(SERVER, UNLISTED);
+    let own = DomainRef::new(SERVER, LISTED);
+    let host = TestHost::new(Listener::App, WriteMode::Apply);
+    let served = serve(Arc::clone(&host));
+    let mut raw = served.raw().await;
+    host.groups.lock().unwrap().insert(group.clone());
+
+    host.set_listed(vec![group.clone()]);
+    host.policy.lock().unwrap().group_domains = vec![own];
+    for domain in [UNLISTED, LISTED] {
+        let input = json!({"target": target(SERVER, domain)});
+        assert_not_found(&call(&mut raw, "cli", "fx.read", input).await);
+    }
+
+    host.policy.lock().unwrap().group_domains = vec![group.clone()];
+    host.set_listed(Vec::new());
+    let input = json!({"target": target(SERVER, UNLISTED)});
+    let read = call(&mut raw, "cli", "fx.read", input.clone()).await;
+    assert!(read.get("output").is_some(), "{read}");
+    host.groups.lock().unwrap().remove(&group);
+    assert_not_found(&call(&mut raw, "cli", "fx.read", input).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -271,6 +271,9 @@ impl WireHost for LiveHost {
     fn eligible(&self, domain: &DomainRef) -> Result<(), String> {
         self.now().eligible(domain)
     }
+    fn group_eligible(&self, domain: &DomainRef) -> Result<(), String> {
+        self.now().group_eligible(domain)
+    }
     fn facts(&self, domain: &DomainRef) -> Box<dyn Facts + Send + '_> {
         Box::new(LiveFacts {
             host: self.now(),

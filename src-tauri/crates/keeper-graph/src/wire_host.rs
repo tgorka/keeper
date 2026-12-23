@@ -47,7 +47,7 @@ impl Ineligible {
             Self::NeverSynced => "this domain's directory has not reached this device yet",
             Self::NotThisPerson => "this domain's directory does not name you",
             Self::OtherPerson => {
-                "another person is a member of this domain; only a domain of yours alone can be listed"
+                "another person is a member of this domain; only a domain of yours alone is listed as your own"
             }
         }
     }
@@ -84,6 +84,26 @@ impl std::error::Error for Ineligible {}
 /// [`Ineligible::NotThisPerson`] if `source.actor` is not among the domain's
 /// persons; or [`Ineligible::OtherPerson`] if another person is also present.
 pub fn eligibility(source: &Source) -> Result<(), Ineligible> {
+    if shared(source)? {
+        return Err(Ineligible::OtherPerson);
+    }
+    Ok(())
+}
+
+/// The replica's half of the rule for a group's domain (D-52): its directory
+/// is here and names this device's person, whoever else it names.
+///
+/// # Errors
+///
+/// [`Ineligible::NeverSynced`] or [`Ineligible::NotThisPerson`], as
+/// [`eligibility`] returns them.
+pub fn group_eligibility(source: &Source) -> Result<(), Ineligible> {
+    shared(source).map(|_| ())
+}
+
+/// Whether another person is a member of `source`'s domain, once its
+/// directory is here and names this device's person.
+fn shared(source: &Source) -> Result<bool, Ineligible> {
     let granted = source
         .replica
         .granted("actors", "dir")
@@ -116,10 +136,7 @@ pub fn eligibility(source: &Source) -> Result<(), Ineligible> {
     if !saw_self {
         return Err(Ineligible::NotThisPerson);
     }
-    if saw_other {
-        return Err(Ineligible::OtherPerson);
-    }
-    Ok(())
+    Ok(saw_other)
 }
 
 struct ReplicaFacts<'a> {
@@ -302,6 +319,7 @@ pub struct GraphWireHost {
     policy: Box<dyn Fn() -> WirePolicy + Send + Sync>,
     domains: Vec<HeldDomain>,
     listable: ListingRule,
+    group_listable: Option<ListingRule>,
     data_dir: PathBuf,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     vaults: Box<dyn Fn() -> Vec<String> + Send + Sync>,
@@ -323,6 +341,7 @@ impl GraphWireHost {
             policy: Box::new(policy),
             domains,
             listable: Box::new(listable),
+            group_listable: None,
             data_dir,
             clock,
             vaults: Box::new(Vec::new),
@@ -335,6 +354,18 @@ impl GraphWireHost {
     #[must_use]
     pub fn with_vaults(mut self, vaults: impl Fn() -> Vec<String> + Send + Sync + 'static) -> Self {
         self.vaults = Box::new(vaults);
+        self
+    }
+
+    /// The same host, with the composition's listing rule for a group's
+    /// domain (D-52), asked at every call after the replica's half. Without
+    /// one, no group's domain is listed.
+    #[must_use]
+    pub fn with_groups(
+        mut self,
+        listable: impl Fn(&DomainRef) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        self.group_listable = Some(Box::new(listable));
         self
     }
 
@@ -471,6 +502,17 @@ impl WireHost for GraphWireHost {
         };
         eligibility(source).map_err(|err| err.sentence().to_owned())?;
         (self.listable)(domain)
+    }
+
+    fn group_eligible(&self, domain: &DomainRef) -> Result<(), String> {
+        let Some(source) = self.source(domain) else {
+            return Err("this device does not hold this domain".to_owned());
+        };
+        let Some(listable) = &self.group_listable else {
+            return Err("this keeper lists no group's domain".to_owned());
+        };
+        group_eligibility(source).map_err(|err| err.sentence().to_owned())?;
+        listable(domain)
     }
 
     fn facts(&self, domain: &DomainRef) -> Box<dyn Facts + Send + '_> {

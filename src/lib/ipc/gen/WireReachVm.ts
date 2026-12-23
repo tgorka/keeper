@@ -5,9 +5,14 @@
  */
 export type WireReachVm = { server: string, domain: string, 
 /**
- * In the reach list now.
+ * In its list now: the group domains' for a `group` one, else the
+ * person's own.
  */
 listed: boolean, 
+/**
+ * A group's domain: listed apart, and only ever read (D-52).
+ */
+group: boolean, 
 /**
  * Why it may not be listed, or stopped passing while listed (MA/OQ-3);
  * `None` when it may.

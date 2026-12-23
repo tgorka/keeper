@@ -78,10 +78,16 @@ function client() {
 }
 
 const REACH: WireReachVm[] = [
-  { server: SERVER, domain: "tgdrive", listed: true, reason: null },
-  { server: SERVER, domain: "work", listed: true, reason: null },
-  { server: SERVER, domain: "secrets", listed: false, reason: "not listed" },
-  { server: "https://elsewhere.example", domain: "remote", listed: true, reason: null },
+  { server: SERVER, domain: "tgdrive", listed: true, group: false, reason: null },
+  { server: SERVER, domain: "work", listed: true, group: false, reason: null },
+  { server: SERVER, domain: "secrets", listed: false, group: false, reason: "not listed" },
+  {
+    server: "https://elsewhere.example",
+    domain: "remote",
+    listed: true,
+    group: false,
+    reason: null,
+  },
 ];
 
 function resolverOver(focus = vi.fn()) {

@@ -9954,13 +9954,32 @@ const wireSettings: WireSettingsVm = {
     wireParam === "on"
       ? []
       : [
-          { server: WIRE_SERVER, domain: "tgdrive", listed: wireParam !== "off", reason: null },
+          {
+            server: WIRE_SERVER,
+            domain: "tgdrive",
+            listed: wireParam !== "off",
+            group: false,
+            reason: null,
+          },
+          ...(wireParam === "ineligible"
+            ? [
+                {
+                  server: WIRE_SERVER,
+                  domain: "mdrive",
+                  listed: true,
+                  group: false,
+                  reason:
+                    "another person is a member of this domain; only a domain of yours alone is listed as your own",
+                },
+              ]
+            : []),
+          // D-52: a group's domain, listed apart and only read.
           {
             server: WIRE_SERVER,
             domain: "neuradrive",
-            listed: wireParam === "ineligible",
-            reason:
-              "another person is a member of this domain; only a domain of yours alone can be listed",
+            listed: false,
+            group: true,
+            reason: null,
           },
         ],
   lockHolder: wireParam === "lock" ? "keeper-cli serve, pid 4242" : null,
@@ -10173,6 +10192,7 @@ const wireHandlers: Record<string, (payload: Record<string, unknown>) => unknown
       enabled?: boolean;
       writes?: string;
       domains?: Array<{ server: string; domain: string }>;
+      groupDomains?: Array<{ server: string; domain: string }>;
       vaults?: string[];
       surfaces?: boolean;
       web?: boolean;
@@ -10193,12 +10213,16 @@ const wireHandlers: Record<string, (payload: Record<string, unknown>) => unknown
       }));
     }
     if (change.writes !== undefined) wireSettings.writes = change.writes;
-    if (change.domains !== undefined) {
-      const listed = change.domains;
-      wireSettings.domains = wireSettings.domains.map((d) => ({
-        ...d,
-        listed: listed.some((l) => l.server === d.server && l.domain === d.domain),
-      }));
+    for (const [group, listed] of [
+      [false, change.domains],
+      [true, change.groupDomains],
+    ] as const) {
+      if (listed === undefined) continue;
+      wireSettings.domains = wireSettings.domains.map((d) =>
+        d.group === group
+          ? { ...d, listed: listed.some((l) => l.server === d.server && l.domain === d.domain) }
+          : d,
+      );
     }
     return { ...wireSettings };
   },

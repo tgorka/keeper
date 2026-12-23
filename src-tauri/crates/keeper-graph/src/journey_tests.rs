@@ -1354,6 +1354,7 @@ impl WireHost for Host {
         WirePolicy {
             listener: Listener::App,
             domains: vec![DomainRef::new(SERVER, DB)],
+            group_domains: Vec::new(),
             writes: WriteMode::Apply,
             surfaces: false,
             web: true,
