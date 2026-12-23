@@ -29,9 +29,15 @@ interface Chat {
 const chats = new Map<string, Chat>();
 const keyOf = (accountId: string, roomId: string) => `${accountId}\u0000${roomId}`;
 
+/** Settles as `written` ends, however it does. A failure is whose the write is: they have `written`. */
+const ended = (written: Promise<void>) =>
+  new Promise<void>((ok) => {
+    written.then(ok, () => ok());
+  });
+
 function begin(key: string, write: Write): Promise<void> {
   const written = write();
-  const chat: Chat = { over: written.catch(() => {}), next: null };
+  const chat: Chat = { over: ended(written), next: null };
   chats.set(key, chat);
   void chat.over.then(() => {
     if (chat.next === null) chats.delete(key);
@@ -72,12 +78,15 @@ export function keepDraft(accountId: string, roomId: string, body: string): Prom
 
 /** The chat's draft, as the last write that was asked for here leaves it. */
 export async function loadDraft(accountId: string, roomId: string): Promise<string | null> {
-  await chats.get(keyOf(accountId, roomId))?.next?.written.catch(() => {});
+  const waits = chats.get(keyOf(accountId, roomId))?.next;
+  if (waits) await ended(waits.written);
   return await core.loadDraft(accountId, roomId);
 }
 
 /** Settles once Rust has answered every write that was asked for. */
 export async function draftsWritten(): Promise<void> {
-  const last = [...chats.values()].map(({ over, next }) => next?.written.catch(() => {}) ?? over);
+  const last = [...chats.values()].map(({ over, next }) =>
+    next === null ? over : ended(next.written),
+  );
   await Promise.all(last);
 }
