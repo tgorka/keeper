@@ -1,6 +1,7 @@
 import { act, renderHook } from "@testing-library/react";
+import { createElement, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { useShellLayout } from "@/hooks/use-shell-layout";
+import { OnePaneWindow, useShellLayout } from "@/hooks/use-shell-layout";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { platformStore } from "@/lib/stores/platform";
 
@@ -63,6 +64,20 @@ describe("useShellLayout", () => {
     // additive, not a replacement for the existing tiers.
     expect(result.current.sidebarCollapsed).toBe(true);
     expect(result.current.detailFloating).toBe(true);
+  });
+
+  it("never makes a phone of a window that is one pane, and a phone stays one", () => {
+    mockViewportWidth(360);
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(OnePaneWindow.Provider, { value: true }, children);
+    const { result } = renderHook(() => useShellLayout(), { wrapper });
+    expect(result.current.phone).toBe(false);
+    expect(result.current.detailFloating).toBe(true);
+    // The main window at the same width is the stack, as it always was.
+    expect(renderHook(() => useShellLayout()).result.current.phone).toBe(true);
+
+    act(() => capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: true }));
+    expect(result.current.phone).toBe(true);
   });
 
   it("keeps the phone tier off at exactly 768 with the tablet flags unchanged", () => {

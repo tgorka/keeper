@@ -1,6 +1,6 @@
 [package]
 name = "keeper-messages"
-description = "The messages module (D-52): the drafts programs on this computer leave for the person, kept until the person decides"
+description = "The messages module (D-53): the drafts programs on this computer leave for the person, kept until the person decides"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

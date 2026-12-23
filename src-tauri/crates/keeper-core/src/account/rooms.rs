@@ -1,4 +1,4 @@
-//! A group room and its people (D-52): made private and encrypted on one
+//! A group room and its people (D-53): made private and encrypted on one
 //! account, its people seen, invited, removed, and the room renamed, as far as
 //! the room lets this account. No operation of the catalogue does any of it.
 //!

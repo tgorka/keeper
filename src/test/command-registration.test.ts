@@ -40,7 +40,7 @@ function source(relative: string): string {
 }
 
 const CLIENT = source("lib/ipc/client.ts");
-/** The messenger's wrappers (D-52), a file a story: each invokes through `client.ts`. */
+/** The messenger's wrappers (D-53), a file a story: each invokes through `client.ts`. */
 const MESSENGER = readdirSync(resolve(import.meta.dirname, "../lib/ipc/messenger"))
   .filter((name) => name.endsWith(".ts") && !name.endsWith(".test.ts"))
   .map((name) => source(`lib/ipc/messenger/${name}`));

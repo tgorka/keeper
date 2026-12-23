@@ -436,6 +436,25 @@ async fn settings_over_the_pair_round_trip_the_state_store() {
     );
     let read = channel.call("wire.settings", json!({})).await.unwrap();
     assert_eq!(read, set);
+    // The groups' list (D-52) is its own key: neither list writes the other.
+    assert_eq!(set["group_domains"], json!([]));
+    let groups = json!([{"server": SERVER, "domain": "team"}]);
+    let grouped = channel
+        .call("wire.settings_set", json!({"group_domains": groups}))
+        .await
+        .expect("set the groups");
+    assert_eq!(grouped["group_domains"], groups);
+    assert_eq!(grouped["domains"], set["domains"]);
+    let policy = headless.store().policy();
+    assert_eq!((policy.domains.len(), policy.group_domains.len()), (1, 1));
+    let padded = channel
+        .call(
+            "wire.settings_set",
+            json!({"group_domains": [{"server": SERVER, "domain": " team"}]}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(padded.code, ErrorCode::InvalidArgument);
     let bad = channel
         .call("wire.settings_set", json!({"writes": "sometimes"}))
         .await

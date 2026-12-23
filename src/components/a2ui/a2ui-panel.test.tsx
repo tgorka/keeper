@@ -7,8 +7,14 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
   wireSettingsGet: vi.fn(async () => ({
     domains: [
-      { server: "https://hq.example", domain: "tgdrive", listed: true, reason: null },
-      { server: "https://hq.example", domain: "secrets", listed: false, reason: "not listed" },
+      { server: "https://hq.example", domain: "tgdrive", listed: true, group: false, reason: null },
+      {
+        server: "https://hq.example",
+        domain: "secrets",
+        listed: false,
+        group: false,
+        reason: "not listed",
+      },
     ],
   })),
 }));
@@ -392,7 +398,13 @@ describe("a keeper:graph/v1 surface in the Panel Strip (E03-REQ-03)", () => {
     expect(await within(section).findByText("Harbor walk")).toBeInTheDocument();
     vi.mocked(wireSettingsGet).mockResolvedValue({
       domains: [
-        { server: "https://hq.example", domain: "tgdrive", listed: false, reason: "not listed" },
+        {
+          server: "https://hq.example",
+          domain: "tgdrive",
+          listed: false,
+          group: false,
+          reason: "not listed",
+        },
       ],
     } as Awaited<ReturnType<typeof wireSettingsGet>>);
     act(() => {

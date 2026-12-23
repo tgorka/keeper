@@ -51,7 +51,7 @@ filename: string | null,
 reply: boolean, 
 /**
  * The thread it was written in, by the name [`TimelineBatch::thread`] gives
- * it; absent for a message of the room (D-52).
+ * it; absent for a message of the room (D-53).
  */
 thread?: string, 
 /**

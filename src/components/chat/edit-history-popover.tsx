@@ -49,7 +49,7 @@ export function EditHistoryPopover({
   children,
 }: EditHistoryPopoverProps) {
   const [state, setState] = useState<FetchState>({ status: "idle" });
-  // The view `messageKey` is a key of: the conversation this bubble is drawn in (D-52).
+  // The view `messageKey` is a key of: the conversation this bubble is drawn in (D-53).
   const view = useConversationTimeline((s) => s.view);
   // Monotonic token so a fetch from a previous open cannot overwrite the state
   // after the popover was closed or reopened (stale-resolution guard).

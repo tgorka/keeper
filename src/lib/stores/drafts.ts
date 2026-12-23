@@ -19,6 +19,21 @@ function draftKey(accountId: string, roomId: string): string {
   return `${accountId} ${roomId}`;
 }
 
+/** What composers are writing into the kept drafts, or reading of them to do so. */
+const writes = new Set<Promise<unknown>>();
+
+/** `write` is under way: a window that closes waits for it (D-53). */
+export function writesDraft(write: Promise<unknown>): void {
+  writes.add(write);
+  const over = () => writes.delete(write);
+  write.then(over, over);
+}
+
+/** Settles once the core has taken every draft that is being written now, or refused it. */
+export async function untilDraftsWritten(): Promise<void> {
+  await Promise.allSettled([...writes]);
+}
+
 /**
  * A remote (cross-device) draft observed via the `dev.keeper.draft` mirror (Story
  * 7.2). Held only to *offer* adoption — local always wins; the composer never

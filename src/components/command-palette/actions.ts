@@ -214,7 +214,7 @@ export const paletteActionHandlers: Record<string, PaletteActionHandler> = {
   "unpin-chat": (ctx) => (ctx ? unpinRoom(ctx.accountId, ctx.roomId) : undefined),
   "favorite-chat": (ctx) => (ctx ? favoriteRoom(ctx.accountId, ctx.roomId) : undefined),
   "unfavorite-chat": (ctx) => (ctx ? unfavoriteRoom(ctx.accountId, ctx.roomId) : undefined),
-  // In the view the open chat is drawn in (D-52), `null` where it is not drawn: a second
+  // In the view the open chat is drawn in (D-53), `null` where it is not drawn: a second
   // view of the room, a thread's or another window's, is not this act's.
   "mark-read": (ctx) =>
     ctx ? markRoomRead(ctx.accountId, ctx.roomId, timelineStore.getState().view) : undefined,

@@ -1140,8 +1140,12 @@ fn replicate_graph(
     }
 }
 
+/// What hears each query before it is answered, and may fail it.
+type Listener = Box<dyn Fn(&str, &[Value]) -> Result<(), ReplicaError> + Send + Sync>;
+
 /// A device's local replica of a [`FilesServer`]'s files tables.
 pub struct FilesReplica {
+    listener: Mutex<Option<Listener>>,
     server: Arc<FilesServer>,
     caller: Caller,
     client: String,
@@ -1199,6 +1203,7 @@ impl FilesReplica {
             presence_known: false,
         });
         Arc::new(Self {
+            listener: Mutex::new(None),
             server,
             caller,
             client: client.to_owned(),
@@ -1224,6 +1229,17 @@ impl FilesReplica {
             LinkState::Offline
         };
         self.state.send_modify(|state| state.link = link);
+    }
+
+    /// From now on `listener` hears each query with its parameters before it
+    /// is answered; an error of its is the query's answer. It must not query
+    /// this replica itself.
+    pub fn listen(
+        &self,
+        listener: impl Fn(&str, &[Value]) -> Result<(), ReplicaError> + Send + Sync + 'static,
+    ) {
+        let mut heard = self.listener.lock().unwrap_or_else(PoisonError::into_inner);
+        *heard = Some(Box::new(listener));
     }
 
     /// Hold entry `entry_id` of `domain` as labelled with `sources` in this
@@ -1634,6 +1650,11 @@ impl Replica for FilesReplica {
     }
 
     fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        let listener = self.listener.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(listener) = listener.as_ref() {
+            listener(sql, params)?;
+        }
+        drop(listener);
         let sql_params: Vec<rusqlite::types::Value> =
             params.iter().map(json_to_sql).collect::<Result<_, _>>()?;
         let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);

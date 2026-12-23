@@ -56,8 +56,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::folder::{DirHandle, Marker};
+use crate::live_tree::{LiveTree, Named};
 use crate::queue::PendingOp;
-use crate::tree::Listed;
+use crate::tree::{Folders, Listed};
 use crate::{Files, FilesError, Layout, Target};
 
 pub use store::{DriveRow, FolderBinding, LocalStore, PendingRow, Row, Seen};
@@ -152,6 +153,77 @@ impl Pinned {
 pub(crate) struct RuleSet {
     set: Option<PatternSet>,
     floor: Option<u64>,
+    reach: Reach,
+}
+
+/// All that pins files of one drive.
+struct DrivePins {
+    entries: Vec<String>,
+    rules: RuleSet,
+}
+
+/// Where in a drive a file that a rule pins can be. It leaves out only what no
+/// rule can match: whatever a rule says that is not told here is everywhere.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Reach {
+    /// Anywhere: every folder is looked through.
+    everywhere: bool,
+    /// The folders some rules are anchored below, name by name. A rule matches
+    /// names as they are written, capitals and all.
+    below: Vec<Vec<String>>,
+    /// The names some rules give, of a file in any folder.
+    named: Vec<String>,
+}
+
+impl Reach {
+    fn of(rules: &[String], floor: Option<u64>) -> Self {
+        // What a glob does not read as itself.
+        let plain = |name: &str| {
+            !name.is_empty() && !name.contains(['*', '?', '[', ']', '{', '}', '\\', '!'])
+        };
+        let mut reach = Self {
+            everywhere: floor.is_some(),
+            ..Self::default()
+        };
+        // As they are compiled (`keeper_folder::exclude`): trimmed, a blank one is
+        // none, and `**/name` and `name` are one.
+        for rule in rules.iter().map(|rule| rule.trim()) {
+            if rule.is_empty() {
+                continue;
+            }
+            let anywhere = rule.strip_prefix("**/").unwrap_or(rule);
+            if !anywhere.contains('/') {
+                if !plain(anywhere) {
+                    reach.everywhere = true;
+                } else if !reach.named.iter().any(|named| named == anywhere) {
+                    reach.named.push(anywhere.to_owned());
+                }
+                continue;
+            }
+            let mut names: Vec<&str> = rule.split('/').collect();
+            names.pop();
+            let folders: Vec<String> = names
+                .into_iter()
+                .take_while(|name| plain(name))
+                .map(str::to_owned)
+                .collect();
+            match folders.is_empty() {
+                true => reach.everywhere = true,
+                false => reach.below.push(folders),
+            }
+        }
+        reach
+    }
+
+    /// Whether the folder at `path` holds, at any depth, what an anchored rule
+    /// can match.
+    fn leads_through(&self, path: &str) -> bool {
+        self.everywhere
+            || self.below.iter().any(|folders| {
+                let mut names = path.split('/').zip(folders);
+                names.all(|(name, folder)| name == folder)
+            })
+    }
 }
 
 impl RuleSet {
@@ -762,21 +834,40 @@ impl Files {
         entry: &Entry,
         path: &str,
     ) -> Result<PinSource, FilesError> {
-        let pins = self.local.pins(drive)?;
-        let rules = self.pin_rule_set(drive)?;
-        if pins.is_empty() && rules.is_empty() {
+        self.pinned_by_one_of(&self.drive_pins(drive)?, entry, path)
+    }
+
+    /// The entries of `drive` that are pinned and its rules.
+    fn drive_pins(&self, drive: &str) -> Result<DrivePins, FilesError> {
+        Ok(DrivePins {
+            entries: self.local.pins(drive)?,
+            rules: self.pin_rule_set(drive)?,
+        })
+    }
+
+    /// [`Files::pinned_by`], for one of many entries: `pins` are read once.
+    fn pinned_by_one_of(
+        &self,
+        pins: &DrivePins,
+        entry: &Entry,
+        path: &str,
+    ) -> Result<PinSource, FilesError> {
+        if pins.entries.is_empty() && pins.rules.is_empty() {
             return Ok(PinSource::None);
         }
-        if pins.contains(&entry.id) {
+        if pins.entries.contains(&entry.id) {
             return Ok(PinSource::Entry);
         }
-        if self.ancestor_pinned(entry, &pins)? {
+        if self.ancestor_pinned(entry, &pins.entries)? {
             return Ok(PinSource::Folder);
         }
-        Ok(rules.source_of(path, entry.size))
+        Ok(pins.rules.source_of(path, entry.size))
     }
 
     fn ancestor_pinned(&self, entry: &Entry, pins: &[String]) -> Result<bool, FilesError> {
+        if pins.is_empty() {
+            return Ok(false);
+        }
         let mut current = entry.clone();
         for _ in 0..=keeper_files_api::MAX_DEPTH {
             if current.is_root() {
@@ -813,9 +904,11 @@ impl Files {
                     .map_err(|error| FilesError::Row(error.to_string()))?,
             )
         };
+        let floor = self.local.pin_floor(drive)?;
         Ok(RuleSet {
             set,
-            floor: self.local.pin_floor(drive)?,
+            floor,
+            reach: Reach::of(&rules, floor),
         })
     }
 
@@ -1376,6 +1469,9 @@ impl Files {
         Ok(reports)
     }
 
+    /// Fetch the files of `drive` that `rules` pin and that are not here. Only
+    /// the folders a rule can match below are looked through ([`Reach`]), and
+    /// the files a rule names wherever they are are found by that name.
     #[allow(clippy::too_many_arguments)]
     fn fetch_ruled(
         &self,
@@ -1387,8 +1483,11 @@ impl Files {
         report: &mut Pinned,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<(), FilesError> {
+        let tree = LiveTree::new(self, root.clone());
+        let mut looked: HashSet<String> = HashSet::new();
         let mut stack = vec![(root.clone(), listed)];
         while let Some((entry, listed)) = stack.pop() {
+            looked.insert(entry.id.clone());
             for child in self.children(&entry.id)? {
                 let path = keeper_paths::lexical_join(Path::new(&listed.path), &child.name)
                     .ok()
@@ -1396,12 +1495,29 @@ impl Files {
                     .ok_or_else(|| FilesError::Row(format!("entry {}", child.id)))?;
                 let child_listed = self.listed_at(&child, drive.to_owned(), path.clone());
                 match child.kind {
-                    Kind::Dir => stack.push((child, child_listed)),
+                    Kind::Dir => {
+                        if rules.reach.leads_through(&path) {
+                            stack.push((child, child_listed));
+                        }
+                    }
                     Kind::File => {
                         if rules.source_of(&path, child.size) == PinSource::Rule {
                             self.fetch_one(&child, child_listed, true, labelled, report, progress)?;
                         }
                     }
+                }
+            }
+        }
+        if rules.reach.everywhere {
+            return Ok(());
+        }
+        for name in &rules.reach.named {
+            for (path, file) in tree.files(Named::Exactly(name))? {
+                if !looked.contains(&file.parent_id)
+                    && rules.source_of(&path, file.size) == PinSource::Rule
+                {
+                    let listed = self.listed_at(&file, drive.to_owned(), path.to_string());
+                    self.fetch_one(&file, listed, true, labelled, report, progress)?;
                 }
             }
         }
@@ -1507,8 +1623,13 @@ impl Files {
         // Unlinked, never truncated: a reader of the old inode keeps its bytes.
         // A release is keeper's own absence, never the person's delete: the
         // `seen` row goes with the file (119.2), so write-back sends nothing.
+        // It goes first: a pass on another thread, or the next start after a
+        // crash, may look between the two, and a file that is here without its
+        // record is only compared again.
+        self.local
+            .forget_seen(&row.entry_id)
+            .map_err(|_| LocalRefusal::Modified { path: owned() })?;
         std::fs::remove_file(&dest).map_err(|_| LocalRefusal::Modified { path: owned() })?;
-        let _ = self.local.forget_seen(&row.entry_id);
         let _ = self.local.delete_row(&row.entry_id);
         // The folders it leaves stay what keeper made (119.3).
         if let Some(parent) = dest.parent() {
@@ -1643,19 +1764,32 @@ impl Files {
         let mut attempts = 0_usize;
         let mut bytes = 0_u64;
         let mut cursor = drive.cursor.clone();
+        let mut folders = Folders::default();
+        let pins = self.drive_pins(&name)?;
         for row in rows[start..].iter().chain(rows[..start].iter()) {
             if row.fetch_tmp.is_some() {
+                continue;
+            }
+            // Its clock is asked first, as if nothing pinned it: a pinned file
+            // is on none, and most of the others are not due.
+            if release_due_at(&ledger_row(row, false), ttl).is_none_or(|due| due > now) {
                 continue;
             }
             let Some(entry) = self.entry(&row.entry_id)? else {
                 continue;
             };
-            let (_, path) = self.path_of(&entry)?;
-            let pinned = self.pinned_by(&name, &entry, &path)?;
-            let Some(due) = release_due_at(&ledger_row(row, pinned.is_pinned()), ttl) else {
+            let (_, path) = self.path_through(&entry, &mut folders)?;
+            if self.pinned_by_one_of(&pins, &entry, &path)?.is_pinned() {
+                continue;
+            }
+            // Nothing pinned it when the pass began. What is let go is asked
+            // about anew: another device may have moved it since, or a folder
+            // above it, to a place a rule pins.
+            let Some(entry) = self.entry(&row.entry_id)? else {
                 continue;
             };
-            if due > now {
+            let (_, path) = self.path_of(&entry)?;
+            if self.pinned_by(&name, &entry, &path)?.is_pinned() {
                 continue;
             }
             if attempts >= RELEASE_BUDGET_OBJECTS || bytes >= RELEASE_BUDGET_BYTES {
@@ -1994,4 +2128,155 @@ fn dir_bytes(dir: &Path) -> Result<u64, FilesError> {
         }
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod reach_tests {
+    #![allow(clippy::expect_used)]
+    use super::*;
+
+    fn rule_set(rules: &[String], floor: Option<u64>) -> RuleSet {
+        RuleSet {
+            set: Some(PatternSet::named("pin rules", rules).expect("rules")),
+            floor,
+            reach: Reach::of(rules, floor),
+        }
+    }
+
+    /// Whether a round comes upon the file at `path`: through its folders, or by
+    /// its name.
+    fn found(reach: &Reach, path: &str) -> bool {
+        let mut folders = path.match_indices('/').map(|(at, _)| &path[..at]);
+        let name = path.rsplit('/').next().expect("a name");
+        folders.all(|folder| reach.leads_through(folder))
+            || reach.named.iter().any(|named| named == name)
+    }
+
+    /// Every file a rule matches is come upon, whatever the rules are made of.
+    #[test]
+    fn no_file_a_rule_matches_is_passed_by() {
+        const PARTS: [&str; 18] = [
+            "**",
+            "*",
+            "a",
+            "b",
+            "A",
+            "notes",
+            "10-notes",
+            "a.md",
+            "*.md",
+            "[ab]",
+            "{a,b}",
+            "?",
+            "x*",
+            "",
+            "\\a",
+            "!a",
+            "a b",
+            "_drive.toml",
+        ];
+        const NAMES: [&str; 9] = [
+            "a",
+            "b",
+            "A",
+            "notes",
+            "10-notes",
+            "a.md",
+            "xa",
+            "a b",
+            "_drive.toml",
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut coin = 0_u32;
+        let below_two = |coin: &mut u32| {
+            *coin += 1;
+            coin.is_multiple_of(2)
+        };
+        let mut below = |most: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % most as u64).expect("a number")
+        };
+        let (mut matched, mut passed_by, mut anchored, mut by_name) = (0, 0, 0, 0);
+        for _ in 0..8_000 {
+            let mut some = |names: &[&str], most: usize| {
+                let many = 1 + below(most);
+                let parts = (0..many).map(|_| names[below(names.len())]);
+                parts.collect::<Vec<_>>().join("/")
+            };
+            // Every other set begins with a folder or is a name, as a person's do.
+            let plain = below_two(&mut coin);
+            let rules: Vec<String> = (0..2)
+                .map(|_| {
+                    let rule = some(&PARTS, 4);
+                    let space = some(&["", " ", "\t"], 1);
+                    match plain {
+                        true => format!(
+                            "{space}{}/{}{space}",
+                            some(&NAMES, 1),
+                            some(&["**", "*", "**/a.md", &rule], 1)
+                        ),
+                        false => format!("{space}{rule}{space}"),
+                    }
+                })
+                .collect();
+            if PatternSet::named("pin rules", &rules).is_err() {
+                continue;
+            }
+            let set = rule_set(&rules, None);
+            for _ in 0..12 {
+                let path = some(&NAMES, 5);
+                let come_upon = found(&set.reach, &path);
+                if set.source_of(&path, Some(1)) == PinSource::Rule {
+                    matched += 1;
+                    if !set.reach.everywhere {
+                        let named = path.rsplit('/').next().expect("a name");
+                        let named = set.reach.named.iter().any(|name| name == named);
+                        by_name += usize::from(named);
+                        anchored += usize::from(!named);
+                    }
+                    assert!(come_upon, "{rules:?} match {path}: {:?}", set.reach);
+                } else {
+                    passed_by += usize::from(!come_upon);
+                }
+            }
+        }
+        assert!(
+            anchored > 1_000 && by_name > 100 && passed_by > 5_000,
+            "{matched} matched, {anchored} below a folder, {by_name} by name, {passed_by} passed by"
+        );
+    }
+
+    /// The rules a drive starts with leave out what they do not name, and a
+    /// size floor leaves out nothing.
+    #[test]
+    fn a_rule_that_names_a_place_is_looked_for_there() {
+        let rules = [
+            ".keeper/keeper.toml",
+            "_drive.toml",
+            "10-notes/**",
+            "40-media/recordings/**/manifest.json",
+        ]
+        .map(str::to_owned);
+        let reach = Reach::of(&rules, None);
+        assert!(!reach.everywhere);
+        assert_eq!(reach.named, ["_drive.toml"]);
+        for path in [
+            "10-notes",
+            "10-notes/a/b",
+            "40-media",
+            "40-media/recordings/x",
+            ".keeper",
+        ] {
+            assert!(reach.leads_through(path), "{path}");
+        }
+        for path in ["20-code", "10-Notes", "10-notes-old", "40-media/pictures"] {
+            assert!(!reach.leads_through(path), "{path}");
+        }
+        assert!(Reach::of(&rules, Some(10)).leads_through("20-code"));
+        assert!(Reach::of(&["*.md".to_owned()], None).everywhere);
+        assert!(Reach::of(&["**/*.md".to_owned()], None).everywhere);
+        assert!(!Reach::of(&["**/a.md".to_owned()], None).everywhere);
+    }
 }

@@ -52,7 +52,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-describe("Mark read from the palette and the menu (D-52)", () => {
+describe("Mark read from the palette and the menu (D-53)", () => {
   const context = { accountId: "acct", roomId: "!r:h" };
 
   afterEach(() => timelineStore.getState().clear());

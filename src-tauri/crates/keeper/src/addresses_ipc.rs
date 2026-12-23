@@ -1,5 +1,5 @@
 //! The rooms an address leads to, for whatever holds one: another program's
-//! draft and a session's README (D-52). `keeper_core::account::addresses` reads
+//! draft and a session's README (D-53). `keeper_core::account::addresses` reads
 //! it, this file is the call site.
 
 use keeper_core::account::addresses::AddressVm;

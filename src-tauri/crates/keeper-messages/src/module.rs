@@ -6,13 +6,12 @@
 use std::sync::Arc;
 
 use keeper_messages_api::{
-    MessagesDraftInput, MessagesDraftedVm, MessagesDraftsVm, MessagesNextInput, MessagesNoInput,
-    MessagesReason, MessagesSettleInput, MessagesSettledVm, DRAFT, DRAFTS, MODULE, NEXT,
-    OPERATIONS, SETTLE,
+    MessagesDoor, MessagesDraftInput, MessagesNextInput, MessagesNoInput, MessagesReason,
+    MessagesSettleInput, DRAFT, DRAFTS, MODULE, NEXT, OPERATIONS, SETTLE,
 };
 use keeper_runtime_api::{
-    Bindings, CallContext, Contributions, Decide, ErrorCode, Manifest, Module, OpError, Secret,
-    Write,
+    Bindings, CallContext, Caller, Contributions, Decide, Door, ErrorCode, Manifest, Module,
+    OpError, Secret, Write,
 };
 
 use crate::{Fault, Messages};
@@ -29,10 +28,28 @@ impl MessagesModule {
     }
 }
 
-/// A fault as the runtime answers it: the reason's own spelling and sentence.
+/// A fault as the runtime answers it: a reason's own spelling and sentence, or the
+/// field of the input that is not as it should be. None holds a word of a draft's.
 #[must_use]
 pub fn op_error(fault: Fault) -> OpError {
-    let Fault::Said(reason) = fault;
+    let reason = match fault {
+        Fault::Said(reason) => reason,
+        Fault::Input(field, detail) => return OpError::invalid_argument(field, detail),
+        Fault::NoDoor => {
+            return OpError::new(
+                ErrorCode::NotFound,
+                "unknown_operation",
+                "a draft is left through the command line or MCP",
+            )
+        }
+        Fault::Store => {
+            return OpError::new(
+                ErrorCode::Internal,
+                "drafts_store",
+                "keeper could not read or write the drafts that wait.",
+            )
+        }
+    };
     let code = match reason {
         MessagesReason::DraftsUnavailable => ErrorCode::Unavailable,
         MessagesReason::DraftsWaiting => ErrorCode::ResourceExhausted,
@@ -40,6 +57,16 @@ pub fn op_error(fault: Fault) -> OpError {
         MessagesReason::UnknownDraft => ErrorCode::NotFound,
     };
     OpError::new(code, reason.as_str(), reason.sentence())
+}
+
+/// The door `caller` leaves a draft by. The person writes messages of their own,
+/// and a web page leaves none, whatever else in keeper let it through.
+fn door(caller: &Caller) -> Result<MessagesDoor, Fault> {
+    match caller {
+        Caller::Wire { door: Door::Cli } => Ok(MessagesDoor::Cli),
+        Caller::Wire { door: Door::Mcp } => Ok(MessagesDoor::Mcp),
+        Caller::Wire { door: Door::Web } | Caller::Local(_) => Err(Fault::NoDoor),
+    }
 }
 
 impl Module for MessagesModule {
@@ -56,29 +83,34 @@ impl Module for MessagesModule {
         let messages = Arc::clone(&self.messages);
         bindings.write(
             DRAFT,
-            move |_: CallContext<Write>, _: MessagesDraftInput| {
-                let answer = messages.unbuilt::<MessagesDraftedVm>().map_err(op_error);
+            move |ctx: CallContext<Write>, input: MessagesDraftInput| {
+                let answer = door(ctx.caller())
+                    .and_then(|door| messages.draft(door, input))
+                    .map_err(op_error);
                 async move { answer }
             },
         );
 
         let messages = Arc::clone(&self.messages);
         bindings.secret(DRAFTS, move |_: CallContext<Secret>, _: MessagesNoInput| {
-            let answer = messages.unbuilt::<MessagesDraftsVm>().map_err(op_error);
+            let answer = messages.drafts().map_err(op_error);
             async move { answer }
         });
 
         let messages = Arc::clone(&self.messages);
-        bindings.secret(NEXT, move |_: CallContext<Secret>, _: MessagesNextInput| {
-            let answer = messages.unbuilt::<MessagesDraftsVm>().map_err(op_error);
-            async move { answer }
-        });
+        bindings.secret(
+            NEXT,
+            move |_: CallContext<Secret>, input: MessagesNextInput| {
+                let messages = Arc::clone(&messages);
+                async move { messages.next(input.revision).await.map_err(op_error) }
+            },
+        );
 
         let messages = Arc::clone(&self.messages);
         bindings.decide(
             SETTLE,
-            move |_: CallContext<Decide>, _: MessagesSettleInput| {
-                let answer = messages.unbuilt::<MessagesSettledVm>().map_err(op_error);
+            move |_: CallContext<Decide>, input: MessagesSettleInput| {
+                let answer = messages.settle(&input).map_err(op_error);
                 async move { answer }
             },
         );
@@ -98,7 +130,10 @@ mod tests {
             assert_eq!(error.reason, reason.as_str());
             assert_eq!(error.detail, reason.sentence());
         }
-        let unbuilt = Messages::new().unbuilt::<()>().map_err(op_error);
-        assert_eq!(unbuilt.map_err(|e| e.code), Err(ErrorCode::Unavailable));
+        let input = op_error(Fault::Input("/room", "what one looks like"));
+        assert_eq!(input.code, ErrorCode::InvalidArgument);
+        assert_eq!(input.reason, "/room");
+        assert_eq!(op_error(Fault::NoDoor).code, ErrorCode::NotFound);
+        assert_eq!(op_error(Fault::Store).code, ErrorCode::Internal);
     }
 }

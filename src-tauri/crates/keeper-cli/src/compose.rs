@@ -240,7 +240,7 @@ mod tests {
     /// The a2ui module's too (A2UI/AD-1): no composition lists it before E02.
     /// And the `wire` module's (KD/AD-18) and the `window` module's (story
     /// E05 S2): only `keeperd` composes them. And the `companion` module's
-    /// (CO/AD-3) and the `messages` module's (D-52): only `keeperd` and the
+    /// (CO/AD-3) and the `messages` module's (D-53): only `keeperd` and the
     /// desktop app compose them.
     fn snapshot(runtime: &Runtime) -> String {
         let root = repo_root();

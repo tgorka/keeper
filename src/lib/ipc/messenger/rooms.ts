@@ -1,5 +1,5 @@
 /**
- * A group room and its people (D-52; Companion E05 S4). Inviting somebody is `roomInvite`, and the
+ * A group room and its people (D-53; Companion E05 S4). Inviting somebody is `roomInvite`, and the
  * topic `roomSetTopic`, as `/invite` and `/topic` use them. Each rejects with the `IpcError` envelope,
  * whose message is the sentence to show: what cannot be asked for, or what the server refused and why.
  */

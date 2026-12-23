@@ -13,7 +13,7 @@
 //!    bytes of an unknown id; then the browser door reaches no `a2ui.*`
 //!    operation, read, stream or `present` alike: `REFUSED`
 //!    (`surfaces_refused`, KD/AD-6, KD/AD-10), and no `messages.*` one:
-//!    `NOT_FOUND`, the bytes of an unknown id (D-52); `describe` through it
+//!    `NOT_FOUND`, the bytes of an unknown id (D-53); `describe` through it
 //!    lists none of either, and what `app.capabilities` and `app.modules` answer
 //!    a door names no `messages.*` it does not reach;
 //! 3. (123.3's allow-list is replaced by this rule;)
@@ -145,6 +145,8 @@ const fn contract_number(text: &str, key: &[u8]) -> usize {
 pub mod reason {
     /// `wire.writes = refuse`, or `serve --writes refuse`.
     pub const WRITES_REFUSED: &str = "writes_refused";
+    /// A write to a group's domain, in every write mode (D-52).
+    pub const GROUP_READ_ONLY: &str = "group_read_only";
     /// A write with no proposal form, where it would be a proposal (A-6).
     pub const NO_PROPOSAL_FORM: &str = "no_proposal_form";
     /// A proposal on a listener that cannot decide one (CR-3, XR-11).
@@ -196,18 +198,20 @@ const LINK_RESOLVE: &str = keeper_link_api::RESOLVE;
 pub fn parse_policy(
     listener: Listener,
     domains: Option<&str>,
+    group_domains: Option<&str>,
     writes: Option<&str>,
     surfaces: Option<&str>,
     web: Option<&str>,
 ) -> WirePolicy {
-    let domains = domains
-        .map(str::trim)
-        .filter(|raw| !raw.is_empty())
-        .and_then(|raw| serde_json::from_str::<Vec<DomainVm>>(raw).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|pair| DomainRef::new(pair.server, pair.domain))
-        .collect();
+    let pairs = |raw: Option<&str>| -> Vec<DomainRef> {
+        raw.map(str::trim)
+            .filter(|raw| !raw.is_empty())
+            .and_then(|raw| serde_json::from_str::<Vec<DomainVm>>(raw).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|pair| DomainRef::new(pair.server, pair.domain))
+            .collect()
+    };
     let writes = writes
         .map(str::trim)
         .and_then(WriteMode::parse)
@@ -220,7 +224,8 @@ pub fn parse_policy(
     };
     WirePolicy {
         listener,
-        domains,
+        domains: pairs(domains),
+        group_domains: pairs(group_domains),
         writes,
         surfaces: keepers_own(listener) && surfaces == Some("on"),
         web: keepers_own(listener) && web == Some("on"),
@@ -657,7 +662,7 @@ impl WireDispatcher {
     /// Whether `door` reaches operation `id` at all: every door every
     /// reachable operation, except the browser door, which reaches no
     /// `a2ui.*` operation (KD/AD-6: agent surfaces live in keeper's window
-    /// only) and no `messages.*` one (D-52: a web page leaves no draft).
+    /// only) and no `messages.*` one (D-53: a web page leaves no draft).
     /// `describe` through a door lists only what it reaches.
     #[must_use]
     pub fn door_reaches(door: Door, id: &str) -> bool {
@@ -721,14 +726,24 @@ impl WireDispatcher {
         self.host
             .held()
             .into_iter()
-            .filter(|d| policy.domains.contains(d) && self.host.eligible(d).is_ok())
+            .filter(|d| self.own(policy, d) || self.groups(policy, d))
             .collect()
     }
 
     fn visible(&self, policy: &WirePolicy, domain: &DomainRef) -> bool {
-        policy.domains.contains(domain)
-            && self.host.held().contains(domain)
-            && self.host.eligible(domain).is_ok()
+        self.host.held().contains(domain)
+            && (self.own(policy, domain) || self.groups(policy, domain))
+    }
+
+    /// `domain` is listed as the person's own, and is.
+    fn own(&self, policy: &WirePolicy, domain: &DomainRef) -> bool {
+        policy.domains.contains(domain) && self.host.eligible(domain).is_ok()
+    }
+
+    /// `domain` is listed as a group's, and is (D-52). Neither list stands in
+    /// for the other: a domain whose kind changed is in neither.
+    fn groups(&self, policy: &WirePolicy, domain: &DomainRef) -> bool {
+        policy.group_domains.contains(domain) && self.host.group_eligible(domain).is_ok()
     }
 
     /// Dispatch `id` for a wire caller through `door`; `call_id` keys a
@@ -839,6 +854,11 @@ impl WireDispatcher {
         }
         // 6. The reach.
         let domain = self.reach(&policy, spec, &input)?;
+        // A group's domain is read, never changed, and no proposal is made
+        // to it either (D-52).
+        if spec.effect == Effect::Write && domain.as_ref().is_some_and(|d| !self.own(&policy, d)) {
+            return Err(refused(reason::GROUP_READ_ONLY));
+        }
         // 7. The gate.
         let mut gated = false;
         if let Some(gate) = spec.wire_gate {
@@ -1160,7 +1180,7 @@ impl WireDispatcher {
         serde_json::to_value(DomainsVm { domains }).unwrap_or(Value::Null)
     }
 
-    /// `answer` without the `messages.*` names `door` does not reach (D-52): what
+    /// `answer` without the `messages.*` names `door` does not reach (D-53): what
     /// answers as an unknown id is named to nobody who asks what there is. `list`
     /// is its list of `{id, …}`; `modules` when those are modules, of which only
     /// the browser, which reaches nothing of this one, is not told.

@@ -1,4 +1,4 @@
-/** A session's `rooms` and `people` in its README (D-52; Companion E05 S7). */
+/** A session's `rooms` and `people` in its README (D-53; Companion E05 S7). */
 import { invoke } from "@/lib/ipc/client";
 import type { SessionLinkKey } from "@/lib/ipc/gen/SessionLinkKey";
 

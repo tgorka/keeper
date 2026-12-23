@@ -15,6 +15,9 @@
  * only on success so a failed send never loses text), `⌘⌫` discards behind a 5 s
  * undo toast. No bulk / select-all / approve-all affordance — approving is strictly
  * per-draft and user-initiated.
+ *
+ * What programs on this computer drafted stands above them, in {@link DraftedSection}
+ * (D-53): kept apart, with everything a person should know of a text that is not theirs.
  */
 import {
   type MouseEvent as ReactMouseEvent,
@@ -25,6 +28,7 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
+import { DraftedSection } from "@/components/approval/drafted-section";
 import { Avatar, AvatarBadge, AvatarFallback } from "@/components/ui/avatar";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { useReducedMotion } from "@/hooks/use-reduced-motion";
@@ -44,6 +48,7 @@ import {
   saveDraft,
 } from "@/lib/ipc/client";
 import { draftsStore, usePendingDraftKeys } from "@/lib/stores/drafts";
+import { meantForAnother, rowsJustMoved, useDraftedCount } from "@/lib/stores/proposed-drafts";
 import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
 import { cn } from "@/lib/utils";
 
@@ -114,13 +119,24 @@ export function ApprovalPane() {
   // Approvals in flight, keyed by composite row key: a rapid double ⌘Enter must not
   // dispatch the same draft twice (Story 7.3, P4).
   const inFlight = useRef<Set<string>>(new Set());
+  // When the rows last moved: another stands where one stood, and a press meant for that one, or the
+  // second half of a double tap, would send it.
+  const leftAt = useRef(0);
+  // The rows' order as it was last read.
+  const ordered = useRef<string | null>(null);
 
   // Re-query the authoritative rows on mount and whenever the presence-set contents
   // change (any draft add/remove/replace anywhere). Depending on the serialized keys
   // (not the size) catches a net-zero add+remove.
+  const stood = useCallback((order: string) => {
+    if (ordered.current !== null && ordered.current !== order) leftAt.current = Date.now();
+    ordered.current = order;
+  }, []);
   const requery = useCallback(() => {
     listPendingDrafts()
       .then((next) => {
+        // Rows that came or went by themselves moved the others under the pointer.
+        stood(next.map((row) => rowKey(row.accountId, row.roomId)).join("\n"));
         setRows(next);
         setQueryFailed(false);
       })
@@ -128,9 +144,11 @@ export function ApprovalPane() {
         logFailure("approval.listDrafts")(raw);
         // A query failure leaves the last-known rows in place rather than blanking
         // the airlock, and flags the failure so the empty branch offers a retry.
+        // The banner that says so moves them too.
+        stood("failed");
         setQueryFailed(true);
       });
-  }, []);
+  }, [stood]);
 
   useEffect(() => {
     // Reference `pendingKeys` so this effect legitimately re-runs on every presence
@@ -157,7 +175,7 @@ export function ApprovalPane() {
   const onApprove = useCallback(
     async (draft: ApprovalDraftVm) => {
       const key = rowKey(draft.accountId, draft.roomId);
-      if (inFlight.current.has(key)) {
+      if (inFlight.current.has(key) || rowsJustMoved() || meantForAnother(leftAt.current)) {
         return;
       }
       inFlight.current.add(key);
@@ -173,6 +191,7 @@ export function ApprovalPane() {
           logFailure("approval.clearDraftMirror"),
         );
         draftsStore.getState().mark(draft.accountId, draft.roomId, false);
+        leftAt.current = Date.now();
         removeRow(draft.accountId, draft.roomId);
       } finally {
         inFlight.current.delete(key);
@@ -247,6 +266,8 @@ export function ApprovalPane() {
   );
 
   const isEmpty = rows.length === 0;
+  // Another program's draft waits: the pane is not empty, whatever the person wrote.
+  const drafted = useDraftedCount() > 0;
 
   return (
     <section
@@ -265,7 +286,10 @@ export function ApprovalPane() {
       </header>
 
       <ScrollArea className="min-h-0 flex-1">
-        {isEmpty && queryFailed ? (
+        <DraftedSection />
+        {isEmpty && drafted && !queryFailed ? (
+          <div className="pb-6" />
+        ) : isEmpty && queryFailed ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 p-10">
             <p className="max-w-md text-center text-muted-foreground text-sm">
               Couldn't load pending drafts.

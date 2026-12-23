@@ -32,6 +32,9 @@
  * notable tag (best-effort, no optimistic overlay). While the user has zero
  * favourites a one-time muted hint (UX-DR13) sits by the Favorite item explaining
  * the section; it disappears once any favourite exists.
+ *
+ * "Open in its own window" (D-53) opens the chat in the messages window, beside this
+ * list and whatever it shows. A phone has one window, so the item is not there.
  */
 
 import { AtSign, BellOff, Pencil } from "lucide-react";
@@ -72,6 +75,7 @@ import {
   unfavoriteRoom,
   unpinRoom,
 } from "@/lib/ipc/client";
+import { hasMessagesWindow, openRoom } from "@/lib/open-room";
 import { useBridgeHealth } from "@/lib/stores/bridge-health";
 import { useHasDraft } from "@/lib/stores/drafts";
 import { useFavoritesRoomsStore } from "@/lib/stores/favorites-rooms";
@@ -270,6 +274,8 @@ export const ChatRow = forwardRef<HTMLButtonElement, ChatRowProps>(function Chat
       new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX, clientY }),
     );
   };
+  // Fixed for the process, as every platform fact is.
+  const ownWindow = hasMessagesWindow();
   // ≥44pt menu items on the phone tier (the long-press menu is a touch target).
   const menuItemClass = phone ? "min-h-11" : undefined;
 
@@ -492,6 +498,14 @@ export const ChatRow = forwardRef<HTMLButtonElement, ChatRowProps>(function Chat
         ) : (
           <ContextMenuItem className={menuItemClass} onSelect={onMarkUnread}>
             Mark unread
+          </ContextMenuItem>
+        )}
+        {ownWindow && (
+          <ContextMenuItem
+            className={menuItemClass}
+            onSelect={() => openRoom({ accountId: room.accountId, roomId: room.roomId })}
+          >
+            Open in its own window
           </ContextMenuItem>
         )}
         <ContextMenuSeparator />

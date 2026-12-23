@@ -219,6 +219,8 @@ beforeEach(() => {
   roomNetworkLabel.mockResolvedValue(null);
   markRoomRead.mockReset();
   markRoomRead.mockResolvedValue(undefined);
+  // The window the person uses: nothing is marked read in another (D-53).
+  window.dispatchEvent(new Event("focus"));
   releaseReceipt.mockReset();
   releaseReceipt.mockResolvedValue(undefined);
   couplingCaveats.mockReset();
@@ -2344,7 +2346,7 @@ describe("ConversationPane — Incognito control (Story 8.2)", () => {
     );
   });
 
-  it("offers no public release until the chat's own view is open (D-52)", async () => {
+  it("offers no public release until the chat's own view is open (D-53)", async () => {
     couplingCaveats.mockResolvedValue([]);
     let opened: (view: number) => void = () => {};
     subscribeTimeline.mockImplementation(

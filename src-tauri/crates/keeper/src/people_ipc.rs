@@ -1,4 +1,4 @@
-//! The rooms a person's addresses lead to, for the People place (D-52):
+//! The rooms a person's addresses lead to, for the People place (D-53):
 //! `keeper_core::account::people` reads the addresses, this file is the call site.
 
 use keeper_core::account::people::HandleRoomsVm;

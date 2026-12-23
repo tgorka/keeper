@@ -426,9 +426,11 @@ async fn dropping_the_watch_closes_its_connection() {
 #[tokio::test]
 async fn reconnect_pauses_grow_and_start_again_after_live() {
     let (scene, _) = connected().await;
+    let first = Duration::from_millis(50);
+    let bound = Duration::from_millis(800);
     let mut timing = fake::timing();
-    timing.backoff_first = Duration::from_millis(50);
-    timing.backoff_max = Duration::from_millis(400);
+    timing.backoff_first = first;
+    timing.backoff_max = bound;
     let provider = crate::T3Server::with(
         scene.config(scene.environment()),
         timing,
@@ -446,10 +448,13 @@ async fn reconnect_pauses_grow_and_start_again_after_live() {
             .then(|| fake::Resp::empty(503))
     });
     let again = Arc::clone(&refuse);
+    let live = Arc::new(Mutex::new(None::<usize>));
+    let (went_live, seen) = (Arc::clone(&live), Arc::clone(&attempts));
     scene.server.on_ws(move |ws| {
         let Some(frame) = ws.request() else { return };
         // Live once, then lost, and refused again.
         again.store(true, Ordering::SeqCst);
+        *lock(&went_live) = Some(lock(&seen).len() - 1);
         ws.chunk(&frame["id"], json!([{ "kind": "synchronized" }]));
         std::thread::sleep(Duration::from_millis(50));
     });
@@ -457,7 +462,7 @@ async fn reconnect_pauses_grow_and_start_again_after_live() {
     let wait_for = |count: usize| {
         let attempts = Arc::clone(&attempts);
         async move {
-            for _ in 0..200 {
+            for _ in 0..500 {
                 if lock(&attempts).len() >= count {
                     return;
                 }
@@ -482,29 +487,30 @@ async fn reconnect_pauses_grow_and_start_again_after_live() {
         let at = lock(&attempts);
         at[from..to].windows(2).map(|w| w[1] - w[0]).collect()
     };
+    // Each attempt waits out its pause, twice the last up to the bound. A busy
+    // device makes it later, never earlier, so only the longest is held to a
+    // time: without the bound it would be twice as long at least.
     let growing = gaps(0, 7);
-    // Two pauses at the bound differ by how busy the device is.
-    let slack = Duration::from_millis(100);
-    for pair in growing.windows(2) {
-        assert!(pair[1] + slack >= pair[0], "{growing:?}");
+    let pauses = [1, 2, 4, 8, 16, 16].map(|times| first * times);
+    assert_eq!(pauses[5], bound);
+    for (gap, pause) in growing.iter().zip(pauses) {
+        assert!(*gap >= pause, "{growing:?}");
     }
-    assert!(
-        growing
-            .iter()
-            .all(|gap| *gap <= Duration::from_millis(400) + Duration::from_millis(150)),
-        "{growing:?}"
-    );
-    assert!(
-        *growing.last().expect("a gap") >= Duration::from_millis(350),
-        "{growing:?}"
-    );
-    let live_at = lock(&attempts).len();
+    assert!(growing[5] < bound * 2, "{growing:?}");
     refuse.store(false, Ordering::SeqCst);
+    let live_at = loop {
+        if let Some(at) = *lock(&live) {
+            break at;
+        }
+        let next = lock(&attempts).len() + 1;
+        wait_for(next).await;
+    };
     wait_for(live_at + 3).await;
-    // From `live_at` on: the attempt that went live, then refused ones.
-    let made = lock(&attempts).len();
-    let after = gaps(live_at, made);
-    assert!(after[0] < Duration::from_millis(250), "{after:?}");
-    assert!(after[1] < Duration::from_millis(300), "{after:?}");
+    // The attempt that went live, then two refused: had the pauses not started
+    // again, each would come the bound after the one before at the soonest.
+    let after = gaps(live_at, live_at + 3);
+    for (gap, pause) in after.iter().zip([first, first * 2]) {
+        assert!(*gap >= pause && *gap < bound, "{after:?}");
+    }
     driving.abort();
 }

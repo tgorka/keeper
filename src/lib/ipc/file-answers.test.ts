@@ -1,4 +1,4 @@
-/** What a file answers reaches Rust under the names `ipc.rs` reads (D-52; Companion E05 S3). */
+/** What a file answers reaches Rust under the names `ipc.rs` reads (D-53; Companion E05 S3). */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";

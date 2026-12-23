@@ -91,6 +91,9 @@ pub struct SettingsAnswer {
     pub enabled: bool,
     /// The reach list: the domains the socket reaches.
     pub domains: Vec<WirePair>,
+    /// The group domains the socket reaches, for reading only.
+    #[serde(default)]
+    pub group_domains: Vec<WirePair>,
     /// How a change through the socket lands.
     pub writes: WriteModeName,
     /// The notes vaults the socket reads, by id.
@@ -123,9 +126,13 @@ pub struct SettingsAnswer {
 pub struct HeldDomain {
     pub server: String,
     pub domain: String,
-    /// Why it may not join the reach list now; `None` when it may.
+    /// Why it may not join its list now; `None` when it may.
     #[serde(default)]
     pub eligible: Option<String>,
+    /// Its list is the group domains' (`group_domains`), not the person's own
+    /// (`domains`).
+    #[serde(default)]
+    pub group: bool,
 }
 
 /// `wire.settings_set`'s input: a field left out stays as it is.
@@ -136,6 +143,8 @@ pub struct SettingsChange {
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domains: Option<Vec<WirePair>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_domains: Option<Vec<WirePair>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writes: Option<WriteModeName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

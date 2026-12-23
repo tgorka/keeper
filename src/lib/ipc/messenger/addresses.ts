@@ -1,4 +1,4 @@
-/** A room's address and the rooms it leads to (D-52): for drafts, sessions and open rooms alike. */
+/** A room's address and the rooms it leads to (D-53): for drafts, sessions and open rooms alike. */
 import { invoke } from "@/lib/ipc/client";
 import type { AddressVm } from "@/lib/ipc/gen/AddressVm";
 

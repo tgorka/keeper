@@ -32,7 +32,7 @@
 //!   dispatch carries a caller-supplied user-initiated trigger, not that the function
 //!   is private.)
 //! - **Agents may *propose*; only the *user* approves.** An agent contributes by
-//!   leaving a draft through keeper's own door (`messages.draft`, D-52) — a proposal
+//!   leaving a draft through keeper's own door (`messages.draft`, D-53) — a proposal
 //!   is a stored draft, never a dispatch. It is kept on this device, apart from the
 //!   person's own unsent text, and never as `dev.keeper.draft` account data: that
 //!   lies unencrypted on the homeserver and would overwrite the person's draft.
@@ -168,7 +168,7 @@ impl MessageKind {
 /// trim-guard; an empty `text` is treated as a no-op here defensively (`None`).
 ///
 /// `thread` is the event at the root of the thread it was written in, `None` for the
-/// room (D-52): where the message goes, and no more a trigger than [`MessageKind`].
+/// room (D-53): where the message goes, and no more a trigger than [`MessageKind`].
 pub async fn submit(
     timeline: &Timeline,
     text: &str,

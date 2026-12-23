@@ -1,5 +1,5 @@
 /**
- * What a message in a room says of its thread (D-52; Companion E05 S3): under the message a thread
+ * What a message in a room says of its thread (D-53; Companion E05 S3): under the message a thread
  * begins with, how many answered, who last and when; under an answer, that it is in one. Either opens
  * the thread. The words come from Rust's own count, and nothing here counts.
  */

@@ -1,4 +1,4 @@
-//! Who reaches the messages module from outside keeper (D-52, Companion E05 S1,
+//! Who reaches the messages module from outside keeper (D-53, Companion E05 S1,
 //! E05-REQ-08): over a running `keeperd`'s real socket, every operation of its
 //! catalogue through each door, in each write mode, the browser's door on and
 //! off. Only `messages.draft`, and only through the command line and MCP.
@@ -69,11 +69,30 @@ type Answered = Result<Value, [String; 3]>;
 
 /// What the module itself answers `id`, asked by a program or by the person, once
 /// nothing in front of it refused: **the one place the drafts' story changes**.
-/// While nothing is built each says so, by its reason and in its sentence.
+/// A program's draft waits, and the person leaves none (`tests_drafts.rs` asks who
+/// gets which); the person reads the list, and settles no draft that is not there.
 fn the_modules_own(id: &str, answered: Answered) {
-    let unbuilt = MessagesReason::DraftsUnavailable;
-    let said = ["UNAVAILABLE", unbuilt.as_str(), unbuilt.sentence()];
-    assert_eq!(answered, Err(said.map(str::to_owned)), "{id}");
+    let refused =
+        |reason: &str, sentence: &str| Err(["NOT_FOUND", reason, sentence].map(str::to_owned));
+    match (id, answered) {
+        (DRAFT, Ok(answer)) => {
+            let draft = answer["draft"].as_str().expect("an id");
+            assert_eq!(answer, json!({"draft": draft, "state": "waiting"}));
+        }
+        (DRAFT, answer) => {
+            let sentence = "a draft is left through the command line or MCP";
+            assert_eq!(answer, refused("unknown_operation", sentence));
+        }
+        (SETTLE, answer) => {
+            let unknown = MessagesReason::UnknownDraft;
+            assert_eq!(answer, refused(unknown.as_str(), unknown.sentence()));
+        }
+        (_, answer) => {
+            let answer = answer.expect("the list");
+            assert!(answer["revision"].is_u64(), "{id}");
+            assert_eq!(answer["drafts"], json!([]), "{id}");
+        }
+    }
 }
 
 async fn call(wire: &Client, id: &str, door: Door) -> Result<Value, WireError> {

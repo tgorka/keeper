@@ -36,6 +36,9 @@ export const WIRE_WEB_SENTENCE =
   "keeper's browser extension reads what keeper's window shows and can only propose changes; decisions stay in keeper's window.";
 export const WIRE_REACH_TITLE = "Domains it reaches";
 export const WIRE_REACH_EMPTY = "No domain of yours alone is held on this device yet.";
+export const WIRE_GROUPS_TITLE = "Group domains it reads";
+export const WIRE_GROUPS_SENTENCE =
+  "A group's domain holds what every member put there: their notes, files and agent conversations as well as yours. List one here and every program running as you can read it and may send it anywhere. None can change it, whatever you choose below. This device only.";
 export const WIRE_VAULTS_TITLE = "Notes it reads";
 export const WIRE_VAULTS_EMPTY = "No notes vault is held on this device.";
 export const WIRE_WRITES_TITLE = "Changes through the socket";
@@ -49,12 +52,13 @@ export const WIRE_WRITE_SENTENCES: Record<
   },
   propose: {
     label: "Ask me",
-    sentence: "A change becomes a proposal you approve or reject here.",
+    sentence:
+      "A change becomes a proposal you approve or reject here. An agent may also draft a message: it waits in Approvals, and only you send it.",
   },
   apply: {
     label: "Apply as mine",
     sentence:
-      "Anything running as you can change the graph in your name, except verifying a claim and changing the graph's guidance and vocabulary.",
+      "Anything running as you can change the graph in your name, except verifying a claim and changing the graph's guidance and vocabulary. A message an agent drafts still waits for you in Approvals.",
   },
 };
 export const WIRE_EGRESS =
@@ -339,9 +343,44 @@ function ProposalCard({ proposal }: { proposal: WireProposalVm }) {
   );
 }
 
+function ReachList({
+  entries,
+  disabled,
+  onToggle,
+}: {
+  entries: ReadonlyArray<WireReachVm>;
+  disabled: boolean;
+  onToggle: (entry: WireReachVm, listed: boolean) => void;
+}) {
+  return (
+    <ul className="space-y-2">
+      {entries.map((entry) => (
+        <li key={`${entry.server}\0${entry.domain}`} className="space-y-0.5 text-sm">
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              aria-label={`List ${entry.domain} on ${entry.server}`}
+              checked={entry.listed}
+              disabled={disabled || (entry.reason !== null && !entry.listed)}
+              onChange={(event) => onToggle(entry, event.target.checked)}
+            />
+            <span>
+              {entry.domain} — {entry.server}
+            </span>
+          </label>
+          {entry.reason !== null ? (
+            <p className="pl-6 text-xs text-muted-foreground">{entry.reason}</p>
+          ) : null}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function LocalApiSection({ open }: { open: boolean }) {
   const isReduced = useIsReducedCapabilityPlatform();
   const headingId = useId();
+  const groupsHeadingId = useId();
   const writesHeadingId = useId();
   const surfacesSentenceId = useId();
   const webSentenceId = useId();
@@ -430,6 +469,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
     enabled?: boolean;
     writes?: string;
     domains?: Array<{ server: string; domain: string }>;
+    groupDomains?: Array<{ server: string; domain: string }>;
     vaults?: string[];
     surfaces?: boolean;
     web?: boolean;
@@ -462,12 +502,14 @@ export function LocalApiSection({ open }: { open: boolean }) {
     if (settings === null) {
       return;
     }
-    const domains = settings.domains
+    // The groups' list and the person's own are two settings: a tick writes its own alone.
+    const pairs = settings.domains
+      .filter((item) => item.group === entry.group)
       .filter((item) =>
         item.server === entry.server && item.domain === entry.domain ? listed : item.listed,
       )
       .map(({ server, domain }) => ({ server, domain }));
-    void applySettings({ domains });
+    void applySettings(entry.group ? { groupDomains: pairs } : { domains: pairs });
   }
 
   function toggleVault(entry: WireVaultVm, ticked: boolean) {
@@ -479,6 +521,9 @@ export function LocalApiSection({ open }: { open: boolean }) {
       .map((item) => item.id);
     void applySettings({ vaults });
   }
+
+  const ownDomains = settings?.domains.filter((entry) => !entry.group) ?? [];
+  const groupDomains = settings?.domains.filter((entry) => entry.group) ?? [];
 
   return (
     <section aria-labelledby={headingId} className="space-y-4">
@@ -564,32 +609,26 @@ export function LocalApiSection({ open }: { open: boolean }) {
 
           <div className="space-y-2">
             <h4 className="text-sm font-medium">{WIRE_REACH_TITLE}</h4>
-            {settings.domains.length === 0 ? (
+            {ownDomains.length === 0 ? (
               <p className="text-sm text-muted-foreground">{WIRE_REACH_EMPTY}</p>
             ) : (
-              <ul className="space-y-2">
-                {settings.domains.map((entry) => (
-                  <li key={`${entry.server}\0${entry.domain}`} className="space-y-0.5 text-sm">
-                    <label className="flex items-center gap-2">
-                      <input
-                        type="checkbox"
-                        aria-label={`List ${entry.domain} on ${entry.server}`}
-                        checked={entry.listed}
-                        disabled={saving || locked || (entry.reason !== null && !entry.listed)}
-                        onChange={(event) => toggleDomain(entry, event.target.checked)}
-                      />
-                      <span>
-                        {entry.domain} — {entry.server}
-                      </span>
-                    </label>
-                    {entry.reason !== null ? (
-                      <p className="pl-6 text-xs text-muted-foreground">{entry.reason}</p>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
+              <ReachList entries={ownDomains} disabled={saving || locked} onToggle={toggleDomain} />
             )}
           </div>
+
+          {groupDomains.length > 0 ? (
+            <section aria-labelledby={groupsHeadingId} className="space-y-2">
+              <h4 id={groupsHeadingId} className="text-sm font-medium">
+                {WIRE_GROUPS_TITLE}
+              </h4>
+              <p className="text-xs text-muted-foreground">{WIRE_GROUPS_SENTENCE}</p>
+              <ReachList
+                entries={groupDomains}
+                disabled={saving || locked}
+                onToggle={toggleDomain}
+              />
+            </section>
+          ) : null}
 
           <div className="space-y-2">
             <h4 className="text-sm font-medium">{WIRE_VAULTS_TITLE}</h4>

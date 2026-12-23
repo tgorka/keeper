@@ -765,7 +765,7 @@ describe("Composer persistent drafts (Story 7.1)", () => {
     expect(screen.getByText(DRAFT_NOT_SAVED)).toBeInTheDocument();
   });
 
-  it("clears the draft (row + marker) when the body trims to empty", () => {
+  it("clears the draft (row + marker) when the body trims to empty", async () => {
     vi.useFakeTimers();
     try {
       render(<Composer accountId={ACCT} roomId={ROOM} onSend={vi.fn()} />);
@@ -774,7 +774,7 @@ describe("Composer persistent drafts (Story 7.1)", () => {
       fireEvent.change(textarea, { target: { value: "   " } });
       expect(draftsStore.getState().keys.has(`${ACCT} ${ROOM}`)).toBe(false);
 
-      vi.advanceTimersByTime(200);
+      await vi.advanceTimersByTimeAsync(200);
       expect(clearDraft).toHaveBeenCalledWith(ACCT, ROOM);
     } finally {
       vi.runOnlyPendingTimers();

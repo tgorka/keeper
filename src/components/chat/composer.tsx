@@ -44,6 +44,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { toast } from "sonner";
 import {
   MENTION_MENU_LABEL,
   MENTION_PREVIEW_FAILED,
@@ -91,8 +92,9 @@ import {
   useConversationComposer,
   useConversationStores,
 } from "@/lib/stores/conversation-stores";
-import { draftsStore, useRemoteDraft } from "@/lib/stores/drafts";
+import { draftsStore, useRemoteDraft, writesDraft } from "@/lib/stores/drafts";
 import { useIncognito } from "@/lib/stores/incognito";
+import { outboxStore } from "@/lib/stores/outbox";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 
@@ -129,7 +131,7 @@ interface ComposerProps {
   transport?: "matrix" | "session";
   /**
    * Whether the text in the field is the room's draft: restored, saved and mirrored by
-   * account and room. A Matrix composer's is; a thread's is not (D-52), so its text never
+   * account and room. A Matrix composer's is; a thread's is not (D-53), so its text never
    * replaces the room's and lives as long as the thread is open ({@link onDraftChange}).
    * Read once, when the composer mounts.
    */
@@ -267,6 +269,21 @@ const DRAFT_SAVE_DEBOUNCE_MS = 200;
  */
 const DRAFT_MIRROR_DEBOUNCE_MS = 1000;
 
+/** So many characters of a draft Rust keeps, with a note after them (`cap_draft_body`). */
+const DRAFT_KEEPS = 16_384;
+
+/** Whether a kept draft that reads `row` is `text`. */
+const isKeptAs = (row: string, text: string | null): boolean =>
+  row === text ||
+  (text !== null && text.length > DRAFT_KEEPS && row.startsWith(text.slice(0, DRAFT_KEEPS)));
+
+/** `back`, which Undo gave back, before `theirs`, which has it already where it stands there first. */
+const givenBack = (back: string, theirs: string): string => {
+  const rest = theirs.trim();
+  if (rest === "") return back;
+  return rest === back.trim() || rest.startsWith(`${back}\n\n`) ? theirs : `${back}\n\n${rest}`;
+};
+
 /**
  * What the composer says when its draft could not be saved (Epic 100, R387):
  * leaving the chat or reloading would lose the words, so the person is told
@@ -274,6 +291,13 @@ const DRAFT_MIRROR_DEBOUNCE_MS = 1000;
  */
 export const DRAFT_NOT_SAVED =
   "keeper couldn't save this draft, so it is kept only while this chat stays open.";
+
+/**
+ * What the person reads when they left the chat while they chose files for it: those are not
+ * attached to the chat now open.
+ */
+export const FILES_NOT_ATTACHED =
+  "The files you chose were not attached: the chat changed while you chose them.";
 
 /**
  * How long a pasted or picked batch may take to be read before it fails with its read-error
@@ -385,7 +409,7 @@ export function Composer({
   // Rust-resolved VM; drives the violet composer focus ring while it applies.
   const incognitoEffective = useIncognito(accountId, roomId)?.effective ?? false;
   // This conversation's composer state and tray: the chat's, or the notes dock's.
-  const { composer, attachments: tray } = useConversationStores();
+  const { composer, attachments: tray, timeline } = useConversationStores();
 
   // The textarea handle, focused programmatically when the composer store's focus
   // nonce is *bumped* (Story 6.6 — e.g. after a new chat is resolved and opened).
@@ -488,6 +512,15 @@ export function Composer({
   // finishes after a newer one for the same chat neither clears nor sets that
   // chat's failure line (R410).
   const draftWrites = useRef(new Map<string, number>());
+  // Two windows may show this chat, and both keep their text in its one kept draft
+  // (D-53). What was written here last and neither sent nor emptied; and the kept
+  // draft as this composer read or saved it, and as it is saving it: one that reads
+  // otherwise is the other window's.
+  const written = useRef<{ text: string; atMs: number } | null>(null);
+  const ownDraft = useRef<{ kept: string | null; saving: string | null }>({
+    kept: null,
+    saving: null,
+  });
   // Cross-device mirror (Story 7.2, AD-15) runs on its own looser debounce, off the
   // keystroke path. `pendingMirror` holds the body a debounced mirror will write;
   // `null` means nothing is queued. Best-effort — never blocks or fails local persistence.
@@ -551,6 +584,21 @@ export function Composer({
     [flushMirror],
   );
 
+  /** Delete this composer's kept draft, and leave there what another window wrote (D-53). */
+  const clearOwnDraft = useCallback(async (a: string, r: string) => {
+    const latest = () => draftWrites.current.get(`${a}\u0000${r}`);
+    const asked = latest();
+    const row = await loadDraft(a, r).catch(logFailure("composer.loadDraft"));
+    // Written on meanwhile, and saved: it is this composer's again.
+    if (latest() !== asked) return;
+    const { kept, saving } = ownDraft.current;
+    if (row && !isKeptAs(row, kept) && !isKeptAs(row, saving)) {
+      draftsStore.getState().mark(a, r, true);
+      return;
+    }
+    await clearDraft(a, r);
+  }, []);
+
   /** Persist the queued draft now (trimmed-empty deletes the row). Fire-and-forget. */
   const flushDraft = useCallback(() => {
     if (!matrixDrafts.current) return;
@@ -589,12 +637,16 @@ export function Composer({
       }
     };
     if (trimmed.length > 0) {
-      void saveDraft(a, r, trimmed).then(landed, failed("composer.saveDraft"));
+      ownDraft.current.saving = trimmed;
+      void saveDraft(a, r, trimmed).then(() => {
+        ownDraft.current.kept = trimmed;
+        landed();
+      }, failed("composer.saveDraft"));
     } else {
-      void clearDraft(a, r).then(landed, failed("composer.clearDraft"));
+      writesDraft(clearOwnDraft(a, r).then(landed, failed("composer.clearDraft")));
     }
     draftsStore.getState().mark(a, r, trimmed.length > 0);
-  }, []);
+  }, [clearOwnDraft]);
 
   /**
    * Delete the persisted draft + its marker after a successful send / composer clear
@@ -614,20 +666,23 @@ export function Composer({
     // was lost after the message was sent.
     const key = `${a}\u0000${r}`;
     draftWrites.current.set(key, (draftWrites.current.get(key) ?? 0) + 1);
-    void clearDraft(a, r).catch(logFailure("composer.clearDraft"));
+    written.current = null;
+    writesDraft(clearOwnDraft(a, r).catch(logFailure("composer.clearDraft")));
     draftsStore.getState().mark(a, r, false);
     // Nothing is left to save, so nothing is left unsaved.
     setUnsavedDraft(null);
     // Tombstone the cross-device mirror too (Story 7.2) so other devices stop showing
     // the sent/cleared draft. Best-effort — never blocks the send/clear path.
     clearMirror();
-  }, [clearMirror]);
+  }, [clearMirror, clearOwnDraft]);
 
   /** Queue `body` for a ~200 ms debounced persist, updating the marker immediately. */
   const scheduleDraftSave = useCallback(
     (body: string) => {
       if (!matrixDrafts.current) return;
       pendingDraft.current = body;
+      const text = body.trim();
+      written.current = text === "" ? null : { text, atMs: Date.now() };
       // The inbox marker reflects the live composer state at once (not after the debounce)
       // so the amber pencil never lags a keystroke; the DB write is what is debounced.
       draftsStore.getState().mark(accountIdRef.current, roomIdRef.current, body.trim().length > 0);
@@ -717,8 +772,8 @@ export function Composer({
   // returns the held body and the pill calls `composer.restore(accountId, roomId,
   // body)`, bumping `restoreNonce`. Apply it here, establishing the composer text
   // (latching `restoreConsumed` so a late mount-restore can't clobber it) and persisting
-  // it as the durable draft — replacing current composer content per the documented
-  // "restored text is the user's most recent intent" trade-off. Seeded to the current
+  // it as the durable draft. What the person is writing stays, after it (D-53): the message
+  // may have gone from Approvals, which never emptied this field. Seeded to the current
   // nonce so a fresh mount does not self-apply a stale, already-consumed restore. The
   // restore only applies when its target matches this composer's chat, so a restore that
   // resolves after the user switched rooms never lands in the wrong room's composer.
@@ -741,9 +796,27 @@ export function Composer({
       return;
     }
     restoreConsumed.current = true;
-    setDraft(body);
-    setError(null);
-    scheduleDraftSave(body);
+    const own = [body, ownDraft.current.kept, ownDraft.current.saving];
+    const isOwn = (kept: string) => own.some((text) => isKeptAs(kept, text));
+    const put = (text: string) => {
+      ownDraft.current.kept = text;
+      setDraft(text);
+      setError(null);
+      scheduleDraftSave(text);
+    };
+    const written = draftRef.current;
+    const text = givenBack(body, written);
+    put(text);
+    if (!matrixDrafts.current) return;
+    // Rust put it before what was kept for the chat (`cancel_held_send`). Written in another
+    // window, or before this one showed the chat, that stays as well.
+    loadDraft(target.accountId, target.roomId).then((row) => {
+      if (!row || isOwn(row)) return;
+      const rest = row.startsWith(`${body}\n\n`) ? row.slice(body.length + 2) : row;
+      if (isOwn(rest)) return;
+      const now = draftRef.current;
+      put(givenBack(now === written ? text : now, rest));
+    }, logFailure("composer.loadDraft"));
   }, [restoreNonce, scheduleDraftSave, composer]);
 
   // Restore the persisted draft and reconcile the remote mirror once on mount (Story
@@ -780,6 +853,7 @@ export function Composer({
         // Restore the local draft (7.1). If a differing remote exists, offer it — local
         // wins, remote is only surfaced for one-tap adoption.
         setDraft(localBody);
+        ownDraft.current.kept = localBody;
         if (remoteBody !== null && remoteBody !== localBody) {
           setRemoteOffer(remoteBody);
         }
@@ -829,6 +903,27 @@ export function Composer({
     setRemoteOffer(remoteBody);
   }, [remoteDraft, adoptRemote, inEdit]);
 
+  // What was written here may have been sent from another window, which read it from the kept
+  // draft (D-53): it shows as said since, or waits there for Undo, and is not kept again below.
+  // Asked in the layout phase: after it the open chat empties its timeline as it goes.
+  useLayoutEffect(
+    () => () => {
+      if (written.current === null) return;
+      const { text, atMs } = written.current;
+      const held = outboxStore.getState().rooms.get(`${accountIdRef.current} ${roomIdRef.current}`);
+      const said = timeline
+        .getState()
+        .items.some(
+          (item) =>
+            item.kind === "message" && item.isOwn && item.body === text && item.timestamp >= atMs,
+        );
+      if (said || held?.some((row) => row.body === text && row.heldAtMs >= atMs)) {
+        written.current = null;
+      }
+    },
+    [timeline],
+  );
+
   // Flush the pending debounced save AND the pending cross-device mirror on unmount
   // (room switch / composer close) so the latest keystroke is durable and mirrored even
   // if it fell inside a debounce window (Story 7.1 + 7.2). The mirror flush is
@@ -837,6 +932,21 @@ export function Composer({
     () => () => {
       flushDraft();
       flushMirror();
+      // A message sent from another window deleted the draft both keep, and what was written
+      // here went with it (D-53): it is kept again. So is a message that is on its way from here,
+      // for nobody knows yet whether it goes: once it went, `clearPersistedDraft` deletes it.
+      const text = written.current?.text;
+      if (text === undefined) return;
+      const [a, r] = [accountIdRef.current, roomIdRef.current];
+      const kept = loadDraft(a, r)
+        .then(async (row) => {
+          if (row) return;
+          ownDraft.current.saving = text;
+          await saveDraft(a, r, text);
+          draftsStore.getState().mark(a, r, true);
+        })
+        .catch(logFailure("composer.keepWritten"));
+      writesDraft(kept);
     },
     [flushDraft, flushMirror],
   );
@@ -863,11 +973,13 @@ export function Composer({
    * else — text typed during a slow send, or while Rust read a `/` line — is the
    * person's next message: its text, its queued save and its mirror are left
    * exactly as they are.
+   *
+   * Answers whether the line is spent; `false` when it failed and stands there still.
    */
   async function send(
     context: SendContext,
     message?: { body: string; emote: boolean; line: string },
-  ) {
+  ): Promise<boolean> {
     // An edit sends onto an existing message and must not touch this room's
     // persistent draft, so it restores the pre-edit text instead of clearing
     // (Story 7.1). A reply/text send owns the draft and clears it.
@@ -888,7 +1000,7 @@ export function Composer({
     ) {
       // Whitespace-only with no attachment / disabled / in-flight / a pasted or picked file
       // still being read (it belongs to this message, R1071C-04): never dispatch.
-      return;
+      return true;
     }
     // A dispatch consumes/replaces the composer content; a late mount restore must not
     // resurrect a just-sent draft into the emptied composer. (Story 7.1)
@@ -955,6 +1067,7 @@ export function Composer({
           spendDraft(ran);
         }
       }
+      return true;
     } catch (raw) {
       // Enqueue-time failure produces no timeline echo to fall back on, so surface an
       // honest inline error (AD-21) and keep the draft/tray so the user can resend.
@@ -986,6 +1099,7 @@ export function Composer({
       if (owned && !wasEdit && draftIs(ran)) {
         scheduleDraftSave(roomDraft());
       }
+      return false;
     } finally {
       setSending(false);
     }
@@ -1020,6 +1134,8 @@ export function Composer({
     alive.current = true;
     return () => {
       alive.current = false;
+      // The files still being read are this room's, and the tray is the next room's from here on.
+      for (const batch of readingRef.current) batch.cancel();
     };
   }, []);
 
@@ -1057,8 +1173,15 @@ export function Composer({
     clearPersistedDraft();
   }
 
-  /** Obey what Rust said `ran`, a `/` line submitted in `context`, is. */
-  async function obey(answer: ChatCommandPreviewVm, ran: string, context: SendContext) {
+  /**
+   * Obey what Rust said `ran`, a `/` line submitted in `context`, is. Answers as {@link send} does:
+   * whether the line is spent.
+   */
+  async function obey(
+    answer: ChatCommandPreviewVm,
+    ran: string,
+    context: SendContext,
+  ): Promise<boolean> {
     const verdict = answer.verdict;
     switch (verdict.kind) {
       case "text":
@@ -1070,16 +1193,19 @@ export function Composer({
         if (target !== null && (now?.mode !== target.mode || now.targetKey !== target.targetKey)) {
           // Sent nowhere else: not as a new message, not into another reply.
           setCommandNote({ tone: "failed", message: COMPOSER_CONTEXT_CHANGED });
-          return;
+          return false;
         }
-        await send(context, { body: verdict.text, emote: verdict.kind === "emote", line: ran });
-        return;
+        return await send(context, {
+          body: verdict.text,
+          emote: verdict.kind === "emote",
+          line: ran,
+        });
       }
       case "refusal":
         // The draft stays: it is one keystroke from being right. A refusal is
         // the answer, not a failure, so nothing goes to `keeper.log` (R393).
         setCommandNote({ tone: "failed", message: verdict.message });
-        return;
+        return false;
       case "command": {
         if (verdict.name === "help") {
           spendDraft(ran);
@@ -1090,22 +1216,23 @@ export function Composer({
             return answer;
           });
           setHelp({ rows: all.rows, escapeHint: all.escapeHint });
-          return;
+          return true;
         }
         if (onCommand == null) {
-          return;
+          return false;
         }
         setSending(true);
         try {
           const outcome = await onCommand({ name: verdict.name, args: verdict.args });
           setCommandNote(outcome);
-          if (outcome === null || outcome.tone === "done") {
+          const done = outcome === null || outcome.tone === "done";
+          if (done) {
             spendDraft(ran);
           }
+          return done;
         } finally {
           setSending(false);
         }
-        return;
       }
     }
   }
@@ -1134,19 +1261,21 @@ export function Composer({
     };
     const text = draft.trim();
     if (!commandsEnabled || !text.startsWith("/")) {
-      void send(context).finally(release);
+      composer.getState().submits(send(context).finally(release));
       return;
     }
     setCommandNote(null);
-    void resolve(text)
-      .then((answer) => (alive.current ? obey(answer, text, context) : undefined))
+    const run = resolve(text)
+      .then((answer) => (alive.current ? obey(answer, text, context) : false))
       .catch((raw: unknown) => {
         // The shell could not say what the line was; sending it unresolved is
         // the one thing this must not do.
         menu.fail(raw);
         setCommandNote({ tone: "failed", message: COMPOSER_COMMAND_UNRESOLVED });
+        return false;
       })
       .finally(release);
+    composer.getState().submits(run);
   }
 
   const menu = useSlashMenu({
@@ -1222,7 +1351,7 @@ export function Composer({
 
   /**
    * Open the native file picker and add each chosen path to the tray. Rust opens it, and so knows
-   * what this window may attach (D-52).
+   * what this window may attach (D-53).
    */
   async function pickFiles(filters?: Parameters<typeof attachmentPick>[0]) {
     if (!attachEnabled) {
@@ -1232,6 +1361,11 @@ export function Composer({
       const paths = await attachmentPick(filters);
       if (paths === null) {
         // Dialog cancelled → no-op.
+        return;
+      }
+      if (!alive.current) {
+        // Chosen for a chat that is not here any more: the tray is another one's.
+        toast(FILES_NOT_ATTACHED);
         return;
       }
       tray.getState().addMany(
@@ -1293,7 +1427,7 @@ export function Composer({
    * (R1071C-04). A failed read adds none of the batch and throws for the caller to say so; what
    * was read is dropped. A batch that is cancelled resolves quietly and adds nothing, even when
    * its read finishes later; one still unread after FILE_READ_TIMEOUT_MS fails like a failed
-   * read (R1071C-05).
+   * read (R1071C-05). A batch dies with the room it was read for: leaving it cancels them all.
    */
   async function readIntoTray(label: string, read: () => Promise<PendingAttachment[]>) {
     const id = nextBatch.current++;
@@ -1310,10 +1444,11 @@ export function Composer({
     });
     readingRef.current = [...readingRef.current, { id, label, cancel }];
     setReading(readingRef.current);
+    tray.getState().reads(1);
     try {
       const files = await Promise.race([read(), cancelled, deadline]);
       // Only a batch nobody cancelled joins; a cancelled one's late bytes go nowhere.
-      if (settleBatch(id) && files !== null) {
+      if (settleBatch(id) && files !== null && alive.current) {
         tray.getState().addMany(files);
       }
     } catch (raw) {
@@ -1322,6 +1457,7 @@ export function Composer({
       }
     } finally {
       clearTimeout(timer);
+      tray.getState().reads(-1);
     }
   }
 

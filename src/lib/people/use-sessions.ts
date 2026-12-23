@@ -1,4 +1,4 @@
-/** When what the sessions list is read again (D-52): `sessions.ts` says what is read. */
+/** When what the sessions list is read again (D-53): `sessions.ts` says what is read. */
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useStore } from "zustand";
 import { logFailure } from "@/lib/failure";

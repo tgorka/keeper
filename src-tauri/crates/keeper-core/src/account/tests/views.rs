@@ -1,4 +1,4 @@
-//! D-52 (Companion E05 S1, E05-REQ-07): one room open in more than one view.
+//! D-53 (Companion E05 S1, E05-REQ-07): one room open in more than one view.
 //! Every act carries the view it was made in and meets the message that view
 //! shows; a key of another view or a closed view changes nothing; an act made
 //! in no view never borrows one that shows a thread.
@@ -608,7 +608,9 @@ async fn an_undo_in_a_closed_view_or_another_room_changes_nothing() {
         .await
         .expect("no view was open where it was pressed");
     assert_eq!(undone.line, "held");
-    assert_eq!(kept(&person), (Vec::new(), Some("held".to_owned())));
+    // What was typed since stays, after it.
+    let both = "held\n\ntyped since".to_owned();
+    assert_eq!(kept(&person), (Vec::new(), Some(both)));
     assert!(server.said().is_empty(), "nothing left");
 }
 
