@@ -2692,12 +2692,17 @@
               "id": {
                 "type": "string"
               },
+              "key": {
+                "description": "What a session's README binds the project by in `t3_projects`:\n`<environment>/<project>`. Compare this, never `id`: another server's home\nmay have a project of the same id.",
+                "type": "string"
+              },
               "title": {
                 "type": "string"
               }
             },
             "required": [
               "id",
+              "key",
               "title"
             ],
             "type": "object"
@@ -3338,12 +3343,17 @@
               "id": {
                 "type": "string"
               },
+              "key": {
+                "description": "What a session's README binds the project by in `t3_projects`:\n`<environment>/<project>`. Compare this, never `id`: another server's home\nmay have a project of the same id.",
+                "type": "string"
+              },
               "title": {
                 "type": "string"
               }
             },
             "required": [
               "id",
+              "key",
               "title"
             ],
             "type": "object"
@@ -3695,12 +3705,17 @@
               "id": {
                 "type": "string"
               },
+              "key": {
+                "description": "What a session's README binds the project by in `t3_projects`:\n`<environment>/<project>`. Compare this, never `id`: another server's home\nmay have a project of the same id.",
+                "type": "string"
+              },
               "title": {
                 "type": "string"
               }
             },
             "required": [
               "id",
+              "key",
               "title"
             ],
             "type": "object"

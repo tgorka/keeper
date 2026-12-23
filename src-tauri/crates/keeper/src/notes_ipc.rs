@@ -5487,16 +5487,19 @@ pub async fn notes_attach_sources(
 /// (`attach-file-button.tsx`'s `ATTACH_FROM_COMPUTER_LABEL`).
 pub(crate) const ATTACH_PICK_TITLE: &str = "From this computer";
 
-/// What chooses the files [`notes_attach_pick`] attaches: the native file
-/// dialog, or a test's. `None` is a cancelled dialog.
+/// What chooses the files [`notes_attach_pick`] and a message's
+/// `attachment_pick` attach: the native file dialog, or a test's. `None` is a
+/// cancelled dialog.
 pub(crate) trait FilePicker: Send + Sync {
     fn pick(&self, title: &str) -> keeper_runtime_api::BoxFuture<'static, Option<Vec<PathBuf>>>;
 }
 
 /// The native file dialog, over the window that asked (journey E02 S4
 /// security review, round 4).
-struct NativePicker {
+pub(crate) struct NativePicker {
     app: AppHandle,
+    /// Which files it offers, by a name and their extensions; any with none.
+    filters: Vec<(String, Vec<String>)>,
     #[cfg(desktop)]
     parent: Option<tauri::WebviewWindow>,
 }
@@ -5505,7 +5508,11 @@ impl FilePicker for NativePicker {
     fn pick(&self, title: &str) -> keeper_runtime_api::BoxFuture<'static, Option<Vec<PathBuf>>> {
         use tauri_plugin_dialog::DialogExt as _;
         let (sent, received) = tokio::sync::oneshot::channel();
-        let dialog = self.app.dialog().file().set_title(title);
+        let mut dialog = self.app.dialog().file().set_title(title);
+        for (name, extensions) in &self.filters {
+            let extensions: Vec<&str> = extensions.iter().map(String::as_str).collect();
+            dialog = dialog.add_filter(name, &extensions);
+        }
         #[cfg(desktop)]
         let dialog = match &self.parent {
             Some(parent) => dialog.set_parent(parent),
@@ -5524,6 +5531,31 @@ impl FilePicker for NativePicker {
             )
         })
     }
+}
+
+/// The native file dialog over window `label`, and its hold on that window's one
+/// dialog ([`begin_pick`]); refused over a window the person cannot see
+/// ([`require_shown`]).
+pub(crate) fn native_picker(
+    app: AppHandle,
+    label: &str,
+    filters: Vec<(String, Vec<String>)>,
+) -> Result<(NativePicker, PickOpen), IpcError> {
+    #[cfg(desktop)]
+    let parent = {
+        use tauri::Manager as _;
+        app.get_webview_window(label)
+    };
+    #[cfg(desktop)]
+    require_shown(parent.as_ref().and_then(|window| window.is_visible().ok()))?;
+    let open = begin_pick(label)?;
+    let picker = NativePicker {
+        app,
+        filters,
+        #[cfg(desktop)]
+        parent,
+    };
+    Ok((picker, open))
 }
 
 /// The files `picker` returns, attached to `vault` as
@@ -5567,23 +5599,11 @@ pub async fn notes_attach_pick(
     vault_id: String,
 ) -> Result<Option<Vec<NoteAttachSourceVm>>, IpcError> {
     let vault = vault_of(&vault_id)?;
-    #[cfg(desktop)]
-    let parent = {
-        use tauri::Manager as _;
-        app.get_webview_window(webview.label())
-    };
-    #[cfg(desktop)]
-    require_shown(parent.as_ref().and_then(|window| window.is_visible().ok()))?;
-    let _open = begin_pick(webview.label())?;
-    let picker = NativePicker {
-        app,
-        #[cfg(desktop)]
-        parent,
-    };
+    let (picker, _open) = native_picker(app, webview.label(), Vec::new())?;
     attach_picked(&picker, vault).await
 }
 
-/// The windows a `notes_attach_pick` dialog is open over.
+/// The windows a `notes_attach_pick` or `attachment_pick` dialog is open over.
 static PICKING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
 /// One window's open attach dialog; the window may open another once it drops.

@@ -4210,23 +4210,29 @@ pub fn recording_reveal_folder() -> Result<(), IpcError> {
 /// Cancel a held send by its `id` (Story 8.3): delete the `outbox` row, persist its
 /// body as the Chat's Draft, and return what the composer restores — the line, the
 /// message a held reply answered, a held attachment's staged file (Story 101.3).
-/// `view` is the view the Undo was pressed in: a reply comes back with that view's key.
+/// `view` is the view the Undo was pressed in: a reply comes back with that view's key,
+/// and a view that is closed or shows another room is refused with nothing changed.
 /// Performs **zero** network dispatch. Cancel of an already-dispatched/absent row
 /// is an idempotent no-op that resolves with an empty line. Failures funnel through
 /// [`to_ipc_error`]. The body is never logged.
 #[tauri::command]
 pub async fn cancel_held_send(
+    webview: tauri::Webview,
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
     view: Option<u64>,
     id: String,
 ) -> Result<keeper_core::vm::HeldRestoreVm, IpcError> {
-    state
+    let restored = state
         .accounts
         .cancel_held_send(&state.platform, &account_id, &room_id, view, &id)
         .await
-        .map_err(to_ipc_error)
+        .map_err(to_ipc_error)?;
+    // The staged copy goes back into this window's tray, to be sent from it.
+    let staged = restored.attachment.iter().map(|file| file.path.clone());
+    crate::attach_files::give(webview.label(), staged.map(PathBuf::from));
+    Ok(restored)
 }
 
 /// Subscribe to the held sends for one open Chat (Story 8.3). Reuses the account's live
@@ -4816,12 +4822,14 @@ pub async fn send_retry(
 /// Send a media attachment from an OS file path through the single dispatch gate
 /// (FR-13, FR-41, AD-4, AD-13, Story 3.7). The composer attach button and native
 /// drag-drop both deliver a **path** — Rust reads the file itself, so no media
-/// bytes cross IPC. `caption` is the trimmed composer text (`None` when empty). The
+/// bytes cross IPC. A window other than keeper's main one names only a file it was
+/// given ([`crate::attach_files`]). `caption` is the trimmed composer text (`None` when empty). The
 /// local echo + every send-state transition arrive back over the existing timeline
 /// subscription (no echo is synthesized). An enqueue-time failure funnels through
 /// [`to_ipc_error`] to `SendFailed`.
 #[tauri::command]
 pub async fn send_attachment_path(
+    webview: tauri::Webview,
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
@@ -4829,6 +4837,8 @@ pub async fn send_attachment_path(
     path: String,
     caption: Option<String>,
 ) -> Result<(), IpcError> {
+    let path = Path::new(&path);
+    crate::attach_files::admit(webview.label(), path)?;
     state
         .accounts
         .send_attachment_path(
@@ -4836,7 +4846,7 @@ pub async fn send_attachment_path(
             &account_id,
             &room_id,
             view,
-            std::path::Path::new(&path),
+            path,
             caption.as_deref(),
         )
         .await
@@ -12276,16 +12286,17 @@ pub async fn set_typing(
 /// Release a PUBLIC read receipt on the open room — the explicit "Mark read publicly"
 /// action (Story 8.2, AD-14, FR-45). Delegates to the core, which dispatches exactly
 /// one public `m.read` on the room's latest event through the signals seam regardless
-/// of the effective Incognito policy (the user chose to acknowledge). Best-effort: a
+/// of the effective Incognito policy (the user chose to acknowledge). `view` is the open
+/// room's own, always: no other view of the room is borrowed for it. Best-effort: a
 /// dispatch failure is logged and swallowed in the core (never a UI error), so this
-/// resolves `Ok` even then. A room-not-found / inactive account funnels through
+/// resolves `Ok` even then. A closed view / inactive account funnels through
 /// [`to_ipc_error`] to `TimelineUnavailable`.
 #[tauri::command]
 pub async fn release_receipt(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
-    view: Option<u64>,
+    view: u64,
 ) -> Result<(), IpcError> {
     state
         .accounts

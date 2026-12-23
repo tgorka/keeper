@@ -30,4 +30,13 @@ network: string | null,
 /**
  * The name and the topic the room was given, for whoever changes them.
  */
-name: string | null, topic: string | null, canInvite: boolean, canRename: boolean, };
+name: string | null, topic: string | null, canInvite: boolean, 
+/**
+ * Whether this account may change the name (`m.room.name`).
+ */
+canRename: boolean, 
+/**
+ * Whether it may change the topic (`m.room.topic`): a room may allow the one
+ * and not the other.
+ */
+canSetTopic: boolean, };

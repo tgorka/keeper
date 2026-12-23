@@ -12,6 +12,13 @@ export interface Unbuilt {
   rust: string;
   sentence: string;
   commands: readonly string[];
+  /**
+   * What the messages window will invoke once this part is there, its own commands and keeper's
+   * others alike: `MESSAGES_COMMANDS` grants it already, so no story but the window's edits the gate.
+   * It goes with the list, and then the window's code has to invoke each itself
+   * (`src/test/window-commands.test.ts`).
+   */
+  window?: readonly string[];
 }
 
 /** Handlers that say what `parts` say. */

@@ -70,9 +70,12 @@ pub trait Shell: Send + Sync + 'static {
     /// Files view opens it.
     fn open_files(&self, hq: &Hq, domain: &str) -> Result<Files, String>;
     /// `domain`'s files as this device holds them, with no transfer and no
-    /// subscription, linked or not: what the search index reads texts from,
-    /// which downloads nothing.
+    /// subscription, linked or not: what the search index reads texts from.
     fn open_files_here(&self, hq: &Hq, domain: &str) -> Result<Files, String>;
+    /// `domain` with its transfer and no subscription, for a linked one alone:
+    /// what brings the notes and plain texts the search index lacks into the
+    /// file cache.
+    fn open_files_to_fetch(&self, hq: &Hq, domain: &str) -> Result<Files, String>;
     /// The notes vaults this process holds (AD-56: vault IO is the
     /// shell's).
     fn vaults(&self) -> Arc<dyn NotesVaults>;
@@ -614,12 +617,12 @@ impl Core {
         // of its own: a switch-on binds on an async one.
         self.search.bind({
             let (dir, ports) = (data_dir.to_path_buf(), Arc::clone(shell));
-            move || {
+            move |fetcher| {
                 let Some(hq) = ports.hq() else {
                     return crate::search::Wanted::default();
                 };
                 let (server, _) = server_and_state(&dir);
-                crate::search::domains(&dir, &server, &hq, &ports)
+                crate::search::domains(&dir, &server, &hq, &ports, fetcher)
             }
         });
         *self.bound_to.lock().unwrap_or_else(PoisonError::into_inner) = Some(key);

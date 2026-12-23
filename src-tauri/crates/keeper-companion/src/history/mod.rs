@@ -745,7 +745,7 @@ fn job(
         redactor: Arc::clone(&companion.lent.redactor),
         asked: false,
         yes_ms: 0,
-        key: format!("{environment}/{}", thread.project_id),
+        key: crate::settings::project_key(environment, &thread.project_id),
         base: base(place::id_part(&thread.id, 8)),
         base_whole: base(place::whole_id(&thread.id)),
         date: now.format("%Y-%m-%d").to_string(),

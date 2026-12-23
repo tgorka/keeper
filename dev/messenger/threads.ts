@@ -6,6 +6,7 @@ export const unbuilt: readonly Unbuilt[] = [
     rust: "keeper-core/src/account/threads.rs",
     sentence: "Threads are not available in this version of keeper.",
     commands: ["thread_subscribe"],
+    window: ["thread_subscribe"],
   },
 ];
 

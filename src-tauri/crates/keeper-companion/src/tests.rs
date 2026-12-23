@@ -552,11 +552,18 @@ async fn settings_shows_what_was_found_chosen_and_who_reads() {
         archived,
     };
     bench.companion.listing(|listing| {
-        listing.add_projects(vec![
-            project("p1", "Zebra", false),
-            project("p2", "Apple", false),
-            project("p3", "Gone", true),
-        ]);
+        listing.replace(
+            Snapshot {
+                environment_id: ENVIRONMENT.to_owned(),
+                projects: vec![
+                    project("p1", "Zebra", false),
+                    project("p2", "Apple", false),
+                    project("p3", "Gone", true),
+                ],
+                ..Snapshot::default()
+            },
+            1_000,
+        );
     });
     let mut unknown = drive("files:https://hq.example/work/archive");
     (unknown.readers, unknown.sessions) = (None, None);
@@ -585,6 +592,12 @@ async fn settings_shows_what_was_found_chosen_and_who_reads() {
     assert_eq!(
         titles,
         [("[Apple]", Some("[p2]")), ("[Zebra]", Some("[p1]"))]
+    );
+    let keys: Vec<&str> = shown.projects.iter().map(|p| p.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        [format!("{ENVIRONMENT}/p2"), format!("{ENVIRONMENT}/p1")],
+        "as a session's README binds each"
     );
     let choice = &shown.choices[0];
     assert_eq!(

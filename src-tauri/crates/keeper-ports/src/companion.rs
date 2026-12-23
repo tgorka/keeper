@@ -244,6 +244,9 @@ pub struct ThreadRecord {
 /// The server's whole active state at one sequence.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
+    /// The home of the server that gave it ([`ServerFacts::environment_id`]): the
+    /// ids below are that home's, and another's may be the same.
+    pub environment_id: String,
     pub sequence: u64,
     pub projects: Vec<ProjectRecord>,
     pub threads: Vec<ThreadRecord>,

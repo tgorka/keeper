@@ -646,9 +646,30 @@ mod tests {
         let mut sources = vec![("account.rs".to_owned(), production.to_owned())];
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/account");
         collect(&dir, &mut sources);
-        let tests = dir.join("tests").display().to_string();
-        sources.retain(|(name, _)| !name.starts_with(&tests));
+        sources.retain(|(name, _)| !is_a_test(&dir, name));
         sources
+    }
+
+    /// Whether the source `name` is under `account/tests/`, `dir` being `account/`.
+    fn is_a_test(dir: &std::path::Path, name: &str) -> bool {
+        std::path::Path::new(name).starts_with(dir.join("tests"))
+    }
+
+    /// Whole parts of the path are compared: a production file whose name only
+    /// begins as the folder's is read by the caller gate.
+    #[test]
+    fn only_what_is_under_the_tests_folder_is_left_out() {
+        let dir = std::path::Path::new("src/account");
+        for (name, test) in [
+            ("src/account/tests/views.rs", true),
+            ("src/account/tests/deeper/views.rs", true),
+            ("src/account/tests_helpers.rs", false),
+            ("src/account/tests.rs", false),
+            ("src/account/testsuite/send.rs", false),
+            ("src/account/rooms.rs", false),
+        ] {
+            assert_eq!(is_a_test(dir, name), test, "{name}");
+        }
     }
 
     /// What is wrong with who calls the send gate in `sources`, or nothing.

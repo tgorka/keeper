@@ -17,20 +17,23 @@ use std::sync::Arc;
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use matrix_sdk_ui::sync_service::SyncService;
 use matrix_sdk_ui::timeline::Timeline;
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
 
 use crate::timeline::{self, HistoryAsks, Shows};
 
 /// One open view of a room's timeline: the exact `Arc<Timeline>` that
 /// produced its items (every act of the view reaches it by the view's id,
-/// AD-19, D-52), what of the room it shows, and where the person's ask for
-/// older history reaches its producer.
+/// AD-19, D-52), what of the room it shows, where the person's ask for older
+/// history reaches its producer, and what goes with it.
 pub(super) struct OpenView {
     pub(super) room: OwnedRoomId,
     pub(super) shows: Shows,
     pub(super) timeline: Arc<Timeline>,
     pub(super) asks: HistoryAsks,
+    /// Nothing is ever sent on it: whoever subscribed hears the view close, by
+    /// whatever way, as this is dropped with it.
+    pub(super) closed: watch::Sender<()>,
 }
 
 /// The view `id` while it is open on `room`: what an act of that view acts

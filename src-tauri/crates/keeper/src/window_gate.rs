@@ -114,9 +114,16 @@ pub(crate) const CAPTURE_COMMANDS: &[&str] = &[
 /// session's stone on the map, the messages operations by name
 /// ([`MESSAGES_OPERATIONS`]) and the error report. Not among them: the inbox and
 /// the bridges' health (Rust keeps one subscription of each, the main window's),
-/// signing out, backups, the local socket, accounts, settings, approvals, files,
-/// and what only the map does (a person's rooms, a session's links).
+/// every account's drafts on other devices (`draft_mirror_subscribe`: it hears its
+/// room's alone, `room_drafts_subscribe`), making a group room (the New chat
+/// dialog's, in the main window), signing out, backups, the local socket, accounts,
+/// settings, approvals, files, and what only the map does (a person's rooms, a
+/// session's links). `send_attachment_path` takes from it only a file it was given
+/// ([`crate::attach_files`]): `attachment_pick` is how it asks for one, and no
+/// `dialog` permission is its. `src/test/window-commands.test.ts` holds each name
+/// to what uses it.
 pub(crate) const MESSAGES_COMMANDS: &[&str] = &[
+    "attachment_pick",
     "cancel_held_send",
     "cancel_send",
     "chat_command_preview",
@@ -127,8 +134,6 @@ pub(crate) const MESSAGES_COMMANDS: &[&str] = &[
     "coupling_caveats",
     "delete_draft",
     "delete_message",
-    "draft_mirror_subscribe",
-    "draft_mirror_unsubscribe",
     "edit_history_get",
     "edit_message",
     "frontend_error_report",
@@ -144,7 +149,7 @@ pub(crate) const MESSAGES_COMMANDS: &[&str] = &[
     "palette_query",
     "release_receipt",
     "resolve_timeline_event_key",
-    "room_create",
+    "room_drafts_subscribe",
     "room_invite",
     "room_leave",
     "room_network_label",

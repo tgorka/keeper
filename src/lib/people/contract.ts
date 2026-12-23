@@ -38,7 +38,11 @@ export interface SessionLinks {
   rooms: readonly string[];
   /** Paths of people's notes from the drive's root, as written. */
   people: readonly string[];
-  /** The companion's projects it is of (`t3_projects`): `<environment>/<project>`. */
+  /**
+   * The companion's projects it is of, as `t3_projects` writes them: `<environment>/<project>`. A
+   * conversation is one of the session's when its `project.key` is among them
+   * (`ThreadProjectVm.key`), never by its `project.id`: another environment may have that id too.
+   */
   projects: readonly string[];
 }
 

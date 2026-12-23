@@ -14,7 +14,7 @@
 import { useEffect } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
-import { logFailure } from "@/lib/failure";
+import { sayFailure } from "@/lib/failure";
 import type { HeldRestoreVm, HeldSendVm } from "@/lib/ipc/client";
 import { cancelHeldSend } from "@/lib/ipc/client";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
@@ -168,8 +168,8 @@ function putBack(
  * lands in the room now open, so the next Send there carries nothing of it.
  *
  * `cancelHeldSend` is idempotent in Rust — an already-dispatched (window-elapsed) row
- * comes back empty, so nothing is restored. Errors are logged and swallowed (mirrors
- * the pill): a failed cancel never crashes the affordance and never restores stale
+ * comes back empty, so nothing is restored. A refusal is said and logged: the message is
+ * still held and will go. It never crashes the affordance and never restores stale
  * text. Keeping this in one place stops the pill-undo and delete-undo from drifting
  * apart.
  */
@@ -185,7 +185,7 @@ export async function undoHeldSend(
     id,
     stores.timeline.getState().view,
   ).catch((raw: unknown) => {
-    logFailure("outbox.cancelHeldSend")(raw);
+    sayFailure("outbox.cancelHeldSend", "keeper couldn't take the message back.")(raw);
     return null;
   });
   if (

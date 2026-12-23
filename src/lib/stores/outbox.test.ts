@@ -1,4 +1,5 @@
 import { act, renderHook } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/ipc/client", () => ({
@@ -239,9 +240,12 @@ describe("undoHeldSend (shared undo effect, Story 8.4)", () => {
     expect(composerStore.getState().restoreBody).toBeNull();
   });
 
-  it("swallows a cancel rejection and does not restore (mirrors the pill)", async () => {
-    mockCancel.mockRejectedValue(new Error("boom"));
+  it("says a refused cancel, whose message still goes, and restores nothing (D-52)", async () => {
+    const said = vi.spyOn(toast, "error");
+    mockCancel.mockRejectedValue({ message: "no open timeline for this room" });
     await expect(undoHeldSend("acctA", "!r1", "id1", STORES)).resolves.toBeUndefined();
     expect(composerStore.getState().restoreBody).toBeNull();
+    expect(said).toHaveBeenCalledExactlyOnceWith("no open timeline for this room");
+    said.mockRestore();
   });
 });

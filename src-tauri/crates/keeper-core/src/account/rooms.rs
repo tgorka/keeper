@@ -134,7 +134,11 @@ pub struct RoomPeopleVm {
     pub name: Option<String>,
     pub topic: Option<String>,
     pub can_invite: bool,
+    /// Whether this account may change the name (`m.room.name`).
     pub can_rename: bool,
+    /// Whether it may change the topic (`m.room.topic`): a room may allow the one
+    /// and not the other.
+    pub can_set_topic: bool,
 }
 
 /// The person `address` names: a Matrix id, or `matrix:u/…` as keeper copies it.
@@ -525,6 +529,7 @@ impl AccountManager {
             topic: room.topic(),
             can_invite: changes && levels.user_can_invite(me),
             can_rename: changes && levels.user_can_send_state(me, StateEventType::RoomName),
+            can_set_topic: changes && levels.user_can_send_state(me, StateEventType::RoomTopic),
         })
     }
 
@@ -780,6 +785,39 @@ mod tests {
         assert_eq!(made.refused, []);
     }
 
+    /// E05-REQ-09: one refusal is one person's. The other is invited, and
+    /// trying again asks for the refused one alone, in the same room.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_refused_invitation_does_not_undo_the_other() {
+        let (server, person, _client) = with_room(Vec::new()).await;
+        server.refuse_invite(CY, 403, "M_FORBIDDEN", "@cy takes no invitations.");
+        let made = make(&person, "Trip", &[CY, BEN]).await.expect("made");
+        let refused = InvitationRefusedVm {
+            user_id: CY.to_owned(),
+            reason: "The server refused it: @cy takes no invitations.".to_owned(),
+        };
+        assert_eq!(made.refused, [refused]);
+        let is = |who: &str| server.membership(&made.room_id, who);
+        assert_eq!((is(BEN).as_deref(), is(CY)), (Some("invite"), None));
+
+        server.allow_invite(CY);
+        let again = person.manager.room_invite(ACCOUNT, &made.room_id, CY);
+        again.await.expect("invited");
+        assert_eq!(is(CY).as_deref(), Some("invite"));
+        assert_eq!(server.asked("/createRoom").len(), 1);
+        assert_eq!(server.asked("/invite").len(), 3);
+    }
+
+    /// E05-REQ-10: the name and the topic are two rights.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_room_may_let_a_member_change_the_topic_alone() {
+        let rights = json!({ "users": { BEN: 100 }, "events": { "m.room.topic": 0 } });
+        let held = vec![state("m.room.power_levels", "", BEN, rights, 5)];
+        let (_server, person, _client) = with_room(held).await;
+        let read = people(&person, None).await;
+        assert!(read.can_set_topic && !read.can_rename);
+    }
+
     /// E05-REQ-09: refused invitations leave the room, and each is named.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refused_invitation_is_named_and_the_room_stands() {
@@ -845,7 +883,7 @@ mod tests {
             (read.name.as_deref(), read.topic.as_deref()),
             (Some("Team"), Some("Plans"))
         );
-        assert!(read.can_invite && read.can_rename);
+        assert!(read.can_invite && read.can_rename && read.can_set_topic);
     }
 
     /// E05-REQ-10: a member is offered what the room lets them, and an act past
@@ -864,7 +902,7 @@ mod tests {
         ])
         .await;
         let read = people(&person, None).await;
-        assert!(!read.can_invite && !read.can_rename);
+        assert!(!read.can_invite && !read.can_rename && !read.can_set_topic);
         assert!(read.people.iter().all(|who| !who.removable));
         let removed = person.manager.remove_person(ACCOUNT, ROOM, CY).await;
         assert_eq!(
@@ -892,7 +930,7 @@ mod tests {
         let read = people(&person, None).await;
         assert_eq!(read.network.as_deref(), Some("Slack"));
         assert_eq!(read.people.len(), 3);
-        assert!(!read.can_invite && !read.can_rename);
+        assert!(!read.can_invite && !read.can_rename && !read.can_set_topic);
         assert!(read.people.iter().all(|who| !who.removable));
         let removed = person
             .manager
@@ -1048,7 +1086,7 @@ mod tests {
                 .await
                 .expect("read");
             assert_eq!(read.network.as_deref(), Some("Slack"));
-            assert!(!read.can_invite && !read.can_rename);
+            assert!(!read.can_invite && !read.can_rename && !read.can_set_topic);
         }
         assert_eq!(asked("/state"), 1);
         let renamed = manager.rename_room(ACCOUNT, PORTAL, "Mine").await;

@@ -20,6 +20,7 @@ const parts = Object.values(fixtures).flatMap(({ unbuilt }) => unbuilt ?? []);
 const COMMANDS = [
   "messages_open",
   "conversation_room",
+  "room_drafts_subscribe",
   "thread_subscribe",
   "room_create",
   "room_people",

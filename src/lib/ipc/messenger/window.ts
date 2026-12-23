@@ -1,8 +1,10 @@
 /**
- * The messages window's commands (D-52; Companion E05 S2): opening it at a room, and the one row a
- * window without an inbox draws its head from. Types beside the commands that answer them.
+ * The messages window's commands (D-52; Companion E05 S2): opening it at a room, the one row a
+ * window without an inbox draws its head from, and that room's drafts from other devices. Types beside
+ * the commands that answer them.
  */
-import { type InboxRoomVm, invoke } from "@/lib/ipc/client";
+import { type DraftMirrorBatch, invoke, subscribe } from "@/lib/ipc/client";
+import type { ConversationRoomVm } from "@/lib/ipc/gen/ConversationRoomVm";
 
 /**
  * Open the messages window at a room, or bring it forward and go there; answers whether it is open.
@@ -14,12 +16,27 @@ export async function messagesOpen(accountId: string, roomId: string): Promise<b
 }
 
 /**
- * One room's row as the inbox would show it, or `null` when the account is not in the room. It is no
- * subscription: read it again when the room's timeline moves.
+ * One room's row as the inbox would show it and the account it is on, or `null` when the account is
+ * not in the room. It is no subscription: read it again when the room's timeline moves.
  */
 export async function conversationRoom(
   accountId: string,
   roomId: string,
-): Promise<InboxRoomVm | null> {
-  return await invoke<InboxRoomVm | null>("conversation_room", { accountId, roomId });
+): Promise<ConversationRoomVm | null> {
+  return await invoke<ConversationRoomVm | null>("conversation_room", { accountId, roomId });
+}
+
+/**
+ * Follow the edits of one room's draft on the person's other devices, for a window that may not hear
+ * every room's (`subscribeDraftMirror` is the main window's). `view` is the open view the room is
+ * drawn in, and the stream ends with it: there is nothing to unsubscribe. Rejects with the `IpcError`
+ * envelope (`code: "timelineUnavailable"`) when that view is closed or shows another room.
+ */
+export async function subscribeRoomDrafts(
+  accountId: string,
+  roomId: string,
+  view: number,
+  onEdit: (edit: DraftMirrorBatch) => void,
+): Promise<void> {
+  await subscribe<DraftMirrorBatch>("room_drafts_subscribe", onEdit, { accountId, roomId, view });
 }
