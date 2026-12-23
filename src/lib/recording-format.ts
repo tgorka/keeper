@@ -15,6 +15,8 @@
  * 99.9%.
  */
 
+import type { OutsideRecordingVm } from "@/lib/ipc/gen/OutsideRecordingVm";
+
 /** One decimal megabyte, in bytes (the `segmentMB` convention: `10^6`). */
 const BYTES_PER_MB = 1_000_000;
 
@@ -42,4 +44,12 @@ export function formatSize(bytes: number): string {
  */
 export function bytesToWholeMb(bytes: number): number {
   return Math.max(0, Math.floor(bytes / BYTES_PER_MB));
+}
+
+/** Stands by the time of a recording whose source does not vouch for it, where no narrow line cuts it off. */
+export const TIME_UNCERTAIN = "time uncertain";
+
+/** What a recording another program made was heard with, and its source as its document writes it. */
+export function outsideSaid({ source, device }: OutsideRecordingVm): string[] {
+  return [...(device === null ? [] : [device]), `from ${source}`];
 }

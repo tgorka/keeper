@@ -6,6 +6,7 @@
 //! never strings. Bindings are emitted to `src/lib/ipc/gen/` by the ts-rs
 //! export test step (`cargo nextest run`).
 
+use keeper_files_api::recording::OutsideRecordingVm;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -4046,6 +4047,11 @@ pub struct RecordingHitVm {
     /// Whether the session can be transcribed now: it has stopped recording
     /// and every audio segment is on this machine (none is a pointer).
     pub transcribable: bool,
+    /// Who made it and with what, for a recording another program made (D-66);
+    /// absent for keeper's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub outside: Option<OutsideRecordingVm>,
 }
 
 /// One page of the Recordings browser, with the count behind it (Story 44.11,
@@ -6387,11 +6393,11 @@ pub struct BotOkfFactsVm {
     pub generated_by: Option<String>,
     /// What kind of actor that was, in words.
     pub generated_actor: Option<String>,
-    /// The most recent reviewer, where there is one.
+    /// Who reviewed the text as it now is, where somebody did.
     pub verified_by: Option<String>,
     /// What kind of actor reviewed it, in words.
     pub verified_actor: Option<String>,
-    /// Whether any review was by a person.
+    /// Whether a person reviewed the text as it now is.
     pub human_reviewed: bool,
     /// The provenance line the model was shown, verbatim.
     pub sentence: String,

@@ -259,6 +259,8 @@ pub struct DomainLink {
     /// Where this device keeps the domain's files state (the cache and the
     /// upload plans): beside the replica file, never inside it.
     pub state_dir: PathBuf,
+    /// Where the graph's queues of the server's domains are kept.
+    pub graph_state: PathBuf,
 }
 
 impl std::fmt::Debug for DomainLink {
@@ -680,6 +682,7 @@ impl Hq {
             token: pairing.token.clone(),
             store: inner.stores.get(&db.name).cloned().unwrap_or_default(),
             state_dir,
+            graph_state: databases::server_dir(&data_dir, server),
         })
     }
 

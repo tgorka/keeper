@@ -1,7 +1,7 @@
 //! Story 5.9 of the river's search: a note that is only on the server is found
-//! by its text (E05-REQ-19), over a real `Hq`, a real replica file, and a
-//! server that grants, refuses and serves blobs over real sockets. The drive is
-//! fictional.
+//! by its text (E05-REQ-19), and source code after the notes (E11-REQ-28), over
+//! a real `Hq`, a real replica file, and a server that grants, refuses and
+//! serves blobs over real sockets. The drive is fictional.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -19,7 +19,9 @@ use serde_json::{json, Value};
 use crate::desktop::Shell;
 use crate::test_support::{holding_tgdrive_at, keeperd_over, Discovers};
 use crate::tests_replicas::{keep_tgdrive, private_dir};
-use crate::tests_search::{a_drive, core, entry, eventually, insert, shown, Ports, LEASE, LOOSE};
+use crate::tests_search::{
+    a_drive, core, entry, eventually, insert, shown, Ports, DB, LEASE, LOOSE,
+};
 use crate::Core;
 
 /// Phrases that stand only inside the two notes of [`a_drive`].
@@ -131,10 +133,15 @@ impl World {
 
     /// Waits until `text` finds `name`.
     async fn until(&self, core: &Core, text: &str, name: &str) {
+        self.until_found(core, text, &[name]).await;
+    }
+
+    /// Waits until `text` finds just `names`.
+    async fn until_found(&self, core: &Core, text: &str, names: &[&str]) {
         let began = Instant::now();
         loop {
             let found = self.ask(core, text).await;
-            if shown(&found) == [name] {
+            if shown(&found) == names {
                 return;
             }
             assert!(began.elapsed() < Duration::from_secs(15), "{text}: {found}");
@@ -165,6 +172,26 @@ impl World {
 
     fn grants_of(&self, entry: &str) -> usize {
         self.grants().iter().filter(|asked| *asked == entry).count()
+    }
+
+    /// `text` is the drive's list of what its search leaves out, as a sync brings
+    /// it: a change made here counts once the server took it.
+    fn leave_out(&self, text: &str) {
+        let server = keeper_ports::server::ServerUrl::parse(&self.server.server_url());
+        let server = server.unwrap().unwrap();
+        let file = keeper_core::hq::databases::replica(self.dir.path(), &server, DB, "ana");
+        let db = rusqlite::Connection::open(file).expect("the replica");
+        db.busy_timeout(Duration::from_secs(5)).expect("waits");
+        db.execute("DELETE FROM config_values", [])
+            .expect("no other");
+        let row = json!({
+            "key": "drive/search.toml", "dir": DB, "value": json!(text).to_string(),
+            "value_blob": null, "revision": 1, "issuer": "ana", "updated_at_ms": 1,
+            "author_actor": "ana", "author_client": "dev1",
+        });
+        insert(&db, "config_values", &row);
+        // And something moved.
+        self.write(entry("dir1", "root1", "notes", None));
     }
 
     fn state(&self) -> PathBuf {
@@ -220,10 +247,10 @@ const PAGE: (&str, &str, &str) = (
 const CODE: (&str, &str, &str) = ("code", "main.rs", "fn lighthouse_of_code() {}");
 const TABLE: (&str, &str, &str) = ("table", "ceny.csv", "latarnia,12\nmolo,7\n");
 
-/// E05-REQ-19: through keeperd, a note and a plain text that are only on the
-/// server are found by what they say, with no further act of the person. A page
-/// of HTML, a table and a source file stay where they are, whatever their type
-/// says, and no byte of them is asked for.
+/// E05-REQ-19, E11-REQ-28: through keeperd, a note and a plain text that are only
+/// on the server are found by what they say, with no further act of the person,
+/// and after them a source file. A page of HTML and a table stay where they are,
+/// whatever their type says, and no byte of them is asked for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn notes_that_are_only_on_the_server_are_found_by_their_text() {
     let w = World::new(&[PAGE, CODE, TABLE], |db| {
@@ -236,19 +263,21 @@ async fn notes_that_are_only_on_the_server_are_found_by_their_text() {
     let core = Arc::clone(keeperd.inner());
     w.until(&core, IN_LEASE, "The flat").await;
     w.until(&core, IN_LOOSE, LOOSE.2).await;
+    w.until(&core, "\"lighthouse of\"", CODE.1).await;
     assert!(eventually(|| !core.search.fetches()).await, "it ends");
     let mut asked = w.grants();
+    assert_eq!(asked.pop().as_deref(), Some(CODE.0), "after the notes");
     asked.sort();
     assert_eq!(asked, [LEASE.0, LOOSE.0]);
-    for (_, _, text) in [PAGE, CODE, TABLE] {
+    for (_, _, text) in [PAGE, TABLE] {
         assert_eq!(w.server.gets_of(&blob_id(text.as_bytes())), 0);
     }
-    for unseen in ["\"latarnia na stronie\"", "lighthouse_of_code", "molo"] {
+    for unseen in ["\"latarnia na stronie\"", "molo"] {
         let found = w.ask(&core, unseen).await;
         assert_eq!(shown(&found), [""; 0], "{unseen}");
     }
     // In the drive's cache, as whatever is fetched, and nowhere else.
-    assert_eq!(w.bodies().len(), 2);
+    assert_eq!(w.bodies().len(), 3);
     let files = crate::ports::open_files_here(&w.hq, "tgdrive").expect("opens");
     for (id, _, _, text) in [LEASE, LOOSE] {
         let content = blob_id(text.as_bytes());
@@ -257,6 +286,117 @@ async fn notes_that_are_only_on_the_server_are_found_by_their_text() {
     }
     drop(core);
     drop(keeperd.stop().await);
+}
+
+/// The folders of a drive's repositories, and two files in them.
+fn repositories(db: &rusqlite::Connection) {
+    for row in [
+        entry("files", "root1", "files", None),
+        entry("code", "files", "code", None),
+        entry("tide", "code", "tide", None),
+        entry("main", "tide", "main.rs", Some(MAIN)),
+        entry("query", "tide", "query.sql", Some(QUERY)),
+    ] {
+        insert(db, "files_entries", &row);
+    }
+}
+const MAIN: &str = "fn main() {\n    let berth = readTheMooring();\n}\n";
+const QUERY: &str = "SELECT mooring FROM berths;\n";
+const LEFT_OUT: &str = "version = 1\n[words]\nexclude = [\"files/code\"]\n";
+
+/// E11-REQ-28, the switch: once the drive's list leaves its repositories out,
+/// what was indexed of them goes and nothing of them is fetched, also a file
+/// that comes later. Taken out of the list again, they are found as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_code_that_is_left_out_goes_and_is_not_fetched() {
+    let w = World::new(&[], repositories).await;
+    let later = "-- the mooring that came later\n";
+    for text in [MAIN, QUERY, later] {
+        w.server.seed(text.as_bytes());
+    }
+    let (core, _ports) = w.core();
+    w.until(&core, "\"let berth\"", "main.rs").await;
+    w.until(&core, "\"mooring from\"", "query.sql").await;
+    assert!(eventually(|| !core.search.fetches()).await, "it ends");
+    assert_eq!(w.grants().len(), 4);
+    let found = w.ask(&core, "mooring").await;
+    assert_eq!(shown(&found).len(), 2, "a name is found by its words");
+
+    w.leave_out(LEFT_OUT);
+    w.until_found(&core, "mooring", &[]).await;
+    w.until(&core, "main", "main.rs").await;
+    w.write(entry("later", "tide", "later.sql", Some(later)));
+    w.until(&core, "later", "later.sql").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(w.grants().len(), 4, "nothing more is asked for");
+    let held = rusqlite::Connection::open(index_of(&w)).expect("the index");
+    let count = |sql: &str| held.query_row(sql, [], |row| row.get::<_, i64>(0));
+    assert_eq!(count("SELECT count(*) FROM code"), Ok(0));
+    assert_eq!(count("SELECT count(*) FROM passages"), Ok(2), "the notes'");
+    w.until(&core, IN_LEASE, "The flat").await;
+
+    w.leave_out("version = 1\n");
+    w.until(&core, "\"came later\"", "later.sql").await;
+    w.until(&core, "\"let berth\"", "main.rs").await;
+    assert_eq!(w.grants().len(), 5, "the others are on this device");
+    core.stop_search();
+}
+
+/// And what waited to be fetched then waits no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_code_that_waits_is_let_go_with_the_switch() {
+    let w = World::new(&[], repositories).await;
+    for text in [MAIN, QUERY] {
+        w.server.seed(text.as_bytes());
+    }
+    w.server.set_reachable(false);
+    let (core, _ports) = w.core();
+    w.until_built(&core).await;
+    assert!(eventually(|| w.grants().len() == 1).await, "it is asked");
+    let of_a_note = |asked: &String| [LEASE.0, LOOSE.0].contains(&asked.as_str());
+    assert!(w.grants().iter().all(of_a_note), "for a note first");
+    w.leave_out(LEFT_OUT);
+    let index = index_of(&w);
+    let texts = || {
+        let db = rusqlite::Connection::open(&index).expect("the index");
+        db.query_row("SELECT count(*) FROM texts", [], |row| row.get::<_, i64>(0))
+    };
+    assert!(eventually(|| texts() == Ok(2)).await, "the notes' alone");
+    w.server.set_reachable(true);
+    core.search.skip(Duration::from_secs(600));
+    w.until(&core, IN_LEASE, "The flat").await;
+    w.until(&core, IN_LOOSE, LOOSE.2).await;
+    assert!(eventually(|| !core.search.fetches()).await, "it ends");
+    assert!(w.grants().iter().all(of_a_note), "{:?}", w.grants());
+    core.stop_search();
+}
+
+fn index_of(w: &World) -> PathBuf {
+    let server = keeper_ports::server::ServerUrl::parse(&w.server.server_url());
+    let server = server.unwrap().unwrap();
+    keeper_core::hq::databases::search_index(w.dir.path(), &server, DB, "ana")
+}
+
+/// E11-REQ-28, a phone: it links nothing that keeps an index or fetches for one,
+/// this module neither. `check:ios-graph` and `check:android-graph` say the same
+/// of the whole app.
+#[test]
+fn a_phone_has_no_index_and_fetches_nothing_for_one() {
+    let manifest = include_str!("../Cargo.toml");
+    let of = |line: &str| {
+        let before = &manifest[..manifest.find(line).expect("a dependency")];
+        let at = before.rfind("\n[").expect("a table") + 1;
+        before[at..].lines().next().unwrap_or_default().to_owned()
+    };
+    let computers =
+        "[target.'cfg(any(target_os = \"macos\", target_os = \"linux\"))'.dependencies]";
+    assert_eq!(of("\nkeeper-search = "), computers);
+    assert_eq!(manifest.matches("\nkeeper-search = ").count(), 1);
+    let library = include_str!("lib.rs");
+    let module = library.find("\nmod search;").expect("the module");
+    let gate = library[..module].lines().last();
+    let computers = "#[cfg(any(target_os = \"macos\", target_os = \"linux\"))]";
+    assert_eq!(gate, Some(computers));
 }
 
 /// The files state of the world, with a clock that is so many minutes ahead.
@@ -698,15 +838,15 @@ async fn nothing_is_fetched_onto_a_disk_that_is_nearly_full() {
     core.stop_search();
 }
 
-/// Thousands of files that are not here and are no notes start no thread and no
-/// transfer.
+/// Thousands of files that are not here and are neither notes nor source code
+/// start no thread and no transfer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn files_that_are_no_notes_start_nothing() {
     let names: Vec<(String, String)> = (0..2_000)
         .map(|n| {
             (
                 format!("far{n:05}"),
-                format!("far-{n}.{}", ["rs", "html", "json", "log"][n % 4]),
+                format!("far-{n}.{}", ["csv", "html", "jsonl", "log"][n % 4]),
             )
         })
         .collect();
@@ -815,14 +955,14 @@ async fn many_notes_come_while_questions_are_answered() {
             line.repeat(430),
         )
     });
-    let code = (0..40_800).map(|n| {
+    let others = (0..40_800).map(|n| {
         (
             format!("far{n:06}"),
-            format!("far-{n}.rs"),
+            format!("far-{n}.csv"),
             "far".to_owned(),
         )
     });
-    let files: Vec<(String, String, String)> = notes.chain(code).collect();
+    let files: Vec<(String, String, String)> = notes.chain(others).collect();
     let more: Vec<(&str, &str, &str)> = files
         .iter()
         .map(|(id, name, text)| (id.as_str(), name.as_str(), text.as_str()))

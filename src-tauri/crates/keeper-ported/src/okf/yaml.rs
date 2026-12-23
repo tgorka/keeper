@@ -7,7 +7,8 @@
 //! drive's tools (`tests/fixtures/okf/`): with PyYAML installed they parse
 //! through it, so its answer is the one the fixture records. Anchors,
 //! aliases, tags and reserved indicators are outside the subset and are an
-//! error; a timestamp stays a string.
+//! error; a timestamp stays a string. OKF 0.3 names YAML 1.2's core schema
+//! instead, in which `no` is a word: [`Schema`] says which one is read.
 
 /// A parsed node.
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +76,19 @@ impl Value {
     }
 }
 
+/// What a plain scalar is read as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Schema {
+    /// YAML 1.1's, as PyYAML reads it: `yes`, `no`, `on` and `off` are truth
+    /// values beside `true` and `false`.
+    Yaml11,
+    /// YAML 1.2's core schema: `true` and `false` alone are. A number in a
+    /// form 1.1 does not have (`0x1F`, `1e3`) stays its text.
+    Core,
+    /// The text as written, whatever it looks like; only a null is none.
+    Text,
+}
+
 /// Why a text is not in the subset, at a 1-based line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct YamlError {
@@ -98,8 +112,13 @@ struct Line {
     broken: bool,
 }
 
-/// Parse `src`; an empty or comment-only text is `Null`.
+/// Parse `src` as YAML 1.1; an empty or comment-only text is `Null`.
 pub fn parse(src: &str) -> Result<Value, YamlError> {
+    parse_as(src, Schema::Yaml11)
+}
+
+/// [`parse`], its plain scalars read by `schema`.
+pub fn parse_as(src: &str, schema: Schema) -> Result<Value, YamlError> {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let mut lines: Vec<Line> = Vec::new();
     let mut rest = src;
@@ -114,7 +133,11 @@ pub fn parse(src: &str) -> Result<Value, YamlError> {
         });
         rest = next;
     }
-    let mut parser = Parser { lines };
+    let mut parser = Parser {
+        lines,
+        schema,
+        depth: 0,
+    };
     let Some(first) = parser.significant(0) else {
         return Ok(Value::Null);
     };
@@ -128,7 +151,15 @@ pub fn parse(src: &str) -> Result<Value, YamlError> {
 
 struct Parser {
     lines: Vec<Line>,
+    schema: Schema,
+    /// How many nodes hold the one being read.
+    depth: usize,
 }
+
+/// The deepest nesting read. No page nests so far, and each level is a call:
+/// a text of nothing but brackets would run the reader off its stack.
+const MAX_DEPTH: usize = 64;
+const TOO_DEEP: &str = "nested deeper than this reads";
 
 /// Whether `text` is a comment or nothing.
 fn blank(text: &str) -> bool {
@@ -169,6 +200,16 @@ impl Parser {
     /// The node starting at line `at`, indented `indent`: a sequence, a
     /// mapping or a scalar. Returns it and the line after it.
     fn node(&mut self, at: usize, indent: usize) -> Result<(Value, usize), YamlError> {
+        if self.depth == MAX_DEPTH {
+            return Err(self.error(at, TOO_DEEP));
+        }
+        self.depth += 1;
+        let node = self.node_inside(at, indent);
+        self.depth -= 1;
+        node
+    }
+
+    fn node_inside(&mut self, at: usize, indent: usize) -> Result<(Value, usize), YamlError> {
         let content = self.content(at);
         if is_item(content) {
             return self.sequence(at, indent);
@@ -285,7 +326,8 @@ impl Parser {
             ));
         }
         if matches!(first, '"' | '\'' | '[' | '{') {
-            let (value, used) = flow_value(text).map_err(|message| self.error(at, &message))?;
+            let (value, used) =
+                flow_value(text, self.schema, 0).map_err(|message| self.error(at, &message))?;
             let rest = text[used..].trim_start_matches(' ');
             if !(rest.is_empty() || rest.starts_with('#')) {
                 return Err(self.error(at, "text after a quoted or flow value"));
@@ -305,7 +347,7 @@ impl Parser {
             words.push(strip_comment(content).to_owned());
             next = line + 1;
         }
-        Ok((plain_scalar(&words.join(" ")), next))
+        Ok((plain_scalar(&words.join(" "), self.schema), next))
     }
 
     fn block_scalar(
@@ -452,7 +494,7 @@ fn unquote_key(raw: &str) -> Result<String, String> {
     let raw = raw.trim_end();
     match raw.chars().next() {
         Some('"' | '\'') => {
-            let (value, _) = flow_value(raw)?;
+            let (value, _) = flow_value(raw, Schema::Text, 0)?;
             Ok(value.scalar_text().unwrap_or_default())
         }
         _ => Ok(raw.to_owned()),
@@ -460,8 +502,11 @@ fn unquote_key(raw: &str) -> Result<String, String> {
 }
 
 /// A quoted scalar or a flow collection at the start of `text`, and how
-/// many bytes it used.
-fn flow_value(text: &str) -> Result<(Value, usize), String> {
+/// many bytes it used; `level` collections hold it.
+fn flow_value(text: &str, schema: Schema, level: usize) -> Result<(Value, usize), String> {
+    if level > MAX_DEPTH {
+        return Err(TOO_DEEP.to_owned());
+    }
     let mut chars = text.char_indices().peekable();
     let (_, open) = chars.next().ok_or("an empty value")?;
     match open {
@@ -546,6 +591,7 @@ fn flow_value(text: &str) -> Result<(Value, usize), String> {
             }
             let end = end.ok_or("an unclosed flow collection")?;
             let items = split_flow(&text[1..end]);
+            let flow_item = |item| flow_item(item, schema, level + 1);
             let value = if open == '[' {
                 Value::List(items.into_iter().map(flow_item).collect::<Result<_, _>>()?)
             } else {
@@ -595,23 +641,26 @@ fn split_flow(inner: &str) -> Vec<&str> {
     items
 }
 
-fn flow_item(item: &str) -> Result<Value, String> {
+fn flow_item(item: &str, schema: Schema, level: usize) -> Result<Value, String> {
     match item.chars().next() {
-        Some('"' | '\'' | '[' | '{') => flow_value(item).map(|(value, _)| value),
-        _ => Ok(plain_scalar(item)),
+        Some('"' | '\'' | '[' | '{') => flow_value(item, schema, level).map(|(value, _)| value),
+        _ => Ok(plain_scalar(item, schema)),
     }
 }
 
-/// A plain scalar resolved as YAML 1.1 resolves it: null, a boolean, an
+/// A plain scalar resolved as `schema` resolves it: null, a boolean, an
 /// integer, a float, else a string.
-fn plain_scalar(text: &str) -> Value {
+fn plain_scalar(text: &str, schema: Schema) -> Value {
     let text = text.trim();
     match text {
         "" | "~" | "null" | "Null" | "NULL" => return Value::Null,
-        "true" | "True" | "TRUE" | "yes" | "Yes" | "YES" | "on" | "On" | "ON" => {
+        _ if schema == Schema::Text => return Value::Str(text.to_owned()),
+        "true" | "True" | "TRUE" => return Value::Bool(true),
+        "false" | "False" | "FALSE" => return Value::Bool(false),
+        "yes" | "Yes" | "YES" | "on" | "On" | "ON" if schema == Schema::Yaml11 => {
             return Value::Bool(true)
         }
-        "false" | "False" | "FALSE" | "no" | "No" | "NO" | "off" | "Off" | "OFF" => {
+        "no" | "No" | "NO" | "off" | "Off" | "OFF" if schema == Schema::Yaml11 => {
             return Value::Bool(false)
         }
         _ => {}
@@ -668,6 +717,41 @@ mod tests {
         assert_eq!(parsed.get("f"), Some(&s("q\"")));
         assert_eq!(parsed.get("g"), Some(&s("x")));
         assert_eq!(parsed.get("h"), Some(&s("a#b")));
+    }
+
+    /// OKF 0.3 names YAML 1.2, where `no` is a word; a text key keeps the
+    /// digits it was written with.
+    #[test]
+    fn a_plain_scalar_is_what_its_schema_says() {
+        let src = "a: no\nb: true\nc: 1.50\nd: [on, ~, 0.3]\ne: {f: Yes}\n";
+        let core = parse_as(src, Schema::Core).expect("parses");
+        assert_eq!(core.get("a"), Some(&s("no")));
+        assert_eq!(core.get("b"), Some(&Value::Bool(true)));
+        assert_eq!(core.get("c"), Some(&Value::Float(1.5)));
+        let text = parse_as(src, Schema::Text).expect("parses");
+        assert_eq!(text.get("b"), Some(&s("true")));
+        assert_eq!(text.get("c"), Some(&s("1.50")));
+        assert_eq!(
+            text.get("d"),
+            Some(&Value::List(vec![s("on"), Value::Null, s("0.3")]))
+        );
+        assert_eq!(
+            text.get("e").and_then(|e| e.get("f")),
+            Some(&s("Yes")),
+            "inside a flow mapping too"
+        );
+    }
+
+    /// A page is anybody's text: brackets or dashes by the thousand are an
+    /// error, not the end of the program.
+    #[test]
+    fn nesting_without_end_is_an_error() {
+        let brackets = |n: usize| format!("a: {}{}\n", "[".repeat(n), "]".repeat(n));
+        assert!(parse(&brackets(12)).is_ok());
+        assert!(parse(&brackets(30_000)).is_err());
+        assert!(parse(&format!("{}x\n", "- ".repeat(30_000))).is_err());
+        let steps: String = (0..500).map(|n| format!("{}a:\n", " ".repeat(n))).collect();
+        assert!(parse(&steps).is_err());
     }
 
     #[test]

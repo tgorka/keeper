@@ -1099,3 +1099,34 @@ fn enqueue_replacing_never_withdraws_an_entry_awaiting_approval() {
         Err(QueueError::Unknown(_))
     ));
 }
+
+/// What an edit undid is withdrawn with nothing in its place, by the same rule:
+/// all of it, or none when the send driver took one.
+#[test]
+fn withdraw_takes_back_all_or_nothing() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (client, first) = queued(dir.path());
+    let second = minted(&client);
+    let mut queue = reopen(dir.path());
+    queue.enqueue(&second, 11).expect("queued");
+    let (a, b) = (
+        first.request().request_id.clone(),
+        second.request().request_id.clone(),
+    );
+    queue
+        .mark(&b, State::Queued, State::Submitting, Some("sent"), 12)
+        .expect("taken");
+    let error = queue
+        .withdraw(&[a.as_str(), b.as_str()], 13)
+        .expect_err("refused");
+    assert!(
+        matches!(&error, QueueError::Moved { request_id, .. } if *request_id == b),
+        "{error:?}"
+    );
+    assert_eq!(queue.state_of(&a).expect("a"), State::Queued);
+    queue.withdraw(&[a.as_str()], 14).expect("withdrawn");
+    assert_eq!(queue.state_of(&a).expect("a"), State::Withdrawn);
+    assert_eq!(payload(dir.path(), &a), None);
+    let counts = queue.counts().expect("counts");
+    assert_eq!(counts.get(&State::Queued), None, "nothing in its place");
+}

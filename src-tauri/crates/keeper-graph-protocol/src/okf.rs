@@ -18,7 +18,10 @@
 //!   — called by whoever judges a change, never by the change rules
 //!   themselves. When a text must carry [`SOURCE_KIND`] is
 //!   [`crate::generated::admit_describe`]'s;
-//! - who may set [`WRITTEN`] (version 4, D-59): [`admits_mark`].
+//! - who may set [`WRITTEN`] (version 4, D-59): [`admits_mark`];
+//! - what a page of OKF 0.3 says beside version 4's names (version 5, D-67):
+//!   [`SUPERSEDED_BY`], [`STALE_AFTER`] and [`RESOURCE`], whose text the
+//!   grammar of a `$locator` admits ([`admits_resource`]).
 //!
 //! `syncular/okf-profile.vectors.json` pins every rule here; keeper-hq's
 //! server tests read the same two files. The profile writes nothing: a domain
@@ -31,12 +34,12 @@ use crate::value::RESERVED_MEMBERS;
 use crate::vocabulary::{
     is_custom_name, is_structural_field, DEFINITION_MEMBER, RESERVED_KINDS, RESERVED_RELATIONS,
 };
-use crate::{file_ref, tag, Refusal};
+use crate::{file_ref, locator, tag, Refusal};
 
 /// The profile file, as keeper's contract pins it.
 pub const PROFILE_JSON: &str = include_str!("../../../../syncular/okf-profile.json");
 /// The profile's version, recorded on a domain's root as `okf:profile_version`.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 /// The profile's own namespace.
 pub const NAMESPACE: &str = "okf";
 /// The most bytes a profile name holds, inside KG1's 256.
@@ -84,6 +87,12 @@ pub const SOURCE_KIND: &str = "keeper:source_kind";
 /// On a `Resource`, whether its file's text was written in keeper's own editor
 /// at the person's hand (D-59).
 pub const WRITTEN: &str = "keeper:written";
+/// The relation from a page to the one that replaces it (OKF 0.3).
+pub const SUPERSEDED_BY: &str = "okf:superseded_by";
+/// The text of a page's `stale_after` as written.
+pub const STALE_AFTER: &str = "okf:stale_after";
+/// The address of what a page describes.
+pub const RESOURCE: &str = "okf:resource";
 /// [`PRIORITY`]'s range, both ends included.
 pub const PRIORITY_MIN: i64 = 0;
 /// See [`PRIORITY_MIN`].
@@ -117,6 +126,7 @@ pub struct Profile {
     pub source_kind: SourceKind,
     pub tag: Tag,
     pub written: Written,
+    pub resource: Resource,
     pub names: Vec<ProfileName>,
     pub model_text: ModelText,
 }
@@ -219,6 +229,16 @@ pub struct Written {
     pub values: Vec<bool>,
 }
 
+/// `okf:resource`'s text: what the grammar of a `$locator` admits
+/// ([`crate::locator::check_text`]).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Resource {
+    pub property: String,
+    pub grammar: String,
+    pub max_bytes: usize,
+}
+
 /// What a name defines, as `$definition.of` states it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -304,12 +324,15 @@ impl Profile {
     }
 
     /// Check the `keeper:` properties of one node of `kind`: each on a kind
-    /// that carries it, with a value its rule admits. Every other name
-    /// passes, a `keeper:` one the profile does not define included: whether
-    /// a name is declared is not judged here.
+    /// that carries it, with a value its rule admits; and the text of
+    /// [`RESOURCE`]. Every other name passes, a `keeper:` one the profile does
+    /// not define included: whether a name is declared is not judged here.
     pub fn check_node(&self, kind: &str, properties: &Value) -> Result<(), Refusal> {
         let members = properties.as_object().ok_or(Refusal::InvalidChange)?;
         for (key, value) in members {
+            if key == RESOURCE && !admits_resource(value) {
+                return Err(Refusal::InvalidChange);
+            }
             let Some(entry) = self.keeper_name(key, Of::Property) else {
                 continue;
             };
@@ -473,6 +496,15 @@ pub fn admits_source_kind(value: &Value) -> bool {
 #[must_use]
 pub fn admits_written(value: &Value) -> bool {
     value.is_boolean()
+}
+
+/// `okf:resource`: a text the grammar of a `$locator` admits, so an address
+/// with a credential in it never reaches the graph as one.
+#[must_use]
+pub fn admits_resource(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| {
+        text.len() <= locator::MAX_LOCATOR_BYTES && locator::check_text(text).is_ok()
+    })
 }
 
 /// `keeper:tag`: a tag already in its canonical text ([`tag::normalise`]),

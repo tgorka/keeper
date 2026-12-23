@@ -25,6 +25,8 @@
 //!   `files.record_facts`' reference rule.
 //! - [`outside`]: whose text a file in `inbox` is (D-59) — the person's own
 //!   or outside content, from plain facts.
+//! - [`recording`]: a recording another program made (D-66) — its
+//!   `recording.json`.
 //!
 //! The server enforces; this crate stores and sends nothing.
 
@@ -45,6 +47,7 @@ pub mod local;
 pub mod memory;
 pub mod names;
 pub mod outside;
+pub mod recording;
 pub mod refusal;
 pub mod reversal;
 pub mod review;

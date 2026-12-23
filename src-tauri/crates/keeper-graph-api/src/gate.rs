@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 use keeper_runtime_api::{Facts, Gate, OpError};
 use serde_json::{json, Value};
 
+use keeper_graph_protocol::okf::WRITTEN;
+
 use crate::{GraphEditVm, GraphTargetVm};
 
 /// The node kinds a wire caller changes only through a proposal.
@@ -47,8 +49,22 @@ pub fn to_proposal(input: &Value) -> Result<Value, OpError> {
     Ok(json!({"target": target, "change": change}))
 }
 
+/// Whether change operation `op` names the mark of a person's own writing
+/// (D-59), to set it or to take it away: only keeper's own window has a word
+/// in it.
+fn names_mark(op: &Value) -> bool {
+    let holds = |key: &str| op.get(key).and_then(|named| named.get(WRITTEN)).is_some();
+    holds("properties")
+        || holds("set_properties")
+        || op
+            .get("remove_properties")
+            .and_then(Value::as_array)
+            .is_some_and(|keys| keys.iter().any(|key| key == WRITTEN))
+}
+
 /// The gate over a change payload (`{ops, ...}`; a `target` beside it is
-/// ignored). `Refuse` a change holding `verify_assertion`; `ProposeOnly` a
+/// ignored). `Refuse` a change holding `verify_assertion` or naming
+/// `keeper:written` ([`names_mark`]); `ProposeOnly` a
 /// change that creates or changes a `Guidance` or `Vocabulary` node, names
 /// one the replica knows as such, names an edge of type `guidance_scope` or
 /// with such an end, or names a node or an edge the change does not create
@@ -63,6 +79,9 @@ pub fn wire_gate(input: &Value, facts: &dyn Facts) -> Gate {
         .any(|op| text(op, "op") == Some("verify_assertion"))
     {
         return Gate::Refuse("verify_assertion".into());
+    }
+    if ops.iter().any(names_mark) {
+        return Gate::Refuse(WRITTEN.into());
     }
     // What this change creates, and the kinds it creates them with.
     let mut created_nodes = std::collections::BTreeMap::new();
@@ -255,9 +274,9 @@ pub fn edit_to_proposal(input: &Value) -> Result<Value, OpError> {
 /// `ProposeOnly` an edit that names a node the replica knows as a
 /// `Guidance` or `Vocabulary` node or does not know, creates such a node,
 /// connects by `guidance_scope`, or names an edge of that type, with such
-/// an end, or unknown; otherwise `Pass`. An edit never verifies an
-/// assertion, so it is never refused here; one that does not decode passes
-/// to `to_proposal` and the handler, which refuse it.
+/// an end, or unknown; `Refuse` one that says what a drive's file did, or
+/// that names `keeper:written`; otherwise `Pass`. One that does not decode
+/// passes to `to_proposal` and the handler, which refuse it.
 pub fn edit_gate(input: &Value, facts: &dyn Facts) -> Gate {
     let Some(edit) = input
         .get("edit")
@@ -280,6 +299,11 @@ pub fn edit_gate(input: &Value, facts: &dyn Facts) -> Gate {
         }
     };
     match &edit {
+        GraphEditVm::SetProperty { key, .. } | GraphEditVm::RemoveProperty { key, .. }
+            if key.trim() == WRITTEN =>
+        {
+            return Gate::Refuse(WRITTEN.into());
+        }
         GraphEditVm::SetTitle { node_id, .. }
         | GraphEditVm::SetDescription { node_id, .. }
         | GraphEditVm::SetProperty { node_id, .. }
@@ -289,7 +313,11 @@ pub fn edit_gate(input: &Value, facts: &dyn Facts) -> Gate {
         | GraphEditVm::ArchiveNode { node_id }
         | GraphEditVm::RestoreNode { node_id }
         | GraphEditVm::SetPriority { node_id, .. }
-        | GraphEditVm::SetView { node_id, .. } => node(node_id, &mut propose),
+        | GraphEditVm::SetView { node_id, .. }
+        | GraphEditVm::MoveTopic { node_id, .. }
+        | GraphEditVm::AddTopic {
+            parent: node_id, ..
+        } => node(node_id, &mut propose),
         GraphEditVm::Connect {
             node_id,
             relation,
@@ -313,6 +341,7 @@ pub fn edit_gate(input: &Value, facts: &dyn Facts) -> Gate {
         GraphEditVm::CreateEntryNode { .. } => {}
         // What a drive's file did is said by the person who made it do so.
         GraphEditVm::AddEntry { .. }
+        | GraphEditVm::HoldEntry { .. }
         | GraphEditVm::SyncDocument { .. }
         | GraphEditVm::ArchiveTree { .. } => return Gate::Refuse("edit_of_a_file".into()),
     }

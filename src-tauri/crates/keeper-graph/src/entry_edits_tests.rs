@@ -13,16 +13,17 @@ use keeper_replica::SyncularReplica;
 use serde_json::{json, Map, Value};
 use tempfile::tempdir;
 
-use super::{DocumentFacts, DocumentLink, UNCHANGED};
+use super::{DocumentFacts, DocumentLink, DocumentRules, UNCHANGED};
 use crate::journey_tests::Recording;
 use crate::module::{DomainBinding, GraphConfig, GraphModule, Sender};
 use crate::protocol::request;
 use crate::protocol::scope::{client_scope, receipt_id};
 use crate::river_tests::{id, open, target, upsert, Seed, DB, SERVER};
+use crate::written::DomainKinds;
 
 const ROOT: u32 = 1;
 const DRIVE: u32 = 2;
-const NOTES: u32 = 3;
+pub(crate) const NOTES: u32 = 3;
 const PLAN: u32 = 4;
 const OLD: u32 = 5;
 const DEEP: u32 = 6;
@@ -30,7 +31,7 @@ const SHARED: u32 = 7;
 const MOVED: u32 = 8;
 const LISTS: u32 = 9;
 /// The drive's entries, each [`E`] past the node standing for it.
-const E: u32 = 5_000;
+pub(crate) const E: u32 = 5_000;
 const NEW: u32 = E + 100;
 const FOLDER: u32 = E + 101;
 const INNER: u32 = E + 102;
@@ -41,15 +42,29 @@ const NEW_INBOX: u32 = E + 106;
 const NEW_MAIL: u32 = E + 107;
 
 fn entry(n: u32, parent: u32, name: &str, kind: &str, lifecycle: &str) -> RowOp {
+    holding(n, parent, name, kind, lifecycle, None)
+}
+
+/// An entry whose file holds `text`, at `revision`.
+fn holding(
+    n: u32,
+    parent: u32,
+    name: &str,
+    kind: &str,
+    lifecycle: &str,
+    held: Option<(&str, u32)>,
+) -> RowOp {
+    let content = held.map(|(text, _)| crate::ui::content_of(text));
+    let revision = held.map_or(1, |(_, revision)| revision);
     upsert(
         "files_entries",
         json!({
             "id": id(n), "domain": DB, "drive_key": format!("{DB}/main"),
             "parent_id": id(parent), "name": name, "name_fold": name.to_lowercase(),
-            "kind": kind, "content_id": null, "size": 1, "media_type": null,
-            "mtime_ms": 1, "mode": "normal", "revision": "1", "lifecycle": lifecycle,
-            "created_event_id": "e", "updated_event_id": "e", "updated_seq": "1",
-            "author_actor": "ana", "author_client": "dev1",
+            "kind": kind, "content_id": content, "size": 1, "media_type": null,
+            "mtime_ms": 1, "mode": "normal", "revision": revision.to_string(),
+            "lifecycle": lifecycle, "created_event_id": "e", "updated_event_id": "e",
+            "updated_seq": "1", "author_actor": "ana", "author_client": "dev1",
         }),
     )
 }
@@ -83,7 +98,8 @@ fn seeded(replica: &SyncularReplica) {
         ROOT,
         "Collection",
         "tgdrive",
-        json!({"okf:profile_version": 2}),
+        json!({"okf:profile_version": 5,
+               "okf:profile_nodes": {"okf:superseded_by": id(90), "okf:type": id(91)}}),
     );
     for (owner, n, title) in [
         (ROOT, DRIVE, "main"),
@@ -91,7 +107,11 @@ fn seeded(replica: &SyncularReplica) {
         (NOTES, OLD, "old"),
         (OLD, DEEP, "deep"),
     ] {
-        s.member(owner, n, "Collection", title, folder(n), Some("00000010"));
+        let mut held = folder(n);
+        if n == DRIVE {
+            held["okf:drive_okf_version"] = json!("0.2");
+        }
+        s.member(owner, n, "Collection", title, held, Some("00000010"));
     }
     s.member(ROOT, LISTS, "Collection", "Lists", json!({}), None);
     s.member(
@@ -155,7 +175,7 @@ fn seeded(replica: &SyncularReplica) {
 }
 
 /// `key: value` lines: what the composition root's OKF reader would find.
-fn reads(_: &str, text: &str) -> DocumentFacts {
+fn reads(_: &str, text: &str, rules: &DocumentRules) -> DocumentFacts {
     let mut facts = DocumentFacts::default();
     for line in text.lines() {
         let Some((key, value)) = line.split_once(": ") else {
@@ -168,8 +188,27 @@ fn reads(_: &str, text: &str) -> DocumentFacts {
             "link" => facts.links.push(DocumentLink {
                 relation: "okf:links_to",
                 path: value.to_owned(),
+                from_root: None,
                 properties: Map::new(),
             }),
+            // A path field, from its own file and from the root.
+            "replaced" | "source" => {
+                let (path, from_root) = value.split_once('|').expect("two paths");
+                facts.links.push(DocumentLink {
+                    relation: if key == "source" {
+                        "sources"
+                    } else {
+                        "okf:superseded_by"
+                    },
+                    path: path.to_owned(),
+                    from_root: Some(from_root.to_owned()),
+                    properties: Map::new(),
+                });
+            }
+            "asked" => drop(facts.properties.insert(
+                "okf:asked".to_owned(),
+                json!({"version": rules.okf_version, "names": rules.names}),
+            )),
             "extra" => {
                 let (name, held) = value.split_once('=').expect("name=value");
                 let extra = facts
@@ -188,11 +227,11 @@ fn reads(_: &str, text: &str) -> DocumentFacts {
     facts
 }
 
-struct World {
-    dir: tempfile::TempDir,
-    replica: Arc<SyncularReplica>,
-    recording: Arc<Recording>,
-    d: keeper_runtime::LocalDispatcher,
+pub(crate) struct World {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) replica: Arc<SyncularReplica>,
+    pub(crate) recording: Arc<Recording>,
+    pub(crate) d: keeper_runtime::LocalDispatcher,
     sender: Sender,
 }
 
@@ -202,6 +241,17 @@ fn world(link: LinkState, serve: Option<fn(&SyncularReplica, &Value)>) -> World 
     seeded(&replica);
     let mut recording = Recording::new(Arc::clone(&replica), link);
     recording.serve = serve;
+    composed(dir, replica, recording, None)
+}
+
+/// A composition over what `recording` reaches; with `kinds`, the one keeper's
+/// own window stands in front of.
+pub(crate) fn composed(
+    dir: tempfile::TempDir,
+    replica: Arc<SyncularReplica>,
+    recording: Recording,
+    kinds: Option<DomainKinds>,
+) -> World {
     let recording = Arc::new(recording);
     let module = GraphModule::reading(
         GraphConfig {
@@ -225,6 +275,10 @@ fn world(link: LinkState, serve: Option<fn(&SyncularReplica, &Value)>) -> World 
         }],
         Some(reads),
     );
+    let module = match kinds {
+        Some(kinds) => module.editing(kinds),
+        None => module,
+    };
     let sender = module.sender();
     let info = keeper_runtime::AppInfo {
         version: "test".into(),
@@ -244,7 +298,12 @@ fn world(link: LinkState, serve: Option<fn(&SyncularReplica, &Value)>) -> World 
 }
 
 impl World {
-    async fn edit(&self, edit: Value) -> GraphEditAnswerVm {
+    /// What sends the edits kept here, as a live composition's does.
+    pub(crate) fn sender(&self) -> Sender {
+        self.sender.clone()
+    }
+
+    pub(crate) async fn edit(&self, edit: Value) -> GraphEditAnswerVm {
         let answer = self
             .d
             .call("graph.edit", json!({"target": target(), "edit": edit}))
@@ -254,9 +313,11 @@ impl World {
     }
 
     /// The operations waiting in the queue, in order.
-    async fn waiting(&self) -> Vec<Value> {
+    pub(crate) async fn waiting(&self) -> Vec<Value> {
         let path = crate::ui::queue_file(self.dir.path(), DB);
-        assert!(path.exists());
+        if !path.exists() {
+            return Vec::new();
+        }
         let url = keeper_ports::server::ServerUrl::parse(SERVER)
             .ok()
             .flatten()
@@ -281,7 +342,7 @@ impl World {
             .collect()
     }
 
-    fn row(&self, table: &str, id: &str) -> Map<String, Value> {
+    pub(crate) fn row(&self, table: &str, id: &str) -> Map<String, Value> {
         self.replica
             .query(
                 &format!("SELECT * FROM {table} WHERE id = ?1"),
@@ -298,7 +359,7 @@ impl World {
     }
 }
 
-fn ops<'a>(all: &'a [Value], name: &str) -> Vec<&'a Value> {
+pub(crate) fn ops<'a>(all: &'a [Value], name: &str) -> Vec<&'a Value> {
     all.iter().filter(|op| op["op"] == name).collect()
 }
 
@@ -330,7 +391,7 @@ fn serve_older(replica: &SyncularReplica, sent: &Value) {
     }
 }
 
-fn receipt(sent: &Value, outcome: &str, reason: Value) -> RowOp {
+pub(crate) fn receipt(sent: &Value, outcome: &str, reason: Value) -> RowOp {
     let request_id = sent["request_id"].as_str().expect("an id");
     let scope = client_scope("ana", "dev1");
     let digest = request::digest(
@@ -506,6 +567,345 @@ async fn outside_content_is_only_placed() {
     }
 }
 
+// ── an item in inbox ───────────────────────────────────────────────────
+
+const HERE: u32 = 11;
+const NEW_ITEMS: u32 = 12;
+const PROGRESS: u32 = 13;
+const WAITS: u32 = 14;
+const ITEM: u32 = E + 200;
+const PICTURE: u32 = E + 201;
+const BEGUN: &str = "# Idea\n\n";
+
+/// The drive with `inbox/{new,progress}`, an item in `new` of no node yet,
+/// one that waits with its place, and the names a domain of profile version 4
+/// declares.
+pub(crate) fn shaped(replica: &SyncularReplica, people: &[&str]) {
+    let mut s = Seed::new();
+    s.member(DRIVE, HERE, "Collection", "inbox", folder(HERE), None);
+    s.member(
+        HERE,
+        NEW_ITEMS,
+        "Collection",
+        "new",
+        folder(NEW_ITEMS),
+        None,
+    );
+    s.member(
+        HERE,
+        PROGRESS,
+        "Collection",
+        "progress",
+        folder(PROGRESS),
+        None,
+    );
+    s.member(
+        NEW_ITEMS,
+        WAITS,
+        "Resource",
+        "Waits",
+        file(WAITS, json!({})),
+        None,
+    );
+    s.edge("keeper:target", WAITS, NOTES, json!({}));
+    for (n, name, of) in [
+        (31, "keeper:target", "relation"),
+        (32, "keeper:written", "property"),
+    ] {
+        s.node(
+            n,
+            "Vocabulary",
+            name,
+            json!({"$definition": {"defines": name, "of": of, "status": "active"}}),
+        );
+    }
+    // Ids of the fixture above are taken.
+    for op in &mut s.ops {
+        if let RowOp::Upsert { table, values, .. } = op {
+            if table == "kg_edges" {
+                let own = values["id"]
+                    .as_str()
+                    .expect("an id")
+                    .replace("01JF", "01JD");
+                values.insert("id".into(), json!(own));
+            }
+        }
+    }
+    for (n, kind) in [
+        (HERE, "Collection"),
+        (NEW_ITEMS, "Collection"),
+        (PROGRESS, "Collection"),
+        (WAITS, "Resource"),
+    ] {
+        s.ops.push(reference(n, kind));
+    }
+    s.ops.extend([
+        entry(E + HERE, E + DRIVE, "inbox", "dir", "live"),
+        entry(NEW_INBOX, E + DRIVE, "inbox", "dir", "deleted"),
+        entry(E + NEW_ITEMS, E + HERE, "new", "dir", "live"),
+        entry(E + PROGRESS, E + HERE, "progress", "dir", "live"),
+        entry(E + WAITS, E + NEW_ITEMS, "Waits.md", "file", "live"),
+        holds_item(BEGUN, 1),
+        holding(
+            PICTURE,
+            E + NEW_ITEMS,
+            "map.png",
+            "file",
+            "live",
+            Some((BEGUN, 1)),
+        ),
+    ]);
+    for person in people {
+        s.ops.push(upsert(
+            "actors",
+            json!({"id": person, "kind": "person", "display_name": person, "family": null,
+                   "dir": DB, "created_at_ms": 1, "author_actor": "server",
+                   "author_client": "server"}),
+        ));
+    }
+    replica.mutate(s.ops).expect("shaped");
+}
+
+/// The new item's file as a sync brings it: `text`, at `revision`.
+pub(crate) fn holds_item(text: &str, revision: u32) -> RowOp {
+    let held = Some((text, revision));
+    holding(ITEM, E + NEW_ITEMS, "Idea.md", "file", "live", held)
+}
+
+pub(crate) fn kinds(kind: &str) -> Option<DomainKinds> {
+    let kind = kind.to_owned();
+    Some(Arc::new(move |_, domain| {
+        (domain == DB && !kind.is_empty()).then(|| kind.clone())
+    }))
+}
+
+/// keeper's window over the shaped drive, a domain of `kind` that `people`
+/// are in.
+pub(crate) fn window(kind: &str, people: &[&str]) -> World {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    shaped(&replica, people);
+    let mut recording = Recording::new(Arc::clone(&replica), LinkState::Offline);
+    recording.directories = vec![DB.to_owned()];
+    composed(dir, replica, recording, kinds(kind))
+}
+
+pub(crate) fn begun(entry: u32) -> Value {
+    json!({"kind": "add_entry", "entry_id": id(entry), "text": BEGUN,
+           "target": id(NOTES), "written": true})
+}
+
+/// The mark of the nodes `all` makes, each `None` where it has none.
+fn marks(all: &[Value]) -> Vec<Option<&Value>> {
+    ops(all, "create_node")
+        .iter()
+        .map(|op| op["properties"].get("keeper:written"))
+        .collect()
+}
+
+/// E04-REQ-01, -02, -23: a note begun on a place is one change: its node with
+/// the mark, held by `new`, tied to the place.
+#[tokio::test(flavor = "current_thread")]
+async fn a_note_begun_on_a_place_waits_with_it_and_its_mark() {
+    let w = window("personal", &["ana"]);
+    let answer = w.edit(begun(ITEM)).await;
+    assert!(answer.kept, "{answer:?}");
+    let all = w.waiting().await;
+    assert_eq!(all.len(), 3, "{all:?}");
+    let node = ops(&all, "create_node")[0];
+    assert_eq!(node["properties"]["keeper:written"], true);
+    assert_eq!(node["title"], "Idea");
+    let edges = ops(&all, "create_edge");
+    assert_eq!(
+        (&edges[0]["type"], &edges[0]["from_id"], &edges[0]["to_id"]),
+        (&json!("contains"), &json!(id(NEW_ITEMS)), &node["id"])
+    );
+    assert_eq!(
+        (&edges[1]["type"], &edges[1]["from_id"], &edges[1]["to_id"]),
+        (&json!("keeper:target"), &node["id"], &json!(id(NOTES)))
+    );
+}
+
+/// E04-REQ-01, -23: the mark is on nothing else. A dropped file; a note the
+/// import made a node for first; one in another person's own domain, or in a
+/// domain of no known kind; a file that holds other bytes; a picture; a
+/// composition no window stands in front of; a domain that does not declare
+/// the name.
+#[tokio::test(flavor = "current_thread")]
+async fn nothing_but_a_note_begun_here_is_marked() {
+    let unmarked = |w: World, edit: Value| async move {
+        let answer = w.edit(edit).await;
+        assert!(answer.ok, "{answer:?}");
+        let all = w.waiting().await;
+        assert!(marks(&all).iter().all(Option::is_none), "{all:?}");
+        assert!(!all.is_empty());
+    };
+    let without = |member: &str, edit: Value| {
+        let mut edit = edit;
+        edit.as_object_mut().expect("an edit").remove(member);
+        edit
+    };
+    unmarked(
+        window("personal", &["ana"]),
+        without("written", begun(ITEM)),
+    )
+    .await;
+    unmarked(window("personal", &["ana"]), without("text", begun(ITEM))).await;
+    unmarked(window("personal", &["ana"]), begun(PICTURE)).await;
+    unmarked(window("personal", &["ben"]), begun(ITEM)).await;
+    unmarked(window("personal", &["ana", "ben"]), begun(ITEM)).await;
+    unmarked(window("", &["ana"]), begun(ITEM)).await;
+    unmarked(window("family", &["ana"]), begun(ITEM)).await;
+
+    let w = window("personal", &["ana"]);
+    w.replica
+        .mutate(vec![holds_item("other bytes", 2)])
+        .expect("replaced");
+    unmarked(w, begun(ITEM)).await;
+
+    // An upload was there first, and the editor's bytes went over it: undone,
+    // it would stand under the mark.
+    let w = window("personal", &["ana"]);
+    w.replica
+        .mutate(vec![holds_item(BEGUN, 2)])
+        .expect("replaced");
+    unmarked(w, begun(ITEM)).await;
+
+    let w = window("personal", &["ana"]);
+    let gone = RowOp::Delete {
+        table: "kg_nodes".into(),
+        row_id: id(32),
+        base_version: None,
+    };
+    w.replica.mutate(vec![gone]).expect("an older profile");
+    unmarked(w, begun(ITEM)).await;
+
+    // The command line's composition: no editor of keeper's in front of it.
+    let w = window("personal", &["ana"]);
+    let headless = Recording::new(Arc::clone(&w.replica), LinkState::Offline);
+    unmarked(composed(w.dir, w.replica, headless, None), begun(ITEM)).await;
+
+    // The import was first: its node stays as it is.
+    let w = window("personal", &["ana"]);
+    let made = Seed::new();
+    let mut ops = made.ops;
+    ops.push(crate::river_tests::node(
+        ITEM - E,
+        "Resource",
+        "Idea",
+        file(ITEM - E, json!({})),
+    ));
+    ops.push(reference(ITEM - E, "Resource"));
+    w.replica.mutate(ops).expect("imported");
+    // It is told its place all the same, once, and nothing else.
+    let answer = w.edit(begun(ITEM)).await;
+    assert!(answer.kept, "{answer:?}");
+    let all = w.waiting().await;
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(
+        (&all[0]["type"], &all[0]["from_id"], &all[0]["to_id"]),
+        (
+            &json!("keeper:target"),
+            &json!(id(ITEM - E)),
+            &json!(id(NOTES))
+        )
+    );
+    let again = w.edit(begun(ITEM)).await;
+    assert!(
+        again.ok && !again.kept && again.sentence == UNCHANGED,
+        "{again:?}"
+    );
+
+    // A group's member may mark a note there: no reader takes it for more.
+    let w = window("group", &["ana", "ben"]);
+    assert!(w.edit(begun(ITEM)).await.kept);
+    assert_eq!(marks(&w.waiting().await), [Some(&json!(true))]);
+}
+
+/// A mark is never laid on a node that stands, by hand neither; what a
+/// document says of itself does not either.
+#[tokio::test(flavor = "current_thread")]
+async fn a_node_that_stands_is_never_marked() {
+    let w = window("personal", &["ana"]);
+    for value in [true, false] {
+        let answer = w
+            .edit(
+                json!({"kind": "set_property", "node_id": id(PLAN), "key": "keeper:written",
+                         "value": {"kind": "boolean", "value": value}}),
+            )
+            .await;
+        assert!(
+            !answer.ok && answer.sentence.contains("by keeper alone"),
+            "{answer:?}"
+        );
+    }
+    let answer = w
+        .edit(
+            json!({"kind": "sync_document", "node_id": id(PLAN), "before": "title: Plan\n",
+                     "text": "title: Plan\nstatus: x\n"}),
+        )
+        .await;
+    assert!(answer.ok, "{answer:?}");
+    assert!(!format!("{:?}", w.waiting().await).contains("keeper:written"));
+}
+
+/// A place that cannot be one is said before anything is kept.
+#[tokio::test(flavor = "current_thread")]
+async fn an_item_is_meant_only_for_a_collection() {
+    let w = window("personal", &["ana"]);
+    let mut edit = begun(ITEM);
+    edit["target"] = json!(id(PLAN));
+    let answer = w.edit(edit).await;
+    assert!(
+        !answer.ok && answer.sentence.contains("Only a folder"),
+        "{answer:?}"
+    );
+    let gone = RowOp::Delete {
+        table: "kg_nodes".into(),
+        row_id: id(31),
+        base_version: None,
+    };
+    w.replica.mutate(vec![gone]).expect("an older profile");
+    let answer = w.edit(begun(ITEM)).await;
+    assert!(
+        !answer.ok && answer.sentence.contains("does not know yet"),
+        "{answer:?}"
+    );
+    assert!(w.waiting().await.is_empty());
+}
+
+/// E04-REQ-06: an item moved to `progress` on the drive is held by that
+/// folder's collection, and keeps its target.
+#[tokio::test(flavor = "current_thread")]
+async fn a_moved_item_is_held_where_it_lies() {
+    let w = window("personal", &["ana"]);
+    let hold = json!({"kind": "hold_entry", "node_id": id(WAITS)});
+    let same = w.edit(hold.clone()).await;
+    assert!(same.ok && !same.kept, "{same:?}");
+    let moved = entry(E + WAITS, E + PROGRESS, "Waits.md", "file", "live");
+    w.replica.mutate(vec![moved]).expect("moved");
+    let answer = w.edit(hold.clone()).await;
+    assert!(answer.kept, "{answer:?}");
+    let all = w.waiting().await;
+    assert_eq!(all.len(), 2, "its target stays: {all:?}");
+    let left = w.row(
+        "kg_edges",
+        ops(&all, "archive_edge")[0]["id"].as_str().expect("an id"),
+    );
+    assert_eq!(
+        (&left["type"], &left["from_id"]),
+        (&json!("contains"), &json!(id(NEW_ITEMS)))
+    );
+    let into = ops(&all, "create_edge")[0];
+    assert_eq!(
+        (&into["type"], &into["from_id"], &into["to_id"]),
+        (&json!("contains"), &json!(id(PROGRESS)), &json!(id(WAITS)))
+    );
+    let again = w.edit(hold).await;
+    assert!(again.ok && !again.kept, "once: {again:?}");
+}
+
 // ── a document saved ───────────────────────────────────────────────────
 
 /// What the file changed is written where the node still held what the file
@@ -539,6 +939,80 @@ async fn a_saved_document_updates_only_what_it_gave() {
                      "before": before, "text": before}))
         .await;
     assert!(same.ok && !same.kept, "{same:?}");
+}
+
+/// A document is read against what its drive declares and the names its domain
+/// has; a path field that names no file beside it is tried from the root, and
+/// the edge goes when the file says so no more.
+#[tokio::test(flavor = "current_thread")]
+async fn a_document_is_read_by_its_drives_version() {
+    let w = world(LinkState::Offline, None);
+    let before = "title: Plan\n";
+    let after = "title: Plan\nasked: now\nreplaced: 10-notes/10-notes/moved.md|10-notes/moved.md\n";
+    let answer = w
+        .edit(json!({"kind": "sync_document", "node_id": id(PLAN),
+                     "before": before, "text": after}))
+        .await;
+    assert!(answer.kept, "{answer:?}");
+    let all = w.waiting().await;
+    assert_eq!(
+        ops(&all, "update_node")[0]["set_properties"]["okf:asked"],
+        json!({"version": "0.2", "names": ["okf:superseded_by", "okf:type"]})
+    );
+    let edge = ops(&all, "create_edge")[0];
+    assert_eq!(
+        (&edge["type"], &edge["to_id"]),
+        (&json!("okf:superseded_by"), &json!(id(MOVED)))
+    );
+
+    let w = world(LinkState::Offline, None);
+    let held = crate::river_tests::edge(90, "okf:superseded_by", PLAN, SHARED, json!({}));
+    w.replica.mutate(vec![held]).expect("written");
+    let answer = w
+        .edit(
+            json!({"kind": "sync_document", "node_id": id(PLAN), "text": before,
+                     "before": "title: Plan\nreplaced: gone.md|10-notes/old/shared.md\n"}),
+        )
+        .await;
+    assert!(answer.kept, "{answer:?}");
+    assert_eq!(ops(&w.waiting().await, "archive_edge").len(), 1);
+
+    // A folder replaces no page.
+    let w = world(LinkState::Offline, None);
+    let answer = w
+        .edit(
+            json!({"kind": "sync_document", "node_id": id(PLAN), "before": before,
+                     "text": "title: Plan\nreplaced: 10-notes/old|old\n"}),
+        )
+        .await;
+    assert!(answer.ok && !answer.kept, "{answer:?}");
+}
+
+/// Two paths of a document that lead to one file are one edge: made once, kept
+/// while one of them stands, taken off once.
+#[tokio::test(flavor = "current_thread")]
+async fn two_paths_to_one_file_are_one_edge() {
+    const TWICE: &str = "title: Plan\nsource: gone.md|10-notes/moved.md\n\
+                         source: 10-notes/moved.md|gone.md\n";
+    let save = |before: &str, text: &str| json!({"kind": "sync_document", "node_id": id(PLAN), "before": before, "text": text});
+    let w = world(LinkState::Offline, None);
+    assert!(w.edit(save("title: Plan\n", TWICE)).await.kept);
+    assert_eq!(ops(&w.waiting().await, "create_edge").len(), 1);
+    let placed = json!({"kind": "add_entry", "entry_id": id(NEW), "text": TWICE});
+    let w = world(LinkState::Offline, None);
+    assert!(w.edit(placed).await.kept);
+    let all = w.waiting().await;
+    let sources = ops(&all, "create_edge");
+    assert_eq!(sources.iter().filter(|e| e["type"] == "sources").count(), 1);
+
+    let w = world(LinkState::Offline, None);
+    let held = crate::river_tests::edge(90, "sources", PLAN, MOVED, json!({}));
+    w.replica.mutate(vec![held]).expect("written");
+    let one = "title: Plan\nsource: gone.md|10-notes/moved.md\n";
+    let answer = w.edit(save(TWICE, one)).await;
+    assert!(answer.ok && !answer.kept, "{answer:?}");
+    assert!(w.edit(save(TWICE, "title: Plan\n")).await.kept);
+    assert_eq!(ops(&w.waiting().await, "archive_edge").len(), 1);
 }
 
 /// Saved twice offline, the second save builds on the first: one change waits,

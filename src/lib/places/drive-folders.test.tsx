@@ -130,6 +130,9 @@ describe("a feature's folders", () => {
       if (domain === "makidrive") throw new Error("not bound yet");
       return domain === "tgdrive" ? { recordings: "40-media/recordings" } : {};
     });
+    // The one that failed says so: that it has no such folder is not known.
+    const { drives } = await findSessionsFolders();
+    expect(drives.map(({ unread }) => unread)).toEqual([undefined, undefined, true]);
     render(<Heard />);
     await pass(0);
     expect(seen).toMatchObject([{ domain: "tgdrive", link: null }]);

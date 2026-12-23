@@ -171,6 +171,14 @@ fn kind_of(view: &DomainsVm, domain: &str) -> Result<DomainKind, NotListable> {
         .ok_or(NotListable::KindUnknown)
 }
 
+/// `domain`'s kind in the view kept under `data_dir` for `server`, read now;
+/// `None` where this device keeps none.
+#[must_use]
+pub fn kind_now(data_dir: &Path, server: &str, domain: &str) -> Option<DomainKind> {
+    let view = read_kept_view(data_dir, server).ok()?;
+    kind_of(&view, domain).ok()
+}
+
 /// Whether `domain` may be listed as the person's own: it is in `view` and
 /// its kind is `personal`. Whether its directory names this device's person
 /// is the replica's half of the rule, checked beside this one.

@@ -60,7 +60,7 @@ On this device, and nowhere else:
 - every folder and file on the map: its name, description, tags and properties;
 - every other live file of the drive, by its name and folder;
 - the text inside files: Markdown, plain text, HTML, Org and reStructuredText; and, by words alone,
-  tables, settings, logs and source code (CSV, JSON, TOML, YAML and so on). A file over 2 MiB is found
+  tables, logs (CSV, JSON lines and so on) and [source code](#source-code). A file over 2 MiB is found
   by its name.
 
 What lies in `temp` (or `99-temp`) at the top of a drive is never searched, not even by its name, and
@@ -73,9 +73,10 @@ reStructuredText and plain text files this device does not have, from your keepe
 fetches a file you open, and keeps them in the drive's file cache, never in the drive's folder. It does
 so by itself, one file at a time and out of your way, and begins again by itself after you were
 offline. It fetches nothing while less than 1 GB is free on the disk, and nothing the server does not
-let you read. When a note is written anew or deleted, its old text goes from the cache an hour or so
-later, unless you or an agent opened it. **Everything else stays where it is**: a web page, a table, a
-settings file, a log or source code that is only on the server is found by its name, until you open it.
+let you read. On a computer it goes on with source code then. When a note is written anew or deleted, its
+old text goes from the cache an hour or so later, unless you or an agent opened it. **Everything else
+stays where it is**: a web page, a table or a log that is only on the server is found by its name, until
+you open it.
 
 While keeper reads the files for the first time the stone says how far it is (`Reading the files:
 1,240 of 4,914`), and the results grow by themselves.
@@ -111,6 +112,53 @@ words until it is read again.
 **Meaning** needs keeper's embedding model on this device, and the background service `keeperd`,
 which reads with it. Without either the search goes by words and says so in one sentence.
 
+### Source code
+
+The files of a project are found by the words in them, and never by what they mean. A file is one of
+them by its name: `main.rs`, `query.sql`, `Dockerfile`, and the settings that stand beside them (TOML,
+YAML, JSON), but no `.env`, which may hold passwords. The one table of these names is in
+`keeper-search`'s `kind.rs`.
+
+- **A name is found whole and by each of its words**: `date` finds `parseDate` and `parse_date`, and
+  `parsedate` finds `parseDate`. The beginning of a word counts from its fourth letter on, and other
+  forms of a word do not.
+- The result shows the line the words stand in.
+- **By its name only** is found a source file over 1 MiB, one that is not UTF-8, one in a folder called
+  `vendor`, and what a tool wrote: a lock file, a `*.min.js`, and JavaScript or CSS with lines as long as
+  that has.
+- **On a computer** keeper fetches the source files that are only on the server, one at a time and after
+  the notes, into the drive's file cache. A phone keeps no index and fetches none; `keeper-cli serve`
+  fetches none either.
+- **A computer holds 1 GB of source code** at most, all its drives together. Of a drive with more than
+  there is room for, it holds the files that were changed last; the others are found by their names and
+  are not fetched.
+- **Notes are found as if there were no source code**: the same ones, in the same order. What is found by
+  the text of source code alone stands after what is worth the same, and has the places the others leave
+  among the thousand an answer has at most.
+
+**To switch it off**, leave out the folder your projects are in, `files/code` say, with `by its name only`
+([below](#what-is-left-out)). The words of all that is in it go, those of the projects' notes too, nothing
+more of it is fetched, and the disk has the room it took in the index back within the hour, where that is
+more than 64 MB. What was fetched stays in the file cache, as every file does.
+
+**What it costs**, measured on 23 December 2026 over an invented tree of 77 projects: 34,000 files of
+640 MB together, of them 25,500 source files of 396 MB, beside 2,000 notes. The computer has 16 threads and
+was busy with other work (a load of 20 to 25).
+
+| What | |
+| --- | --- |
+| to read it all, once it is on the disk | 48 seconds, the notes within the first 8 |
+| the index's file | 688 MB, of them 62 MB without source code: 1.6 times what the source files take |
+| a question of the bar, typed letter by letter | half of them within 18 ms, 19 of 20 within 63 ms |
+| to switch it off | the words are gone after 29 seconds, and the disk has the room back after 50 |
+
+What is fetched takes its own room in the file cache beside that. To make the table again:
+
+```sh
+cargo nextest run --release --manifest-path src-tauri/Cargo.toml -p keeper-search \
+  --run-ignored only --no-capture repositories
+```
+
 ### What is left out
 
 Each drive has a list of what its search leaves out. A line names a folder, with all that is in it, or a
@@ -132,9 +180,10 @@ tag, with all below it (`tag:life/health` stands for `life/health/sleep` too), a
 - **No file is deleted or moved by it**, and it says nothing of who may read a file.
 
 What was made of a folder goes within seconds of your keeper server having taken the change: its words,
-its passages and its meanings. Traces of its words in the index's file are written over within the hour.
-When you include it again it comes back: where its words were kept, only its meaning is read anew, and
-otherwise its files are read again, those that are on this device or that keeper fetches for the search.
+its passages and its meanings; with tens of thousands of files in it, within a minute or two. Traces of
+its words in the index's file are written over within the hour. When you include it again it comes back:
+where its words were kept, only its meaning is read anew, and otherwise its files are read again, those
+that are on this device or that keeper fetches for the search.
 
 The search of your [notes](notes.md#finding-text) goes by the same list. What reads the drive itself and
 no index goes by none: the search of everything (`⌘⇧F`), which reads the files, a filter in a stone's own
@@ -222,7 +271,7 @@ read it, and it goes when the drive leaves this device, or ten minutes after the
 device; from the first of them it answers nothing. A text that
 is here only in the context engine's copy of the drive is found as long as that copy may be read: at
 most a day without the server. The index of the largest drive we have takes about 185 MB with
-meanings, 84 MB without.
+meanings, 84 MB without; [source code](#source-code) comes to that.
 
 It is a cache: nothing is lost with it. To drop it, quit keeper (and stop `keeperd`, where that keeps
 your drives), delete the `.search` file with its `.search-wal` and `.search-shm`, and start again.
@@ -481,7 +530,8 @@ more than those.
 
 With no keeper running, `keeper-cli` reads a `--state` of its own by itself. `keeper-cli serve` keeps
 an index there, as `<state>/<drive>.search`, of each drive it lists, and fetches the notes that are only
-on the server for it, as keeper does, into `<state>/<drive>.files`. A command run once fetches nothing.
+on the server for it, as keeper does, into `<state>/<drive>.files`; it fetches no source code. A command
+run once fetches nothing.
 Where there is no index, `graph.search` goes by names, descriptions and properties and says so.
 
 `graph.find` and `graph.search` take `--tag product` as the bar takes `#product`: with everything below it. Under

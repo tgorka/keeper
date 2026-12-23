@@ -160,6 +160,7 @@ pub(crate) fn run(args: &Args, keep: &KeepArgs, printer: &Printer) -> u8 {
                     &source,
                     transfer.as_ref(),
                     &Layout::under(&args.state),
+                    &args.state,
                     None,
                 ) {
                     Ok(files) => files,

@@ -14,8 +14,14 @@
  * bind, and on a binding nothing names.
  */
 import type { SlotFills } from "@/components/layout/slot";
-import { CALENDAR_SIGN, laterCreate, laterFeed } from "@/lib/places/later";
-import type { NodeAt } from "@/lib/places/module-nodes";
+import {
+  CALENDAR_SIGN,
+  INBOX_SIGN,
+  laterCreate,
+  laterFeed,
+  laterSettings,
+} from "@/lib/places/later";
+import type { NodeAt, SettingsNode } from "@/lib/places/module-nodes";
 import { RecordingsPlace } from "@/lib/places/recordings";
 
 /** Where a fill stands: a view speaks from its stone, and for the flag and the strip with it. */
@@ -27,10 +33,10 @@ export interface NodeSlotProps {
   module: string;
   space: NodeSpace;
   /**
-   * The nodes that hold this module's settings: those that lead to it by `keeper:configures`. None is
-   * looked for before a module's settings stand on its node (graph-modules 3.4).
+   * The nodes that hold this module's settings: those that lead to it by `keeper:configures`. They are
+   * looked for when somebody opens the settings, and only the fill of those is given them.
    */
-  settings: readonly NodeAt[];
+  settings: readonly SettingsNode[];
   /** Its node in each drive that has one. Empty: no drive is shaped by modules, or none answered yet. */
   at: readonly NodeAt[];
 }
@@ -47,9 +53,23 @@ export const NODE_VIEW_SLOT = "node/view/v1";
 /** What a module can make new there: said by `giveCreate` (`published.ts`), put on the stone by its view. */
 export const NODE_CREATE_SLOT = "node/create/v1";
 
+/** Its code comes once the map has drawn, and only where a drive has an inbox. */
+const LateInboxPlace = laterFeed<NodeSlotProps>(
+  INBOX_SIGN,
+  async () => ({ default: (await import("@/lib/places/inbox")).InboxPlace }),
+  ({ at }) => at.length > 0,
+);
+
+/** A module's settings, mounted while they are open: said by `giveSettings` (`module-settings.ts`). */
+export const NODE_SETTINGS_SLOT = "node/settings/v1";
+
 /** Slot → fill component id → what is mounted for it. */
 export const NODE_SLOTS: Readonly<Record<string, SlotFills<NodeSlotProps>>> = {
-  [NODE_VIEW_SLOT]: { "recordings.view": RecordingsPlace, "calendar.view": LateCalendarPlace },
+  [NODE_VIEW_SLOT]: {
+    "recordings.view": RecordingsPlace,
+    "calendar.view": LateCalendarPlace,
+    "inbox.view": LateInboxPlace,
+  },
   [NODE_CREATE_SLOT]: {
     "recordings.create": laterCreate<NodeSlotProps>(
       "recordings",
@@ -57,7 +77,11 @@ export const NODE_SLOTS: Readonly<Record<string, SlotFills<NodeSlotProps>>> = {
       async () => ({ default: (await import("@/lib/places/recordings-create")).RecordingsCreate }),
     ),
   },
-  "node/settings/v1": {},
+  [NODE_SETTINGS_SLOT]: {
+    "recordings.settings": laterSettings<NodeSlotProps>("recordings", async () => ({
+      default: (await import("@/lib/places/recordings-settings")).RecordingsSettings,
+    })),
+  },
   "node/open/v1": {},
 };
 

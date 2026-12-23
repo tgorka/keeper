@@ -1195,6 +1195,12 @@ pub(crate) struct Recording {
     pub(crate) link: Mutex<LinkState>,
     /// What a server does with a command, for a test whose edits are answered.
     pub(crate) serve: Option<fn(&SyncularReplica, &Value)>,
+    /// A server with a graph of its own, for a test of who is behind whom.
+    pub(crate) hq: Option<Arc<crate::written::tests::Hq>>,
+    /// The directories granted beside the replica's own.
+    pub(crate) directories: Vec<String>,
+    /// The graphs granted and pulled beside the replica's own.
+    pub(crate) graphs: Vec<String>,
     commands: Mutex<Vec<(String, Value)>>,
     queries: AtomicUsize,
 }
@@ -1205,6 +1211,9 @@ impl Recording {
             inner,
             link: Mutex::new(link),
             serve: None,
+            hq: None,
+            directories: Vec::new(),
+            graphs: Vec::new(),
             commands: Mutex::new(Vec::new()),
             queries: AtomicUsize::new(0),
         }
@@ -1288,7 +1297,14 @@ impl Replica for Recording {
         self.inner.refused_commits(table)
     }
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
-        self.inner.granted(table, variable)
+        let mut granted = self.inner.granted(table, variable)?;
+        if table == "actors" {
+            granted.extend(self.directories.clone());
+        }
+        if table == "kg_nodes" {
+            granted.extend(self.graphs.clone());
+        }
+        Ok(granted)
     }
     fn revoked_units(&self, base: &keeper_ports::WindowBase) -> Result<Vec<String>, ReplicaError> {
         self.inner.revoked_units(base)
@@ -1306,9 +1322,16 @@ impl Replica for Recording {
     ) -> Result<String, ReplicaError> {
         self.inner.mutate_superseding(ops, earlier)
     }
-    fn remote_query(&self, _: &str, _: Value) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+    fn remote_query(
+        &self,
+        operation: &str,
+        params: Value,
+    ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
         self.queries.fetch_add(1, Ordering::SeqCst);
-        Ok(Vec::new())
+        match &self.hq {
+            Some(hq) => hq.query(operation, &params),
+            None => Ok(Vec::new()),
+        }
     }
     fn remote_command(
         &self,
@@ -1322,7 +1345,10 @@ impl Replica for Recording {
         self.commands
             .lock()
             .expect("lock")
-            .push((operation_id.to_owned(), params));
+            .push((operation_id.to_owned(), params.clone()));
+        if let Some(hq) = &self.hq {
+            hq.command(&self.inner, operation_id, &params)?;
+        }
         Ok(CommandResult {
             request_id: request_id.to_owned(),
             commit_seq: None,
@@ -1429,16 +1455,16 @@ impl WireHost for Host {
     }
 }
 
-struct Wire {
-    dir: tempfile::TempDir,
-    replica: Arc<SyncularReplica>,
-    recording: Arc<Recording>,
+pub(crate) struct Wire {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) replica: Arc<SyncularReplica>,
+    pub(crate) recording: Arc<Recording>,
     host: Arc<Host>,
-    local: LocalDispatcher,
-    wire: WireDispatcher,
+    pub(crate) local: LocalDispatcher,
+    pub(crate) wire: WireDispatcher,
 }
 
-fn wire() -> Wire {
+pub(crate) fn wire() -> Wire {
     let dir = tempdir().expect("dir");
     let replica = open(dir.path());
     seeded(&replica);

@@ -20,9 +20,9 @@
  *   what both bring counted once. Until `src/components/graph-journey/` exists (journey E02 S2) it
  *   prints "no journey chunk yet"; once it exists, either chunk missing fails;
  * - what only a press loads (the Cypher panel, the inspector, a menu, the stone of an answer, a file's
- *   viewer): every other dynamic chunk of that folder, each by name with what it brings beside the
- *   river, against 30 KB. A person who never writes a query does not wait for the panel, and it cannot
- *   grow unseen;
+ *   viewer, and the settings a feature's stone opens, `PRESSED_PLACES`): every other dynamic chunk of
+ *   that folder, each by name with what it brings beside the river, against 30 KB. A person who never
+ *   writes a query does not wait for the panel, and it cannot grow unseen;
  * - what comes by itself once the map has drawn (`AFTER_MAP`: a place's feed behind `laterFeed`, what
  *   finds the modules' nodes, and Spike), each by name with what it brings beside the river, against
  *   30 KB: it does not hold the map up, and it cannot grow unseen either;
@@ -101,11 +101,15 @@ export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
   { name: "People", module: /\/src\/lib\/places\/people\.tsx$/ },
   { name: "Activity", module: /\/src\/lib\/places\/activity\.tsx$/ },
   { name: "Calendar", module: /\/src\/lib\/places\/calendar\.tsx$/ },
+  { name: "Inbox", module: /\/src\/lib\/places\/inbox\.tsx$/ },
   { name: "Modules' nodes", module: /\/src\/lib\/places\/follow-nodes\.ts$/ },
   { name: "Spike", module: /\/src\/components\/graph-journey\/spike\.tsx$/ },
   { name: "What was recorded", module: /\/src\/lib\/places\/recordings-saved\.ts$/ },
   { name: "New recording", module: /\/src\/lib\/places\/recordings-create\.ts$/ },
 ];
+
+/** What only a press on a feature's stone loads, from the feature's own folder. */
+export const PRESSED_PLACES: readonly RegExp[] = [/\/src\/lib\/places\/recordings-settings\.ts$/];
 
 const KB = 1024;
 const MB = 1024 * 1024;
@@ -221,7 +225,10 @@ export function analyseJourneyChunks(
   // What the river imports statically is in its own count, whatever its name.
   const isLater = (chunk: ChunkFacts) => AFTER_MAP.some(({ module }) => holds(chunk, module));
   const parts = chunks.filter(
-    (chunk) => !lazy.has(chunk.fileName) && holds(chunk, JOURNEY_FACADE) && !isLater(chunk),
+    (chunk) =>
+      !lazy.has(chunk.fileName) &&
+      [JOURNEY_FACADE, ...PRESSED_PLACES].some((module) => holds(chunk, module)) &&
+      !isLater(chunk),
   );
   const pressed = parts
     .map((chunk) => {

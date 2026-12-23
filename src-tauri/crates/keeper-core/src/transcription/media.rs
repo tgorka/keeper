@@ -110,9 +110,11 @@ pub fn session_media(
         .segments
         .iter()
         .filter(|segment| {
-            (segment.file.starts_with(SEGMENT_STEM_PREFIX)
-                || segment.file.starts_with(AUDIO_SEGMENT_STEM_PREFIX))
-                && !segment.file.ends_with(PARTIAL_SEGMENT_SUFFIX)
+            // Another program names its audio as it likes.
+            manifest.outside().is_some()
+                || (segment.file.starts_with(SEGMENT_STEM_PREFIX)
+                    || segment.file.starts_with(AUDIO_SEGMENT_STEM_PREFIX))
+                    && !segment.file.ends_with(PARTIAL_SEGMENT_SUFFIX)
         })
         .collect();
     segments.sort_by_key(|segment| segment.index);

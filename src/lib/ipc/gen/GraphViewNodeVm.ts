@@ -26,7 +26,12 @@ node_revision: string | null,
 /**
  * The collection holding it, when one does.
  */
-parent: GraphRiverNodeVm | null, properties: Array<GraphInspectorPropertyVm>, tags: Array<string>, locator: GraphLocatorVm | null, 
+parent: GraphRiverNodeVm | null, properties: Array<GraphInspectorPropertyVm>, tags: Array<string>, 
+/**
+ * Those of `tags` that an edit of this device takes away and that is still
+ * waiting to sync.
+ */
+tags_removing?: Array<string>, locator: GraphLocatorVm | null, 
 /**
  * Its incoming links (`contains` aside), the first
  * [`GraphViewNodeVm::incoming_total`] of them at most a page.

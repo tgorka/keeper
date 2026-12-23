@@ -119,3 +119,5 @@ mod outcome_tests;
 mod wire_tests;
 #[cfg(test)]
 mod write_tests;
+#[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
+pub mod written;

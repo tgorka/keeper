@@ -5,11 +5,13 @@ use std::slice;
 
 use keeper_core::archive::db::open_archive_db;
 use keeper_core::archive::recordings::rebuild_from_disk;
-use keeper_core::archive::{search_recordings, RebuildRequest, RecordingFilter};
+use keeper_core::archive::recordings_fts::search_recording_vms;
+use keeper_core::archive::{search_recordings, KnownRoot, RebuildRequest, RecordingFilter};
 use keeper_core::recording::{
     CaptureTarget, ManifestStatus, SegmentEntry, SessionDevices, SessionManifest, SessionMeta,
 };
 use keeper_core::transcription::{wav_bytes, Bank, Naming, SampleSource, VoiceSample};
+use keeper_files::recordings::PAGE;
 use keeper_files_api::roles::{DeviceUse, RECORDINGS};
 use tempfile::TempDir;
 
@@ -116,6 +118,70 @@ fn s1194_ac4_archive_db_lists_a_session_on_a_second_device_with_default_pins_onl
     assert_eq!(hits[0].root_kind, "profile");
     assert_eq!(hits[0].profile_id.as_deref(), Some(profile_id.as_str()));
     assert_eq!(hits[0].title.as_deref(), Some("Design sync"));
+}
+
+/// graph-modules E13 S1: another program puts two folders into the drive, one of
+/// them not finished. A second device, which keeps no audio, has one row, with the
+/// time and the source of the document.
+#[test]
+fn a_recording_from_elsewhere_reaches_a_second_device_as_one_row() {
+    let world = World::new();
+    let laptop = device(&world, "ana.1", false);
+    let viewer = device(&world, "ana.2", true);
+    let finished = "recordings/2026/2026-10-20 1403 omi";
+    let unfinished = "recordings/2026/2026-10-20 1510 omi";
+    for folder in [finished, unfinished] {
+        fs::create_dir_all(laptop.path(folder)).expect("folder");
+        fs::write(laptop.path(folder).join("audio.mp3"), vec![3u8; 70_000]).expect("audio");
+    }
+    let document = serde_json::json!({
+        "schema": "keeper.recording.v1",
+        "source": "omi",
+        "source_id": "0192f0c4-6b1e-7d2a-9c3b-5e8f1a2b3c4d",
+        "revision": 1,
+        "audio": "audio.mp3",
+        "recorded_at": "2026-10-20T14:03:07.480+02:00",
+        "ended_at": "2026-10-20T14:41:55.120+02:00",
+        "duration_ms": 2_327_640,
+        "time_quality": "good",
+        "device": { "name": "Omi", "model": "Omi CV 1" },
+        "overlaps": [],
+    });
+    let written = laptop.path(finished).join("recording.json");
+    fs::write(&written, document.to_string()).expect("document");
+    laptop.pass(&mut wb());
+    viewer.follow();
+    assert!(viewer.path(finished).join("recording.json").is_file());
+    assert!(!viewer.path(finished).join("audio.mp3").exists());
+
+    let archive_dir = TempDir::new().expect("archive dir");
+    let conn = open_archive_db(archive_dir.path()).expect("open archive.db");
+    let root = KnownRoot {
+        root: viewer.path("recordings"),
+        root_kind: "profile".to_owned(),
+        profile_id: Some(viewer.held.id()),
+    };
+    let request = RebuildRequest::new(&root.root, "profile", root.profile_id.as_deref());
+    rebuild_from_disk(&conn, &request).expect("rebuild archive.db");
+    let listed = search_recording_vms(&conn, &RecordingFilter::default(), &[root])
+        .expect("list recordings")
+        .rows;
+    assert_eq!(listed.len(), 1);
+    let heard_ms = 1_792_497_787_480;
+    assert_eq!(listed[0].started_ts, Some(heard_ms));
+    assert_eq!(listed[0].duration_ms, Some(2_327_640));
+    assert_eq!(listed[0].playable_path, None);
+    let outside = listed[0].outside.as_ref().expect("from elsewhere");
+    assert_eq!((outside.source.as_str(), outside.here), ("omi", false));
+
+    // The stone, which reads the drive's rows, has the same one by the same id.
+    let drives = viewer.files.recordings_in_drives(PAGE).expect("read");
+    let [row] = &drives[0].recordings[..] else {
+        panic!("one recording: {drives:?}");
+    };
+    assert_eq!(row.session_id.as_ref(), Some(&listed[0].session_id));
+    assert_eq!(row.recorded_at.as_deref(), document["recorded_at"].as_str());
+    assert_eq!((row.outside.as_ref(), row.here), (Some(outside), false));
 }
 
 #[test]

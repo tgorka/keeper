@@ -2,19 +2,29 @@
 //! E03 S2): a recording made elsewhere is listed before any of its files is on
 //! this device.
 //!
-//! A recording is a folder with a `manifest.json` below the drive's recordings
-//! folder: the folder of the domain's node of the module [`MODULE`], and in a
-//! drive without one the folder of its `recordings` role. Nothing in it is a
-//! recording of its own, and a folder whose name begins with a dot is passed
-//! over, as the index of the recordings on this disk does.
+//! A recording is a folder with a `manifest.json`, or with another program's
+//! `recording.json` and the audio it names ([`keeper_files_api::recording`],
+//! D-66), below the drive's recordings folder: the folder of the domain's node of
+//! the module [`MODULE`], and in a drive without one the folder of its
+//! `recordings` role. Nothing in it is a recording of its own, and a folder whose
+//! name begins with a dot is passed over, as the index of the recordings on this
+//! disk does.
 //!
-//! Read from the replica and this device's store alone: no request, and no file
-//! is opened. So a recording has here what its folder's name says of it, and no
-//! length. A domain's files are one [`Files`], so no other domain is read.
+//! Read from the replica and this device's store alone: no request, and no
+//! manifest is opened. So a recording has here what its folder's name says of it,
+//! and no length. A `recording.json` that is on this device is read, because all
+//! that is known of such a recording is in it; until it is here the folder's name
+//! is shown as it stands, and no time is made of it. A domain's files are one
+//! [`Files`], so no other domain is read.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry as Slot;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
+use keeper_files_api::recording::{
+    parse, OutsideRecording, OutsideRecordingVm, Parsed, DOCUMENT, MANIFEST, MAX_DOCUMENT,
+};
 use keeper_files_api::roles;
 use keeper_files_api::rows::{Entry, Kind};
 use keeper_files_api::RESERVED_DRIVE;
@@ -32,9 +42,6 @@ pub const MODULE: &str = "recordings";
 
 /// How many of a drive's recordings one read answers: the newest.
 pub const PAGE: usize = 50;
-
-/// What makes a folder a recording.
-const MANIFEST: &str = "manifest.json";
 
 /// One recording, as the rows of its drive tell it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
@@ -54,7 +61,8 @@ pub struct DriveRecordingVm {
     /// begins with none, and `None` for a recording nobody gave a title.
     pub title: Option<String>,
     /// `2026-12-22T14:03`: the time the folder's name begins with, on the clock
-    /// of the place it was recorded in, so with no zone.
+    /// of the place it was recorded in, so with no zone. Of a recording another
+    /// program made, the time its document says, with its offset.
     pub recorded_at: Option<String>,
     /// When its manifest last changed: its place in the order where its folder's
     /// name says no time.
@@ -62,6 +70,19 @@ pub struct DriveRecordingVm {
     pub changed_ms: Option<i64>,
     /// Whether its sound and pictures are in the drive's folder on this device.
     pub here: bool,
+    /// The id the index has it by, where its document says one: another
+    /// program's recording whose document is on this device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_id: Option<String>,
+    /// How long it is, where its document says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub duration_ms: Option<u64>,
+    /// Who made it and with what, where its document says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub outside: Option<OutsideRecordingVm>,
 }
 
 /// The recordings of one drive.
@@ -174,13 +195,53 @@ struct Found {
     files: Vec<String>,
 }
 
+/// What each document says, by its content, which always says the same: the list
+/// is read once a minute while somebody looks, and most of it is as it was. An
+/// entry whose content is asked for is one this device's rows show.
+static SAID: LazyLock<Mutex<HashMap<String, Option<Box<OutsideRecording>>>>> =
+    LazyLock::new(Mutex::default);
+
+/// How many are kept before they are read anew.
+const SAID_MAX: usize = 10_000;
+
+/// What a folder is by the files in it.
+enum Holds {
+    /// A recording of keeper's own.
+    Manifest,
+    /// Another program's. `None`: its document is not on this device.
+    Outside(Option<Box<OutsideRecording>>),
+}
+
+/// `ms` as [`Found::order`] is written, on this device's clock.
+fn on_this_clock(ms: i64, offset_minutes: i32) -> String {
+    let local = ms.saturating_add(i64::from(offset_minutes) * 60_000);
+    let (year, month, day, hour, minute, _) = civil_from_unix_ms(local);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}")
+}
+
+fn is_audio(file: &Entry) -> bool {
+    file.kind == Kind::File
+        && entry_kind(file.kind, file.media_type.as_deref()) == ReadOnlyKind::Audio
+}
+
 impl Found {
-    fn new(id: String, folder: String, children: &[Entry], offset_minutes: i32) -> Self {
-        let (recorded_at, title) = said_by(folder.rsplit('/').next().unwrap_or(&folder));
+    fn new(
+        id: String,
+        folder: String,
+        children: &[Entry],
+        holds: Holds,
+        offset_minutes: i32,
+    ) -> Self {
+        let name = folder.rsplit('/').next().unwrap_or(&folder);
+        let (by_name, title) = said_by(name);
+        let (document, outside) = match holds {
+            Holds::Manifest => (MANIFEST, None),
+            Holds::Outside(outside) => (DOCUMENT, Some(outside)),
+        };
         let files = || children.iter().filter(|child| child.kind == Kind::File);
-        let manifest = files().find(|file| file.name == MANIFEST);
+        let manifest = files().find(|file| file.name == document);
         let changed_ms = manifest.and_then(|file| file.mtime_ms);
-        let media: Vec<&Entry> = files()
+        let mut media: Vec<&Entry> = files()
             .filter(|file| {
                 matches!(
                     entry_kind(file.kind, file.media_type.as_deref()),
@@ -188,16 +249,25 @@ impl Found {
                 )
             })
             .collect();
-        let order = recorded_at.clone().or_else(|| {
-            let local = changed_ms?.saturating_add(i64::from(offset_minutes) * 60_000);
-            let (year, month, day, hour, minute, _) = civil_from_unix_ms(local);
-            Some(format!(
-                "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}"
-            ))
-        });
+        let mut order = by_name
+            .clone()
+            .or_else(|| Some(on_this_clock(changed_ms?, offset_minutes)));
+        let (mut title, mut recorded_at) = (title, by_name);
+        let mut said = None;
+        match outside {
+            None => {}
+            // The name is its label, not its time and not its title.
+            Some(None) => (title, recorded_at) = (Some(name.to_owned()), None),
+            Some(Some(one)) => {
+                order = Some(on_this_clock(one.recorded_ms, offset_minutes));
+                (title, recorded_at) = (one.title.clone(), Some(one.recorded_at.clone()));
+                media.retain(|file| file.name == one.audio);
+                said = Some(one);
+            }
+        }
         Self {
             files: if media.is_empty() {
-                vec![MANIFEST.to_owned()]
+                vec![document.to_owned()]
             } else {
                 media.iter().map(|file| file.name.clone()).collect()
             },
@@ -211,10 +281,23 @@ impl Found {
                 recorded_at,
                 changed_ms,
                 here: false,
+                session_id: said.as_ref().map(|one| one.id()),
+                duration_ms: said.as_ref().map(|one| one.duration_ms),
+                outside: said.map(|one| one.vm(false)),
                 folder,
             },
             order,
         }
+    }
+
+    /// Whether this folder counts of two that hold one recording: the higher
+    /// revision, then the newer document, then the path that sorts first.
+    fn counts_over(&self, other: &Self) -> bool {
+        let age = |one: &Self| {
+            let revision = one.vm.outside.as_ref().map(|outside| outside.revision);
+            (revision, one.vm.changed_ms)
+        };
+        (age(self), &other.vm.folder) > (age(other), &self.vm.folder)
     }
 
     /// Whether every file it needs is a file below `root`, the drive's folder.
@@ -307,7 +390,9 @@ impl Files {
 
         let offset = self.probes.utc_offset_minutes;
         let kept_in: HashSet<String> = tops.iter().map(|(id, _)| id.clone()).collect();
-        let mut found = Vec::new();
+        let mut found: Vec<Found> = Vec::new();
+        // Where in `found` a recording from elsewhere is, by its id.
+        let mut known: HashMap<String, usize> = HashMap::new();
         let mut read = HashSet::new();
         let mut pending = tops;
         while let Some((id, path)) = pending.pop() {
@@ -315,12 +400,25 @@ impl Files {
                 continue;
             }
             let children = self.children(&id)?;
-            let recording = !kept_in.contains(&id)
-                && children
-                    .iter()
-                    .any(|child| child.kind == Kind::File && child.name == MANIFEST);
-            if recording {
-                found.push(Found::new(id, path, &children, offset));
+            let holds = match kept_in.contains(&id) {
+                true => None,
+                false => self.recording_in(&children)?,
+            };
+            if let Some(holds) = holds {
+                let one = Found::new(id, path, &children, holds, offset);
+                match one.vm.session_id.clone().map(|id| known.entry(id)) {
+                    Some(Slot::Occupied(at)) => {
+                        let there = &mut found[*at.get()];
+                        if one.counts_over(there) {
+                            *there = one;
+                        }
+                    }
+                    Some(Slot::Vacant(at)) => {
+                        at.insert(found.len());
+                        found.push(one);
+                    }
+                    None => found.push(one),
+                }
                 continue;
             }
             for child in children {
@@ -340,12 +438,78 @@ impl Files {
         let root = self.local.drive(drive)?.and_then(|row| row.folder);
         let page = found
             .into_iter()
-            .map(|one| DriveRecordingVm {
-                here: root.as_deref().is_some_and(|root| one.is_in(root)),
-                ..one.vm
+            .map(|one| {
+                let here = root.as_deref().is_some_and(|root| one.is_in(root));
+                let outside = one.vm.outside.clone();
+                DriveRecordingVm {
+                    here,
+                    outside: outside.map(|outside| OutsideRecordingVm { here, ..outside }),
+                    ..one.vm
+                }
             })
             .collect();
         Ok((page, total))
+    }
+
+    /// What recording a folder with these `children` holds, if it holds one. A
+    /// document from elsewhere counts with an audio file beside it, and where it is
+    /// on this device it has to be one, of that very file.
+    fn recording_in(&self, children: &[Entry]) -> Result<Option<Holds>, FilesError> {
+        let file = |name: &str| {
+            children
+                .iter()
+                .find(|child| child.kind == Kind::File && child.name == name)
+        };
+        if file(MANIFEST).is_some() {
+            return Ok(Some(Holds::Manifest));
+        }
+        let Some(document) = file(DOCUMENT).filter(|_| children.iter().any(is_audio)) else {
+            return Ok(None);
+        };
+        let (Some(content), Some(size)) = (document.content_id.as_deref(), document.size) else {
+            return Ok(None);
+        };
+        if size > MAX_DOCUMENT {
+            return Ok(None);
+        }
+        let Some(said) = self.said_by_document(&document.id, content, size) else {
+            return Ok(Some(Holds::Outside(None)));
+        };
+        Ok(said
+            .filter(|one| file(&one.audio).is_some_and(is_audio))
+            .map(|one| Holds::Outside(Some(one))))
+    }
+
+    /// What the document `entry` with this content says: `None` while it is not on
+    /// this device, and `Some(None)` when it is no recording. One that cannot be
+    /// read is not here, so that it hides none of the others.
+    fn said_by_document(
+        &self,
+        entry: &str,
+        content: &str,
+        size: u64,
+    ) -> Option<Option<Box<OutsideRecording>>> {
+        let said = || SAID.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = said().get(content) {
+            return Some(known.clone());
+        }
+        let bytes = match self.held_bytes(entry, content, size) {
+            Ok(bytes) => bytes?,
+            Err(error) => {
+                tracing::debug!(%error, "files: a recording's document is not read");
+                return None;
+            }
+        };
+        let one = match parse(&bytes) {
+            Parsed::Recording(one) => Some(one),
+            Parsed::Other | Parsed::Unreadable => None,
+        };
+        let mut said = said();
+        if said.len() >= SAID_MAX {
+            said.clear();
+        }
+        said.insert(content.to_owned(), one.clone());
+        Some(one)
     }
 
     /// The entries of the folders that `module`'s nodes are, in every drive of
@@ -576,6 +740,182 @@ mod tests {
         assert_eq!(device.read().total, 1);
     }
 
+    /// What another program says of a recording.
+    fn document(changes: &Value) -> Vec<u8> {
+        let mut one = json!({
+            "schema": "keeper.recording.v1", "source": "omi", "source_id": "one",
+            "revision": 1, "audio": "audio.mp3",
+            "recorded_at": "2026-12-21T09:05:00+02:00",
+            "ended_at": "2026-12-21T09:25:00+02:00",
+            "duration_ms": 1_200_000, "time_quality": "good",
+            "device": { "name": "Omi", "model": "Omi CV 1" }, "overlaps": [],
+        });
+        for (key, value) in changes.as_object().expect("keys") {
+            one[key] = value.clone();
+        }
+        one.to_string().into_bytes()
+    }
+
+    impl World {
+        /// Another program's recording at `folder`: its audio and its document,
+        /// whose bytes it answers.
+        fn outside(&self, folder: &str, changes: &Value) -> Vec<u8> {
+            let id = Self::folders(&self.server, &self.kept, folder);
+            self.file(&id, "audio.mp3", 'b', 4_000);
+            let bytes = document(changes);
+            self.server
+                .create_file("owner", &id, DOCUMENT, &content(&bytes), bytes.len() as u64);
+            bytes
+        }
+    }
+
+    fn content(bytes: &[u8]) -> String {
+        use sha2::{Digest as _, Sha256};
+        format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+    }
+
+    impl Device {
+        /// `bytes` as they are kept once they were fetched.
+        fn holds(&self, bytes: &[u8]) {
+            let path = self.files.cache().path(&content(bytes)).expect("a path");
+            fs::create_dir_all(path.parent().expect("parent")).expect("folders");
+            fs::write(path, bytes).expect("write");
+        }
+    }
+
+    /// E13-REQ-01, E13-REQ-02: all that is said of it is its document's, whatever
+    /// its folder is called, and it stands among the others by its own moment.
+    #[test]
+    fn a_recording_from_elsewhere_is_listed_as_its_document_says() {
+        let world = World::new("alpha");
+        world.node(&world.kept, MODULE);
+        world.record(&world.kept, "2026/2026-12-22 1403 after");
+        world.record(&world.kept, "2026/2026-12-20 0905 before");
+        let bytes = world.outside("2026/2024-01-01 0000 omi", &json!({ "audio_sha256": "ab" }));
+        let device = device(&world, "alpha");
+        device.holds(&bytes);
+        let asked = device.replica.requests();
+        let read = device.read();
+        assert_eq!(
+            folders(&read),
+            [
+                "media/recordings/2026/2026-12-22 1403 after",
+                "media/recordings/2026/2024-01-01 0000 omi",
+                "media/recordings/2026/2026-12-20 0905 before",
+            ]
+        );
+        let one = &read.recordings[1];
+        assert_eq!(
+            one.recorded_at.as_deref(),
+            Some("2026-12-21T09:05:00+02:00")
+        );
+        assert_eq!(
+            (one.duration_ms, one.title.as_deref()),
+            (Some(1_200_000), None)
+        );
+        assert_eq!(one.session_id.as_deref(), Some("outside.omi.one"));
+        let said = |here| OutsideRecordingVm {
+            source: "omi".to_owned(),
+            device: Some("Omi".to_owned()),
+            time_uncertain: false,
+            revision: 1,
+            here,
+        };
+        assert_eq!(
+            (one.here, one.outside.as_ref()),
+            (false, Some(&said(false)))
+        );
+        assert_eq!(read.recordings[0].outside, None);
+        device.put_on_disk(&format!("{KEPT}/2026/2024-01-01 0000 omi/audio.mp3"));
+        let read = device.read();
+        let one = &read.recordings[1];
+        assert_eq!((one.here, one.outside.as_ref()), (true, Some(&said(true))));
+        assert_eq!(device.replica.requests(), asked);
+    }
+
+    /// Before its document is here nothing is made of its folder's name.
+    #[test]
+    fn a_recording_whose_document_is_not_here_is_called_as_its_folder_is() {
+        let world = World::new("alpha");
+        world.node(&world.kept, MODULE);
+        world.outside("2026/2026-12-21 0705 omi", &json!({ "source_id": "far" }));
+        let read = device(&world, "alpha").read();
+        let one = &read.recordings[0];
+        assert_eq!(one.title.as_deref(), Some("2026-12-21 0705 omi"));
+        assert_eq!(
+            (one.recorded_at.as_deref(), one.outside.as_ref()),
+            (None, None)
+        );
+        assert!(!one.here);
+    }
+
+    /// E13-REQ-03.
+    #[test]
+    fn a_folder_without_a_whole_recording_from_elsewhere_is_none() {
+        let world = World::new("alpha");
+        world.node(&world.kept, MODULE);
+        let held = [
+            world.outside("2026/other", &json!({ "schema": "keeper.recording.v2" })),
+            // The audio it names is not the one beside it.
+            world.outside("2026/another", &json!({ "audio": "talk.mp3" })),
+            world.outside("2026/.building-one", &json!({ "source_id": "two" })),
+        ];
+        let silent = World::folders(&world.server, &world.kept, "2026/silent");
+        world.file(&silent, DOCUMENT, 'd', 300);
+        let unsaid = World::folders(&world.server, &world.kept, "2026/unsaid");
+        world.file(&unsaid, "audio.mp3", 'e', 300);
+        let device = device(&world, "alpha");
+        for bytes in &held {
+            device.holds(bytes);
+        }
+        assert_eq!(folders(&device.read()), Vec::<&str>::new());
+    }
+
+    /// INV-2.
+    #[test]
+    fn two_folders_of_one_recording_are_one_of_the_higher_revision() {
+        let world = World::new("alpha");
+        world.node(&world.kept, MODULE);
+        let held = [
+            world.outside("2026/a", &json!({ "revision": 2 })),
+            world.outside("2026/b", &json!({})),
+            world.outside("2026/c", &json!({ "source": "omi-cloud" })),
+        ];
+        let device = device(&world, "alpha");
+        for bytes in &held {
+            device.holds(bytes);
+        }
+        let read = device.read();
+        assert_eq!(read.total, 2);
+        let mut read = folders(&read);
+        read.sort_unstable();
+        assert_eq!(read, ["media/recordings/2026/a", "media/recordings/2026/c"]);
+    }
+
+    /// A device set up before there were any keeps their documents too.
+    #[test]
+    fn a_device_that_keeps_every_manifest_keeps_every_document() {
+        let world = World::new("alpha");
+        let device = device(&world, "alpha");
+        let keeps = |path: &str| device.files.keeps_path("alpha", path).expect("asked");
+        let document = format!("{KEPT}/2026/one/{DOCUMENT}");
+        assert!(!keeps(&document));
+        let rules = [format!("{KEPT}/**/{MANIFEST}"), "notes/**".to_owned()];
+        device.files.set_pin_rules("alpha", &rules).expect("rules");
+        assert!(keeps(&document));
+        assert!(!keeps(&format!("{KEPT}/2026/one/audio.mp3")));
+        assert!(!keeps(&format!("elsewhere/one/{DOCUMENT}")));
+        assert_eq!(
+            device
+                .files
+                .local_store()
+                .pin_rules("alpha")
+                .expect("rules"),
+            rules,
+            "what a person sees of their rules stays as it is"
+        );
+    }
+
     /// INV-1, E03-REQ-10: the read of each domain names nothing of another one,
     /// and one that does not open keeps none of the others from being listed.
     #[test]
@@ -792,8 +1132,16 @@ mod tests {
             }))
             .expect("an entry")
         };
-        let found =
-            |name: &str, mtime| Found::new("f".to_owned(), name.to_owned(), &[entry(mtime)], 60);
+        let found = |name: &str, mtime| {
+            let children = [entry(mtime)];
+            Found::new(
+                "f".to_owned(),
+                name.to_owned(),
+                &children,
+                Holds::Manifest,
+                60,
+            )
+        };
         // 2026-12-22 13:03 UTC, an hour behind this device's clock.
         let loose = found("rec/harbor-walk", Some(1_797_944_580_000));
         assert_eq!(loose.order.as_deref(), Some("2026-12-22T14:03"));

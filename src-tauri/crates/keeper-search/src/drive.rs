@@ -13,6 +13,7 @@ use rusqlite::{Connection, InterruptHandle};
 use crate::encoder::{Encoder, Mail};
 use crate::fold::each_word_of;
 use crate::meaning::Meaning;
+use crate::room::Room;
 use crate::store::{self, Readers, Trouble};
 use crate::vectors::Vectors;
 use crate::write::{self, State};
@@ -28,6 +29,9 @@ pub struct Drive {
     pub encoder: Option<Arc<Encoder>>,
     /// The longest one file's text is worked on ([`write::TOO_LONG`]).
     pub too_long: Duration,
+    /// The room there is for source code, and this drive's place in it.
+    pub room: Arc<Room>,
+    pub at: usize,
     /// How long a lease has been over.
     pub clock: Clock,
     /// This process writes the index.
@@ -70,6 +74,8 @@ pub struct Known {
     pub node: bool,
     /// Its text is lent.
     pub lent: bool,
+    /// It is source code, and the drive does not leave its words out.
+    pub code: bool,
     pub name: Name,
 }
 
@@ -82,8 +88,13 @@ impl Known {
             changed,
             node,
             lent: false,
+            code: false,
             name: Name::of(title),
         }
+    }
+
+    pub fn of_code(self, code: bool) -> Self {
+        Self { code, ..self }
     }
 }
 
@@ -292,7 +303,7 @@ impl Progress {
             match State::of(row.get(0)?) {
                 State::Due => progress.due = count,
                 State::Held => progress.held = count,
-                State::Missing | State::Slow => progress.missing += count,
+                State::Missing | State::Slow | State::Full => progress.missing += count,
                 State::NotText => {}
             }
         }
@@ -316,7 +327,12 @@ impl Progress {
 }
 
 impl Drive {
-    pub fn open(domain: Domain, encoder: Option<Arc<Encoder>>, keep: bool) -> Self {
+    pub fn open(
+        domain: Domain,
+        encoder: Option<Arc<Encoder>>,
+        keep: bool,
+        (room, at): (Arc<Room>, usize),
+    ) -> Self {
         let drive = Self {
             server: domain.server,
             source: domain.source,
@@ -326,6 +342,8 @@ impl Drive {
             texts: domain.texts,
             encoder,
             too_long: write::TOO_LONG,
+            room,
+            at,
             clock: Clock::default(),
             keep,
             mail: Arc::default(),
@@ -390,18 +408,24 @@ impl Drive {
             let known = Known::new(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, title);
             memory.place(row.get(0)?, known);
         }
-        let mut lent = db.prepare("SELECT thing FROM texts WHERE lent <> 0")?;
-        let mut rows = lent.query([])?;
+        let mut texts =
+            db.prepare("SELECT thing, lent, code FROM texts WHERE lent <> 0 OR code <> 0")?;
+        let mut rows = texts.query([])?;
         while let Some(row) = rows.next()? {
             let thing = row.get(0)?;
+            let (lent, code) = (row.get(1)?, row.get(2)?);
             let known = memory.known(thing);
             memory.place(
                 thing,
                 Known {
-                    lent: true,
+                    lent,
+                    code,
                     ..known
                 },
             );
+        }
+        if self.keep {
+            self.room.share(self.at, |_| write::held_code(db))?;
         }
         // Another profile's vectors, until the writer replaces them, are of no
         // use to anyone.
@@ -465,6 +489,13 @@ impl Drive {
 
     pub fn set_progress(&self, progress: Progress) {
         *lock(&self.progress) = progress;
+    }
+
+    /// The texts of the files `entries` names are wanted no more.
+    pub fn let_go(&self, entries: &[String]) {
+        if !entries.is_empty() {
+            self.texts.let_go(entries);
+        }
     }
 
     /// Whether the texts that are lent keep silent now.

@@ -4,25 +4,23 @@
 //! The mapping is the OKF import's (keeper-hq `docs/okf-graph.md`, its seed
 //! table): the title, description, tags, the profile's `okf:` properties, every
 //! other frontmatter key under `okf:extra`, body links as `okf:links_to` with
-//! their predicate, and `sources`. It is composed here because the graph
-//! module links no document reader: OKF's is `keeper-ported`'s, the links are
-//! the notes' own parser's.
-
-use std::collections::BTreeSet;
+//! their predicate, `sources`, and from profile version 5 the page that
+//! replaces this one. It is composed here because the graph module links no
+//! document reader: OKF's is `keeper-ported`'s, which reads each page by the
+//! version its drive declares, the links are the notes' own parser's.
 
 use keeper_core::notes::{index::link_predicates_of, links};
+use keeper_graph::protocol::okf::{admits_resource, RESOURCE, STALE_AFTER, SUPERSEDED_BY};
 use keeper_graph::protocol::{tag, value};
-use keeper_graph::ui::{DocumentFacts, DocumentLink};
-use keeper_ported::okf::{
-    doc::Doc,
-    links::{resolve, Link},
-    yaml,
-};
+use keeper_graph::ui::{DocumentFacts, DocumentLink, DocumentRules};
+use keeper_ported::okf::links::{lead, place, Lead, Link};
+use keeper_ported::okf::{yaml, Doc};
 use serde_json::{json, Map, Number, Value};
 
 /// The frontmatter keys with a place of their own; every other goes to
-/// `okf:extra`. `verified_by` and `stale_after` are only a person's to say in
-/// the graph itself, so they go nowhere.
+/// `okf:extra`, `resource` and `superseded_by` too where the domain's profile
+/// has no name for them or theirs admits no such value. `verified_by`, and
+/// `stale_after` before its name, go nowhere.
 const KNOWN: &[&str] = &[
     "title",
     "description",
@@ -40,12 +38,11 @@ const MAX_NESTING: usize = 8;
 /// The most bytes of `okf:extra` written from a file.
 const MAX_EXTRA_BYTES: usize = 64 * 1024;
 
-/// Read the document at drive-relative `path`.
+/// Read the document at drive-relative `path` against `rules`.
 #[must_use]
-pub(crate) fn read(path: &str, text: &str) -> DocumentFacts {
-    let doc = Doc::read(path, text);
-    let base = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-    let scalar = |key: &str| doc.meta.get(key).and_then(yaml::Value::scalar_text);
+pub(crate) fn read(path: &str, text: &str, rules: &DocumentRules) -> DocumentFacts {
+    let doc = Doc::read_in(path, text, rules.okf_version.as_deref());
+    let mut placed = Vec::new();
     let mut properties = Map::new();
     let mut put = |key: &str, value: Option<String>| {
         if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
@@ -53,28 +50,57 @@ pub(crate) fn read(path: &str, text: &str) -> DocumentFacts {
         }
     };
     put("okf:type", doc.kind().map(str::to_owned));
-    put("okf:status", scalar("status"));
-    put("okf:verified", scalar("verified"));
+    put("okf:status", doc.facts.status.clone());
+    put("okf:verified", doc.meta.get("verified").and_then(scalar));
     let generated = doc.meta.get("generated");
-    let of = |key: &str| {
-        generated
-            .and_then(|generated| generated.get(key))
-            .and_then(yaml::Value::scalar_text)
-    };
+    let of = |key: &str| generated.and_then(|made| made.get(key)).and_then(scalar);
     put("okf:generated_by", of("by"));
+    // Not `facts.generated`, which takes 0.1's `timestamp` for it: that key
+    // is an unknown one here.
     put("okf:generated_at", of("at"));
-    if let Some(extra) = extra(&doc.meta) {
+    let named = |name: &str| rules.names.contains(name);
+    if named(STALE_AFTER) {
+        put(STALE_AFTER, doc.facts.stale_after.clone());
+    }
+    let resource = doc.facts.resource.clone();
+    if let Some(resource) = resource.filter(|text| named(RESOURCE) && admits_resource(&json!(text)))
+    {
+        put(RESOURCE, Some(resource));
+        placed.push("resource");
+    }
+    let superseded_by = doc.facts.superseded_by.as_deref();
+    let superseded_by = superseded_by
+        .filter(|_| named(SUPERSEDED_BY))
+        .and_then(|to| link(SUPERSEDED_BY, doc.facts.lead(path, to), Map::new()));
+    if superseded_by.is_some() {
+        placed.push("superseded_by");
+    }
+    if let Some(extra) = extra(&doc.meta, &placed) {
         properties.insert("okf:extra".to_owned(), extra);
     }
     DocumentFacts {
         title: title(path, &doc),
         description: Some(doc.description()).filter(|text| !text.is_empty()),
-        tags: tags(&doc.meta),
-        properties,
-        links: body_links(base, &doc.body)
-            .into_iter()
-            .chain(sources(base, &doc.meta))
+        tags: doc
+            .facts
+            .tags
+            .iter()
+            .filter_map(|text| tag::normalise(text))
             .collect(),
+        properties,
+        links: body_links(path, &doc)
+            .into_iter()
+            .chain(sources(path, &doc))
+            .chain(superseded_by)
+            .collect(),
+    }
+}
+
+/// A scalar's text; a null is no value.
+fn scalar(value: &yaml::Value) -> Option<String> {
+    match value {
+        yaml::Value::Null => None,
+        value => value.scalar_text(),
     }
 }
 
@@ -90,29 +116,16 @@ fn title(path: &str, doc: &Doc) -> String {
     if stem.is_empty() { path } else { stem }.to_owned()
 }
 
-fn tags(meta: &yaml::Value) -> BTreeSet<String> {
-    let written: Vec<String> = match meta.get("tags") {
-        Some(yaml::Value::List(items)) => {
-            items.iter().filter_map(yaml::Value::scalar_text).collect()
-        }
-        Some(other) => other
-            .scalar_text()
-            .map(|text| text.split(',').map(str::to_owned).collect())
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
-    written.iter().filter_map(|t| tag::normalise(t)).collect()
-}
-
-/// The keys the profile gives no place, as one map; none when there is none or
-/// the graph would refuse it (so one document never loses its whole change).
-fn extra(meta: &yaml::Value) -> Option<Value> {
+/// The keys neither the profile nor `placed` gives a place, as one map; none
+/// when there is none or the graph would refuse it (so one document never
+/// loses its whole change).
+fn extra(meta: &yaml::Value, placed: &[&str]) -> Option<Value> {
     let yaml::Value::Map(pairs) = meta else {
         return None;
     };
     let map: Map<String, Value> = pairs
         .iter()
-        .filter(|(key, _)| !KNOWN.contains(&key.as_str()))
+        .filter(|(key, _)| !KNOWN.contains(&key.as_str()) && !placed.contains(&key.as_str()))
         .map(|(key, value)| (key.clone(), json_of(value)))
         .collect();
     if map.is_empty() || !map.iter().all(|(key, value)| admitted(key, value, 1)) {
@@ -147,30 +160,43 @@ fn json_of(value: &yaml::Value) -> Value {
     }
 }
 
-/// A drive path `target` names from the folder `base`, never one above the
-/// drive.
-fn drive_path(base: &str, target: &str) -> Option<String> {
-    match resolve(base, target) {
-        Link::Path(path) if !path.is_empty() && path != "." && !path.starts_with("..") => {
-            Some(path)
-        }
+/// The link `lead` is, where it leads to a file of the drive.
+fn link(
+    relation: &'static str,
+    lead: Lead,
+    properties: Map<String, Value>,
+) -> Option<DocumentLink> {
+    match lead.link {
+        Link::Path(path) if !path.is_empty() && path != "." => Some(DocumentLink {
+            relation,
+            path,
+            from_root: lead.from_root,
+            properties,
+        }),
         _ => None,
     }
 }
 
 /// The body's `[text](path)` links, one per path and predicate. A
 /// `[[wikilink]]` names a note, not a path: the notes index resolves those.
-fn body_links(base: &str, body: &str) -> Vec<DocumentLink> {
+fn body_links(path: &str, doc: &Doc) -> Vec<DocumentLink> {
     let mut out: Vec<DocumentLink> = Vec::new();
-    for link in links::extract(body) {
-        let written = body.get(link.span.0..).unwrap_or_default();
+    for found in links::extract(&doc.body) {
+        let written = doc.body.get(found.span.0..).unwrap_or_default();
         if written.trim_start_matches('!').starts_with("[[") {
             continue;
         }
-        let Some(path) = drive_path(base, &link.target) else {
-            continue;
+        // The notes' parser has decoded the target and taken its anchor off.
+        // Only a path field is ever tried from the drive's root.
+        let lead = Lead {
+            link: if doc.facts.older {
+                lead(path, &found.target, true).link
+            } else {
+                place(path, &found.target)
+            },
+            from_root: None,
         };
-        let predicates = link_predicates_of(&link);
+        let predicates = link_predicates_of(&found);
         let edges: Vec<Map<String, Value>> = if predicates.is_empty() {
             vec![Map::new()]
         } else {
@@ -180,59 +206,39 @@ fn body_links(base: &str, body: &str) -> Vec<DocumentLink> {
                 .collect()
         };
         for properties in edges {
-            let link = DocumentLink {
-                relation: "okf:links_to",
-                path: path.clone(),
-                properties,
-            };
-            if !out.contains(&link) {
-                out.push(link);
-            }
+            let link = link("okf:links_to", lead.clone(), properties);
+            out.extend(link.filter(|link| !out.contains(link)));
         }
     }
     out
 }
 
 /// The frontmatter's `sources` that are files of the drive.
-fn sources(base: &str, meta: &yaml::Value) -> Vec<DocumentLink> {
-    let items = meta
-        .get("sources")
-        .and_then(yaml::Value::as_list)
-        .unwrap_or_default();
+fn sources(path: &str, doc: &Doc) -> Vec<DocumentLink> {
     let mut out: Vec<DocumentLink> = Vec::new();
-    for item in items {
-        let resource = match item {
-            yaml::Value::Str(text) => Some(text.clone()),
-            other => other.get("resource").and_then(yaml::Value::scalar_text),
-        };
-        let Some(path) = resource.and_then(|r| drive_path(base, r.trim())) else {
-            continue;
-        };
+    for source in &doc.facts.sources {
         let properties = [
-            ("id", "okf:source_id"),
-            ("title", "okf:source_title"),
-            ("author", "okf:source_author"),
+            (&source.id, "okf:source_id"),
+            (&source.title, "okf:source_title"),
+            (&source.author, "okf:source_author"),
         ]
         .into_iter()
-        .filter_map(|(key, name)| {
-            let text = item.get(key).and_then(yaml::Value::scalar_text)?;
-            Some((name.to_owned(), Value::String(text)))
-        })
+        .filter_map(|(text, name)| Some((name.to_owned(), Value::String(text.clone()?))))
         .collect();
-        let link = DocumentLink {
-            relation: "sources",
-            path,
+        let link = link(
+            "sources",
+            doc.facts.lead(path, &source.resource),
             properties,
-        };
-        if !out.contains(&link) {
-            out.push(link);
-        }
+        );
+        out.extend(link.filter(|link| !out.contains(link)));
     }
     out
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     #[test]
@@ -244,6 +250,7 @@ mod tests {
              sources:\n  - resource: ../ref.md\n    title: Ref\n  - https://example.org\n---\n\
              # Heading\nSee [b](b.md), [c](c%20d.md){ :cites }, [x](https://example.org), \
              [[Wiki]] and [b again](./b.md#top).\n```\n[no](no.md)\n```\n",
+            &DocumentRules::default(),
         );
         assert_eq!(facts.title, "Plan");
         assert_eq!(facts.description.as_deref(), Some("The plan"));
@@ -283,6 +290,7 @@ mod tests {
 
     #[test]
     fn a_plain_document_is_its_heading_or_its_name() {
+        let read = |path: &str, text: &str| super::read(path, text, &DocumentRules::default());
         assert_eq!(read("a/my-file.md", "text\n").title, "my file");
         assert_eq!(read("a/my-file.md", "\n# Said\n").title, "Said");
         assert_eq!(read("a/my-file.md", "#   \nbody\n").title, "my file");
@@ -295,5 +303,92 @@ mod tests {
         // Nothing the graph would refuse, and nothing outside the drive.
         let odd = read("a.md", "---\n$x: 1\n---\n[up](../../b.md) [here](#top)\n");
         assert!(odd.properties.is_empty() && odd.links.is_empty(), "{odd:?}");
+    }
+
+    /// The rules of a drive that declares `version`, in a domain whose
+    /// profile has the names of OKF 0.3 or lacks them.
+    fn rules(version: &str, names: bool) -> DocumentRules {
+        DocumentRules {
+            okf_version: Some(version.to_owned()),
+            names: [STALE_AFTER, RESOURCE, SUPERSEDED_BY]
+                .into_iter()
+                .filter(|_| names)
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
+    const REPLACED: &str = "---\ntype: Metric\nstatus: deprecated\n\
+        superseded_by: ../new%20one.md\nstale_after: soon\n\
+        resource: https://example.com/orders\ntags: a, b\nsources: tables/x.md\n\
+        x-acme-on: no\n---\n[ż](%C5%BC.md) [why](why%3F.md) [out](/../out.md)\n";
+
+    /// The three keys OKF 0.3 has a name for, where the profile has it too.
+    #[test]
+    fn the_names_of_okf_0_3_are_written_where_the_domain_has_them() {
+        let facts = read("metrics/old.md", REPLACED, &rules("0.3", true));
+        assert_eq!(
+            Value::Object(facts.properties),
+            json!({"okf:type": "Metric", "okf:status": "deprecated", "okf:stale_after": "soon",
+                   "okf:resource": "https://example.com/orders",
+                   "okf:extra": {"x-acme-on": "no"}})
+        );
+        assert_eq!(facts.tags, BTreeSet::from(["a,-b".to_owned()]));
+        let links: Vec<(&str, &str, Option<&str>)> = facts
+            .links
+            .iter()
+            .map(|l| (l.relation, l.path.as_str(), l.from_root.as_deref()))
+            .collect();
+        assert_eq!(
+            links,
+            [
+                ("okf:links_to", "metrics/ż.md", None),
+                ("okf:links_to", "metrics/why?.md", None),
+                ("sources", "metrics/tables/x.md", None),
+                (SUPERSEDED_BY, "new one.md", None),
+            ]
+        );
+        // What the names cannot hold stays an unknown key.
+        let facts = read(
+            "a.md",
+            "---\nresource: https://ana:hunter2@example.com/\n\
+             superseded_by: https://example.com/new\n---\n",
+            &rules("0.3", true),
+        );
+        assert!(facts.links.is_empty());
+        assert_eq!(
+            Value::Object(facts.properties),
+            json!({"okf:extra": {"resource": "https://ana:hunter2@example.com/",
+                                 "superseded_by": "https://example.com/new"}})
+        );
+    }
+
+    /// Without the names, and in a drive of 0.2, every key stays where it was
+    /// and every path leads where it led; the one source written as a text is
+    /// read too, and may start at the drive's root.
+    #[test]
+    fn a_drive_of_okf_0_2_is_read_as_before() {
+        let facts = read("metrics/old.md", REPLACED, &rules("0.2", false));
+        assert_eq!(
+            Value::Object(facts.properties),
+            json!({"okf:type": "Metric", "okf:status": "deprecated",
+                   "okf:extra": {"superseded_by": "../new%20one.md", "x-acme-on": false,
+                                 "resource": "https://example.com/orders"}})
+        );
+        assert_eq!(facts.tags, BTreeSet::from(["a".to_owned(), "b".to_owned()]));
+        let links: Vec<(&str, &str, Option<&str>)> = facts
+            .links
+            .iter()
+            .map(|l| (l.relation, l.path.as_str(), l.from_root.as_deref()))
+            .collect();
+        assert_eq!(
+            links,
+            [
+                ("okf:links_to", "metrics/ż.md", None),
+                ("okf:links_to", "metrics/why", None),
+                ("okf:links_to", "out.md", None),
+                ("sources", "metrics/tables/x.md", Some("tables/x.md")),
+            ]
+        );
     }
 }

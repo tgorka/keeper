@@ -46,6 +46,7 @@
 
 use std::path::{Path, PathBuf};
 
+use keeper_files_api::recording::OutsideRecordingVm;
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::ArchiveError;
@@ -155,7 +156,7 @@ const PARTICIPANT_PREDICATE_SQL: &str = "EXISTS (\
 const HIT_COLUMNS: &str = "recordings.session_id, recordings.relative_path, \
      recordings.root_kind, recordings.profile_id, recordings.started_ts, \
      recordings.ended_ts, recordings.title, recordings.participants_json, \
-     recordings.note, recordings.tags_json, recordings.durability";
+     recordings.note, recordings.tags_json, recordings.durability, recordings.outside_json";
 
 /// What a caller is looking for (Story 42.2). A plain keeper-core struct — Story
 /// 42.3's IPC input VM maps INTO this, so the engine stays tauri-free, exactly
@@ -258,6 +259,9 @@ pub struct RecordingHit {
     pub tags_json: Option<String>,
     /// How far the session's bytes have travelled, as epic 41's wire word.
     pub durability: String,
+    /// What another program's document says of it, as
+    /// [`RecordingRow::outside_json`] stores it.
+    pub outside_json: Option<String>,
 }
 
 /// Create the recordings search index if it does not exist, and index every
@@ -344,8 +348,8 @@ fn index_unindexed_sessions(conn: &Connection) -> Result<usize, ArchiveError> {
     let pending: Vec<(String, String)> = {
         let mut stmt = conn
             .prepare(
-                "SELECT session_id, title, participants_json, note, tags_json, custom_json \
-                 FROM recordings \
+                "SELECT session_id, title, participants_json, note, tags_json, custom_json, \
+                 outside_json FROM recordings \
                  WHERE session_id NOT IN (SELECT session_id FROM recordings_fts_docs)",
             )
             .map_err(|e| ArchiveError::Sqlite(format!("could not read unindexed sessions: {e}")))?;
@@ -361,6 +365,7 @@ fn index_unindexed_sessions(conn: &Connection) -> Result<usize, ArchiveError> {
                         r.get::<_, Option<String>>(3)?.as_deref(),
                         r.get::<_, Option<String>>(4)?.as_deref(),
                         r.get::<_, Option<String>>(5)?.as_deref(),
+                        r.get::<_, Option<String>>(6)?.as_deref(),
                     ),
                 ))
             })
@@ -481,7 +486,8 @@ pub(super) fn unindex_recording(conn: &Connection, session_id: &str) -> Result<(
 }
 
 /// The one text a session is searchable by: its title, its participants, its
-/// note, its tags and the VALUES of its custom fields, one per line.
+/// note, its tags and the VALUES of its custom fields, one per line, and of a
+/// recording from elsewhere its device and its source (D-66).
 ///
 /// **One derivation, two callers**, exactly as [`RecordingRow::from_manifest`]
 /// is the one derivation of the row: the incremental write
@@ -514,11 +520,12 @@ pub fn searchable_text(row: &RecordingRow) -> String {
         row.note.as_deref(),
         row.tags_json.as_deref(),
         row.custom_json.as_deref(),
+        row.outside_json.as_deref(),
     )
 }
 
 /// [`searchable_text`] over the columns themselves, so the backfill — which
-/// reads five columns and never builds a [`RecordingRow`] — composes through
+/// reads six columns and never builds a [`RecordingRow`] — composes through
 /// the same code the write path does.
 fn compose_searchable_text(
     title: Option<&str>,
@@ -526,6 +533,7 @@ fn compose_searchable_text(
     note: Option<&str>,
     tags_json: Option<&str>,
     custom_json: Option<&str>,
+    outside_json: Option<&str>,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(title) = title {
@@ -543,9 +551,20 @@ fn compose_searchable_text(
     if let Some(raw) = custom_json {
         parts.extend(custom_field_values(raw));
     }
+    // One from elsewhere has no title until a person gives it one: it is found by
+    // who wrote it and what it was heard with, as its row says them.
+    if let Some(outside) = outside_json.and_then(decode_outside) {
+        parts.extend(outside.device);
+        parts.push(outside.source);
+    }
     // A field the user left blank contributes nothing but a blank line.
     parts.retain(|part| !part.trim().is_empty());
     parts.join("\n")
+}
+
+/// What a stored `outside_json` column holds; `None` for one that is not that.
+fn decode_outside(raw: &str) -> Option<OutsideRecordingVm> {
+    serde_json::from_str(raw).ok()
 }
 
 /// Every string a JSON metadata column carries, decoded.
@@ -655,6 +674,7 @@ pub fn search_recordings(
                 note: r.get(8)?,
                 tags_json: r.get(9)?,
                 durability: r.get(10)?,
+                outside_json: r.get(11)?,
             })
         })
         .map_err(|e| ArchiveError::Sqlite(format!("could not run recording search: {e}")))?;
@@ -875,6 +895,7 @@ pub fn search_recording_vms(
             &hit.session_id,
             &hit.relative_path,
         );
+        let in_drive = hit.root_kind != "folder";
         let mut vm = recording_hit_vm(
             hit,
             root,
@@ -889,6 +910,22 @@ pub fn search_recording_vms(
                 crate::transcription::plan::session_facts(Path::new(&vm.absolute_path));
             vm.transcribable = transcribable;
             vm.transcript = transcript.map(|json| path_string(&json));
+        }
+        // A drive brings another program's document before its audio: until that is
+        // here there is nothing to play, and the row says where it is. Asked of the
+        // disk now, since the index is not read again when the audio comes. A plain
+        // folder has no server that could hold it.
+        if let Some(outside) = vm.outside.as_mut() {
+            let audio = vm
+                .playable_path
+                .as_deref()
+                .and_then(|path| std::fs::symlink_metadata(path).ok())
+                .filter(std::fs::Metadata::is_file);
+            outside.here = audio.is_some() || !in_drive;
+            match audio {
+                Some(audio) => vm.total_bytes = i64::try_from(audio.len()).unwrap_or(i64::MAX),
+                None => vm.playable_path = None,
+            }
         }
         vms.push(vm);
     }
@@ -990,6 +1027,7 @@ fn recording_hit_vm(
         tags,
         transcript: None,
         transcribable: false,
+        outside: hit.outside_json.as_deref().and_then(decode_outside),
     }
 }
 
@@ -1306,6 +1344,7 @@ mod tests {
             fps: None,
             durability: durability_label(RecordingDurabilityState::Local).to_owned(),
             manifest_version: 1,
+            outside_json: None,
         }
     }
 

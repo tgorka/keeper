@@ -436,7 +436,7 @@ fn lock(key: &str) -> GraphLock {
 
 /// The tag a collection's `keeper:tag` defines: `value` as every tag is read,
 /// of at most [`MAX_TAG_LEVELS`] levels. `None`: an ordinary collection.
-fn defined_tag(value: &str) -> Option<String> {
+pub(crate) fn defined_tag(value: &str) -> Option<String> {
     normalise(value).filter(|tag| tag.split('/').count() <= MAX_TAG_LEVELS)
 }
 
@@ -1868,6 +1868,12 @@ pub fn view_node(
         node_revision: node.revision.clone(),
         parent,
         tags: node.tags.iter().map(|t| t.text.clone()).collect(),
+        tags_removing: node
+            .tags
+            .iter()
+            .filter(|t| t.pending.as_deref() == Some("removing"))
+            .map(|t| t.text.clone())
+            .collect(),
         properties,
         locator,
         incoming,

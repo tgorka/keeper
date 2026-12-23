@@ -37,6 +37,7 @@ mod lists;
 mod meaning;
 mod question;
 mod rank;
+mod room;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -55,6 +56,8 @@ use keeper_ports::{Replica, Source};
 use drive::Drive;
 use encoder::Encoder;
 use follow::Work;
+use kind::Kind;
+use room::Room;
 
 /// A domain to index.
 pub struct Domain {
@@ -88,13 +91,33 @@ pub struct Entry {
 }
 
 impl Entry {
+    fn kind(&self) -> Option<Kind> {
+        Kind::of(&self.name, self.media_type.as_deref(), self.size)
+    }
+
     /// Whether it is a note or a plain text, as its name says or, where that
     /// does not, its type: Markdown, Org, reStructuredText or plain text. The
     /// index wants more than these, but who fills it may fetch these alone.
     #[must_use]
     pub fn is_note(&self) -> bool {
-        let kind = kind::Kind::of(&self.name, self.media_type.as_deref(), self.size);
-        kind.is_some_and(kind::Kind::is_note)
+        self.kind().is_some_and(Kind::is_note)
+    }
+
+    /// Whether it is source code of at most 1 MiB, by its name alone and none
+    /// that a tool wrote (D-68). A computer has these fetched after the notes.
+    #[must_use]
+    pub fn is_code(&self) -> bool {
+        self.kind() == Some(Kind::Code)
+    }
+
+    /// The text `bytes` of it hold, as [`Read::of`]; but source code is UTF-8 or
+    /// no text.
+    #[must_use]
+    pub fn read(&self, bytes: Vec<u8>) -> Read {
+        match self.is_code() && std::str::from_utf8(&bytes).is_err() {
+            true => Read::NotText,
+            false => Read::of(bytes),
+        }
     }
 }
 
@@ -120,6 +143,13 @@ pub trait Texts: Send + Sync {
     fn poll_news(&self, cx: &mut Context<'_>) -> Poll<News> {
         let _ = cx;
         Poll::Pending
+    }
+
+    /// The files `entries` names are wanted no more, though they are where they
+    /// were: the drive leaves them out now, or there is no room for more source
+    /// code. One that is wanted again is asked for again.
+    fn let_go(&self, entries: &[String]) {
+        let _ = entries;
     }
 
     /// Lets go of what was brought for the index and is no file's any more, as
@@ -232,21 +262,24 @@ impl Indexes {
     /// tenths of a second for a large drive. One that cannot be opened is
     /// told in the log and tried again by [`Self::follow`].
     pub fn open(domains: Vec<Domain>) -> Self {
-        Self::with(domains, true)
+        Self::with(domains, true, room::MOST)
     }
 
     /// Opens the indexes that are there, as they are now, to ask and never to
     /// write: for a process that asks once beside the one that keeps them.
     /// [`Self::follow`] does nothing.
     pub fn open_existing(domains: Vec<Domain>) -> Self {
-        Self::with(domains, false)
+        Self::with(domains, false, room::MOST)
     }
 
-    fn with(domains: Vec<Domain>, keep: bool) -> Self {
+    /// With room for so many bytes of source code, all domains together.
+    fn with(domains: Vec<Domain>, keep: bool, most: u64) -> Self {
         let mut encoders: Vec<Arc<Encoder>> = Vec::new();
+        let room = Arc::new(Room::new(most, domains.len()));
         let drives = domains
             .into_iter()
-            .map(|domain| {
+            .enumerate()
+            .map(|(at, domain)| {
                 let encoder = domain.embedder.as_ref().map(|embedder| {
                     match encoders.iter().find(|encoder| encoder.is(embedder)) {
                         Some(encoder) => Arc::clone(encoder),
@@ -257,7 +290,7 @@ impl Indexes {
                         }
                     }
                 });
-                Arc::new(Drive::open(domain, encoder, keep))
+                Arc::new(Drive::open(domain, encoder, keep, (Arc::clone(&room), at)))
             })
             .collect();
         Self {

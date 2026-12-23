@@ -26,6 +26,7 @@ use serde_json::{json, Map, Value};
 use crate::client::{Applied, GraphClient, GraphClientError};
 use crate::outcome::GraphOutcome;
 use crate::protocol::change::ChangeOp;
+use crate::protocol::okf::WRITTEN;
 use crate::protocol::{file_ref, is_ulid, locator, Refusal};
 
 /// The server's remote query naming the node that holds an entry.
@@ -252,6 +253,10 @@ pub enum AnnotateError {
     /// The server has no such entry for this person (`missing`).
     #[error("no entry {0} in this domain")]
     Missing(String),
+    /// Its node is archived and says that its text was written in keeper's
+    /// own editor (D-59): only keeper's window brings such a one back.
+    #[error("the node of entry {0} is archived with the mark of its person's own writing")]
+    Written(String),
     #[error(transparent)]
     Client(#[from] GraphClientError),
 }
@@ -265,6 +270,13 @@ pub struct Annotated {
     pub created: bool,
     pub retried: bool,
     pub applied: Applied,
+}
+
+/// Whether `node` carries `keeper:written`, not `false`.
+fn written(node: &Map<String, Value>) -> bool {
+    node.get("properties")
+        .and_then(|properties| properties.get(WRITTEN))
+        .is_some_and(|value| value != &json!(false))
 }
 
 fn single(rows: Vec<Map<String, Value>>) -> Result<Map<String, Value>, AnnotateError> {
@@ -310,6 +322,9 @@ pub fn annotate(
     };
     let mut mint = || ulid::Ulid::new().to_string();
     let first = existing(entry_id, &found, node.as_ref());
+    if matches!(first, Existing::Node { active: false, .. }) && node.as_ref().is_some_and(written) {
+        return Err(AnnotateError::Written(entry_id.to_owned()));
+    }
     let (plan_now, applied) = send(client, &annotation, &first, &mut mint)?;
     // Another client's node for the entry (AC9; or one restored while this
     // change unarchived its own): plan once more onto it.

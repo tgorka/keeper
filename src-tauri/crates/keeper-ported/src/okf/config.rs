@@ -7,7 +7,8 @@
 //! digest's; the defaults for a key left out are what the drive's
 //! `load_config` answered (`tests/fixtures/okf/`).
 
-use super::yaml::{self, Value};
+use super::doc::split_frontmatter;
+use super::yaml::{self, Schema, Value};
 
 /// One bundle: a folder whose Markdown is one OKF bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +96,38 @@ fn maps<'a>(map: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
         .unwrap_or_default()
         .iter()
         .filter(|item| matches!(item, Value::Map(_)))
+}
+
+/// The OKF version a drive declares: `okf_version` in the text of its
+/// `.okf/config.yaml`, else in the frontmatter of the `index.md` at its root.
+/// `None` when neither names one, whatever [`load_config`] assumes then.
+#[must_use]
+pub fn declared_version(config: Option<&str>, index: Option<&str>) -> Option<String> {
+    let of = |src: &str| {
+        let version = yaml::parse_as(src, Schema::Text).ok()?;
+        let version = version.get("okf_version")?.as_str()?.trim().to_owned();
+        (!version.is_empty()).then_some(version)
+    };
+    config.and_then(of).or_else(|| {
+        let (meta, _) = split_frontmatter(index?).ok()??;
+        of(meta)
+    })
+}
+
+/// Whether a drive that declares `version` is read with the fallbacks for
+/// bundles before 0.3: it declares none, or an earlier one. A version nobody
+/// can place is read by the newest rules known here.
+#[must_use]
+pub fn is_older(version: Option<&str>) -> bool {
+    let Some(version) = version.map(str::trim).filter(|v| !v.is_empty()) else {
+        return true;
+    };
+    let mut parts = version.split('.').map(str::parse::<u32>);
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), None) => major == 0,
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) < (0, 3),
+        _ => false,
+    }
 }
 
 /// Read a config's text.

@@ -8,6 +8,7 @@ import { type ComponentType, useCallback, useEffect, useState } from "react";
 import { useStore } from "zustand";
 import type { PlaceAct, PlaceVm } from "@/components/graph-journey/places/contract";
 import { logFailure } from "@/lib/failure";
+import { giveSettings } from "./module-settings";
 import { drawnStore, giveCreate, publishPlace } from "./published";
 
 /** What a place is called and drawn as, whatever it holds. */
@@ -39,6 +40,13 @@ export const CALENDAR_SIGN = {
   title: "Calendar",
   icon: "clock",
   cloth: "plum",
+} as const satisfies PlaceSign;
+
+export const INBOX_SIGN = {
+  id: "inbox",
+  title: "Inbox",
+  icon: "download",
+  cloth: "amber",
 } as const satisfies PlaceSign;
 
 const bare = (sign: PlaceSign): Omit<PlaceVm, "reading"> => ({
@@ -112,6 +120,16 @@ export function laterCreate<P extends object = object>(
         asks: null,
       });
     }
+  });
+}
+
+/** The settings of `module`: mounted by the press that opens them, so their code comes with it. */
+export function laterSettings<P extends object = object>(
+  module: string,
+  load: () => Promise<{ default: ComponentType<P> }>,
+): ComponentType<P> {
+  return laterCode(`${module}.settings`, load, (now) => {
+    if (now === "failed") giveSettings(module, "failed");
   });
 }
 

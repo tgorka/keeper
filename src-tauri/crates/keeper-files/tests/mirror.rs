@@ -18,6 +18,7 @@ use keeper_files_api::names::FileMode;
 use keeper_files_api::refusal::Code;
 use keeper_files_api::rows::{Kind, Lifecycle};
 use keeper_ports::transfer::ScopedFileTransfer;
+use keeper_ports::written::{MarkStays, WrittenMarks};
 use keeper_ports::{Replica, StoreSlot};
 use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
 use keeper_testkit::files::{FilesReplica, FilesServer};
@@ -828,6 +829,60 @@ fn an_item_over_a_content_replaces_that_content_alone() {
     assert_eq!(report.conflicts[2].entry_id, None);
     let left = holds(&[("a", b"two"), ("b", b"mine again"), ("d", b"one")]);
     assert_eq!(world.holds(), left);
+}
+
+/// graph-modules E04-REQ-22: a file a connection replaces loses the mark that
+/// it is its person's own writing, before any of the new bytes goes up; while
+/// that waits, the list does.
+#[test]
+fn a_replaced_file_loses_the_mark_of_its_person_first() {
+    /// What was asked, and what the store had received by then.
+    #[derive(Default)]
+    struct Marks {
+        waits: AtomicBool,
+        asked: std::sync::Mutex<Vec<(String, u64)>>,
+        store: Option<Arc<StandIn>>,
+    }
+    impl WrittenMarks for Marks {
+        fn take_away(&self, entry_id: &str) -> Result<(), MarkStays> {
+            let received = self.store.as_ref().map_or(0, |s| s.store_bytes_received());
+            let mut asked = self.asked.lock().expect("asked");
+            asked.push((entry_id.to_owned(), received));
+            if self.waits.load(Ordering::SeqCst) {
+                return Err(MarkStays::Waiting);
+            }
+            Ok(())
+        }
+    }
+    let world = World::new();
+    let marks = Arc::new(Marks {
+        store: Some(Arc::clone(&world.store)),
+        ..Marks::default()
+    });
+    let runner = world.runner(&[&world.code]);
+    let runner = Runner {
+        files: runner.files.with_marks(Arc::clone(&marks) as Arc<_>),
+        ..runner
+    };
+    runner.done(&world, &world.list(&[world.put("a", b"one")]));
+    assert!(marks.asked.lock().unwrap().is_empty(), "nothing replaced");
+    let (note, list) = (world.entry_at("a"), world.list(&[world.put("a", b"two")]));
+    let sent = world.store.store_bytes_received();
+    marks.waits.store(true, Ordering::SeqCst);
+    let waiting = runner.mirror(&world, &list);
+    assert!(
+        matches!(waiting, Err(FilesError::Offline(_))),
+        "{waiting:?}"
+    );
+    assert_eq!(world.store.store_bytes_received(), sent, "no byte");
+    marks.waits.store(false, Ordering::SeqCst);
+    assert_eq!(runner.done(&world, &list).changed, 1);
+    let asked = marks.asked.lock().unwrap().clone();
+    assert_eq!(asked[..2], [(note.clone(), sent), (note.clone(), sent)]);
+    assert!(
+        asked.len() == 3 && asked[2].1 > sent,
+        "seen after: {asked:?}"
+    );
 }
 
 /// The drive's borders: a top folder, a file, a folder of another drive, the

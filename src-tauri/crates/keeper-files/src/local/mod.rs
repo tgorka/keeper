@@ -44,6 +44,7 @@ use keeper_files_api::local::{
     admit, parse_slot, read_setting, slot_due, write_setting, Declined, FileState, LocalRefusal,
     LocalState, ModeRefusal, PinSource, ReleaseGate, ReleaseMode, Trigger,
 };
+use keeper_files_api::recording::{DOCUMENT, MANIFEST};
 use keeper_files_api::rows::{Entry, Kind, Lifecycle};
 use keeper_folder::exclude::PatternSet;
 pub use keeper_folder::platform::{dev_ino_matches_u32, dev_u32, OpenFileState};
@@ -895,7 +896,16 @@ impl Files {
 
     /// `drive`'s pin rules and size floor, compiled once for a pass.
     pub(crate) fn pin_rule_set(&self, drive: &str) -> Result<RuleSet, FilesError> {
-        let rules = self.local.pin_rules(drive)?;
+        let mut rules = self.local.pin_rules(drive)?;
+        // A rule that keeps the manifest of every recording was written before
+        // another program could make one (D-66): it keeps what stands in the
+        // manifest's place too, so that such a recording is known here.
+        let documents: Vec<String> = rules
+            .iter()
+            .filter_map(|rule| rule.trim().strip_suffix(&format!("**/{MANIFEST}")))
+            .map(|folder| format!("{folder}**/{DOCUMENT}"))
+            .collect();
+        rules.extend(documents);
         let set = if rules.is_empty() {
             None
         } else {

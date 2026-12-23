@@ -21,6 +21,7 @@
 //! no trait object). `is_available()` returns `false` (never an error) when the
 //! sidecar can't be resolved.
 
+pub mod outside;
 pub mod path_template;
 pub mod removal;
 
@@ -1535,6 +1536,10 @@ pub struct SessionManifest {
     /// Wall-clock session end, written at every terminal reconcile.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub ended_at: Option<String>,
+    /// What another program's `recording.json` says, when the session is one made
+    /// elsewhere (D-66); `None` for a folder with a manifest. Runtime-only.
+    #[serde(skip)]
+    outside: Option<Box<outside::Outside>>,
     /// The absolute session folder path (runtime-only, never serialized).
     #[serde(skip)]
     folder: PathBuf,
@@ -1729,6 +1734,26 @@ fn manifest_io(operation: &str, error: &std::io::Error) -> RecordingError {
     RecordingError::ManifestIo(format!("{operation}: {error}"))
 }
 
+/// Write `folder/name` through the sibling `.<name>.tmp` and a rename, so a reader
+/// never sees half of it, and leave no temp file behind when either step fails.
+fn write_beside(folder: &Path, name: &str, bytes: &[u8]) -> Result<(), RecordingError> {
+    let tmp = folder.join(format!(".{name}.tmp"));
+    std::fs::write(&tmp, bytes).map_err(|e| {
+        // The write aborted mid-file: a partial temp may exist. Remove it,
+        // so the "self-describing" session folder keeps no dotfile — and
+        // stays empty enough for a failed start's `remove_dir` unwind.
+        let _ = std::fs::remove_file(&tmp);
+        manifest_io("write manifest temp file", &e)
+    })?;
+    std::fs::rename(&tmp, folder.join(name)).map_err(|e| {
+        // The rename never landed — the whole temp is still there. Same
+        // reasoning, same cleanup.
+        let _ = std::fs::remove_file(&tmp);
+        manifest_io("rename manifest into place", &e)
+    })?;
+    Ok(())
+}
+
 impl SessionManifest {
     /// Create the session folder and its initial `recording` manifest (Story
     /// 17.2). The folder must **not** pre-exist — `fs::create_dir` fails on an
@@ -1783,6 +1808,7 @@ impl SessionManifest {
             meta,
             started_at,
             ended_at: None,
+            outside: None,
             folder,
         };
         manifest.write()?;
@@ -1799,6 +1825,11 @@ impl SessionManifest {
     /// The absolute session folder path this manifest lives in.
     pub fn folder(&self) -> &Path {
         &self.folder
+    }
+
+    /// What makes this a session from elsewhere; `None` for keeper's own.
+    pub fn outside(&self) -> Option<&outside::Outside> {
+        self.outside.as_deref()
     }
 
     /// Set (or clear) the user's title for this session (Story 40.4) — the
@@ -1946,24 +1977,16 @@ impl SessionManifest {
     /// template nested it under. So the temp is cleaned on BOTH branches, and
     /// best-effort on each: the error the caller sees is always the write's or
     /// the rename's, never the removal's.
+    ///
+    /// A session from elsewhere has no manifest and gets none: its title goes into
+    /// its own document ([`outside`]).
     pub fn write(&self) -> Result<(), RecordingError> {
+        if self.outside.is_some() {
+            return outside::write(self);
+        }
         let json = serde_json::to_vec_pretty(self)
             .map_err(|e| RecordingError::ManifestIo(format!("serialize manifest: {e}")))?;
-        let tmp = self.folder.join(".manifest.json.tmp");
-        std::fs::write(&tmp, json).map_err(|e| {
-            // The write aborted mid-file: a partial temp may exist. Remove it,
-            // so the "self-describing" session folder keeps no dotfile — and
-            // stays empty enough for a failed start's `remove_dir` unwind.
-            let _ = std::fs::remove_file(&tmp);
-            manifest_io("write manifest temp file", &e)
-        })?;
-        std::fs::rename(&tmp, self.folder.join("manifest.json")).map_err(|e| {
-            // The rename never landed — the whole temp is still there. Same
-            // reasoning, same cleanup.
-            let _ = std::fs::remove_file(&tmp);
-            manifest_io("rename manifest into place", &e)
-        })?;
-        Ok(())
+        write_beside(&self.folder, "manifest.json", &json)
     }
 
     /// Rebuild the segment ledger **entirely from the on-disk `.mov` files** —
@@ -2115,9 +2138,21 @@ impl SessionManifest {
     /// [`RecordingError::ManifestIo`] (the message names the failing operation
     /// only — never the folder path or any captured-media path), mirroring the
     /// write-side discipline.
+    ///
+    /// A folder without a manifest is a session too when another program's
+    /// `recording.json` says so ([`outside`], D-66).
     pub fn load(folder: &Path) -> Result<Self, RecordingError> {
-        let raw = std::fs::read_to_string(folder.join("manifest.json"))
-            .map_err(|e| manifest_io("read session manifest", &e))?;
+        let raw = match std::fs::read_to_string(folder.join("manifest.json")) {
+            Ok(raw) => raw,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    if let Some(session) = outside::read(folder)? {
+                        return Ok(session);
+                    }
+                }
+                return Err(manifest_io("read session manifest", &e));
+            }
+        };
         let mut manifest: Self = serde_json::from_str(&raw)
             .map_err(|e| RecordingError::ManifestIo(format!("parse session manifest: {e}")))?;
         manifest.folder = folder.to_path_buf();
@@ -5241,6 +5276,7 @@ mod tests {
             meta: None,
             started_at: None,
             ended_at: None,
+            outside: None,
             folder: folder.clone(),
         };
         // Stand in for the disk that fills mid-write: `fs::write` fails on the
@@ -6247,6 +6283,7 @@ mod tests {
             meta: None,
             started_at: None,
             ended_at: None,
+            outside: None,
             folder: folder.clone(),
         };
         manifest.write().expect("write stale manifest");
@@ -6475,6 +6512,7 @@ mod tests {
             meta: None,
             started_at: None,
             ended_at: None,
+            outside: None,
             folder: folder.clone(),
         };
 
@@ -6950,6 +6988,7 @@ mod tests {
             meta: None,
             started_at: None,
             ended_at: None,
+            outside: None,
             folder: folder.clone(),
         };
         manifest.write().expect("write newer manifest");

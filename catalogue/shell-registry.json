@@ -604,7 +604,17 @@
     {
       "id": "node/settings/v1",
       "module": "app",
-      "fills": []
+      "fills": [
+        {
+          "id": "recordings.settings",
+          "module": "app",
+          "component": "recordings.settings",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        }
+      ]
     },
     {
       "id": "node/view/v1",
@@ -623,6 +633,15 @@
           "id": "calendar.view",
           "module": "app",
           "component": "calendar.view",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "inbox.view",
+          "module": "app",
+          "component": "inbox.view",
           "condition": {
             "capability": null,
             "tier": null

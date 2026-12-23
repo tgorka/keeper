@@ -41,7 +41,7 @@ import {
 } from "@/lib/ipc/client";
 import type { RecordingAudioSetupVm } from "@/lib/ipc/gen/RecordingAudioSetupVm";
 import type { RecordingClockVm } from "@/lib/ipc/gen/RecordingClockVm";
-import { formatSize } from "@/lib/recording-format";
+import { formatSize, outsideSaid, TIME_UNCERTAIN } from "@/lib/recording-format";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { REVEAL_LABEL } from "@/lib/stores/platform";
@@ -49,6 +49,7 @@ import { syncErrorMessage } from "@/lib/stores/sync";
 import { type DriveFolder, findRecordingsFolders, useDriveFolders } from "./drive-folders";
 import { type DriveHere, driveName } from "./drive-name";
 import { type NodeAt, stonesOf } from "./module-nodes";
+import { type SettingsHere, useSettingsHere } from "./module-settings";
 import { createsStore, drawnStore, type NodeCreate, publishPlace } from "./published";
 import { forgetRecordingsHere, readRecordingSetup, recordingsHere } from "./recordings-here";
 import type { Following } from "./recordings-saved";
@@ -128,6 +129,8 @@ export interface RecordingsState {
   saved: SavedRecordings | "failed" | null;
   /** What can be started here, and what that asks; `null` while no fill says it. */
   create: NodeCreate | null;
+  /** The settings of recordings, which an act opens here; none while no fill has them. */
+  settings?: SettingsHere | null;
   /** keeper has its Recordings view on this device: the whole archive, with its search. */
   archive: boolean;
   canReveal: boolean;
@@ -288,13 +291,23 @@ const isSession = (hit: RecordingHitVm, status: RecordingStatusVm): boolean =>
   (hit.absolutePath === status.outputPath || status.outputPath.endsWith(`/${hit.relativePath}`));
 
 function savedRow(state: RecordingsState, hit: SavedRecording): PlaceRow {
-  const playablePath = hit.elsewhere ? null : hit.playablePath;
-  const size = hit.durationMs === null ? formatSize(hit.totalBytes) : lengthOf(hit.durationMs);
+  const { outside } = hit;
+  // Where no drive was read, the disk says whether its sound is here.
+  const elsewhere = hit.elsewhere ?? outside?.here === false;
+  const playablePath = elsewhere ? null : hit.playablePath;
+  const detail = [
+    elsewhere ? "On the server" : null,
+    outside?.timeUncertain ? TIME_UNCERTAIN : null,
+    hit.durationMs === null ? formatSize(hit.totalBytes) : lengthOf(hit.durationMs),
+    ...(outside === undefined ? [] : outsideSaid(outside)),
+  ]
+    .filter((part) => part !== null)
+    .join(" · ");
   return {
     id: hit.sessionId,
     title: listedAs(hit.title, hit.startedTs, hit.relativePath),
-    detail: hit.elsewhere ? `On the server · ${size}` : size,
-    icon: playablePath !== null ? "play" : hit.elsewhere ? "drive" : "mic",
+    detail,
+    icon: playablePath !== null ? "play" : elsewhere ? "drive" : "mic",
     drive: driveOf(hit.domain ?? driveAt(state, hit.profileId)?.domain),
     atMs: hit.startedTs,
     target:
@@ -427,11 +440,17 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
     };
   }
 
+  // So have the settings, until they are closed.
+  if (state.settings?.face) {
+    return { ...place, reading: resting, face: state.settings.face, ties: [] };
+  }
+
   const acts: PlaceAct[] = create === null ? [] : [create.act];
   if (failed) acts.push({ id: "dismiss", label: "Dismiss", icon: "check", run: state.do.dismiss });
   if (state.archive && total > 0) {
     acts.push({ id: "all", label: "Open Recordings", icon: "arrow", run: state.do.openAll });
   }
+  if (state.settings) acts.push(state.settings.act);
   const kept = failed && (status.segmentsClosed > 0 || status.onDiskBytes > 0);
   const why = failed
     ? [
@@ -738,9 +757,12 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
 
   // One runs, whoever started it: the choices for another are closed.
   const create = useStore(createsStore, (s) => s[ID] ?? null);
+  const settings = useSettingsHere(ID);
   useEffect(() => {
-    if (live) create?.asks?.cancel?.();
-  }, [live, create]);
+    if (!live) return;
+    create?.asks?.cancel?.();
+    settings?.face?.cancel?.();
+  }, [live, create, settings]);
 
   const { folders, drives } = useDriveFolders(findRecordingsFolders);
   useEffect(() => recordingsHere.setState({ folders, drives }), [folders, drives]);
@@ -834,6 +856,7 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
         setup,
         saved,
         create,
+        settings,
         archive,
         canReveal,
         nowMs: Date.now(),
@@ -853,6 +876,7 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
       setup,
       saved,
       create,
+      settings,
       archive,
       canReveal,
       act,
