@@ -9,7 +9,7 @@ import { EditorView } from "@codemirror/view";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
 import { Anchor } from "lucide-react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import type {
   Cypher,
@@ -23,6 +23,7 @@ import { riverTransport } from "../../../dev/river-transport";
 import { withRangeRects } from "../../test/layout";
 import AnswerTable from "./answer-table";
 import type { SearchHit } from "./atlas";
+import { RIVER_MENU } from "./pressed";
 import RiverView from "./river-view";
 import type { JourneyShell } from "./shell-port";
 
@@ -31,6 +32,9 @@ const [TG, NEURA, HOME] = [RIVER_DOMAIN, TEAM_DOMAIN, HOME_DOMAIN].map(({ domain
 const openWindow = vi.fn();
 const writeText = vi.fn();
 const shell: JourneyShell = { openWindow, LeafViewer: () => null };
+
+// A menu comes with its press (`pressed.test.tsx`): here it is there at once.
+beforeAll(() => RIVER_MENU.load());
 
 let restore = () => {};
 beforeEach(() => {

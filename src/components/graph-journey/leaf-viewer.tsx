@@ -66,7 +66,6 @@ import { UnknownViewer } from "@/lib/viewers/unknown-viewer";
 import { Breadcrumb } from "./breadcrumb";
 import {
   menuPoint,
-  RiverContextMenu,
   type RiverMenuEntry,
   type RiverMenuState,
   wantsNativeContextMenu,
@@ -77,6 +76,7 @@ import {
   type JourneyActionOutcome,
   type JourneyActionRequest,
 } from "./journey-action-dialog";
+import { RiverContextMenu } from "./river-menu";
 import type { JourneyFilesShell } from "./shell-port";
 
 /** A row with no drive file behind it. */
