@@ -70,10 +70,40 @@ the address of an open room is the `uri` of its id. It asks no server, and the p
 
 ## The messages window
 
-Not built yet (Companion E05 S2). `crates/keeper/src/messages_window.rs`, `keeper-core/src/account/one_room.rs`,
-`src/lib/ipc/messenger/window.ts`. Its head needs no list of accounts: `conversation_room` answers the room's row and
-the Matrix id of the account it is on. Whatever opens a room calls `openRoom` in `src/lib/open-room.ts`, which goes to
-Chats until then.
+One window, labelled `messages`, on `messages.html`, that shows one room beside whatever else the person has open. A
+row of the Messages place opens it, and so does *Open in its own window* in the menu of a chat's row. A second room
+moves it there and brings it forward. Its size and place are not remembered.
+
+- **Opening a room.** Whatever opens a room calls `openRoom` in `src/lib/open-room.ts`. It opens the window; where there
+  is none, on a phone or when it could not open, it goes to Chats; inside the window it goes there in place; and where
+  the device's home hides Chats it says so and opens nothing.
+- **Going there.** `messages_open` (`crates/keeper/src/messages_window.rs`) builds the window at the room, or tells its page
+  with `keeper://messages-room`. The page says `keeper://messages-ready` once it listens, and is told again what was asked
+  for while it loaded; it says `keeper://messages-leaving` as it closes, and a room asked for from then on gets a new
+  window. The events are in `src/lib/messages-window.ts`.
+- **What it shows.** `ConversationPane` and `DetailPanel`, the panes Chats has, under a head of its own
+  (`src/lib/contributions/messages-window.tsx`): the room, its network and the account, and the way to another room by its
+  name (`src/components/command-palette/go-to-chat.tsx`), which Rust finds in the index the main window's inbox fills
+  (`palette_query`). `roomsStore.selected` is the window's room.
+- **What it does not start.** No inbox, no bridge health: Rust keeps one subscription of each, the main window's, so a
+  bridge that dropped is said there alone. Whether the room's account is connected it follows itself. The room's row is
+  `conversation_room` (`keeper-core/src/account/one_room.rs`), read again when the room's timeline moves, when the window
+  comes to the front, and at `keeper://messages-room-ended`. `useSelectedRoomVm` answers that row there.
+- **Gone.** What `room_drafts_subscribe` streams ends when the room's view closes, when the person is out of the room, and
+  when the account signs out; the window is then told, reads the row again, and with none it says that the chat is gone
+  and shows no composer. It asks again every few seconds, so an account that comes back brings its room back.
+- **Unsent text.** Both windows keep a room's draft in the same row, and neither writes into the other's composer. A message
+  sent from one window empties the row. So when the messages window leaves a room or closes, it saves again what was typed
+  there and stands unsent, unless the row holds other text by then: one draft a room, the last one typed
+  (`src/components/messages/unsent.ts`). Files in the tray are kept nowhere: with any there the window asks before it closes.
+  The main window reads the marks of its chats with a draft again when it comes to the front.
+- **Narrow, and still a desktop window.** Every other window under 768 px is the phone's stack. This one opts out
+  (`OnePaneWindow` in `src/hooks/use-shell-layout.ts`), so Enter sends there.
+- **Links.** The window stays on its own document. A web link drawn there opens in the browser after the person confirmed
+  its address. No message draws one yet: a message is plain text in every window.
+
+`bun run dev` opens it at `/messages.html?account=01J8ACCOUNTMOCKAAAAAAAAAAA&room=!harbor:example.org`; `&gone=5` takes the
+room away after five seconds.
 
 ## Threads
 
@@ -117,7 +147,7 @@ Six parts are built side by side, each in files of its own. Rust paths are under
 
 | Story | Owns |
 | --- | --- |
-| S2, the window | `keeper/src/messages_window.rs`, `window_gate.rs`, `window_gate_tests.rs`, `attach_files.rs`, `keeper_windows.rs`, `keeper/capabilities/messages.json`, `keeper-core/src/account/one_room.rs`; `messages.html`, `src/messages-main.tsx`, `vite.config.ts`, `scripts/check-journey-chunks.ts`, `src/test/window-commands.test.ts`, `src/lib/open-room.ts`, `src/lib/ipc/messenger/window.ts`, `dev/messenger/window.ts`, `src/components/layout/conversation-pane.tsx`, `src/hooks/use-selected-room-vm.ts`, `src/lib/places/messages.tsx`, `windows.tsx` |
+| S2, the window | `keeper/src/messages_window.rs`, `window_gate.rs`, `window_gate_tests.rs`, `attach_files.rs`, `keeper_windows.rs`, `keeper/capabilities/messages.json`, `keeper-core/src/account/one_room.rs`; `messages.html`, `src/messages-main.tsx`, `vite.config.ts`, `scripts/check-journey-chunks.ts`, `src/test/window-commands.test.ts`, `src/lib/open-room.ts`, `src/lib/ipc/messenger/window.ts`, `dev/messenger/window.ts`, `src/components/layout/conversation-pane.tsx`, `src/hooks/use-selected-room-vm.ts`, `src/lib/places/messages.tsx`, `windows.tsx`, `src/lib/messages-window.ts`, `src/lib/contributions/messages-window.tsx`, `src/components/messages/`, `src/components/command-palette/go-to-chat.tsx`, `src/components/chat/chat-row.tsx`, `src/components/layout/chat-list-pane.tsx`, `src/hooks/use-shell-layout.ts` |
 | S3, threads | `keeper-core/src/account.rs`, `account/threads.rs`, `account/restored_replies.rs`, `timeline.rs`, `timeline/`, `send.rs`, `registry.rs` (the outbox), `vm.rs` (the timeline item), `keeper/src/threads_ipc.rs`; `src/components/chat/thread/`, `conversation-body.tsx`, `message-bubble.tsx`, `message-actions.tsx`, `src/lib/stores/` `timeline.ts`, `outbox.ts` and `conversation-stores.ts`, `src/lib/ipc/messenger/threads.ts`, `dev/messenger/threads.ts` |
 | S4, group rooms | `keeper-core/src/account/rooms.rs`, `keeper/src/rooms_ipc.rs`; `src/components/chat/room-people/`, `new-chat-dialog.tsx`, `src/lib/stores/new-chat.ts`, `src/components/layout/detail-panel.tsx`, `src/lib/ipc/messenger/rooms.ts`, `dev/messenger/rooms.ts` |
 | S5, drafts | `keeper-messages/`, `keeper-daemon/src/messages.rs`, `keeper-daemon/src/tests_messages.rs`; `src/components/approval/`, `src/components/chat/drafted/`, `composer.tsx`, `src/lib/stores/proposed-drafts.ts`, `src/components/layout/sidebar-pane.tsx`, `src/components/settings/local-api-section.tsx`, `src/lib/places/` `notices`, `notifications` and `signals`, `src/lib/ipc/messenger/drafts.ts`, `dev/messenger/drafts.ts`, `docs/local-api.md` |

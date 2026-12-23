@@ -8,8 +8,8 @@ import type { ConversationRoomVm } from "@/lib/ipc/gen/ConversationRoomVm";
 
 /**
  * Open the messages window at a room, or bring it forward and go there; answers whether it is open.
- * For keeper's main window alone. Rejects with the `IpcError` envelope (`code: "unsupported"`) and
- * its sentence while the window is not built, and where there cannot be one.
+ * For keeper's main window alone. Rejects with the `IpcError` envelope when it could not be opened
+ * (`code: "unsupported"` where there cannot be one).
  */
 export async function messagesOpen(accountId: string, roomId: string): Promise<boolean> {
   return await invoke<boolean>("messages_open", { accountId, roomId });

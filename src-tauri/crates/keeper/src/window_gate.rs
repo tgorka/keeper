@@ -110,8 +110,9 @@ pub(crate) const CAPTURE_COMMANDS: &[&str] = &[
 ];
 
 /// The commands the messages window (`messages.html`) invokes (D-52): what an
-/// open chat does — read, write, send, mark read, its threads and its people — a
-/// session's stone on the map, the messages operations by name
+/// open chat does — read, write, send, mark read, its threads and its people, and
+/// whether its account is connected, which says "Queued" there — a session's stone
+/// on the map, the messages operations by name
 /// ([`MESSAGES_OPERATIONS`]) and the error report. Not among them: the inbox and
 /// the bridges' health (Rust keeps one subscription of each, the main window's),
 /// every account's drafts on other devices (`draft_mirror_subscribe`: it hears its
@@ -129,6 +130,8 @@ pub(crate) const MESSAGES_COMMANDS: &[&str] = &[
     "chat_command_preview",
     "chat_inline_preview",
     "clear_draft_mirror",
+    "connection_status_subscribe",
+    "connection_status_unsubscribe",
     "conversation_room",
     "core_call",
     "coupling_caveats",

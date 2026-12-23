@@ -25,6 +25,14 @@ const DETAIL_FLOAT_BREAKPOINT = 1280;
  */
 export const TABLET_SPLIT_MIN_WIDTH = 840;
 
+/**
+ * Whether this window of keeper's is one pane to begin with (the messages window, D-52). Its width then
+ * never makes it the phone's stack: it has a keyboard and a mouse however narrow it stands, so Enter
+ * sends there and its controls keep the desktop's size. No other window provides it, and a phone is a
+ * phone in any case.
+ */
+export const OnePaneWindow = React.createContext(false);
+
 export interface ShellLayout {
   /**
    * Single-pane phone stack instead of the three-pane frame (Story 13.1).
@@ -81,6 +89,7 @@ export function isPhoneTier(): boolean {
 export function useShellLayout(): ShellLayout {
   const reduced = useIsReducedCapabilityPlatform();
   const tabletDevice = usePlatformStore((s) => s.tablet);
+  const onePane = React.useContext(OnePaneWindow);
   const [layout, setLayout] = React.useState<ViewportRules>(() => {
     // Initialize synchronously from the current viewport so a narrow window
     // does not flash the wide layout for one frame before the effect runs.
@@ -117,7 +126,7 @@ export function useShellLayout(): ShellLayout {
   const tablet = reduced && tabletDevice;
   return reduced
     ? { ...rules, phone: true, tablet, split: tablet && splitWide }
-    : { ...rules, tablet: false, split: false };
+    : { ...rules, phone: rules.phone && !onePane, tablet: false, split: false };
 }
 
 /** The four viewport facts the layout folds, in {@link viewportRules}' order. */
