@@ -160,11 +160,23 @@ from `src-tauri/` after changing the dependency graph. New advisory IDs still fa
   so the whole graph (keeper-core, syncular-client, the graph worker) still
   shares one version (`bun run check:one-sqlite`).
 
+- **zip / RUSTSEC-2026-0545 and 0548** (waived 2026-12-23, to be confirmed): `tauri-plugin-updater -> zip ^4`
+  again. The updater opens minisign-verified archives without a password, by `ZipArchive`. Follow-up as above.
+- **curve25519-dalek / RUSTSEC-2026-0620** (waived 2026-12-23, to be confirmed): 4.1.3 through
+  `openidconnect -> ed25519-dalek 2`. The fault is in the AVX-512 backend, which 4.x builds on nightly Rust alone.
+  Matrix's own is on the mended 5.1. Follow-up: an openidconnect on 5.1.
+
+`bun run check:advisories` holds the lock file against the advisories of the day. It needs the network, so it is no part
+of a commit's or a push's hooks: it belongs in a job that runs every day and whenever `src-tauri/Cargo.lock` changes,
+since a new advisory names code that did not change. The licence firewall in CI
+(`cargo deny check licenses bans sources`) reads no advisory.
+
 No unmaintained crate is replaced in this lane. Each follow-up upgrades or replaces
 the dependency that owns it, rather than substituting an incompatible transitive crate:
 
 | Advisory | Unmaintained crate | Pulled by | Follow-up |
 | --- | --- | --- | --- |
+| RUSTSEC-2026-0543 | `chrono` | eight of keeper's own crates | Move to `jiff` or `time`, a story of its own. |
 | RUSTSEC-2024-0370 | `proc-macro-error` | `glib-macros`, `gtk3-macros`, through Tauri's Linux GTK3 stack | Upgrade Tauri/GTK when their macros replace this dependency. |
 | RUSTSEC-2025-0081 | `unic-char-property` | `unic-ucd-ident -> urlpattern -> tauri-utils` | Upgrade `urlpattern` through Tauri when its Unicode implementation is replaced. |
 | RUSTSEC-2025-0075 | `unic-char-range` | `unic-char-property` / `unic-ucd-ident -> urlpattern -> tauri-utils` | Upgrade `urlpattern` through Tauri when its Unicode implementation is replaced. |
