@@ -2116,6 +2116,8 @@ describe("focus is moved only when what had it is gone", () => {
     row("f-harbor-review").focus();
     fireEvent.keyDown(row("f-harbor-review"), { key: "i" });
     const panel = () => screen.getByRole("complementary", { name: "Inspector" });
+    // The inspector is a chunk of its own, and this may be the first test to ask for it.
+    await waitFor(panel);
     await within(panel()).findByText("Harbor review");
     fireEvent.click(bar());
     fireEvent.change(bar(), { target: { value: "crane" } });
