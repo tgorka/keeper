@@ -1,6 +1,6 @@
 {
   "profile": "okf",
-  "version": 3,
+  "version": 4,
   "namespace": "okf",
   "reservedNamespaces": ["okf", "keeper"],
   "grammar": {
@@ -54,6 +54,10 @@
   "tag": {
     "property": "keeper:tag",
     "maxLevels": 2
+  },
+  "written": {
+    "property": "keeper:written",
+    "values": [true, false]
   },
   "names": [
     {
@@ -319,6 +323,13 @@
       "kinds": ["Resource", "Collection"],
       "reservedFor": "model_text",
       "meaning": "Provenance: what a generated text was written from when it is no document of the domain's own: conversation, a recording's own transcript, in which other people speak."
+    },
+    {
+      "name": "keeper:written",
+      "of": "property",
+      "on": "node",
+      "kinds": ["Resource"],
+      "meaning": "On a Resource, true when its file's text was written in keeper's own editor at the person's hand; set by a person's own device only, never by an agent, a tool or an approved proposal."
     }
   ],
   "modelText": {

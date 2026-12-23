@@ -1903,6 +1903,9 @@ that one flow, nor send content from a local-only drive to a model that is not l
   unless the session is local-only. The claims, presence and host manifests that make the board
   work are not labelled, so they say that work exists, and nothing more; status and scope updates
   are checked like any send and carry counts, never paths.
+- **Amended 2026-12-23 by D-59:** in a drive's inbox trust follows the author, no longer the folder alone:
+  the domain's own person's text, written in keeper's editor and saved by nobody else, is read like a note
+  elsewhere. Everything else that lands there stays outside content.
 - **What stays true:** grants are re-checked at every call and only people change them, and a
   first write still asks (AD-158); the endpoint is the person's (D-4). makistack's epic 22 refusals
   — no drive, no read-write notes, no autonomous Paseo — were decided for the operator's Hermes
@@ -2933,4 +2936,33 @@ first. How a module is added: [river.md](river.md).
   writes a graph event by being drawn, read or refreshed.
 - **Refused:** a kind of node for each module, which the river would not draw and an agent's grant would not
   admit; modules loaded while keeper runs.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-59 — In `inbox` an agent may read what its person wrote there, and nothing else
+
+Everything in a drive's inbox was outside content by its folder (D-34), so an agent could not read the note its
+own person had just written. Owner, 2026-12-23: agents may read the owner's own notes in `inbox`. graph-modules
+E04 S1 fixes the rule in the contract (`syncular/README.md`, *Whose text in `inbox` an agent may read*) and one
+function both repositories are held to (`keeper-files-api::outside`). No reader follows it yet.
+
+- **Four conditions, all of them.** A personal domain and its own person; Markdown or plain text; the mark
+  `keeper:written` on the file's active node; and every save that ever gave the file bytes that person's own,
+  direct. Whatever fails or cannot be read makes the file outside content. A proposal the person approved is
+  the proposer's text, and one foreign save counts for good, also when it was taken back.
+- **The mark tells a written note from an upload**, which the manifest records alike. Only a person's own direct
+  change sets it, in a personal domain its own person's. Pointing a marked node at another file or bringing an
+  archived one back counts as setting it: else an agent could lay the mark on what somebody uploaded.
+- **The mark is not tied to a version.** So a device takes it away before it gives a marked file bytes its
+  editor did not write. A program that writes into the person's own folder still acts as that person, as in
+  every other folder.
+- **A drive's own glob wins, and a zone is never taken away.** `_drive.toml` files keeper wrote name the zones
+  themselves; those two globs count as the zone and not as the drive's own word.
+- **Seven zones.** To `00-inbox`, `70-comms` and `recordings` come the names of a reshaped drive: `inbox`,
+  `messages/chats`, `messages/contacts` and `messages/archive`. A device's own listing goes on marking by the
+  path alone, so there everything in `inbox` is marked.
+- **What is told of the rest:** an id, a kind and the words `outside content`; not even a title a person gave.
+  A download grant for an agent says `outside_content`, and only a plain `false` clears a file.
+- **Refused:** a person's own notes in a group's inbox, until a group has a reason; judging a file by its last
+  save alone, since what stood in it before may still stand in it.
+- **What it amends.** D-34, for the inbox alone. Messages and recordings stay outside content by their folder.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.

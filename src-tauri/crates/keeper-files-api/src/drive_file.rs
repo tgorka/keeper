@@ -13,8 +13,21 @@ pub const GRAMMAR_VERSION: i64 = 1;
 
 /// Drive-relative globs whose files are `untrusted` whoever wrote them, when
 /// the file has no `[integrity]` table: what arrives from outside the drive's
-/// readers (an inbox, messages, recordings of other people).
-pub const DEFAULT_UNTRUSTED: [&str; 3] = ["00-inbox/**", "70-comms/**", "recordings/**"];
+/// readers (an inbox, messages, recordings of other people). Today's folder
+/// names first, then those of a reshaped drive. For a file in one of
+/// [`INBOX_ZONES`] a reader may ask [`crate::outside`] who wrote it.
+pub const DEFAULT_UNTRUSTED: [&str; 7] = [
+    "00-inbox/**",
+    "70-comms/**",
+    "recordings/**",
+    "inbox/**",
+    "messages/chats/**",
+    "messages/contacts/**",
+    "messages/archive/**",
+];
+
+/// The inbox under its two names, one zone until every drive is reshaped.
+pub const INBOX_ZONES: [&str; 2] = ["00-inbox/**", "inbox/**"];
 
 /// The closed set of top-level keys in `_drive.toml`.
 pub const ROOT_KEYS: [&str; 8] = [

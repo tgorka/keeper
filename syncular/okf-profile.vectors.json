@@ -1,6 +1,6 @@
 {
   "profile": "okf",
-  "version": 3,
+  "version": 4,
   "names": {
     "accepted": [
       "okf:x",
@@ -482,6 +482,10 @@
     "accepted": ["conversation"],
     "refused": ["Conversation", "document", "", true, null, ["conversation"]]
   },
+  "written": {
+    "accepted": [true, false],
+    "refused": ["yes", "true", "", 1, 0, null, [true], { "by": "ana" }]
+  },
   "tag": {
     "accepted": ["product", "product/benchmarks", "two-words"],
     "refused": [
@@ -755,6 +759,40 @@
       "why": "a source kind that is a list",
       "kind": "Collection",
       "properties": { "keeper:source_kind": ["conversation"] },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "the mark of a text written in keeper's editor",
+      "kind": "Resource",
+      "properties": { "keeper:written": true }
+    },
+    {
+      "why": "the mark, false",
+      "kind": "Resource",
+      "properties": { "keeper:written": false }
+    },
+    {
+      "why": "the mark as a word",
+      "kind": "Resource",
+      "properties": { "keeper:written": "yes" },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "the mark null",
+      "kind": "Resource",
+      "properties": { "keeper:written": null },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "the mark on a Collection",
+      "kind": "Collection",
+      "properties": { "keeper:written": true },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "the mark on a custom kind",
+      "kind": "acme:thing",
+      "properties": { "keeper:written": true },
       "refusal": "invalid_change"
     },
     {
@@ -2338,6 +2376,316 @@
       "refusal": "invalid_change"
     }
   ],
+  "marks": {
+    "about": "Who may set `keeper:written` (D-59): a node's image before a change (null when it creates the node) and after it, by its name in `nodes`, and who sends it, by their name in `senders`: `origin_class`, `basis` and `actor_id` as the event records them, the domain's kind and its own person. Without a `refusal` the mark does not stand in the change's way.",
+    "senders": {
+      "ana": {
+        "origin_class": "human",
+        "basis": "direct",
+        "actor_id": "ana",
+        "domain_kind": "personal",
+        "domain_person": "ana"
+      },
+      "ben_in_anas": {
+        "origin_class": "human",
+        "basis": "direct",
+        "actor_id": "ben",
+        "domain_kind": "personal",
+        "domain_person": "ana"
+      },
+      "ben_in_a_group": {
+        "origin_class": "human",
+        "basis": "direct",
+        "actor_id": "ben",
+        "domain_kind": "group",
+        "domain_person": null
+      },
+      "nobody_named": {
+        "origin_class": "human",
+        "basis": "direct",
+        "actor_id": "ana",
+        "domain_kind": "personal",
+        "domain_person": null
+      },
+      "unknown_domain": {
+        "origin_class": "human",
+        "basis": "direct",
+        "actor_id": "ana",
+        "domain_kind": "family",
+        "domain_person": "ana"
+      },
+      "approved_proposal": {
+        "origin_class": "human",
+        "basis": "proposal",
+        "actor_id": "ana",
+        "domain_kind": "personal",
+        "domain_person": "ana"
+      },
+      "agent": {
+        "origin_class": "agent",
+        "basis": "approval",
+        "actor_id": "helper",
+        "domain_kind": "personal",
+        "domain_person": "ana"
+      },
+      "tool": {
+        "origin_class": "agent",
+        "basis": "grant",
+        "actor_id": "runner",
+        "domain_kind": "personal",
+        "domain_person": "ana"
+      }
+    },
+    "nodes": {
+      "marked": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": {
+            "kind": "internal",
+            "locator": "files:tg/01JF0000000000000000000001"
+          },
+          "keeper:written": true
+        }
+      },
+      "marked_and_priority": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": {
+            "kind": "internal",
+            "locator": "files:tg/01JF0000000000000000000001"
+          },
+          "keeper:written": true,
+          "keeper:priority": 7
+        }
+      },
+      "marked_false": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": {
+            "kind": "internal",
+            "locator": "files:tg/01JF0000000000000000000001"
+          },
+          "keeper:written": false
+        }
+      },
+      "marked_other_file": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": {
+            "kind": "internal",
+            "locator": "files:tg/01JF0000000000000000000002"
+          },
+          "keeper:written": true
+        }
+      },
+      "marked_no_file": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "keeper:written": true
+        }
+      },
+      "marked_archived": {
+        "kind": "Resource",
+        "lifecycle": "archived",
+        "properties": {
+          "$locator": {
+            "kind": "internal",
+            "locator": "files:tg/01JF0000000000000000000001"
+          },
+          "keeper:written": true
+        }
+      },
+      "plain": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": {
+            "kind": "internal",
+            "locator": "files:tg/01JF0000000000000000000001"
+          }
+        }
+      },
+      "plain_archived": {
+        "kind": "Resource",
+        "lifecycle": "archived",
+        "properties": {
+          "$locator": {
+            "kind": "internal",
+            "locator": "files:tg/01JF0000000000000000000001"
+          }
+        }
+      },
+      "plain_other_file": {
+        "kind": "Resource",
+        "lifecycle": "active",
+        "properties": {
+          "$locator": {
+            "kind": "internal",
+            "locator": "files:tg/01JF0000000000000000000002"
+          }
+        }
+      }
+    },
+    "changes": [
+      {
+        "why": "a person makes a marked note",
+        "sender": "ana",
+        "before": null,
+        "after": "marked"
+      },
+      {
+        "why": "a person marks a node that stands",
+        "sender": "ana",
+        "before": "plain",
+        "after": "marked"
+      },
+      {
+        "why": "a member of a group marks their note there",
+        "sender": "ben_in_a_group",
+        "before": null,
+        "after": "marked"
+      },
+      {
+        "why": "another member of a personal domain",
+        "sender": "ben_in_anas",
+        "before": null,
+        "after": "marked",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "another member marks what the domain's person uploaded",
+        "sender": "ben_in_anas",
+        "before": "plain",
+        "after": "marked",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "a personal domain that names nobody",
+        "sender": "nobody_named",
+        "before": null,
+        "after": "marked",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "a kind of domain no build knows",
+        "sender": "unknown_domain",
+        "before": null,
+        "after": "marked",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "a proposal the person approved",
+        "sender": "approved_proposal",
+        "before": "plain",
+        "after": "marked",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "an agent makes a marked node",
+        "sender": "agent",
+        "before": null,
+        "after": "marked",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "an agent marks a node that stands",
+        "sender": "agent",
+        "before": "plain",
+        "after": "marked",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "a tool marks a node that stands",
+        "sender": "tool",
+        "before": "plain",
+        "after": "marked",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "an agent makes a marked node of no file yet",
+        "sender": "agent",
+        "before": null,
+        "after": "marked_no_file",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "an agent writes the mark as false",
+        "sender": "agent",
+        "before": "plain",
+        "after": "marked_false",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "an agent turns a false mark",
+        "sender": "agent",
+        "before": "marked_false",
+        "after": "marked",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "an agent points a marked node at another file",
+        "sender": "agent",
+        "before": "marked",
+        "after": "marked_other_file",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "an agent points a marked node of no file at one",
+        "sender": "agent",
+        "before": "marked_no_file",
+        "after": "marked",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "an agent brings an archived marked node back",
+        "sender": "agent",
+        "before": "marked_archived",
+        "after": "marked",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "the person brings it back",
+        "sender": "ana",
+        "before": "marked_archived",
+        "after": "marked"
+      },
+      {
+        "why": "an agent changes something else on a marked node",
+        "sender": "agent",
+        "before": "marked",
+        "after": "marked_and_priority"
+      },
+      {
+        "why": "an agent archives a marked node",
+        "sender": "agent",
+        "before": "marked",
+        "after": "marked_archived"
+      },
+      {
+        "why": "an agent takes the mark away",
+        "sender": "agent",
+        "before": "marked",
+        "after": "plain"
+      },
+      {
+        "why": "an agent points a marked node at another file and takes the mark away",
+        "sender": "agent",
+        "before": "marked",
+        "after": "plain_other_file"
+      },
+      {
+        "why": "an agent brings an archived node back that has no mark",
+        "sender": "agent",
+        "before": "plain_archived",
+        "after": "plain"
+      }
+    ]
+  },
   "version2": {
     "names": [
       "okf:about",
@@ -2374,5 +2722,51 @@
       "okf:source_author"
     ],
     "definitions": "3687789fba426be35663ab9e103998cb137f957ae60030c2a7b3758269a4027d"
+  },
+  "version3": {
+    "names": [
+      "okf:about",
+      "okf:related_to",
+      "okf:links_to",
+      "okf:type",
+      "okf:importance",
+      "okf:directory",
+      "okf:integrity",
+      "okf:status",
+      "okf:generated_at",
+      "okf:generated_by",
+      "okf:verified",
+      "okf:extra",
+      "okf:bundle",
+      "okf:entry",
+      "okf:index",
+      "okf:log",
+      "okf:listed",
+      "okf:drive_okf_version",
+      "okf:no_index",
+      "okf:profile_version",
+      "okf:profile_nodes",
+      "okf:summary",
+      "okf:generated_title",
+      "okf:plan",
+      "okf:model",
+      "okf:prompt",
+      "okf:generator",
+      "okf:source_content_id",
+      "okf:predicate",
+      "okf:source_id",
+      "okf:source_title",
+      "okf:source_author",
+      "keeper:module",
+      "keeper:priority",
+      "keeper:target",
+      "keeper:configures",
+      "keeper:status",
+      "keeper:tag",
+      "keeper:versions",
+      "keeper:variant_of",
+      "keeper:source_kind"
+    ],
+    "definitions": "840bebb777b6109cf2f304c7c5e8b959a2102b3cac43284bbdf270b37749b2b5"
   }
 }

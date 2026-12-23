@@ -23,6 +23,8 @@
 //! - [`facts`]: what a file says about itself (story 122.6) — the
 //!   extractors' data file, the generic facts type, the `files_facts` row and
 //!   `files.record_facts`' reference rule.
+//! - [`outside`]: whose text a file in `inbox` is (D-59) — the person's own
+//!   or outside content, from plain facts.
 //!
 //! The server enforces; this crate stores and sends nothing.
 
@@ -42,6 +44,7 @@ pub mod local;
 #[cfg(feature = "catalogue")]
 pub mod memory;
 pub mod names;
+pub mod outside;
 pub mod refusal;
 pub mod reversal;
 pub mod review;

@@ -149,7 +149,15 @@ fn limits_json_names_the_page_bound() {
     );
     assert_eq!(
         section()["default_untrusted"],
-        serde_json::json!(["00-inbox/**", "70-comms/**", "recordings/**"])
+        serde_json::json!([
+            "00-inbox/**",
+            "70-comms/**",
+            "recordings/**",
+            "inbox/**",
+            "messages/chats/**",
+            "messages/contacts/**",
+            "messages/archive/**"
+        ])
     );
 }
 

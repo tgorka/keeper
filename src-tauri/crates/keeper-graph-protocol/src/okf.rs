@@ -13,28 +13,30 @@
 //! - `okf:importance`'s range ([`admits_importance`]);
 //! - the `keeper:` names (version 3): their values ([`admits_priority`],
 //!   [`admits_module`], [`admits_status`], [`admits_tag`],
-//!   [`admits_source_kind`]) and, over one node or one edge, their kinds too
-//!   ([`Profile::check_node`], [`Profile::check_edge`]) — called by whoever
-//!   judges a change, never by the change rules themselves. When a text must
-//!   carry [`SOURCE_KIND`] is [`crate::generated::admit_describe`]'s.
+//!   [`admits_source_kind`], [`admits_written`]) and, over one node or one
+//!   edge, their kinds too ([`Profile::check_node`], [`Profile::check_edge`])
+//!   — called by whoever judges a change, never by the change rules
+//!   themselves. When a text must carry [`SOURCE_KIND`] is
+//!   [`crate::generated::admit_describe`]'s;
+//! - who may set [`WRITTEN`] (version 4, D-59): [`admits_mark`].
 //!
 //! `syncular/okf-profile.vectors.json` pins every rule here; keeper-hq's
 //! server tests read the same two files. The profile writes nothing: a domain
 //! receives it as `Vocabulary` nodes from keeper-hq's profile tool.
 
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::value::RESERVED_MEMBERS;
 use crate::vocabulary::{
     is_custom_name, is_structural_field, DEFINITION_MEMBER, RESERVED_KINDS, RESERVED_RELATIONS,
 };
-use crate::{tag, Refusal};
+use crate::{file_ref, tag, Refusal};
 
 /// The profile file, as keeper's contract pins it.
 pub const PROFILE_JSON: &str = include_str!("../../../../syncular/okf-profile.json");
 /// The profile's version, recorded on a domain's root as `okf:profile_version`.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// The profile's own namespace.
 pub const NAMESPACE: &str = "okf";
 /// The most bytes a profile name holds, inside KG1's 256.
@@ -79,6 +81,9 @@ pub const VARIANT_OF: &str = "keeper:variant_of";
 /// With a generated text, what it was made from when that is no document of
 /// the domain's own; reserved for model text.
 pub const SOURCE_KIND: &str = "keeper:source_kind";
+/// On a `Resource`, whether its file's text was written in keeper's own editor
+/// at the person's hand (D-59).
+pub const WRITTEN: &str = "keeper:written";
 /// [`PRIORITY`]'s range, both ends included.
 pub const PRIORITY_MIN: i64 = 0;
 /// See [`PRIORITY_MIN`].
@@ -111,6 +116,7 @@ pub struct Profile {
     pub status: Status,
     pub source_kind: SourceKind,
     pub tag: Tag,
+    pub written: Written,
     pub names: Vec<ProfileName>,
     pub model_text: ModelText,
 }
@@ -203,6 +209,14 @@ pub struct SourceKind {
 pub struct Tag {
     pub property: String,
     pub max_levels: usize,
+}
+
+/// `keeper:written`'s two values.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Written {
+    pub property: String,
+    pub values: Vec<bool>,
 }
 
 /// What a name defines, as `$definition.of` states it.
@@ -306,6 +320,7 @@ impl Profile {
                 STATUS => admits_status(value),
                 TAG => admits_tag(value),
                 SOURCE_KIND => admits_source_kind(value),
+                WRITTEN => admits_written(value),
                 // `keeper:versions`: its shape is not fixed yet.
                 _ => true,
             };
@@ -454,6 +469,12 @@ pub fn admits_source_kind(value: &Value) -> bool {
     value.as_str() == Some(CONVERSATION)
 }
 
+/// `keeper:written`: a boolean.
+#[must_use]
+pub fn admits_written(value: &Value) -> bool {
+    value.is_boolean()
+}
+
 /// `keeper:tag`: a tag already in its canonical text ([`tag::normalise`]),
 /// of at most [`MAX_TAG_LEVELS`] levels.
 #[must_use]
@@ -461,6 +482,70 @@ pub fn admits_tag(value: &Value) -> bool {
     value.as_str().is_some_and(|text| {
         tag::normalise(text).as_deref() == Some(text) && text.split('/').count() <= MAX_TAG_LEVELS
     })
+}
+
+// ---------------------------------------------------------------------------
+// The mark `keeper:written`
+// ---------------------------------------------------------------------------
+
+/// Who sends a graph change: what its event records of them, and the kind and
+/// the own person of the domain, from the accounts map.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sender {
+    pub origin_class: String,
+    /// `approval_basis.basis`.
+    pub basis: String,
+    pub actor_id: String,
+    /// `general`, `personal` or `group`.
+    pub domain_kind: String,
+    /// The person a personal domain belongs to.
+    pub domain_person: Option<String>,
+}
+
+impl Sender {
+    /// Whether this is a person's own direct change; in a personal domain,
+    /// its own person's. Anything else, an unknown word included, is not.
+    fn is_the_person(&self) -> bool {
+        self.origin_class == "human"
+            && self.basis == "direct"
+            && match self.domain_kind.as_str() {
+                "personal" => self.domain_person.as_deref() == Some(self.actor_id.as_str()),
+                "group" | "general" => true,
+                _ => false,
+            }
+    }
+}
+
+/// Whether a change that takes a node from the image `before` (none when it
+/// creates it) to `after` sets [`WRITTEN`]: it writes the mark, or it makes a
+/// mark that stands count for a file it did not count for — the node is
+/// pointed at another file, or an archived one is active again.
+#[must_use]
+pub fn sets_mark(before: Option<&Map<String, Value>>, after: &Map<String, Value>) -> bool {
+    let mark = |node: &Map<String, Value>| node.get("properties")?.get(WRITTEN).cloned();
+    let active = |node: &Map<String, Value>| node.get("lifecycle") == Some(&json!("active"));
+    let Some(value) = mark(after) else {
+        return false;
+    };
+    let Some(before) = before.filter(|node| mark(node).as_ref() == Some(&value)) else {
+        return true;
+    };
+    value != json!(false)
+        && (file_ref::named(before) != file_ref::named(after) || (active(after) && !active(before)))
+}
+
+/// Whether `sender` may bring a node from `before` to `after` as far as
+/// [`WRITTEN`] goes: setting it ([`sets_mark`]) is a person's own direct change
+/// alone. A server refuses any other `forbidden`. Leaving the mark as it is and
+/// taking it away are anyone's who may change the node.
+#[must_use]
+pub fn admits_mark(
+    before: Option<&Map<String, Value>>,
+    after: &Map<String, Value>,
+    sender: &Sender,
+) -> bool {
+    !sets_mark(before, after) || sender.is_the_person()
 }
 
 // ---------------------------------------------------------------------------

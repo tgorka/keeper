@@ -1,0 +1,478 @@
+{
+  "about": "Whose text a file in `inbox` is (syncular/README.md, Whose text in `inbox` an agent may read; D-59). `base` holds the facts of a file that is its person's own text. A case is `base` with the members of `with` put in the place of its own, whole, and the members named in `without` left out; `answer` is `own` or `outside`. `grants[]`: what a download grant answered an agent's context, and whether its reader takes the file for outside content. Hand-written, never generated; every implementation reproduces each entry (keeper's in keeper-files-api, `outside`).",
+  "zones": ["00-inbox/**", "inbox/**"],
+  "base": {
+    "path": "inbox/new/a.md",
+    "untrusted": [],
+    "domain": { "kind": "personal", "person": "ana" },
+    "media_type": "text/markdown",
+    "node": { "lifecycle": "active", "written": true },
+    "writes": [
+      { "origin_class": "human", "basis": "direct", "actor_id": "ana" },
+      { "origin_class": "human", "basis": "direct", "actor_id": "ana" }
+    ]
+  },
+  "cases": [
+    { "why": "all four together, saved twice by its person", "answer": "own" },
+    {
+      "why": "the inbox under today's name",
+      "with": { "path": "00-inbox/a.md" },
+      "answer": "own"
+    },
+    { "why": "in the inbox itself", "with": { "path": "inbox/a.md" }, "answer": "own" },
+    {
+      "why": "worked on, in a folder of its own",
+      "with": { "path": "inbox/progress/trip/a.md" },
+      "answer": "own"
+    },
+    {
+      "why": "plain text",
+      "with": { "path": "inbox/new/a.txt", "media_type": "text/plain" },
+      "answer": "own"
+    },
+    {
+      "why": "saved once",
+      "with": { "writes": [{ "origin_class": "human", "basis": "direct", "actor_id": "ana" }] },
+      "answer": "own"
+    },
+    {
+      "why": "a drive's list as keeper wrote it, with the zone's old name",
+      "with": { "untrusted": ["00-inbox/**", "70-comms/**", "recordings/**"] },
+      "answer": "own"
+    },
+    {
+      "why": "a drive's list that names the zone by its new name",
+      "with": { "untrusted": ["inbox/**"] },
+      "answer": "own"
+    },
+    {
+      "why": "a drive's list with a glob that does not match the file",
+      "with": { "untrusted": ["inbox/private/**", "*.eml"] },
+      "answer": "own"
+    },
+
+    {
+      "why": "only the first condition holds",
+      "with": {
+        "media_type": "application/pdf",
+        "node": null,
+        "writes": [{ "origin_class": "agent", "basis": "approval", "actor_id": "helper" }]
+      },
+      "answer": "outside"
+    },
+    {
+      "why": "only the second condition holds",
+      "with": {
+        "domain": { "kind": "group", "person": null },
+        "node": null,
+        "writes": [{ "origin_class": "agent", "basis": "approval", "actor_id": "helper" }]
+      },
+      "answer": "outside"
+    },
+    {
+      "why": "only the third condition holds",
+      "with": {
+        "domain": { "kind": "group", "person": null },
+        "media_type": "application/pdf",
+        "writes": [{ "origin_class": "agent", "basis": "approval", "actor_id": "helper" }]
+      },
+      "answer": "outside"
+    },
+    {
+      "why": "only the fourth condition holds: one person wrote it all, in a group's drive",
+      "with": {
+        "domain": { "kind": "group", "person": null },
+        "media_type": "application/pdf",
+        "node": null
+      },
+      "answer": "outside"
+    },
+
+    {
+      "why": "a group's drive",
+      "with": { "domain": { "kind": "group", "person": null } },
+      "answer": "outside"
+    },
+    {
+      "why": "a group's drive that names a person",
+      "with": { "domain": { "kind": "group", "person": "ana" } },
+      "answer": "outside"
+    },
+    {
+      "why": "the organisation's general drive",
+      "with": { "domain": { "kind": "general", "person": "ana" } },
+      "answer": "outside"
+    },
+    {
+      "why": "a kind of domain no build knows",
+      "with": { "domain": { "kind": "family", "person": "ana" } },
+      "answer": "outside"
+    },
+    {
+      "why": "a kind that is null",
+      "with": { "domain": { "kind": null, "person": "ana" } },
+      "answer": "outside"
+    },
+    {
+      "why": "a domain without its kind",
+      "with": { "domain": { "person": "ana" } },
+      "answer": "outside"
+    },
+    {
+      "why": "another person's domain, written by ana alone",
+      "with": { "domain": { "kind": "personal", "person": "ben" } },
+      "answer": "outside"
+    },
+    {
+      "why": "the person's id in another case",
+      "with": { "domain": { "kind": "personal", "person": "Ana" } },
+      "answer": "outside"
+    },
+    {
+      "why": "a personal domain whose person is null",
+      "with": { "domain": { "kind": "personal", "person": null } },
+      "answer": "outside"
+    },
+    {
+      "why": "a personal domain without its person",
+      "with": { "domain": { "kind": "personal" } },
+      "answer": "outside"
+    },
+    {
+      "why": "a domain and a write that both name nobody",
+      "with": {
+        "domain": { "kind": "personal", "person": "" },
+        "writes": [{ "origin_class": "human", "basis": "direct", "actor_id": "" }]
+      },
+      "answer": "outside"
+    },
+    {
+      "why": "a domain and a write whose person is null alike",
+      "with": {
+        "domain": { "kind": "personal", "person": null },
+        "writes": [{ "origin_class": "human", "basis": "direct", "actor_id": null }]
+      },
+      "answer": "outside"
+    },
+    { "why": "a domain that is null", "with": { "domain": null }, "answer": "outside" },
+    { "why": "no domain", "without": ["domain"], "answer": "outside" },
+    {
+      "why": "a domain that is a list",
+      "with": { "domain": ["personal", "ana"] },
+      "answer": "outside"
+    },
+
+    {
+      "why": "a PDF",
+      "with": { "path": "inbox/new/a.pdf", "media_type": "application/pdf" },
+      "answer": "outside"
+    },
+    {
+      "why": "a page of the web",
+      "with": { "path": "inbox/new/a.html", "media_type": "text/html" },
+      "answer": "outside"
+    },
+    {
+      "why": "a media type with a parameter",
+      "with": { "media_type": "text/markdown; charset=utf-8" },
+      "answer": "outside"
+    },
+    {
+      "why": "a media type in another case",
+      "with": { "media_type": "Text/Markdown" },
+      "answer": "outside"
+    },
+    {
+      "why": "a media type that is null, as a folder's",
+      "with": { "media_type": null },
+      "answer": "outside"
+    },
+    { "why": "no media type", "without": ["media_type"], "answer": "outside" },
+    { "why": "a media type that is no text", "with": { "media_type": 5 }, "answer": "outside" },
+
+    { "why": "no node names the file", "with": { "node": null }, "answer": "outside" },
+    { "why": "the node was not read", "without": ["node"], "answer": "outside" },
+    {
+      "why": "no mark: a file the person uploaded",
+      "with": { "node": { "lifecycle": "active" } },
+      "answer": "outside"
+    },
+    {
+      "why": "a mark that is false",
+      "with": { "node": { "lifecycle": "active", "written": false } },
+      "answer": "outside"
+    },
+    {
+      "why": "a mark that is null",
+      "with": { "node": { "lifecycle": "active", "written": null } },
+      "answer": "outside"
+    },
+    {
+      "why": "a mark that is a word",
+      "with": { "node": { "lifecycle": "active", "written": "yes" } },
+      "answer": "outside"
+    },
+    {
+      "why": "a mark that is the word true",
+      "with": { "node": { "lifecycle": "active", "written": "true" } },
+      "answer": "outside"
+    },
+    {
+      "why": "a mark that is a number",
+      "with": { "node": { "lifecycle": "active", "written": 1 } },
+      "answer": "outside"
+    },
+    {
+      "why": "the mark of an archived node",
+      "with": { "node": { "lifecycle": "archived", "written": true } },
+      "answer": "outside"
+    },
+    {
+      "why": "a node in a state no build knows",
+      "with": { "node": { "lifecycle": "merged", "written": true } },
+      "answer": "outside"
+    },
+    {
+      "why": "a node whose state is null",
+      "with": { "node": { "lifecycle": null, "written": true } },
+      "answer": "outside"
+    },
+    {
+      "why": "a node without its state",
+      "with": { "node": { "written": true } },
+      "answer": "outside"
+    },
+
+    {
+      "why": "saved over by an approved proposal of an agent",
+      "with": {
+        "writes": [
+          { "origin_class": "human", "basis": "direct", "actor_id": "ana" },
+          { "origin_class": "human", "basis": "proposal", "actor_id": "ana" }
+        ]
+      },
+      "answer": "outside"
+    },
+    {
+      "why": "came by an approved proposal, saved by the person since",
+      "with": {
+        "writes": [
+          { "origin_class": "human", "basis": "proposal", "actor_id": "ana" },
+          { "origin_class": "human", "basis": "direct", "actor_id": "ana" }
+        ]
+      },
+      "answer": "outside"
+    },
+    {
+      "why": "a second member's save",
+      "with": {
+        "writes": [
+          { "origin_class": "human", "basis": "direct", "actor_id": "ana" },
+          { "origin_class": "human", "basis": "direct", "actor_id": "ben" }
+        ]
+      },
+      "answer": "outside"
+    },
+    {
+      "why": "another member's note, saved by the person since",
+      "with": {
+        "writes": [
+          { "origin_class": "human", "basis": "direct", "actor_id": "ben" },
+          { "origin_class": "human", "basis": "direct", "actor_id": "ana" }
+        ]
+      },
+      "answer": "outside"
+    },
+    {
+      "why": "an agent's save the person approved, then took back",
+      "with": {
+        "writes": [
+          { "origin_class": "human", "basis": "direct", "actor_id": "ana" },
+          { "origin_class": "agent", "basis": "approval", "actor_id": "helper" },
+          { "origin_class": "human", "basis": "direct", "actor_id": "ana" }
+        ]
+      },
+      "answer": "outside"
+    },
+    {
+      "why": "an agent under the person's own id",
+      "with": { "writes": [{ "origin_class": "agent", "basis": "direct", "actor_id": "ana" }] },
+      "answer": "outside"
+    },
+    {
+      "why": "a tool under its grant",
+      "with": { "writes": [{ "origin_class": "tool", "basis": "grant", "actor_id": "runner" }] },
+      "answer": "outside"
+    },
+    {
+      "why": "a job",
+      "with": { "writes": [{ "origin_class": "job", "basis": "direct", "actor_id": "ana" }] },
+      "answer": "outside"
+    },
+    {
+      "why": "the import",
+      "with": { "writes": [{ "origin_class": "import", "basis": "import", "actor_id": "ana" }] },
+      "answer": "outside"
+    },
+    {
+      "why": "a release the person gave",
+      "with": { "writes": [{ "origin_class": "human", "basis": "release", "actor_id": "ana" }] },
+      "answer": "outside"
+    },
+    {
+      "why": "an origin no build knows",
+      "with": { "writes": [{ "origin_class": "device", "basis": "direct", "actor_id": "ana" }] },
+      "answer": "outside"
+    },
+    {
+      "why": "an origin that is null",
+      "with": { "writes": [{ "origin_class": null, "basis": "direct", "actor_id": "ana" }] },
+      "answer": "outside"
+    },
+    {
+      "why": "a write without its origin",
+      "with": { "writes": [{ "basis": "direct", "actor_id": "ana" }] },
+      "answer": "outside"
+    },
+    {
+      "why": "a basis no build knows",
+      "with": { "writes": [{ "origin_class": "human", "basis": "trust", "actor_id": "ana" }] },
+      "answer": "outside"
+    },
+    {
+      "why": "a basis that is null",
+      "with": { "writes": [{ "origin_class": "human", "basis": null, "actor_id": "ana" }] },
+      "answer": "outside"
+    },
+    {
+      "why": "a write without its basis",
+      "with": { "writes": [{ "origin_class": "human", "actor_id": "ana" }] },
+      "answer": "outside"
+    },
+    {
+      "why": "a write whose actor is null",
+      "with": { "writes": [{ "origin_class": "human", "basis": "direct", "actor_id": null }] },
+      "answer": "outside"
+    },
+    {
+      "why": "a write without its actor",
+      "with": { "writes": [{ "origin_class": "human", "basis": "direct" }] },
+      "answer": "outside"
+    },
+    {
+      "why": "one write of two that is null",
+      "with": {
+        "writes": [{ "origin_class": "human", "basis": "direct", "actor_id": "ana" }, null]
+      },
+      "answer": "outside"
+    },
+    { "why": "no write found", "with": { "writes": [] }, "answer": "outside" },
+    { "why": "writes that are null", "with": { "writes": null }, "answer": "outside" },
+    { "why": "writes that were not read", "without": ["writes"], "answer": "outside" },
+    {
+      "why": "one write where a list is due",
+      "with": { "writes": { "origin_class": "human", "basis": "direct", "actor_id": "ana" } },
+      "answer": "outside"
+    },
+
+    {
+      "why": "a folder of the inbox the drive's own list names",
+      "with": { "path": "inbox/private/a.md", "untrusted": ["inbox/private/**"] },
+      "answer": "outside"
+    },
+    {
+      "why": "the drive's list names files by their ending",
+      "with": { "untrusted": ["*.md"] },
+      "answer": "outside"
+    },
+    {
+      "why": "the inbox said in another way is the drive's own word",
+      "with": { "untrusted": ["inbox/"] },
+      "answer": "outside"
+    },
+    {
+      "why": "the drive's own word beside the zone's name",
+      "with": { "untrusted": ["inbox/**", "inbox/new/*"] },
+      "answer": "outside"
+    },
+    {
+      "why": "every path, as a reader has it whose drive file cannot be read",
+      "with": { "untrusted": ["**"] },
+      "answer": "outside"
+    },
+    {
+      "why": "a drive's list that is null: its file cannot be read",
+      "with": { "untrusted": null },
+      "answer": "outside"
+    },
+    { "why": "a drive's list not read", "without": ["untrusted"], "answer": "outside" },
+    {
+      "why": "a drive's list with a member that is no glob",
+      "with": { "untrusted": ["inbox/**", 5] },
+      "answer": "outside"
+    },
+    {
+      "why": "a drive's list that is one text",
+      "with": { "untrusted": "inbox/**" },
+      "answer": "outside"
+    },
+
+    {
+      "why": "another zone, where trust follows the folder",
+      "with": { "path": "messages/chats/a.md" },
+      "answer": "outside"
+    },
+    {
+      "why": "a recording's folder",
+      "with": { "path": "recordings/a.md" },
+      "answer": "outside"
+    },
+    {
+      "why": "filed: the folder it lies in now judges it, not this rule",
+      "with": { "path": "wiki/a.md" },
+      "answer": "outside"
+    },
+    {
+      "why": "a folder called inbox further down",
+      "with": { "path": "wiki/inbox/a.md" },
+      "answer": "outside"
+    },
+    {
+      "why": "the inbox's name in another case",
+      "with": { "path": "Inbox/new/a.md" },
+      "answer": "outside"
+    },
+    { "why": "the inbox folder itself", "with": { "path": "inbox" }, "answer": "outside" },
+    { "why": "a path that is null", "with": { "path": null }, "answer": "outside" },
+    { "why": "no path", "without": ["path"], "answer": "outside" }
+  ],
+  "grants": [
+    {
+      "why": "the person's own text",
+      "answer": {
+        "url": "https://store.example/a",
+        "expiresAtMs": 1766500000000,
+        "outside_content": false
+      },
+      "outside": false
+    },
+    {
+      "why": "outside content",
+      "answer": {
+        "url": "https://store.example/a",
+        "expiresAtMs": 1766500000000,
+        "outside_content": true
+      },
+      "outside": true
+    },
+    {
+      "why": "an older server",
+      "answer": { "url": "https://store.example/a", "expiresAtMs": 1766500000000 },
+      "outside": true
+    },
+    { "why": "null", "answer": { "outside_content": null }, "outside": true },
+    { "why": "the word false", "answer": { "outside_content": "false" }, "outside": true },
+    { "why": "nought", "answer": { "outside_content": 0 }, "outside": true },
+    { "why": "an answer that is no object", "answer": null, "outside": true }
+  ]
+}
