@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "baae6433d4effff001b1515b6a8f92d0eda2c18afda5f3c3aacd0ce33cdb635b";
+export const CATALOGUE_DIGEST = "2d917a0103a8a1241288457d882df399c004adda6c182484efe40ceb890b5c37";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -1614,7 +1614,9 @@ export type GraphFindGroupVm = {
 export type GraphFindHitVm = {
   file_extension?: string | null;
   incoming: number;
+  module?: GraphRiverNodeVm | null;
   node: GraphRiverNodeVm;
+  tagged?: boolean;
 };
 
 /**
@@ -1628,14 +1630,15 @@ export type GraphFindInput = {
   after?: string | null;
   /**
    * Search under this collection only (its members, theirs and so on);
-   * without `text`, its own members.
+   * without `text`, its own members. A topic's members (`keeper:tag`) are
+   * what it contains and what carries its tag or one below it.
    */
   collection?: string | null;
   /**
-   * When `collection` is set, restrict matches to its direct members
-   * (`true`, depth 1) or search its full `contains` subtree (`false`, up
-   * to 64 levels). Omitted keeps the default: direct members when `text`
-   * is absent, subtree when `text` is present.
+   * When `collection` is set, restrict matches to its own members
+   * (`true`) or search all that lies under it (`false`): its members,
+   * theirs and so on. Omitted keeps the default: its own members when
+   * `text` is absent, all under it when `text` is present.
    */
   direct?: boolean | null;
   /**
@@ -1672,8 +1675,9 @@ export type GraphFindInput = {
    */
   sort?: string | null;
   /**
-   * Only nodes holding every one of these tags. One `--tag` per tag on
-   * the command line (`x-cli-flag`).
+   * Only nodes that carry every one of these tags, or a tag below it:
+   * `product` finds `product/benchmarks`, never `products`. One `--tag`
+   * per tag on the command line (`x-cli-flag`).
    */
   tags?: Array<string>;
   target: GraphEditTarget;
@@ -2054,6 +2058,7 @@ export type GraphRiverNodeVm = {
   module?: string | null;
   priority: GraphRiverPriority;
   priority_number?: number | null;
+  tag?: string | null;
   title: string;
 };
 
@@ -2083,6 +2088,7 @@ export type GraphRiverRole = "current" | "parent" | "child" | "source";
 
 export type GraphRiverRowVm = {
   incoming: number;
+  module?: GraphRiverNodeVm | null;
   node: GraphRiverNodeVm;
   selected: boolean;
 };
@@ -2097,6 +2103,7 @@ export type GraphRiverStoneVm = {
   node: GraphRiverNodeVm;
   role: GraphRiverRole;
   rows: Array<GraphRiverRowVm>;
+  tagged?: boolean;
   unfolded: boolean;
   view: GraphStoneViewVm;
 };
@@ -2157,7 +2164,8 @@ export type GraphSearchInput = {
    */
   properties?: Array<string>;
   /**
-   * Only nodes holding every one of these tags. One `--tag` per tag.
+   * Only nodes that carry every one of these tags, or a tag below it. One
+   * `--tag` per tag.
    */
   tags?: Array<string>;
   target: GraphEditTarget;

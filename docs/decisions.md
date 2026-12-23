@@ -2960,3 +2960,31 @@ reads of a device's own rows, `graph.find` and `graph.river`, follow it.
   lies under the stone is read once for the whole search, and each step starts at what the last one reached; SQLite had
   started at every node of the domain, and a search under the root of 3,000 pages took 13 seconds in a test build.
 - **Status / owner:** decided and built 2026-12-23; the owner decided the topics, story 8.1 the rest.
+
+## D-63 — One topic is one stone of every drive, and its list stands by module
+
+Owner, 2026-12-23: a topic gathers pages, files, recordings and tasks of every drive, and one stone shows them by kind.
+Story 8.2 of `epic-graph-topics` (keeper-hq's planning tree) made the map do it.
+
+- **Two topics are one by their tag.** Collections of one `keeper:tag` at one place in several drives are one stone, under
+  the title the first of the drives gives it and with the lowest of their numbers, as modules are (D-54). A module decides
+  first, then the tag, then the name: two modules are never one, nor are two topics, whatever they are called; a folder
+  that is neither still joins the one that has its name. No operation sees two domains: the window lays the drives'
+  answers side by side (D-47).
+- **What a topic only tags is, under the topic, the stone it is where it lies.** Two such folders of one name are one under the topic only if
+  they are one stone in their own place, for that is where a press leads. The window reads their way there when two drives
+  have one alike, and else asks nothing.
+- **The answers say what the window needs.** A node says the tag it defines (`tag`). A row of `graph.river`, and a hit
+  where `graph.find` lists a topic, say the module they lie in (`module`: the nearest collection above by `contains` that
+  has a `keeper:module`, as a node, so its title and number come with it). A child stone and a hit of a topic's list say
+  when they are there by their tag alone (`tagged`); the map then draws no line, for no edge exists. Nothing that was in
+  an answer went, and no order changed.
+- **The groups are the window's.** They stand by their modules' numbers, lower first, then by title; one without a number
+  comes after those, and `Elsewhere`, what lies in no module, last. A module inside another counts by its own number. A
+  group is called as the first of the drives with something in it calls its module. Every group has its name, also when it
+  is the only one. Inside, the rows keep the list's order.
+- **A topic's list is read whole before it is shown**, up to 1,000 rows, because a later page may bring rows of a group
+  further up. Past that it grows as it is scrolled.
+- **Refused:** ordering `graph.find` by module, which would change the order for every caller, and which two drives that
+  number their modules differently could not agree on; and groups on the small stones, which name three things.
+- **Status / owner:** decided and built 2026-12-23; the owner decided one stone and its kinds, story 8.2 the rest.

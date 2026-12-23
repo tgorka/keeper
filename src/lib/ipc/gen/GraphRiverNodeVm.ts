@@ -23,6 +23,10 @@ importance: number | null,
  */
 module: string | null, 
 /**
+ * The tag a collection's `keeper:tag` defines, when it is a topic (D-58).
+ */
+tag?: string, 
+/**
  * Its `okf:extra.date`, as written.
  */
 date: string | null, };

@@ -7,9 +7,9 @@
  *
  * - **one root** holds what is at the top of every drive. A drive whose graph root only wraps a
  *   folder of the drive's own name shows that folder's members there, never the folder;
- * - **folders of one module, or of one name,** at one place in several drives are one stone
- *   ({@link sameFolder}). A file is never merged, and a drive's second such folder stays a stone of
- *   its own;
+ * - **folders of one module, of one topic or of one name** at one place in several drives are one
+ *   stone ({@link sameFolder}). A file is never merged, and a drive's second such folder stays a
+ *   stone of its own. What a topic only tags has its place elsewhere, and is one if it is one there;
  * - **an id** the view holds is this module's: a node's own id, or several joined for a merged
  *   stone. {@link Atlas.placesOf} says which drive and node an id stands for, and everything that
  *   reads one node, writes or opens a window asks it first.
@@ -23,6 +23,8 @@ import type {
   DomainVm,
   GraphCypherCellVm,
   GraphCypherProblemVm,
+  GraphFindGroupVm,
+  GraphFindHitVm,
   GraphFindInput,
   GraphFindOutput,
   GraphPlacedNodeVm,
@@ -42,7 +44,7 @@ import type {
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import type { CypherVocabulary } from "./cypher/contract";
-import { LINKS_TO } from "./river-edges";
+import { containsEdge, LINKS_TO } from "./river-edges";
 
 /** The root's name when it holds several drives. */
 export const ALL_DRIVES = "All drives";
@@ -77,21 +79,32 @@ export const domainOf = (key: string): string => key.slice(key.lastIndexOf(" ") 
 export const nameKey = (title: string): string =>
   title.normalize("NFC").trim().replace(/\s+/g, " ").toLowerCase();
 
+/** What a folder is known by from one drive to another, its name last. No name holds a line break. */
+const keysOf = ({ module, tag, title }: GraphRiverNodeVm): string[] => [
+  ...(module == null ? [] : [`\n${module}`]),
+  ...(tag == null ? [] : [`\n#${tag}`]),
+  nameKey(title),
+];
+
+/** Whether two folders say they are two things: two modules, or else two topics. */
+const apart = (a: GraphRiverNodeVm, b: GraphRiverNodeVm): boolean =>
+  a.module != null && b.module != null
+    ? a.module !== b.module
+    : a.tag != null && b.tag != null && a.tag !== b.tag;
+
 /**
- * Whether two folders of different drives, at one place, are one: they are of one module whatever
- * their names, or, where one of them is of none, of one name.
+ * Whether two folders of different drives, at one place, are one: they are of one module or of one
+ * topic whatever their names, or of one name where they are not two modules or two topics.
  */
 export const sameFolder = (a: GraphRiverNodeVm, b: GraphRiverNodeVm): boolean =>
-  a.module != null && b.module != null
-    ? a.module === b.module
-    : nameKey(a.title) === nameKey(b.title);
+  !apart(a, b) && keysOf(a).some((key) => keysOf(b).includes(key));
 
 /**
  * Whether `node`, at the top of a drive's graph, is the drive's own folder: it has the root's name,
- * or that name and a remark in brackets ("makidrive (dysk)"). A module is never that.
+ * or that name and a remark in brackets ("makidrive (dysk)"). A module or a topic is never that.
  */
 export function isDriveFolder(root: GraphRiverNodeVm, node: GraphRiverNodeVm): boolean {
-  if (node.kind !== "Collection" || node.module != null) return false;
+  if (node.kind !== "Collection" || node.module != null || node.tag != null) return false;
   const [drive, folder] = [nameKey(root.title), nameKey(node.title)];
   return drive !== "" && (folder === drive || folder.startsWith(`${drive} (`));
 }
@@ -113,6 +126,10 @@ interface Member {
   drive: DomainVm;
   /** As its drive answered it. */
   node: GraphRiverNodeVm;
+  /** What more the drive said of it where its folder was listed. */
+  hit?: GraphFindHitVm;
+  /** The topic that has it by its tag alone: its id. */
+  topic?: string;
 }
 
 /** One stone: a collection of one drive, or those of several that are one ({@link sameFolder}). */
@@ -136,8 +153,10 @@ interface Trunk {
 interface Known {
   revision: string | null;
   trunk: Promise<Trunk> | null;
-  children: Map<string, Promise<GraphRiverNodeVm[]>>;
+  children: Map<string, Promise<GraphFindHitVm[]>>;
   stones: Map<string, Promise<GraphRiverStoneVm>>;
+  /** The way from the root to a folder a topic tags. */
+  paths: Map<string, Promise<GraphRiverNodeVm[]>>;
 }
 
 /** A collection a stone reads its members from; `except` is a member drawn elsewhere. */
@@ -172,6 +191,10 @@ export interface FinderHit {
   fileExtension?: string | null;
   collection: GraphRiverNodeVm | null;
   path: GraphRiverNodeVm[];
+  /** The module it lies in, as its drive has it. */
+  module?: { drive: DomainVm; node: GraphRiverNodeVm } | null;
+  /** The topic listed has it by its tag alone, and does not contain it. */
+  tagged?: boolean;
 }
 
 /** `graph.find`'s question over the map: `collection` is an id of this atlas. */
@@ -403,6 +426,16 @@ export async function each<I extends { drive: DomainVm }, T>(
   return out;
 }
 
+/**
+ * One collection's hits, each with the module it lies in. The list of a topic says it of each; what
+ * any other folder holds lies in the nearest module on the way to it, which the folder may be.
+ */
+const lying = ({ collection, path, hits }: GraphFindGroupVm): GraphFindHitVm[] => {
+  if (collection?.tag != null) return hits;
+  const module = [...path].reverse().find((node) => node.module != null);
+  return hits.map((hit) => ({ ...hit, module }));
+};
+
 const numberOf = (node: GraphRiverNodeVm): number => node.priority_number ?? UNNUMBERED;
 
 const byText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
@@ -449,6 +482,8 @@ export class Atlas {
   private readonly known = new Map<string, Known>();
   /** The stone a collection belongs to, as last listed. */
   private groups = new Map<string, Group>();
+  /** The stone of a folder a topic only tags, under that topic: by the topic's id and its own. */
+  private loose = new Map<string, Group>();
   /** Each drive's top, once read. */
   private readonly trunks = new Map<string, Trunk>();
   /** Every stone given an id, by it. */
@@ -534,6 +569,7 @@ export class Atlas {
       this.absent.delete(driveKey(drive));
     }
     this.groups = new Map();
+    this.loose = new Map();
   }
 
   // ── What one drive answers ───────────────────────────────────────────────────────────────
@@ -542,7 +578,13 @@ export class Atlas {
     const key = driveKey(drive);
     let known = this.known.get(key);
     if (known === undefined) {
-      known = { revision: null, trunk: null, children: new Map(), stones: new Map() };
+      known = {
+        revision: null,
+        trunk: null,
+        children: new Map(),
+        stones: new Map(),
+        paths: new Map(),
+      };
       this.known.set(key, known);
     }
     return known;
@@ -602,9 +644,9 @@ export class Atlas {
   }
 
   /** The member collections of `id`, in `sort`'s order. */
-  private childrenOf(drive: DomainVm, id: string, sort: string): Promise<GraphRiverNodeVm[]> {
+  private childrenOf(drive: DomainVm, id: string, sort: string): Promise<GraphFindHitVm[]> {
     return this.keep(this.of(drive).children, `${sort} ${id}`, async () => {
-      const out: GraphRiverNodeVm[] = [];
+      const out: GraphFindHitVm[] = [];
       let after: string | null = null;
       do {
         const page: GraphFindOutput = await this.find(drive, {
@@ -615,7 +657,7 @@ export class Atlas {
           sort,
           ...(after === null ? {} : { after }),
         });
-        out.push(...page.groups.flatMap((group) => group.hits.map((hit) => hit.node)));
+        out.push(...page.groups.flatMap(lying));
         after = page.next ?? null;
       } while (after !== null);
       return out;
@@ -645,7 +687,7 @@ export class Atlas {
     const drawn = frame.stones.filter((stone) => stone.role === "child").map((stone) => stone.node);
     const all =
       bank !== undefined && bank.total > drawn.length
-        ? await this.childrenOf(drive, root.id, BY_TITLE)
+        ? (await this.childrenOf(drive, root.id, BY_TITLE)).map(({ node }) => node)
         : drawn;
     // Beside a "tgdrive (old)", `tgdrive` is the drive's.
     const folder =
@@ -725,50 +767,94 @@ export class Atlas {
   }
 
   /**
-   * The stones under `group`: its drives' collections, those of one module or of one name as one, in
-   * the drives' own orders woven together. {@link Atlas.seen} lays them in the map's.
+   * The stones under `group`: its drives' collections, those that are one ({@link sameFolder}) as
+   * one, in the drives' own orders woven together. {@link Atlas.seen} lays them in the map's.
+   * `contained` leaves out what a topic only tags.
    */
-  private async under(group: Group, sort: string, failed: Set<string>): Promise<Group[]> {
+  private async under(
+    group: Group,
+    sort: string,
+    failed: Set<string>,
+    contained = false,
+  ): Promise<Group[]> {
     const lists = await each(this.feetOf(group), failed, async (foot) => {
-      const nodes = await this.childrenOf(foot.drive, foot.id, sort);
-      return { drive: foot.drive, nodes: nodes.filter((node) => node.id !== foot.except) };
+      const hits = await this.childrenOf(foot.drive, foot.id, sort);
+      const mine = hits.filter(
+        ({ node, tagged }) => node.id !== foot.except && !(contained && tagged),
+      );
+      return { drive: foot.drive, id: this.idOf(foot.drive, foot.id), hits: mine };
     });
     const known = new Map<string, { members: Member[] }>();
-    const stoneOf = new Map<GraphRiverNodeVm, { members: Member[] }>();
-    // Modules find each other first; then a folder that is none joins what has its name. Which of a
-    // drive's own two it is, no sort decides: the stone has one id under every one.
-    for (const modules of [true, false]) {
-      for (const { drive, nodes } of lists) {
-        for (const node of [...nodes].sort((a, b) => compareHits(BY_TITLE, a, b))) {
-          if ((node.module != null) !== modules) continue;
-          const name = nameKey(node.title);
-          // No name holds a line break.
-          const key = modules ? `\n${node.module}` : name;
-          let stone = known.get(key);
-          // A folder joins those of other drives, never one of its own drive.
-          if (stone === undefined || stone.members.some((one) => one.drive === drive))
-            stone = { members: [] };
-          stone.members.push({ drive, node });
-          stoneOf.set(node, stone);
-          for (const one of [key, name]) if (!known.has(one)) known.set(one, stone);
-        }
-      }
+    const stoneOf = new Map<GraphFindHitVm, { members: Member[] }>();
+    // Modules find each other first, then topics; then a folder that is neither joins what has its
+    // name. Which of a drive's own two it is, no sort decides: the stone has one id under every one.
+    const rank = ({ module, tag }: GraphRiverNodeVm) => (module != null ? 0 : tag != null ? 1 : 2);
+    const all = lists.flatMap(({ drive, id, hits }) =>
+      [...hits]
+        .sort((a, b) => compareHits(BY_TITLE, a.node, b.node))
+        .map((hit) => ({ drive, node: hit.node, hit, topic: hit.tagged ? id : undefined })),
+    );
+    const homes = await this.homesOf(all.filter(({ hit }) => hit.tagged));
+    for (const one of all.sort((a, b) => rank(a.node) - rank(b.node))) {
+      const keys = one.hit.tagged ? (homes.get(one.node) ?? []) : keysOf(one.node);
+      // A folder joins those of other drives, never one of its own drive.
+      const fits = ({ drive, node }: Member) => drive !== one.drive && !apart(node, one.node);
+      const stone = keys
+        .map((key) => known.get(key))
+        .find((stone) => stone?.members.every(fits)) ?? { members: [] };
+      stone.members.push(one);
+      stoneOf.set(one.hit, stone);
+      for (const key of keys) if (!known.has(key)) known.set(key, stone);
     }
     let order: { members: Member[] }[] = [];
-    for (const { nodes } of lists) {
+    for (const { hits } of lists) {
       order = weave(
         order,
-        nodes.flatMap((node) => stoneOf.get(node) ?? []),
+        hits.flatMap((hit) => stoneOf.get(hit) ?? []),
       );
     }
     const at = (member: Member) => this.drives.indexOf(member.drive);
     const stones = order.map(({ members }) => this.groupOf(members.sort((a, b) => at(a) - at(b))));
     for (const stone of stones) {
-      for (const { drive, node } of stone.members) {
-        this.groups.set(this.idOf(drive, node.id), stone);
+      for (const { drive, node, topic } of stone.members) {
+        const id = this.idOf(drive, node.id);
+        if (topic === undefined) this.groups.set(id, stone);
+        else this.loose.set(`${topic} ${id}`, stone);
       }
     }
     return stones;
+  }
+
+  /**
+   * What each of `tagged` is known by: the stone it is where it lies, which is read only when several
+   * drives have one alike. Any other stands alone, as does one whose place cannot be read.
+   */
+  private async homesOf(tagged: readonly Member[]): Promise<Map<GraphRiverNodeVm, string[]>> {
+    /** The drive that has a folder like it; `null` when several do. */
+    const like = new Map<string, DomainVm | null>();
+    for (const { drive, node } of tagged) {
+      for (const key of keysOf(node)) {
+        const held = like.get(key);
+        like.set(key, held === undefined || held === drive ? drive : null);
+      }
+    }
+    const out = new Map<GraphRiverNodeVm, string[]>();
+    await Promise.all(
+      tagged.map(async ({ drive, node }) => {
+        if (!keysOf(node).some((key) => like.get(key) === null)) return;
+        try {
+          const path = await this.keep(this.of(drive).paths, node.id, async () => {
+            const ask = { focus: node.id, budget: 1, minPriority: "low" as const };
+            return (await this.read(drive, ask)).path;
+          });
+          const at = await this.locate(drive, path, new Set());
+          out.set(node, [`\n@${at[at.length - 1].id}`]);
+        } catch (error: unknown) {
+          logPart(error);
+        }
+      }),
+    );
+    return out;
   }
 
   /** The stone node `id` of `drive` is, as far as its folder was listed; else the node alone. */
@@ -779,6 +865,12 @@ export class Atlas {
       return this.rootGroup?.id ?? own;
     }
     return this.groups.get(own)?.id ?? own;
+  }
+
+  /** The stone node `id` of `drive` is under `topic`, which only tags it. */
+  private looseId(drive: DomainVm, topic: string, id: string): string {
+    const own = this.idOf(drive, id);
+    return this.loose.get(`${this.idOf(drive, topic)} ${own}`)?.id ?? own;
   }
 
   /** The node a stone shows. */
@@ -808,6 +900,7 @@ export class Atlas {
       priority: lead.priority,
       priority_number: lead.priority_number,
       module: members.find(({ module }) => module != null)?.module ?? null,
+      tag: members.find(({ tag }) => tag != null)?.tag ?? null,
     };
   }
 
@@ -859,7 +952,7 @@ export class Atlas {
         out.push(alone);
         continue;
       }
-      const beside = await this.under(parent, BY_TITLE, failed);
+      const beside = await this.under(parent, BY_TITLE, failed, true);
       const at = beside.find((group) =>
         group.members.some((m) => m.node.id === node.id && driveKey(m.drive) === driveKey(drive)),
       );
@@ -881,9 +974,10 @@ export class Atlas {
     }));
     const [first] = parts;
     const node = this.nodeOf(group, ask.hidden);
+    const tagged = group.members.every(({ topic }) => topic !== undefined);
     if (parts.length === 1) {
       const rows = this.rowsOf(first.drive, first.stone.rows);
-      return { ...first.stone, node, role, bank, rows };
+      return { ...first.stone, node, role, bank, tagged, rows };
     }
     const view = group.root
       ? { mode: "names" as const, rows: 2, sort: BY_TITLE, stored: false }
@@ -907,6 +1001,7 @@ export class Atlas {
       node,
       role,
       bank,
+      tagged,
       view,
       collections: under.length,
       entries,
@@ -1022,12 +1117,15 @@ export class Atlas {
   ): Promise<GraphRiverOutput> {
     const focus = path[path.length - 1];
     const parent = path[path.length - 2] ?? null;
+    const tagged = new Set(frame.stones.flatMap((one) => (one.tagged ? one.node.id : [])));
     const id = (own: string) =>
       own === frame.focus
         ? focus.id
         : own === frame.parent && parent !== null
           ? parent.id
-          : this.idAt(drive, own);
+          : tagged.has(own)
+            ? this.looseId(drive, frame.focus, own)
+            : this.idAt(drive, own);
     const node = (own: GraphRiverNodeVm) => ({ ...own, id: id(own.id) });
     const stones = await Promise.all(
       frame.stones
@@ -1100,14 +1198,6 @@ export class Atlas {
       below_priority: below,
       hidden_edges: 0,
     };
-    const contains = (from: string, to: string): GraphRiverEdgeVm => ({
-      id: `contains:${from}:${to}`,
-      relation: "contains",
-      from,
-      to,
-      from_stone: from,
-      to_stone: to,
-    });
     const stones = [current, ...(above === null ? [] : [above]), ...children];
     const links = await this.links(focus, stones, ask);
     return {
@@ -1127,8 +1217,10 @@ export class Atlas {
       stones: links.stones,
       banks: [bank],
       edges: [
-        ...(parent === null ? [] : [contains(parent.id, focus.id)]),
-        ...drawn.map((group) => contains(focus.id, group.id)),
+        ...(parent === null ? [] : [containsEdge(parent.id, focus.id)]),
+        ...children
+          .filter(({ tagged }) => !tagged)
+          .map(({ node }) => containsEdge(focus.id, node.id)),
         ...links.edges,
       ],
       hidden_nodes: bank.hidden_nodes,
@@ -1173,7 +1265,10 @@ export class Atlas {
     let sources = 0;
     for (const edge of frame.edges) {
       if (edge.relation !== LINKS_TO || edge.to !== place.id) continue;
-      const from = id(edge.from_stone);
+      // Drawn already, it may be there as what a topic tags.
+      const own = this.idOf(drive, edge.from_stone);
+      const drawn = out.find(({ node }) => node.id.split(JOIN).includes(own));
+      const from = drawn?.node.id ?? id(edge.from_stone);
       const source = frame.stones.find((stone) => stone.node.id === edge.from_stone);
       const row = source?.rows.find((one) => one.node.id === edge.from);
       const at = out.findIndex((stone) => stone.node.id === from);
@@ -1209,10 +1304,14 @@ export class Atlas {
   private hitsOf(drive: DomainVm, output: GraphFindOutput): FinderHit[] {
     return output.groups.flatMap((group) => {
       const place = this.placeOf(drive, group.path, group.collection ?? null);
-      return group.hits.map((hit) => ({
-        node: this.adopt(drive, hit.node),
+      return lying(group).map((hit) => ({
+        node: hit.tagged
+          ? { ...hit.node, id: this.looseId(drive, group.collection?.id ?? "", hit.node.id) }
+          : this.adopt(drive, hit.node),
         incoming: hit.incoming,
         fileExtension: hit.file_extension,
+        module: hit.module && { drive, node: hit.module },
+        tagged: hit.tagged,
         ...place,
       }));
     });
@@ -1303,13 +1402,19 @@ export class Atlas {
     const under = await this.seen(group, input.sort ?? BY_TITLE, failed, hidden);
     const holder = this.nodeOf(group, hidden);
     const path = this.path[this.path.length - 1]?.id === group.id ? this.path : [holder];
-    const folders = under.map((one) => ({
-      node: this.nodeOf(one, hidden),
-      incoming: 0,
-      fileExtension: null,
-      collection: holder,
-      path,
-    }));
+    const folders = under.map((one) => {
+      const seen = one.members.filter(({ drive }) => !hidden.includes(driveKey(drive)));
+      const [{ drive, hit }] = seen;
+      return {
+        node: this.nodeOf(one, hidden),
+        incoming: 0,
+        fileExtension: null,
+        module: hit?.module && { drive, node: hit.module },
+        tagged: hit?.tagged,
+        collection: holder,
+        path,
+      };
+    });
     const page = await this.mixed(asks, input, folders);
     for (const one of page.failed) failed.add(one);
     const stones = await each(asks, failed, (ask) =>

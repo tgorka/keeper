@@ -6,7 +6,8 @@
  *   drive, narrowed by the filter chips, 150 ms after the last keystroke; results wait for the next
  *   keystroke when a watch tick arrives (EXPERIENCE.md › State patterns);
  * - **Entries**: the stone's own members in order, 100 a page, the next page fetched by `after`
- *   as the list nears its end; a watch tick re-reads the first page.
+ *   as the list nears its end; a watch tick re-reads the first page. A topic's are read whole before
+ *   they are shown, for they stand by module (`topic-list.tsx`), and a tick reads them behind that.
  *
  * The search bar at the top is another state (`use-search.ts`): neither changes the other
  * (epic-journey-search, E05-REQ-03). What `graph.find` would refuse (`find-rules.ts`) is never
@@ -25,6 +26,8 @@ const logNames = logFailure("journey.propertyNames");
 
 /** Hits a page holds: `graphFindPage`. */
 export const FIND_PAGE = 100;
+/** The most rows of a topic read before any is shown; past it they come as the list is scrolled. */
+export const TOPIC_ROWS = 1_000;
 /** The pause after a keystroke before a search runs. */
 export const SEARCH_DEBOUNCE_MS = 150;
 
@@ -153,11 +156,19 @@ export function useFinder(
     () => (atlas === null ? null : (input: AtlasQuestion) => atlas.search(input)),
     [atlas],
   );
-  const files = usePages(ask, list, { ...PAGES, refresh: tick.seq, pause: 0 });
+  const topic = stone?.node.tag != null;
+  const files = usePages(ask, list, {
+    ...PAGES,
+    refresh: tick.seq,
+    pause: 0,
+    quiet: topic,
+    whole: topic ? TOPIC_ROWS : 0,
+  });
   const matches = usePages(ask, question, {
     ...PAGES,
     refresh: 0,
     pause: trimmed === "" ? 0 : SEARCH_DEBOUNCE_MS,
+    whole: topic && scope === "collection" ? TOPIC_ROWS : 0,
   });
   return {
     mode,
