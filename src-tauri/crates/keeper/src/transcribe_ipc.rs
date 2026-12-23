@@ -2913,7 +2913,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let both = [other.clone(), own.clone()];
-        assert_eq!(named(&both, &inside), [own.folder.clone()]);
+        assert_eq!(named(&both, &inside), std::slice::from_ref(&own.folder));
 
         let mut silent = own.clone();
         silent.roles = keeper_files_api::roles::DriveRoles::default();

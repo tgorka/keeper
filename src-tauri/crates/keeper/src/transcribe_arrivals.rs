@@ -718,7 +718,8 @@ mod tests {
     /// Whatever else is there, on this disk or in the drive alone, all of it stays.
     #[test]
     fn nothing_goes_from_a_folder_with_anything_else_in_it() {
-        let here: [(&str, fn(&Path)); 5] = [
+        type Put = fn(&Path);
+        let here: [(&str, Put); 5] = [
             ("the audio", |at| {
                 std::fs::write(at.join("audio.mp3"), "sound").expect("write");
             }),
