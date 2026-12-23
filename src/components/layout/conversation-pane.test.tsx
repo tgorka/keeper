@@ -219,6 +219,8 @@ beforeEach(() => {
   roomNetworkLabel.mockResolvedValue(null);
   markRoomRead.mockReset();
   markRoomRead.mockResolvedValue(undefined);
+  // The window the person uses: nothing is marked read in another (D-52).
+  window.dispatchEvent(new Event("focus"));
   releaseReceipt.mockReset();
   releaseReceipt.mockResolvedValue(undefined);
   couplingCaveats.mockReset();

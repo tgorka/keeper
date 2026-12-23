@@ -62,6 +62,9 @@ import { spacesStore, useSpacesStore } from "@/lib/stores/spaces";
 const CHAT_LIST_COLUMN_CLASS =
   "flex h-full shrink-0 flex-col border-border border-r bg-background outline-none last:border-r-0";
 
+/** How long after this window came forward the drafts are read: a keystroke elsewhere is saved by then. */
+const DRAFTS_SETTLE_MS = 400;
+
 /**
  * What the folded inbox's way back into the conversations reads as, and the
  * carrier of the unread count while the rows are unmounted (Story 48.1, second
@@ -183,6 +186,25 @@ function MatrixChatListPane() {
       cancelled = true;
     };
   }, [accountKey]);
+
+  // The messages window writes and sends drafts too (D-52), and marks them in its own page: read
+  // them again when this window comes back to the front, once the text typed there is saved.
+  useEffect(() => {
+    let settled: ReturnType<typeof setTimeout> | null = null;
+    const onFocus = () => {
+      if (settled !== null) clearTimeout(settled);
+      settled = setTimeout(() => {
+        listDrafts()
+          .then((keys) => draftsStore.getState().applyKeys(keys))
+          .catch(logFailure("inbox.listDrafts"));
+      }, DRAFTS_SETTLE_MS);
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      if (settled !== null) clearTimeout(settled);
+    };
+  }, []);
 
   // Start the single app-lifetime remote draft-mirror subscription (Story 7.2, AD-15):
   // pump each observed `dev.keeper.draft` edit into the drafts store's `remote` map so

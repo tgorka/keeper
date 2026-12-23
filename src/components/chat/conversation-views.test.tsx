@@ -11,7 +11,7 @@ const calls = vi.hoisted(() => ({
   retrySend: vi.fn(() => Promise.resolve()),
   toggleReaction: vi.fn(() => Promise.resolve()),
   sendText: vi.fn(() => Promise.resolve()),
-  markRoomRead: vi.fn(() => Promise.resolve()),
+  markRoomRead: vi.fn((..._args: unknown[]) => Promise.resolve()),
   sendAttachmentPath: vi.fn((..._args: unknown[]) => Promise.resolve()),
   toast: vi.fn(),
 }));
@@ -36,6 +36,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 }));
 
 import { ConversationBody, FILES_NOT_SENT } from "@/components/chat/conversation-body";
+import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import {
   type ConversationStores,
   ConversationStoresProvider,
@@ -96,12 +97,38 @@ function Conversation({
   );
 }
 
+/** What the page may ask of its document, which is not always what the window's events said last. */
+const front = { hasFocus: true, visible: true };
+
+/**
+ * The window under test comes to the front or leaves it. As in WebKit, `document.hasFocus()` still
+ * answers what was before the event while the event is heard, and here it stays wrong.
+ */
+function windowIs(at: { focused?: boolean; visible?: boolean }) {
+  act(() => {
+    if (at.focused !== undefined) {
+      front.hasFocus = !at.focused;
+      window.dispatchEvent(new Event(at.focused ? "focus" : "blur"));
+    }
+    if (at.visible !== undefined) {
+      front.visible = at.visible;
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
+  });
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.spyOn(document, "hasFocus").mockImplementation(() => front.hasFocus);
+  vi.spyOn(document, "visibilityState", "get").mockImplementation(() =>
+    front.visible ? "visible" : "hidden",
+  );
+  windowIs({ focused: true, visible: true });
 });
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 describe("a room open in two conversations", () => {
@@ -164,6 +191,123 @@ describe("a room open in two conversations", () => {
     fireEvent.click(screen.getByRole("button", { name: /retry/i }));
     expect(calls.retrySend).toHaveBeenCalledWith(ACCOUNT, ROOM, 7, "v7-3");
     expect(calls.markRoomRead).toHaveBeenCalledWith(ACCOUNT, ROOM, 7);
+  });
+});
+
+describe("what is marked read", () => {
+  /** The room open in view 7, and how a message arrives in it. */
+  function room() {
+    let stream: (batch: TimelineBatch) => void = () => {};
+    calls.subscribeTimeline.mockImplementation(
+      (_a: string, _r: string, onBatch: (batch: TimelineBatch) => void) => {
+        stream = onBatch;
+        onBatch(failed(7));
+        return Promise.resolve(7);
+      },
+    );
+    render(<Conversation stores={createConversationStores()} name="only" />);
+    return (key: string) =>
+      act(() => {
+        const [reset] = failed(7).ops;
+        if (reset?.op !== "reset" || reset.items[0] === undefined) throw new Error("no message");
+        stream({ ops: [{ op: "pushBack", item: { ...reset.items[0], key } }] });
+      });
+  }
+  const marked = () => calls.markRoomRead.mock.calls.length;
+  const later = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+  it("is only what came while the window was in front, and the rest on return", async () => {
+    vi.useFakeTimers();
+    windowIs({ focused: false });
+    const arrives = room();
+    await later(3000);
+    expect(marked()).toBe(0);
+    // In front: the opening at once, and what is there once it settled.
+    windowIs({ focused: true });
+    expect(marked()).toBe(1);
+    await later(1000);
+    expect(marked()).toBe(2);
+
+    // Behind another window nobody reads what arrives.
+    windowIs({ focused: false });
+    arrives("v7-4");
+    await later(5000);
+    expect(marked()).toBe(2);
+    windowIs({ focused: true });
+    await later(1000);
+    expect(marked()).toBe(3);
+
+    // Nor when it is minimised, even while it still counts as focused.
+    windowIs({ visible: false });
+    arrives("v7-5");
+    await later(5000);
+    expect(marked()).toBe(3);
+    windowIs({ visible: true });
+    await later(1000);
+    expect(marked()).toBe(4);
+
+    // Coming back to nothing new marks nothing.
+    windowIs({ focused: false });
+    windowIs({ focused: true });
+    await later(5000);
+    expect(marked()).toBe(4);
+    expect(new Set(calls.markRoomRead.mock.calls.map((call) => String(call)))).toEqual(
+      new Set([`${ACCOUNT},${ROOM},7`]),
+    );
+  });
+
+  it("is in front again with any press or key in it, though its focus was not heard", async () => {
+    vi.useFakeTimers();
+    const arrives = room();
+    await later(1000);
+    let seen = marked();
+    // Something on the page that keeps its presses and keys to itself.
+    const button = document.body.appendChild(document.createElement("button"));
+    try {
+      for (const press of ["pointerdown", "keydown"]) {
+        button.addEventListener(press, (event) => event.stopPropagation());
+        windowIs({ focused: false });
+        arrives(`v7-${press}`);
+        await later(5000);
+        expect(marked(), press).toBe(seen);
+        act(() => {
+          button.dispatchEvent(new Event(press, { bubbles: true }));
+        });
+        await later(1000);
+        seen += 1;
+        expect(marked(), press).toBe(seen);
+      }
+    } finally {
+      button.remove();
+    }
+  });
+
+  it("is looked at once more when the receipt goes out", async () => {
+    vi.useFakeTimers();
+    const arrives = room();
+    await later(1000);
+    expect(marked()).toBe(2);
+    arrives("v7-4");
+    await later(900);
+    // Hidden, and no event of it came yet.
+    front.visible = false;
+    await later(5000);
+    expect(marked()).toBe(2);
+    // Nor does one come when it is back: what arrived is marked all the same.
+    front.visible = true;
+    await later(1000);
+    expect(marked()).toBe(3);
+  });
+
+  it("goes by what is on screen on a phone, whose page has no focus until it is touched", async () => {
+    capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: true });
+    try {
+      windowIs({ focused: false });
+      room();
+      await waitFor(() => expect(marked()).toBe(1));
+    } finally {
+      capabilitiesStore.setState({ hydrated: false });
+    }
   });
 });
 

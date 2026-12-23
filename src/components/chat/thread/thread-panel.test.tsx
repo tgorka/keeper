@@ -505,6 +505,31 @@ describe("a room under its thread", () => {
     await waitFor(() => expect(calls.markRoomRead.mock.calls.length).toBeGreaterThan(seen));
     expect(calls.markRoomRead).toHaveBeenLastCalledWith(ACCOUNT, ROOM, ROOM_VIEW);
   });
+
+  it("is read once its thread closed and its window is in front, both", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    calls.phone = true;
+    const stores = open();
+    await waitFor(() => expect(calls.markRoomRead).toHaveBeenCalled());
+    await act(async () => vi.advanceTimersByTime(2_000));
+    fireEvent.click(screen.getByRole("button", { name: /^2 replies/ }));
+    await screen.findByRole("button", { name: "Back to the chat" });
+    const seen = calls.markRoomRead.mock.calls.length;
+    act(() =>
+      stores.timeline.getState().applyBatch({
+        ops: [{ op: "pushBack", item: said("v41-9", "new") }],
+      }),
+    );
+    act(() => void window.dispatchEvent(new Event("blur")));
+    act(() => stores.timeline.getState().openBeside(null));
+    await act(async () => vi.advanceTimersByTime(3_000));
+    expect(calls.markRoomRead).toHaveBeenCalledTimes(seen);
+    act(() => void window.dispatchEvent(new Event("focus")));
+    // Its opening anew at once, and what came once it settled.
+    expect(calls.markRoomRead).toHaveBeenCalledTimes(seen + 1);
+    await act(async () => vi.advanceTimersByTime(1_000));
+    expect(calls.markRoomRead).toHaveBeenCalledTimes(seen + 2);
+  });
 });
 
 describe("a narrow room", () => {

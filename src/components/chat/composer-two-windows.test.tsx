@@ -248,7 +248,8 @@ describe("what was sent", () => {
     here.type("typed here");
     await here.send();
     await here.close();
-    expect(row).toBeNull();
+    // Nobody knows yet whether it goes: it is kept until then.
+    expect(row).toBe("typed here");
     await act(async () => sent());
     await settle();
     expect(row).toBeNull();

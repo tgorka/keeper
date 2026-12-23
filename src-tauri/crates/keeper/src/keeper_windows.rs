@@ -14,6 +14,7 @@ use tauri::{Emitter as _, Manager as _, RunEvent, Runtime, WebviewWindow, Window
 use ts_rs::TS;
 
 use crate::journey_window::{self, Shown, WindowMode};
+use crate::messages_window;
 
 /// Said when a window opened, closed, was shown or hidden, or took the focus.
 /// Payload-free: keeper's app window reads the list again. Mirrors
@@ -27,6 +28,7 @@ pub enum KeeperWindowKind {
     Main,
     River,
     File,
+    Messages,
     Note,
     Other,
 }
@@ -46,7 +48,7 @@ pub struct KeeperWindowVm {
 
 /// What the window labelled `label` is, or `None` for one that is no person's:
 /// the print window. `title` is what stands in its title bar, `node` what it was
-/// opened for.
+/// opened for. The messages window is its room.
 fn describe(
     label: &str,
     title: String,
@@ -63,16 +65,22 @@ fn describe(
             Some(WindowMode::File) => KeeperWindowKind::File,
             Some(WindowMode::River) | None => KeeperWindowKind::River,
         }
+    } else if label == messages_window::LABEL {
+        KeeperWindowKind::Messages
     } else if keeper_core::capture::is_capture_label(label) {
         KeeperWindowKind::Note
     } else {
         KeeperWindowKind::Other
     };
     let (link, said) = node.map_or((None, None), |node| (Some(node.link), Some(node.title)));
+    let said = match kind {
+        KeeperWindowKind::Messages => messages_window::room_of(&title).map(str::to_owned),
+        _ => said,
+    };
     Some(KeeperWindowVm {
         label: label.to_owned(),
         kind,
-        // The node's own title: every window's bar says keeper before it.
+        // The node's own title, or the room's: every window's bar says keeper before it.
         title: said.filter(|said| !said.is_empty()).unwrap_or(title),
         link,
         focused,
@@ -195,6 +203,13 @@ mod tests {
         assert_eq!(kind("quick-capture-7", None), Some(KeeperWindowKind::Note));
         assert_eq!(kind("voice", None), Some(KeeperWindowKind::Other));
         assert_eq!(kind("print-a1b2", None), None, "nobody opened it");
+        assert_eq!(kind("messages", None), Some(KeeperWindowKind::Messages));
+
+        // The messages window says its room, as its title bar does behind keeper's name.
+        let messages = |title: &str| describe("messages", title.to_owned(), None, true);
+        let team = messages("keeper · Team").expect("a window");
+        assert_eq!((team.title.as_str(), team.link), ("Team", None));
+        assert_eq!(messages("keeper").expect("a window").title, "keeper");
 
         let river = of(JOURNEY, node(WindowMode::River, "Journal")).expect("a window");
         assert_eq!(river.title, "Journal", "without keeper's name before it");
@@ -234,14 +249,16 @@ mod tests {
             node(WindowMode::File, "Aspen"),
         );
         let note = window("quick-capture", "keeper — quick note", None);
+        let messages = window("messages", "keeper · Team", None);
         let main = window("main", "keeper", None);
         let listed = ordered(vec![
             note.clone(),
+            messages.clone(),
             b.clone(),
             file.clone(),
             main.clone(),
             a.clone(),
         ]);
-        assert_eq!(listed, vec![main, a, b, file, note]);
+        assert_eq!(listed, vec![main, a, b, file, messages, note]);
     }
 }

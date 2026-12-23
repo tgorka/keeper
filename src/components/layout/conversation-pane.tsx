@@ -45,6 +45,11 @@ interface ConversationPaneProps {
    * header row is skipped — timeline, banner, and composer are unchanged.
    */
   showHeader?: boolean;
+  /**
+   * Whether a file dropped anywhere on the window goes into this chat's tray. The messages
+   * window passes `false`: it is told of a drop by keeper, and hears no event of Tauri's (D-52).
+   */
+  acceptsWindowDrops?: boolean;
 }
 
 /**
@@ -346,6 +351,7 @@ export function ConversationPane({
   onToggleDetail,
   toggleRef,
   showHeader = true,
+  acceptsWindowDrops = true,
 }: ConversationPaneProps) {
   const selected = useRoomsStore((s) => s.selected);
   const accountId = selected?.accountId ?? null;
@@ -427,7 +433,7 @@ export function ConversationPane({
         accountId={accountId}
         roomId={selectedRoomId}
         followsSearch
-        acceptsWindowDrops
+        acceptsWindowDrops={acceptsWindowDrops}
       />
     </main>
   );

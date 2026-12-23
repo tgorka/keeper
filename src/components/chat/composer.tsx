@@ -44,6 +44,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { toast } from "sonner";
 import {
   MENTION_MENU_LABEL,
   MENTION_PREVIEW_FAILED,
@@ -91,7 +92,7 @@ import {
   useConversationComposer,
   useConversationStores,
 } from "@/lib/stores/conversation-stores";
-import { draftsStore, useRemoteDraft } from "@/lib/stores/drafts";
+import { draftsStore, useRemoteDraft, writesDraft } from "@/lib/stores/drafts";
 import { useIncognito } from "@/lib/stores/incognito";
 import { outboxStore } from "@/lib/stores/outbox";
 import { syncErrorMessage } from "@/lib/stores/sync";
@@ -290,6 +291,13 @@ const givenBack = (back: string, theirs: string): string => {
  */
 export const DRAFT_NOT_SAVED =
   "keeper couldn't save this draft, so it is kept only while this chat stays open.";
+
+/**
+ * What the person reads when they left the chat while they chose files for it: those are not
+ * attached to the chat now open.
+ */
+export const FILES_NOT_ATTACHED =
+  "The files you chose were not attached: the chat changed while you chose them.";
 
 /**
  * How long a pasted or picked batch may take to be read before it fails with its read-error
@@ -635,7 +643,7 @@ export function Composer({
         landed();
       }, failed("composer.saveDraft"));
     } else {
-      void clearOwnDraft(a, r).then(landed, failed("composer.clearDraft"));
+      writesDraft(clearOwnDraft(a, r).then(landed, failed("composer.clearDraft")));
     }
     draftsStore.getState().mark(a, r, trimmed.length > 0);
   }, [clearOwnDraft]);
@@ -659,7 +667,7 @@ export function Composer({
     const key = `${a}\u0000${r}`;
     draftWrites.current.set(key, (draftWrites.current.get(key) ?? 0) + 1);
     written.current = null;
-    void clearOwnDraft(a, r).catch(logFailure("composer.clearDraft"));
+    writesDraft(clearOwnDraft(a, r).catch(logFailure("composer.clearDraft")));
     draftsStore.getState().mark(a, r, false);
     // Nothing is left to save, so nothing is left unsaved.
     setUnsavedDraft(null);
@@ -925,17 +933,20 @@ export function Composer({
       flushDraft();
       flushMirror();
       // A message sent from another window deleted the draft both keep, and what was written
-      // here went with it (D-52): it is kept again.
+      // here went with it (D-52): it is kept again. So is a message that is on its way from here,
+      // for nobody knows yet whether it goes: once it went, `clearPersistedDraft` deletes it.
       const text = written.current?.text;
       if (text === undefined) return;
       const [a, r] = [accountIdRef.current, roomIdRef.current];
-      void loadDraft(a, r)
+      const kept = loadDraft(a, r)
         .then(async (row) => {
           if (row) return;
+          ownDraft.current.saving = text;
           await saveDraft(a, r, text);
           draftsStore.getState().mark(a, r, true);
         })
         .catch(logFailure("composer.keepWritten"));
+      writesDraft(kept);
     },
     [flushDraft, flushMirror],
   );
@@ -962,11 +973,13 @@ export function Composer({
    * else — text typed during a slow send, or while Rust read a `/` line — is the
    * person's next message: its text, its queued save and its mirror are left
    * exactly as they are.
+   *
+   * Answers whether the line is spent; `false` when it failed and stands there still.
    */
   async function send(
     context: SendContext,
     message?: { body: string; emote: boolean; line: string },
-  ) {
+  ): Promise<boolean> {
     // An edit sends onto an existing message and must not touch this room's
     // persistent draft, so it restores the pre-edit text instead of clearing
     // (Story 7.1). A reply/text send owns the draft and clears it.
@@ -987,7 +1000,7 @@ export function Composer({
     ) {
       // Whitespace-only with no attachment / disabled / in-flight / a pasted or picked file
       // still being read (it belongs to this message, R1071C-04): never dispatch.
-      return;
+      return true;
     }
     // A dispatch consumes/replaces the composer content; a late mount restore must not
     // resurrect a just-sent draft into the emptied composer. (Story 7.1)
@@ -1011,8 +1024,6 @@ export function Composer({
         draftMirrorTimer.current = null;
       }
       pendingMirror.current = null;
-      // On its way it is not unsent; a failed send queues it again in the catch below.
-      written.current = null;
     }
     // Sending stops typing (Story 3.9): clear the notice once as the message goes.
     stopTyping();
@@ -1056,6 +1067,7 @@ export function Composer({
           spendDraft(ran);
         }
       }
+      return true;
     } catch (raw) {
       // Enqueue-time failure produces no timeline echo to fall back on, so surface an
       // honest inline error (AD-21) and keep the draft/tray so the user can resend.
@@ -1087,6 +1099,7 @@ export function Composer({
       if (owned && !wasEdit && draftIs(ran)) {
         scheduleDraftSave(roomDraft());
       }
+      return false;
     } finally {
       setSending(false);
     }
@@ -1121,6 +1134,8 @@ export function Composer({
     alive.current = true;
     return () => {
       alive.current = false;
+      // The files still being read are this room's, and the tray is the next room's from here on.
+      for (const batch of readingRef.current) batch.cancel();
     };
   }, []);
 
@@ -1158,8 +1173,15 @@ export function Composer({
     clearPersistedDraft();
   }
 
-  /** Obey what Rust said `ran`, a `/` line submitted in `context`, is. */
-  async function obey(answer: ChatCommandPreviewVm, ran: string, context: SendContext) {
+  /**
+   * Obey what Rust said `ran`, a `/` line submitted in `context`, is. Answers as {@link send} does:
+   * whether the line is spent.
+   */
+  async function obey(
+    answer: ChatCommandPreviewVm,
+    ran: string,
+    context: SendContext,
+  ): Promise<boolean> {
     const verdict = answer.verdict;
     switch (verdict.kind) {
       case "text":
@@ -1171,16 +1193,19 @@ export function Composer({
         if (target !== null && (now?.mode !== target.mode || now.targetKey !== target.targetKey)) {
           // Sent nowhere else: not as a new message, not into another reply.
           setCommandNote({ tone: "failed", message: COMPOSER_CONTEXT_CHANGED });
-          return;
+          return false;
         }
-        await send(context, { body: verdict.text, emote: verdict.kind === "emote", line: ran });
-        return;
+        return await send(context, {
+          body: verdict.text,
+          emote: verdict.kind === "emote",
+          line: ran,
+        });
       }
       case "refusal":
         // The draft stays: it is one keystroke from being right. A refusal is
         // the answer, not a failure, so nothing goes to `keeper.log` (R393).
         setCommandNote({ tone: "failed", message: verdict.message });
-        return;
+        return false;
       case "command": {
         if (verdict.name === "help") {
           spendDraft(ran);
@@ -1191,22 +1216,23 @@ export function Composer({
             return answer;
           });
           setHelp({ rows: all.rows, escapeHint: all.escapeHint });
-          return;
+          return true;
         }
         if (onCommand == null) {
-          return;
+          return false;
         }
         setSending(true);
         try {
           const outcome = await onCommand({ name: verdict.name, args: verdict.args });
           setCommandNote(outcome);
-          if (outcome === null || outcome.tone === "done") {
+          const done = outcome === null || outcome.tone === "done";
+          if (done) {
             spendDraft(ran);
           }
+          return done;
         } finally {
           setSending(false);
         }
-        return;
       }
     }
   }
@@ -1235,19 +1261,21 @@ export function Composer({
     };
     const text = draft.trim();
     if (!commandsEnabled || !text.startsWith("/")) {
-      void send(context).finally(release);
+      composer.getState().submits(send(context).finally(release));
       return;
     }
     setCommandNote(null);
-    void resolve(text)
-      .then((answer) => (alive.current ? obey(answer, text, context) : undefined))
+    const run = resolve(text)
+      .then((answer) => (alive.current ? obey(answer, text, context) : false))
       .catch((raw: unknown) => {
         // The shell could not say what the line was; sending it unresolved is
         // the one thing this must not do.
         menu.fail(raw);
         setCommandNote({ tone: "failed", message: COMPOSER_COMMAND_UNRESOLVED });
+        return false;
       })
       .finally(release);
+    composer.getState().submits(run);
   }
 
   const menu = useSlashMenu({
@@ -1335,6 +1363,11 @@ export function Composer({
         // Dialog cancelled → no-op.
         return;
       }
+      if (!alive.current) {
+        // Chosen for a chat that is not here any more: the tray is another one's.
+        toast(FILES_NOT_ATTACHED);
+        return;
+      }
       tray.getState().addMany(
         paths.map((path) => ({
           id: attachmentId(),
@@ -1394,7 +1427,7 @@ export function Composer({
    * (R1071C-04). A failed read adds none of the batch and throws for the caller to say so; what
    * was read is dropped. A batch that is cancelled resolves quietly and adds nothing, even when
    * its read finishes later; one still unread after FILE_READ_TIMEOUT_MS fails like a failed
-   * read (R1071C-05).
+   * read (R1071C-05). A batch dies with the room it was read for: leaving it cancels them all.
    */
   async function readIntoTray(label: string, read: () => Promise<PendingAttachment[]>) {
     const id = nextBatch.current++;
@@ -1411,10 +1444,11 @@ export function Composer({
     });
     readingRef.current = [...readingRef.current, { id, label, cancel }];
     setReading(readingRef.current);
+    tray.getState().reads(1);
     try {
       const files = await Promise.race([read(), cancelled, deadline]);
       // Only a batch nobody cancelled joins; a cancelled one's late bytes go nowhere.
-      if (settleBatch(id) && files !== null) {
+      if (settleBatch(id) && files !== null && alive.current) {
         tray.getState().addMany(files);
       }
     } catch (raw) {
@@ -1423,6 +1457,7 @@ export function Composer({
       }
     } finally {
       clearTimeout(timer);
+      tray.getState().reads(-1);
     }
   }
 

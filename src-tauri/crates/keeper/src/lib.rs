@@ -1303,6 +1303,10 @@ pub fn run_with(mode: Mode) {
                 // D-52: the messenger beside the companion.
                 addresses_ipc::rooms_at,
                 messages_window::messages_open,
+                messages_window::messages_ready,
+                messages_window::messages_close_heard,
+                messages_window::messages_leaving,
+                messages_window::messages_close,
                 messages_window::conversation_room,
                 messages_window::room_drafts_subscribe,
                 attach_files::attachment_pick,

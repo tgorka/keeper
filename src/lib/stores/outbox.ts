@@ -155,6 +155,25 @@ interface GivenBack {
   rest?: (stores: RestoreStores) => void;
 }
 
+/** Each open thread's word whether something stands there that is not sent. */
+const threads = new Set<() => boolean>();
+
+/** `unsent` answers for an open thread until the answer is called: its text is no draft of the room's. */
+export function answersForThread(unsent: () => boolean): () => void {
+  threads.add(unsent);
+  return () => {
+    threads.delete(unsent);
+  };
+}
+
+/**
+ * Whether something not sent is in this page alone, in an open thread or waiting for a place to be shown
+ * again: it goes with the page (D-52).
+ */
+export function waitsHere(): boolean {
+  return waiting.size > 0 || [...threads].some((unsent) => unsent());
+}
+
 /** Each shown conversation's take of the restores waiting for its room. */
 const drains = new Set<() => void>();
 

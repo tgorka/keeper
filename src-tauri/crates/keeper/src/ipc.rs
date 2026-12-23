@@ -12680,11 +12680,13 @@ pub async fn sign_out(state: State<'_, AppState>, account_id: String) -> Result<
         .and_then(|dir| crate::push_android::pusher_ids(&dir));
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let pusher = None;
-    state
+    let signed_out = state
         .accounts
         .sign_out(&state.platform, &account_id, pusher)
-        .await
-        .map_err(to_ipc_error)?;
+        .await;
+    // Its rooms are gone here whether or not all of its files could be removed.
+    crate::messages_window::account_ended(&account_id);
+    signed_out.map_err(to_ipc_error)?;
     // The account leaves the person's `matrix.toml` for this device.
     crate::account_ipc::note_local_change();
     Ok(())

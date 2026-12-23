@@ -41,9 +41,11 @@ real one.
 | | Main window | Messages window | A window of the map | Command line, MCP | Browser |
 | --- | --- | --- | --- | --- | --- |
 | `messages.draft` | no | no | no | yes | no |
-| `messages.drafts`, `messages.next`, `messages.settle` | yes | yes | no | no | no |
+| `messages.drafts`, `messages.next` | yes | yes | no | no | no |
+| `messages.settle` | yes | no | no | no | no |
 | `app.domains`, `files.ls`, `graph.cypher`, `graph.view_node` | yes | yes | yes | by the person's settings | by the person's settings |
 | `messages_open`, `room_create`, `people_rooms`, `session_links_edit`, `draft_mirror_subscribe` | yes | no | no | no | no |
+| `messages_ready`, `messages_close_heard`, `messages_leaving`, `messages_close` | no | yes, of itself | no | no | no |
 | `rooms_at`, `conversation_room`, `room_drafts_subscribe`, `attachment_pick`, `thread_subscribe`, `room_people`, `room_person_remove`, `room_rename` | yes | yes | no | no | no |
 
 What a door does not reach it answers as an unknown operation, and neither `describe`, `app.capabilities` nor
@@ -88,10 +90,75 @@ the address of an open room is the `uri` of its id. It asks no server, and the p
 
 ## The messages window
 
-Not built yet (Companion E05 S2). `crates/keeper/src/messages_window.rs`, `keeper-core/src/account/one_room.rs`,
-`src/lib/ipc/messenger/window.ts`. Its head needs no list of accounts: `conversation_room` answers the room's row and
-the Matrix id of the account it is on. Whatever opens a room calls `openRoom` in `src/lib/open-room.ts`, which goes to
-Chats until then.
+One window, labelled `messages`, on `messages.html`, that shows one room beside whatever else the person has open. A
+row of the Messages place opens it, and so does *Open in its own window* in the menu of a chat's row. A second room
+moves it there and brings it forward. Its size and place are not remembered.
+
+- **Opening a room.** Whatever opens a room calls `openRoom` in `src/lib/open-room.ts`. It opens the window; where there
+  is none, on a phone or when it could not open, it goes to Chats; inside the window it goes there in place; and where
+  the device's home hides Chats it says so and opens nothing.
+- **One life.** Whether the window is closed, opening, shown or leaving is one state machine without Tauri
+  (`crates/keeper/src/messages_window/life.rs`, whose test is the table of every event in every state). Windows are
+  numbered. The page reads its window's number from its address and says it with every command of its window; each
+  callback and timer of the shell carries it too. What is said of a window that is gone does nothing to the next one.
+- **Going there.** `messages_open` (`crates/keeper/src/messages_window.rs`) builds the window at the room, or tells its page.
+  A page that is still loading is told once it listens. While the window is leaving, no room is sent to it: whoever asks
+  waits until it is gone and gets the next one. Whoever asks right after the person closed it waits until its page said that
+  it heard, or its window is gone. One that is not gone within five seconds is an error, and the room opens in Chats.
+- **How the two speak.** The page gives keeper a channel (`messages_ready`) and hears on it: go to this room, nothing
+  more is heard of the room, this account signed out, these files were dropped, the person closes the window
+  (`MessagesPageVm`).
+- **Closing.** The page takes a close on itself, to keep what is unsent and to ask where something would be lost, and it
+  is one act however often it is asked. It never holds the window: one that does not say within two seconds that it
+  heard (`messages_close_heard`) is closed without it, and so is one that is still there four seconds after it said that
+  it leaves (`messages_leaving`). A page that crashed asks nothing. It may not leave when it was sent to a room since the
+  person closed it, and it goes on keeper's yes alone: a no and an error keep it open. `messages_close` closes the window
+  that asks and no other, and only after that yes.
+- **It reaches no other window.** Its capability grants nothing of Tauri's core. The window commands there take the
+  label of any window, the events reach every page and hear what is sent to another's, and the menu and the tray are the
+  app's. So no code of this page may use `@tauri-apps/api/window`, `/webview` or `/event`: the calls are refused. It
+  opens no window of its own either.
+- **What it shows.** `ConversationPane` and `DetailPanel`, the panes Chats has, under a head of its own
+  (`src/lib/contributions/messages-window.tsx`): the room, its network and the account, and the way to another room by
+  its name (`src/components/command-palette/go-to-chat.tsx`), which Rust finds in the index the main window's inbox
+  fills (`palette_query`). `roomsStore.selected` is the window's room.
+- **What it does not start.** No inbox, no bridge health: Rust keeps one subscription of each, the main window's, so a
+  bridge that dropped is said there alone. Whether the room's account is connected it follows itself. The room's row is
+  `conversation_room` (`keeper-core/src/account/one_room.rs`), read again when the room's timeline moves, when the
+  window comes to the front, and when keeper says that nothing more is heard of the room. `useSelectedRoomVm` answers
+  that row.
+- **Gone.** What `room_drafts_subscribe` streams ends when the room's view closes and when the person is out of the
+  room; the window is then told and reads the row again. A sign-out is told from where the account ends
+  (`ipc::sign_out`), whatever the window follows by then. With no row it says that the chat is gone, shows no composer
+  and forgets the room's name, its account and what was written there. It asks again every few seconds, so a room the
+  person is in again comes back. An account that is not there keeps no draft: Rust refuses the text a composer saves as
+  it goes with its account.
+- **Unsent text** is the composer's, the same in both windows ([A text that was not sent](#a-text-that-was-not-sent)). A
+  closing window waits up to 1.5 seconds for what its composers still write (`untilDraftsWritten`), also for the room it
+  left just before. The main window reads the marks of its chats with a draft again when it comes to the front.
+- **What the panes hold.** A thread stands beside the chat, or over it where the window is narrow; the people of the room
+  are in its details, with what this account may do there; the sessions that list the room lead to the map, and are
+  changed in the main window alone; a program's draft is named, and sent or discarded in the main window alone. A file goes to the
+  thread it fell on (`src/lib/window-drops.ts`). What was written in a thread is no draft of the room's and is in this
+  page alone, so a window that closes asks first (`waitsHere`), and a sign-out drops it.
+- **A message being sent.** Until Rust answered, nobody knows whether its text is a draft. A closing window waits for it
+  (`composerStore.submitting`): it closes when the message went, stays with the reason when it failed, and after three
+  seconds asks the person.
+- **Files.** They are kept nowhere, so with any in the tray or still being read the window asks before it closes or goes
+  to another room. Files chosen or pasted for a room that was left meanwhile are attached to none, in every window.
+- **Read receipts.** What arrives in a window that is minimised, hidden or not the one in use is not marked read; it is
+  when the person comes back. `isInFront` (`src/hooks/use-in-front.ts`) is the one answer, asked again as the receipt
+  goes out; it goes by the window's own events, for `document.hasFocus()` lags behind them in WebKit, and any press or key
+  in the window proves that it is in front. The main window
+  does the same: until now an open chat there marked what arrived as read also while keeper was behind another program.
+  A phone goes by what is on screen.
+- **Narrow, and still a desktop window.** Every other window under 768 px is the phone's stack. This one opts out
+  (`OnePaneWindow` in `src/hooks/use-shell-layout.ts`), so Enter sends there.
+- **Links.** The window stays on its own document. A web link drawn there opens in the browser after the person
+  confirmed its address. No message draws one yet: a message is plain text in every window.
+
+`bun run dev` opens it at `/messages.html?account=01J8ACCOUNTMOCKAAAAAAAAAAA&room=!harbor:example.org`; `&gone=5` takes the
+room away after five seconds, and `keeperTells({ kind: "closeAsked" })` in the console is what keeper tells the page.
 
 ## Threads
 
@@ -122,7 +189,7 @@ on a message nobody answered begins one. A bridged Slack channel's threads are M
   signing the account out, for whatever comes back later too.
 - **It loads to its first message.** The SDK streams no paging status for a thread, so the producer in `timeline.rs` says the
   start itself; a page that is refused reads "Couldn't load older messages" with Retry.
-- **It marks nothing read**, and neither does the room while the thread lies over it (`read` in `conversation-body.tsx`).
+- **It marks nothing read**, and neither does the room while the thread lies over it or while its window is not in front (`read` in `conversation-body.tsx`, the one answer).
   Receipts are the room's, and so is who is typing: Matrix says that of a room, not of a thread.
   `ThreadingSupport` stays off, as it would change every room's unread counts.
 
@@ -301,7 +368,7 @@ Six parts are built side by side, each in files of its own. Rust paths are under
 
 | Story | Owns |
 | --- | --- |
-| S2, the window | `keeper/src/messages_window.rs`, `window_gate.rs`, `window_gate_tests.rs`, `attach_files.rs`, `keeper_windows.rs`, `keeper/capabilities/messages.json`, `keeper-core/src/account/one_room.rs`; `messages.html`, `src/messages-main.tsx`, `vite.config.ts`, `scripts/check-journey-chunks.ts`, `src/test/window-commands.test.ts`, `src/lib/open-room.ts`, `src/lib/ipc/messenger/window.ts`, `dev/messenger/window.ts`, `src/components/layout/conversation-pane.tsx`, `src/hooks/use-selected-room-vm.ts`, `src/lib/places/messages.tsx`, `windows.tsx` |
+| S2, the window | `keeper/src/messages_window.rs` and `messages_window/`, `window_gate.rs`, `window_gate_tests.rs`, `attach_files.rs`, `keeper_windows.rs`, `keeper/capabilities/messages.json`, `keeper-core/src/account/one_room.rs`; `messages.html`, `src/messages-main.tsx`, `vite.config.ts`, `scripts/check-journey-chunks.ts`, `src/test/window-commands.test.ts`, `src/lib/open-room.ts`, `src/lib/ipc/messenger/window.ts`, `dev/messenger/window.ts`, `src/components/layout/conversation-pane.tsx`, `src/hooks/use-selected-room-vm.ts`, `src/lib/places/messages.tsx`, `windows.tsx`, `src/lib/contributions/messages-window.tsx`, `src/components/messages/`, `src/components/command-palette/go-to-chat.tsx`, `src/components/chat/chat-row.tsx`, `src/components/layout/chat-list-pane.tsx`, `src/lib/stores/one-room.ts`, `src/hooks/` `use-shell-layout.ts`, `use-followed-room.ts` and `use-in-front.ts` |
 | S3, threads | `keeper-core/src/account.rs`, `account/threads.rs`, `account/restored_replies.rs`, `timeline.rs`, `timeline/`, `send.rs`, `registry.rs` (the outbox), `vm.rs` (the timeline item), `keeper/src/threads_ipc.rs`; `src/components/chat/thread/`, `conversation-body.tsx`, `message-bubble.tsx`, `message-actions.tsx`, `src/lib/stores/` `timeline.ts`, `outbox.ts` and `conversation-stores.ts`, `src/lib/ipc/messenger/threads.ts`, `dev/messenger/threads.ts` |
 | S4, group rooms | `keeper-core/src/account/rooms.rs`, `keeper/src/rooms_ipc.rs`; `src/components/chat/room-people/`, `new-chat-dialog.tsx`, `src/lib/stores/new-chat.ts`, `src/components/layout/detail-panel.tsx`, `src/lib/ipc/messenger/rooms.ts`, `dev/messenger/rooms.ts` |
 | S5, drafts | `keeper-messages/`, `keeper-daemon/src/messages.rs`, `keeper-daemon/src/tests_messages.rs`; `src/components/approval/`, `src/components/chat/drafted/`, `composer.tsx`, `src/lib/stores/proposed-drafts.ts`, `src/components/layout/sidebar-pane.tsx`, `src/components/settings/local-api-section.tsx`, `src/lib/places/` `notices`, `notifications` and `signals`, `src/lib/ipc/messenger/drafts.ts`, `dev/messenger/drafts.ts`, `docs/local-api.md` |

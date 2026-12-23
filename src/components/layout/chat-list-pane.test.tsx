@@ -42,6 +42,7 @@ const setFavoritesCollapsed = vi.fn(async (_collapsed: boolean): Promise<void> =
 // a live remote edit, and record the subscribe/unsubscribe lifecycle.
 const subscribeDraftMirror = vi.fn();
 const unsubscribeDraftMirror = vi.fn();
+const listDrafts = vi.fn(async (): Promise<Array<[string, string]>> => []);
 // Verb command wrappers the keyboard navigation (Story 9.2) invokes on the focused
 // row. Hoisted so the nav tests can assert the correct command + direction fired.
 const archiveRoomMock = vi.fn(async (_accountId: string, _roomId: string): Promise<void> => {});
@@ -68,7 +69,7 @@ vi.mock("@/lib/ipc/client", () => ({
   getFavoritesCollapsed: () => getFavoritesCollapsed(),
   setFavoritesCollapsed: (v: boolean) => setFavoritesCollapsed(v),
   // Draft-marker seed on mount (Story 7.1): no drafts by default.
-  listDrafts: vi.fn(async (): Promise<Array<[string, string]>> => []),
+  listDrafts: () => listDrafts(),
   // Draft-mirror subscription (Story 7.2): app-lifetime remote-edit stream.
   subscribeDraftMirror: (onBatch: (b: unknown) => void) => subscribeDraftMirror(onBatch),
   unsubscribeDraftMirror: (id: number) => unsubscribeDraftMirror(id),
@@ -176,6 +177,7 @@ beforeEach(() => {
   primaryViewStore.getState().setView("inbox");
   subscribeInbox.mockReset();
   unsubscribeInbox.mockReset();
+  listDrafts.mockClear();
   subscribeDraftMirror.mockReset();
   subscribeDraftMirror.mockResolvedValue(1);
   unsubscribeDraftMirror.mockReset();
@@ -220,6 +222,19 @@ afterEach(() => {
 });
 
 describe("ChatListPane", () => {
+  it("reads the marks of unsent text again when the window comes to the front (D-52)", async () => {
+    render(<ChatListPane />);
+    await waitFor(() => expect(listDrafts).toHaveBeenCalledOnce());
+    draftsStore.getState().mark("acct", "!sent:h", true);
+    // Meanwhile the messages window sent the one and began another.
+    listDrafts.mockResolvedValue([["acct", "!begun:h"]]);
+    fireEvent.focus(window);
+    fireEvent.focus(window);
+    await waitFor(() => expect([...draftsStore.getState().keys]).toEqual(["acct !begun:h"]));
+    expect(listDrafts).toHaveBeenCalledTimes(2);
+    listDrafts.mockResolvedValue([]);
+  });
+
   it("shows the loading skeleton before the first batch arrives", () => {
     subscribeInbox.mockResolvedValue(1);
     accountsStore.getState().addAccount(account);

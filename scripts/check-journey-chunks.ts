@@ -2,10 +2,10 @@
 /**
  * The journey chunk guard (RJ/AD-13, INV-15, OKR-6; journey E02-REQ-07, E02-REQ-08).
  *
- * keeper's initial chunks — `main`, `capture`, `voice`, and the detached journey window's own entry
- * `journey` (journey E02 S4: it loads the same lazy chunk) — carry no journey module and no art byte:
- * nothing under `src/components/graph-journey/` or `src/assets/graph-journey/` may sit in their
- * static graph, read as `check:a2ui-chunks` reads it (the chunks an entry loads statically, then
+ * keeper's initial chunks — `main`, `capture`, `voice`, the detached journey window's own entry
+ * `journey` (journey E02 S4: it loads the same lazy chunk) and the messages window's, `messages`
+ * (D-52) — carry no journey module and no art byte: nothing under `src/components/graph-journey/` or
+ * `src/assets/graph-journey/` may sit in their static graph, read as `check:a2ui-chunks` reads it (the chunks an entry loads statically, then
  * the module graph from its facade, so a tree-shaken import is still seen). And only
  * `src/components/graph-journey/` may import `src/assets/graph-journey/`: a source anywhere else
  * with a string or CSS `url()` resolving into the folder fails, naming the file — this also covers
@@ -120,7 +120,7 @@ export interface JourneyChunkOptions {
 }
 
 export const DEFAULT_OPTIONS: JourneyChunkOptions = {
-  entries: ["main", "capture", "voice", "journey"],
+  entries: ["main", "capture", "voice", "journey", "messages"],
   journeyFolder: false,
 };
 

@@ -2744,8 +2744,8 @@ What each part is and where it lives: [messages.md](messages.md).
 - **A program may leave a draft and learns nothing.** `messages.draft` is `write`, itself the proposal,
   through the command line and MCP only. It is refused while the person refuses writes, and waits even
   where writes are applied: no new switch. Its answer is an id and "waiting", whether or not the room
-  exists. `messages.drafts` and `messages.next` are `secret` and `messages.settle` is `decide`, for the
-  main and the messages window; through every door they are an unknown id, and through the browser's so
+  exists. `messages.drafts` and `messages.next` are `secret`, for the main and the messages window, and
+  `messages.settle` is `decide`, for the main window alone; through every door they are an unknown id, and through the browser's so
   is `messages.draft`; what lists operations and modules names them to no door that does not reach them.
   No window may dispatch `messages.draft`, and the detached Atlas none of the four.
 - **A program's draft stays on this device** until the person sends it, apart from the person's own

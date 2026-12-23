@@ -60,7 +60,7 @@ export default defineConfig(async () => ({
     },
   },
 
-  // Six entry points, not one (AD-60, AD-185; journey E02 S4). `index.html` is the app;
+  // Seven entry points, not one (AD-60, AD-185; journey E02 S4; D-52). `index.html` is the app;
   // `capture.html` is the quick-capture panel's own document, loaded by the
   // statically declared `quick-capture` window; `voice.html` is the voice
   // pill's, loaded by the window `voice_window.rs` creates when voice is a
@@ -69,7 +69,9 @@ export default defineConfig(async () => ({
   // paints without touching either lazy chunk, and the pill imports one
   // component and one listener. `journey.html` is a node of the river map in its own window
   // (`journey_window.rs`): the theme and the River view's lazy wrapper, so its initial chunk holds no
-  // journey module and none of the app's listeners (`check:journey-chunks`).
+  // journey module and none of the app's listeners (`check:journey-chunks`). `messages.html` is one
+  // chat in its own window (`messages_window.rs`): Chats' conversation and none of the app's
+  // subscriptions.
   build: {
     rollupOptions: {
       input: {
@@ -78,6 +80,7 @@ export default defineConfig(async () => ({
         print: path.resolve(__dirname, "print.html"),
         voice: path.resolve(__dirname, "voice.html"),
         journey: path.resolve(__dirname, "journey.html"),
+        messages: path.resolve(__dirname, "messages.html"),
         study: path.resolve(__dirname, "study.html"),
       },
     },
