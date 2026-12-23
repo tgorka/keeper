@@ -2203,6 +2203,24 @@
             ],
             "type": "object"
           },
+          "CalendarLateVm": {
+            "description": "A calendar whose days are not fresh: the connection that brings it is late.",
+            "properties": {
+              "name": {
+                "description": "The calendar's title; the connection's account when none of its calendars\nhas a file for these days.",
+                "type": "string"
+              },
+              "since": {
+                "description": "Since when, as `Monday 21 December, 09:00`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "since"
+            ],
+            "type": "object"
+          },
           "CalendarRangeVm": {
             "description": "Days one can ask for: the first and the last.",
             "properties": {
@@ -2299,13 +2317,6 @@
               "id": {
                 "type": "string"
               },
-              "late_since": {
-                "description": "Since when its days are not fresh, as `Monday 21 December, 09:00`: the\nconnection that brings them is late. `null` while it is not, and for a\ncalendar without one.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
               "title": {
                 "type": "string"
               },
@@ -2377,6 +2388,13 @@
             },
             "type": "array"
           },
+          "late": {
+            "description": "Those whose connection is late. A calendar without a connection is never\namong them.",
+            "items": {
+              "$ref": "#/$defs/CalendarLateVm"
+            },
+            "type": "array"
+          },
           "range": {
             "$ref": "#/$defs/CalendarRangeVm"
           },
@@ -2416,6 +2434,7 @@
           "today_ends_ms",
           "days",
           "calendars",
+          "late",
           "unread",
           "ways"
         ],

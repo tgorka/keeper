@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Datelike as _, Days, TimeZone, Utc};
 use keeper_calendar_api::agenda::{self, Agenda, Event, Refused, Status};
 use keeper_calendar_api::{
-    CalendarDayVm, CalendarDaysInput, CalendarDaysVm, CalendarEventVm, CalendarResponse,
-    CalendarStatus, CalendarUnreadVm, CalendarVm,
+    CalendarDayVm, CalendarDaysInput, CalendarDaysVm, CalendarEventVm, CalendarLateVm,
+    CalendarResponse, CalendarStatus, CalendarUnreadVm, CalendarVm,
 };
 use keeper_runtime_api::{ErrorCode, OpError};
 
@@ -27,6 +27,8 @@ mod tests;
 use moment::When;
 use range::Range;
 
+/// What a calendar without a title is called.
+const UNTITLED: &str = "Untitled calendar";
 /// The longest a title or a place is in an answer.
 const MAX_CHARS: usize = 300;
 /// The longest address an answer holds.
@@ -62,6 +64,8 @@ pub trait Drive: Send + Sync {
 /// A connection that brings calendars.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Connection {
+    /// What it is called for people.
+    pub account: String,
     /// The folder of the drive it writes.
     pub target: String,
     /// The ids of its calendars.
@@ -82,23 +86,40 @@ impl Connection {
     }
 }
 
-/// Since when `calendar`, whose file is at `path`, is late. Two accounts' own calendars
-/// have one id, so of several connections the one that writes nearest to it brings it.
-fn late_since(connections: &[Connection], calendar: &str, path: &str) -> Option<i64> {
-    connections
-        .iter()
-        .filter(|connection| connection.brings(calendar, path))
-        .max_by_key(|connection| connection.target.len())?
-        .late_since_ms
+/// What is late, and since when: the calendars each late connection brings, or its
+/// account where none of them has a document here. Two accounts' own calendars have one
+/// id, so of several connections the one that writes nearest to a file brings it.
+fn late(connections: &[Connection], calendars: &[(&str, &str, String)]) -> Vec<(String, i64)> {
+    let mut brought: Vec<Vec<String>> = vec![Vec::new(); connections.len()];
+    for (id, path, title) in calendars {
+        let nearest = connections
+            .iter()
+            .enumerate()
+            .filter(|(_, connection)| connection.brings(id, path))
+            .max_by_key(|(_, connection)| connection.target.len());
+        if let Some((at, _)) = nearest {
+            brought[at].push(title.clone());
+        }
+    }
+    let mut late = Vec::new();
+    for (connection, mut names) in connections.iter().zip(brought) {
+        let Some(since) = connection.late_since_ms else {
+            continue;
+        };
+        if names.is_empty() {
+            names.push(titled(&connection.account, "A calendar"));
+        }
+        late.extend(names.into_iter().map(|name| (name, since)));
+    }
+    late
 }
 
-/// `text` as one line: no control character and none that turns the letters after
-/// it around, and never longer than a title is.
+/// `text` as one line: no letter that hides or turns those after it around
+/// ([`agenda::is_hidden`]), and never longer than a title is.
 fn line(text: &str) -> String {
     let seen: String = text
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .filter(|c| !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .filter(|c| c.is_whitespace() || !agenda::is_hidden(*c))
         .collect();
     let line = seen.split_whitespace().collect::<Vec<_>>().join(" ");
     match line.char_indices().nth(MAX_CHARS) {
@@ -284,22 +305,35 @@ pub fn days<Z: TimeZone>(
         };
         format!("{}{year}, {}", range::name(day), moment::clock(at, zone))
     };
-    let connections = if calendars.is_empty() {
-        Vec::new()
-    } else {
-        drive.connections(now.timestamp_millis())
-    };
-    let calendars = calendars
-        .into_iter()
-        .map(|((folder, id), Read { path, agenda, .. })| CalendarVm {
-            folder: folder.to_owned(),
-            id: id.to_owned(),
-            title: titled(&agenda.calendar.title, "Untitled calendar"),
-            url: web(agenda.calendar.url.as_deref()),
-            late_since: late_since(&connections, id, path)
-                .and_then(DateTime::from_timestamp_millis)
-                .map(since),
+    let named: Vec<(&str, &str, String)> = calendars
+        .iter()
+        .map(|((_, id), Read { path, agenda, .. })| {
+            let title = titled(&agenda.calendar.title, UNTITLED);
+            (*id, path.as_str(), title)
         })
+        .collect();
+    // Asked whatever was read: a connection that is late may have left these days
+    // without a document.
+    let late = late(&drive.connections(now.timestamp_millis()), &named)
+        .into_iter()
+        .filter_map(|(name, at)| {
+            Some(CalendarLateVm {
+                name,
+                since: since(DateTime::from_timestamp_millis(at)?),
+            })
+        })
+        .collect();
+    let calendars = calendars
+        .iter()
+        .zip(named)
+        .map(
+            |(((folder, id), Read { agenda, .. }), (_, _, title))| CalendarVm {
+                folder: (*folder).to_owned(),
+                id: (*id).to_owned(),
+                title,
+                url: web(agenda.calendar.url.as_deref()),
+            },
+        )
         .collect();
 
     Ok(CalendarDaysVm {
@@ -309,6 +343,7 @@ pub fn days<Z: TimeZone>(
         today_ends_ms: moment::begins(today + Days::new(1), zone).timestamp_millis(),
         days,
         calendars,
+        late,
         unread,
         ways: range.ways(today),
     })

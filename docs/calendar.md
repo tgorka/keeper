@@ -52,7 +52,8 @@ lowercase slug, with `-2` and up when it is taken.
   bytes, and no new version of its file.
 - When the calendar was read is not in it: that is in the run of the connection that brought it
   ([connections.md](connections.md)). An event's description is not carried.
-- At most 4 MiB are read of one file, and 64 calendars of one drive.
+- At most 4 MiB are read of one file, and 64 calendars of one drive. An id has at most 1,024 bytes and no letter that is
+  not seen.
 
 A file with another `schema`, or one that does not read as an agenda, is named where the days are shown, and hides nothing
 else. A key keeper does not know is passed over.
@@ -69,8 +70,10 @@ away, and so are the days before and after. Today says that it is today.
   `https` is the event's `url`. Then it stands there and says that it is cancelled.
 - **How old the days are** is said when the connection that brings a calendar is late: *not fresh since* and when that was.
   The connection is the one whose `include` has `calendar:<calendar.id>` and whose `target` holds the file, the nearest above
-  it when several do. A calendar without one says nothing about it.
-- **A month that is only on the server** is fetched when its days are asked for. Offline, its file is named as not here.
+  it when several do; where none of its calendars has a file for the days shown it is named by its account. A calendar
+  without a connection says nothing about it, and nothing is said before this device heard the server and has the runs.
+- **A month that is only on the server** is fetched when its days are asked for. Offline, its file is named as not here, and
+  the days that are here are shown at once. A drive whose files have not all arrived is said to be so, never empty.
 - **Opening an event** opens its page in the system's browser, `https` alone. An event without one is shown all the same.
 
 Nothing here writes: an event that is only looked at is no node of the graph.
@@ -86,5 +89,5 @@ keeper-cli calendar days --target '{"server": "https://hq.example", "domain": "a
 
 `from` and `to` are dates, both among the answer, at most 62 days. Without them the answer is the `span` (`day`, `week` or
 `month`) that today is in. It holds every day of the range with its events in order, the calendars, the files that were
-not read, and in `ways` the ranges before and after and the day, week and month around, so that no window has to compute a
+not read, what is `late` and since when, and in `ways` the ranges before and after and the day, week and month around, so that no window has to compute a
 date. A domain the caller may not read is answered as one that does not exist.

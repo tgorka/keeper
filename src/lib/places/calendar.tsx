@@ -110,22 +110,18 @@ function dayRows(shown: readonly DriveDays[], go: CalendarGo): PlaceRow[] {
   ]);
 }
 
-/** The calendars whose connection is late: their days stand, and since when they are old is said. */
+/** What is late stands above the days, which are as old as that. */
 const lateRows = (shown: readonly DriveDays[]): PlaceRow[] =>
   shown.flatMap(({ at, days }) =>
-    (days?.calendars ?? []).flatMap(({ folder, id, title, late_since }): PlaceRow[] =>
-      late_since == null
-        ? []
-        : [
-            {
-              id: `late:${at.domain}/${calendarKey(folder, id)}`,
-              title,
-              detail: `Not fresh since ${late_since}`,
-              icon: "warning",
-              tone: "warn",
-              drive: at,
-            },
-          ],
+    (days?.late ?? []).map(
+      ({ name, since }, n): PlaceRow => ({
+        id: `late:${at.domain}/${n}`,
+        title: name,
+        detail: `Not fresh since ${since}`,
+        icon: "warning",
+        tone: "warn",
+        drive: at,
+      }),
     ),
   );
 
@@ -145,7 +141,7 @@ const unreadRows = (shown: readonly DriveDays[]): PlaceRow[] =>
       {
         id: `failed:${drive.at.domain}`,
         title: `The calendars of ${drive.at.domain}`,
-        detail: "They could not be read",
+        detail: drive.failed,
         ...bad,
       },
     ];
@@ -231,7 +227,7 @@ export function calendarVm({ at, shown, today, go }: CalendarState): PlaceVm {
       ],
       rows: [...lateRows(shown), ...dayRows(shown, go), ...unread],
       links: linksOf(shown, go),
-      empty: "",
+      empty: "No events in these days.",
     },
   };
 }
@@ -240,6 +236,8 @@ export function calendarVm({ at, shown, today, go }: CalendarState): PlaceVm {
 
 /** How often the days are asked for again while a person can see them. */
 export const READ_AGAIN_MS = 5 * 60_000;
+/** Sooner while a drive gave no answer or a calendar is late: what was missing may be here by then. */
+export const SOON_MS = 60_000;
 /** The least between two asks when the place comes in sight again. */
 export const LOOK_AGAIN_MS = 10_000;
 /** Narrower than this a window is a phone's, as keeper's own layout has it (`use-mobile.ts`). */
@@ -283,17 +281,24 @@ function useDays(seen: boolean) {
   const again = useCallback(() => show(asked.current), [show]);
   useEffect(
     () => () => {
+      // What is under way counts no more, so whoever comes next asks again.
       turn.current += 1;
+      askedAt.current = Number.NEGATIVE_INFINITY;
     },
     [],
   );
 
   useEffect(() => {
-    if (!seen) return;
-    if (Date.now() - askedAt.current >= LOOK_AGAIN_MS) void again();
-    const timer = setInterval(again, READ_AGAIN_MS);
-    return () => clearInterval(timer);
+    if (seen && Date.now() - askedAt.current >= LOOK_AGAIN_MS) void again();
   }, [seen, again]);
+  const everyMs = shown?.some(({ days }) => days === null || days.late.length > 0)
+    ? SOON_MS
+    : READ_AGAIN_MS;
+  useEffect(() => {
+    if (!seen) return;
+    const timer = setInterval(again, everyMs);
+    return () => clearInterval(timer);
+  }, [seen, everyMs, again]);
 
   // Today ends: what stands under it is another day's from then on.
   const ends = Math.min(

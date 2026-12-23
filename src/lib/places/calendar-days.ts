@@ -11,6 +11,7 @@ import type {
   CalendarEventVm,
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { syncErrorMessage } from "@/lib/stores/sync";
 
 /** A drive, as the operations name it. */
 export interface DriveAt {
@@ -21,11 +22,10 @@ export interface DriveAt {
 /** What to ask for: days Rust named, or the span today is in. */
 export type Asked = Omit<CalendarDaysInput, "target">;
 
-/** One drive's answer; `null` when it gave none. */
-export interface DriveDays {
-  at: DriveAt;
-  days: CalendarDaysVm | null;
-}
+/** One drive's answer, or why it gave none. */
+export type DriveDays =
+  | { at: DriveAt; days: CalendarDaysVm; failed: null }
+  | { at: DriveAt; days: null; failed: string };
 
 /** Ask every drive on this device for the same days, each for its own. */
 export async function askDrives(asked: Asked): Promise<DriveDays[]> {
@@ -34,10 +34,11 @@ export async function askDrives(asked: Asked): Promise<DriveDays[]> {
     domains.map(async ({ domain, server }): Promise<DriveDays> => {
       const at = { domain, server };
       try {
-        return { at, days: await coreClient().call("calendar.days", { target: at, ...asked }) };
+        const days = await coreClient().call("calendar.days", { target: at, ...asked });
+        return { at, days, failed: null };
       } catch (raw) {
         logFailure("places.calendar")(raw);
-        return { at, days: null };
+        return { at, days: null, failed: syncErrorMessage(raw, "They could not be read.") };
       }
     }),
   );

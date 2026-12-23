@@ -169,9 +169,14 @@ export function calendarDays({
             id: CALENDARS[target.domain].id,
             title: CALENDARS[target.domain].title,
             url: "https://calendar.example/",
-            late_since: late
-              ? `${words(spanAround("week", today)[0], { weekday: "long", day: "numeric", month: "long" })}, 09:00`
-              : null,
+          },
+        ]
+      : [],
+    late: late
+      ? [
+          {
+            name: CALENDARS[target.domain].title,
+            since: `${words(spanAround("week", today)[0], { weekday: "long", day: "numeric", month: "long" })}, 09:00`,
           },
         ]
       : [],

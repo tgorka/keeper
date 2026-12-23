@@ -13,6 +13,8 @@ pub const SCHEMA: &str = "keeper.agenda.v1";
 pub const FOLDER: &str = "calendar/agenda";
 /// At most this many bytes of a document are read.
 pub const MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// At most this many bytes are in a calendar's or an event's id.
+pub const MAX_ID: usize = 1_024;
 
 /// The name of the document of `month`, a `2026-12`, in its calendar's folder.
 #[must_use]
@@ -97,6 +99,33 @@ pub enum Status {
     Cancelled,
 }
 
+/// Whether nobody sees `c`, or it turns the letters after it around: a text could
+/// say something else to a person than it holds. What joins the parts of one
+/// picture or two letters is not among them.
+#[must_use]
+pub fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+/// Ids go out as they are, so one that hides something is none.
+fn is_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_ID && !id.chars().any(is_hidden)
+}
+
 /// Read the document `text`. The schema is looked at first: a later one may have
 /// another shape, and is not called damaged.
 ///
@@ -107,7 +136,13 @@ pub fn read(text: &str) -> Result<Agenda, Refused> {
     if document.get("schema").and_then(serde_json::Value::as_str) != Some(SCHEMA) {
         return Err(Refused::Schema);
     }
-    serde_json::from_value(document).map_err(|_| Refused::Shape)
+    let agenda: Agenda = serde_json::from_value(document).map_err(|_| Refused::Shape)?;
+    let ids = agenda.events.iter().map(|event| &event.id);
+    if ids.chain([&agenda.calendar.id]).all(|id| is_id(id)) {
+        Ok(agenda)
+    } else {
+        Err(Refused::Shape)
+    }
 }
 
 #[cfg(test)]
@@ -154,6 +189,14 @@ mod tests {
                 Refused::Shape,
             ),
             (example().replace("\"events\"", "\"event\""), Refused::Shape),
+            // An id goes out as it is: one that is none, hides a letter or has no end.
+            (example().replace("7r1k", ""), Refused::Shape),
+            (example().replace("7r1k", "7r\u{e0041}1k"), Refused::Shape),
+            (
+                example().replace("7r1k", &"7".repeat(MAX_ID + 1)),
+                Refused::Shape,
+            ),
+            (example().replace("primary", "pri\\nmary"), Refused::Shape),
         ] {
             assert_eq!(read(&text), Err(refused), "{text}");
         }

@@ -143,10 +143,16 @@ pub struct CalendarVm {
     pub title: String,
     /// Its page on the web, `https` alone.
     pub url: Option<String>,
-    /// Since when its days are not fresh, as `Monday 21 December, 09:00`: the
-    /// connection that brings them is late. `null` while it is not, and for a
-    /// calendar without one.
-    pub late_since: Option<String>,
+}
+
+/// A calendar whose days are not fresh: the connection that brings it is late.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CalendarLateVm {
+    /// The calendar's title; the connection's account when none of its calendars
+    /// has a file for these days.
+    pub name: String,
+    /// Since when, as `Monday 21 December, 09:00`.
+    pub since: String,
 }
 
 /// A file that gave no days, and why.
@@ -187,6 +193,9 @@ pub struct CalendarDaysVm {
     pub days: Vec<CalendarDayVm>,
     /// The calendars of the drive that have a file for these days.
     pub calendars: Vec<CalendarVm>,
+    /// Those whose connection is late. A calendar without a connection is never
+    /// among them.
+    pub late: Vec<CalendarLateVm>,
     pub unread: Vec<CalendarUnreadVm>,
     pub ways: CalendarWaysVm,
 }

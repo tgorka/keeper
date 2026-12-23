@@ -15,11 +15,12 @@ use keeper_calendar::{Connection, Drive, Found};
 use keeper_calendar_api::agenda::{file_name, FOLDER, MAX_BYTES};
 use keeper_calendar_api::MAX_CALENDARS;
 use keeper_core::hq::Hq;
-use keeper_files::{Files, FilesError, Layout, Target};
+use keeper_files::{Files, FilesError, Layout, Target, DOMAIN_VARIABLE, DRIVE_VARIABLE};
+use keeper_files_api::ids::drive_key;
 use keeper_files_api::rows::{Entry, Kind};
-use keeper_jobs::Jobs;
+use keeper_jobs::{Jobs, PAGE_VARIABLE};
 use keeper_jobs_api::model::{Job, JobClaim, JobState};
-use keeper_ports::Source;
+use keeper_ports::{LinkState, Source, Unit};
 use keeper_settings_api::connections::{self, Document, OpenRun, Runs, JOB_KIND};
 use serde_json::{json, Value};
 
@@ -31,6 +32,7 @@ const MAIN_DRIVE: &str = "main";
 /// What an `include` line of a connection that brings a calendar begins with.
 const CALENDAR: &str = "calendar:";
 
+const ARRIVING: &str = "Its files are not all on this device yet.";
 const NOT_HERE: &str = "It is not on this device, and the server did not bring it now.";
 const NOT_READ: &str = "It could not be read.";
 const TOO_LARGE: &str = "It is larger than an agenda may be.";
@@ -93,10 +95,14 @@ fn text_of(files: &Files, path: &str, entry: &Entry) -> Result<String, String> {
 }
 
 impl Held {
-    /// Its files, with what brings one here; as they stand here while the server was
-    /// not reached yet.
+    /// Its files, with what brings one here. While the server is away they are read as
+    /// they stand here: asking it for each would hold back what is here already.
     fn files(&self) -> Result<Files, String> {
         let domain = &self.source.database;
+        let link = self.source.replica.state().link;
+        if !matches!(link, LinkState::Connected | LinkState::Connecting) && !self.was_left() {
+            return self.shell.open_files_here(&self.hq, domain);
+        }
         self.shell.open_files(&self.hq, domain).or_else(|why| {
             // Opening its files takes back that the person left it: one that was left is
             // not opened to look.
@@ -109,6 +115,15 @@ impl Held {
         })
     }
 
+    /// Whether the server gave the rows of `unit` once: without them nothing is known,
+    /// and what is missing is not gone.
+    fn arrived(&self, table: &str, variable: &str, unit: &str) -> bool {
+        self.source
+            .replica
+            .granted(table, variable)
+            .is_ok_and(|units| units.iter().any(|one| one == unit))
+    }
+
     fn was_left(&self) -> bool {
         let domain = &self.source.database;
         self.hq.files_state(domain).is_some_and(|(server, state)| {
@@ -116,22 +131,34 @@ impl Held {
         })
     }
 
-    fn found(&self, files: &Files, months: &[String]) -> Result<Vec<Found>, FilesError> {
-        let drives: Vec<String> = files
-            .drives()?
-            .into_iter()
-            .map(|drive| drive.name)
-            .filter(|name| name != keeper_files_api::RESERVED_DRIVE)
-            .collect();
-        let drive = match drives.as_slice() {
-            [only] => only,
-            several => match several.iter().find(|name| *name == MAIN_DRIVE) {
-                Some(main) => main,
-                None => return Ok(Vec::new()),
-            },
+    /// The drive its agendas are in; `None` when it has none.
+    fn drive(&self, files: &Files) -> Result<Option<String>, String> {
+        let domain = &self.source.database;
+        let drives = files.drives().map_err(|error| error.to_string())?;
+        let names = drives.into_iter().map(|drive| drive.name).collect();
+        let Some(drive) = drive_of(names) else {
+            let known = self.arrived("files_head", DOMAIN_VARIABLE, domain);
+            return if known {
+                Ok(None)
+            } else {
+                Err(ARRIVING.to_owned())
+            };
         };
+        if self.arrived("files_entries", DRIVE_VARIABLE, &drive_key(domain, &drive)) {
+            Ok(Some(drive))
+        } else {
+            Err(ARRIVING.to_owned())
+        }
+    }
+
+    fn found(
+        &self,
+        files: &Files,
+        drive: &str,
+        months: &[String],
+    ) -> Result<Vec<Found>, FilesError> {
         let at = Target::Path {
-            drive: drive.clone(),
+            drive: drive.to_owned(),
             path: FOLDER.to_owned(),
         };
         let folders = match files.list(&at) {
@@ -219,6 +246,7 @@ impl Held {
         if bringing.is_empty() {
             return Ok(Vec::new());
         }
+        let known = self.knows_the_runs(now_ms);
         let jobs = Jobs::new(self.source.clone(), &self.jobs_dir())
             .jobs()
             .map_err(|error| error.to_string())?;
@@ -226,16 +254,34 @@ impl Held {
             .into_iter()
             .map(|(name, calendars, document)| {
                 let written = documents.get(&name).and_then(|(_, written)| *written);
-                let late = runs_of(&jobs, &name, &document, now_ms).and_then(|runs| {
-                    connections::late_since_ms(document.every, &runs, written, now_ms)
-                });
+                let runs = runs_of(&jobs, &name, &document, now_ms);
+                let late = connections::late_since_ms(document.every, &runs, written, now_ms)
+                    .filter(|_| known);
                 Connection {
+                    account: document.account,
                     target: document.target,
                     calendars,
                     late_since_ms: late.and_then(|since| i64::try_from(since).ok()),
                 }
             })
             .collect())
+    }
+
+    /// Whether every row that decides a run's lateness is here, as
+    /// `keeper-cli connections` waits for them: the server is heard, and it gave the
+    /// open runs and those of this month and the last. They are held from here on.
+    fn knows_the_runs(&self, now_ms: u64) -> bool {
+        let replica = &self.source.replica;
+        let pages = Jobs::pages(&self.source.database, now_ms);
+        for page in &pages {
+            if let Err(error) = replica.subscribe(Unit::of(PAGE_VARIABLE, page)) {
+                tracing::info!(%error, "the runs of a connection are not followed");
+            }
+        }
+        replica.state().link == LinkState::Connected
+            && pages
+                .iter()
+                .all(|page| self.arrived("jobs", PAGE_VARIABLE, page))
     }
 
     /// Where the domain's queue of job commands is. Reading the jobs leaves it alone.
@@ -247,15 +293,19 @@ impl Held {
     }
 }
 
-/// What the runs of the connection `name` that this device knows of come to, as
-/// `keeper-cli connections ls` counts them. `None`: it knows none, so it cannot say
-/// that one is late; what stands in the drive did not come with these rows.
-fn runs_of(
-    jobs: &[(Job, Option<JobClaim>)],
-    name: &str,
-    document: &Document,
-    now_ms: u64,
-) -> Option<Runs> {
+/// The drive a connection's folder is in: the only one beside the device log, or
+/// `main`.
+fn drive_of(mut names: Vec<String>) -> Option<String> {
+    names.retain(|name| name != keeper_files_api::RESERVED_DRIVE);
+    match names.as_slice() {
+        [_] => names.pop(),
+        _ => names.into_iter().find(|name| name == MAIN_DRIVE),
+    }
+}
+
+/// What the runs of the connection `name` come to, as `keeper-cli connections ls`
+/// counts them.
+fn runs_of(jobs: &[(Job, Option<JobClaim>)], name: &str, document: &Document, now_ms: u64) -> Runs {
     let own: Vec<_> = jobs
         .iter()
         .filter_map(|(job, claim)| {
@@ -282,18 +332,21 @@ fn runs_of(
             open = Some(OpenRun::Waiting { since_ms });
         }
     }
-    let last_ended_ms = own.iter().filter_map(|(job, ..)| job.ended_at_ms).max();
-    (last_ended_ms.is_some() || open.is_some()).then_some(Runs {
-        last_ended_ms,
+    Runs {
+        last_ended_ms: own.iter().filter_map(|(job, ..)| job.ended_at_ms).max(),
         open,
-    })
+    }
 }
 
 impl Drive for Held {
     fn agendas(&self, months: &[String]) -> Result<Vec<Found>, String> {
         let files = self.files()?;
-        self.found(&files, months)
-            .map_err(|error| error.to_string())
+        match self.drive(&files)? {
+            Some(drive) => self
+                .found(&files, &drive, months)
+                .map_err(|error| error.to_string()),
+            None => Ok(Vec::new()),
+        }
     }
 
     fn tied(&self, urls: &[&str]) -> BTreeSet<String> {
@@ -324,5 +377,112 @@ impl Drive for Held {
             tracing::warn!(%error, "how old a calendar is, is not known");
             Vec::new()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(names: &[&str]) -> Option<String> {
+        drive_of(names.iter().map(|name| (*name).to_owned()).collect())
+    }
+
+    #[test]
+    fn the_drive_is_the_only_one_or_main() {
+        let log = keeper_files_api::RESERVED_DRIVE;
+        assert_eq!(names(&["papers"]).as_deref(), Some("papers"));
+        assert_eq!(names(&["papers", log]).as_deref(), Some("papers"));
+        assert_eq!(
+            names(&["archive", "main", "papers"]).as_deref(),
+            Some("main")
+        );
+        assert_eq!(names(&["archive", "papers"]), None);
+        assert_eq!(names(&[log]), None);
+        assert_eq!(names(&[]), None);
+    }
+
+    const NOW: u64 = 1_000_000_000;
+
+    fn job(connection: &str, runner: &str, state: &str, ended: Option<u64>) -> Job {
+        serde_json::from_value(json!({
+            "id": "01JOB00000000000000000000A", "domain": "alpha", "page_key": "alpha/open",
+            "kind": JOB_KIND, "input": {"refs": [], "params": {
+                "connection": connection, "runner": runner, "reason": "schedule"
+            }},
+            "input_blob": null, "input_digest": "d", "runs_on": "node:connection",
+            "state": state, "attempt": 1, "max_attempts": 3, "not_before_ms": 0,
+            "plan_blob": null, "plan_attempt_id": null, "note": null, "result": null,
+            "result_blob": null, "effects": null, "error_code": null, "error_sentence": null,
+            "submitter_actor": "r", "submitter_client": "r", "submitter_context": null,
+            "submitted_at_ms": 500, "updated_at_ms": 500, "ended_at_ms": ended,
+            "cancel_requested_at_ms": null, "revision": 1, "author_actor": "r",
+            "author_client": "r",
+        }))
+        .expect("a job")
+    }
+
+    fn claim(renewed: u64, released: bool) -> JobClaim {
+        serde_json::from_value(json!({
+            "job_id": "01JOB00000000000000000000A", "domain": "alpha", "page_key": "alpha/open",
+            "holder_actor": "r", "holder_client": "r",
+            "attempt_id": "01JATTEMPT0000000000000000", "epoch": 1, "lease_ms": 1_000,
+            "acquired_at_ms": 1, "renewed_at_ms": renewed, "released": released, "revision": 1,
+            "author_actor": "r", "author_client": "r",
+        }))
+        .expect("a claim")
+    }
+
+    /// As `keeper-cli connections ls` counts: a run under way speaks for the connection,
+    /// one that was cut waits again, and one placed with a machine the document no
+    /// longer names is nobody's.
+    #[test]
+    fn a_connections_runs_are_counted_as_its_runner_counts_them() {
+        let text = "version = 1\nprovider = \"google\"\naccount = \"Ada\"\n\
+                    include = [\"calendar:primary\"]\nrunner = \"here\"\n\
+                    target = \"calendar/agenda\"\n";
+        let document = connections::parse("dates", text).expect("a document");
+        let runs = |jobs: &[(Job, Option<JobClaim>)]| runs_of(jobs, "dates", &document, NOW);
+        let ended = |at| (job("dates", "here", "succeeded", Some(at)), None);
+        let waiting = Some(OpenRun::Waiting { since_ms: 500 });
+
+        assert_eq!(runs(&[]), Runs::default());
+        assert_eq!(runs(&[ended(7), ended(9)]).last_ended_ms, Some(9));
+        // A run that failed ended too, and another connection's is not this one's.
+        assert_eq!(
+            runs(&[
+                (job("dates", "here", "dead", Some(8)), None),
+                (job("others", "here", "succeeded", Some(99)), None),
+            ])
+            .last_ended_ms,
+            Some(8)
+        );
+        let open = |state, runner, claim| runs(&[(job("dates", runner, state, None), claim)]).open;
+        assert_eq!(open("queued", "here", None), waiting);
+        assert_eq!(open("queued", "elsewhere", None), None);
+        let held = claim(NOW - 10, false);
+        assert_eq!(
+            open("claimed", "here", Some(held.clone())),
+            Some(OpenRun::Running)
+        );
+        // Under way on the former machine still.
+        assert_eq!(
+            open("claimed", "elsewhere", Some(held.clone())),
+            Some(OpenRun::Running)
+        );
+        assert_eq!(open("claimed", "here", Some(claim(5, false))), waiting);
+        assert_eq!(open("claimed", "here", Some(claim(NOW, true))), waiting);
+        assert_eq!(open("claimed", "elsewhere", Some(claim(5, false))), None);
+        assert_eq!(
+            runs(&[
+                (job("dates", "here", "queued", None), None),
+                (job("dates", "here", "claimed", None), Some(held)),
+                ended(9),
+            ]),
+            Runs {
+                last_ended_ms: Some(9),
+                open: Some(OpenRun::Running),
+            }
+        );
     }
 }

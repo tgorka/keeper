@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use keeper_core::hq::Hq;
 use keeper_files::Files;
+use keeper_ports::LinkState;
 use keeper_testkit::store::StandIn;
 use keeper_wire_api::client::{CallOptions, Client};
 use keeper_wire_api::{Code, Door, WireError};
@@ -20,6 +21,7 @@ use crate::desktop::Shell;
 use crate::test_support::{holding_tgdrive_at, keeperd_over, Discovers};
 use crate::tests_replicas::{keep_tgdrive, private_dir};
 use crate::tests_search::{a_drive, core, entry, eventually, insert, DB};
+use crate::tests_search_fetch::Linked;
 use crate::Core;
 
 const MONTH: &str = "2026-12";
@@ -75,12 +77,40 @@ struct World {
     dir: tempfile::TempDir,
     server: StandIn,
     hq: Arc<Hq>,
+    opener: Arc<Linked>,
 }
+
+/// The unit `scopes` as one the server gave once.
+fn pulled(db: &rusqlite::Connection, scopes: &Value) {
+    let scopes = scopes.to_string();
+    db.execute(
+        "INSERT INTO _syncular_units(id, scopes, status, cursor) VALUES (?1, ?1, 'active', NULL)",
+        [scopes],
+    )
+    .expect("a unit");
+}
+
+/// The drive of [`a_drive`], as `files_drive` names it.
+const DRIVE: &str = "tgdrive/tg";
 
 impl World {
     /// The drive with `agendas` (a calendar's folder and its one document of
     /// [`MONTH`]) and what `seed` writes into the replica.
     async fn new(agendas: &[(&str, &str)], seed: impl FnOnce(&rusqlite::Connection)) -> Self {
+        Self::with_rows(agendas, &[], |db| {
+            pulled(db, &json!({"files_domain": DB}));
+            pulled(db, &json!({"files_drive": DRIVE}));
+            seed(db);
+        })
+        .await
+    }
+
+    /// The same with `more` entries, of which the server gave no unit yet.
+    async fn with_rows(
+        agendas: &[(&str, &str)],
+        more: &[Value],
+        seed: impl FnOnce(&rusqlite::Connection),
+    ) -> Self {
         let dir = private_dir();
         let server = StandIn::start(DB);
         let url = server.server_url();
@@ -99,8 +129,10 @@ impl World {
                 Some(text),
             ));
         }
+        rows.extend_from_slice(more);
         let discovers = Discovers::open();
         discovers.keep_files_at(server.store_origin());
+        let opener = Arc::new(Linked::default());
         let hq = holding_tgdrive_at(
             (&url, server.token()),
             dir.path(),
@@ -109,12 +141,17 @@ impl World {
                 seed(&rusqlite::Connection::open(replica).expect("the replica"));
             },
             discovers,
-            Arc::new(keeper_replica::SyncularOpener),
+            Arc::clone(&opener) as Arc<dyn keeper_ports::Opener>,
             Arc::new(keeper_core::hq::signin::NoAccount),
         )
         .await;
         assert!(eventually(|| hq.domain_link(DB).is_some()).await, "linked");
-        Self { dir, server, hq }
+        Self {
+            dir,
+            server,
+            hq,
+            opener,
+        }
     }
 
     fn core(&self) -> Core {
@@ -151,11 +188,18 @@ impl World {
             .expect("an answer")
     }
 
-    /// How often the server was asked for a file.
+    /// How often the server was asked for an agenda. What the search index fetches of
+    /// the drive's notes meanwhile is not counted.
     fn grants(&self) -> usize {
-        let bodies = self.server.bodies().into_iter();
-        bodies
+        let asked = self.server.bodies().into_iter();
+        asked
             .filter(|(path, _)| path.ends_with("/files/download-grant"))
+            .filter_map(|(_, body)| serde_json::from_slice::<Value>(&body).ok())
+            .filter(|body| {
+                body["entry_id"]
+                    .as_str()
+                    .is_some_and(|entry| entry.ends_with("-month"))
+            })
             .count()
     }
 }
@@ -187,12 +231,16 @@ async fn a_month_only_on_the_server_is_fetched_when_it_is_asked_for() {
     ];
     assert_eq!(titles(&answer), both, "{answer}");
     assert_eq!(answer["unread"], json!([]));
-    assert_eq!(answer["calendars"][0]["late_since"], Value::Null);
+    assert_eq!(answer["late"], json!([]));
 
     // It is here now: no body is brought again.
-    let served = w.server.store_gets();
+    let brought = || {
+        let gets = |text: &str| w.server.gets_of(&keeper_testkit::blob_id(text.as_bytes()));
+        [gets(&work), gets(&home)]
+    };
+    assert_eq!(brought(), [1, 1]);
     assert_eq!(titles(&w.days(&core).await), both);
-    assert_eq!(w.server.store_gets(), served);
+    assert_eq!(brought(), [1, 1]);
 
     let mut elsewhere = w.asking(DB);
     elsewhere["target"]["server"] = json!("https://other.example");
@@ -222,6 +270,74 @@ async fn a_month_that_cannot_be_brought_is_named() {
     // It is here now, whoever is away.
     w.server.set_reachable(false);
     assert_eq!(titles(&w.days(&core).await).len(), 1);
+}
+
+/// While the link is down nothing is asked of the server: what is here is told at once,
+/// however long the server would take not to answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn while_the_link_is_down_the_server_is_not_asked() {
+    let work = agenda("primary", &json!([event("planning", "confirmed")]));
+    let w = World::new(&[("work", &work)], |_| {}).await;
+    let core = w.core();
+    assert_eq!(titles(&w.days(&core).await).len(), 1);
+    let asked = w.grants();
+    assert!(asked > 0);
+    w.opener.last().set_link(LinkState::Offline);
+    let replica = Arc::clone(&w.hq.sources()[0].replica);
+    assert!(eventually(|| replica.state().link == LinkState::Offline).await);
+    assert_eq!(titles(&w.days(&core).await).len(), 1);
+    assert_eq!(w.grants(), asked);
+}
+
+/// A drive whose rows the server has not given yet is not one without a calendar.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drive_that_is_still_arriving_is_not_an_empty_one() {
+    let head_alone = |db: &rusqlite::Connection| pulled(db, &json!({"files_domain": DB}));
+    let work = agenda("primary", &json!([event("planning", "confirmed")]));
+    for agendas in [vec![], vec![("work", work.as_str())]] {
+        let w = World::with_rows(&agendas, &[], head_alone).await;
+        let asked = w.asking(DB);
+        let refused = w.core().local().call("calendar.days", asked).await;
+        let refused = refused.expect_err("nobody knows what it has");
+        assert_eq!(refused.reason, "not_open");
+        assert_eq!(refused.detail, "Its files are not all on this device yet.");
+    }
+}
+
+/// What is no agenda by its size is not fetched, and of too many calendars the rest is
+/// said to be left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agenda_too_large_and_calendars_too_many_are_told() {
+    let mut huge = entry("huge-month", "huge", &format!("{MONTH}.json"), Some("{}"));
+    huge["size"] = json!(keeper_calendar_api::agenda::MAX_BYTES + 1);
+    let mut more = vec![entry("huge", "agendas", "a-huge", None), huge];
+    more.extend((1..keeper_calendar_api::MAX_CALENDARS).map(|n| {
+        let name = format!("b-{n:03}");
+        entry(&name, "agendas", &name, None)
+    }));
+    let work = agenda("primary", &json!([event("planning", "confirmed")]));
+    let known = |db: &rusqlite::Connection| {
+        pulled(db, &json!({"files_domain": DB}));
+        pulled(db, &json!({"files_drive": DRIVE}));
+    };
+    // `work` is the last by name: with 64 before it, it is the one left out.
+    let w = World::with_rows(&[("work", &work)], &more, known).await;
+    let answer = w.days(&w.core()).await;
+    assert_eq!(titles(&answer), []);
+    assert_eq!(
+        answer["unread"],
+        json!([
+            {
+                "path": "calendar/agenda",
+                "sentence": "The drive has more calendars than keeper shows: the rest are left out."
+            },
+            {
+                "path": "calendar/agenda/a-huge/2026-12.json",
+                "sentence": "It is larger than an agenda may be."
+            },
+        ])
+    );
+    assert_eq!(w.grants(), 0);
 }
 
 /// Before the server is reached the drive answers from what is here. A domain the
@@ -288,7 +404,8 @@ async fn a_node_of_the_graph_keeps_a_cancelled_event_in_its_day() {
 }
 
 /// E10-REQ-06 over the rows of a connection and its runs: `every = "1h"`, whose last
-/// run ended long ago, is late since two hours after that; one that runs now is not.
+/// run ended long ago, is late since two hours after that. Nothing is said while a page
+/// of its runs has not arrived, or the server is not heard: a later run may be there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_connection_is_told_with_its_calendar() {
     let hour = 3_600_000_i64;
@@ -325,48 +442,49 @@ async fn a_late_connection_is_told_with_its_calendar() {
     };
     let work = agenda("primary", &json!([]));
     let home = agenda("home@calendar.example", &json!([]));
-    let w = World::new(&[("work", &work), ("home", &home)], |db| {
+    let now = u64::try_from(chrono::Utc::now().timestamp_millis()).expect("a time");
+    let pages = keeper_jobs::Jobs::pages(DB, now);
+    assert_eq!(pages.len(), 3);
+    let rows = |pages: &[String], db: &rusqlite::Connection| {
         let late = document("primary", "calendar/agenda");
         insert(db, "config_values", &config("google-calendar", &late));
-        // Another calendar's, which never ran as far as this device knows.
-        let other = document("home@calendar.example", "calendar");
-        insert(db, "config_values", &config("home", &other));
         insert(db, "config_values", &config("broken", "version = 9"));
-        insert(
-            db,
-            "jobs",
-            &job(
-                "01JOB00000000000000000000A",
-                "google-calendar",
-                "succeeded",
-                Some(ended),
-            ),
+        let last = job(
+            "01JOB00000000000000000000A",
+            "google-calendar",
+            "succeeded",
+            Some(ended),
         );
-    })
-    .await;
+        insert(db, "jobs", &last);
+        for page in pages {
+            pulled(db, &json!({"jobs_page": page}));
+        }
+    };
+    let agendas = [("work", work.as_str()), ("home", home.as_str())];
+    let short = World::new(&agendas, |db| rows(&pages[..2], db)).await;
+    assert_eq!(short.days(&short.core()).await["late"], json!([]));
+
+    let w = World::new(&agendas, |db| rows(&pages, db)).await;
     let core = w.core();
     let answer = w.days(&core).await;
-    let late: Vec<(&str, bool)> = answer["calendars"]
-        .as_array()
-        .expect("calendars")
-        .iter()
-        .map(|one| {
-            (
-                one["id"].as_str().expect("an id"),
-                !one["late_since"].is_null(),
-            )
-        })
-        .collect();
-    assert_eq!(late, [("home@calendar.example", false), ("primary", true)]);
+    let late = answer["late"].as_array().expect("what is late");
+    let names: Vec<&Value> = late.iter().map(|one| &one["name"]).collect();
+    // The other calendar has no connection, and says nothing.
+    assert_eq!(names, ["Work"], "{answer}");
+    assert_eq!(answer["calendars"].as_array().expect("calendars").len(), 2);
     let since = chrono::DateTime::from_timestamp_millis(ended + 2 * hour)
         .expect("a time")
         .with_timezone(&chrono::Local);
-    let said = answer["calendars"][1]["late_since"].as_str().expect("said");
+    let said = late[0]["since"].as_str().expect("said");
     assert!(
         said.starts_with(&since.format("%A %-d %B").to_string())
             && said.ends_with(&since.format("%H:%M").to_string()),
         "{said}"
     );
+    w.opener.last().set_link(LinkState::Offline);
+    let replica = Arc::clone(&w.hq.sources()[0].replica);
+    assert!(eventually(|| replica.state().link == LinkState::Offline).await);
+    assert_eq!(w.days(&core).await["late"], json!([]));
 }
 
 /// `calendar.days` of the drive and of a domain nobody holds, asked through keeperd's
@@ -374,6 +492,8 @@ async fn a_late_connection_is_told_with_its_calendar() {
 async fn over_the_socket(reach: &[(&str, &str)]) -> [Result<Value, WireError>; 2] {
     let work = agenda("primary", &json!([event("planning", "confirmed")]));
     let w = World::new(&[("work", &work)], |_| {}).await;
+    // The directory it has, as this fixture's link says it.
+    w.opener.last().set_granted(&[DB]);
     let headless = keeperd_over(w.dir.path(), Arc::clone(&w.hq), reach).await;
     let wire = Client::connect(w.dir.path(), "calendar-test")
         .await

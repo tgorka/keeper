@@ -2953,11 +2953,15 @@ calendar service. graph-modules E10 S1 fixes the file and how it is shown: [cale
   `src/lib/places/calendar.tsx`, like every feed: a feature's components may not import the map's types.
 - **A cancelled event says so in words.** It is left out unless a node of the drive's graph has its address as `$locator`;
   then its row says *Cancelled* before the time. The map's rows have no struck-through text, and a word is heard as well.
-- **How old a calendar is** comes from the rows of its connection's runs on this device, by the rule `connections ls` has.
-  Where this device knows no run of it, nothing is said.
-- **What a file says is other people's words:** a title is one line of text without letters that hide or turn others
-  around, only an `https` address is a link, and the operation tells an agent that it reads data. The addresses of the
-  people invited are not in its answer.
+- **How old a calendar is** comes from the rows of its connection's runs on this device, by the rule `connections ls` has,
+  and only while the server is heard and every page of runs that decides it has arrived. Until graph-modules 11.5 joins
+  documents and runs in one view model, `keeper-daemon` reads them for this alone.
+- **What is not known is not called nothing.** A drive whose rows have not arrived gives no answer rather than no events, and
+  a file that is not read is named. The window asks again after five minutes, or after one while a drive gave no answer or a
+  calendar is late.
+- **What a file says is other people's words:** a title is one line of text without letters that nobody sees or that turn
+  others around, only an `https` address is a link, and the operation tells an agent that it reads data. The people
+  invited are not in its answer.
 - **Not on a phone, nor in `keeper-cli serve`:** the module is composed where the drives' modules are, in the desktop app
   and `keeperd`.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.

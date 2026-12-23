@@ -20,15 +20,26 @@ pub(crate) struct OnDay {
     pub(crate) at_ms: i64,
 }
 
-/// The first moment of `day` in `zone`: midnight, or what comes first where the
-/// clocks leave midnight out.
+/// The first moment of `day` in `zone`: midnight, the first of two where the clocks go
+/// back over it, or what comes first where they leave it out.
 pub(crate) fn begins<Z: TimeZone>(day: NaiveDate, zone: &Z) -> DateTime<Utc> {
     let midnight = day.and_time(NaiveTime::MIN);
     // A gap is a few hours at the most; where a whole day was left out it is the next one's.
     (0..=96)
         .map(|quarters| midnight + TimeDelta::minutes(15 * quarters))
-        .find_map(|at| zone.from_local_datetime(&at).earliest())
-        .map_or_else(|| midnight.and_utc(), |at| at.with_timezone(&Utc))
+        .find_map(|at| {
+            let found = zone
+                .from_local_datetime(&at)
+                .map(|at| at.with_timezone(&Utc));
+            // In whichever order a zone gives the two. One of them may still be the
+            // evening before: that is no moment of the day.
+            [found.earliest(), found.latest()]
+                .into_iter()
+                .flatten()
+                .filter(|at| day_of(*at, zone) >= day)
+                .min()
+        })
+        .unwrap_or_else(|| midnight.and_utc())
 }
 
 /// The date of `at` in `zone`.

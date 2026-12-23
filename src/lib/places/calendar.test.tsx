@@ -5,6 +5,7 @@
  */
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import RiverView from "@/components/graph-journey/river-view";
@@ -21,6 +22,7 @@ import {
   type CalendarState,
   calendarVm,
   READ_AGAIN_MS,
+  SOON_MS,
 } from "./calendar";
 import type { DriveDays } from "./calendar-days";
 import { ModuleViews } from "./feeds";
@@ -58,15 +60,18 @@ afterEach(() => {
 
 // ── What it says ─────────────────────────────────────────────────────────────────────────────
 
-const answerOf = (at: typeof MINE, asked: Omit<CalendarDaysInput, "target"> = {}): DriveDays => ({
-  at,
-  days: calendarDays({ target: at, ...asked }) ?? null,
-});
+const answerOf = (at: typeof MINE, asked: Omit<CalendarDaysInput, "target"> = {}): DriveDays => {
+  const days = calendarDays({ target: at, ...asked });
+  if (days === undefined) throw new Error("no answer");
+  return { at, days, failed: null };
+};
+const NOT_YET = "Its files are not all on this device yet.";
+const none = (at: typeof MINE): DriveDays => ({ at, days: null, failed: NOT_YET });
 const week = () => [answerOf(MINE), answerOf(TEAM)];
 /** `drive` with its answer changed. */
 const but = ({ at, days }: DriveDays, change: (days: CalendarDaysVm) => object): DriveDays => {
   if (days === null) throw new Error("no answer to change");
-  return { at, days: { ...days, ...change(days) } };
+  return { at, days: { ...days, ...change(days) }, failed: null };
 };
 
 const deeds = () => ({
@@ -157,11 +162,15 @@ describe("what the calendar says", () => {
       "Sunday 27 December",
     ]);
     expect(vm.face.lead).toBe("December 2026");
+    // A month nobody has anything in says so.
+    const empty = [MINE, TEAM].map((at) => answerOf(at, { from: "2027-03-01", to: "2027-03-31" }));
+    const { face } = says({ shown: empty });
+    expect([face.rows, face.empty]).toEqual([[], "No events in these days."]);
   });
 
   it("says above the days since when a calendar is not fresh (E10-REQ-06)", () => {
-    const late = but(answerOf(TEAM), ({ calendars }) => ({
-      calendars: calendars.map((one) => ({ ...one, late_since: "Monday 21 December, 09:00" })),
+    const late = but(answerOf(TEAM), () => ({
+      late: [{ name: "Work", since: "Monday 21 December, 09:00" }],
     }));
     const { face } = says({ shown: [answerOf(MINE), late] });
     expect(face.rows[0]).toMatchObject({
@@ -195,10 +204,10 @@ describe("what the calendar says", () => {
     const damaged = but(answerOf(MINE), () => ({
       unread: [{ path: "calendar/agenda/club/2026-12.json", sentence: "It is damaged." }],
     }));
-    const vm = says({ shown: [damaged, { at: TEAM, days: null }] });
+    const vm = says({ shown: [damaged, none(TEAM)] });
     expect(lines(vm).slice(-2)).toEqual([
       `calendar/agenda/club/2026-12.json | It is damaged. | ${MINE.domain}`,
-      `The calendars of ${TEAM.domain} | They could not be read | ${TEAM.domain}`,
+      `The calendars of ${TEAM.domain} | ${NOT_YET} | ${TEAM.domain}`,
     ]);
     // Nothing else is hidden by it.
     expect(lines(vm)).toContain(`Dinner with Ada | 19:30–21:00 | ${MINE.domain}`);
@@ -207,17 +216,15 @@ describe("what the calendar says", () => {
   });
 
   it("never says that there is nothing when nothing was read", () => {
-    const vm = says({ shown: [{ at: MINE, days: null }] });
+    const vm = says({ shown: [none(MINE)] });
     expect(vm.reading).toEqual({ tone: "warn", text: "Not read", icon: "warning" });
-    expect(lines(vm)).toEqual([
-      `The calendars of ${MINE.domain} | They could not be read | ${MINE.domain}`,
-    ]);
+    expect(lines(vm)).toEqual([`The calendars of ${MINE.domain} | ${NOT_YET} | ${MINE.domain}`]);
     // Neither when the drive that was read has nothing today.
     const quiet = but(answerOf(MINE), ({ days }) => ({
       days: days.map((day) => ({ ...day, events: [] })),
     }));
     expect(says({ shown: [quiet] }).reading.text).toBe("Nothing today");
-    expect(says({ shown: [quiet, { at: TEAM, days: null }] }).reading.text).toBe("Not read");
+    expect(says({ shown: [quiet, none(TEAM)] }).reading.text).toBe("Not read");
     expect(says({ shown: [] }).face.empty).toBe("The calendars could not be read.");
   });
 
@@ -363,6 +370,46 @@ describe("the feed", () => {
     await pass(61_000);
     // Past midnight it is another week, and it was asked for by its name.
     expect(place()?.face.lead).toBe("28 December to 3 January 2027");
+  });
+
+  it("asks again sooner while something is missing or late, and as before once it is not", async () => {
+    vi.useFakeTimers({ now: NOW });
+    const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+    let state: "away" | "late" | "well" = "away";
+    const { asks } = twoDrives((input) => {
+      if (input.target.domain !== TEAM.domain) return calendarDays(input);
+      if (state === "away") throw { code: "UNAVAILABLE", message: NOT_YET };
+      const late = state === "late" ? [{ name: "Work", since: "Monday 21 December, 09:00" }] : [];
+      return { ...calendarDays(input), late };
+    });
+    render(<CalendarPlace at={AT} />);
+    act(() => showPlaces(["calendar"]));
+    await pass(0);
+    const rows = () => (place()?.face.rows ?? []).map(({ detail }) => detail);
+    expect(rows()).toContain(NOT_YET);
+    state = "late";
+    await pass(SOON_MS);
+    expect(asks()).toHaveLength(4);
+    expect(rows()[0]).toBe("Not fresh since Monday 21 December, 09:00");
+    state = "well";
+    await pass(SOON_MS);
+    expect(asks()).toHaveLength(6);
+    expect(rows()).not.toContain("Not fresh since Monday 21 December, 09:00");
+    await pass(READ_AGAIN_MS - 1);
+    expect(asks()).toHaveLength(6);
+    await pass(1);
+    expect(asks()).toHaveLength(8);
+  });
+
+  it("has its days where React mounts everything twice", async () => {
+    twoDrives();
+    act(() => showPlaces(["calendar"]));
+    render(
+      <StrictMode>
+        <CalendarPlace at={AT} />
+      </StrictMode>,
+    );
+    await waitFor(() => expect(place()?.face.lead).toBe("21 to 27 December 2026"));
   });
 
   it("shows the days asked for last, whichever answers come first", async () => {

@@ -418,6 +418,103 @@ fn a_change_of_the_clocks_moves_no_event_to_another_day() {
     );
 }
 
+/// A zone whose clocks go back an hour once, at `back`, as the ones that do it at
+/// midnight or just before: it gives the two moments of a clock that comes twice the
+/// later one first, and takes the end of the hour for one that does, as `Local` does.
+#[derive(Clone, Copy, Debug)]
+struct Back {
+    summer: i32,
+    back: &'static str,
+}
+
+impl Back {
+    fn back(self) -> DateTime<Utc> {
+        self.back.parse().expect("a time")
+    }
+
+    fn offsets(self) -> (FixedOffset, FixedOffset) {
+        let offset = |seconds| FixedOffset::east_opt(seconds).expect("an offset");
+        (offset(self.summer), offset(self.summer - 3600))
+    }
+}
+
+impl TimeZone for Back {
+    type Offset = FixedOffset;
+
+    fn from_offset(_: &FixedOffset) -> Self {
+        unreachable!("nothing asks for it")
+    }
+
+    fn offset_from_local_date(&self, local: &NaiveDate) -> MappedLocalTime<FixedOffset> {
+        self.offset_from_local_datetime(&local.and_time(chrono::NaiveTime::MIN))
+    }
+
+    fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> MappedLocalTime<FixedOffset> {
+        let (summer, winter) = self.offsets();
+        let ends = self.back().naive_utc() + summer;
+        let begins = self.back().naive_utc() + winter;
+        if *local < begins {
+            MappedLocalTime::Single(summer)
+        } else if *local <= ends {
+            MappedLocalTime::Ambiguous(winter, summer)
+        } else {
+            MappedLocalTime::Single(winter)
+        }
+    }
+
+    fn offset_from_utc_date(&self, utc: &NaiveDate) -> FixedOffset {
+        self.offset_from_utc_datetime(&utc.and_time(chrono::NaiveTime::MIN))
+    }
+
+    fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> FixedOffset {
+        let (summer, winter) = self.offsets();
+        if *utc < self.back().naive_utc() {
+            summer
+        } else {
+            winter
+        }
+    }
+}
+
+/// E10-REQ-04: where midnight itself comes twice (the Azores), the day begins with the
+/// first; where the clocks go back at midnight to eleven (Santiago), it begins once the
+/// evening before is over.
+#[test]
+fn a_day_begins_at_the_first_midnight_that_is_its_own() {
+    let azores = Back {
+        summer: 0,
+        back: "2026-10-25T01:00:00Z",
+    };
+    let santiago = Back {
+        summer: -3 * 3600,
+        back: "2026-04-05T03:00:00Z",
+    };
+    let begins = |year, month, day, zone: &Back| {
+        let day = NaiveDate::from_ymd_opt(year, month, day).expect("a date");
+        crate::moment::begins(day, zone).to_rfc3339()
+    };
+    assert_eq!(begins(2026, 10, 25, &azores), "2026-10-25T00:00:00+00:00");
+    assert_eq!(begins(2026, 10, 26, &azores), "2026-10-26T01:00:00+00:00");
+    assert_eq!(begins(2026, 4, 5, &santiago), "2026-04-05T04:00:00+00:00");
+    assert_eq!(begins(2026, 4, 4, &santiago), "2026-04-04T03:00:00+00:00");
+
+    let drive = with(&[(
+        "work",
+        "2026-10",
+        &[
+            event("whole", "2026-10-24T00:00:00Z", "2026-10-25T00:00:00Z"),
+            event("early", "2026-10-25T00:15:00Z", "2026-10-25T00:45:00Z"),
+        ],
+    )]);
+    assert_eq!(
+        told(&between(&drive, &azores, "2026-10-24", "2026-10-25")),
+        [
+            ("2026-10-24", vec!["whole All day".to_owned()]),
+            ("2026-10-25", vec!["early 00:15–00:45".to_owned()]),
+        ]
+    );
+}
+
 /// An event that takes no time is on its day, one that ends before it begins too,
 /// and one over several days fills those between.
 #[test]
@@ -613,47 +710,97 @@ fn a_file_that_does_not_read_is_named_and_hides_nothing_else() {
     );
 }
 
-/// E10-REQ-06: a calendar says since when the connection that brings it is late, in
-/// words of this device's clock; what another one brings says nothing.
-#[test]
-fn a_late_calendar_says_since_when() {
-    let mut drive = with(&[("work", "2026-12", &[])]);
-    let brings = |target: &str, calendar: &str, since: Option<&str>| Connection {
+/// What the answer says is late, each with since when.
+fn late(answer: &CalendarDaysVm) -> Vec<(&str, &str)> {
+    let late = answer.late.iter();
+    late.map(|one| (one.name.as_str(), one.since.as_str()))
+        .collect()
+}
+
+/// A connection called `account` that brings a calendar `other` and `calendar`.
+fn brings(account: &str, target: &str, calendar: &str, since: Option<&str>) -> Connection {
+    Connection {
+        account: account.to_owned(),
         target: target.to_owned(),
         calendars: vec!["other".to_owned(), calendar.to_owned()],
         late_since_ms: since.map(|since| {
             let since: DateTime<Utc> = since.parse().expect("a time");
             since.timestamp_millis()
         }),
-    };
-    let mut late = |target: &str, calendar: &str, since: &str| {
-        drive.connections = vec![brings(target, calendar, Some(since))];
-        let answer = between(&drive, &SanFrancisco, "2026-12-23", "2026-12-23");
-        answer.calendars[0].late_since.clone()
-    };
+    }
+}
+
+/// E10-REQ-06: a calendar is told late with since when, in words of this device's
+/// clock. One whose connection is not late, or that has none, is not.
+#[test]
+fn a_late_calendar_says_since_when() {
+    let mut drive = with(&[("work", "2026-12", &[])]);
     let monday = "2026-12-21T17:00:00Z";
-    let since = Some("Monday 21 December, 09:00".to_owned());
-    assert_eq!(late("calendar/agenda", "primary", monday), since);
-    // A folder above it, in another case, is where it is too.
-    assert_eq!(late("Calendar", "primary", monday), since);
-    assert_eq!(late("calendar/agenda", "someone", monday), None);
-    assert_eq!(late("calendar/agenda/wor", "primary", monday), None);
-    assert_eq!(late("files/google", "primary", monday), None);
-    assert_eq!(
-        late("calendar/agenda", "primary", "2025-12-21T17:00:00Z").as_deref(),
-        Some("Sunday 21 December 2025, 09:00")
-    );
+    let since = "Monday 21 December, 09:00";
+    for (target, calendar, at, said) in [
+        ("calendar/agenda", "primary", monday, vec![("Work", since)]),
+        // A folder above it, in another case, is where it is too.
+        ("Calendar", "primary", monday, vec![("Work", since)]),
+        (
+            "calendar/agenda",
+            "primary",
+            "2025-12-21T17:00:00Z",
+            vec![("Work", "Sunday 21 December 2025, 09:00")],
+        ),
+        // It brings another one: that one is late, and has no title here.
+        ("calendar/agenda", "someone", monday, vec![("Ada", since)]),
+        (
+            "calendar/agenda/wor",
+            "primary",
+            monday,
+            vec![("Ada", since)],
+        ),
+    ] {
+        drive.connections = vec![brings("Ada", target, calendar, Some(at))];
+        let answer = between(&drive, &SanFrancisco, "2026-12-23", "2026-12-23");
+        assert_eq!(late(&answer), said, "{target} {calendar} {at}");
+        assert_eq!(answer.calendars.len(), 1);
+    }
+    for connections in [
+        Vec::new(),
+        vec![brings("Ada", "calendar/agenda", "primary", None)],
+    ] {
+        drive.connections = connections;
+        let answer = between(&drive, &SanFrancisco, "2026-12-23", "2026-12-23");
+        assert_eq!(late(&answer), []);
+    }
     // Two accounts' own calendars have one id: the connection that writes nearest to
     // the file is the one that brings it.
     drive.connections = vec![
-        brings("calendar/agenda/work", "primary", None),
-        brings("calendar/agenda", "primary", Some(monday)),
+        brings("Grace", "calendar/agenda", "primary", Some(monday)),
+        brings("Ada", "calendar/agenda/work", "primary", None),
     ];
     let answer = between(&drive, &SanFrancisco, "2026-12-23", "2026-12-23");
-    assert_eq!(answer.calendars[0].late_since, None);
-    drive.connections.clear();
-    let answer = between(&drive, &SanFrancisco, "2026-12-23", "2026-12-23");
-    assert_eq!(answer.calendars[0].late_since, None);
+    assert_eq!(late(&answer), [("Grace", since)]);
+}
+
+/// E10-REQ-06: a connection that is late may be why these days have no document, or a
+/// damaged one: it is told all the same, by its account.
+#[test]
+fn a_late_connection_is_told_without_a_document_of_these_days() {
+    let monday = "2026-12-21T17:00:00Z";
+    let said = [("Ada", "Monday 21 December, 17:00")];
+    for files in [
+        Vec::new(),
+        vec![(
+            "calendar/agenda/work/2027-02.json".to_owned(),
+            Ok("{\"schema\": \"keeper.ag".to_owned()),
+        )],
+    ] {
+        let drive = Told {
+            connections: vec![brings("Ada", "calendar/agenda", "primary", Some(monday))],
+            files,
+            ..Told::default()
+        };
+        let answer = between(&drive, &Utc, "2027-02-08", "2027-02-14");
+        assert_eq!(late(&answer), said);
+        assert!(answer.calendars.is_empty());
+    }
 }
 
 /// Without a range the answer is the week today is in here, with today marked and
@@ -701,7 +848,8 @@ fn the_days_asked_for_are_all_there() {
 #[test]
 fn outside_words_are_one_line_and_a_link_is_the_webs() {
     let mut odd = event("odd", "2026-12-23", "2026-12-24");
-    odd["title"] = json!("Plan\n\u{202e}  of\tthe \u{7} day ");
+    odd["title"] =
+        json!("Plan\n\u{202e}  of\tthe \u{7} \u{61c}d\u{200b}ay\u{e0041}\u{feff} 👩\u{200d}🚀");
     odd["place"] = json!("  ");
     odd["url"] = json!("javascript:alert(1)");
     let mut long = event("long", "2026-12-23", "2026-12-24");
@@ -717,7 +865,8 @@ fn outside_words_are_one_line_and_a_link_is_the_webs() {
         let mut events = answer.days[0].events.iter();
         events.find(|event| event.id == id).expect("the event")
     };
-    assert_eq!(of("odd").title, "Plan of the day");
+    // What joins the parts of a picture stays.
+    assert_eq!(of("odd").title, "Plan of the day 👩\u{200d}🚀");
     assert_eq!((&of("odd").place, &of("odd").url), (&None, &None));
     assert_eq!(of("long").title.chars().count(), 301);
     assert_eq!(of("long").url, None);

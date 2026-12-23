@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "c5d950df80e59e9b24f2f8cb7ad28cfffdb6db56492c878663c18547312b07ae";
+export const CATALOGUE_DIGEST = "1aba6c0f4e20431380a46bcaa8388fa53f0464576347d306391aa14708a4481a";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -424,6 +424,11 @@ export type CalendarDaysVm = {
    * Every day of the range, in order, those without an event too.
    */
   days: Array<CalendarDayVm>;
+  /**
+   * Those whose connection is late. A calendar without a connection is never
+   * among them.
+   */
+  late: Array<CalendarLateVm>;
   range: CalendarRangeVm;
   /**
    * Which of the three spans they are; `null` for any other number of days.
@@ -480,6 +485,21 @@ export type CalendarEventVm = {
    * `From 22:00`, `Until 01:30`.
    */
   when: string;
+};
+
+/**
+ * A calendar whose days are not fresh: the connection that brings it is late.
+ */
+export type CalendarLateVm = {
+  /**
+   * The calendar's title; the connection's account when none of its calendars
+   * has a file for these days.
+   */
+  name: string;
+  /**
+   * Since when, as `Monday 21 December, 09:00`.
+   */
+  since: string;
 };
 
 /**
@@ -543,12 +563,6 @@ export type CalendarVm = {
    */
   folder: string;
   id: string;
-  /**
-   * Since when its days are not fresh, as `Monday 21 December, 09:00`: the
-   * connection that brings them is late. `null` while it is not, and for a
-   * calendar without one.
-   */
-  late_since?: string | null;
   title: string;
   /**
    * Its page on the web, `https` alone.
