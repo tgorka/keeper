@@ -55,7 +55,7 @@ const NOT_LOOKED = "keeper couldn't look at the room of this draft, so nothing w
 export const DRAFTED_NOT_TAKEN =
   "This draft is not here any more: it was sent, used or discarded meanwhile. Your message is as it was.";
 export const DRAFTED_STILL_WAITS =
-  "The draft was not put into your message. It still waits, in its chat and in Approvals.";
+  "The draft is not in your message. It still waits, in its chat and in Approvals.";
 
 export interface ProposedDraftsState {
   /** Oldest first; `null` until they were read. */
@@ -85,8 +85,8 @@ let shown = 0;
 let newest = 0;
 /** When a row last came, went or grew. */
 let movedAtMs = 0;
-/** When the press that goes on now began, of a pointer or a key; `null` between two. */
-let pressAtMs: number | null = null;
+/** When each press that goes on now began, by its key or pointer; none for a click nobody pressed. */
+const presses = new Map<string, number>();
 /** The drafts something is being done with: one thing at a time, however often it is pressed. */
 const acting = new Set<string>();
 
@@ -246,31 +246,54 @@ function follow(): () => void {
  * go, and the rows may have moved since.
  */
 function followPresses(): () => void {
-  let over: ReturnType<typeof setTimeout> | undefined;
+  const over = new Set<ReturnType<typeof setTimeout>>();
+  const nameOf = (event: Event) =>
+    event.type.startsWith("key")
+      ? `key ${(event as KeyboardEvent).code}`
+      : `pointer ${(event as PointerEvent).pointerId}`;
   const began = (event: Event) => {
-    // A key that is held says so again and again: it is the same press.
-    if ((event as KeyboardEvent).repeat) return;
-    clearTimeout(over);
-    pressAtMs = Date.now();
+    const name = nameOf(event);
+    if (!(event as KeyboardEvent).repeat) presses.set(name, Date.now());
+    // Held since before anybody looked.
+    else if (!presses.has(name)) presses.set(name, 0);
   };
-  // Its click may come a moment after, by touch above all.
-  const ended = () => {
-    clearTimeout(over);
-    over = setTimeout(() => {
-      pressAtMs = null;
-    }, RIPE_MS);
+  const ended = (event: Event) => {
+    // A Mac says nothing of the keys that were let go while ⌘ was held.
+    const all = /^Meta/.test((event as KeyboardEvent).code ?? "");
+    const names = [...presses.keys()].filter((name) =>
+      all ? name.startsWith("key") : name === nameOf(event),
+    );
+    for (const name of names) {
+      const atMs = presses.get(name);
+      // Its click may come a moment after, by touch above all.
+      const timer = setTimeout(() => {
+        over.delete(timer);
+        if (presses.get(name) === atMs) presses.delete(name);
+      }, RIPE_MS);
+      over.add(timer);
+    }
   };
-  const [begins, ends] = [
-    ["pointerdown", "keydown"],
-    ["pointerup", "pointercancel", "keyup"],
+  // What is let go while the person is elsewhere is not heard of.
+  const away = () => presses.clear();
+  const hidden = () => {
+    if (document.visibilityState === "hidden") away();
+  };
+  const heard: [EventTarget, string, (event: Event) => void][] = [
+    [document, "pointerdown", began],
+    [document, "keydown", began],
+    [document, "pointerup", ended],
+    [document, "pointercancel", ended],
+    [document, "keyup", ended],
+    // The menu of the system takes the release.
+    [document, "contextmenu", away],
+    [document, "visibilitychange", hidden],
+    [window, "blur", away],
   ];
-  for (const name of begins) document.addEventListener(name, began, true);
-  for (const name of ends) document.addEventListener(name, ended, true);
+  for (const [target, name, hear] of heard) target.addEventListener(name, hear, true);
   return () => {
-    clearTimeout(over);
-    pressAtMs = null;
-    for (const name of begins) document.removeEventListener(name, began, true);
-    for (const name of ends) document.removeEventListener(name, ended, true);
+    for (const [target, name, hear] of heard) target.removeEventListener(name, hear, true);
+    for (const timer of over) clearTimeout(timer);
+    away();
   };
 }
 
@@ -336,10 +359,11 @@ function gone(id: string, revision: number): void {
 
 /**
  * Whether a press now was meant for what stood there before rows moved at `atMs`: it comes right after,
- * or it began before and was held.
+ * or something is held since before. A click without any press, a screen reader's, counts after that
+ * moment as any other.
  */
 export const meantForAnother = (atMs: number): boolean =>
-  Date.now() - atMs < RIPE_MS || (pressAtMs !== null && pressAtMs <= atMs);
+  Date.now() - atMs < RIPE_MS || [...presses.values()].some((beganMs) => beganMs <= atMs);
 
 /** Whether a press now was meant for what stood there before the drafts last moved. */
 export const rowsJustMoved = (): boolean => meantForAnother(movedAtMs);
@@ -387,7 +411,9 @@ export async function sendDrafted(id: string, read: AddressedRoomVm): Promise<bo
   const text = textOf(draft, edits);
   if (!goesFromApprovals(text)) return false;
   acting.add(id);
+  // Its card says that it is being sent, and no longer that it may have gone.
   proposedDraftsStore.setState({ sending: [...sending, id] });
+  rowsMoved();
   try {
     try {
       await lookUp([draft.room]);
@@ -426,13 +452,14 @@ export async function sendDrafted(id: string, read: AddressedRoomVm): Promise<bo
     acting.delete(id);
     const { sending: now } = proposedDraftsStore.getState();
     proposedDraftsStore.setState({ sending: now.filter((one) => one !== id) });
+    rowsMoved();
   }
 }
 
 /**
  * What a press of *Use it* on draft `id` does. keeper holds the draft first, and refuses where it is
- * being sent or is gone; only then does `put` place it, and says whether it did. Placed, it is off the
- * list. Not placed, because the person is elsewhere by now, it waits again as before.
+ * being sent or is gone; only then does `put` type it, and says whether it is there and kept. Then it
+ * is off the list. Else, because the person wrote or went elsewhere by now, it waits again as before.
  */
 export async function takeDrafted(id: string, put: () => Promise<boolean>): Promise<void> {
   if (ripe(id) === undefined) return;

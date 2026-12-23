@@ -283,6 +283,95 @@ describe("the rows under the pointer", () => {
     stop();
   });
 
+  const key = (type: "keydown" | "keyup", code: string, repeat = false) =>
+    document.dispatchEvent(new KeyboardEvent(type, { code, repeat }));
+
+  it.each([
+    ["Space", "held since before", () => key("keydown", "Space")],
+    ["Enter", "held since before", () => key("keydown", "Enter")],
+    // It went down in another window.
+    ["Space", "never seen to go down", () => {}],
+    ["Enter", "never seen to go down", () => {}],
+  ])("take no %s that repeats, %s they moved", async (code, _, down) => {
+    const stop = await followed();
+    down();
+    await later(100);
+    keeper.leave(draft("d3"));
+    await later(BETWEEN_MS + RIPE_MS);
+    key("keydown", code, true);
+    expect(await pressed()).toBe(false);
+    await later(RIPE_MS);
+    key("keydown", code, true);
+    expect(await pressed()).toBe(false);
+    key("keyup", code);
+    await later(RIPE_MS);
+    key("keydown", code);
+    expect(await pressed()).toBe(true);
+    stop();
+  });
+
+  it("take none while anything is held since before they moved, whatever was pressed after it", async () => {
+    const stop = await followed();
+    key("keydown", "Enter");
+    await later(100);
+    keeper.leave(draft("d3"));
+    await later(BETWEEN_MS + RIPE_MS);
+    key("keydown", "ShiftLeft");
+    document.dispatchEvent(new Event("pointerdown"));
+    expect(await pressed()).toBe(false);
+    stop();
+  });
+
+  it.each([
+    ["the window lost the keyboard", () => window.dispatchEvent(new Event("blur"))],
+    [
+      "the page was hidden",
+      () => {
+        const hidden = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+        document.dispatchEvent(new Event("visibilitychange"));
+        hidden.mockRestore();
+      },
+    ],
+    ["a menu of the system opened", () => document.dispatchEvent(new Event("contextmenu"))],
+    [
+      "a Mac kept the release to itself",
+      () => {
+        key("keydown", "MetaLeft");
+        key("keyup", "MetaLeft");
+      },
+    ],
+  ])("take a click nobody pressed for, a screen reader's, though a release was missed: %s", async (_, missed) => {
+    const stop = await followed();
+    key("keydown", "KeyV");
+    if (_ !== "a Mac kept the release to itself") document.dispatchEvent(new Event("pointerdown"));
+    missed();
+    await later(RIPE_MS);
+    keeper.leave(draft("d3"));
+    await later(BETWEEN_MS);
+    expect(await pressed()).toBe(false);
+    await later(RIPE_MS);
+    expect(await pressed()).toBe(true);
+    stop();
+  });
+
+  it("rest when this window begins to send one, and when it no longer does: its card says more", async () => {
+    const stop = await followed();
+    let answer = () => {};
+    answering = (rooms) => new Promise((resolve) => (answer = () => resolve(rooms)));
+    // The room is not what was read: keeper never hears of it.
+    const sent = sendDrafted("d2", { ...team, name: "As it was" });
+    answering = async (rooms) => rooms;
+    expect(await pressed()).toBe(false);
+    await later(RIPE_MS);
+    answer();
+    expect(await sent).toBe(false);
+    expect([keeper.steps, state().sending]).toEqual([[], []]);
+    expect(await pressed()).toBe(false);
+    await later(RIPE_MS);
+    expect(await pressed()).toBe(true);
+    stop();
+  });
+
   it("do not rest again for an answer that says what is there", async () => {
     const stop = await followed();
     accountsStore.setState({ accounts: [] });

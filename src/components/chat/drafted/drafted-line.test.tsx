@@ -1,6 +1,6 @@
 /**
  * Another program's draft above the composer (Companion E05 S5), over the real composer: it goes in
- * only where nothing of the person's is lost without their yes, and nothing here sends.
+ * only where nothing of the person's stands, and nothing here sends.
  */
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -38,12 +38,13 @@ import { CHAT_STORES } from "@/lib/stores/conversation-stores";
 import {
   DRAFTED_NOT_TAKEN,
   DRAFTED_STILL_WAITS,
+  editDrafted,
   proposedDraftsStore,
   resetDraftedForTest,
   restForTest,
 } from "@/lib/stores/proposed-drafts";
 import { draftFixture, draftsFake, UNKNOWN_DRAFT } from "../../../../dev/messenger/drafts";
-import { DraftedLine, MAY_HAVE_GONE, REPLACE_TITLE } from "./drafted-line";
+import { DraftedLine, LOOK_MS, MAY_HAVE_GONE, NOT_NOW } from "./drafted-line";
 
 const TEAM = "matrix:roomid/team:h";
 const onSend = vi.fn(async () => undefined);
@@ -84,8 +85,34 @@ const line = async () => {
 };
 const field = () => screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
 const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
-/** Until the composer has read what the person left in this chat. */
-const opened = () => act(async () => {});
+/** Until the composer has read what the person left in this chat, and the line says what that means. */
+const opened = async () => {
+  await act(async () => {});
+  restForTest();
+};
+/** Why the draft cannot be used now, as a screen reader hears it at the button; `null` where it can. */
+const whyNot = () => {
+  const button = screen.getByRole("button", { name: "Use it" });
+  // It is never out of a screen reader's reach.
+  expect(button).toBeEnabled();
+  const off = button.getAttribute("aria-disabled") === "true";
+  const reason = button.getAttribute("aria-describedby");
+  expect(reason !== null).toBe(off);
+  return reason === null ? null : (document.getElementById(reason)?.textContent ?? "");
+};
+/** keeper answers `messages.settle` only once the answer is called. */
+function slowYes(fake: ReturnType<typeof start>) {
+  const settle = fake.operations["messages.settle"];
+  let yes = () => {};
+  fake.operations["messages.settle"] = (input) =>
+    new Promise((resolve, reject) => {
+      yes = () => settle(input).then(resolve, reject);
+    });
+  return async () => {
+    fake.operations["messages.settle"] = settle;
+    await act(async () => yes());
+  };
+}
 
 beforeEach(() => {
   resetDraftedForTest();
@@ -112,6 +139,7 @@ afterEach(() => {
   cleanup();
   forgetRowsForTest();
   CHAT_STORES.composer.getState().clear();
+  CHAT_STORES.attachments.getState().clear();
   resetDraftedForTest();
   resetCoreClientForTest();
 });
@@ -211,127 +239,176 @@ describe("the buttons of the line", () => {
 });
 
 describe("using it", () => {
-  it("puts it into an empty composer, where it is the person's and sends nothing", async () => {
+  it("types it into an empty message, where it is the person's and sends nothing", async () => {
     const { steps } = start([draftFixture("d1", { room: TEAM, text: "two\nlines" })]);
     render(chat());
     await line();
     await opened();
+    expect(whyNot()).toBeNull();
     press("Use it");
     await waitFor(() => expect(field()).toHaveValue("two\nlines"));
     expect(field()).toHaveFocus();
     await waitFor(() => expect(steps).toEqual(["d1 sending", "d1 taken"]));
-    await waitFor(() => expect(saveDraft).toHaveBeenCalledWith("a", "!team:h", "two\nlines"));
+    expect(vi.mocked(saveDraft).mock.calls).toEqual([["a", "!team:h", "two\nlines"]]);
     expect(onSend).not.toHaveBeenCalled();
     expect(approveDraft).not.toHaveBeenCalled();
+    expect(said).not.toHaveBeenCalled();
     // Then it is an ordinary message.
     press("Send message");
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
   });
 
   it.each([
-    ["here", () => vi.mocked(loadDraft).mockResolvedValue("mine"), "mine"],
-    // Rust could not read what the person left: it may be there.
-    ["unread", () => vi.mocked(loadDraft).mockRejectedValueOnce(new Error("locked")), ""],
-  ])("asks before it takes the place of the person's own text (%s)", async (_, given, stands) => {
+    ["their text stands there", "text", {}, () => vi.mocked(loadDraft).mockResolvedValue("mine")],
+    [
+      "their text is offered from another device",
+      "text",
+      {},
+      () => {
+        vi.mocked(loadRemoteDraft).mockResolvedValue({ body: "from the phone", updatedTs: 1 });
+        vi.mocked(loadDraft).mockResolvedValue("mine");
+      },
+      () => fireEvent.change(field(), { target: { value: "" } }),
+    ],
+    [
+      "their files are not sent yet",
+      "files",
+      { onSendAttachments: vi.fn(async () => undefined) },
+      () => {},
+      () =>
+        CHAT_STORES.attachments
+          .getState()
+          .add({ id: "f", kind: "path", path: "f.pdf", filename: "f.pdf" }),
+    ],
+    [
+      "a message is being edited",
+      "answering",
+      { pending: { mode: "edit", targetKey: "k" }, editPrefill: "old" },
+      () => {},
+    ],
+    [
+      "a message is being answered",
+      "answering",
+      { pending: { mode: "reply", targetKey: "k", sender: "Ada", bodyPreview: "Hm" } },
+      () => {},
+    ],
+    [
+      "what they left could not be read",
+      "unread",
+      {},
+      () => vi.mocked(loadDraft).mockRejectedValueOnce(new Error("locked")),
+    ],
+    ["the chat is still opening", "busy", { disabled: true }, () => {}],
+    [
+      "it was not read yet what they left",
+      "busy",
+      {},
+      () => vi.mocked(loadDraft).mockReturnValue(new Promise(() => {})),
+    ],
+  ] as [
+    string,
+    keyof typeof NOT_NOW,
+    ComposerProps,
+    () => void,
+    (() => void)?,
+  ][])("is off while %s, and says so", async (_, why, composer, given, then) => {
     given();
     const { steps } = start([draftFixture("d1", { room: TEAM, text: "theirs" })]);
-    render(chat());
+    render(chat("!team:h", composer));
     await line();
-    await waitFor(() => expect(field()).toHaveValue(stands));
     await opened();
+    act(() => then?.());
+    restForTest();
+    expect(whyNot()).toBe(NOT_NOW[why]);
+    const stood = field().value;
+    vi.mocked(saveDraft).mockClear();
     press("Use it");
-    expect(await screen.findByRole("alertdialog", { name: REPLACE_TITLE })).toBeInTheDocument();
-    press("Keep mine");
     await opened();
-    expect([field().value, steps]).toEqual([stands, []]);
-    expect(saveDraft).not.toHaveBeenCalled();
-    press("Use it");
-    fireEvent.click(await screen.findByRole("button", { name: "Replace mine" }));
-    await waitFor(() => expect(field()).toHaveValue("theirs"));
-    await waitFor(() => expect(steps).toEqual(["d1 sending", "d1 taken"]));
+    expect([steps, field().value]).toEqual([[], stood]);
+    expect(vi.mocked(saveDraft).mock.calls.flat()).not.toContain("theirs");
+    expect(said).not.toHaveBeenCalled();
   });
 
-  it("asks where their text stands in the row, written in another window since", async () => {
+  it("is off as soon as the person writes, and on again once the message is empty", async () => {
     const { steps } = start([draftFixture("d1", { room: TEAM, text: "theirs" })]);
+    let row: string | null = null;
+    vi.mocked(loadDraft).mockImplementation(async () => row);
+    vi.mocked(saveDraft).mockImplementation(async (_account, _room, body) => {
+      row = body;
+    });
     render(chat());
     await line();
     await opened();
-    vi.mocked(loadDraft).mockResolvedValue("typed in the other window");
-    press("Use it");
-    expect(await screen.findByRole("alertdialog", { name: REPLACE_TITLE })).toBeInTheDocument();
-    press("Keep mine");
+    fireEvent.change(field(), { target: { value: "mine" } });
+    expect(whyNot()).toBe(NOT_NOW.text);
+    await waitFor(() => expect(row).toBe("mine"));
+    fireEvent.change(field(), { target: { value: "" } });
     await opened();
-    expect([field().value, steps]).toEqual(["", []]);
+    // What the row still holds for a moment was written here: it is nobody else's.
+    expect([row, whyNot()]).toEqual(["mine", null]);
+    press("Use it");
+    await waitFor(() => expect(steps).toEqual(["d1 sending", "d1 taken"]));
+    expect([field().value, row]).toEqual(["theirs", "theirs"]);
   });
 
-  it("never answers for another room than the one it was asked in", async () => {
-    vi.mocked(loadDraft).mockResolvedValue("mine");
-    vi.mocked(invoke).mockImplementation(async (_command, args) =>
-      (args as { addresses: string[] }).addresses.map((address) => ({
-        address,
-        uri: address,
-        rooms: [
-          { accountId: "a", roomId: `!${address.slice(14)}`, name: "R", network: null, members: 2 },
-        ],
-      })),
-    );
-    const { steps } = start([
-      draftFixture("d1", { room: TEAM, text: "for the team" }),
-      draftFixture("d2", { room: "matrix:roomid/other:h", text: "for the others" }),
-    ]);
-    const { rerender } = render(chat());
-    await line();
-    await waitFor(() => expect(field()).toHaveValue("mine"));
-    press("Use it");
-    await screen.findByRole("alertdialog");
-    rerender(chat("!other:h"));
-    await opened();
-    expect(screen.queryByRole("alertdialog")).toBeNull();
-    expect(field()).toHaveValue("mine");
-    expect(steps).toEqual([]);
-  });
-
-  it("leaves the message as it is when Approvals began to send the draft meanwhile", async () => {
-    vi.mocked(loadDraft).mockResolvedValue("mine");
-    const { operations, steps } = start([draftFixture("d1", { room: TEAM, text: "theirs" })]);
+  it("is off while another window keeps their text for this chat, and on once that is gone", async () => {
+    const { steps } = start([draftFixture("d1", { room: TEAM, text: "theirs" })]);
+    let row: string | null = null;
+    vi.mocked(loadDraft).mockImplementation(async () => row);
     render(chat());
     await line();
-    await waitFor(() => expect(field()).toHaveValue("mine"));
-    press("Use it");
-    const replace = await screen.findByRole("button", { name: "Replace mine" });
-    // keeper knows, and this window does not yet: both happen in one breath.
-    void operations["messages.settle"]({ draft: "d1", step: "sending" });
-    expect(proposedDraftsStore.getState().drafts?.[0].state).toBe("waiting");
-    fireEvent.click(replace);
-    await waitFor(() => expect(said).toHaveBeenCalled());
-    expect(steps).toEqual(["d1 sending"]);
-    expect(await screen.findByRole("textbox", { name: "Message" })).toHaveValue("mine");
+    await opened();
+    vi.useFakeTimers();
+    try {
+      fireEvent.change(field(), { target: { value: "a" } });
+      fireEvent.change(field(), { target: { value: "" } });
+      row = "typed in the other window";
+      await act(() => vi.advanceTimersByTimeAsync(LOOK_MS));
+      restForTest();
+      expect(whyNot()).toBe(NOT_NOW.elsewhere);
+      press("Use it");
+      vi.mocked(loadDraft).mockRejectedValueOnce(new Error("locked"));
+      await act(() => vi.advanceTimersByTimeAsync(LOOK_MS));
+      expect(whyNot()).toBe(NOT_NOW.unread);
+      row = null;
+      await act(() => vi.advanceTimersByTimeAsync(LOOK_MS));
+      expect(whyNot()).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect([steps, field().value]).toEqual([[], ""]);
     expect(saveDraft).not.toHaveBeenCalled();
   });
 
-  it("writes nothing of it before keeper said yes", async () => {
+  it("takes no press while the reason has just come or gone under it", async () => {
+    const { steps } = start([draftFixture("d1", { room: TEAM })]);
+    render(chat());
+    await line();
+    await opened();
+    fireEvent.change(field(), { target: { value: "mine" } });
+    press("Discard");
+    await act(async () => {});
+    expect(steps).toEqual([]);
+    restForTest();
+    press("Discard");
+    await waitFor(() => expect(steps).toEqual(["d1 discarded"]));
+  });
+
+  it("types nothing of it before keeper said yes, and is off keeper's list only once it is kept", async () => {
     const fake = start([draftFixture("d1", { room: TEAM, text: "theirs" })]);
-    const settle = fake.operations["messages.settle"];
-    let yes = () => {};
-    fake.operations["messages.settle"] = (input) =>
-      new Promise((resolve, reject) => {
-        yes = () => settle(input).then(resolve, reject);
-      });
+    const yes = slowYes(fake);
     render(chat());
     await line();
     await opened();
     press("Use it");
     await opened();
     expect(field()).toHaveValue("");
-    fake.operations["messages.settle"] = settle;
     let kept = () => {};
     vi.mocked(saveDraft).mockImplementationOnce(() => new Promise((resolve) => (kept = resolve)));
-    await act(async () => yes());
-    // It is shown, and off keeper's list, only once it is kept as the person's own.
+    await yes();
     await waitFor(() => expect(saveDraft).toHaveBeenCalledTimes(1));
-    expect([field().value, fake.steps]).toEqual(["", ["d1 sending"]]);
+    expect([field().value, fake.steps]).toEqual(["theirs", ["d1 sending"]]);
     await act(async () => kept());
-    await waitFor(() => expect(field()).toHaveValue("theirs"));
     await waitFor(() => expect(fake.steps).toEqual(["d1 sending", "d1 taken"]));
     expect(vi.mocked(saveDraft).mock.calls).toEqual([["a", "!team:h", "theirs"]]);
   });
@@ -342,14 +419,13 @@ describe("using it", () => {
       "the person wrote something there",
       () => fireEvent.change(field(), { target: { value: "mine now" } }),
     ],
+    [
+      "the person wrote something in another window",
+      () => vi.mocked(loadDraft).mockResolvedValue("typed in the other window"),
+    ],
   ])("lets it wait again when %s before the yes", async (_, meanwhile) => {
     const fake = start([draftFixture("d1", { room: TEAM, text: "theirs" })]);
-    const settle = fake.operations["messages.settle"];
-    let yes = () => {};
-    fake.operations["messages.settle"] = (input) =>
-      new Promise((resolve, reject) => {
-        yes = () => settle(input).then(resolve, reject);
-      });
+    const yes = slowYes(fake);
     const { rerender } = render(chat());
     await line();
     await opened();
@@ -357,8 +433,7 @@ describe("using it", () => {
     await opened();
     meanwhile(() => rerender(chat("!other:h")));
     const stood = field().value;
-    fake.operations["messages.settle"] = settle;
-    await act(async () => yes());
+    await yes();
     await waitFor(() => expect(fake.steps).toEqual(["d1 sending", "d1 failed"]));
     expect(said).toHaveBeenCalledWith(DRAFTED_STILL_WAITS);
     expect(field()).toHaveValue(stood);
@@ -366,21 +441,34 @@ describe("using it", () => {
     await waitFor(() => expect(proposedDraftsStore.getState().drafts).toHaveLength(1));
   });
 
-  it("lets it wait again, and the message as it is, when it cannot be kept", async () => {
-    vi.mocked(loadDraft).mockResolvedValue("mine");
-    vi.mocked(saveDraft).mockRejectedValue({ code: "internal", message: "The disk is full." });
+  it("lets it wait again, and the message empty, when it cannot be kept; the next use is a new one", async () => {
+    let row: string | null = null;
+    vi.mocked(loadDraft).mockImplementation(async () => row);
+    vi.mocked(saveDraft)
+      .mockRejectedValueOnce({ code: "internal", message: "The disk is full." })
+      .mockImplementation(async (_account, _room, body) => {
+        row = body;
+      });
     const { steps } = start([draftFixture("d1", { room: TEAM, text: "theirs" })]);
     render(chat());
     await line();
-    await waitFor(() => expect(field()).toHaveValue("mine"));
+    await opened();
     press("Use it");
-    fireEvent.click(await screen.findByRole("button", { name: "Replace mine" }));
     await waitFor(() => expect(steps).toEqual(["d1 sending", "d1 failed"]));
     expect(said).toHaveBeenCalledWith(DRAFTED_STILL_WAITS);
-    expect(await screen.findByRole("textbox", { name: "Message" })).toHaveValue("mine");
+    await waitFor(() => expect(field()).toHaveValue(""));
+    // The save that failed is over and done with.
+    await waitFor(() => expect(whyNot()).toBeNull());
+    restForTest();
+    press("Use it");
+    await waitFor(() => expect(steps.slice(2)).toEqual(["d1 sending", "d1 taken"]));
+    expect([field().value, row]).toEqual(["theirs", "theirs"]);
   });
 
-  it("is not put over what the person writes while it is being kept", async () => {
+  it.each([
+    ["it was there, and is their own text by now", true, "taken"],
+    ["it could not be", false, "failed"],
+  ])("leaves what the person goes on writing while it is being kept: %s", async (_, works, step) => {
     let row: string | null = null;
     vi.mocked(loadDraft).mockImplementation(async () => row);
     const { steps } = start([draftFixture("d1", { room: TEAM, text: "theirs" })]);
@@ -389,113 +477,66 @@ describe("using it", () => {
     await opened();
     let kept = () => {};
     vi.mocked(saveDraft).mockImplementation(async (_account, _room, body) => {
-      if (body === "theirs") await new Promise<void>((resolve) => (kept = resolve));
+      if (body === "theirs") {
+        await new Promise<void>((resolve) => (kept = resolve));
+        if (!works) throw { code: "internal", message: "The disk is full." };
+      }
       row = body;
     });
     press("Use it");
     await waitFor(() => expect(saveDraft).toHaveBeenCalledWith("a", "!team:h", "theirs"));
-    fireEvent.change(field(), { target: { value: "mine now" } });
+    fireEvent.change(field(), { target: { value: "theirs and mine" } });
     await act(async () => kept());
-    await waitFor(() => expect(steps).toEqual(["d1 sending", "d1 failed"]));
-    expect(field()).toHaveValue("mine now");
-    await waitFor(() => expect(row).toBe("mine now"));
+    await waitFor(() => expect(steps).toEqual(["d1 sending", `d1 ${step}`]));
+    expect(field()).toHaveValue("theirs and mine");
+    await waitFor(() => expect(row).toBe("theirs and mine"));
   });
 
-  it("asks again of what was added to the text while that was being kept", async () => {
-    let row: string | null = "mine";
-    vi.mocked(loadDraft).mockImplementation(async () => row);
-    const { steps } = start([draftFixture("d1", { room: TEAM, text: "theirs" })]);
-    render(chat());
-    await line();
-    await waitFor(() => expect(field()).toHaveValue("mine"));
-    const saves: (() => void)[] = [];
-    vi.mocked(saveDraft).mockImplementation(async (_account, _room, body) => {
-      await new Promise<void>((resolve) => saves.push(resolve));
-      row = body;
-    });
-    // Typed and not saved yet when the draft is asked for: the yes was about that.
-    fireEvent.change(field(), { target: { value: "mine and more" } });
-    press("Use it");
-    fireEvent.click(await screen.findByRole("button", { name: "Replace mine" }));
-    await waitFor(() => expect(saveDraft).toHaveBeenCalledWith("a", "!team:h", "mine and more"));
-    fireEvent.change(field(), { target: { value: "mine, more and new" } });
-    // Its own save came due before the first one was done.
-    await waitFor(() => expect(saves).toHaveLength(2));
-    await act(async () => {
-      for (const done of saves) done();
-    });
-    await waitFor(() => expect(steps).toEqual(["d1 sending", "d1 failed"]));
-    expect(field()).toHaveValue("mine, more and new");
-  });
-
-  it("leaves nothing of it in a chat the person left while it was being kept", async () => {
+  it.each([
+    ["is kept", true, "theirs", "taken"],
+    ["is in no chat", false, null, "failed"],
+  ])("%s where the person left while it was being kept (%s)", async (_, works, stands, step) => {
     let row: string | null = null;
     vi.mocked(loadDraft).mockImplementation(async () => row);
     vi.mocked(clearDraft).mockImplementation(async () => {
       row = null;
     });
+    let over = () => {};
+    vi.mocked(saveDraft)
+      .mockImplementationOnce(async (_account, _room, body) => {
+        await new Promise<void>((resolve) => (over = resolve));
+        if (!works) throw { code: "internal", message: "The disk is full." };
+        row = body;
+      })
+      // Works again, and takes its time.
+      .mockImplementation(async (_account, _room, body) => {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        row = body;
+      });
     const { steps } = start([draftFixture("d1", { room: TEAM, text: "theirs" })]);
     const { rerender } = render(chat());
     await line();
     await opened();
-    let kept = () => {};
-    vi.mocked(saveDraft).mockImplementation(async (_account, _room, body) => {
-      await new Promise<void>((resolve) => (kept = resolve));
-      row = body;
-    });
     press("Use it");
     await waitFor(() => expect(saveDraft).toHaveBeenCalledTimes(1));
     rerender(chat("!other:h"));
-    await act(async () => kept());
+    await act(async () => over());
+    // Either in the chat they left or in keeper, never in both.
+    await waitFor(() => expect(steps).toEqual(["d1 sending", `d1 ${step}`]));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 700)));
+    expect(row).toBe(stands);
+    expect(field()).toHaveValue("");
+  });
+
+  it("types nothing where the person emptied the draft in Approvals", async () => {
+    const { steps } = start([draftFixture("d1", { room: TEAM, text: "theirs" })]);
+    render(chat());
+    await line();
+    await opened();
+    act(() => editDrafted("d1", " "));
+    press("Use it");
     await waitFor(() => expect(steps).toEqual(["d1 sending", "d1 failed"]));
-    // It waits in keeper, and nowhere else.
-    expect(row).toBeNull();
-  });
-
-  it("asks where the person's text stands on another of their devices", async () => {
-    vi.mocked(loadRemoteDraft).mockResolvedValue({ body: "from the phone", updatedTs: 1 });
-    vi.mocked(loadDraft).mockResolvedValue("mine");
-    start([draftFixture("d1", { room: TEAM })]);
-    render(chat());
-    await line();
-    await screen.findByText("Edited on another device");
-    fireEvent.change(field(), { target: { value: "" } });
-    press("Use it");
-    expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
-  });
-
-  it.each([
-    ["the chat is still opening", { disabled: true }],
-    [
-      "a message is being edited",
-      { pending: { mode: "edit", targetKey: "k" }, editPrefill: "old" },
-    ],
-  ] as [string, ComposerProps][])("waits while %s", async (_, composer) => {
-    const { steps } = start([draftFixture("d1", { room: TEAM })]);
-    render(chat("!team:h", composer));
-    await line();
-    await opened();
-    press("Use it");
-    await opened();
-    expect(said).toHaveBeenCalledTimes(1);
-    expect(steps).toEqual([]);
-    expect(field()).toHaveValue(composer.editPrefill ?? "");
-  });
-
-  it("waits until the composer has read what the person left there", async () => {
-    let answer: (body: string) => void = () => {};
-    vi.mocked(loadDraft).mockReturnValue(
-      new Promise((resolve) => {
-        answer = resolve;
-      }),
-    );
-    const { steps } = start([draftFixture("d1", { room: TEAM })]);
-    render(chat());
-    await line();
-    press("Use it");
-    await act(async () => answer("mine"));
-    expect(field()).toHaveValue("mine");
-    expect(steps).toEqual([]);
+    expect(field()).toHaveValue("");
   });
 
   it("never makes a command of it", async () => {
@@ -522,22 +563,24 @@ describe("using it", () => {
   });
 
   it.each([
-    "",
-    "mine",
-  ])("leaves the message %j alone when keeper no longer has it", async (mine) => {
-    vi.mocked(loadDraft).mockResolvedValue(mine === "" ? null : mine);
+    ["keeper no longer has it", null],
+    ["Approvals began to send it meanwhile", "sending"],
+  ] as const)("leaves the message empty when %s", async (_, step) => {
     const fake = start([draftFixture("d1", { room: TEAM, text: "theirs" })]);
-    fake.operations["messages.settle"] = async () => {
-      throw UNKNOWN_DRAFT;
-    };
     render(chat());
     await line();
-    await waitFor(() => expect(field()).toHaveValue(mine));
     await opened();
+    // keeper knows, and this window does not yet: both happen in one breath.
+    if (step !== null) void fake.operations["messages.settle"]({ draft: "d1", step });
+    else {
+      fake.operations["messages.settle"] = async () => {
+        throw UNKNOWN_DRAFT;
+      };
+    }
+    expect(proposedDraftsStore.getState().drafts?.[0].state).toBe("waiting");
     press("Use it");
-    if (mine !== "") fireEvent.click(await screen.findByRole("button", { name: "Replace mine" }));
     await waitFor(() => expect(said).toHaveBeenCalledWith(DRAFTED_NOT_TAKEN));
-    expect(await screen.findByRole("textbox", { name: "Message" })).toHaveValue(mine);
+    expect([field().value, fake.steps]).toEqual(["", step === null ? [] : ["d1 sending"]]);
     expect(saveDraft).not.toHaveBeenCalled();
     expect(onSend).not.toHaveBeenCalled();
   });

@@ -1,41 +1,64 @@
 /**
- * The field of an open conversation's composer, for whoever would put a text there (D-52). The composer
- * alone knows what stands in it: the marker of a kept draft says neither that an earlier draft is still
- * being read, nor that a message is being edited, nor what another window wrote. Each conversation is
+ * The field of an open conversation's composer, for whoever would type a text there for the person
+ * (D-52). The composer alone knows what stands in it, and says it as it changes. Each conversation is
  * known by its composer store, for a room may be open in two at once.
  */
-import type { StoreApi } from "zustand/vanilla";
+import { useStore } from "zustand";
+import { createStore, type StoreApi } from "zustand/vanilla";
 import type { ComposerState } from "@/lib/stores/composer";
 
 /**
  * - `free`: nothing of the person's is there.
- * - `text`: something is, or may be: here, in another window, on another of their devices, or unread.
- * - `editing`: a message of theirs is being edited, and the field is that message's.
- * - `busy`: the room, or its draft, is still being opened, or a message is being sent.
+ * - `text`: a text is, here or offered from another of their devices.
+ * - `files`: files are, not sent yet.
+ * - `answering`: a message is being edited or answered.
+ * - `elsewhere`: the field is empty, and a text is kept for this room that it does not show.
+ * - `unread`: whether one is could not be read.
+ * - `busy`: the room, or its text, is still being opened, or a message is being sent.
  */
-export type ComposerStands = "free" | "text" | "editing" | "busy";
+export type ComposerStands =
+  | "free"
+  | "text"
+  | "files"
+  | "answering"
+  | "elsewhere"
+  | "unread"
+  | "busy";
 
 export interface ComposerField {
-  /** What stands there now. */
-  stands(): Promise<ComposerStands>;
+  stands: ComposerStands;
+  /** What is kept for this room now that the field does not show: another window may have written it. */
+  kept(): Promise<"free" | "elsewhere" | "unread">;
   /**
-   * Put `text` there, in place of what stands: the person said so, or nothing did. It is kept as their
-   * unsent text first, and shown then. Whether it is there: where it could not be kept, or the person
-   * went on writing or away meanwhile, the field and the row are as if nobody had asked.
+   * Type `text` there as the person would, where it is `free` now; whether it is there and kept as
+   * their unsent text.
    */
-  put(text: string): Promise<boolean>;
+  type(text: string): Promise<boolean>;
 }
 
-const fields = new WeakMap<StoreApi<ComposerState>, ComposerField>();
+const fieldsStore = createStore<{
+  fields: ReadonlyMap<StoreApi<ComposerState>, ComposerField>;
+}>()(() => ({ fields: new Map() }));
+
+function put(composer: StoreApi<ComposerState>, field: ComposerField | null): void {
+  const fields = new Map(fieldsStore.getState().fields);
+  if (field === null) fields.delete(composer);
+  else fields.set(composer, field);
+  fieldsStore.setState({ fields });
+}
 
 /** The composer over `composer` offers its field until the answer is called. */
 export function offerField(composer: StoreApi<ComposerState>, field: ComposerField): () => void {
-  fields.set(composer, field);
+  put(composer, field);
   return () => {
-    if (fields.get(composer) === field) fields.delete(composer);
+    if (fieldOf(composer) === field) put(composer, null);
   };
 }
 
-/** The field of `composer` while a composer is there to take a text. */
+/** The field of `composer` now, while a composer is there. */
 export const fieldOf = (composer: StoreApi<ComposerState>): ComposerField | undefined =>
-  fields.get(composer);
+  fieldsStore.getState().fields.get(composer);
+
+/** What stands in the field of `composer`, as it changes. */
+export const useStands = (composer: StoreApi<ComposerState>): ComposerStands =>
+  useStore(fieldsStore, ({ fields }) => fields.get(composer)?.stands ?? "busy");

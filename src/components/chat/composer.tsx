@@ -51,7 +51,11 @@ import {
 } from "@/components/agents/mention";
 import { CameraSheet, photoFilename } from "@/components/chat/camera-sheet";
 import type { ChatCommandInvocation, ChatCommandOutcome } from "@/components/chat/chat-commands";
-import { type ComposerStands, offerField } from "@/components/chat/drafted/composer-field";
+import {
+  type ComposerField,
+  type ComposerStands,
+  offerField,
+} from "@/components/chat/drafted/composer-field";
 import { afterWriting, heldIn, isWriting, saidIn, UnsentText } from "@/components/chat/unsent-text";
 import { InlineSlashList } from "@/components/slash-menu/inline-slash-list";
 import { isCommandLine, type SlashRow } from "@/components/slash-menu/slash-menu";
@@ -506,7 +510,7 @@ export function Composer({
   const restoreConsumed = useRef(false);
   // Whether the room's kept draft was read since the mount: until it was, an empty field
   // says nothing of it, and `failed` says that there may be one.
-  const keptDraft = useRef<"reading" | "read" | "failed">("reading");
+  const [keptDraft, setKeptDraft] = useState<"reading" | "read" | "failed">("reading");
   // What was typed here and not sent, and what of the kept row is this composer's: another window
   // may show this room, and keeps its text in the same row (D-52).
   const unsent = useRef(new UnsentText(`${accountId} ${roomId}`));
@@ -813,7 +817,7 @@ export function Composer({
     let cancelled = false;
     const a = accountIdRef.current;
     const r = roomIdRef.current;
-    let read: typeof keptDraft.current = "read";
+    let read: "read" | "failed" = "read";
     void Promise.all([
       afterWriting(`${a} ${r}`, () => loadDraft(a, r)).catch((error: unknown) => {
         logFailure("composer.loadDraft")(error);
@@ -826,7 +830,7 @@ export function Composer({
         return null;
       }),
     ]).then(([local, remote]) => {
-      keptDraft.current = read;
+      if (!cancelled) setKeptDraft(read);
       // Bail if unmounted or the composer's content was already established during the
       // async load — the user typed, sent, or entered edit (`restoreConsumed`), any of
       // which local-wins must not clobber.
@@ -908,10 +912,11 @@ export function Composer({
       flushMirror();
       // A message sent from another window took the row away, and this text with it (D-52): it is
       // put back, unless another text was written there since.
-      const { text, setAside } = unsent.current;
-      if (text === null && !setAside) return;
+      if (unsent.current.text === null && !unsent.current.setAside) return;
       const back = kept
         .then(async () => {
+          // As it is by then: it may have gone from another window meanwhile.
+          const { text } = unsent.current;
           if (text === null) return await leaveRow(a, r);
           const row = await loadDraft(a, r);
           if (unsent.current.isAnothers(row) || row === text) return;
@@ -958,84 +963,6 @@ export function Composer({
     };
   }, [timeline]);
 
-  // Whether this composer is still there: what was asked of it may be answered after it went.
-  const open = useRef(true);
-  useEffect(() => {
-    open.current = true;
-    return () => {
-      open.current = false;
-    };
-  }, []);
-
-  // Another program's draft may be put here (D-52): whoever offers it asks first what stands here, so
-  // that nothing of the person's is replaced without a yes. As of the last render, which is what the
-  // person sees, and as the row reads now: another window may have written there.
-  const stands = useRef<() => ComposerStands>(() => "busy");
-  stands.current = () => {
-    if (pending?.mode === "edit") return "editing";
-    if (disabled || sending || (keptDraft.current === "reading" && !restoreConsumed.current)) {
-      return "busy";
-    }
-    const something = draft.trim() !== "" || remoteOffer !== null;
-    return something || keptDraft.current === "failed" ? "text" : "free";
-  };
-  useEffect(() => {
-    if (!matrixDrafts.current) return;
-    const place = async (text: string): Promise<boolean> => {
-      const [a, r] = [accountIdRef.current, roomIdRef.current];
-      const key = `${a}\u0000${r}`;
-      // Whether the person went on since the place was asked for, by writing or away.
-      const stood = draftRef.current;
-      const wentOn = () =>
-        !open.current || draftRef.current !== stood || pendingDraft.current !== null;
-      // What stands here is kept first, and the row is read before anything is written over it.
-      if (!(await flushDraft())) return false;
-      const before = await loadDraft(a, r);
-      if (wentOn()) return false;
-      const write = (draftWrites.current.get(key) ?? 0) + 1;
-      draftWrites.current.set(key, write);
-      unsent.current.found(before);
-      unsent.current.row(text.trim());
-      await saveDraft(a, r, text.trim());
-      const overtaken = draftWrites.current.get(key) !== write;
-      if (overtaken || wentOn()) {
-        // What they write saves itself. Else the row is as it was.
-        if (!overtaken && pendingDraft.current === null) {
-          await (before === null || before === "" ? clearDraft(a, r) : saveDraft(a, r, before));
-        }
-        return false;
-      }
-      restoreConsumed.current = true;
-      unsent.current.wrote(text);
-      setDraft(text);
-      setError(null);
-      setCommandNote(null);
-      draftsStore.getState().mark(a, r, true);
-      scheduleMirror(text);
-      composer.getState().requestFocus();
-      return true;
-    };
-    return offerField(composer, {
-      stands: async () => {
-        const another = await loadDraft(accountIdRef.current, roomIdRef.current).then(
-          (row) => unsent.current.isAnothers(row),
-          (raw: unknown) => {
-            logFailure("composer.loadDraft")(raw);
-            return true;
-          },
-        );
-        const now = stands.current();
-        return now === "free" && another ? "text" : now;
-      },
-      put: (text) => {
-        const placed = place(text);
-        // A composer that comes to this room meanwhile reads its row after it.
-        isWriting(`${accountIdRef.current} ${roomIdRef.current}`, placed);
-        return placed;
-      },
-    });
-  }, [composer, flushDraft, scheduleMirror]);
-
   const hasAttachments = attachments.length > 0;
   // Send is enabled when there is a trimmed body OR at least one pending
   // attachment (an attachment can be sent with no caption). An edit never carries
@@ -1045,6 +972,77 @@ export function Composer({
     !disabled &&
     !sending &&
     reading.length === 0;
+
+  // Another program's draft may be typed here for the person (D-52), only where nothing of theirs is:
+  // whoever offers it says beside the offer what stands here.
+  const stands: ComposerStands =
+    pending !== null
+      ? "answering"
+      : draft !== "" || remoteOffer !== null
+        ? "text"
+        : hasAttachments
+          ? "files"
+          : keptDraft === "failed"
+            ? "unread"
+            : disabled || sending || reading.length > 0 || keptDraft === "reading"
+              ? "busy"
+              : "free";
+  const typeHere = useRef<ComposerField["type"]>(() => Promise.resolve(false));
+  typeHere.current = async (text) => {
+    if (stands !== "free" || text.trim() === "") return false;
+    typed(text);
+    composer.getState().requestFocus();
+    // Its save is the one every keystroke has, only at once.
+    if (await flushDraft()) return true;
+    // It could not be kept: what was typed for the person goes again, unless they went on with it.
+    if (unsent.current.text === text.trim()) typed("");
+    return false;
+  };
+  useEffect(() => {
+    if (!matrixDrafts.current) return;
+    return offerField(composer, {
+      stands,
+      kept: () =>
+        loadDraft(accountIdRef.current, roomIdRef.current).then(
+          (row) => (unsent.current.isAnothers(row) ? "elsewhere" : "free"),
+          () => "unread",
+        ),
+      type: (text) => typeHere.current(text),
+    });
+  }, [composer, stands]);
+
+  /** What typing `next` into the field does, by the person or for them. */
+  function typed(next: string) {
+    setDraft(next);
+    // A late mount restore must not clobber it (even after they clear it back to empty). (Story 7.1)
+    restoreConsumed.current = true;
+    if (error !== null) {
+      setError(null);
+    }
+    if (commandNote !== null) {
+      setCommandNote(null);
+    }
+    // Reconcile the conflict chip against the typed text (Story 7.2): dismiss it
+    // once the local text matches the offered remote (nothing to adopt).
+    if (remoteOffer !== null && remoteOffer === next) {
+      setRemoteOffer(null);
+    }
+    // Persist the draft (Story 7.1): debounced, fire-and-forget so the keystroke
+    // path never blocks on IPC; also updates the inbox marker at once. NOT while
+    // editing an existing message — the composer text is then the edit body, not
+    // this room's persistent draft, so it must never overwrite the stored draft.
+    if (pending?.mode !== "edit") {
+      scheduleDraftSave(next);
+    }
+    // Typing-notice (Story 3.9): a non-empty edit announces typing
+    // (throttled); clearing to empty stops it. An edit-mode composer still
+    // emits typing — the peer sees the user is composing regardless.
+    if (next.trim().length > 0) {
+      startTyping();
+    } else {
+      stopTyping();
+    }
+  }
 
   /**
    * Dispatch the draft into `context`, the room and reply/edit it was submitted
@@ -1928,40 +1926,10 @@ export function Composer({
             setCaret(field.selectionStart === field.selectionEnd ? field.selectionStart : null);
           }}
           onChange={(e) => {
-            const next = e.target.value;
-            setDraft(next);
+            typed(e.target.value);
             setCaret(
               e.target.selectionStart === e.target.selectionEnd ? e.target.selectionStart : null,
             );
-            // The user has typed into this composer; a late mount restore must not
-            // clobber their input (even after they clear it back to empty). (Story 7.1)
-            restoreConsumed.current = true;
-            if (error !== null) {
-              setError(null);
-            }
-            if (commandNote !== null) {
-              setCommandNote(null);
-            }
-            // Reconcile the conflict chip against the typed text (Story 7.2): dismiss it
-            // once the local text matches the offered remote (nothing to adopt).
-            if (remoteOffer !== null && remoteOffer === next) {
-              setRemoteOffer(null);
-            }
-            // Persist the draft (Story 7.1): debounced, fire-and-forget so the keystroke
-            // path never blocks on IPC; also updates the inbox marker at once. NOT while
-            // editing an existing message — the composer text is then the edit body, not
-            // this room's persistent draft, so it must never overwrite the stored draft.
-            if (pending?.mode !== "edit") {
-              scheduleDraftSave(next);
-            }
-            // Typing-notice (Story 3.9): a non-empty edit announces typing
-            // (throttled); clearing to empty stops it. An edit-mode composer still
-            // emits typing — the peer sees the user is composing regardless.
-            if (next.trim().length > 0) {
-              startTyping();
-            } else {
-              stopTyping();
-            }
           }}
           onKeyDown={onKeyDown}
           onBlur={stopTyping}
