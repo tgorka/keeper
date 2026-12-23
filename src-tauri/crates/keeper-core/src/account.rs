@@ -88,6 +88,8 @@ pub(crate) mod lifetime;
 pub(crate) mod bridged;
 // What the server must not get to read, whatever it says of a room.
 pub(crate) mod sealed;
+// Starting an account's sync again after it failed, ever more rarely.
+mod pacing;
 // Starting and stopping an account's sync, whatever the SDK does.
 mod stopping;
 // Who is in the small rooms, read whoever is looked at.
@@ -238,7 +240,7 @@ type LoginSessions = Arc<Mutex<HashMap<u64, LoginSession>>>;
 type ActivatedAccount = (
     Client,
     std::sync::Arc<SyncService>,
-    JoinHandle<()>,
+    pacing::Supervisor,
     JoinHandle<()>,
     EventHandlerHandle,
     EventHandlerHandle,
@@ -279,13 +281,13 @@ struct AccountHandle {
     /// driver self-reaps its entry), and on account shutdown.
     login_sessions: LoginSessions,
     /// Lifetime-of-account reconnect supervisor task (not tied to any UI
-    /// subscription). Observes `sync.state()` and, on every transition into
-    /// `Running`, calls `client.send_queue().set_enabled(true)` so a room queue
-    /// that a recoverable error disabled is re-enabled and persisted unsent
-    /// requests are respawned — the load-bearing "dispatch on reconnect"
-    /// mechanism. Aborted in [`AccountManager::shutdown`] and on partial
-    /// activation teardown.
-    reconnect_supervisor: JoinHandle<()>,
+    /// subscription), `pacing`: it starts a sync that failed again, ever more
+    /// rarely while the server refuses it, and on every start enables the send
+    /// queue, so a room queue that a recoverable error disabled is re-enabled
+    /// and persisted unsent requests are respawned — the load-bearing "dispatch
+    /// on reconnect" mechanism. Ended before the sync is stopped, in
+    /// [`AccountManager::shutdown`] and on partial activation teardown.
+    reconnect_supervisor: pacing::Supervisor,
     /// Lifetime-of-account session-persister task (Story 2.2): re-persists the
     /// Keychain blob when the SDK rotates OAuth tokens. It holds its own `Client`
     /// clone, so it MUST be aborted in [`AccountManager::shutdown`] before
@@ -1154,6 +1156,17 @@ impl AccountManager {
         )
     }
 
+    /// Each live account's sync, and whether it is to run.
+    async fn syncs(&self) -> Vec<(String, std::sync::Arc<SyncService>, pacing::Wanted)> {
+        let accounts = self.accounts.lock().await;
+        let live = accounts.iter();
+        live.map(|(id, handle)| {
+            let wanted = handle.reconnect_supervisor.wanted();
+            (id.clone(), handle.sync.clone(), wanted)
+        })
+        .collect()
+    }
+
     /// Kick every live account's sync loop (Story 13.6: pull-to-refresh and the
     /// "Sync now" palette action; the Epic 14-1 foreground-resume seam).
     ///
@@ -1169,16 +1182,10 @@ impl AccountManager {
     /// Best-effort and infallible: `start()` itself cannot fail, and an empty
     /// manager is a no-op.
     pub async fn sync_now(&self) {
-        // Clone the handles' `SyncService` Arcs under the lock, then resume
-        // outside it so a slow (re)start never blocks other account operations.
-        let services: Vec<(String, std::sync::Arc<SyncService>)> = {
-            let accounts = self.accounts.lock().await;
-            accounts
-                .iter()
-                .map(|(account_id, handle)| (account_id.clone(), handle.sync.clone()))
-                .collect()
-        };
-        for (account_id, sync) in services {
+        // Resumed outside the accounts' lock, so a slow (re)start never blocks other
+        // account operations.
+        for (account_id, sync, wanted) in self.syncs().await {
+            wanted.set(true);
             stopping::start(&sync).await;
             tracing::debug!(account_id = %account_id, "sync-now: resumed sync service");
         }
@@ -1198,17 +1205,9 @@ impl AccountManager {
     /// Best-effort and infallible: `stop()` itself cannot fail, and an empty (or
     /// all-asleep) manager is a no-op.
     pub async fn pause_all(&self) {
-        // Clone the handles' `SyncService` Arcs under the lock, then pause
-        // outside it so a slow stop never blocks other account operations —
-        // mirroring `sync_now`'s structure exactly.
-        let services: Vec<(String, std::sync::Arc<SyncService>)> = {
-            let accounts = self.accounts.lock().await;
-            accounts
-                .iter()
-                .map(|(account_id, handle)| (account_id.clone(), handle.sync.clone()))
-                .collect()
-        };
-        for (account_id, sync) in services {
+        // Outside the lock, as in `sync_now`.
+        for (account_id, sync, wanted) in self.syncs().await {
+            wanted.set(false);
             stopping::stop(&sync).await;
             tracing::debug!(account_id = %account_id, "pause-all: stopped sync service");
         }
@@ -1306,7 +1305,7 @@ impl AccountManager {
                     };
                     if should_remove {
                         if let Some(dead) = accounts.remove(account_id) {
-                            dead.reconnect_supervisor.abort();
+                            dead.reconnect_supervisor.end().await;
                             dead.session_persister.abort();
                             dead.outbox_scheduler.abort();
                             stopping::end(&dead.sync, &dead.client).await;
@@ -1743,7 +1742,7 @@ impl AccountManager {
                     };
                     if should_remove {
                         if let Some(dead) = accounts.remove(account_id) {
-                            dead.reconnect_supervisor.abort();
+                            dead.reconnect_supervisor.end().await;
                             dead.session_persister.abort();
                             dead.outbox_scheduler.abort();
                             stopping::end(&dead.sync, &dead.client).await;
@@ -1877,7 +1876,7 @@ impl AccountManager {
                     };
                     if should_remove {
                         if let Some(dead) = accounts.remove(account_id) {
-                            dead.reconnect_supervisor.abort();
+                            dead.reconnect_supervisor.end().await;
                             dead.session_persister.abort();
                             dead.outbox_scheduler.abort();
                             stopping::end(&dead.sync, &dead.client).await;
@@ -6051,12 +6050,13 @@ impl AccountManager {
             // account produces no further native notifications and no handler (holding
             // a `Client` clone) leaks past teardown.
             handle.client.remove_event_handler(handle.notify_handler);
-            // Stop the SyncService first so no further diffs are produced, then
-            // abort the reconnect supervisor and any remaining producer tasks.
+            // End the reconnect supervisor, which would start the sync again, and
+            // stop the SyncService, so no further diffs are produced; then abort any
+            // remaining producer tasks.
+            handle.reconnect_supervisor.end().await;
             stopping::end(&handle.sync, &handle.client).await;
             handle.bridge_teller.stop(&handle.client).await;
             handle.member_reader.stop().await;
-            handle.reconnect_supervisor.abort();
             // Abort the Undo-Send outbox scheduler (Story 8.3) so no held send is
             // dispatched after the account goes down, and abort every live outbox
             // producer so no subscriber task leaks past teardown.
@@ -6253,13 +6253,13 @@ pub(crate) const RECOVERY_KEY_KEY_PREFIX: &str = "recovery_key/";
 /// your confidential information" dialogs, not one, and the cold-launch path ran
 /// the scan and then this function over the same secret.
 ///
-/// The `SyncService` is built with `.with_offline_mode()` so it exposes a real
-/// `Offline` state (auto-resumed via `/_matrix/client/versions`). After
-/// `sync.start()`, the send queue is enabled once so any persisted queued sends
-/// from a prior process reload and dispatch (force-quit resilience). A
-/// lifetime-of-account reconnect supervisor is spawned to re-enable the send
-/// queue on every transition back into `Running`; its `JoinHandle` is returned
-/// for the caller to store on the `AccountHandle`.
+/// The `SyncService` runs without its offline mode, which asks a server that
+/// refuses it without end (`pacing`). After `sync.start()`, the send queue is
+/// enabled once so any persisted queued sends from a prior process reload and
+/// dispatch (force-quit resilience). A lifetime-of-account reconnect supervisor
+/// is spawned to start a sync that failed again and to re-enable the send queue
+/// on every start; it is returned for the caller to store on the
+/// `AccountHandle`.
 // `skip_all`: the notification settings name the chat that is open, and this span
 // stands in every line of the account's.
 #[tracing::instrument(skip_all, fields(account_id = %account_id))]
@@ -6377,7 +6377,6 @@ async fn activate(
     let bridge_teller = bridged::mark_told(&client);
     let sync = SyncService::builder(client.clone())
         .with_room_list_conn_id(ROOM_LIST_CONNECTION.to_owned())
-        .with_offline_mode()
         .build()
         .await
         .map_err(|e| AccountError::SyncStart(e.to_string()))?;
@@ -6390,10 +6389,7 @@ async fn activate(
 
     let sync = std::sync::Arc::new(sync);
     let member_reader = members::read_small_rooms(&client, &sync);
-    let reconnect_supervisor = tokio::spawn(
-        run_reconnect_supervisor(client.clone(), sync.clone(), account_id.to_owned())
-            .instrument(tracing::info_span!("reconnect_supervisor", account_id = %account_id)),
-    );
+    let reconnect_supervisor = pacing::Supervisor::of(client.clone(), sync.clone(), account_id);
 
     // Spawn the lifetime-of-account Undo-Send outbox scheduler (Story 8.3). It ticks a
     // ~250 ms interval, dispatching held sends whose window has elapsed (oldest-first)
@@ -6435,10 +6431,10 @@ async fn activate(
         client.remove_event_handler(redaction_handler);
         client.remove_event_handler(draft_handler);
         client.remove_event_handler(notify_handler);
+        reconnect_supervisor.end().await;
         stopping::end(&sync, &client).await;
         bridge_teller.stop(&client).await;
         member_reader.stop().await;
-        reconnect_supervisor.abort();
         outbox_scheduler.abort();
         session_persister.abort();
         let _ = session_persister.await;
@@ -6822,37 +6818,6 @@ fn spawn_session_persister(
             }
         }
     })
-}
-
-/// Lifetime-of-account reconnect supervisor: observe `sync.state()` and, on every
-/// transition **into** `Running`, call `client.send_queue().set_enabled(true)`.
-///
-/// A recoverable send error disables a room's queue (it does not self-retry), so
-/// re-enabling the send queue on return to `Running` is what makes queued sends
-/// dispatch automatically on reconnect. `set_enabled(true)` is idempotent and
-/// internally respawns tasks for rooms with unsent requests. The task ends when
-/// the state subscriber closes (the `SyncService` was dropped) or it is aborted
-/// on shutdown/teardown.
-async fn run_reconnect_supervisor(
-    client: Client,
-    sync: std::sync::Arc<SyncService>,
-    account_id: String,
-) {
-    let mut states = sync.state();
-    // Seed with the current state so an initial `Running` isn't treated as a
-    // transition into `Running` (activation already enabled the send queue).
-    let mut was_running = matches!(states.get(), State::Running);
-    while let Some(state) = states.next().await {
-        let is_running = matches!(state, State::Running);
-        if is_running && !was_running {
-            client.send_queue().set_enabled(true).await;
-            tracing::info!(
-                account_id = %account_id,
-                "reconnected: send queue re-enabled and unsent requests respawned"
-            );
-        }
-        was_running = is_running;
-    }
 }
 
 /// Drive the connectivity stream: emit the current mapped [`ConnectionStatus`]
@@ -7685,6 +7650,8 @@ pub(crate) mod tests {
     mod threads;
     // Companion E05: a message into a room the person is invited to joins them.
     mod invitations;
+    // Companion E05: a server that refuses is not asked again and again.
+    mod pacing;
     // Companion E05: stopping an account's sync comes back, whatever the SDK does.
     mod stopping;
     // D-53: what a program drafted goes as it was approved, word for word.
@@ -8084,7 +8051,7 @@ pub(crate) mod tests {
             outbox_scheduler,
             _outbox_tx,
         ) = activated;
-        reconnect_supervisor.abort();
+        reconnect_supervisor.end().await;
         session_persister.abort();
         outbox_scheduler.abort();
         sync.stop().await;
@@ -8533,7 +8500,7 @@ pub(crate) mod tests {
         // (mirrors the partial-account abort set used by acquire_room_list).
         let removed = manager.accounts.lock().await.remove(account_id);
         if let Some(dead) = removed {
-            dead.reconnect_supervisor.abort();
+            dead.reconnect_supervisor.end().await;
             dead.session_persister.abort();
             dead.outbox_scheduler.abort();
             dead.sync.stop().await;

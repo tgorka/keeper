@@ -336,7 +336,8 @@ impl Homeserver {
         self.kept.1.notify_all();
     }
 
-    /// Refuse every request whose path holds `part`, until [`Self::allow`].
+    /// Refuse every request whose path holds `part`, or a sliding sync of the
+    /// connection called so, until [`Self::allow`].
     pub(crate) fn refuse(&self, part: &str, status: u16, errcode: &str, error: &str) {
         let said = json!({ "errcode": errcode, "error": error }).to_string();
         self.kept().refused.push((part.to_owned(), status, said));
@@ -456,11 +457,15 @@ pub(crate) fn decoded(segment: &str) -> String {
 /// A sliding sync: refused until [`Homeserver::slide`], so an account's own sync
 /// service rests.
 fn slid(kept: &Mutex<Kept>, seen: &Seen) -> Reply {
-    let room_list = seen.json()["conn_id"]
-        .as_str()
-        .is_some_and(|id| id.starts_with("room-list"));
+    let said = seen.json();
+    let connection = said["conn_id"].as_str().unwrap_or_default();
+    let room_list = connection.starts_with("room-list");
     let next = {
         let mut kept = kept.lock().expect("homeserver");
+        let refused = kept.refused.iter().find(|(part, ..)| part == connection);
+        if let Some((_, status, said)) = refused {
+            return Reply::json(*status, said);
+        }
         let held = kept.slides_held;
         let Some(slides) = kept.slides.as_mut() else {
             return Reply::json(404, r#"{"errcode":"M_UNRECOGNIZED","error":"no"}"#);
@@ -776,6 +781,7 @@ impl Person {
         let (client, sync) = {
             let accounts = self.manager.accounts.lock().await;
             let handle = accounts.get(account).expect("live");
+            handle.reconnect_supervisor.wanted().set(false);
             (handle.client.clone(), Arc::clone(&handle.sync))
         };
         sync.stop().await;

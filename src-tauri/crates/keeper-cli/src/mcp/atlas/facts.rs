@@ -169,6 +169,7 @@ fn facts(link: &str, node: &str, frame: GraphRiverFrameVm, alone: bool) -> Optio
         let all = stone.entries.saturating_add(stone.collections);
         more(all.saturating_sub(count(listed.len())))
     });
+    let repeated = repeated_drive(&frame.path);
     Some(Shown {
         link: link.to_owned(),
         kind: kind_of(&own.kind),
@@ -176,7 +177,7 @@ fn facts(link: &str, node: &str, frame: GraphRiverFrameVm, alone: bool) -> Optio
         path: frame
             .path
             .iter()
-            .filter(|step| held && step.id != node)
+            .filter(|step| held && step.id != node && Some(step.id.as_str()) != repeated)
             .map(|step| plain(&step.title, LABEL_CHARS))
             .collect(),
         date: own.date.as_deref().and_then(date_of),
@@ -185,6 +186,20 @@ fn facts(link: &str, node: &str, frame: GraphRiverFrameVm, alone: bool) -> Optio
         members,
         more,
     })
+}
+
+/// The second step of `path` when it has the title of the first: a drive's main
+/// collection, which only says the drive again. A title repeated further down
+/// is another collection's, and stays.
+///
+/// A collection the drive's root does not hold has a path from its topmost
+/// holder, and the frame does not say so: two such loose collections of one
+/// title are one step too. That rare case is accepted.
+fn repeated_drive(path: &[GraphRiverNodeVm]) -> Option<&str> {
+    match path {
+        [drive, main, ..] if drive.title == main.title => Some(&main.id),
+        _ => None,
+    }
 }
 
 /// A collection's row; `None`, and so one of the `more`, when its link is

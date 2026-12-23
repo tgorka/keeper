@@ -195,11 +195,19 @@ impl CompanionReason {
 pub enum HistoryState {
     /// The person has not chosen what is kept.
     NotChosen,
+    /// keeper has not opened a chosen drive yet, as for a while after it
+    /// starts: what ended meanwhile is kept once it has.
+    Starting,
     /// Conversations are kept as chosen.
     Keeping,
     /// Writing stopped; the status's reason says why.
     Stopped,
 }
+
+/// The sentence of [`HistoryState::Starting`], which no reason stands for:
+/// nothing is wrong, and nothing needs the person.
+pub const DRIVES_OPENING: &str =
+    "keeper is still opening your drives; it keeps conversations as you chose once they are open.";
 
 /// `companion.status`'s answer. It names no title, count or project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]

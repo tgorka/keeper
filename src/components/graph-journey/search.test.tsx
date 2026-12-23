@@ -30,6 +30,7 @@ import type {
   GraphSearchOutput,
   Vocabulary,
 } from "@/lib/core/gen/operations";
+import { openedLinkStore } from "@/lib/links/open-link";
 import { readVocabulary } from "../../../dev/river-cypher-fixture";
 import {
   growRiver,
@@ -38,6 +39,7 @@ import {
   RIVER_DOMAIN,
   RIVER_DRIVES,
   RIVER_IDS,
+  riverFrame,
   TEAM_DOMAIN,
 } from "../../../dev/river-fixture";
 import { growSearch, searchNodes } from "../../../dev/river-search-fixture";
@@ -49,7 +51,7 @@ import {
 import { withRangeRects } from "../../test/layout";
 import { Atlas, driveKey } from "./atlas";
 import { RECENT_KEY } from "./recent-searches";
-import RiverView from "./river-view";
+import RiverView, { resetFollowedLinksForTest } from "./river-view";
 import { NO_QUESTION, type SearchQuestion } from "./search-question";
 import type { JourneyShell } from "./shell-port";
 import { FIRST_WAIT_MS } from "./use-river";
@@ -180,6 +182,8 @@ beforeEach(() => {
 
 afterEach(() => {
   resetCoreClientForTest();
+  openedLinkStore.setState({ latest: null, count: 0, held: null });
+  resetFollowedLinksForTest();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   restore();
@@ -1043,6 +1047,36 @@ describe("acting on a row (E05-REQ-17)", () => {
     fireEvent.keyDown(row("n-search-harbor"), { key: "Enter" });
     await waitFor(() => expect(stone()).toBeNull());
     expect(stoneButton("n-search-harbor")).toHaveFocus();
+  });
+
+  it("keeps the file picked in an answer while a note's link was on its way", async () => {
+    let arrive = () => {};
+    const held = new Promise<void>((resolve) => {
+      arrive = resolve;
+    });
+    rig({
+      answer: (operation, input) => {
+        if (operation !== "graph.river") return undefined;
+        const { focus } = input as { focus?: string | null };
+        return focus === "f-2026-3" ? held.then(() => riverFrame(input as never)) : undefined;
+      },
+    });
+    const open = (node: string) =>
+      act(() =>
+        openedLinkStore
+          .getState()
+          .keep({ kind: "view", view: "journey", focus: { kind: "node", ...RIVER_DOMAIN, node } }),
+      );
+    await opened();
+    open("f-2026-5");
+    await waitFor(() => expect(row("f-2026-5")).toHaveFocus());
+    await answered();
+    open("f-2026-3");
+    fireEvent.click(row("f-harbor-review"));
+    await act(async () => arrive());
+    await act(async () => {});
+    expect(stone()).not.toBeNull();
+    expect(row("f-harbor-review")).toHaveAttribute("aria-current", "true");
   });
 
   it("selects a file on a click, opens it on a double click, on Enter and by its arrow", async () => {

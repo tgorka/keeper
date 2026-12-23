@@ -371,7 +371,8 @@ takes no argument:
 
 - `available`: whether the companion answers conversations now. `enabled` is the device switch; `found`, `version` and
   `connected` say whether keeper found the person's server, which version it is, and whether keeper holds a credential
-  it accepts. `history` is `not_chosen`, `keeping` or `stopped`.
+  it accepts. `history` is `not_chosen`, `starting` (for a while after keeper starts it has not opened the chosen drive
+  yet; `reason` is then `null`, and what ended meanwhile is kept once it has), `keeping` or `stopped`.
 - `reason` is one of a closed list, and `sentence` says it in words: `unavailable` (this build has no companion
   server to offer), `off`, `no_cli`, `not_running`, `not_yours`, `wrong_version`, `not_connected`,
   `revoked`, `no_consent`, `readers_changed`, `zone_not_kept`, `disk`; `null` when all is well. With no server

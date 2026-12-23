@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use keeper_companion_api::{CompanionReason, HistoryState, KeepInput, KeepScope, SaveInput};
+use keeper_companion_api::{
+    CompanionReason, HistoryState, KeepInput, KeepScope, SaveInput, DRIVES_OPENING,
+};
 use keeper_ports::companion::{
     CompanionError, Consent, ConsentScope, DriveFacts, FinishedRun, History as _, Message,
     ProjectRecord, Reader, Refusal, Role, Snapshot, ThreadRecord, Transcript,
@@ -960,6 +962,56 @@ async fn nothing_is_written_where_it_would_not_be_kept() {
             (HistoryState::Stopped, Some(reason))
         );
     }
+}
+
+/// Right after keeper starts its drives are not open yet: that is not a folder
+/// this device does not keep. Nothing is said to have stopped, and what ended
+/// meanwhile is written once they are open. A drive that is then not here is.
+#[tokio::test(start_paused = true)]
+async fn drives_not_open_yet_stop_nothing() {
+    let drive = Drive::new();
+    drive.choose(ConsentScope::All, SINCE);
+    let t1 = thread("t1-aaaaaaaa");
+    drive.list(drive.companion(), std::slice::from_ref(&t1));
+    drive.say(&t1.id, &turn(2));
+    drive.bench.drives.set(Vec::new());
+    drive.bench.drives.opening(true);
+    let running = drive.companion().start();
+    let mut notices = drive.companion().notices().subscribe();
+    drive.companion().notices().say(ended(&t1));
+    tokio::time::sleep(PAUSE * 3).await;
+    settle().await;
+    let read = || crate::status::status(drive.companion());
+    let status = read().await;
+    assert_eq!(
+        (status.history, status.reason, status.sentence.as_str()),
+        (HistoryState::Starting, None, DRIVES_OPENING)
+    );
+    // Asked for by the person, it says what it waits for and stops nothing either.
+    let refused = drive.save(drive.companion(), &t1.id).await;
+    assert!(
+        matches!(&refused, Err(Fault::Refused(why)) if why.contains("still opening")),
+        "{refused:?}"
+    );
+    assert_eq!(read().await.history, HistoryState::Starting);
+    assert!(drive.conversations().is_empty());
+
+    drive.bench.drives.set(vec![facts(drive.root.path())]);
+    drive.bench.drives.opening(false);
+    drive.companion().notices().say(Notice::DrivesChanged);
+    heard(&mut notices, saved(&t1.id)).await;
+    assert_eq!(drive.conversations().len(), 1);
+    assert_eq!(read().await.history, HistoryState::Keeping);
+
+    // Every drive is open, and this one is not among them.
+    drive.bench.drives.set(Vec::new());
+    tokio::time::sleep(PAUSE * 2).await;
+    assert_eq!(
+        drive.save(drive.companion(), &t1.id).await,
+        Err(Fault::Unavailable(CompanionReason::ZoneNotKept))
+    );
+    assert_eq!(read().await.reason, Some(CompanionReason::ZoneNotKept));
+    drive.companion().stop(running).await;
 }
 
 /// E01-REQ-23: who is kept is what the person chose, from when they chose it.
