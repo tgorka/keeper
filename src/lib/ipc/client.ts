@@ -2686,9 +2686,10 @@ export async function attachmentPick(
 
 /**
  * The message a file answers (D-52): by its key in the view the file is sent from, or, for a reply
- * an Undo gave back, by its event. The file goes where a reply to it would.
+ * an Undo gave back, by its event. The file goes where a reply to it would. `more` says that another
+ * file or the words of the same send answer it after this one: the last uses up what Undo gave back.
  */
-export type FileAnswers = { key: string } | { eventId: string };
+export type FileAnswers = { key: string } | { eventId: string; more: boolean };
 
 /**
  * Send a media attachment from an OS file path (FR-13, AD-4, Story 3.7). The
@@ -2716,6 +2717,7 @@ export async function sendAttachmentPath(
     caption: caption ?? null,
     replyToKey: answers !== undefined && "key" in answers ? answers.key : null,
     replyToEvent: answers !== undefined && "eventId" in answers ? answers.eventId : null,
+    replyMore: answers !== undefined && "eventId" in answers && answers.more,
   });
 }
 
@@ -2756,6 +2758,9 @@ export async function sendAttachmentBytes(
     const [name, value] =
       "key" in answers ? ["x-reply-to-key", answers.key] : ["x-reply-to-event", answers.eventId];
     headers[name] = encodeURIComponent(value);
+    if ("eventId" in answers && answers.more) {
+      headers["x-reply-more"] = "1";
+    }
   }
   try {
     // Raw-body invoke: the `ArrayBuffer` becomes the `InvokeBody::Raw` payload;

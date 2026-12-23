@@ -159,7 +159,12 @@ interface ComposerProps {
    * rejects to keep unaccepted selections and the draft available for retry.
    * Absent → the attach/paste affordances are inert.
    */
-  onSendAttachments?: (attachments: PendingAttachment[], caption?: string) => Promise<void>;
+  onSendAttachments?: (
+    attachments: PendingAttachment[],
+    caption?: string,
+    /** The typed text follows on its own, through {@link onSend}: absent when it does not. */
+    wordsFollow?: true,
+  ) => Promise<void>;
   attachmentPreview?: (attachment: PendingAttachment) => ReactNode;
   /** Session-owned controls beside Send; no protocol state lives in the composer. */
   sendAccessory?: ReactNode;
@@ -918,11 +923,14 @@ export function Composer({
           (transport === "session" || trayAttachments.length === 1) && body.length > 0
             ? body
             : undefined;
-        await onSendAttachments(trayAttachments, caption);
         // If the text did not ride as a caption (multiple attachments) but the
-        // user typed a body, dispatch it as its own message.
+        // user typed a body, dispatch it as its own message. Decided here: the field
+        // may hold the next message by the time the files are through.
         if (caption === undefined && body.length > 0) {
+          await onSendAttachments(trayAttachments, caption, true);
           await onSend(body, context);
+        } else {
+          await onSendAttachments(trayAttachments, caption);
         }
         // A selection added while IPC was pending belongs to the next send.
         for (const attachment of trayAttachments) tray.getState().remove(attachment.id);

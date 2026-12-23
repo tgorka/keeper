@@ -2714,6 +2714,23 @@ pub struct HeldSendVm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub thread: Option<String>,
+    /// Why it did not leave when its window passed; absent while nothing is wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stuck: Option<HeldStuck>,
+}
+
+/// Why a held send whose window has passed is still held (D-52): keeper cannot tell
+/// where the reply belongs, and sends nothing to the room on a guess. The person may
+/// always undo it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum HeldStuck {
+    /// The message it answers was deleted, or is not to be had: it cannot leave.
+    AnsweredGone,
+    /// The message it answers could not be read for now: keeper asks again.
+    AnsweredUnread,
 }
 
 /// What Undo hands back to the composer for a held send (Stories 8.3, 101.3,

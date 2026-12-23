@@ -75,9 +75,10 @@ use crate::verification::{self, VerificationSink};
 use crate::vm::BridgeLoginInput;
 use crate::vm::{
     ApprovalDraftVm, ChatNotifyMode, ConnectionStatus, ConnectionStatusBatch, DraftMirrorBatch,
-    EditVersionVm, EncryptionStatus, EncryptionStatusBatch, HeldSendVm, InboxBatch, IncognitoVm,
-    MuteState, OutboxVm, PaletteActionVm, PaletteMode, PaletteResultsVm, RemoteDraftVm,
-    RoomListBatch, RoomListOp, RoomVm, SpaceVm, TimelineBatch, TypingBatch, TypistVm,
+    EditVersionVm, EncryptionStatus, EncryptionStatusBatch, HeldSendVm, HeldStuck, InboxBatch,
+    IncognitoVm, MuteState, OutboxVm, PaletteActionVm, PaletteMode, PaletteResultsVm,
+    RemoteDraftVm, RoomListBatch, RoomListOp, RoomVm, SpaceVm, TimelineBatch, TypingBatch,
+    TypistVm,
 };
 
 mod inbox_owners;
@@ -372,6 +373,7 @@ fn outbox_snapshot(data_dir: &Path, account_id: &str, room_id: &str) -> OutboxVm
                 dispatch_at_ms: r.dispatch_at_ts,
                 filename: r.attachment.as_ref().map(|file| file.filename.clone()),
                 reply: r.reply_to.is_some(),
+                stuck: r.stuck,
                 thread: r
                     .thread_root
                     .map(|root| threads::name_of(account_id, room_id, &root)),
@@ -494,7 +496,22 @@ async fn run_outbox_scheduler(
             // A row of a thread, or a reply to a message of one, goes to that thread,
             // never to the room in its place (D-52). While keeper cannot tell, the row
             // stays held, to be undone.
-            let thread = match goes_to(&client, &parsed_room, &row).await {
+            let place = goes_to(&client, &parsed_room, &row).await;
+            let stuck = match &place {
+                Ok(_) => None,
+                Err(CoreError::Send(SendError::TargetNotFound)) => Some(HeldStuck::AnsweredGone),
+                Err(_) => Some(HeldStuck::AnsweredUnread),
+            };
+            if stuck != row.stuck {
+                // Said where the person sees the message waiting, not in the log alone.
+                match registry::set_outbox_stuck(&data_dir, &row.id, stuck) {
+                    Ok(()) => changed = true,
+                    Err(e) => {
+                        tracing::warn!(account_id = %account_id, error = %e, "outbox scheduler: could not keep why a message is held");
+                    }
+                }
+            }
+            let thread = match place {
                 Ok(thread) => thread,
                 Err(e) => {
                     let failures = backoff.get(&row.id).map_or(1, |(n, _)| n.saturating_add(1));
@@ -570,6 +587,19 @@ fn reply_place(
     }
 }
 
+/// Where the message `reply` answers stands now, for one keeper kept no place of.
+async fn within_now(
+    room: &Room,
+    reply: &registry::HeldReply,
+) -> Result<registry::ReplyWithin, SendError> {
+    let event = stored_event(&reply.event_id)?;
+    let root = send::reply_goes_to(room, &event).await?;
+    Ok(match root {
+        Some(root) => registry::ReplyWithin::Thread(root.to_string()),
+        None => registry::ReplyWithin::Room,
+    })
+}
+
 /// The root of the thread `row` goes to, `None` for the room ([`reply_place`]). Only
 /// for a reply held before keeper kept where its original stands is that one asked.
 async fn goes_to(
@@ -585,8 +615,14 @@ async fn goes_to(
         let room = client
             .get_room(room_id)
             .ok_or(TimelineError::RoomNotFound)?;
-        let event = stored_event(&reply.event_id)?;
-        return Ok(send::reply_goes_to(&room, &event).await?);
+        let within = within_now(&room, reply).await?;
+        return Ok(reply_place(
+            None,
+            &registry::HeldReply {
+                within,
+                ..reply.clone()
+            },
+        )?);
     }
     Ok(reply_place(thread.as_ref(), reply)?)
 }
@@ -775,11 +811,13 @@ struct BridgeHealthHandle {
 }
 
 /// The message something new answers, as the page names it (D-52): by its key in the
-/// view it is written in, or, for a reply an Undo gave back, by its event.
+/// view it is written in, or, for a reply an Undo gave back, by its event. `more` says
+/// that something else of the same send answers it after this: only the last of them
+/// uses up what Undo gave back.
 #[derive(Debug, Clone, Copy)]
 pub enum Answers<'a> {
     Key(&'a str),
-    Event(&'a str),
+    Event { event: &'a str, more: bool },
 }
 
 /// What [`Answers`] came to.
@@ -788,6 +826,16 @@ struct Answered {
     reply: Option<registry::HeldReply>,
     /// The one an Undo gave back, taken for this send.
     restored: Option<registry::HeldReply>,
+    /// Whether more of the same send answers it ([`Answers::Event`]).
+    more: bool,
+}
+
+/// A file on its way out: its bytes, and what it is sent as.
+struct Outgoing<'a> {
+    bytes: Vec<u8>,
+    filename: &'a str,
+    mime: mime::Mime,
+    caption: Option<&'a str>,
 }
 
 impl Answered {
@@ -3321,6 +3369,7 @@ impl AccountManager {
             reply_to: None,
             attachment: None,
             thread_root: None,
+            stuck: None,
         }
     }
 
@@ -3839,13 +3888,15 @@ impl AccountManager {
         if body.trim().is_empty() {
             return Ok(());
         }
-        let place = thread.as_ref().map(|root| root.as_str());
-        let answers = Some(Answers::Event(event_id));
-        let Answered { reply, restored } = self
+        let answers = Some(Answers::Event {
+            event: event_id,
+            more: false,
+        });
+        let answered = self
             .answered(account_id, &room_id, thread.as_ref(), &timeline, answers)
             .await?;
-        let reply = reply.ok_or(SendError::TargetNotFound)?;
-        let answered = self
+        let reply = answered.reply.clone().ok_or(SendError::TargetNotFound)?;
+        let sent = self
             .answer(
                 platform,
                 account_id,
@@ -3857,16 +3908,19 @@ impl AccountManager {
                 body,
             )
             .await;
-        if let (Err(_), Some(restored)) = (&answered, restored) {
-            // Nothing used it: the person may press Send again.
-            self.restored_replies
-                .keep(account_id, room_id.as_str(), place, restored);
-        }
-        answered
+        self.settle(
+            account_id,
+            &room_id,
+            thread.as_ref(),
+            answered,
+            sent.is_ok(),
+        );
+        sent
     }
 
     /// What the page answers, as `timeline` shows it or as an Undo gave it back in this
-    /// place; that one is taken, for the send that uses it. Nothing for no `answers`.
+    /// place; that one is taken, for the send that uses it ([`Self::settle`]). Nothing
+    /// for no `answers`.
     async fn answered(
         &self,
         account_id: &str,
@@ -3875,29 +3929,70 @@ impl AccountManager {
         timeline: &Timeline,
         answers: Option<Answers<'_>>,
     ) -> Result<Answered, CoreError> {
-        let (event, restored) = match answers {
-            None => return Ok(Answered::default()),
-            Some(Answers::Key(key)) => (send::reply_target(timeline, key).await?, None),
-            Some(Answers::Event(event)) => {
+        let mut answered = Answered::default();
+        let event = match answers {
+            None => return Ok(answered),
+            Some(Answers::Key(key)) => send::reply_target(timeline, key).await?,
+            Some(Answers::Event { event, more }) => {
                 let event = stored_event(event)?;
                 let place = thread.map(|root| root.as_str());
                 let restored = &self.restored_replies;
-                let restored = restored.take(account_id, room_id, place, &event);
-                (event, restored)
+                answered.restored = restored.take(account_id, room_id, place, &event);
+                answered.more = more;
+                event
             }
         };
-        let shown = shown_reply(timeline, &event).await.map(|(_, reply)| reply);
+        let restored = answered.restored.as_ref();
+        match Self::placed(thread, timeline, &event, restored).await {
+            Ok(reply) => {
+                answered.reply = Some(reply);
+                Ok(answered)
+            }
+            Err(e) => {
+                self.settle(account_id, room_id, thread, answered, false);
+                Err(e.into())
+            }
+        }
+    }
+
+    /// The reply to `event` as `timeline` quotes it, or as `restored` did, and where the
+    /// original stands. That is asked of the room only for a reply made in the room of
+    /// which nothing says it: one held by a build that did not keep it.
+    async fn placed(
+        thread: Option<&OwnedEventId>,
+        timeline: &Timeline,
+        event: &OwnedEventId,
+        restored: Option<&registry::HeldReply>,
+    ) -> Result<registry::HeldReply, SendError> {
+        let shown = shown_reply(timeline, event).await.map(|(_, reply)| reply);
         let mut reply = shown
-            .or_else(|| restored.clone())
+            .or_else(|| restored.cloned())
             .ok_or(SendError::TargetNotFound)?;
         // Deleted since it was held: where it stood is what was kept then.
-        if let (registry::ReplyWithin::Unknown, Some(kept)) = (&reply.within, &restored) {
+        if let (registry::ReplyWithin::Unknown, Some(kept)) = (&reply.within, restored) {
             reply.within = kept.within.clone();
         }
-        Ok(Answered {
-            reply: Some(reply),
-            restored,
-        })
+        if thread.is_none() && reply.within == registry::ReplyWithin::Unknown {
+            reply.within = within_now(timeline.room(), &reply).await?;
+        }
+        Ok(reply)
+    }
+
+    /// A send that answers `answered` is over, `sent` or not: what Undo gave back is
+    /// used up by it, unless it failed or more of the same send answers it too.
+    fn settle(
+        &self,
+        account_id: &str,
+        room_id: &RoomId,
+        thread: Option<&OwnedEventId>,
+        answered: Answered,
+        sent: bool,
+    ) {
+        if let (Some(restored), true) = (answered.restored, answered.more || !sent) {
+            let place = thread.map(|root| root.as_str());
+            self.restored_replies
+                .keep(account_id, room_id.as_str(), place, restored);
+        }
     }
 
     /// Hold the reply to `event`, which `reply` quotes, or send it through
@@ -4213,13 +4308,8 @@ impl AccountManager {
         answers: Option<Answers<'_>>,
     ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
-        // The view it was attached in, and what it answers there, first: nothing is
-        // read or held for a closed one.
+        // The view it was attached in, first: nothing is read or held for a closed one.
         let (timeline, thread) = self.view_to_send(account_id, &room_id, view).await?;
-        let answered = self
-            .file_answers(account_id, &room_id, thread.as_ref(), &timeline, answers)
-            .await?;
-        let place = answered.place(thread.as_ref())?;
         let bytes = tokio::fs::read(path)
             .await
             .map_err(|e| SendError::Upload(format!("could not read the attached file: {e}")))?;
@@ -4230,33 +4320,19 @@ impl AccountManager {
             .unwrap_or_else(|| "attachment".to_owned());
         let mime = mime_guess::from_path(path).first_or_octet_stream();
         let size = bytes.len();
-        if self
-            .hold_attachment(
-                platform,
-                account_id,
-                &room_id,
-                thread.as_ref(),
-                &bytes,
-                &filename,
-                &mime,
-                caption,
-                answered.reply.as_ref(),
-            )
+        let file = Outgoing {
+            bytes,
+            filename: &filename,
+            mime: mime.clone(),
+            caption,
+        };
+        let place = (timeline, thread);
+        if !self
+            .send_file(platform, account_id, &room_id, place, answers, file)
             .await?
         {
             return Ok(());
         }
-        let event = answered.event()?;
-        send::submit_attachment(
-            &timeline,
-            bytes,
-            &filename,
-            mime.clone(),
-            caption,
-            place.as_ref(),
-            event.as_ref(),
-        )
-        .await?;
         tracing::info!(
             account_id = %account_id,
             room_id = %room_id,
@@ -4298,10 +4374,6 @@ impl AccountManager {
     ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
         let (timeline, thread) = self.view_to_send(account_id, &room_id, view).await?;
-        let answered = self
-            .file_answers(account_id, &room_id, thread.as_ref(), &timeline, answers)
-            .await?;
-        let place = answered.place(thread.as_ref())?;
         let mime = mime::Mime::from_str(mime_str).unwrap_or(mime::APPLICATION_OCTET_STREAM);
         let size = bytes.len();
         // Defense-in-depth: the paste filename is frontend-supplied, so reduce it to
@@ -4312,33 +4384,19 @@ impl AccountManager {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("attachment");
-        if self
-            .hold_attachment(
-                platform,
-                account_id,
-                &room_id,
-                thread.as_ref(),
-                &bytes,
-                safe_name,
-                &mime,
-                caption,
-                answered.reply.as_ref(),
-            )
+        let file = Outgoing {
+            bytes,
+            filename: safe_name,
+            mime: mime.clone(),
+            caption,
+        };
+        let place = (timeline, thread);
+        if !self
+            .send_file(platform, account_id, &room_id, place, answers, file)
             .await?
         {
             return Ok(());
         }
-        let event = answered.event()?;
-        send::submit_attachment(
-            &timeline,
-            bytes,
-            safe_name,
-            mime.clone(),
-            caption,
-            place.as_ref(),
-            event.as_ref(),
-        )
-        .await?;
         tracing::info!(
             account_id = %account_id,
             room_id = %room_id,
@@ -4349,25 +4407,74 @@ impl AccountManager {
         Ok(())
     }
 
-    /// [`Self::answered`] for a file. More may go with it — another file, the words —
-    /// and answer the same message, so one that Undo gave back is not used up.
-    async fn file_answers(
+    /// Send `file` through the timeline of the view it was attached in, `into` with the
+    /// root of the thread that one shows, as an answer to `answers`, or hold it.
+    /// Answers whether it left.
+    async fn send_file(
         &self,
+        platform: &Arc<dyn Platform>,
         account_id: &str,
         room_id: &RoomId,
-        thread: Option<&OwnedEventId>,
-        timeline: &Timeline,
+        into: (Arc<Timeline>, Option<OwnedEventId>),
         answers: Option<Answers<'_>>,
-    ) -> Result<Answered, CoreError> {
+        file: Outgoing<'_>,
+    ) -> Result<bool, CoreError> {
+        let (timeline, thread) = into;
+        let thread = thread.as_ref();
         let answered = self
-            .answered(account_id, room_id, thread, timeline, answers)
+            .answered(account_id, room_id, thread, &timeline, answers)
             .await?;
-        if let Some(restored) = &answered.restored {
-            let place = thread.map(|root| root.as_str());
-            self.restored_replies
-                .keep(account_id, room_id.as_str(), place, restored.clone());
+        let left = self
+            .hold_or_send_file(
+                platform,
+                account_id,
+                room_id,
+                (&timeline, thread),
+                &answered,
+                file,
+            )
+            .await;
+        self.settle(account_id, room_id, thread, answered, left.is_ok());
+        left
+    }
+
+    /// [`Self::send_file`], once what the file answers is known.
+    async fn hold_or_send_file(
+        &self,
+        platform: &Arc<dyn Platform>,
+        account_id: &str,
+        room_id: &RoomId,
+        (timeline, thread): (&Timeline, Option<&OwnedEventId>),
+        answered: &Answered,
+        file: Outgoing<'_>,
+    ) -> Result<bool, CoreError> {
+        let (place, event) = (answered.place(thread)?, answered.event()?);
+        let reply = answered.reply.as_ref();
+        let Outgoing {
+            bytes,
+            filename,
+            mime,
+            caption,
+        } = file;
+        let held = self
+            .hold_attachment(
+                platform, account_id, room_id, thread, &bytes, filename, &mime, caption, reply,
+            )
+            .await?;
+        if held {
+            return Ok(false);
         }
-        Ok(answered)
+        send::submit_attachment(
+            timeline,
+            bytes,
+            filename,
+            mime,
+            caption,
+            place.as_ref(),
+            event.as_ref(),
+        )
+        .await?;
+        Ok(true)
     }
 
     /// Hold an attachment for the room kind's Undo-Send window (Story 101.3,

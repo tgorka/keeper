@@ -4820,8 +4820,10 @@ pub async fn send_retry(
 }
 
 /// What a file answers: a message by its key in the view, or by event (D-52).
-fn answers<'a>(key: Option<&'a str>, event: Option<&'a str>) -> Option<Answers<'a>> {
-    event.map(Answers::Event).or(key.map(Answers::Key))
+/// `more`: something else of the same send answers it after this file.
+fn answers<'a>(key: Option<&'a str>, event: Option<&'a str>, more: bool) -> Option<Answers<'a>> {
+    let event = event.map(|event| Answers::Event { event, more });
+    event.or(key.map(Answers::Key))
 }
 
 /// Send a media attachment from an OS file path through the single dispatch gate
@@ -4846,6 +4848,7 @@ pub async fn send_attachment_path(
     caption: Option<String>,
     reply_to_key: Option<String>,
     reply_to_event: Option<String>,
+    reply_more: Option<bool>,
 ) -> Result<(), IpcError> {
     let path = Path::new(&path);
     crate::attach_files::admit(webview.label(), path)?;
@@ -4858,7 +4861,11 @@ pub async fn send_attachment_path(
             view,
             path,
             caption.as_deref(),
-            answers(reply_to_key.as_deref(), reply_to_event.as_deref()),
+            answers(
+                reply_to_key.as_deref(),
+                reply_to_event.as_deref(),
+                reply_more.unwrap_or(false),
+            ),
         )
         .await
         .map_err(to_ipc_error)
@@ -4899,6 +4906,7 @@ pub async fn send_attachment_bytes(
     let caption = decode_header(headers, "x-caption");
     let reply_to_key = decode_header(headers, "x-reply-to-key");
     let reply_to_event = decode_header(headers, "x-reply-to-event");
+    let reply_more = decode_header(headers, "x-reply-more").is_some();
     state
         .accounts
         .send_attachment_bytes(
@@ -4910,7 +4918,11 @@ pub async fn send_attachment_bytes(
             &filename,
             &mime,
             caption.as_deref(),
-            answers(reply_to_key.as_deref(), reply_to_event.as_deref()),
+            answers(
+                reply_to_key.as_deref(),
+                reply_to_event.as_deref(),
+                reply_more,
+            ),
         )
         .await
         .map_err(to_ipc_error)

@@ -201,6 +201,8 @@ describe("Composer photos", () => {
           expect.objectContaining({ filename: "two.jpg" }),
         ],
         undefined,
+        // The words follow on their own.
+        true,
       ),
     );
   });

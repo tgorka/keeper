@@ -16,7 +16,7 @@ use rusqlite::Connection;
 use crate::capture::Placement;
 use crate::error::{CoreError, PlatformError};
 use crate::hq::live::AgentViewModeVm;
-use crate::vm::DockBadgeMode;
+use crate::vm::{DockBadgeMode, HeldStuck};
 
 /// Resolve the `keeper.db` path under a data directory.
 fn db_path(data_dir: &Path) -> PathBuf {
@@ -955,6 +955,7 @@ fn ensure_incognito_column(conn: &Connection) -> Result<(), CoreError> {
 /// Undo; `NULL` in both is a plain message, which every older row is.
 /// `thread_root` is the event at the root of the thread it was written in
 /// (Companion E05 S3); `NULL` is a message of the room, as every older row is.
+/// `stuck` says why an elapsed row has not left ([`HeldStuck`]); `NULL`, nothing.
 ///
 /// Idempotent and non-destructive, exactly like [`ensure_hue_index_column`]. A
 /// row held before the columns existed keeps `NULL` in both, which reads as
@@ -970,7 +971,14 @@ fn ensure_outbox_columns(conn: &Connection) -> Result<(), CoreError> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| CoreError::Internal(format!("could not read outbox columns: {e}")))?;
     drop(stmt);
-    for column in ["kind", "line", "reply_to", "attachment", "thread_root"] {
+    for column in [
+        "kind",
+        "line",
+        "reply_to",
+        "attachment",
+        "thread_root",
+        "stuck",
+    ] {
         if !existing.iter().any(|c| c == column) {
             conn.execute(&format!("ALTER TABLE outbox ADD COLUMN {column} TEXT"), [])
                 .map_err(|e| {
@@ -3702,6 +3710,8 @@ pub struct OutboxRow {
     /// The event at the root of the thread it was written in, which it goes to
     /// when the window elapses; `None` for a message of the room (D-52).
     pub thread_root: Option<String>,
+    /// Why it did not leave when its window passed ([`set_outbox_stuck`]).
+    pub stuck: Option<HeldStuck>,
 }
 
 /// A file held for Undo-Send (Story 101.3, R432): a copy keeper staged
@@ -3802,6 +3812,7 @@ pub fn insert_outbox(
             reply_to: None,
             attachment: None,
             thread_root: None,
+            stuck: None,
         },
     )
 }
@@ -3845,6 +3856,26 @@ pub fn insert_held(data_dir: &Path, row: &OutboxRow) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Keep why the elapsed row `id` has not left, or that nothing holds it any more, so
+/// the person is told also after a restart (D-52).
+pub fn set_outbox_stuck(
+    data_dir: &Path,
+    id: &str,
+    stuck: Option<HeldStuck>,
+) -> Result<(), CoreError> {
+    let stored = stuck.map(|stuck| match stuck {
+        HeldStuck::AnsweredGone => "gone",
+        HeldStuck::AnsweredUnread => "unread",
+    });
+    let conn = open(data_dir)?;
+    conn.execute(
+        "UPDATE outbox SET stuck = ?2 WHERE id = ?1",
+        rusqlite::params![id, stored],
+    )
+    .map_err(|e| CoreError::Internal(format!("could not mark outbox row: {e}")))?;
+    Ok(())
+}
+
 /// Remove a held-send row by its unique `id` (Story 8.3). Idempotent — deleting an
 /// already-dispatched or absent row is not an error (cancel and scheduler both rely on
 /// this).
@@ -3865,7 +3896,7 @@ pub fn list_outbox_rows_for_account(
     let mut stmt = conn
         .prepare(
             "SELECT id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, line, \
-             reply_to, attachment, thread_root FROM outbox WHERE account_id = ?1 ORDER BY held_at_ts ASC",
+             reply_to, attachment, thread_root, stuck FROM outbox WHERE account_id = ?1 ORDER BY held_at_ts ASC",
         )
         .map_err(|e| CoreError::Internal(format!("could not prepare outbox list: {e}")))?;
     let rows = stmt
@@ -3884,7 +3915,7 @@ pub fn list_outbox_rows(data_dir: &Path) -> Result<Vec<OutboxRow>, CoreError> {
     let mut stmt = conn
         .prepare(
             "SELECT id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, line, \
-             reply_to, attachment, thread_root FROM outbox ORDER BY held_at_ts ASC",
+             reply_to, attachment, thread_root, stuck FROM outbox ORDER BY held_at_ts ASC",
         )
         .map_err(|e| CoreError::Internal(format!("could not prepare outbox list: {e}")))?;
     let rows = stmt
@@ -3898,7 +3929,7 @@ pub fn list_outbox_rows(data_dir: &Path) -> Result<Vec<OutboxRow>, CoreError> {
 }
 
 /// Map a `SELECT id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, line,
-/// reply_to, attachment, thread_root` row into an [`OutboxRow`]. Shared by the two outbox list
+/// reply_to, attachment, thread_root, stuck` row into an [`OutboxRow`]. Shared by the two outbox list
 /// queries. An attachment or a reply keeper cannot read fails the read rather than
 /// letting the row leave as its bare caption or as a plain message. A `reply_to`
 /// holding a bare event id — how a build before R447 kept it — is a reply to that
@@ -3935,6 +3966,11 @@ fn map_outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRow> {
         reply_to,
         attachment,
         thread_root: r.get(10)?,
+        stuck: match r.get::<_, Option<String>>(11)?.as_deref() {
+            Some("gone") => Some(HeldStuck::AnsweredGone),
+            Some("unread") => Some(HeldStuck::AnsweredUnread),
+            _ => None,
+        },
     })
 }
 
@@ -6080,6 +6116,7 @@ mod tests {
             reply_to: None,
             attachment: None,
             thread_root: None,
+            stuck: None,
         };
         let reply = OutboxRow {
             reply_to: Some(HeldReply {

@@ -376,6 +376,62 @@ describe("a file under a reply in the room", () => {
     await waitFor(() => expect(stores.composer.getState().pending).toBeNull());
   });
 
+  it("leaves the reply behind for what is typed while only its file is on its way", async () => {
+    const stores = open();
+    await replying(stores);
+    let sent: () => void = () => {};
+    calls.sendAttachmentPath.mockImplementationOnce(
+      () => new Promise<void>((resolve) => (sent = resolve)),
+    );
+    act(() => stores.attachments.getState().addMany([file("a.png")]));
+    send();
+    await waitFor(() => expect(calls.sendAttachmentPath).toHaveBeenCalledTimes(1));
+    const field = screen.getByRole("textbox");
+    fireEvent.change(field, { target: { value: "something else" } });
+    await act(async () => sent());
+    expect(stores.composer.getState().pending).toBeNull();
+    fireEvent.change(field, { target: { value: "something else" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled());
+    send();
+    await waitFor(() => expect(calls.sendText).toHaveBeenCalledTimes(1));
+    expect(calls.sendReply).not.toHaveBeenCalled();
+  });
+
+  it("keeps the reply for words that follow its files, though the field is emptied", async () => {
+    const stores = open();
+    await replying(stores);
+    let sent: () => void = () => {};
+    calls.sendAttachmentPath.mockImplementationOnce(
+      () => new Promise<void>((resolve) => (sent = resolve)),
+    );
+    calls.sendReply.mockImplementationOnce(() => Promise.reject(new Error("no")));
+    act(() => stores.attachments.getState().addMany([file("a.png"), file("b.png")]));
+    const field = screen.getByRole("textbox");
+    fireEvent.change(field, { target: { value: "both" } });
+    send();
+    await waitFor(() => expect(calls.sendAttachmentPath).toHaveBeenCalledTimes(1));
+    fireEvent.change(field, { target: { value: "" } });
+    await act(async () => sent());
+    await waitFor(() => expect(calls.sendReply).toHaveBeenCalledTimes(1));
+    expect(stores.composer.getState().pending).toMatchObject({ targetKey: "v41-1" });
+  });
+
+  it("says of a message an Undo gave back whether more answers it", async () => {
+    const stores = open();
+    await screen.findByText("one");
+    act(() => {
+      const reply = { targetKey: "event:$gone:h", eventId: "$gone:h", sender: "Ben" };
+      stores.composer.getState().startReply({ ...reply, bodyPreview: "" });
+      stores.attachments.getState().addMany([file("a.png"), file("b.png")]);
+    });
+    send();
+    await waitFor(() => expect(calls.sendAttachmentPath).toHaveBeenCalledTimes(2));
+    expect(calls.sendAttachmentPath.mock.calls.map((call) => call[5])).toEqual([
+      { eventId: "$gone:h", more: true },
+      { eventId: "$gone:h", more: false },
+    ]);
+  });
+
   it("names by its event a message an Undo gave back", async () => {
     const stores = open();
     await screen.findByText("one");
@@ -396,7 +452,7 @@ describe("a file under a reply in the room", () => {
         ROOM_VIEW,
         "/files/a.png",
         undefined,
-        { eventId: "$gone:h" },
+        { eventId: "$gone:h", more: false },
       ),
     );
   });
@@ -448,6 +504,22 @@ describe("a room under its thread", () => {
     act(() => stores.timeline.getState().openBeside(null));
     await waitFor(() => expect(calls.markRoomRead.mock.calls.length).toBeGreaterThan(seen));
     expect(calls.markRoomRead).toHaveBeenLastCalledWith(ACCOUNT, ROOM, ROOM_VIEW);
+  });
+});
+
+describe("a narrow room", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("is covered from the thread's first frame, before any observer spoke", async () => {
+    // The test's observer never calls back: only a measure taken at once can tell.
+    const rect = { width: 500, height: 500 } as DOMRect;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(rect);
+    open();
+    const line = await screen.findByRole("button", { name: /^2 replies/ });
+    const inert = () => document.querySelectorAll("[inert]").length;
+    expect(inert()).toBe(0);
+    fireEvent.click(line);
+    expect(inert()).toBe(1);
   });
 });
 

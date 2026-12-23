@@ -71,6 +71,7 @@
 //! the caller. This module itself logs nothing secret.
 
 use matrix_sdk::attachment::AttachmentConfig;
+use matrix_sdk::config::RequestConfig;
 use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk::ruma::events::relation::Thread;
 use matrix_sdk::ruma::events::room::encrypted::Relation as SaidRelation;
@@ -302,15 +303,29 @@ fn thread_in(event: &AnySyncTimelineEvent) -> Option<OwnedEventId> {
     }
 }
 
+/// How long the server may take to give a message that is answered.
+const ASKED_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Where a reply to `event` goes, for one held before keeper kept that: `None` for the
-/// room. The server is asked for a message the room has no copy of. A message that is
-/// deleted, or cannot be had, says nothing, and then nothing is sent.
+/// room. The server is asked for a message the room has no copy of. One that is
+/// deleted, or that the server does not have or will not show, says nothing, and never
+/// will: [`SendError::TargetNotFound`]. Any other failure may pass.
 pub(crate) async fn reply_goes_to(
     room: &Room,
     event: &EventId,
 ) -> Result<Option<OwnedEventId>, SendError> {
-    let found = room.load_or_fetch_event(event, None).await;
-    let found = found.map_err(|e| SendError::Dispatch(e.to_string()))?;
+    // Asked once and not for long: whoever asks tries again itself, and the other held
+    // messages of the account wait behind this. Left to it, the SDK repeats a request
+    // the server fails for as long as it fails.
+    let once = RequestConfig::new().disable_retry().timeout(ASKED_FOR);
+    let found = room.load_or_fetch_event(event, Some(once)).await;
+    let found = found.map_err(|e| {
+        let status = e.as_client_api_error().map(|e| e.status_code.as_u16());
+        match status {
+            Some(403 | 404) => SendError::TargetNotFound,
+            _ => SendError::Dispatch(e.to_string()),
+        }
+    })?;
     let said = found.raw().deserialize();
     match said.map_err(|_| SendError::TargetNotFound)? {
         AnySyncTimelineEvent::MessageLike(message) if message.is_redacted() => {
@@ -330,13 +345,13 @@ async fn mentions(timeline: &Timeline, event: &EventId) -> Option<Mentions> {
         .map(|shown: &EventTimelineItem| shown.sender().to_owned());
     let sender = match shown {
         Some(sender) => Some(sender),
-        None => match timeline.room().event_cache().await {
-            Ok((cache, _handles)) => {
-                let copy = cache.find_event(event).await.ok().flatten();
-                copy.and_then(|copy| copy.raw().get_field("sender").ok().flatten())
-            }
-            Err(_) => None,
-        },
+        None => {
+            // One no view shows, as a reply an Undo gave back may answer.
+            let once = RequestConfig::new().disable_retry().timeout(ASKED_FOR);
+            let copy = timeline.room().load_or_fetch_event(event, Some(once)).await;
+            copy.ok()
+                .and_then(|copy| copy.raw().get_field("sender").ok().flatten())
+        }
     }?;
     (sender != timeline.room().own_user_id()).then(|| Mentions::with_user_ids([sender]))
 }
@@ -867,10 +882,10 @@ mod tests {
             // SDK-enqueue primitive's only caller is the outbox scheduler.
             ("callers of the enqueue primitive", "send::dispatch(", 1),
             // The sibling gates, each with the callers it has: a reply by key and by
-            // event, held and at once; a file by path, by bytes and held.
+            // event, held and at once; a file at once and held.
             ("replies by key", "send::submit_reply(", 1),
             ("replies by event", "send::submit_reply_to(", 2),
-            ("files", "send::submit_attachment(", 3),
+            ("files", "send::submit_attachment(", 2),
             ("edits", "send::submit_edit(", 1),
             // Any event type at all: until the agents left Matrix (108.2) their
             // events went out through one; now it would be an open door.

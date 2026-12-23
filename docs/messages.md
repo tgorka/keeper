@@ -23,7 +23,8 @@ A room can be open in several views at once. A **view** is one timeline subscrip
   message then stays held and the draft as it was, and the person is told.
 - A reply names a message by its event, `send_reply_to_event`, only for one the view shows or one an Undo gave back:
   Rust remembers each reply Undo gave back, by account and room (`account/restored_replies.rs`), and one send uses it up.
-  Any other event is refused and nothing is held.
+  A file says whether more of the same send answers that
+  message after it (`replyMore`): only the last uses it up. Any other event is refused and nothing is held.
 - In the page the view is `view` of the conversation's timeline store (`src/lib/stores/timeline.ts`), `null`
   until it is open. A component in a conversation reads it with `useConversationTimeline((s) => s.view)`, so
   what is drawn in a thread's conversation acts in the thread's view without being told.
@@ -95,7 +96,7 @@ on a message nobody answered begins one. A bridged Slack channel's threads are M
 - **In the room, Reply on a marked message goes to that message's thread**, and keeper says so before it is sent. Files sent
   under a reply answer the same message, each of them (`replyToKey`, `replyToEvent` of the two attachment commands). A held
   reply keeps where its original stood (`ReplyWithin`): deleted meanwhile, the reply still goes to the thread, and one whose
-  place nobody can tell stays held rather than go to the room. On a message that is in no thread, Reply is a plain reply; the
+  place nobody can tell stays held rather than go to the room, and says why (`HeldSendVm.stuck`), with Undo as the way out. On a message that is in no thread, Reply is a plain reply; the
   Slack bridge makes a thread of that too, so no word in keeper promises otherwise.
 - **An undone answer goes back to its thread's composer.** While the thread is closed its held answer shows in the room, and
   Undo there opens the thread.

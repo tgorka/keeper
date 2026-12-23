@@ -1075,19 +1075,23 @@ export function ConversationBody({
   // a reply is pending answer that message, each of them, and so go where the banner
   // over the composer says.
   const sendAttachments = useCallback(
-    async (toSend: PendingAttachment[], caption?: string) => {
+    async (toSend: PendingAttachment[], caption?: string, wordsFollow = false) => {
       if (accountId === null || roomId === null || view === null) {
         return;
       }
       const { thread: name } = timeline.getState();
       const { pending: target } = composer.getState();
-      const answers: FileAnswers | undefined =
-        target?.mode !== "reply"
-          ? undefined
-          : target.eventId !== undefined
-            ? { eventId: target.eventId }
-            : { key: target.targetKey };
+      const answersAt = (at: number): FileAnswers | undefined => {
+        if (target?.mode !== "reply") {
+          return undefined;
+        }
+        const { eventId, targetKey } = target;
+        return eventId === undefined
+          ? { key: targetKey }
+          : { eventId, more: wordsFollow || at < toSend.length - 1 };
+      };
       for (const [at, attachment] of toSend.entries()) {
+        const answers = answersAt(at);
         try {
           if (attachment.kind === "path") {
             await sendAttachmentPath(accountId, roomId, view, attachment.path, caption, answers);
@@ -1119,8 +1123,7 @@ export function ConversationBody({
       }
       // The reply is made, unless the words go after the files on their own: they
       // answer the same message, and `onSend` clears it then.
-      const wordsFollow = caption === undefined && unsent.current.trim() !== "";
-      if (answers !== undefined && !wordsFollow && composer.getState().pending === target) {
+      if (target?.mode === "reply" && !wordsFollow && composer.getState().pending === target) {
         composer.getState().clear();
       }
     },
@@ -1128,8 +1131,8 @@ export function ConversationBody({
   );
 
   const onSendAttachments = useCallback(
-    (toSend: PendingAttachment[], caption?: string) =>
-      keepingUnsent(() => sendAttachments(toSend, caption)),
+    (toSend: PendingAttachment[], caption?: string, wordsFollow?: true) =>
+      keepingUnsent(() => sendAttachments(toSend, caption, wordsFollow)),
     [keepingUnsent, sendAttachments],
   );
 
@@ -1730,7 +1733,7 @@ export function ConversationBody({
                         {row.body}
                       </span>
                       <span className="mt-0.5 block text-held text-xs">
-                        {row.reply ? "Held reply" : "Held"}
+                        {row.stuck !== undefined ? "Not sent" : row.reply ? "Held reply" : "Held"}
                         {!inThread && row.thread !== undefined && ", for a thread"}
                       </span>
                     </button>
