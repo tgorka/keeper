@@ -2257,7 +2257,7 @@ impl AccountManager {
 
     /// Restore from server-side key backup with a recovery key (Story 3.3,
     /// FR-14). Resolves the live `Client` and delegates to [`backup::restore`];
-    /// the SDK downloads room keys automatically afterward, so 3.1's streams
+    /// the SDK downloads room keys afterward as they are needed, so 3.1's streams
     /// re-render UTD rows for free. Invalid keys surface as named errors
     /// (malformed vs incorrect). The recovery key is never logged.
     pub async fn backup_restore(
@@ -5961,6 +5961,10 @@ impl AccountManager {
     /// a pusher, like everything the homeserver stores, are the homeserver's
     /// to keep.
     ///
+    /// With a key backup on, the keys it lacks go to it first
+    /// ([`backup::last_keys`]): they are deleted here, and what the person said last
+    /// could be read nowhere again.
+    ///
     /// `shutdown` runs *first* among the teardown so the SDK's SQLite handles
     /// are released before the store dir is removed, and it is a no-op when
     /// the account was never activated (restored-but-never-subscribed).
@@ -5987,6 +5991,13 @@ impl AccountManager {
                     "push: this phone's pusher could not be removed before signing out"
                 );
             }
+        }
+        let live = {
+            let accounts = self.accounts.lock().await;
+            accounts.get(account_id).map(|held| held.client.clone())
+        };
+        if let Some(client) = live {
+            backup::last_keys(&client, account_id).await;
         }
         // The sign-out's teardown begins (R516, review R102L6-01): every
         // lifetime of the account ends now, and none opens until it is over —
@@ -6096,7 +6107,9 @@ pub(crate) const RECOVERY_KEY_KEY_PREFIX: &str = "recovery_key/";
 /// lifetime-of-account reconnect supervisor is spawned to re-enable the send
 /// queue on every transition back into `Running`; its `JoinHandle` is returned
 /// for the caller to store on the `AccountHandle`.
-#[tracing::instrument(skip(platform, session, archive, life), fields(account_id = %account_id))]
+// `skip_all`: the notification settings name the chat that is open, and this span
+// stands in every line of the account's.
+#[tracing::instrument(skip_all, fields(account_id = %account_id))]
 async fn activate(
     platform: &Arc<dyn Platform>,
     account_id: &str,
@@ -6140,6 +6153,7 @@ async fn activate(
         .homeserver_url(&row.homeserver_url)
         .sqlite_store(&sdk_dir, passphrase.as_deref())
         .handle_refresh_tokens()
+        .with_encryption_settings(backup::settings())
         .build()
         .await
         .map_err(|e| AccountError::RestoreFailed(e.to_string()))?;

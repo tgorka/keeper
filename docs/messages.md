@@ -238,6 +238,19 @@ operation for any of it.
 - An address is copied as a note's `handles` writes it (`matrix:u/ana:example.org`), and `room_create` reads that form
   as well as the bare id.
 
+## The key backup
+
+*Set up backup* in Settings (`keeper-core/src/backup.rs`) keeps an account's keys on its homeserver, sealed with a recovery
+key it shows once. An account nobody used in another client has no signing identity yet, and without one the backup stays
+incomplete and asks for the very key it gave. So that identity is made here, with the backup and not at sign-in; an account
+that has one keeps it. A server that wants the password again for it says so in the log, and the backup is made without.
+
+Signing out gives the backup the keys it lacks before they are deleted here (`last_keys`, at most five seconds, and none of
+it without a server): the key of what the person said last may be on that device alone.
+
+*Restore* takes that key on another device. A message the device cannot read then has its key fetched from the backup when
+it is met (`settings` in `backup.rs`), one after another; the SDK by itself fetches none.
+
 ## Drafts from other programs
 
 A program on this computer may leave the text of a message; only the person sends it. How a program calls it, and
@@ -369,6 +382,31 @@ one:
 A conversation of the companion is one of a session's when the conversation's `project.key` is among the session's
 `t3_projects`: both are `<environment>/<project>`. `companion.threads`, `companion.next` and `companion.settings` answer
 the key, to the person's windows alone. The project's `id` is not enough: another environment may have the same one.
+
+## Proved on a real homeserver
+
+`scripts/messages-e2e.sh --synapse <folder>` runs the real `keeper-core`, with three people signed in, against a real
+Synapse in keeper-t3's sandbox (bubblewrap): its own loopback and process tree, no real home, an account, a secret and a
+database made for the run and gone with it. It refuses a server under `/home` and any place but that sandbox. The folder is
+the package's: `nix build --no-link --print-out-paths nixpkgs#matrix-synapse`. What the server holds is read as its
+administrator reads it, and who asked it what from its own log. The driver is `keeperd/examples/messages_e2e/`; the log and
+the timings (`report.json`) stay in `src-tauri/target/messages-e2e/`. It is no part of CI.
+
+| Step | What it holds to |
+| --- | --- |
+| 1 | Sign-in by password, a wrong one leaving nothing; the first sync; the backup set up on a new account, whose own key then signs for its device |
+| 2 | A private group, encrypted from its first event; one invitation Synapse itself refuses, said in its words, tried again, and no second room; messages each way, a cipher on the server and in none of its files as text |
+| 3 | A thread by the events the server holds: an answer, a reply to one from the room, a file under a reply, an edit, a deletion of the newest answer. Each carries `m.thread` with its root and the fallback a bridge reads, and nothing goes to the room |
+| 4 | Undo Send; a held reply over keeper's sudden end; held replies whose original was deleted meanwhile |
+| 5 | A new name, a topic and a removal seen by the others; an act without the right to it refused with no request; the next message sealed with a key the removed one never had |
+| 6 | A bridge's room, made up by its bot's own state: *not known yet* while only invited, then the network, by a sync and no other request; every act on it refused; a thread of it as a bridge reads one. A person's note opened again and again asks the server nothing. A room synced before keeper asked for bridges, known once a sync came |
+| 7 | No receipt in the whole run before one is asked for: not for an open room, not for its thread. Then one, of the newest message, and a private one in Incognito. That only a window in front asks is the page's part, and its tests' |
+| 8 | A draft by `keeper-cli` over the real `keeperd`: refused while the socket is off or writes are refused; kept over a restart of keeperd, read by no program, and nothing at the server until the person sends it. Then it goes word for word as they read it, held for Undo like any message; a discarded one never goes |
+| 9 | After signing out: no secret, no store, no draft, no held message, not even as bytes `keeper.db` forgot. A late Undo or Send writes nothing back. Signed in again, the recovery key opens all that was said |
+| Logs | `keeper.log` as a person has it, and at `keeper_core=trace`: no message, no name or topic of a room, no person's or file's name, no password, token or recovery key. Ids of accounts, rooms and events are there |
+
+A line `KNOWN FAULT` says what keeper should do and does not yet, with the events, and what will mend it. It does not end
+the run; anything else that is not so does.
 
 ## For whoever builds a part
 

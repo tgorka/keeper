@@ -85,6 +85,11 @@ fn open(data_dir: &Path) -> Result<Connection, CoreError> {
     // WAL for crash resilience (NFR-8). `pragma_update` runs the PRAGMA.
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|e| CoreError::Internal(format!("could not set WAL mode: {e}")))?;
+    // What is deleted here is overwritten: SQLite by itself only forgets where it
+    // stands, and a draft or a held message would be read from the file for long
+    // after it was sent, or its account signed out.
+    conn.pragma_update(None, "secure_delete", "ON")
+        .map_err(|e| CoreError::Internal(format!("could not set secure_delete: {e}")))?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS accounts(\
             account_id TEXT PRIMARY KEY, \
@@ -4819,6 +4824,40 @@ mod tests {
             )
             .expect("account");
         }
+    }
+
+    /// What was deleted is in no file of the folder any more, not even as bytes
+    /// nobody points at: a draft and a held message of an account that signed out.
+    #[test]
+    fn what_a_signed_out_account_did_not_send_is_overwritten() {
+        let dir = temp_dir();
+        signed_in(&dir, &["acctA"]);
+        let unsent = ["the draft of a letter", "an answer nobody undid"];
+        set_draft(&dir, "acctA", "!r:example.org", unsent[0], 1).expect("draft");
+        let row = OutboxRow {
+            id: "held".to_owned(),
+            account_id: "acctA".to_owned(),
+            room_id: "!r:example.org".to_owned(),
+            body: unsent[1].to_owned(),
+            held_at_ts: 1,
+            dispatch_at_ts: 2,
+            kind: MessageKind::Text,
+            line: Some(unsent[1].to_owned()),
+            reply_to: None,
+            attachment: None,
+            thread_root: None,
+            stuck: None,
+        };
+        insert_held(&dir, &row).expect("held");
+        delete_account(&dir, "acctA").expect("signed out");
+        for file in std::fs::read_dir(&dir).expect("the folder").flatten() {
+            let held = std::fs::read(file.path()).expect("a file");
+            let held = String::from_utf8_lossy(&held);
+            for words in unsent {
+                assert!(!held.contains(words), "{words:?} in {:?}", file.path());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Companion E05 S2: a composer that goes with its account saves as it goes. What
