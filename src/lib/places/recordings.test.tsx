@@ -1,6 +1,7 @@
 /**
  * Recordings on the map (E06-REQ-14, E06-REQ-12): every state's reading, lead, acts and rows over
- * the pure function, then the feed against a device that answers as Rust does.
+ * the pure function, then the feed against a device that answers as Rust does. What starts one is the
+ * module's other fill, beside the view here as on the map; its own rules are `recordings-create.test.ts`.
  */
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,7 +14,7 @@ import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabiliti
 import { homeStore } from "@/lib/stores/hidden-views";
 import { homeVm } from "@/test/home-vm";
 import type { DriveFolder } from "./drive-folders";
-import { publishedStore, showPlaces } from "./published";
+import { drawnStore, publishedStore, showPlaces } from "./published";
 import {
   IDLE_POLL_MS,
   lengthOf,
@@ -25,6 +26,8 @@ import {
   SPOKEN_LAG_MS,
   spokenTime,
 } from "./recordings";
+import { type NewRecordingState, newRecording, RecordingsCreate } from "./recordings-create";
+import { LIST_STANDS_MS } from "./recordings-saved";
 
 const NOW = Date.UTC(2026, 11, 22, 14, 0);
 const ROOT = "/home/ada/tgdrive/40-media/recordings";
@@ -105,7 +108,12 @@ const FOLDERS: DriveFolder[] = [
 ];
 
 /** As on a real device: every drive's own name is `main`, and its domain is what tells it apart. */
-const DRIVES = ["tgdrive", "neuradrive", "makidrive"].map((domain) => ({ domain, drive: "main" }));
+const OPEN = { writable: true, reason: null };
+const DRIVES = ["tgdrive", "neuradrive", "makidrive"].map((domain) => ({
+  domain,
+  drive: "main",
+  write: OPEN,
+}));
 
 const hit = (id: string, parts: Partial<SavedRecording> = {}): SavedRecording => ({
   sessionId: id,
@@ -139,8 +147,15 @@ const deeds = () => ({
   openAll: vi.fn(() => null),
 });
 
-function vm(parts: Partial<RecordingsState>): PlaceVm | null {
+/** A state of the stone: `ask` is the other fill's, which says `create` from the same device. */
+type Stone = Partial<
+  Omit<RecordingsState, "drives" | "do"> &
+    Pick<NewRecordingState, "ask" | "drives"> & { do: ReturnType<typeof deeds> }
+>;
+
+function vm({ ask = null, ...parts }: Stone): PlaceVm | null {
   const at = parts.status ?? IDLE_RECORDING_STATUS;
+  const does = parts.do ?? deeds();
   return recordingsVm({
     status: at,
     recordedMs: recordedMsAt(at, NOW),
@@ -152,16 +167,23 @@ function vm(parts: Partial<RecordingsState>): PlaceVm | null {
     drives: DRIVES,
     setup: SETUP,
     saved: { rows: [], total: 0 },
-    ask: null,
+    create: newRecording({
+      at: parts.at ?? [],
+      setup: parts.setup === undefined ? SETUP : parts.setup,
+      folders: parts.folders ?? FOLDERS,
+      drives: parts.drives ?? DRIVES,
+      ask,
+      do: does,
+    }),
     archive: false,
     canReveal: false,
     nowMs: NOW,
-    do: deeds(),
+    do: does,
     ...parts,
   });
 }
 /** The place, where a test knows there is one. */
-function here(parts: Partial<RecordingsState>): PlaceVm {
+function here(parts: Stone): PlaceVm {
   const place = vm(parts);
   if (place === null) throw new Error("Recordings is not on the map");
   return place;
@@ -199,7 +221,7 @@ describe("what Recordings says", () => {
     expect(place.face.acts[0].off).toBe("No sound server answers on this device.");
     // Read on the stone, not only when the dim button is pointed at.
     expect(place.face.lead).toBe("No sound server answers on this device.");
-    const homeless = here({ setup: { ...SETUP, destinations: [] } });
+    const homeless = here({ setup: { ...SETUP, destinations: [] }, folders: [] });
     expect(homeless.face.acts[0].off).toMatch(/^No drive here keeps recordings/);
   });
 
@@ -290,10 +312,66 @@ describe("what Recordings says", () => {
     ]);
     expect(both.face.lead).toBe("It goes into tgdrive, archive › 40-media › recordings.");
     // It is there though nothing is recorded into it.
-    const drives = [...DRIVES, { domain: "tgdrive", drive: "archive" }];
+    const drives = [...DRIVES, { domain: "tgdrive", drive: "archive", write: OPEN }];
     expect(here({ status: LIVE, drives }).face.lead).toBe(
       "Into tgdrive, main › 40-media › recordings",
     );
+  });
+
+  it("stands on its module's node, and leads to where they are kept (graph-modules E03-REQ-04)", () => {
+    const at = [{ domain: "alpha", server: "https://hq.example", node: "audio" }];
+    const folder = (domain: string): DriveFolder => ({
+      domain,
+      drive: "main",
+      path: "media/recordings",
+      link: `keeper://d/${domain}/node/kept`,
+      profileId: null,
+    });
+    const place = here({ at, folders: [folder("alpha"), folder("beta")] });
+    expect(place.folders).toEqual(["keeper://d/alpha/node/audio", "keeper://d/beta/node/kept"]);
+    expect(place.face.links.map(({ target }) => target)).toEqual([
+      { to: "node", link: "keeper://d/alpha/node/kept" },
+      { to: "node", link: "keeper://d/beta/node/kept" },
+    ]);
+    // The one that runs goes into its drive's folder, whatever the stone is.
+    const live = here({
+      at: [{ ...at[0], domain: "tgdrive" }],
+      status: LIVE,
+    });
+    expect(live.folders).toEqual(["keeper://d/tgdrive/node/audio"]);
+    expect(live.ties).toEqual([{ link: LINK, verb: "Records into" }]);
+  });
+
+  it("shows and finishes the one that runs, also where it goes into no drive of the stone", () => {
+    const does = deeds();
+    const at = [{ domain: "alpha", server: "https://hq.example", node: "audio" }];
+    const root = "/home/ada/beta/media/recordings";
+    const beta = { id: "files-beta", name: "main", subfolder: "media/recordings" };
+    const setup = {
+      ...SETUP,
+      destinations: [
+        { profileId: beta.id, domain: "beta", drive: "main", name: "main", folder: beta.subfolder },
+      ],
+    };
+    const place = here({
+      at,
+      folders: [],
+      setup,
+      profiles: [{ ...beta, recordingsRoot: root }],
+      status: status({ ...LIVE, outputPath: `${root}/2026/harbor-call` }),
+      do: does,
+    });
+    expect(place.folders).toEqual(["keeper://d/alpha/node/audio"]);
+    expect(place.face.lead).toBe("Into beta › media › recordings");
+    expect(acts(place)).toEqual(["pause", "finish*"]);
+    void place.face.acts[1].run();
+    expect(does.finish).toHaveBeenCalledOnce();
+  });
+
+  it("offers nothing new while no fill says what could be", () => {
+    const place = here({ create: null, saved: { rows: [hit("a")], total: 1 }, archive: true });
+    expect(acts(place)).toEqual(["all"]);
+    expect(place.face.lead).toBeNull();
   });
 
   it("says no drive's name before it is known which it is", () => {
@@ -460,6 +538,18 @@ describe("what Recordings says", () => {
     expect(later.face.rows[0].fresh).toBeUndefined();
   });
 
+  it("does not take another drive's recording of that minute for the one that runs", () => {
+    const other = hit("harbor-call", {
+      absolutePath: "",
+      domain: "beta",
+      relativePath: "40-media/recordings/2026/harbor-call",
+    });
+    const rows = (domain: string) =>
+      here({ status: LIVE, saved: { rows: [{ ...other, domain }], total: 1 } }).face.rows;
+    expect(rows("beta")).toHaveLength(1);
+    expect(rows(FOLDERS[0].domain)).toHaveLength(0);
+  });
+
   it("leaves the running one out of what is saved", () => {
     const place = here({
       status: LIVE,
@@ -518,6 +608,56 @@ describe("what Recordings says", () => {
     expect(plain.drive).toBeNull();
   });
 
+  it("lists every drive's with its mark, and says which are only on the server (E03-REQ-08, E03-REQ-09)", () => {
+    const does = deeds();
+    const rows = [
+      hit("a", { domain: "alpha", elsewhere: false }),
+      hit("b", { domain: "beta", elsewhere: true, profileId: "files-beta" }),
+      // Known by its drive's rows alone.
+      hit("c", {
+        domain: "alpha",
+        elsewhere: true,
+        absolutePath: "",
+        playablePath: null,
+        durationMs: null,
+      }),
+    ];
+    const place = here({ saved: { rows, total: 3 }, canReveal: true, do: does });
+    expect(place.face.rows.map(({ drive, detail }) => [drive?.domain, detail])).toEqual([
+      ["alpha", "48 min"],
+      ["beta", "On the server · 48 min"],
+      ["alpha", "On the server · 40 MB"],
+    ]);
+    const [played, far, unknown] = place.face.rows;
+    expect(played.target).toBeDefined();
+    expect([far.target, unknown.target]).toEqual([undefined, undefined]);
+    // The sign to play stands only where something plays.
+    expect(place.face.rows.map(({ icon }) => icon)).toEqual(["play", "drive", "drive"]);
+    // There is a folder to show only where the index says which.
+    expect(place.face.rows.map(({ acts }) => acts?.length)).toEqual([1, 1, 0]);
+    expect(place.face.lead).toBeNull();
+  });
+
+  it("names a drive that could not be read, and lists the others (E03-REQ-10)", () => {
+    const said = "The recordings of beta could not be read, so some may be missing here.";
+    const saved = { rows: [hit("a", { domain: "alpha" })], total: 1, unread: said };
+    const place = here({ saved });
+    expect(place.face.lead).toBe(said);
+    expect(place.face.rows).toHaveLength(1);
+    expect(place.reading.text).toBe("1 saved");
+    // Beside why nothing can be recorded, and under where the one that runs goes.
+    expect(here({ saved, setup: NOTHING }).face.lead).toBe(
+      `No sound server answers on this device. ${said}`,
+    );
+    const live = here({ saved, status: LIVE }).face;
+    expect([live.lead, live.note]).toEqual([here({ status: LIVE }).face.lead, said]);
+    // None is said to be empty that was not read, though this device records nothing itself.
+    const none = here({ setup: NOTHING, saved: { rows: [], total: 0, unread: said } });
+    expect(none.face.lead).toContain(said);
+    expect(none.face.empty).toBe("What was recorded could not be read.");
+    expect(none.reading.text).toBe("Not read yet");
+  });
+
   it.each([
     [0, "0 seconds"],
     [1_000, "1 second"],
@@ -552,14 +692,28 @@ const device = vi.hoisted(() => ({
   recordingDestinationProfiles: vi.fn(),
   recordingOpenPath: vi.fn(),
   searchRecordings: vi.fn(),
+  recordingsInDrives: vi.fn(),
+  recordingsReconcileNow: vi.fn(),
   listenRecordingsReconciled: vi.fn(),
   listenRecordingRemoved: vi.fn(),
   filesReadonlyRoots: vi.fn(),
+  filesReadonlyList: vi.fn(),
+  filesRoles: vi.fn(),
 }));
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
   ...device,
 }));
+
+/** Both fills of the module, as the map mounts them. */
+function Fills({ at = [] }: Partial<Pick<NewRecordingState, "at">>) {
+  return (
+    <>
+      <RecordingsPlace at={at} />
+      <RecordingsCreate at={at} />
+    </>
+  );
+}
 
 const ID = "recordings";
 const place = () => publishedStore.getState().places.find(({ id }) => id === ID);
@@ -572,7 +726,13 @@ const press = async (id: string) => {
   });
   return said;
 };
-const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+/** `ms` later, with the chunk of the list where it was asked for until then. */
+const pass = (ms: number) =>
+  act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+    await vi.dynamicImportSettled();
+    await vi.advanceTimersByTimeAsync(0);
+  });
 
 describe("the Recordings feed", () => {
   let session: RecordingStatusVm;
@@ -596,6 +756,8 @@ describe("the Recordings feed", () => {
       const rows = archive.filter(() => profileId === null || profileId === "files-tg");
       return { rows, total: rows.length };
     });
+    device.recordingsInDrives.mockResolvedValue([]);
+    device.recordingsReconcileNow.mockResolvedValue(true);
     device.listenRecordingsReconciled.mockResolvedValue(() => {});
     device.listenRecordingRemoved.mockResolvedValue(() => {});
     device.filesReadonlyRoots.mockResolvedValue([]);
@@ -610,7 +772,7 @@ describe("the Recordings feed", () => {
   });
 
   it("starts into the chosen drive, pauses, goes on, finishes, and lists what it kept", async () => {
-    render(<RecordingsPlace />);
+    render(<Fills />);
     await pass(0);
     expect(place()?.reading.text).toBe("New");
 
@@ -705,7 +867,7 @@ describe("the Recordings feed", () => {
       return session;
     });
     session = run(null);
-    const { unmount } = render(<RecordingsPlace />);
+    const { unmount } = render(<Fills />);
     await pass(0);
     // The person's own pause is no fault.
     await press("pause");
@@ -721,7 +883,7 @@ describe("the Recordings feed", () => {
     expect(place()?.face.lead).toBe("Into tgdrive › 40-media › recordings");
     // Leaving the map and coming back forgets none of it.
     unmount();
-    render(<RecordingsPlace />);
+    render(<Fills />);
     await pass(0);
     expect(place()?.face.lead).toBe("Into tgdrive › 40-media › recordings");
     await press("pause");
@@ -733,7 +895,7 @@ describe("the Recordings feed", () => {
   });
 
   it("keeps the choices open and says why when it could not start", async () => {
-    render(<RecordingsPlace />);
+    render(<Fills />);
     await pass(0);
     await press("new");
     device.recordingAudioStart.mockRejectedValue({ message: "the microphone is in use" });
@@ -756,7 +918,7 @@ describe("the Recordings feed", () => {
     const asked = () => device.recordingStatus.mock.calls.length;
     showPlaces(["messages"]);
     session = LIVE;
-    render(<RecordingsPlace />);
+    render(<Fills />);
     await pass(0);
     // No flag of it is up, and the place is known to be there.
     expect(place()?.reading.tone).toBe("live");
@@ -780,7 +942,7 @@ describe("the Recordings feed", () => {
   it("reads again what could not be read when somebody looks again", async () => {
     device.recordingDestinationProfiles.mockRejectedValueOnce(new Error("locked"));
     session = LIVE;
-    render(<RecordingsPlace />);
+    render(<Fills />);
     await pass(0);
     expect(place()?.face.lead).toBe("The drive it goes into is not known");
     act(() => showPlaces([]));
@@ -799,7 +961,7 @@ describe("the Recordings feed", () => {
         clock: { ...LIVE.clock, level } as RecordingStatusVm["clock"],
       });
     device.recordingStatus.mockImplementation(async () => running());
-    render(<RecordingsPlace />);
+    render(<Fills />);
     await pass(0);
     expect(place()?.reading.text).toBe("Recording, 12 minutes 41 seconds");
     const heard = vi.fn();
@@ -818,7 +980,7 @@ describe("the Recordings feed", () => {
   });
 
   it("finds a recording started elsewhere, and says nothing twice while nothing changes", async () => {
-    render(<RecordingsPlace />);
+    render(<Fills />);
     await pass(0);
     const heard = vi.fn();
     const stop = publishedStore.subscribe(heard);
@@ -830,9 +992,188 @@ describe("the Recordings feed", () => {
     stop();
   });
 
+  it("closes the question when one is started elsewhere, and it stays closed after that one", async () => {
+    render(<Fills />);
+    await pass(0);
+    await press("new");
+    expect(place()?.face.choices).toHaveLength(3);
+    session = LIVE;
+    await pass(IDLE_POLL_MS);
+    expect(place()?.reading.tone).toBe("live");
+    expect(place()?.face.choices).toBeUndefined();
+    session = status({ ...LIVE, state: "finalized", clock: undefined });
+    await pass(1_000);
+    expect(place()?.reading.text).toBe("1 saved");
+    expect(place()?.face.choices).toBeUndefined();
+  });
+
+  it("asks again until the archive has the one that ended, though each answer is the same", async () => {
+    session = status({ ...LIVE, state: "finalized", clock: undefined });
+    archive = [hit("a")];
+    showPlaces(["messages"]);
+    render(<Fills />);
+    await pass(0);
+    const asked = () => device.recordingsInDrives.mock.calls.length;
+    expect(asked()).toBe(1);
+    await pass(1_000);
+    await pass(3_000);
+    expect(asked()).toBe(3);
+    expect(place()?.face.rows[0]).toMatchObject({ detail: "Just saved" });
+    archive = [hit("harbor-call", { endedTs: Date.now() }), hit("a")];
+    await pass(10_000);
+    expect(place()?.face.rows[0]).toMatchObject({ detail: "Just saved · 48 min" });
+    // It is there: nobody looks, and nothing is asked any more.
+    await pass(60_000);
+    expect(asked()).toBe(4);
+  });
+
+  it("has the index brought up once where it is behind, and reads it only when it moved", async () => {
+    let moved = () => {};
+    device.listenRecordingsReconciled.mockImplementation(async (heard: () => void) => {
+      moved = heard;
+      return () => {};
+    });
+    archive = [hit("old-name")];
+    device.recordingsInDrives.mockResolvedValue([
+      {
+        domain: "alpha",
+        drive: "main",
+        profileId: "files-tg",
+        recordings: [
+          {
+            folder: `${PROFILES[0].subfolder}/2026/new-name`,
+            folderId: "f1",
+            mediaIds: ["s1"],
+            sizeBytes: 4_000_000,
+            title: "new-name",
+            recordedAt: null,
+            changedMs: NOW - 7_200_000,
+            here: true,
+          },
+        ],
+        total: 1,
+        unread: false,
+      },
+    ]);
+    render(<Fills />);
+    await pass(0);
+    expect(device.recordingsReconcileNow).toHaveBeenCalledOnce();
+    const searched = () => device.searchRecordings.mock.calls.length;
+    const before = searched();
+    // Every minute the drives' rows alone: a search of the index reads files.
+    await pass(LIST_STANDS_MS);
+    expect(device.recordingsInDrives).toHaveBeenCalledTimes(2);
+    expect(searched()).toBe(before);
+
+    archive = [hit("new-name")];
+    await act(async () => moved());
+    await pass(0);
+    expect(place()?.face.rows).toMatchObject([
+      { title: "new-name", detail: "48 min", icon: "play", drive: { domain: "alpha" } },
+    ]);
+    expect(place()?.reading.text).toBe("1 saved");
+    expect(device.recordingsReconcileNow).toHaveBeenCalledOnce();
+  });
+
+  it("reads the list once the map has drawn, and not before", async () => {
+    drawnStore.setState({ drawn: false });
+    render(<Fills />);
+    await pass(60_000);
+    expect(device.searchRecordings).not.toHaveBeenCalled();
+    expect(device.recordingsInDrives).not.toHaveBeenCalled();
+    act(() => showPlaces([ID]));
+    await pass(0);
+    expect(device.recordingsInDrives).toHaveBeenCalledOnce();
+    expect(place()?.reading.text).toBe("New");
+  });
+
+  it("hears of a recording made elsewhere while somebody looks, and asks nothing while nobody does", async () => {
+    const made = {
+      folder: "media/recordings/2026/2026-12-22 1300 omi",
+      folderId: "f1",
+      mediaIds: ["s1"],
+      sizeBytes: 4_000_000,
+      title: "omi",
+      recordedAt: "2026-12-22T13:00",
+      changedMs: null,
+      here: false,
+    };
+    const alpha = {
+      domain: "alpha",
+      drive: "main",
+      profileId: "files-alpha",
+      recordings: [] as (typeof made)[],
+      total: 0,
+      unread: false,
+    };
+    device.recordingsInDrives.mockImplementation(async () => [structuredClone(alpha)]);
+    render(<Fills />);
+    await pass(0);
+    expect(place()?.reading.text).toBe("New");
+    await pass(LIST_STANDS_MS);
+    expect(device.recordingsInDrives).toHaveBeenCalledTimes(2);
+
+    alpha.recordings = [made];
+    alpha.total = 1;
+    await pass(LIST_STANDS_MS);
+    expect(place()?.face.rows).toMatchObject([
+      { title: "omi", detail: "On the server · 4 MB", drive: { domain: "alpha" } },
+    ]);
+
+    act(() => showPlaces([]));
+    await pass(10 * LIST_STANDS_MS);
+    expect(device.recordingsInDrives).toHaveBeenCalledTimes(3);
+    // It is old by now: read as soon as somebody looks.
+    act(() => showPlaces([ID]));
+    await pass(0);
+    expect(device.recordingsInDrives).toHaveBeenCalledTimes(4);
+
+    // A drive that could not be read is asked again soon.
+    alpha.unread = true;
+    await pass(LIST_STANDS_MS);
+    expect(place()?.face.lead).toMatch(/^The recordings of alpha could not be read/);
+    // The same answer says nothing again.
+    const heard = vi.fn();
+    const stop = publishedStore.subscribe(heard);
+    await pass(3_000);
+    expect(device.recordingsInDrives).toHaveBeenCalledTimes(6);
+    expect(heard).not.toHaveBeenCalled();
+    stop();
+    alpha.unread = false;
+    await pass(10_000);
+    expect(place()?.face.lead).toBeNull();
+  });
+
+  it("stands on the node of its module where a drive has one, else in the drive's folder", async () => {
+    device.filesReadonlyRoots.mockResolvedValue(
+      ["alpha", "beta"].map((domain) => ({ domain, drive: "main", write: OPEN })),
+    );
+    device.filesRoles.mockResolvedValue({ recordings: "media/recordings" });
+    device.filesReadonlyList.mockImplementation(async (domain: string) => ({
+      editId: null,
+      entries: [
+        {
+          kind: "folder",
+          name: "recordings",
+          path: "media/recordings",
+          node: { id: `kept-${domain}` },
+        },
+      ],
+    }));
+    const kept = ["keeper://d/alpha/node/kept-alpha", "keeper://d/beta/node/kept-beta"];
+    const { rerender } = render(<Fills />);
+    await pass(0);
+    expect(place()?.folders).toEqual(kept);
+    const at = [{ domain: "alpha", server: "https://hq.example", node: "audio" }];
+    rerender(<Fills at={at} />);
+    expect(place()?.folders).toEqual(["keeper://d/alpha/node/audio", kept[1]]);
+    rerender(<Fills at={[...at, { ...at[0], domain: "beta" }]} />);
+    expect(place()?.folders).toEqual(["keeper://d/alpha/node/audio", "keeper://d/beta/node/audio"]);
+  });
+
   it("is not there while the home hides it, and leaves the map with it", async () => {
     homeStore.getState().applyHome(homeVm({ hiddenViews: ["recording", "recordings"] }));
-    const { unmount } = render(<RecordingsPlace />);
+    const { unmount } = render(<Fills />);
     await pass(0);
     expect(device.recordingStatus).not.toHaveBeenCalled();
     act(() => homeStore.getState().applyHome(homeVm()));
@@ -845,7 +1186,7 @@ describe("the Recordings feed", () => {
   it("stands on what was recorded where this device cannot say what it records", async () => {
     device.recordingAudioSetup.mockRejectedValue(new Error("command not found"));
     archive = [hit("a")];
-    render(<RecordingsPlace />);
+    render(<Fills />);
     await pass(0);
     expect(place()?.reading.text).toBe("1 saved");
     expect(place()?.face.acts[0].off).toBe("keeper could not ask this device what it can record.");

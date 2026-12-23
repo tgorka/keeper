@@ -130,7 +130,7 @@ CREATE TABLE files_proposal_reviewers (
 /// `kg_file_refs`.
 const CREATE_GRAPH_TABLES: &str = "
 CREATE TABLE kg_nodes (id TEXT PRIMARY KEY, graph TEXT, kind TEXT, title TEXT, lifecycle TEXT,
-  description TEXT, description_source_id TEXT, properties TEXT);
+  description TEXT, description_source_id TEXT, properties TEXT, merged_into_id TEXT);
 CREATE TABLE kg_tags (id TEXT PRIMARY KEY, graph TEXT, text TEXT);
 CREATE TABLE kg_node_tags (id TEXT PRIMARY KEY, graph TEXT, node_id TEXT, tag_id TEXT);
 CREATE TABLE kg_file_refs (entry_id TEXT PRIMARY KEY, graph TEXT, node_id TEXT, node_kind TEXT)";
@@ -166,6 +166,8 @@ struct FactsHalf {
 struct GraphRows {
     /// node id → (kind, title, lifecycle)
     nodes: BTreeMap<String, (String, String, String)>,
+    /// node id → its properties, where it was given any
+    properties: BTreeMap<String, Value>,
     /// tag text → tag id
     tags: BTreeMap<String, String>,
     /// (node id, tag id)
@@ -321,6 +323,12 @@ impl FilesServer {
         if let Some(node) = graph.nodes.get_mut(node_id) {
             lifecycle.clone_into(&mut node.2);
         }
+    }
+
+    /// Give node `node_id` the properties `properties`, an object.
+    pub fn set_node_properties(&self, node_id: &str, properties: Value) {
+        let mut graph = self.graph.lock().unwrap_or_else(PoisonError::into_inner);
+        graph.properties.insert(node_id.to_owned(), properties);
     }
 
     /// `files.record_facts` judged by the contract's reference rule against
@@ -1111,8 +1119,16 @@ fn replicate_graph(
     }
     for (id, (kind, title, lifecycle)) in &rows.nodes {
         db.execute(
-            "INSERT INTO kg_nodes (id, graph, kind, title, lifecycle) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![id, domain, kind, title, lifecycle],
+            "INSERT INTO kg_nodes (id, graph, kind, title, lifecycle, properties) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                id,
+                domain,
+                kind,
+                title,
+                lifecycle,
+                rows.properties.get(id).map(Value::to_string)
+            ],
         )
         .expect("insert kg_nodes");
     }
@@ -1257,6 +1273,17 @@ impl FilesReplica {
             rusqlite::params![entry_id, domain, serde_json::json!(sources).to_string()],
         )
         .expect("insert files_entry_sources");
+    }
+
+    /// Say of the file reference of `entry_id` here that it is of `graph`, as a
+    /// row of another domain's graph would be; until the next pull.
+    pub fn set_graph(&self, entry_id: &str, graph: &str) {
+        let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+        db.execute(
+            "UPDATE kg_file_refs SET graph = ?2 WHERE entry_id = ?1",
+            rusqlite::params![entry_id, graph],
+        )
+        .expect("update kg_file_refs");
     }
 
     /// Returns the total number of `remote_command` and `remote_query` calls
@@ -1764,8 +1791,16 @@ impl Replica for FilesReplica {
         Ok(Vec::new())
     }
 
-    fn granted(&self, _: &str, _: &str) -> Result<Vec<String>, ReplicaError> {
-        Ok(Vec::new())
+    fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+        // The one table a reader of files asks this of.
+        if table != "files_head" {
+            return Ok(Vec::new());
+        }
+        let pulled = self.pulled.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(pulled
+            .iter()
+            .filter_map(|scopes| scopes.get(variable).cloned())
+            .collect())
     }
 
     fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {

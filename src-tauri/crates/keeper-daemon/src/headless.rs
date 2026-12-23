@@ -90,6 +90,7 @@ pub fn catalogue(module: &str) -> Option<&'static [OperationSpec]> {
         "graph" => keeper_graph_api::OPERATIONS,
         "accounts" => keeper_accounts_api::catalogue::OPERATIONS,
         "jobs" => keeper_jobs_api::catalogue::OPERATIONS,
+        keeper_calendar_api::MODULE => keeper_calendar_api::OPERATIONS,
         "notes" => keeper_notes_api::catalogue::OPERATIONS,
         "sessions" => keeper_sessions_api::catalogue::OPERATIONS,
         "agents" => keeper_sessions_api::catalogue::AGENTS_OPERATIONS,

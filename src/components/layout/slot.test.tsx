@@ -106,6 +106,16 @@ describe("a slot (124.3-AC6)", () => {
     expect(screen.getByTestId("host").lastElementChild).toHaveTextContent("gated x");
   });
 
+  it("stands for some of its fills alone where the host says which", () => {
+    render(
+      <div data-testid="host">
+        <Slot id={SLOT} props={{ label: "x" }} fills={FILLS} only={({ id }) => id !== "alpha"} />
+      </div>,
+    );
+    const children = [...screen.getByTestId("host").children];
+    expect(children.map((child) => child.textContent)).toEqual(["zeta x", "beta x"]);
+  });
+
   it("hands the host the fills to draw itself, and an empty list when none is present", () => {
     const separated = (fills: readonly unknown[]) =>
       fills.length === 0 ? null : <hr data-testid="separator" />;

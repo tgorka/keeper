@@ -4,7 +4,7 @@
  * read.
  */
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
 import { nodeLink } from "@/lib/links/keeper-link";
 import {
@@ -23,6 +23,7 @@ import {
 } from "@/test/river-map-rig";
 import { RIVER_IDS } from "../../../../dev/river-fixture";
 import { placesFixture, placesPort } from "../../../../dev/river-places-fixture";
+import { RIVER_MENU } from "../pressed";
 
 const heading = (name: string) => screen.findByRole("heading", { name });
 const left = () =>
@@ -35,6 +36,9 @@ const type = async (text: string) => {
   await settle(300);
 };
 const picked = () => river().querySelector('[data-place-row][aria-current="true"]');
+// A menu comes with its press (`pressed.test.tsx`): here it is there at once.
+beforeAll(() => RIVER_MENU.load());
+
 afterEach(() => {
   resetCoreClientForTest();
   vi.restoreAllMocks();

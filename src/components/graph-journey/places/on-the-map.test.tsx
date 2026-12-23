@@ -5,7 +5,7 @@
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
 import { nodeLink } from "@/lib/links/keeper-link";
 import {
@@ -23,10 +23,20 @@ import {
   settle,
   shellWith,
 } from "@/test/river-map-rig";
-import { RIVER_IDS } from "../../../../dev/river-fixture";
+import {
+  growRiver,
+  HOME_IDS,
+  MODULE_IDS,
+  RIVER_IDS,
+  shapeRiver,
+} from "../../../../dev/river-fixture";
 import { docFixture, placesFixture } from "../../../../dev/river-places-fixture";
+import { RIVER_MENU } from "../pressed";
 import RiverView from "../river-view";
 import type { PlaceVm } from "./contract";
+
+// A menu comes with its press (`pressed.test.tsx`): here it is there at once.
+beforeAll(() => RIVER_MENU.load());
 
 afterEach(() => {
   resetCoreClientForTest();
@@ -116,6 +126,51 @@ describe("a feature on its folder's stone (E06-REQ-10)", () => {
     await screen.findByRole("heading", { name: "Recordings" });
     fireEvent.click(back());
     await screen.findByRole("list", { name: "Notes entries" });
+  });
+
+  it("leads to one module of two drives, whatever each calls it (D-54)", async () => {
+    rig();
+    shapeRiver();
+    // No module, but it has the name one of them goes by.
+    growRiver.folder("h-media", "media", HOME_IDS.folder);
+    growRiver.folder("h-calls", "calls", "h-media");
+    const folders = [
+      nodeLink("tgdrive", MODULE_IDS.recordings),
+      nodeLink("makidrive", "h-calls"),
+      nodeLink("neuradrive", MODULE_IDS.calls),
+    ];
+    await opened({
+      places: placesFixture(0).map((place) =>
+        place.id === "recordings" ? { ...place, folders } : place,
+      ),
+    });
+    await act(async () => {});
+    goTo("Recordings");
+    const list = await screen.findByRole("list", { name: "recordings entries" });
+    expect(crumbs()).toEqual(["All drives", "media", "recordings"]);
+    await waitFor(() =>
+      expect(
+        [...list.querySelectorAll(".journey-face-name")].map((name) => name.textContent),
+      ).toEqual(["Harbor walk", "Weekly review"]),
+    );
+  });
+
+  it("stands on a stone of its own while its folders are not at one place", async () => {
+    rig();
+    shapeRiver();
+    const folders = [
+      nodeLink("tgdrive", MODULE_IDS.recordings),
+      nodeLink("neuradrive", MODULE_IDS.teamMedia),
+    ];
+    await opened({
+      places: placesFixture(0).map((place) =>
+        place.id === "recordings" ? { ...place, folders } : place,
+      ),
+    });
+    await act(async () => {});
+    goTo("Recordings");
+    expect(await screen.findByRole("heading", { name: "Recordings" })).toHaveFocus();
+    expect(crumbs()).toEqual(["All drives", "Recordings"]);
   });
 });
 

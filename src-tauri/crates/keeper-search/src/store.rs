@@ -17,7 +17,12 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 use crate::lists::Lists;
 
 /// Raised with every change to what the file holds or how it was read.
-const VERSION: &str = "3";
+const VERSION: &str = "5";
+
+/// The version before it, and what brings a file of it up: its texts and its
+/// vectors, hours of work on a large drive, are as they were.
+const BEFORE: &str = "4";
+const BROUGHT_UP: &str = "ALTER TABLE texts ADD COLUMN meant INTEGER NOT NULL DEFAULT 1";
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -59,24 +64,26 @@ CREATE TABLE texts (
   content TEXT NOT NULL,           -- the bytes its text is wanted of
   held TEXT,                       -- the bytes the text here is of
   lent INTEGER NOT NULL DEFAULT 0, -- 1: the text here is under a lease
-  slow INTEGER NOT NULL DEFAULT 0  -- how often it took too long
+  -- What stood before its passages when their digests were made; NULL where
+  -- none of the text here is embedded.
+  lead TEXT,
+  slow INTEGER NOT NULL DEFAULT 0, -- how often it took too long
+  meant INTEGER NOT NULL DEFAULT 1 -- 0: the drive leaves it out of the meaning
 );
 CREATE INDEX texts_state ON texts (state, changed);
 CREATE INDEX texts_lent ON texts (thing) WHERE lent <> 0;
 
 CREATE TABLE passages (
   id INTEGER PRIMARY KEY,
-  start INTEGER NOT NULL,
   heading TEXT NOT NULL,
   text TEXT NOT NULL
 );
 
--- What is embedded: a range of a thing's text (place 1 on) or its
--- description (place 0), and the digest of the words the encoder was given.
+-- What is embedded: the passage of the same number, or a thing's description
+-- (place 0), and the digest of the words the encoder was given.
 CREATE TABLE meanings (
   id INTEGER PRIMARY KEY,
-  start INTEGER NOT NULL,
-  stop INTEGER NOT NULL,
+  stop INTEGER NOT NULL,           -- how many bytes of either
   digest BLOB NOT NULL,
   -- 0: it has its vector. 1: it is to be embedded; more, one less than the
   -- times the encoder could not take it. -1: it never could.
@@ -207,11 +214,17 @@ fn existing(path: &Path) -> Result<Option<Connection>, Trouble> {
     if !path.exists() {
         return Ok(None);
     }
-    let db = Connection::open_with_flags(
+    let mut db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     settle(&db)?;
+    if is(&db, BEFORE)? {
+        let tx = db.transaction()?;
+        tx.execute_batch(BROUGHT_UP)?;
+        set(&tx, "version", VERSION)?;
+        tx.commit()?;
+    }
     Ok(current(&db)?.then_some(db))
 }
 
@@ -275,8 +288,12 @@ pub fn empty_log(db: &Connection) -> Result<bool, Trouble> {
 /// Whether the file is of this version. One with no `meta` at all, left by
 /// a process killed as it made it, is not.
 pub fn current(db: &Connection) -> Result<bool, Trouble> {
+    is(db, VERSION)
+}
+
+fn is(db: &Connection, version: &str) -> Result<bool, Trouble> {
     match get(db, "version") {
-        Ok(version) => Ok(version.as_deref() == Some(VERSION)),
+        Ok(found) => Ok(found.as_deref() == Some(version)),
         Err(Trouble::Storage(error)) if error.sqlite_error_code() == Some(ErrorCode::Unknown) => {
             Ok(false)
         }

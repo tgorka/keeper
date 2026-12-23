@@ -46,11 +46,12 @@ no Recording view and no recording hotkey there.
 
 ## On Linux: audio only
 
-From the river map's **Recordings** place: choose the drive that keeps it (every
-drive whose `recordings` folder can be written now), the microphone when there are
-several, whether the computer's sound is recorded too, a title if you like, then
-*Start*. The session folder is what a Mac writes: same template, same manifest,
-same numbering, so a recording made here opens there.
+From the river map's **Recordings** place: choose the drive that keeps it (those of
+the stone; one that can take none is listed with the reason, and the one recorded
+into last is chosen when it stands there), the microphone when there are several,
+whether the computer's sound is recorded too, a title if you like, then *Start*.
+The session folder is what a Mac writes: same template, same manifest, same
+numbering, so a recording made here opens there.
 
 - **Pause** closes the segment that is being recorded: it is on disk before the
   button answers. **Go on** opens the next one in the same session. A pause has no
@@ -313,6 +314,13 @@ the next archive rebuild, and the `![[recordings/…]]` embeds in note stubs wri
 before Epic 88 stop resolving (a stub's `keeper-media` block names the session by
 its identity, and plays wherever the index finds it). The card says so before you
 save, not after. Move them yourself first if you want to keep them listed.
+
+### A recording made on another device
+
+The river map's **Recordings** stone lists the recordings of every drive on this device, newest first, also
+those whose files are not here: the drive's rows name them (D-61). One whose sound is not here says *On the
+server* and has nothing to play. A drive that could not be read is named above the list. The Recordings view
+and its search know only what is on this disk:
 
 ### Every synced folder that holds recordings is indexed
 

@@ -534,11 +534,17 @@ fn storage(error: &std::io::Error) -> OpError {
 
 /// Inline bytes kept in the domain's cache under their content id, where
 /// the cache keeps a body: a put queued while offline finds them there at
-/// its flush. Written beside it, then renamed into place.
+/// its flush. Written beside it, then renamed into place. A body that is there
+/// already may be one nobody needs ([`Files::tidy`]): it is the put's first, and
+/// only then looked for.
 fn stage(files: &Files, bytes: &[u8]) -> Result<PathBuf, OpError> {
     let content_id = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
     let path = files.cache().path(&content_id).map_err(|e| op_error(&e))?;
     let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    files
+        .local_store()
+        .forget_brought(&content_id)
+        .map_err(|e| op_error(&e))?;
     if let Some(kept) = files
         .cache()
         .valid(&content_id, size)

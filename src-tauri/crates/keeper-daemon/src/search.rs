@@ -9,12 +9,12 @@
 //!   either, and deletes those it had once it is clear that it stays removed:
 //!   a sign-in that lapsed is told in the same words.
 //! - A file's text comes from what this device already holds of it
-//!   ([`HeldTexts`]): the context engine's snapshot, with the vectors it
-//!   brought and under its lease, then the drive's folder, then the file
+//!   ([`HeldTexts`]): the context engine's snapshot, under its lease and
+//!   without the vectors it brought, then the drive's folder, then the file
 //!   cache. A note or a plain text that is in none of them is fetched into the
 //!   cache ([`keeper_search::fetch`]), quietly and as any file is; nothing else
 //!   is.
-//! - Vectors come from the process's one embedding model, where this build
+//! - Every vector comes from the process's one embedding model, where this build
 //!   has it and the person installed it.
 
 use std::path::{Path, PathBuf};
@@ -322,6 +322,23 @@ impl Search {
         self.fetching.threads() > 0
     }
 
+    /// The texts of the first domain, as a binding would have them.
+    #[cfg(test)]
+    pub(crate) fn texts_of(
+        &self,
+        data_dir: &Path,
+        server: &str,
+        hq: &Arc<Hq>,
+        shell: &Arc<dyn Shell>,
+    ) -> Arc<dyn Texts> {
+        let bringing = Bringing {
+            fetcher: Fetcher::new(&self.fetching),
+            refusals: Arc::clone(&self.refusals),
+        };
+        let mut wanted = domains(data_dir, server, hq, shell, &bringing);
+        wanted.domains.remove(0).texts
+    }
+
     /// Whether an index is open now.
     #[cfg(test)]
     pub(crate) fn is_open(&self) -> bool {
@@ -365,6 +382,7 @@ pub(crate) fn domains(
         return wanted;
     }
     let embedder = embedder();
+    let general = hq.general_replica();
     for source in hq.sources() {
         // Its domain is being let go, and its index with it.
         if source.replica.state().link == LinkState::Closed {
@@ -375,8 +393,13 @@ pub(crate) fn domains(
             wanted.logs.push(texts);
             continue;
         }
+        // The general domain goes by its own document alone.
+        let default = general
+            .clone()
+            .filter(|general| !Arc::ptr_eq(general, &source.replica));
         wanted.domains.push(Domain {
             server: server.to_owned(),
+            default,
             file: databases::search_index(data_dir, &address, &source.database, &source.actor),
             source,
             texts: Arc::new(texts),
@@ -481,7 +504,7 @@ impl Texts for HeldTexts {
         if let Some(snapshot) = &self.snapshot {
             use keeper_core::hq::kce::Held;
             match snapshot.read(&entry.id, &entry.content_id) {
-                Held::Here(document) => return embedded(document, self.bytes(entry).is_some()),
+                Held::Here(document) => return text_of(document, self.bytes(entry).is_some()),
                 Held::Soon => return Read::NotYet,
                 Held::No => {}
             }
@@ -526,24 +549,29 @@ impl Texts for HeldTexts {
         }
         news.map_or(Poll::Pending, Poll::Ready)
     }
+
+    fn tidy(&self, goes_on: &dyn Fn() -> bool) {
+        let domain = &self.domain;
+        match self.with_files(|files| Some(files.tidy(goes_on))) {
+            None | Some(Ok(0)) => {}
+            Some(Ok(gone)) => {
+                tracing::debug!(%domain, gone, "search: old versions of fetched notes went");
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%domain, %error, "search: old versions of fetched notes are still here");
+            }
+        }
+    }
 }
 
-/// `document` with the vectors it brought: lent, unless its bytes are on this
-/// device `anyway`.
+/// The text of `document`: lent, unless its bytes are on this device `anyway`.
+/// The vectors that came with it are left: they say nothing of where the file
+/// is and what it is, and the index holds none such (`keeper_search`).
 #[cfg(feature = "native-kce")]
-fn embedded(document: keeper_core::hq::kce::Document, anyway: bool) -> Read {
-    let passages = document.passages.into_iter();
-    let passages = passages
-        .map(|passage| keeper_search::Passage {
-            start: passage.start,
-            end: passage.end,
-            vector: Some(passage.vector),
-        })
-        .collect();
-    let text = document.text;
+fn text_of(document: keeper_core::hq::kce::Document, anyway: bool) -> Read {
     match anyway {
-        true => Read::Text { text, passages },
-        false => Read::Lent { text, passages },
+        true => Read::Text(document.text),
+        false => Read::Lent(document.text),
     }
 }
 
@@ -615,6 +643,7 @@ mod tests {
         let file = dir.join(format!("{name}.search"));
         move |_| Wanted {
             domains: vec![Domain {
+                default: None,
                 server: SERVER.to_owned(),
                 source: source.clone(),
                 file: file.clone(),

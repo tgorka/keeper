@@ -37,10 +37,10 @@ import type { RiverTick } from "./use-river";
 
 /** The keys the inspector shows as its fixed rows, never again among the other properties. */
 export const STATUS_KEY = "okf:status";
-export const IMPORTANCE_KEY = "okf:importance";
+export const PRIORITY_KEY = "keeper:priority";
 export const EXTRA_KEY = "okf:extra";
 export const LOCATOR_KEY = "$locator";
-const FIXED = new Set([STATUS_KEY, IMPORTANCE_KEY, EXTRA_KEY, LOCATOR_KEY]);
+const FIXED = new Set([STATUS_KEY, PRIORITY_KEY, EXTRA_KEY, LOCATOR_KEY]);
 
 export interface ViewDraft {
   mode: GraphStoneMode;
@@ -200,7 +200,7 @@ function editableField(model: GraphViewNodeOutput, field: FieldId): boolean {
 export function pendingKey(field: FieldId): string | null {
   switch (field) {
     case "priority":
-      return IMPORTANCE_KEY;
+      return PRIORITY_KEY;
     case "status":
       return STATUS_KEY;
     case "view":
@@ -249,7 +249,16 @@ function editsFor(
           .map((tag): GraphEditVm => ({ kind: "remove_tag", node_id: node, tag })),
       ];
     case "view":
-      return to.view === null ? [] : [{ kind: "set_view", node_id: node, ...to.view }];
+      if (to.view === null) return [];
+      // A sort nobody touched is not chosen: it goes on following the members' priorities.
+      return [
+        {
+          kind: "set_view",
+          node_id: node,
+          ...to.view,
+          sort: to.view.sort === from.view?.sort ? undefined : to.view.sort,
+        },
+      ];
     default: {
       const key = field.slice(PROPERTY.length);
       const value = to.properties.get(key);
@@ -586,7 +595,12 @@ export function useInspector(
     changedElsewhere: (field) => {
       if (!state.editing || state.model === null || state.base === null) return null;
       if (state.saved[field] !== undefined) return null;
-      const now = fieldValue(draftOf(state.model), field);
+      const model = draftOf(state.model);
+      // A sort nobody chose may follow a member's new priority: that is no change of the view.
+      if (model.view && state.base.view && !state.model.view?.sort_chosen) {
+        model.view.sort = state.base.view.sort;
+      }
+      const now = fieldValue(model, field);
       return same(now, fieldValue(state.base, field)) ? null : now;
     },
     retry: () => {

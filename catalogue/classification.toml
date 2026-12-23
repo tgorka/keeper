@@ -300,7 +300,7 @@ sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 id = "graph.edit"
 change = "added"
 reviewer = "journey E01 story 2 (graph.find, graph.watch and graph.edit), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
-reason = "write (RJ/AD-3, INV-3): one GraphEditVm a person asks for (set_priority writes okf:importance 80/50/20, set_view merges okf:extra.keeper.view), planned over this device's replica and its waiting edits and kept in the domain's queue through the module's own enqueue (offline too), the never-sent edits it joins withdrawn as part of the edit; proposal {\"via\": \"graph.propose\"} through edit_to_proposal ({target, edit}, the edit decoded strictly), which graph.propose plans over the replica alone; wire gate edit_gate (CR-4 parity: Guidance, Vocabulary, guidance_scope or unknown names propose only, never refused); vectors graph.edit.to_proposal.json and graph.edit.wire_gate.json; no decide or secret path"
+reason = "write (RJ/AD-3, INV-3): one GraphEditVm a person asks for (set_priority writes keeper:priority 20/50/80, set_view merges okf:extra.keeper.view), planned over this device's replica and its waiting edits and kept in the domain's queue through the module's own enqueue (offline too), the never-sent edits it joins withdrawn as part of the edit; proposal {\"via\": \"graph.propose\"} through edit_to_proposal ({target, edit}, the edit decoded strictly), which graph.propose plans over the replica alone; wire gate edit_gate (CR-4 parity: Guidance, Vocabulary, guidance_scope or unknown names propose only, never refused); vectors graph.edit.to_proposal.json and graph.edit.wire_gate.json; no decide or secret path"
 sha256 = "c43b98e70a261f7a11673b465b026c457de6c9b48824debf2288fb396be78034"
 
 [[classified]]
@@ -694,3 +694,10 @@ change = "enum"
 reviewer = "river file actions, Opus 5.6 implementer; independent review by a second lane (R-HQ-18) recorded in the pull request"
 reason = "write: three more kinds of the person's edit, what a drive's file did said to the graph: add_entry (a new entry's node, the collections above it that are missing, and what a document's own text gives), sync_document (a saved document's title, description, tags, properties and links, only where the node still holds what the file said before) and archive_tree (a deleted folder's node with what only it holds). The manifest is read from the replica, never from the caller; an entry in an outside-content zone gives nothing but its place. Only the person asks for them: a wire caller's is refused at graph.edit and at graph.propose alike; proposal and wire_forbid unchanged"
 sha256 = "234a6b35b78d348af081e2a649d8ee0f44064ffb6893404f37ec07d197b13f6d"
+
+[[classified]]
+id = "calendar.days"
+change = "added"
+reviewer = "graph-modules E10 S1, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "read: the events of one named domain's agenda files by day (D-62), at most 62 days, 64 calendars and 4 MiB a file; a month only on the server is fetched into the file cache as files.get does, under the same download grant; whether a cancelled event is tied and whether its connection is late are read from that domain's rows alone; no node, job or file is written; titles and places are one line of other people's text, addresses https alone, and the people invited are left out; scope Domain, so an unlisted domain answers the bytes of an unknown one; proposal \"none\", wire_forbid []"
+sha256 = "02260825b9717f259f6bbd72324dfb46a0d6c7e4658859107f9975dad558de4c"

@@ -118,8 +118,10 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     );
     expect(within(field("date")).getByText("18 Dec 2026")).toBeInTheDocument();
     expect(within(field("date")).getByRole("img", { name: "Locked" })).toBeInTheDocument();
-    expect(within(field("priority")).getByText("High")).toBeInTheDocument();
+    // The band and its number; the property itself is no row of its own.
+    expect(within(field("priority")).getByText("High")).toHaveTextContent(/^High 20$/);
     expect(within(field("priority")).queryByRole("img", { name: "Locked" })).toBeNull();
+    expect(document.querySelector('[data-field="property:keeper:priority"]')).toBeNull();
     expect(within(field("status")).getByText("Draft")).toBeInTheDocument();
     expect(within(field("tags")).getByText("#harbor")).toBeInTheDocument();
     expect(within(field("property:okf:weather")).getByText("Fog")).toBeInTheDocument();
@@ -389,6 +391,28 @@ describe("edit (E02-REQ-25, E02-REQ-31)", () => {
     expect(within(panel()).getByRole("textbox", { name: "Status" })).toHaveValue("Reviewed");
   });
 
+  it("writes a band, and shows its number once it is the drive's", async () => {
+    const t = rig();
+    await inspectHarborWalk();
+    fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
+    fireEvent.change(within(panel()).getByRole("combobox", { name: "Priority" }), {
+      target: { value: "low" },
+    });
+    fireEvent.click(within(panel()).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(called(t, "graph.edit")).toHaveLength(1));
+    expect((called(t, "graph.edit")[0] as GraphEditInput).edit).toEqual({
+      kind: "set_priority",
+      node_id: RIVER_IDS.harborWalk,
+      priority: "low",
+    });
+    const shown = () => field("priority").querySelector(".journey-value")?.textContent;
+    await waitFor(() => expect(shown()).toBe("Low"));
+    act(() => {
+      t.accept();
+    });
+    await waitFor(() => expect(shown()).toBe("Low 80"));
+  });
+
   it("sets a stone's view with one set_view, and the stone redraws after the tick (Flow E)", async () => {
     const t = rig();
     await at2026();
@@ -403,9 +427,14 @@ describe("edit (E02-REQ-25, E02-REQ-31)", () => {
     fireEvent.change(within(view).getByRole("combobox", { name: "Rows" }), {
       target: { value: "2" },
     });
-    fireEvent.change(within(view).getByRole("combobox", { name: "Sort" }), {
-      target: { value: "date" },
-    });
+    const sort = within(view).getByRole("combobox", { name: "Sort" });
+    // The priority goes before every sort.
+    expect([...(sort as HTMLSelectElement).options].map((option) => option.text)).toEqual([
+      "Priority, then drive order",
+      "Priority, then date",
+      "Priority, then title",
+    ]);
+    fireEvent.change(sort, { target: { value: "title" } });
     fireEvent.click(within(panel()).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(called(t, "graph.edit")).toHaveLength(1));
     expect((called(t, "graph.edit")[0] as GraphEditInput).edit).toEqual({
@@ -413,16 +442,53 @@ describe("edit (E02-REQ-25, E02-REQ-31)", () => {
       node_id: RIVER_IDS.y2026,
       mode: "records",
       rows: 2,
-      sort: "date",
+      sort: "title",
     });
-    expect(stoneOf(RIVER_IDS.y2026)?.dataset.viewSort).toBe("order");
+    expect(stoneOf(RIVER_IDS.y2026)?.dataset.viewSort).toBe("date");
     expect(stoneOf(RIVER_IDS.y2026)?.dataset.viewRows).toBe("4");
     act(() => {
       t.accept();
     });
     await waitFor(() => {
-      expect(stoneOf(RIVER_IDS.y2026)?.dataset.viewSort).toBe("date");
+      expect(stoneOf(RIVER_IDS.y2026)?.dataset.viewSort).toBe("title");
       expect(stoneOf(RIVER_IDS.y2026)?.dataset.viewRows).toBe("2");
+    });
+  });
+
+  it("saves a view without the sort nobody touched, which goes on following the priorities", async () => {
+    const t = rig();
+    render(<RiverView />);
+    await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+    await travel(RIVER_IDS.agents);
+    fireEvent.click(button(RIVER_IDS.agents));
+    await allProperties();
+    await waitFor(() =>
+      expect(within(panel()).getByRole("region", { name: "View" })).toBeInTheDocument(),
+    );
+    fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
+    const view = within(panel()).getByRole("region", { name: "View" });
+    expect(within(view).getByRole("combobox", { name: "Sort" })).toHaveValue("order");
+    fireEvent.change(within(view).getByRole("combobox", { name: "Rows" }), {
+      target: { value: "3" },
+    });
+    // A member's first priority changes how it is listed; nobody changed the view.
+    await act(async () => {
+      await t.call("graph.edit", {
+        target: TARGET,
+        edit: { kind: "set_priority", node_id: "n-templates", priority: "high" },
+      });
+      t.accept();
+    });
+    await waitFor(() => expect(stoneOf(RIVER_IDS.agents)?.dataset.viewSort).toBe("title"));
+    expect(within(view).queryByText(/Changed elsewhere/)).toBeNull();
+    fireEvent.click(within(panel()).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(called(t, "graph.edit")).toHaveLength(2));
+    const { edit } = called(t, "graph.edit")[1] as GraphEditInput;
+    expect(JSON.parse(JSON.stringify(edit))).toEqual({
+      kind: "set_view",
+      node_id: RIVER_IDS.agents,
+      mode: "names",
+      rows: 3,
     });
   });
 

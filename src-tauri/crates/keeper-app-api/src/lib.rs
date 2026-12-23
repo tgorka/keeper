@@ -32,8 +32,9 @@ mod contributions;
 #[cfg(feature = "catalogue")]
 pub use contributions::{
     PanelKind, PrimaryView, SettingsCategoryId, SettingsSectionId, ATTACH_TO_NOTE_FILL,
-    CONTRIBUTIONS, EXPORT_FILE_FILL, FILES_SELECTION_ACTIONS_SLOT, PANEL_FILE_ACTIONS_SLOT,
-    REQUIRES,
+    CALENDAR_VIEW_FILL, CONTRIBUTIONS, EXPORT_FILE_FILL, FILES_SELECTION_ACTIONS_SLOT,
+    NODE_CREATE_SLOT, NODE_OPEN_SLOT, NODE_SETTINGS_SLOT, NODE_VIEW_SLOT, PANEL_FILE_ACTIONS_SLOT,
+    RECORDINGS_VIEW_FILL, REQUIRES,
 };
 
 /// The `app` module adds nothing to the interface without `catalogue`.

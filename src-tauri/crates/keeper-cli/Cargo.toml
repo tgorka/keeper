@@ -74,6 +74,8 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 # `files keep`'s token file (story 119.6): opened once, never through a link.
 rustix = { workspace = true }
+# The ids of what `connections` submits and draws (graph-modules E11 S1).
+ulid = { workspace = true }
 # Private command state cannot inherit queued commits from a normal replica.
 tempfile = { workspace = true }
 
@@ -119,6 +121,8 @@ keeper-companion-api = { path = "../keeper-companion-api" }
 # The messages module's catalogue (D-53) for the snapshot: composed where the
 # companion's is, never by keeper-cli.
 keeper-messages-api = { path = "../keeper-messages-api" }
+# The calendar module's catalogue (D-62), as the messages module's.
+keeper-calendar-api = { path = "../keeper-calendar-api" }
 # E02 (A2UI/AD-12): the process tests list the real a2ui module over one real
 # store behind a real socket, as the shell does. Dev-only: keeper-cli's
 # normal tree holds no A2UI crate (`bun run check:cli-a2ui-free`).
@@ -128,3 +132,5 @@ keeper-ports = { path = "../keeper-ports" }
 keeper-replica = { path = "../keeper-replica" }
 # Fresh-state `serve` process tests (A123-01 / F-123-4): local SSP2 stand-in server.
 syncular-ssp2 = "=0.97.0"
+# The stand-in's end of a replica's socket (graph-modules E11 S1).
+tungstenite = "0.30"

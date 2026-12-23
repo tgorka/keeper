@@ -31,6 +31,7 @@ import { ConfigSourceSection } from "@/components/settings/config-source-section
 import { DefaultAgentSection } from "@/components/settings/default-agent-section";
 import { DeviceNameSection } from "@/components/settings/device-name-section";
 import { JobsSection } from "@/components/settings/jobs-section";
+import { LeftOutSection } from "@/components/settings/left-out-section";
 import { LocalApiSection } from "@/components/settings/local-api-section";
 import { ModelProvidersSection } from "@/components/settings/model-providers-section";
 import { OldAgentRoomsSection } from "@/components/settings/old-agent-rooms-section";
@@ -126,6 +127,7 @@ export const SETTINGS_SECTIONS: Readonly<Record<string, SettingsSectionBinding>>
     staysHere: [CAPTURE_NOTE],
   },
   "notes-search": { render: ({ open }) => <SearchSettingsSection open={open} /> },
+  search: { render: ({ open }) => <LeftOutSection open={open} /> },
   "model-providers": {
     render: ({ open }) => <ModelProvidersSection open={open} />,
     staysHere: [ENDPOINT_KEY_NOTE],

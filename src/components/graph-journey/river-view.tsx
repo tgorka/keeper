@@ -32,6 +32,7 @@ import "./river.css";
 import "./river-controls.css";
 import "./river-search.css";
 import "./places/places.css";
+import "./places/keep-search.css";
 import {
   AppWindow,
   BookOpen,
@@ -78,7 +79,6 @@ import { coreClient } from "@/lib/core";
 import type {
   DomainVm,
   GraphRiverBankVm,
-  GraphRiverEdgeVm,
   GraphRiverLinkVm,
   GraphRiverNodeVm,
   GraphRiverOutput,
@@ -98,7 +98,6 @@ import { ALL_DRIVES, type Atlas, driveKey, type Place, type SearchHit } from "./
 import { Breadcrumb, pathLabel } from "./breadcrumb";
 import {
   menuPoint,
-  RiverContextMenu,
   type RiverMenuEntry,
   type RiverMenuState,
   wantsNativeContextMenu,
@@ -134,7 +133,6 @@ import { type Flag, PinButton, PlaceFlags, ReplaceFlag } from "./places/flags";
 import { FreshSwitch, useFreshHits } from "./places/fresh-hits";
 import { PlaceGlyph } from "./places/icons";
 import { useInspectorHeight } from "./places/inspector-height";
-import { KeepSearch } from "./places/keep-search";
 import {
   askedFor,
   type KeptAnswer,
@@ -167,11 +165,15 @@ import {
   ACTION_DIALOG,
   came,
   FEATURE_STONE,
+  LEAVE_OUT,
   RELATION_NOTE,
+  RIVER_MENU,
+  SEARCH_ANSWER,
   usePressed,
   WATER_INSPECTOR,
 } from "./pressed";
 import {
+  containsEdge,
   type DrawnEdge,
   drawnEdges,
   FOUND_IN,
@@ -181,19 +183,11 @@ import {
 } from "./river-edges";
 import { type KeptTops, NO_TOPS, RiverStoneFace } from "./river-stone-face";
 import { SearchBar, type SearchBarHandle } from "./search-bar";
+import { answerTitle, foundIn, hitTitle, SEARCH_STONE, SEARCH_STONE_VM } from "./search-found";
 import type { SearchQuestion } from "./search-question";
 import { useBarRoom } from "./search-room";
-import {
-  answerTitle,
-  FileInspector,
-  foundIn,
-  hitTitle,
-  SEARCH_STONE,
-  SEARCH_STONE_VM,
-  SearchStone,
-} from "./search-stone";
 import type { JourneyShell } from "./shell-port";
-import { Spike } from "./spike.tsx";
+import { LaterSpike } from "./spike-later";
 import { Stone, type StonePlace } from "./stone";
 import { type Ambience, useAmbience } from "./use-ambience";
 import { type Finder, type FinderHit, useFinder } from "./use-finder";
@@ -292,6 +286,7 @@ function syntheticChildStone(
     node: hit.node,
     role: "child",
     bank: focusId,
+    tagged: hit.tagged,
     view: { mode: "title", rows: 1, sort: "order", stored: false },
     collections: -1,
     entries: -1,
@@ -305,6 +300,8 @@ function syntheticChildStone(
 
 /** What the map needs to stand an answer in the river. */
 interface FoundProps {
+  /** What an answer stands on, once something was asked. */
+  answerStone: ReturnType<typeof SEARCH_ANSWER.get>;
   /** The answer that stands; `null` leaves the current stone in the river. */
   found: SearchAnswer | null;
   search: SearchState;
@@ -449,7 +446,7 @@ function JourneyMap(
     onBankShown,
     cameFrom,
   } = props;
-  const { feature } = props;
+  const { answerStone, feature } = props;
   /** An answer stands before a feature's stone, as it does before the current one. */
   const place = found === null && feature !== null ? props.place : null;
   const depth = Math.max(frame.path.length, 1);
@@ -667,16 +664,12 @@ function JourneyMap(
           const slot = landscape.right[i];
           return slot === undefined ? [] : [{ stone, place: "right" as const, slot }];
         });
-        const childEdges: GraphRiverEdgeVm[] = visible
-          .filter((stone) => filteredDirectIds === null || filteredDirectIds.has(stone.node.id))
-          .map((stone) => ({
-            id: `contains:${frame.focus}:${stone.node.id}`,
-            relation: "contains",
-            from: frame.focus,
-            to: stone.node.id,
-            from_stone: frame.focus,
-            to_stone: stone.node.id,
-          }));
+        const childEdges = visible
+          .filter(
+            ({ node, tagged }) =>
+              !tagged && (filteredDirectIds === null || filteredDirectIds.has(node.id)),
+          )
+          .map(({ node }) => containsEdge(frame.focus, node.id));
         const bank: GraphRiverBankVm = {
           owner: frame.focus,
           stones: visible.map((s) => s.node.id),
@@ -738,14 +731,9 @@ function JourneyMap(
         const slot = landscape.right[i];
         return slot === undefined ? [] : [{ stone, place: "right" as const, slot }];
       });
-      const childEdges: GraphRiverEdgeVm[] = windowStones.map((stone) => ({
-        id: `contains:${frame.focus}:${stone.node.id}`,
-        relation: "contains",
-        from: frame.focus,
-        to: stone.node.id,
-        from_stone: frame.focus,
-        to_stone: stone.node.id,
-      }));
+      const childEdges = windowStones
+        .filter(({ tagged }) => !tagged)
+        .map(({ node }) => containsEdge(frame.focus, node.id));
       const bank: GraphRiverBankVm = {
         ...ownBank,
         stones: windowStones.map((s) => s.node.id),
@@ -1000,8 +988,8 @@ function JourneyMap(
         {ambience.motion && riverBounds && <RiverRipples bounds={riverBounds} />}
         <ul className="journey-stones" aria-label="Stones">
           {placed.map(({ stone, place: at, slot }) =>
-            at === "river" && found !== null ? (
-              <SearchStone
+            at === "river" && found !== null && answerStone !== null ? (
+              <answerStone.SearchStone
                 key={stone.node.id}
                 answer={found}
                 waiting={search.waiting}
@@ -1230,7 +1218,7 @@ function JourneyMap(
             </div>
           )}
         {size.width > 630 && (
-          <Spike
+          <LaterSpike
             scene={id}
             focus={frame.focus}
             width={size.width}
@@ -1465,13 +1453,19 @@ export default function RiverView({
         : rows,
     );
   }, []);
-  const ActionDialog = usePressed(ACTION_DIALOG, actionDialog !== null, {
+  const dialog = actionDialog?.kind === "leave-out" ? LEAVE_OUT : ACTION_DIALOG;
+  const ActionDialog = usePressed(dialog, actionDialog !== null, {
     close: () => setActionDialog(null),
     refuse: (sentence) => setRefusal(sentence),
     until: "press",
   });
   const modalOpen = openLeaf !== null || (actionDialog !== null && ActionDialog !== null);
   const [contextMenu, setContextMenu] = useState<RiverMenuState | null>(null);
+  const RiverMenu = usePressed(RIVER_MENU, contextMenu !== null, {
+    close: () => setContextMenu(null),
+    refuse: (sentence) => setRefusal(sentence),
+    until: "press",
+  });
   const viewRef = useRef<HTMLElement>(null);
   const mapRef = useRef<HTMLElement>(null);
   /**
@@ -1508,7 +1502,15 @@ export default function RiverView({
   const readFrom = Object.keys(frame?.revisions ?? {})
     .sort()
     .join("\n");
-  const search = useSearch(atlas, shown.hidden, river.tick, readFrom);
+  const stoneCame = SEARCH_ANSWER.get() !== null;
+  const search = useSearch(atlas, shown.hidden, river.tick, readFrom, stoneCame);
+  const answerStone = usePressed(SEARCH_ANSWER, search.waiting, {
+    refuse: (sentence) => {
+      setRefusal(sentence);
+      // What they wrote stays in the bar: Enter asks it again.
+      if (sentence !== null) search.stop();
+    },
+  });
   // Light, water, lanterns and the calico (journey E02 S5). Motion off — reduced motion at start,
   // or the person's toggle — is K0 → K2 at once too (EXPERIENCE.md › Keyframes): the CSS reads
   // `data-motion`.
@@ -1618,6 +1620,11 @@ export default function RiverView({
     if (cells.current.of !== of) cells.current = { of, at: new Map() };
     const { row, at } = (target instanceof Element ? rowAt(target) : null)?.dataset ?? {};
     if (row !== undefined && at !== undefined) cells.current.at.set(row, at);
+  };
+
+  /** Whoever goes on while a drive is still searched is not brought to the row it may hold. */
+  const wentOn = () => {
+    if (found !== null && found.slow.length > 0) setRevealFound(null);
   };
 
   // Closing the inspector or the filter unmounts the control pressed: focus moves to what takes its
@@ -2279,8 +2286,9 @@ export default function RiverView({
       onCancel={pinning.cancel}
     />
   );
-  const keepControl = found !== null && port !== undefined && places.doc !== null && (
-    <KeepSearch
+  const canKeep = port !== undefined && places.doc !== null;
+  const keepControl = found !== null && answerStone !== null && canKeep && (
+    <answerStone.KeepSearch
       question={found.question}
       kept={keptHere}
       pinned={keptHere !== null && places.slotOf({ kind: "search", id: keptHere.id }) >= 0}
@@ -3233,7 +3241,11 @@ export default function RiverView({
       parentTitle: node.title,
       places: atlas === null ? [] : onMap(atlas.foldersOf(node.id)),
     });
-  const change = (kind: "rename" | "delete", node: GraphRiverNodeVm, places?: readonly Place[]) => {
+  const change = (
+    kind: "rename" | "delete" | "leave-out",
+    node: GraphRiverNodeVm,
+    places?: readonly Place[],
+  ) => {
     const at = places ?? (atlas === null ? [] : onMap(atlas.placesOf(node.id)));
     setActionDialog(
       kind === "rename"
@@ -3300,6 +3312,17 @@ export default function RiverView({
     frame?.path[0]?.id === node.id
       ? []
       : [
+          ...(shell?.leftOut && node.kind === "Collection"
+            ? [
+                {
+                  kind: "item" as const,
+                  id: `leave-out-${id}`,
+                  label: "Leave out of the search…",
+                  icon: <Search className="size-3.5" />,
+                  onSelect: () => change("leave-out", node),
+                },
+              ]
+            : []),
           {
             kind: "item",
             id: `rename-${id}`,
@@ -3660,6 +3683,8 @@ export default function RiverView({
         data-motion={ambience.motion ? "full" : "reduce"}
         data-light={ambience.light}
         data-ambient={ambience.ambient}
+        onKeyDownCapture={wentOn}
+        onPointerDownCapture={wentOn}
         onKeyDown={onViewKeyDown}
         onMouseUp={(event) => {
           const step = modalOpen ? null : pointerStep(event.nativeEvent);
@@ -3859,6 +3884,7 @@ export default function RiverView({
                   }
                   onFlagMenu={openFlagMenu}
                   place={placeHere}
+                  answerStone={answerStone}
                   feature={feature}
                   onlyFresh={walk.standing?.onlyFresh ?? false}
                   onOnlyFresh={walk.setOnlyFresh}
@@ -3951,8 +3977,8 @@ export default function RiverView({
                 />
               )}
             </nav>
-            {inspectorOpen && picked !== null && picked.placed === null && (
-              <FileInspector
+            {answerStone !== null && inspectorOpen && picked !== null && picked.placed === null && (
+              <answerStone.FileInspector
                 hit={picked}
                 canOpen={canOpenFound(picked)}
                 onOpen={() => openFound(picked)}
@@ -4013,7 +4039,9 @@ export default function RiverView({
               )}
           </div>
         </div>
-        <RiverContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
+        {RiverMenu !== null && (
+          <RiverMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
+        )}
         {/* Outside the map: a key or a press on the note is the note's. */}
         {related !== null && RelationNote !== null && (
           <RelationNote
@@ -4030,6 +4058,7 @@ export default function RiverView({
             client={client}
             domain={atlas.drives[0]}
             filesShell={shell?.files}
+            leftOut={shell?.leftOut}
             onClose={() => setActionDialog(null)}
             onComplete={(outcome) => {
               const left = settleOutcome(outcome);

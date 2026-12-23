@@ -4,7 +4,7 @@
  * alone.
  */
 import { act, renderHook } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CoreClient } from "@/lib/core";
 import type {
   Cypher,
@@ -23,7 +23,7 @@ import {
   TEAM_DOMAIN,
 } from "../../../../dev/river-fixture";
 import { growSearch, searchNodes } from "../../../../dev/river-search-fixture";
-import { Atlas, driveKey } from "../atlas";
+import { Atlas, byQuery, driveKey } from "../atlas";
 import { NO_QUESTION, type SearchQuestion } from "../search-question";
 import type { RiverTick } from "../use-river";
 import type { SearchAnswer } from "../use-search";
@@ -126,6 +126,8 @@ function seen(state: "visible" | "hidden") {
   act(() => void document.dispatchEvent(new Event("visibilitychange")));
 }
 
+// What asks a query comes with the first one, and no clock of a test's moves that on.
+beforeAll(() => byQuery());
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   resetRiverFixture();
@@ -554,6 +556,7 @@ describe("what stands on the search stone", () => {
     problem: null,
     error: null,
     partial: null,
+    slow: [],
     away: [],
     nowhere: false,
     more: false,
@@ -585,6 +588,7 @@ describe("what stands on the search stone", () => {
     expect(left({ index: building })).toBeNull();
     expect(left({ nowhere: true, away: ["tgdrive"] })).toBeNull();
     expect(left({ partial: "keeper could not read tgdrive here." })).toBeNull();
+    expect(left({ slow: ["tgdrive"] })).toBeNull();
     expect(left({ gone: { id: "n-plans", title: "Harbor plans" } })).toBeUndefined();
   });
 });

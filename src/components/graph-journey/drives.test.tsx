@@ -5,7 +5,7 @@
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphEditInput, ViewNode } from "@/lib/core/gen/operations";
 import { openedLinkStore } from "@/lib/links/open-link";
@@ -16,6 +16,7 @@ import {
   RIVER_DRIVES,
   RIVER_IDS,
   riverFrame,
+  shapeRiver,
   TEAM_DOMAIN,
   TEAM_IDS,
 } from "../../../dev/river-fixture";
@@ -31,11 +32,15 @@ import {
   resetDriveIconsForTest,
 } from "./drive-icons";
 import { driveLetters } from "./drive-marks";
+import { RIVER_MENU } from "./pressed";
 import RiverView, { resetFollowedLinksForTest } from "./river-view";
 import type { JourneyShell } from "./shell-port";
 import { FIRST_WAIT_MS } from "./use-river";
 
 const PICTURE = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"/>';
+
+// A menu comes with its press (`pressed.test.tsx`): here it is there at once.
+beforeAll(() => RIVER_MENU.load());
 
 function rig(options: RiverTransportOptions = {}): RiverTransport {
   const transport = riverTransport({ domains: RIVER_DRIVES, ...options });
@@ -117,6 +122,35 @@ describe("one map of every drive", () => {
     ).toEqual(["All drives", "Agents"]);
     fireEvent.click(within(crumbs).getByRole("button", { name: "All drives" }));
     await screen.findByRole("list", { name: "All drives entries" });
+  });
+
+  it("draws one module of two drives as one stone, above a module of a higher number", async () => {
+    rig();
+    shapeRiver();
+    await opened();
+    const both = ["tgdrive", "neuradrive"];
+    expect(bank()).toEqual([
+      ["inbox", both],
+      ["calendar", ["tgdrive"]],
+      ["tasks", ["tgdrive"]],
+      // Called "Handbook" in the second drive.
+      ["wiki", both],
+    ]);
+    const listed = (stone: string) =>
+      [
+        ...screen
+          .getByRole("list", { name: `${stone} entries` })
+          .querySelectorAll(".journey-face-name"),
+      ].map((name) => name.textContent);
+    // Without a word of the title it has in the other drive.
+    const shown = listed("All drives");
+    expect(shown.slice(0, 5)).toEqual(["inbox", "calendar", "tasks", "wiki", "media"]);
+    expect(shown).not.toContain("Handbook");
+    await enter("wiki");
+    // A page with a number, then what has none: the first drive's in its own order.
+    await waitFor(() =>
+      expect(listed("wiki")).toEqual(["Start here", "journal", "study", "product", "Harbor notes"]),
+    );
   });
 
   // BUG-03, BUG-06 (bug 4.6): the frame of a merged stone does not say which note was asked for.
@@ -324,8 +358,8 @@ describe("a drive taken off the map", () => {
     await waitFor(() => expect(toggle("tgdrive")).toHaveAttribute("aria-pressed", "false"));
     expect(bank()).toEqual([
       ["Session records", ["neuradrive"]],
-      ["agents", ["neuradrive"]],
       ["Company wiki", ["neuradrive"]],
+      ["agents", ["neuradrive"]],
       ["settings", ["neuradrive", "makidrive"]],
     ]);
     fireEvent.click(entry(/^neuradrive/));
@@ -367,7 +401,7 @@ describe("a drive taken off the map", () => {
     });
     await opened();
     fireEvent.click(toggle("tgdrive"));
-    await waitFor(() => expect(bank()[1]).toEqual(["agents", ["neuradrive"]]));
+    await waitFor(() => expect(bank()[2]).toEqual(["agents", ["neuradrive"]]));
     await enter("agents");
     fireEvent.contextMenu(current(), { clientX: 200, clientY: 200 });
     fireEvent.click(await screen.findByRole("menuitem", { name: "Delete…" }));

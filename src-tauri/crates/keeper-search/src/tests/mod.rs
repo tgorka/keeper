@@ -6,6 +6,7 @@
 mod across;
 mod answers;
 mod changes;
+mod left_out;
 mod meanings;
 mod nearest;
 mod order;
@@ -48,6 +49,8 @@ pub struct Bytes {
     news: Mutex<(Option<News>, Option<Waker>)>,
     /// The lease of what is lent.
     lease: Mutex<Option<Lease>>,
+    /// How often what is needed no more was to go.
+    pub tidied: AtomicU64,
 }
 
 impl Bytes {
@@ -122,6 +125,10 @@ impl Texts for Bytes {
                 Poll::Pending
             }
         }
+    }
+
+    fn tidy(&self, _: &dyn Fn() -> bool) {
+        self.tidied.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -260,6 +267,11 @@ impl World {
         }]);
     }
 
+    /// The drive's document of what it leaves out of the search.
+    pub fn rules(&self, text: &str) {
+        self.write(vec![rules_row(DB, text)]);
+    }
+
     pub fn source(&self) -> Source {
         Source {
             database: DB.to_owned(),
@@ -273,6 +285,7 @@ impl World {
         Domain {
             server: SERVER.to_owned(),
             source: self.source(),
+            default: None,
             file: self.index_file(),
             texts: Arc::clone(&self.bytes) as Arc<dyn Texts>,
             embedder,
@@ -322,6 +335,18 @@ fn row(table: &str, values: Value) -> RowOp {
         values,
         base_version: None,
     }
+}
+
+/// The document `text` in the shared configuration of `domain`.
+pub fn rules_row(domain: &str, text: &str) -> RowOp {
+    row(
+        "config_values",
+        json!({
+            "key": "drive/search.toml", "dir": domain, "value": json!(text).to_string(),
+            "value_blob": null, "revision": 1, "issuer": "ana", "updated_at_ms": 1,
+            "author_actor": "ana", "author_client": "ana.1",
+        }),
+    )
 }
 
 /// An index to ask.

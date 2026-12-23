@@ -9,7 +9,7 @@
 //!
 //! # One command line over the list (story 123.5, MA/AD-7)
 //!
-//! Except for `serve`, `mcp`, `context-review`, `debug` and the `files`
+//! Except for `serve`, `mcp`, `context-review`, `connections`, `debug` and the `files`
 //! verbs not on the files catalogue yet ([`files::Command`], parsed under
 //! the same `files` word), verbs are generated from the catalogue ([`grammar`]);
 //! `describe [words…]` lists the operations. The mode ([`modes`]): connected
@@ -39,6 +39,8 @@ mod accounts;
 mod app_start;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod compose;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod connections;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod context_review;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -101,13 +103,16 @@ mod cli {
         /// Review context proposals on the paired device. Reads and writes one JSON object.
         #[command(subcommand)]
         ContextReview(super::context_review::Args),
+        /// What a runner asks a domain for: its connections, the run that is
+        /// due, and how it ended. In-process alone, with a token file.
+        Connections(super::connections::Args),
         /// Test-only verbs; not part of keeper-cli's surface.
         #[command(subcommand, hide = true)]
         Debug(super::debug::Args),
     }
 
     /// These commands bypass catalogue discovery and mode selection.
-    pub const FIXED: &[&str] = &["serve", "mcp", "context-review", "debug"];
+    pub const FIXED: &[&str] = &["serve", "mcp", "context-review", "connections", "debug"];
 }
 
 /// The whole command tree over `verbs`: the hand-written commands,
@@ -253,6 +258,10 @@ fn fixed(args: &[std::ffi::OsString], printer: &output::Printer) -> u8 {
         {
             return context_review::invalid(printer);
         }
+        // A runner reads one JSON line, a usage error's too.
+        Err(error) if Scan::of(args).first.as_deref() == Some("connections") => {
+            return usage(printer, &error);
+        }
         // clap's own diagnostics and code (`2`, `0` for `--help`).
         Err(error) => {
             let _ = error.print();
@@ -263,6 +272,7 @@ fn fixed(args: &[std::ffi::OsString], printer: &output::Printer) -> u8 {
         cli::Fixed::Serve(args) => serve::main(args, printer),
         cli::Fixed::Mcp(args) => mcp::main(args),
         cli::Fixed::ContextReview(args) => context_review::main(args, printer),
+        cli::Fixed::Connections(args) => connections::main(args, printer),
         cli::Fixed::Debug(args) => debug::main(args, printer),
     }
 }

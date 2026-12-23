@@ -2,14 +2,13 @@
 //! them texts of 40 MB together, 55 000 vectors. Run by hand, alone:
 //! `cargo nextest run --release -p keeper-search --run-ignored only --no-capture timed`.
 
-use std::sync::atomic::Ordering;
-
 use keeper_graph_api::GraphSearchMode;
+use keeper_settings_api::search::SearchDoc;
 use rusqlite::params;
 
 use super::*;
 use crate::store::{self, Trouble};
-use crate::{write, Passage};
+use crate::write;
 
 const FILES: u32 = 150_000;
 const TEXTS: u32 = 5_000;
@@ -77,14 +76,13 @@ fn vocabulary() -> Vec<String> {
     words
 }
 
-/// Texts with their passages and vectors, as the context engine gives them.
+/// Texts of so many passages each.
 struct Made(Vec<String>);
 
 impl Texts for Made {
     fn read(&self, entry: &Entry) -> Read {
         let mut chance = Chance(entry.id.bytes().fold(7, |n, b| n * 31 + u64::from(b)) | 1);
         let mut text = String::new();
-        let mut passages = Vec::new();
         for _ in 0..PASSAGES {
             let start = text.len();
             text.push_str("## ");
@@ -95,17 +93,17 @@ impl Texts for Made {
                 text.push_str(".\n");
             }
             text.push('\n');
-            passages.push(Passage {
-                start,
-                end: text.len(),
-                vector: Some(chance.vector()),
-            });
         }
-        Read::Text { text, passages }
+        Read::Text(text)
     }
 }
 
-struct Quick(AtomicU64);
+struct Quick;
+
+/// Always the same of one text.
+fn vector_of(text: &str) -> Vec<f32> {
+    Chance(text.bytes().fold(7, |n, b| n * 31 + u64::from(b)) | 1).vector()
+}
 
 impl Embedder for Quick {
     fn profile(&self) -> &str {
@@ -117,12 +115,10 @@ impl Embedder for Quick {
     fn query(&self, text: &str) -> Option<Vec<f32>> {
         // What the real one takes for a few words.
         std::thread::sleep(Duration::from_millis(15));
-        let mut chance = Chance(text.bytes().fold(7, |n, b| n * 31 + u64::from(b)) | 1);
-        Some(chance.vector())
+        Some(vector_of(text))
     }
-    fn passage(&self, _: &str) -> Option<Vec<f32>> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        None
+    fn passage(&self, text: &str) -> Option<Vec<f32>> {
+        Some(vector_of(text))
     }
 }
 
@@ -246,7 +242,7 @@ fn the_largest_drive_in_numbers() {
     let world = World::new();
     rows(&world, &words);
     println!("before: {}", memory());
-    let embedder: Arc<dyn Embedder> = Arc::new(Quick(AtomicU64::new(0)));
+    let embedder: Arc<dyn Embedder> = Arc::new(Quick);
     let open = || {
         let mut domain = world.domain(Some(embedder.clone()));
         domain.texts = Arc::new(Made(words.clone()));
@@ -264,7 +260,7 @@ fn the_largest_drive_in_numbers() {
                 name: String::new(),
             };
             match Made(words.clone()).read(&entry) {
-                Read::Text { text, .. } => text.len() as u64,
+                Read::Text(text) => text.len() as u64,
                 _ => 0,
             }
         })
@@ -297,6 +293,16 @@ fn the_largest_drive_in_numbers() {
         names,
         load()
     );
+    // Every passage is embedded here, by an encoder that takes no time.
+    while asked.index().meaning != GraphSearchState::Ready {
+        assert!(began.elapsed() < Duration::from_secs(600), "not embedded");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!(
+        "all is embedded within {:.1?} ({})",
+        began.elapsed(),
+        load()
+    );
     let size = |suffix: &str| {
         let mut file = world.index_file().into_os_string();
         file.push(suffix);
@@ -319,7 +325,8 @@ fn the_largest_drive_in_numbers() {
             files: true,
             graph: true,
         };
-        let moved = write::pass(drive, &mut db, both, &go_on).expect("a pass");
+        let none = SearchDoc::default();
+        let (moved, _) = write::pass(drive, &mut db, both, &none, None, &go_on).expect("a pass");
         assert!(!moved.any);
         let looking = Instant::now();
         write::look(drive, &go_on).expect("a look");
@@ -430,11 +437,6 @@ fn the_largest_drive_in_numbers() {
     );
     assert!(p95[0] <= Duration::from_millis(40), "{p95:?}");
     assert!(p95[1] <= Duration::from_millis(150), "{p95:?}");
-    assert_eq!(count, 55_000 + NODES as usize - unsaid(&asked));
+    assert_eq!(count, 55_000 + NODES as usize);
     assert!(bytes <= 40_000_000, "{bytes}");
-}
-
-/// Descriptions the encoder refused: it embeds no passage here.
-fn unsaid(asked: &Asked) -> usize {
-    asked.0.drives[0].progress().unsaid as usize
 }

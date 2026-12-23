@@ -613,7 +613,7 @@ export function longDate(date: string | null | undefined): string | null {
   return `${short} ${date.slice(0, 4)}`;
 }
 
-/** A priority band as words (RJ/AD-4). */
+/** A priority band as words (D-54). */
 export const PRIORITY_LABEL: Record<GraphRiverPriority, string> = {
   high: "High",
   normal: "Normal",

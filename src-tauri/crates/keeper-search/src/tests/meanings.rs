@@ -11,7 +11,6 @@ use crate::fold::folded;
 use crate::question::Question;
 use crate::rank::{shut_out, Wanted};
 use crate::store::Trouble;
-use crate::Passage;
 
 /// An encoder of a few ideas: words of one idea, in either language, point
 /// the same way.
@@ -23,8 +22,12 @@ pub struct Ideas {
     question: AtomicU64,
     passage: AtomicU64,
     refuses: AtomicBool,
+    /// It refuses passages alone.
+    away: AtomicBool,
     pub passages: AtomicUsize,
     pub questions: AtomicUsize,
+    /// Every passage it was given, as it was given.
+    given: Mutex<Vec<String>>,
 }
 
 const IDEAS: [&[&str]; 4] = [
@@ -47,8 +50,10 @@ impl Ideas {
             question: AtomicU64::new(0),
             passage: AtomicU64::new(0),
             refuses: AtomicBool::new(false),
+            away: AtomicBool::new(false),
             passages: AtomicUsize::new(0),
             questions: AtomicUsize::new(0),
+            given: Mutex::default(),
         })
     }
 
@@ -56,6 +61,13 @@ impl Ideas {
     pub fn slow(&self, time: Duration) {
         let time = u64::try_from(time.as_millis()).expect("short");
         self.passage.store(time, Ordering::SeqCst);
+    }
+
+    /// What it was given since this was last asked, in the order of the words.
+    pub fn given(&self) -> Vec<String> {
+        let mut given = std::mem::take(&mut *self.given.lock().expect("given"));
+        given.sort();
+        given
     }
 
     pub fn vector(text: &str) -> Vec<f32> {
@@ -96,7 +108,11 @@ impl Embedder for Ideas {
     fn passage(&self, text: &str) -> Option<Vec<f32>> {
         Self::wait(&self.passage);
         self.passages.fetch_add(1, Ordering::SeqCst);
-        let refused = self.refuses.load(Ordering::SeqCst) || text.contains(self.never);
+        let away = [&self.refuses, &self.away].map(|refuses| refuses.load(Ordering::SeqCst));
+        let refused = away.contains(&true) || text.contains(self.never);
+        if !refused {
+            self.given.lock().expect("given").push(text.to_owned());
+        }
         (!refused).then(|| Self::vector(text))
     }
 }
@@ -654,69 +670,11 @@ fn another_profile_replaces_the_vectors_and_keeps_the_words() {
     assert_eq!(titles(&hits), ["pies.md"]);
 }
 
+/// Before E02-REQ-19 a passage was found again in another file and under
+/// another name, since neither was among its words. Now both are, so only one
+/// that moved within its file is.
 #[test]
-fn vectors_that_came_with_a_text_are_used_as_they_are() {
-    let world = World::new();
-    let text = "Pierwsza część mówi o czymś innym niż druga. Druga część mówi zaś o morzu.";
-    world.file(10, ROOT, "gotowe.md", text);
-    let half = text.find("Druga").expect("a second half");
-    // Ranges that overlap, as the context engine's do.
-    let from = text[..half - 1].rfind(' ').expect("a word");
-    let passage = |start, end, about: &str| Passage {
-        start,
-        end,
-        vector: Some(Ideas::vector(about)),
-    };
-    world.bytes.answer(
-        &id(10),
-        Read::Text {
-            text: text.to_owned(),
-            passages: vec![passage(0, half, "dog"), passage(from, text.len(), "ship")],
-        },
-    );
-    let ideas = Ideas::new("ideas-1");
-    let asked = world.built(Some(ideas.clone()));
-    assert_eq!(ideas.passages.load(Ordering::SeqCst), 0);
-    let hits = asked.hits(GraphSearchMode::Meaning, "a ship");
-    assert!(plain(&hits[0].passage).ends_with("Druga część mówi zaś o morzu."));
-    let hits = asked.hits(GraphSearchMode::Meaning, "a dog");
-    assert!(plain(&hits[0].passage).starts_with("Pierwsza część"));
-    // The words of an overlap are there once.
-    assert_eq!(asked.words("innym niz druga"), ["gotowe.md"]);
-}
-
-#[test]
-fn a_range_with_no_vector_or_a_wrong_one_is_embedded_here() {
-    let world = World::new();
-    let text = "Statek wyszedł w morze przed świtem i nie wrócił do portu.";
-    let answer = |n: u32, passages| {
-        world.file(n, ROOT, &format!("{n}.md"), format!("{text} {n}"));
-        let text = format!("{text} {n}");
-        world.bytes.answer(&id(n), Read::Text { text, passages });
-    };
-    let passage = |start, end, vector| Passage { start, end, vector };
-    let end = text.len() + 3;
-    answer(10, vec![passage(0, end, None)]);
-    answer(11, vec![passage(0, end, Some(vec![1.0; WIDTH + 1]))]);
-    answer(12, vec![passage(0, end, Some(vec![0.0; WIDTH]))]);
-    // Past the end, and inside a letter: these ranges are of another text.
-    answer(13, vec![passage(0, 9_999, Some(vec![1.0; WIDTH]))]);
-    answer(
-        14,
-        vec![passage(
-            0,
-            "Statek wyszed".len() + 1,
-            Some(vec![1.0; WIDTH]),
-        )],
-    );
-    let ideas = Ideas::new("ideas-1");
-    let asked = world.built(Some(ideas.clone()));
-    assert_eq!(ideas.passages.load(Ordering::SeqCst), 5);
-    assert_eq!(asked.hits(GraphSearchMode::Meaning, "a ship").len(), 5);
-}
-
-#[test]
-fn a_passage_that_moved_is_not_embedded_again() {
+fn a_passage_that_moved_within_its_file_is_not_embedded_again() {
     let world = World::new();
     let part = |title: &str, about: &str| {
         format!(
@@ -730,19 +688,301 @@ fn a_passage_that_moved_is_not_embedded_again() {
     let asked = world.built(Some(ideas.clone()));
     assert_eq!(ideas.passages.load(Ordering::SeqCst), 2);
 
-    // Reordered, with one more; renamed; the first moved to another file.
+    // Reordered, with one more.
     world.file(10, ROOT, "jeden.md", format!("{ship}{bread}{dog}"));
     until("the new one", || {
         titles(&asked.hits(GraphSearchMode::Meaning, "bread")) == ["jeden.md"]
     });
     assert_eq!(ideas.passages.load(Ordering::SeqCst), 3);
+    // Renamed, and the last of them moved to another file.
     world.file(10, ROOT, "dwa.md", format!("{ship}{bread}"));
     world.file(11, ROOT, "trzy.md", &dog);
     until("each where it is now", || {
         titles(&asked.hits(GraphSearchMode::Meaning, "a dog")) == ["trzy.md"]
             && titles(&asked.hits(GraphSearchMode::Meaning, "a ship")) == ["dwa.md"]
+            && asked.index().meaning == GraphSearchState::Ready
     });
-    assert_eq!(ideas.passages.load(Ordering::SeqCst), 3);
+    let given = ideas.given();
+    let under = |name: &str| given.iter().filter(|g| g.starts_with(name)).count();
+    assert_eq!((under("jeden\n"), under("trzy\n")), (3, 1));
+    // Its text may be read a pass after its name: then the third is embedded
+    // under the new name too, and goes.
+    assert!((2..=3).contains(&under("dwa\n")), "{given:?}");
+}
+
+/// Words that mean nothing to [`Ideas`].
+const PLAIN: &str = "To zdanie stoi tutaj zupełnie bez powodu.";
+
+/// E02-REQ-19: where the file is, its tags, its title and its L0 stand before
+/// the heading and the text, for the encoder alone.
+#[test]
+fn a_passage_is_embedded_under_the_lead_of_its_file() {
+    let world = World::new();
+    world.folder(2, ROOT, "wiki");
+    world.folder(3, 2, "study");
+    let text = "# Godziny otwarcia\n\nOd szóstej do południa, codziennie.\n";
+    world.file(10, 3, "p-01.md", text);
+    world.file(11, 3, "umowa najmu.md", PLAIN);
+    world.file(12, ROOT, "luzem.md", PLAIN);
+    world.node(50, "Piekarnia", "Najlepszy chleb w mieście.", json!({}));
+    world.tag(60, "product/benchmarks", 50);
+    world.tag(62, "courses", 50);
+    world.bind(10, 50);
+    // Of another domain, though the replica has it: it names the same file.
+    let stranger = json!({
+        "graph": "obcy", "id": id(51), "kind": "Resource", "title": "Cudzy tytuł",
+        "description": "Cudzy opis", "description_source_id": null, "properties": "{}",
+        "lifecycle": "active", "merged_into_id": null, "revision": "1",
+        "lifecycle_revision": "1", "created_event_id": "e", "updated_event_id": "e",
+        "author_actor": "server", "author_client": "server",
+    });
+    let bound = json!({
+        "entry_id": id(11), "graph": "obcy", "node_id": id(51), "node_kind": "Resource",
+    });
+    world.write(vec![row("kg_nodes", stranger), row("kg_file_refs", bound)]);
+    let ideas = Ideas::new("ideas-1");
+    let asked = world.built(Some(ideas.clone()));
+    let mut wanted = vec![
+        "wiki › study\ncourses, product/benchmarks\nPiekarnia\nNajlepszy chleb w mieście.\n\n\
+         Godziny otwarcia\n\n# Godziny otwarcia\n\nOd szóstej do południa, codziennie."
+            .to_owned(),
+        format!("wiki › study\numowa najmu\n\n{PLAIN}"),
+        format!("luzem\n\n{PLAIN}"),
+        // The node itself, by its description.
+        "Piekarnia\n\nNajlepszy chleb w mieście.".to_owned(),
+    ];
+    wanted.sort();
+    assert_eq!(ideas.given(), wanted);
+    // What is shown and matched is the text.
+    let hits = asked.hits(GraphSearchMode::Meaning, "a bakery");
+    assert_eq!(titles(&hits), ["Piekarnia"]);
+    let hits = asked.hits(GraphSearchMode::Words, "szóstej");
+    assert!(plain(&hits[0].passage).contains("Od szóstej do południa"));
+    assert!(!plain(&hits[0].passage).contains("Najlepszy"));
+    assert_eq!(asked.words("\"mieście Godziny\""), [""; 0]);
+}
+
+/// E02-REQ-19: a file is found by what its folder, its title or its L0 means,
+/// when nothing in its text says so.
+#[test]
+fn a_file_is_found_by_the_meaning_of_what_stands_before_it() {
+    let world = World::new();
+    world.folder(2, ROOT, "morze");
+    world.file(10, 2, "a.md", PLAIN);
+    world.file(11, ROOT, "b.md", PLAIN);
+    world.node(51, "Pies", "", json!({}));
+    world.bind(11, 51);
+    world.file(12, ROOT, "c.md", PLAIN);
+    world.node(52, "Kwit", "Zwrot pieniędzy", json!({}));
+    world.bind(12, 52);
+    world.file(13, ROOT, "d.md", PLAIN);
+    let asked = world.built(Some(Ideas::new("ideas-1")));
+    for (question, title) in [("a ship", "a.md"), ("a dog", "Pies"), ("my refund", "Kwit")] {
+        let hits = asked.hits(GraphSearchMode::Meaning, question);
+        assert_eq!(titles(&hits), [title], "{question}");
+        assert_eq!(hits[0].reasons, [GraphSearchReason::Meaning]);
+    }
+    let hits = asked.hits(GraphSearchMode::Meaning, "a ship");
+    assert_eq!(plain(&hits[0].passage), PLAIN, "the text itself is shown");
+}
+
+/// The promise of [`Embedder::passage`], whatever stands before a passage.
+#[test]
+fn the_encoder_is_never_given_more_than_was_promised() {
+    let world = World::new();
+    let long = "żółć".repeat(400);
+    world.folder(2, ROOT, &long);
+    let heading = "ł".repeat(140);
+    let body = "ạạạạ ".repeat(700);
+    let text = format!("# {heading}\n\n## {heading}\n\n### {heading}\n\n{body}");
+    world.file(10, 2, "a.md", text);
+    world.node(50, &long, &long, json!({}));
+    world.tag(60, &long, 50);
+    world.bind(10, 50);
+    let ideas = Ideas::new("ideas-1");
+    let _asked = world.built(Some(ideas.clone()));
+    let given = ideas.given();
+    let longest = given.iter().map(|g| g.chars().count()).max();
+    assert!(
+        (4_500..=5_100).contains(&longest.expect("one")),
+        "{longest:?}"
+    );
+    assert!(given.iter().all(|g| g.len() < 20 * 1024));
+}
+
+/// E02-REQ-19: an L1 is not read, so with every one of them gone nothing is
+/// embedded and every question has the answer it had.
+#[test]
+fn an_overview_is_never_read_and_never_missed() {
+    let world = drive();
+    let overview = |n: u32| {
+        json!({"okf:generator": "okf.describe",
+               "okf:summary": {"$ref": {"entity_type": "content", "id": id(n), "revision": "1"}}})
+    };
+    world.node(51, "Umowa", "Umowa najmu", overview(80));
+    world.bind(10, 51);
+    world.write(vec![row(
+        "kg_contents",
+        json!({"id": id(80), "graph": DB, "owner_node_id": id(51), "revision": "1",
+               "body": json!({"text": "Tylko streszczenie mówi: hipopotam."}).to_string(),
+               "created_event_id": "e", "updated_event_id": "e",
+               "author_actor": "server", "author_client": "server"}),
+    )]);
+    let ideas = Ideas::new("ideas-1");
+    let asked = world.built(Some(ideas.clone()));
+    let given = ideas.given();
+    assert!(given.len() >= 5, "{given:?}");
+    assert!(given.iter().all(|g| !g.contains("hipopotam")), "{given:?}");
+    let all = |asked: &Asked| {
+        let mut found = Vec::new();
+        for text in [
+            "zwrot kaucji",
+            "a refund",
+            "the dog",
+            "bread",
+            "umowa",
+            "hipopotam",
+        ] {
+            for mode in [
+                GraphSearchMode::Words,
+                GraphSearchMode::Meaning,
+                GraphSearchMode::Best,
+            ] {
+                found.push(asked.hits(mode, text));
+            }
+        }
+        found
+    };
+    assert_eq!(asked.words("hipopotam"), [""; 0]);
+    let before = all(&asked);
+    world.delete("kg_contents", 80);
+    world.node(
+        51,
+        "Umowa",
+        "Umowa najmu",
+        json!({"okf:generator": "okf.describe"}),
+    );
+    // A later change that is seen: the one before it was as well.
+    world.file(90, ROOT, "znak.csv", "latarnia");
+    asked.until_words("latarnia", &["znak.csv"]);
+    asked.until_built();
+    assert_eq!(all(&asked), before);
+    assert_eq!(ideas.given(), [""; 0], "nothing is embedded for it");
+}
+
+/// E02-REQ-19: what changes a file's lead has its passages embedded again, and
+/// nobody else's.
+#[test]
+fn only_what_stands_under_a_changed_lead_is_embedded_again() {
+    let world = World::new();
+    world.folder(2, ROOT, "Praca");
+    world.file(10, 2, "a.md", PLAIN);
+    world.file(11, ROOT, "b.md", PLAIN);
+    world.node(50, "Kartka", "Kartka z domu", json!({}));
+    let ideas = Ideas::new("ideas-1");
+    let asked = world.built(Some(ideas.clone()));
+    let read = world.bytes.asked().len();
+    assert_eq!(ideas.given().len(), 3);
+    let given = |what: &str, wanted: &[&str]| {
+        until(what, || {
+            ideas.given.lock().expect("given").len() >= wanted.len()
+        });
+        asked.until_built();
+        // Past another pass, which finds nothing more to do.
+        std::thread::sleep(Duration::from_millis(1_300));
+        let wanted: Vec<String> = wanted.iter().map(|&lead| lead.to_owned()).collect();
+        assert_eq!(ideas.given(), wanted, "{what}");
+    };
+    let under = |lead: &str| format!("{lead}\n\n{PLAIN}");
+
+    world.folder(2, ROOT, "Morze");
+    given("a folder's name", &[&under("Morze\na")]);
+    world.file(10, 2, "c.md", PLAIN);
+    given("a file's name", &[&under("Morze\nc")]);
+    world.bind(10, 50);
+    given("a node", &[&under("Morze\nKartka\nKartka z domu")]);
+    world.node(50, "List", "Kartka z domu", json!({}));
+    given(
+        "its title",
+        &[
+            "List\n\nKartka z domu",
+            &under("Morze\nList\nKartka z domu"),
+        ],
+    );
+    world.tag(60, "dom", 50);
+    given("a tag", &[&under("Morze\ndom\nList\nKartka z domu")]);
+    world.node(50, "List", "Kartka z pracy", json!({}));
+    given(
+        "its description",
+        &[
+            "List\n\nKartka z pracy",
+            &under("Morze\ndom\nList\nKartka z pracy"),
+        ],
+    );
+    // A property is searched by its words, and is no part of a lead.
+    world.node(50, "List", "Kartka z pracy", json!({"status": "nowy"}));
+    asked.until_words("nowy", &["List"]);
+    given("a property", &[]);
+    // As it was a moment ago: that vector is still held.
+    world.delete("kg_file_refs", 10);
+    until("it is a file of nothing", || asked.words("c") == ["c.md"]);
+    given("no node any more", &[]);
+    world.file(12, ROOT, "d.csv", "jeden;dwa");
+    asked.until_words("dwa", &["d.csv"]);
+    given("another file", &[]);
+    assert_eq!(world.bytes.asked().len(), read + 1, "no text is read again");
+    let hits = asked.hits(GraphSearchMode::Meaning, "a ship");
+    assert_eq!(titles(&hits), ["c.md"]);
+}
+
+/// E02-REQ-19: until a passage is embedded under its new lead the vector it
+/// had answers; and past a restart its words alone.
+#[test]
+fn the_old_vector_answers_until_the_new_one_is_there() {
+    let world = World::new();
+    world.folder(2, ROOT, "Praca");
+    world.file(
+        10,
+        2,
+        "a.md",
+        "Rano spacer, a wieczorem drugi: pies to lubi.",
+    );
+    let ideas = Ideas::new("ideas-1");
+    let asked = world.built(Some(ideas.clone()));
+    let dog = |asked: &Asked| titles(&asked.hits(GraphSearchMode::Meaning, "a dog"));
+    let ship = |asked: &Asked| titles(&asked.hits(GraphSearchMode::Meaning, "the sea of a ship"));
+    let unsaid = |asked: &Asked| asked.0.drives[0].progress().unsaid;
+    let held = |asked: &Asked| {
+        let memory = asked.0.drives[0].memory();
+        memory.vectors.as_ref().expect("vectors").len()
+    };
+    assert_eq!((dog(&asked).len(), ship(&asked).len()), (1, 0));
+
+    ideas.away.store(true, Ordering::SeqCst);
+    world.folder(2, ROOT, "Morze morze morze");
+    until("it is to be embedded", || unsaid(&asked) == 1);
+    assert_eq!(asked.index().meaning, GraphSearchState::Building);
+    assert_eq!((dog(&asked).len(), ship(&asked).len()), (1, 0), "as before");
+    ideas.away.store(false, Ordering::SeqCst);
+    until("the new one", || ship(&asked) == ["a.md"]);
+    assert_eq!(
+        (held(&asked), unsaid(&asked)),
+        (1, 0),
+        "one took the other's place"
+    );
+
+    ideas.away.store(true, Ordering::SeqCst);
+    world.folder(2, ROOT, "Chleb");
+    until("it is to be embedded", || unsaid(&asked) == 1);
+    drop(asked);
+    let asked = world.follow(Some(ideas.clone()));
+    assert_eq!((held(&asked), unsaid(&asked)), (0, 1));
+    let ranking = asked.rank(GraphSearchMode::Best, "spacer");
+    assert_eq!(titles(&ranking.ranked), ["a.md"]);
+    assert_eq!(ranking.ranked[0].reasons, [GraphSearchReason::Words]);
+    ideas.away.store(false, Ordering::SeqCst);
+    asked.until_built();
+    assert_eq!((held(&asked), dog(&asked).len()), (1, 1));
 }
 
 /// Domains share an encoder: a question is asked of it once for all three.

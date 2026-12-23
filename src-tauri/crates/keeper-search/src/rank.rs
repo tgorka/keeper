@@ -35,14 +35,14 @@ use keeper_graph_api::{
     GraphSearchMode, GraphSearchPartVm, GraphSearchReason, GraphSearchState, SearchNear,
     SearchQuestion, SearchRanked, SearchRanking, Until,
 };
-use rusqlite::{params, CachedStatement, Connection, OptionalExtension, Row};
+use rusqlite::{CachedStatement, Connection, OptionalExtension, Row};
 
 use crate::drive::{Drive, Known, Memory};
 use crate::excerpt;
 use crate::lists::{listed, Lists};
 use crate::meaning::{millionths, Near};
 use crate::question::{nearness, Has, How, Mark, Question, Unit, Words};
-use crate::store::{names_row, rows_of, thing_of, Trouble};
+use crate::store::{names_row, thing_of, Trouble};
 
 /// The things read at once before it is looked whether they are enough. In
 /// the file's order, so its pages are read once.
@@ -682,7 +682,6 @@ struct Judge<'a> {
     thing: CachedStatement<'a>,
     files: CachedStatement<'a>,
     passage: CachedStatement<'a>,
-    meaning: CachedStatement<'a>,
 }
 
 /// Where a word counts as what: in a name, in words, in a folder's path.
@@ -775,11 +774,6 @@ impl<'a> Judge<'a> {
                 "SELECT {COLUMNS} FROM things WHERE home = ?1 AND home <> 0"
             ))?,
             passage: db.prepare_cached("SELECT heading, text FROM passages WHERE id = ?1")?,
-            meaning: db.prepare_cached(
-                "SELECT max(m.start - p.start, 0), p.text FROM meanings m JOIN passages p \
-                 ON p.id BETWEEN ?2 AND ?3 AND p.start + octet_length(p.text) > m.start \
-                 WHERE m.id = ?1 ORDER BY p.id LIMIT 1",
-            )?,
         })
     }
 
@@ -1017,18 +1011,10 @@ impl<'a> Judge<'a> {
         if names_row(row) {
             return Ok(excerpt::opening(&shown.about));
         }
-        // The passage it begins in, or the next: ranges somebody else cut may
-        // begin in the white space between two of ours.
-        let range = rows_of(thing_of(row));
-        let passage: Option<(i64, String)> = self
-            .meaning
-            .query_row(params![row, range.start(), range.end()], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
+        let text: Option<String> = self
+            .passage
+            .query_row([row], |row| row.get("text"))
             .optional()?;
-        let text = passage
-            .as_ref()
-            .and_then(|(from, text)| text.get(usize::try_from(*from).ok()?..));
-        Ok(excerpt::opening(text.unwrap_or_default()))
+        Ok(excerpt::opening(text.as_deref().unwrap_or_default()))
     }
 }

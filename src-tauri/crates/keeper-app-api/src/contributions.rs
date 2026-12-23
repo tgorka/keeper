@@ -122,6 +122,8 @@ pub enum SettingsSectionId {
     Capture,
     /// Notes search settings section.
     NotesSearch,
+    /// What each drive leaves out of the search (D-60).
+    Search,
     /// Model providers settings section.
     ModelProviders,
     /// Sync settings section.
@@ -148,7 +150,7 @@ pub enum SettingsSectionId {
 
 impl SettingsSectionId {
     /// All settings sections in declaration order.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::Account,
         Self::DeviceName,
         Self::Encryption,
@@ -166,6 +168,7 @@ impl SettingsSectionId {
         Self::Sessions,
         Self::Capture,
         Self::NotesSearch,
+        Self::Search,
         Self::ModelProviders,
         Self::Sync,
         Self::Jobs,
@@ -200,6 +203,7 @@ impl SettingsSectionId {
             Self::Sessions => "sessions",
             Self::Capture => "capture",
             Self::NotesSearch => "notes-search",
+            Self::Search => "search",
             Self::ModelProviders => "model-providers",
             Self::Sync => "sync",
             Self::Jobs => "jobs",
@@ -316,6 +320,34 @@ pub const EXPORT_FILE_FILL: &str = "export.file";
 
 /// Fill: Attach to note on Files' selection; its component id is its own id.
 pub const ATTACH_TO_NOTE_FILL: &str = "notes.attach-to-note";
+
+/// Slot: what a module says on its node, given to the map as data
+/// (graph-modules E03 S1). A node's `keeper:module` picks its fills by their
+/// ids: `<module>.view` here, `<module>.create`, `.settings` and `.open` in
+/// the three below. All four hand every fill one set of props
+/// (`NodeSlotProps` in `src/lib/contributions/nodes.tsx`).
+pub const NODE_VIEW_SLOT: &str = "node/view/v1";
+
+/// Slot: what a module can make new on its node.
+pub const NODE_CREATE_SLOT: &str = "node/create/v1";
+
+/// Slot: a module's settings, on its node.
+pub const NODE_SETTINGS_SLOT: &str = "node/settings/v1";
+
+/// Slot: how a module opens a node; the one of the four that draws.
+pub const NODE_OPEN_SLOT: &str = "node/open/v1";
+
+/// Fill: what Recordings says on a node of the module `recordings`; its
+/// component id is its own id.
+pub const RECORDINGS_VIEW_FILL: &str = "recordings.view";
+
+/// Fill: what the calendar says on a node of the module `calendar` (D-62); its
+/// component id is its own id.
+pub const CALENDAR_VIEW_FILL: &str = "calendar.view";
+
+/// Fill: the start of a recording on such a node, into the drive the person
+/// chooses (graph-modules E03 S3); its component id is its own id.
+pub const RECORDINGS_CREATE_FILL: &str = "recordings.create";
 
 /// The modules whose slots the app module fills: `files`, the host of
 /// Files' header (story 123.7), optional so a list without it still starts.
@@ -525,6 +557,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             sections: &[
                 SettingsSectionId::Capture.id(),
                 SettingsSectionId::NotesSearch.id(),
+                SettingsSectionId::Search.id(),
                 SettingsSectionId::ModelProviders.id(),
             ],
         },
@@ -670,6 +703,12 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             condition: Condition::ALWAYS,
         },
         SettingsSectionContribution {
+            id: SettingsSectionId::Search.id(),
+            category: SettingsCategoryId::Notes.id(),
+            component: SettingsSectionId::Search.id(),
+            condition: Condition::ALWAYS,
+        },
+        SettingsSectionContribution {
             id: SettingsSectionId::ModelProviders.id(),
             category: SettingsCategoryId::Notes.id(),
             component: SettingsSectionId::ModelProviders.id(),
@@ -762,6 +801,28 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             agents: false,
             order: &[EXPORT_FILE_FILL],
         },
+        // A node's four, declared here because neither the map nor a feature
+        // that stands on it is a module of the runtime.
+        SlotDecl {
+            id: NODE_VIEW_SLOT,
+            agents: false,
+            order: &[RECORDINGS_VIEW_FILL, CALENDAR_VIEW_FILL],
+        },
+        SlotDecl {
+            id: NODE_CREATE_SLOT,
+            agents: false,
+            order: &[RECORDINGS_CREATE_FILL],
+        },
+        SlotDecl {
+            id: NODE_SETTINGS_SLOT,
+            agents: false,
+            order: &[],
+        },
+        SlotDecl {
+            id: NODE_OPEN_SLOT,
+            agents: false,
+            order: &[],
+        },
     ],
     fills: &[
         SlotFill {
@@ -775,6 +836,27 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             id: ATTACH_TO_NOTE_FILL,
             slot: FILES_SELECTION_ACTIONS_SLOT,
             component: ATTACH_TO_NOTE_FILL,
+            condition: Condition::ALWAYS,
+        },
+        // Always: it says by itself what this device can record and holds.
+        SlotFill {
+            id: RECORDINGS_VIEW_FILL,
+            slot: NODE_VIEW_SLOT,
+            component: RECORDINGS_VIEW_FILL,
+            condition: Condition::ALWAYS,
+        },
+        // Always: without a node of its module it is not on this device.
+        SlotFill {
+            id: CALENDAR_VIEW_FILL,
+            slot: NODE_VIEW_SLOT,
+            component: CALENDAR_VIEW_FILL,
+            condition: Condition::ALWAYS,
+        },
+        // Always, as its view: where nothing can be recorded it says why.
+        SlotFill {
+            id: RECORDINGS_CREATE_FILL,
+            slot: NODE_CREATE_SLOT,
+            component: RECORDINGS_CREATE_FILL,
             condition: Condition::ALWAYS,
         },
     ],
@@ -848,12 +930,53 @@ mod tests {
         assert_eq!(SettingsCategoryId::ALL.len(), 10);
         assert_eq!(CONTRIBUTIONS.category_order.len(), 10);
         assert_eq!(CONTRIBUTIONS.categories.len(), 10);
-        assert_eq!(SettingsSectionId::ALL.len(), 28);
-        assert_eq!(CONTRIBUTIONS.sections.len(), 28);
+        assert_eq!(SettingsSectionId::ALL.len(), 29);
+        assert_eq!(CONTRIBUTIONS.sections.len(), 29);
         assert_eq!(PanelKind::ALL.len(), 3);
         assert_eq!(CONTRIBUTIONS.panel_kinds.len(), 3);
-        // Files' header slot is the files module's since 123.7.
-        assert_eq!(CONTRIBUTIONS.slots.len(), 1);
-        assert_eq!(CONTRIBUTIONS.fills.len(), 2);
+        // Files' header slot is the files module's since 123.7; a node has four.
+        assert_eq!(CONTRIBUTIONS.slots.len(), 5);
+        assert_eq!(CONTRIBUTIONS.fills.len(), 5);
+    }
+
+    /// E03-REQ-01, E03-REQ-03: a node's four slots take modules' fills alone,
+    /// and each fill is named by the `keeper:module` it draws and by its slot.
+    #[test]
+    fn a_node_has_four_slots_and_its_module_names_their_fills() {
+        let node: Vec<&SlotDecl> = CONTRIBUTIONS
+            .slots
+            .iter()
+            .filter(|slot| slot.id.starts_with("node/"))
+            .collect();
+        let ids: Vec<&str> = node.iter().map(|slot| slot.id).collect();
+        assert_eq!(
+            ids,
+            [
+                "node/view/v1",
+                "node/create/v1",
+                "node/settings/v1",
+                "node/open/v1"
+            ],
+        );
+        assert!(node.iter().all(|slot| !slot.agents));
+        let fills: Vec<&SlotFill> = CONTRIBUTIONS
+            .fills
+            .iter()
+            .filter(|fill| ids.contains(&fill.slot))
+            .collect();
+        assert!(!fills.is_empty());
+        for fill in fills {
+            let (module, place) = fill.id.split_once('.').expect("<module>.<place>");
+            assert_eq!(fill.slot, format!("node/{place}/v1"), "{}", fill.id);
+            // The contract's grammar of a `keeper:module`.
+            assert!(
+                module.starts_with(|c: char| c.is_ascii_lowercase())
+                    && module
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+                "{}",
+                fill.id,
+            );
+        }
     }
 }

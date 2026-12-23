@@ -2170,7 +2170,8 @@ fn proposal_answer(client: &GraphClient, id: &str) -> Value {
 /// origin (a marked content, `in_use` while its owner still names it) and,
 /// apart from it, whether it is its owner's generated summary now by *How a
 /// reader tells* (`summary`). A person-edited summary is model-written and in
-/// use, but not a generated summary (117.3-AC4, AC17).
+/// use, but not a generated summary (117.3-AC4, AC17). A generated summary
+/// made from a conversation says so (`conversation`, absent otherwise).
 fn content_mark(content: &Map<String, Value>, owner: Option<&Map<String, Value>>) -> Value {
     use crate::protocol::generated::read_node;
     use crate::protocol::walk::GeneratedField;
@@ -2181,9 +2182,15 @@ fn content_mark(content: &Map<String, Value>, owner: Option<&Map<String, Value>>
         (Some(node), Some(id)) => crate::marks::names_content(node, id),
         _ => false,
     };
-    let summary =
-        owner.is_some_and(|node| read_node(node, Some(content), None).has(GeneratedField::Summary));
-    json!({"in_use": in_use, "summary": summary})
+    let reading = owner.map(|node| read_node(node, Some(content), None));
+    let summary = reading
+        .as_ref()
+        .is_some_and(|reading| reading.has(GeneratedField::Summary));
+    let mut mark = json!({"in_use": in_use, "summary": summary});
+    if summary && reading.is_some_and(|reading| reading.conversation) {
+        mark["conversation"] = json!(true);
+    }
+    mark
 }
 
 /// A walking read's answer: the server's page, or why there is none. With
@@ -3283,6 +3290,18 @@ pub(crate) mod tests {
             content_mark(&content("1"), Some(owner)),
             json!({"in_use": true, "summary": true})
         );
+        // E02-REQ-21: its text comes from a conversation while it is the
+        // generated summary, and no longer once a person rewrote it.
+        let mut marked = owner.clone();
+        marked["properties"]["keeper:source_kind"] = json!("conversation");
+        assert_eq!(
+            content_mark(&content("1"), Some(&marked)),
+            json!({"in_use": true, "summary": true, "conversation": true})
+        );
+        assert_eq!(
+            content_mark(&content("2"), Some(&marked)),
+            json!({"in_use": true, "summary": false})
+        );
     }
 
     /// A server's reads, scripted per descriptor and params: the only state
@@ -3497,6 +3516,29 @@ pub(crate) mod tests {
         );
         assert_eq!(answer["generated"]["stale"], json!(false));
         assert_eq!(answer["generated"]["model"], json!("test-model"));
+        assert_eq!(answer["generated"]["conversation"], json!(false));
+    }
+
+    /// E02-REQ-21: a node whose generated text carries the mark says that
+    /// it comes from a conversation.
+    #[tokio::test(flavor = "current_thread")]
+    async fn inspect_says_a_generated_text_comes_from_a_conversation() {
+        use crate::protocol::wire::{GET_CONTENT, GET_NODE, READ_STATUS};
+        let mut node = described();
+        node["properties"]["keeper:source_kind"] = json!("conversation");
+        let client = scripted(Box::new(move |descriptor, params| match descriptor {
+            GET_NODE if params["id"] == json!(NODE) => Some(json!([node.clone()])),
+            GET_CONTENT if params["id"] == json!(CONTENT) => Some(json!([summary("1")])),
+            crate::annotation::RESOLVE if resolves(params) => Some(resolved("4")),
+            READ_STATUS => Some(status_row()),
+            _ => Some(json!([])),
+        }));
+        let answer = inspect_node(client).await.expect("node");
+        assert_eq!(
+            answer["generated"]["fields"],
+            json!(["description", "summary"])
+        );
+        assert_eq!(answer["generated"]["conversation"], json!(true));
     }
 
     /// A summary a person edited on the server (revision 2) is theirs, even

@@ -27,7 +27,6 @@ import {
   type SpikeEnvironment,
   type SpikeFrame,
   type SpikeStep,
-  spikeEnvironment,
   swallowOffset,
   walkMetrics,
 } from "./spike";
@@ -35,12 +34,6 @@ import PIGMENTS from "./spike-pigments.json";
 import type { AmbientState } from "./use-ambience";
 
 const rand = (min: number, max: number) => mix(min, max, Math.random());
-
-const SCENE_Y_OFFSET: Record<LandscapeId, number> = {
-  bend: 6,
-  bridge: 0,
-  falls: -5,
-};
 
 interface Heart {
   id: number;
@@ -59,6 +52,8 @@ export interface SpikeProps {
   parentBox: Rect | undefined;
   /** Height reserved at the bottom of the map for the waterline inspector. */
   bottomReserve?: number;
+  /** The bough and the stone he may stand on. */
+  env: SpikeEnvironment;
   /** Whether ambient motion is currently running (Motion on + visible + focused). */
   ambient: AmbientState;
   /** Whether the person's Motion toggle is on (allows petting animation even on static pause). */
@@ -155,6 +150,7 @@ export function Spike({
   height,
   parentBox,
   bottomReserve = 0,
+  env,
   ambient,
   motion,
 }: SpikeProps) {
@@ -166,12 +162,10 @@ export function Spike({
   const heartSeq = useRef(0);
   const heartTimers = useRef(new Set<ReturnType<typeof setTimeout>>());
 
-  const pineSources = artSources("spike-pine");
   const posesSources = artSources("spike-poses");
   const walkSources = artSources("spike-walk");
   const leapSources = artSources("spike-leap");
 
-  const env = spikeEnvironment(width, height, parentBox, SCENE_Y_OFFSET[scene], bottomReserve);
   const envRef = useRef<SpikeEnvironment>(env);
   envRef.current = env;
 
@@ -724,21 +718,7 @@ export function Spike({
   };
 
   return (
-    <div className="journey-spike-layer" aria-hidden="true">
-      {pineSources !== null && (
-        <picture
-          className="journey-spike-pine"
-          style={{
-            left: `${env.pineLeft}px`,
-            top: `${env.pineTop}px`,
-            width: `${env.pineWidth}px`,
-          }}
-        >
-          <source type="image/avif" srcSet={pineSources.avif} sizes="25vw" />
-          <source type="image/webp" srcSet={pineSources.webp} sizes="25vw" />
-          <img src={pineSources.fallback} alt="" decoding="async" draggable={false} />
-        </picture>
-      )}
+    <>
       <div ref={footRef} className="journey-spike-shadow" />
       <canvas
         ref={birdRef}
@@ -791,6 +771,6 @@ export function Spike({
           </span>
         ))}
       </div>
-    </div>
+    </>
   );
 }

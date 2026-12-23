@@ -45,7 +45,8 @@ pub struct Entry {
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sentence: Option<String>,
-    /// A cancel's `expected_revision`: the job's revision it was written against.
+    /// The job's revision a cancel (its `expected_revision`) or the end of an attempt was
+    /// written against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_revision: Option<u64>,
     pub queued_at_ms: u64,
@@ -60,14 +61,16 @@ impl Entry {
     }
 
     /// Whether the job's row `shown` (`None`: not in the replica) already reflects this accepted
-    /// command: a submit once its row is here; a cancel once the row's revision is above
-    /// `base_revision` (0 when `None`) or its state is terminal.
+    /// command: a submit once its row is here; a cancel or the end of an attempt once the row's
+    /// revision is above `base_revision` (0 when `None`) or its state is terminal.
     pub fn reflected_by(&self, shown: Option<&Job>) -> bool {
         match self.descriptor {
             Descriptor::Submit => shown.is_some(),
-            Descriptor::Cancel => shown.is_some_and(|job| {
-                job.revision > self.base_revision.unwrap_or(0) || job.state.is_terminal()
-            }),
+            Descriptor::Cancel | Descriptor::Complete | Descriptor::Fail => {
+                shown.is_some_and(|job| {
+                    job.revision > self.base_revision.unwrap_or(0) || job.state.is_terminal()
+                })
+            }
             _ => shown.is_some(),
         }
     }

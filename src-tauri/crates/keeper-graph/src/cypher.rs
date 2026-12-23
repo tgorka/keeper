@@ -12,6 +12,10 @@
 //! shows of it: `name`, `path`, `extension`, `priority`, `date`, `tags`. A
 //! field wins over a stored key spelt as it is.
 //!
+//! **`n.priority` is the band's word** (D-54): `high`, `normal` or `low`, as
+//! it always was, now of `keeper:priority`. The number is that property's,
+//! asked for by its whole name: ``n.`keeper:priority` ``.
+//!
 //! **Names nothing uses yet are known.** The contract's kinds, relations and
 //! fields and the `okf` profile's names can always be asked for, so a
 //! question about links in a drive that has none answers no rows, not a
@@ -873,7 +877,10 @@ impl Drawn {
                     kind: TAG.to_owned(),
                     title: text.clone(),
                     priority: GraphRiverPriority::Normal,
+                    priority_number: None,
                     importance: None,
+                    module: None,
+                    tag: None,
                     date: None,
                 },
                 incoming: river::len(nodes.len()),

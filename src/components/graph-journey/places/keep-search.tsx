@@ -2,8 +2,10 @@
  * At the head of the search stone (epic-journey-places, E06-REQ-30): keep the answer under a name,
  * then pin it or forget it. Every question is asked where it was pressed, and the focus goes on
  * where the press left off: nothing opens over the answer.
+ *
+ * It comes with the stone it stands on (`SEARCH_ANSWER` in `../pressed.ts`), its styles with the map: a
+ * stylesheet that did not come once is not asked for again with the code.
  */
-import "./keep-search.css";
 import { Bookmark, Check, X } from "lucide-react";
 import {
   type FormEvent,

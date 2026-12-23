@@ -43,12 +43,13 @@ pub const PRECONDITION: &str = "file_ref";
 pub const SUMMARY: &str = "okf:summary";
 /// Provenance properties of generated text; written only by a describe
 /// approval or a reversal (the import writes none).
-pub const PROVENANCE: [&str; 5] = [
+pub const PROVENANCE: [&str; 6] = [
     "okf:plan",
     "okf:model",
     "okf:prompt",
     "okf:generator",
     "okf:source_content_id",
+    crate::okf::SOURCE_KIND,
 ];
 
 /// The most `merged_into_id` hops [`counts`] follows to a survivor.

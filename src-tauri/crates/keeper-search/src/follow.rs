@@ -16,14 +16,16 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use keeper_ports::{LinkState, ReplicaState};
+use keeper_settings_api::search::SearchDoc;
 use rusqlite::{Connection, ErrorCode};
 use tokio::sync::watch;
 
 use crate::drive::{lock, Drive};
 use crate::encoder::{Embedded, Passage};
 use crate::later::{Later, Waiting};
+use crate::left;
 use crate::store::{self, Trouble};
-use crate::write::{self, Due, Halves, Looked};
+use crate::write::{self, Due, Halves, Looked, Places};
 use crate::{Lease, News};
 
 /// The least time between two passes. A pass that took long is followed by
@@ -33,6 +35,9 @@ const PASS_REST: Duration = Duration::from_secs(1);
 /// When everything is compared again although nothing seems to have moved:
 /// what a look may miss is missed no longer.
 const WHOLE: Duration = Duration::from_secs(60 * 60);
+
+/// When it is asked again what became of a change of what the drive leaves out.
+const RULES: Duration = Duration::from_secs(2);
 
 /// When a text that was not here is asked for again once its row changed, whose
 /// bytes come some time later, or once it was told to have come; twice as late
@@ -77,6 +82,13 @@ const SWEEP_REST: Duration = Duration::from_secs(60 * 60);
 /// How long the vectors of passages that are gone are kept. A file edited or
 /// moved is whole again well before.
 const FORGET: Duration = Duration::from_secs(10 * 60);
+
+/// How often the texts let go of what they brought here and need no more. Not at
+/// a start, when the replica may still be filled.
+#[cfg(not(test))]
+const TIDY: Duration = Duration::from_secs(15 * 60);
+#[cfg(test)]
+const TIDY: Duration = Duration::from_millis(200);
 
 /// When a text that took too long is tried again, all others read; then twice
 /// as late.
@@ -188,11 +200,20 @@ struct Writer<'a> {
     /// The vectors are known to be of the encoder's profile.
     settled: bool,
     states: watch::Receiver<ReplicaState>,
-    /// The replica's rows as the last pass found them.
-    seen: Option<u64>,
+    /// The general domain's, while it is open.
+    defaults: Option<watch::Receiver<ReplicaState>>,
+    /// The replica's rows as the last pass found them, and the general domain's.
+    seen: Option<Rows>,
     /// How they stood then, and when everything is compared all the same.
     looked: Option<Looked>,
     whole_at: Instant,
+    /// What the drive left out then, and where its folders were.
+    rules: Option<SearchDoc>,
+    places: Option<Places>,
+    /// That is known: until then nothing is given to the encoder.
+    ruled: bool,
+    /// When it is asked for again though no row moved.
+    rules_at: Option<Instant>,
     /// When the next pass may begin.
     pass_at: Instant,
     missing: Waiting,
@@ -218,6 +239,7 @@ struct Writer<'a> {
     failed_passages: Later,
     /// Vectors may be left of passages that are gone.
     forget_at: Option<Instant>,
+    tidy_at: Instant,
     /// The log may hold what was deleted.
     log: Later,
     /// The word index may: when it is swept, and whether that has begun.
@@ -228,6 +250,12 @@ struct Writer<'a> {
     sweep_again: bool,
     failed: Later,
     failures: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Rows {
+    own: u64,
+    default: Option<u64>,
 }
 
 enum Turn {
@@ -246,9 +274,14 @@ impl<'a> Writer<'a> {
             db: None,
             settled: false,
             states: drive.source.replica.watch(),
+            defaults: drive.default.as_ref().map(|replica| replica.watch()),
             seen: None,
             looked: None,
             whole_at: Instant::now(),
+            rules: None,
+            places: None,
+            ruled: false,
+            rules_at: None,
             pass_at: Instant::now(),
             missing: Waiting::new(MISSING_FIRST, MISSING_FEW, MISSING_LAST),
             caught_up: false,
@@ -263,6 +296,7 @@ impl<'a> Writer<'a> {
             refused: Later::new(REFUSED_FIRST, REFUSED_LAST),
             failed_passages: Later::new(FAILED_PASSAGE_FIRST, FAILED_PASSAGE_LAST),
             forget_at: Some(Instant::now() + FORGET),
+            tidy_at: Instant::now() + TIDY,
             log: Later::new(Duration::from_secs(1), Duration::from_secs(60)),
             sweep_at: None,
             sweeping: false,
@@ -304,6 +338,7 @@ impl<'a> Writer<'a> {
                 Err(trouble) => self.after(trouble),
             };
             let states = &mut self.states;
+            let defaults = &mut self.defaults;
             let news = &mut self.news;
             let woken = runtime.block_on(async {
                 let rest = async {
@@ -312,8 +347,20 @@ impl<'a> Writer<'a> {
                         None => std::future::pending().await,
                     }
                 };
+                let default = async {
+                    match defaults.as_mut() {
+                        Some(states) => states.changed().await.is_ok(),
+                        None => std::future::pending().await,
+                    }
+                };
                 tokio::select! {
                     changed = states.changed() => changed.is_ok(),
+                    open = default => {
+                        if !open {
+                            *defaults = None;
+                        }
+                        true
+                    }
                     () = self.drive.mail.wake.notified() => true,
                     told = poll_fn(|cx| self.drive.texts.poll_news(cx)), if news.is_none() => {
                         *news = Some(told);
@@ -366,6 +413,7 @@ impl<'a> Writer<'a> {
                     self.hold(Some(db));
                     self.seen = None;
                     self.looked = None;
+                    self.places = None;
                     self.line.clear();
                 }
                 Err(error) => {
@@ -473,13 +521,28 @@ impl<'a> Writer<'a> {
             };
             self.lease_at = Instant::now() + next;
         }
-        let changed = self.seen != Some(state.rows);
+        let default = self.defaults.as_mut();
+        let now = Rows {
+            own: state.rows,
+            default: default.map(|states| states.borrow_and_update().rows),
+        };
         let began = Instant::now();
+        let changed = self.seen != Some(now) || self.rules_at.is_some_and(|at| at <= began);
         if changed && began >= self.pass_at {
+            let told = left::rules(drive, db, self.rules.as_ref())?;
+            self.ruled = told.known;
+            self.rules_at = told.again.then(|| began + RULES);
+            let rules = told.rules;
+            let ruled = self.rules.as_ref() != Some(&rules);
+            if !ruled && self.seen.is_some_and(|seen| seen.own == now.own) {
+                // A row of the general domain that says nothing of the search.
+                self.seen = Some(now);
+                return Ok(Turn::Again);
+            }
             // Looked at before the pass: what comes during it moves the next.
             let looked = write::look(drive, &stopping)?;
             let halves = match &self.looked {
-                Some(was) if began < self.whole_at => looked.moved(was),
+                Some(was) if began < self.whole_at && !ruled => looked.moved(was),
                 _ => {
                     self.whole_at = began + WHOLE;
                     Halves {
@@ -489,17 +552,24 @@ impl<'a> Writer<'a> {
                 }
             };
             if halves.files || halves.graph {
-                let moved = write::pass(drive, db, halves, &stopping)?;
+                // What it looked up is of the words as they were, and a pass
+                // that fails has written some of them all the same.
+                self.line.clear();
+                let before = self.places.take().filter(|_| !ruled);
+                let (moved, places) = write::pass(drive, db, halves, &rules, before, &stopping)?;
+                self.places = Some(places);
                 if moved.any {
-                    self.line.clear();
                     self.forget_at.get_or_insert(began + FORGET);
                 }
-                if moved.gone {
+                // Also what went with a pass that did not come to its end.
+                let left = self.sweep_at.is_none() && store::get(db, write::SWEEP)?.is_some();
+                if moved.gone || left {
                     self.gone();
                 }
             }
             self.looked = Some(looked);
-            self.seen = Some(state.rows);
+            self.seen = Some(now);
+            self.rules = Some(rules);
             self.pass_at = Instant::now() + PASS_REST.max(began.elapsed() * 4);
             return Ok(Turn::Again);
         }
@@ -581,6 +651,10 @@ impl<'a> Writer<'a> {
                 false => Some(Instant::now() + FORGET),
             };
         }
+        if self.tidy_at <= Instant::now() {
+            drive.texts.tidy(&|| stopping().is_ok());
+            self.tidy_at = Instant::now() + TIDY;
+        }
         if self.sweep_at.is_some_and(|at| at <= Instant::now()) {
             self.sweeping = !write::sweep(db, !self.sweeping, self.sweep_again)?;
             if !self.sweeping {
@@ -594,12 +668,14 @@ impl<'a> Writer<'a> {
         }
         let next = [
             changed.then_some(self.pass_at),
+            self.rules_at.map(|at| at.max(self.pass_at)),
             self.missing.next(),
             self.slow.at,
             self.made_at,
             self.refused.at.filter(|_| self.refused.ahead()),
             self.failed_passages.at.filter(|_| self.room()),
             self.forget_at,
+            Some(self.tidy_at),
             self.log.at,
             self.sweep_at,
             lent.then_some(self.lease_at),
@@ -629,6 +705,8 @@ impl<'a> Writer<'a> {
     /// Words went that may be left on the disk: in the log, which is emptied
     /// now, and in the word index, which is swept later. Their vectors too.
     fn gone(&mut self) {
+        // It may name a passage that went.
+        self.line.clear();
         let now = Instant::now();
         self.forget_at.get_or_insert(now + FORGET);
         self.log.never();
@@ -678,6 +756,9 @@ impl<'a> Writer<'a> {
         let (Some(encoder), Some(db)) = (&self.drive.encoder, &self.db) else {
             return Ok(());
         };
+        if !self.ruled {
+            return Ok(());
+        }
         while self.room() {
             if self.line.is_empty() {
                 let again = self.failed_passages.come();

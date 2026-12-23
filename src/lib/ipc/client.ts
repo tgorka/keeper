@@ -80,6 +80,8 @@ import type { RecordingAudioSetupVm } from "./gen/RecordingAudioSetupVm";
 import type { RecordingAudioStartVm } from "./gen/RecordingAudioStartVm";
 import type { ReleaseCheckVm } from "./gen/ReleaseCheckVm";
 import type { ReleaseMode } from "./gen/ReleaseMode";
+import type { SearchLeftOutChange } from "./gen/SearchLeftOutChange";
+import type { SearchLeftOutVm } from "./gen/SearchLeftOutVm";
 import type { SignInLinkVm } from "./gen/SignInLinkVm";
 import type { SyncNowVm } from "./gen/SyncNowVm";
 import type { TelemetryConsentVm } from "./gen/TelemetryConsentVm";
@@ -741,6 +743,7 @@ export type { RecordingSearchVm } from "./gen/RecordingSearchVm";
 export type { RecordingSettingsVm } from "./gen/RecordingSettingsVm";
 export type { RecordingSourcesVm } from "./gen/RecordingSourcesVm";
 export type { RecordingStatusVm } from "./gen/RecordingStatusVm";
+export type { RecordingsInDriveVm } from "./gen/RecordingsInDriveVm";
 export type { RecordingTargetVm } from "./gen/RecordingTargetVm";
 export type { RecordingUiState } from "./gen/RecordingUiState";
 export type { ReleaseCheckOutcome } from "./gen/ReleaseCheckOutcome";
@@ -969,6 +972,7 @@ import type { RecordingSearchVm } from "./gen/RecordingSearchVm";
 import type { RecordingSettingsVm } from "./gen/RecordingSettingsVm";
 import type { RecordingSourcesVm } from "./gen/RecordingSourcesVm";
 import type { RecordingStatusVm } from "./gen/RecordingStatusVm";
+import type { RecordingsInDriveVm } from "./gen/RecordingsInDriveVm";
 import type { RecordingTargetVm } from "./gen/RecordingTargetVm";
 import type { RemoteDraftVm } from "./gen/RemoteDraftVm";
 import type { ResolveSupportVm } from "./gen/ResolveSupportVm";
@@ -4891,6 +4895,14 @@ export async function filesReadonlyRoots(): Promise<ReadOnlyRootVm[]> {
   return await invoke<ReadOnlyRootVm[]>("files_readonly_roots");
 }
 
+/**
+ * The recordings of every drive on this device, a page of the newest of each, from the drives' rows:
+ * one made elsewhere is among them before its files are here. A drive that could not be read says so.
+ */
+export async function recordingsInDrives(): Promise<RecordingsInDriveVm[]> {
+  return await invoke<RecordingsInDriveVm[]>("recordings_in_drives");
+}
+
 /** One folder of a read-only root; `path` is the drive-relative path Rust listed. */
 export async function filesReadonlyList(
   domain: string,
@@ -8497,6 +8509,29 @@ export async function settingsPublication(
   text: string,
 ): Promise<SettingsPublicationVm | null> {
   return await invoke<SettingsPublicationVm | null>("settings_publication", { file, text });
+}
+
+/**
+ * What each drive of this device leaves out of the search, or `domain`'s alone, with how many files
+ * each line leaves out; with `node` how the folder of its map stands.
+ */
+export async function searchLeftOut(
+  domain: string | null,
+  node: string | null,
+): Promise<SearchLeftOutVm[]> {
+  return await invoke<SearchLeftOutVm[]>("search_left_out", { domain, node });
+}
+
+/**
+ * The person's change of what `domain` leaves out: how it stands then; `null` for a drive this
+ * device does not hold. It deletes no file.
+ */
+export async function searchLeaveOut(
+  domain: string,
+  change: SearchLeftOutChange,
+  node: string | null,
+): Promise<SearchLeftOutVm | null> {
+  return await invoke<SearchLeftOutVm | null>("search_leave_out", { domain, change, node });
 }
 
 /**

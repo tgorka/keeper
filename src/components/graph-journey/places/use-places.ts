@@ -5,7 +5,8 @@
  */
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { CoreClient } from "@/lib/core";
-import { type Atlas, nameKey } from "../atlas";
+import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import { type Atlas, sameFolder } from "../atlas";
 import type { RiverTick } from "../use-river";
 import type { Live, Pin, PlacesChange, PlacesDoc, PlacesPort, PlaceVm } from "./contract";
 import { NO_DOC, PIN_SLOTS } from "./contract";
@@ -60,15 +61,24 @@ export interface Places {
   /** The feature that lives in the folder in the river. */
   inFolder: PlaceVm | null;
   /**
-   * The one stone all of a feature's folders are, when they are one on this map: folders of the same
-   * path in several drives. `null` when they are not, or none is here.
+   * The one stone all of a feature's folders are, when they are one on this map: folders of several
+   * drives that are the same at every step from the root. `null` when they are not, or none is here.
    */
   folderOf(place: PlaceVm): Promise<Located | null>;
   change(change: PlacesChange): Promise<string | null>;
 }
 
-const pathKey = ({ hit }: Located): string =>
-  [...hit.path.slice(1), hit.node].map(({ title }) => nameKey(title)).join("/");
+/** Whether folders of different drives are one stone: one may join by the name another of them has. */
+function areOne([first, ...rest]: readonly GraphRiverNodeVm[]): boolean {
+  const stone = [first];
+  for (let left = rest; left.length > 0; ) {
+    const next = left.filter((node) => stone.some((held) => sameFolder(node, held)));
+    if (next.length === 0) return false;
+    stone.push(...next);
+    left = left.filter((node) => !next.includes(node));
+  }
+  return true;
+}
 
 /** What to say when keeper would not keep a change. */
 function refusal(error: unknown): string {
@@ -141,9 +151,10 @@ export function usePlaces(ask: PlacesAsk): Places {
       const found = (await Promise.all(place.folders.map(links.read))).filter(
         (state): state is Located => typeof state !== "string",
       );
-      const [first, ...rest] = found;
-      if (first === undefined) return null;
-      return rest.every((one) => pathKey(one) === pathKey(first)) ? first : null;
+      const paths = found.map(({ hit }) => [...hit.path.slice(1), hit.node]);
+      const [first] = paths;
+      if (first === undefined || paths.some((path) => path.length !== first.length)) return null;
+      return first.every((_, at) => areOne(paths.map((path) => path[at]))) ? found[0] : null;
     },
     [links],
   );

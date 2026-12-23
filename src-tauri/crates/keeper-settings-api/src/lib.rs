@@ -10,6 +10,7 @@
 pub mod adoption;
 pub mod blob;
 pub mod config;
+pub mod connections;
 pub mod credential;
 pub mod home;
 pub mod keys;
@@ -19,6 +20,7 @@ pub mod record;
 pub mod refusal;
 pub mod retirement;
 pub mod scope;
+pub mod search;
 pub mod travel;
 pub mod write;
 

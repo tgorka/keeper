@@ -20,6 +20,8 @@ import {
   filesReadonlyText,
   filesRename,
   journeyOpenWindow,
+  searchLeaveOut,
+  searchLeftOut,
 } from "@/lib/ipc/client";
 import { openKeeperLink } from "@/lib/links/open-link";
 import { keptPlaces } from "@/lib/places/kept";
@@ -96,6 +98,7 @@ export const desktopJourneyShell: JourneyShell = {
     deletePlan: filesDeletePlan,
     delete: filesDelete,
   },
+  leftOut: { read: searchLeftOut, change: searchLeaveOut },
   pictures: { read: readFile, list: filesOfTopFolder },
   openLink: openKeeperLink,
   places: { ...keptPlaces, feeds: publishedPlaces, showing: showPlaces },
@@ -103,12 +106,13 @@ export const desktopJourneyShell: JourneyShell = {
 };
 
 /**
- * A node's detached window's: `window_gate.rs` keeps the organise commands and the replica's listing
- * to the app window, which alone has a Files view to show a file in.
+ * A node's detached window's: `window_gate.rs` keeps the organise commands, what the search leaves out
+ * and the replica's listing to the app window, which alone has a Files view to show a file in.
  */
 const detachedJourneyShell: JourneyShell = {
   ...desktopJourneyShell,
   files: undefined,
+  leftOut: undefined,
   openLink: undefined,
   pictures: { read: readFile },
 };

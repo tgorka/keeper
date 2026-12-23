@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use keeper_jobs_api::command::{check, Descriptor};
+use keeper_jobs_api::command::{check, DeclareCapability, Descriptor, Payload};
 use keeper_jobs_api::model::{AttemptId, Job, JobClaim};
-use keeper_jobs_api::transition::{judge, Caller, Context, Rows};
+use keeper_jobs_api::transition::{declare, judge, Caller, Context, Rows};
 use keeper_jobs_api::{Refusal, LIMITS};
 use keeper_ports::{
     BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, Replica, ReplicaError,
@@ -141,6 +141,35 @@ impl JobsServer {
             .and_then(parse_claim)
     }
 
+    /// Writes the caller's own `job_capabilities` row.
+    fn declare(
+        &self,
+        state: &ServerState,
+        actor: &str,
+        client: &str,
+        declared: &DeclareCapability,
+    ) -> Result<(), Refusal> {
+        let caller = Caller {
+            actor: actor.to_owned(),
+            client: client.to_owned(),
+            context: None,
+        };
+        let ctx = Context {
+            domain: &self.domain,
+            caller: &caller,
+            now_ms: state.now_ms,
+            minted_attempt_id: None,
+            open_jobs: 0,
+            limits: &LIMITS,
+        };
+        let row = declare(declared, None, &ctx);
+        self.hub.put(
+            "job_capabilities",
+            value_to_object(serde_json::to_value(row))?,
+        );
+        Ok(())
+    }
+
     fn judge_envelope(
         &self,
         state: &mut ServerState,
@@ -151,6 +180,11 @@ impl JobsServer {
     ) -> Result<(Option<AttemptId>, u64), Refusal> {
         let bytes = serde_json::to_vec(params).map_err(|_| Refusal::InvalidRequest)?;
         let command = check(descriptor, &bytes, &LIMITS)?;
+        if let Payload::DeclareCapability(declared) = &command.payload {
+            state.seq += 1;
+            self.declare(state, actor, client, declared)?;
+            return Ok((None, state.seq));
+        }
         let job_id = command.payload.job_id().ok_or(Refusal::InvalidRequest)?;
         let before = Rows {
             job: self.job(job_id),

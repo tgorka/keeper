@@ -4,6 +4,8 @@
  * place. It lists what was found, each with what matched and why (E05-REQ-06); a query's columns
  * stand on it as a table, which is loaded for them (`answer-table.tsx`). What a drive supplies is
  * React text (INV-12).
+ *
+ * It comes with the first search (`SEARCH_ANSWER` in `pressed.ts`): the map imports nothing from here.
  */
 import { ArrowUpRight, ChevronDown, File as FileIcon, Info, X } from "lucide-react";
 import {
@@ -17,12 +19,7 @@ import {
   useMemo,
   useState,
 } from "react";
-import type {
-  DomainVm,
-  GraphRiverNodeVm,
-  GraphRiverStoneVm,
-  GraphSearchPartVm,
-} from "@/lib/core/gen/operations";
+import type { DomainVm, GraphSearchPartVm } from "@/lib/core/gen/operations";
 import { cn } from "@/lib/utils";
 import type { AnswerCopyProps, AnswerTools } from "./answer-table";
 import { type CypherApart, domainOf, type SearchHit } from "./atlas";
@@ -31,74 +28,21 @@ import { DriveMark, NodeDrives, useNodeDrives } from "./drive-marks";
 import { Chip } from "./finder";
 import type { Rect } from "./layout";
 import { awaited, counted, namedFilters, nothingFound, quoted, whereFound } from "./search-bar";
+import { answerTitle, hitTitle, SEARCH_STONE } from "./search-found";
 import type { SearchQuestion } from "./search-question";
 import { Lantern } from "./stone";
 import { Boulder, FaceList, FaceRow, fileType } from "./stone-face";
 import {
   type AnswerCut,
   everywhere,
-  loadAnswerTable,
   narrowedBy,
   type SearchAnswer,
   type SearchOrder,
   SORTED_MOST,
 } from "./use-search";
 
-/** The search stone among the map's: no drive's node has this id. */
-export const SEARCH_STONE = "journey-search";
-
-/** The search stone as the map places and joins a stone. */
-export const SEARCH_STONE_VM: GraphRiverStoneVm = {
-  node: {
-    id: SEARCH_STONE,
-    kind: "Collection",
-    title: "",
-    link: "",
-    priority: "normal",
-    importance: null,
-    date: null,
-  },
-  role: "current",
-  bank: null,
-  view: { mode: "records", rows: 0, sort: "order", stored: false },
-  collections: 0,
-  entries: 0,
-  rows: [],
-  hidden_nodes: 0,
-  below_priority: 0,
-  hidden_edges: 0,
-  unfolded: false,
-};
-
-/** A collection that holds hits, and how many of those read so far. */
-export interface FoundIn {
-  node: GraphRiverNodeVm;
-  count: number;
-}
-
-/**
- * Where most of `hits` are, for the bank: the collections that hold them, fullest first. Nothing
- * when they are all in one, or in none. The stone the person is on stands on the other bank already
- * (`here`), and the root holds everything: neither is offered.
- */
-export function foundIn(
-  hits: readonly SearchHit[],
-  here: string,
-  isRoot: (id: string) => boolean,
-): FoundIn[] {
-  const held = new Map<string, FoundIn>();
-  for (const { placed } of hits) {
-    const node = placed?.collection;
-    if (node == null) continue;
-    const one = held.get(node.id) ?? { node, count: 0 };
-    one.count += 1;
-    held.set(node.id, one);
-  }
-  if (held.size < 2) return [];
-  return [...held.values()]
-    .filter(({ node }) => node.id !== here && !isRoot(node.id))
-    .sort((a, b) => b.count - a.count);
-}
+/** What keeps the answer under a name stands on this stone alone: it comes with it. */
+export { KeepSearch } from "./places/keep-search";
 
 const ORDERS: { id: SearchOrder; label: string }[] = [
   { id: "best", label: "Best match" },
@@ -112,7 +56,6 @@ const PAGER = { next: "Next results", first: "Back to the first result" };
 const COPY_MENU = "Copy the answer";
 
 const idOf = (hit: SearchHit) => hit.id;
-export const hitTitle = (hit: SearchHit) => hit.title.map((part) => part.text).join("");
 
 /** Characters on one line of a passage, about. */
 const LINE = 56;
@@ -123,12 +66,6 @@ function guess({ passage }: SearchHit): number {
 }
 
 const count = (n: number) => n.toLocaleString("en");
-
-/** The words that name an answer: quoted, or what a query asks. */
-export function answerTitle({ question }: SearchAnswer): string {
-  if (question.how !== "cypher") return `“${question.text}”`;
-  return question.sentence ?? question.text.split("\n", 1)[0];
-}
 
 function Marked({ parts }: { parts: readonly GraphSearchPartVm[] }) {
   return parts.map((part, at) =>
@@ -220,7 +157,15 @@ export function SearchStone(props: SearchStoneProps) {
   const cypher = question.how === "cypher";
   const narrowed = narrowedBy(question);
   const filters = narrowed ? namedFilters(question, drives) : [];
-  const none = answer.status === "ready" && answer.problem === null && answer.count === 0;
+  // A row that is not among what some drives found may come with the rest: it is waited for.
+  const { reveal } = props;
+  const later = reveal !== null && !answer.hits.some(({ id }) => id === reveal);
+  const revealed = answer.slow.length > 0 && later ? null : reveal;
+  const none =
+    answer.status === "ready" &&
+    answer.problem === null &&
+    answer.count === 0 &&
+    answer.slow.length === 0;
   return (
     <li
       className={cn(
@@ -237,7 +182,7 @@ export function SearchStone(props: SearchStoneProps) {
       <section
         className="journey-face"
         aria-labelledby={heading}
-        aria-busy={waiting}
+        aria-busy={waiting || answer.slow.length > 0}
         data-search-answer=""
         data-titled={!cypher ? undefined : question.sentence === null ? "code" : "sentence"}
         tabIndex={-1}
@@ -346,7 +291,7 @@ export function SearchStone(props: SearchStoneProps) {
               onOpen={props.onOpen}
               onMenu={props.onMenu}
               onLeaveTop={props.onLeaveTop}
-              reveal={props.reveal}
+              reveal={revealed}
               onRevealed={props.onRevealed}
               fresh={freshIds}
             />
@@ -369,7 +314,7 @@ export function SearchStone(props: SearchStoneProps) {
             onMore={props.onMore}
             onRetry={props.onRetry}
             onLeaveTop={props.onLeaveTop}
-            reveal={props.reveal}
+            reveal={revealed}
             onRevealed={props.onRevealed}
             pager={PAGER}
             measure={measure}
@@ -415,6 +360,8 @@ const TOOLS: AnswerTools = {
   placeOf: hitPlace,
 };
 const NoCopy = (_: AnswerCopyProps) => null;
+/** What draws a table. Nobody waits for it but who asks a query. */
+const loadAnswerTable = () => import("./answer-table");
 const AnswerTable = lazy(() => loadAnswerTable().catch(() => ({ default: NoTable })));
 const AnswerCopy = lazy<ComponentType<AnswerCopyProps>>(async () => {
   try {
@@ -424,14 +371,15 @@ const AnswerCopy = lazy<ComponentType<AnswerCopyProps>>(async () => {
   }
 });
 
-function foundLabel({ question, index }: SearchAnswer): string {
-  if (question.how === "cypher") return "Answer";
-  return index?.words === "building" ? "Found so far" : "Found";
+function foundLabel({ question, index, slow }: SearchAnswer): string {
+  const some = slow.length > 0;
+  if (question.how === "cypher") return some ? "Answer so far" : "Answer";
+  return some || index?.words === "building" ? "Found so far" : "Found";
 }
 
 function foundTotal(answer: SearchAnswer): string {
-  const { question, index, count: total, drives, nowhere } = answer;
-  if (nowhere) return "nothing yet";
+  const { question, index, count: total, drives, nowhere, slow } = answer;
+  if (nowhere || (total === 0 && slow.length > 0)) return "nothing yet";
   if (question.how === "cypher") return `${count(total)} ${total === 1 ? "row" : "rows"}`;
   if (index?.words === "building") return counted(answer);
   return total === 0 ? "nothing" : `${counted(answer)} ${whereFound(drives)}`;
@@ -488,12 +436,13 @@ function Notes({
   order: SearchOrder;
   onRetry(): void;
 }) {
-  const { question, index, problem, partial, error, cut, apart, away, gone, notes } = answer;
+  const { question, index, problem, partial, error, cut, apart, slow, away, gone, notes } = answer;
   const said = [
     ...(gone === null
       ? []
       : [`The folder “${gone.title}” is gone, so ${wholeOf(question)} was searched instead.`]),
     ...(problem === null ? [] : [quoted(problem.message)]),
+    ...(slow.length === 0 ? [] : [`Still searching ${both(slow)}.`]),
     ...(away.length === 0 ? [] : [awaited(away)]),
     ...(index?.meaning === "absent" && question.how !== "words"
       ? ["Searching by words only: this device has no meaning model."]

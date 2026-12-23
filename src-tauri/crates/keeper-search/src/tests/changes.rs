@@ -10,7 +10,6 @@ use keeper_testkit::FakeOpener;
 
 use super::meanings::Ideas;
 use super::*;
-use crate::Passage;
 
 #[test]
 fn every_change_reaches_the_answers_without_a_restart() {
@@ -63,6 +62,20 @@ fn every_change_reaches_the_answers_without_a_restart() {
     assert!(asked.words("sprawozdanie").is_empty());
     assert_eq!(asked.words("inna rzecz"), ["inny.md"]);
     assert_eq!(asked.index().total, 1);
+}
+
+/// Every so often (each fifth of a second here), whether something changes or
+/// not, and not at the start.
+#[test]
+fn what_was_brought_for_it_and_is_needed_no_more_is_let_go_of() {
+    let world = World::new();
+    world.file(10, ROOT, "umowa.md", "Latarnia i umowa.");
+    let began = Instant::now();
+    let _asked = world.built(None);
+    let tidied = || world.bytes.tidied.load(Ordering::SeqCst);
+    until("it is asked for again", || tidied() == 3);
+    let (times, took) = (tidied(), began.elapsed());
+    assert!(took >= Duration::from_millis(200) * u32::try_from(times).expect("few"));
 }
 
 #[test]
@@ -648,20 +661,12 @@ fn a_file_taken_away_while_it_is_open_is_made_anew() {
 #[test]
 fn a_text_that_is_lent_answers_no_longer_than_its_lease() {
     let world = World::new();
-    let text = "Tajemnica o latarni stoi w tym tekście.";
+    let text = "Tajemnica o latarni i o statku: morze stoi w tym tekście.";
     world.file(10, ROOT, "umowa.md", text);
     world.file(11, ROOT, "latarnia.md", "Ten o latarni jest tutaj.");
     world.node(50, "Budowla", "", json!({}));
     world.bind(10, 50);
-    let answer = Read::Lent {
-        text: text.to_owned(),
-        passages: vec![Passage {
-            start: 0,
-            end: text.len(),
-            vector: Some(Ideas::vector("a ship")),
-        }],
-    };
-    world.bytes.answer(&id(10), answer);
+    world.bytes.answer(&id(10), Read::Lent(text.to_owned()));
     let day = Duration::from_secs(24 * 60 * 60);
     world.bytes.tell(&[], Some(Lease::Runs(day)));
     let ideas: Arc<dyn Embedder> = Ideas::new("ideas-1");
@@ -723,12 +728,9 @@ fn a_text_that_is_lent_answers_no_longer_than_its_lease() {
     assert_eq!(asked.words("umowa"), ["Budowla"]);
 
     // It is lent again, and told; and then it is here to stay.
-    let read = |lent: bool| {
-        let (text, passages) = (text.to_owned(), Vec::new());
-        match lent {
-            true => Read::Lent { text, passages },
-            false => Read::Text { text, passages },
-        }
+    let read = |lent: bool| match lent {
+        true => Read::Lent(text.to_owned()),
+        false => Read::Text(text.to_owned()),
     };
     world.bytes.answer(&id(10), read(true));
     world.bytes.tell(&[10], Some(Lease::Runs(day)));
@@ -747,8 +749,8 @@ fn a_text_that_is_lent_answers_no_longer_than_its_lease() {
 fn a_text_outlasts_a_renewal_that_broke_off_in_silence() {
     let world = World::new();
     world.file(10, ROOT, "umowa.md", "Tajemnica.");
-    let (text, passages) = ("Tajemnica.".to_owned(), Vec::new());
-    world.bytes.answer(&id(10), Read::Lent { text, passages });
+    let text = Read::Lent("Tajemnica.".to_owned());
+    world.bytes.answer(&id(10), text);
     let day = Lease::Runs(Duration::from_secs(24 * 60 * 60));
     world.bytes.tell(&[], Some(day));
     let asked = world.built(None);
@@ -790,8 +792,8 @@ fn a_refused_device_keeps_nothing_that_was_lent() {
     let world = World::new();
     world.file(10, ROOT, "umowa.md", "Tajemnica.");
     world.file(11, ROOT, "list.md", "Zostaje.");
-    let (text, passages) = ("Tajemnica.".to_owned(), Vec::new());
-    world.bytes.answer(&id(10), Read::Lent { text, passages });
+    let text = Read::Lent("Tajemnica.".to_owned());
+    world.bytes.answer(&id(10), text);
     let day = Lease::Runs(Duration::from_secs(24 * 60 * 60));
     world.bytes.tell(&[], Some(day));
     let asked = world.built(None);
@@ -829,8 +831,7 @@ fn a_text_that_is_lent_no_more_goes_and_one_that_came_stays() {
     let world = World::new();
     let lent = |n: u32, text: &str| {
         world.file(n, ROOT, &format!("plik {n}.md"), text);
-        let (text, passages) = (text.to_owned(), Vec::new());
-        world.bytes.answer(&id(n), Read::Lent { text, passages });
+        world.bytes.answer(&id(n), Read::Lent(text.to_owned()));
     };
     for (n, text) in [(10, "Pierwsza tajemnica."), (11, "Druga tajemnica.")] {
         lent(n, text);
@@ -852,9 +853,8 @@ fn a_text_that_is_lent_no_more_goes_and_one_that_came_stays() {
         asked.0.drives[0].progress().missing == 2
     });
 
-    let text = "Trzecia tajemnica.".to_owned();
-    let passages = Vec::new();
-    world.bytes.answer(&id(12), Read::Text { text, passages });
+    let text = Read::Text("Trzecia tajemnica.".to_owned());
+    world.bytes.answer(&id(12), text);
     world.bytes.tell(&[12], None);
     until("it is here", || asked.0.drives[0].progress().lent == 0);
     *world.bytes.lease.lock().expect("lease") = Some(Lease::Over);
@@ -869,8 +869,8 @@ fn what_is_not_here_yet_is_asked_for_again_soon() {
     world.file(10, ROOT, "zaraz.md", "Tekst o latarni.");
     world.bytes.answer(&id(10), Read::NotYet);
     let asked = world.built(None);
-    let (text, passages) = ("Tekst o latarni.".to_owned(), Vec::new());
-    world.bytes.answer(&id(10), Read::Text { text, passages });
+    let text = Read::Text("Tekst o latarni.".to_owned());
+    world.bytes.answer(&id(10), text);
     asked.until_words("latarni", &["zaraz.md"]);
 }
 
@@ -1040,6 +1040,7 @@ fn slowly(dir: &Path, replica: Arc<dyn Replica>) -> Arc<Indexes> {
     Arc::new(Indexes::open(vec![Domain {
         server: SERVER.to_owned(),
         source,
+        default: None,
         file: dir.join("tgdrive.sqlite.search"),
         texts: Arc::new(Slowly(dir.to_owned())),
         embedder: None,

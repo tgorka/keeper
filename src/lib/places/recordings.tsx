@@ -1,41 +1,36 @@
 /**
- * Recordings on the river map (epic-journey-places, E06-REQ-14): start an audio recording into a
- * chosen drive, pause it and go on, finish it, and open what was recorded.
+ * Recordings on the river map (epic-journey-places, E06-REQ-14): pause a recording and go on, finish
+ * it, and open what was recorded. What starts one is the module's own fill (`recordings-create.ts`),
+ * and stands on this stone beside the rows.
  *
  * {@link recordingsVm} is the whole of what the place says, over plain values;
  * {@link RecordingsPlace} reads them and publishes. The live session is Rust's, asked for through
  * the same hook as the Recording view, so what was started anywhere in keeper reads the same here.
- * Nothing starts from the flag: starting asks where it goes, on the stone.
+ * Nothing starts from the flag: starting asks where it goes, on the stone (graph-modules E03 S3).
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useStore } from "zustand";
 import type {
   PlaceAct,
-  PlaceChoice,
-  PlaceField,
   PlaceLink,
   PlaceReading,
   PlaceRow,
   PlaceVm,
 } from "@/components/graph-journey/places/contract";
 import {
-  clearRecordingSessionMove,
   IDLE_RECORDING_STATUS,
   isLiveRecording,
   recordedMsAt,
   useRecordingSession,
 } from "@/hooks/use-recording-session";
+import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { logFailure, sayFailure } from "@/lib/failure";
 import { goToView } from "@/lib/go-to-view";
 import {
-  listenRecordingRemoved,
-  listenRecordingsReconciled,
   type RecordingHitVm,
   type RecordingProfileVm,
   type RecordingStatusVm,
   recordingAcknowledge,
-  recordingAudioSetup,
-  recordingAudioStart,
-  recordingDestinationProfiles,
   recordingOpenPath,
   recordingPause,
   recordingResume,
@@ -43,7 +38,6 @@ import {
   recordingStatus,
   recordingStop,
   revealPath,
-  searchRecordings,
 } from "@/lib/ipc/client";
 import type { RecordingAudioSetupVm } from "@/lib/ipc/gen/RecordingAudioSetupVm";
 import type { RecordingClockVm } from "@/lib/ipc/gen/RecordingClockVm";
@@ -54,7 +48,10 @@ import { REVEAL_LABEL } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { type DriveFolder, findRecordingsFolders, useDriveFolders } from "./drive-folders";
 import { type DriveHere, driveName } from "./drive-name";
-import { publishPlace } from "./published";
+import { type NodeAt, stonesOf } from "./module-nodes";
+import { createsStore, drawnStore, type NodeCreate, publishPlace } from "./published";
+import { forgetRecordingsHere, readRecordingSetup, recordingsHere } from "./recordings-here";
+import type { Following } from "./recordings-saved";
 import { useSeen, useViewsHere } from "./views-here";
 
 const ID = "recordings";
@@ -63,8 +60,6 @@ const ID = "recordings";
 export const IDLE_POLL_MS = 5_000;
 /** How long after a press keeper is asked every second. */
 const PRESSED_MS = 10_000;
-/** The newest recordings the stone lists. */
-export const ROWS_READ = 50;
 /**
  * How far the spoken time may be behind while one runs. The clock drawn in its place ticks by
  * itself, so the place is not said again for a second that passed.
@@ -72,39 +67,31 @@ export const ROWS_READ = 50;
 export const SPOKEN_LAG_MS = 15_000;
 /** How long a finished recording is `Just saved`. */
 export const JUST_SAVED_MS = 10 * 60_000;
-/** The index hears of a finished recording a moment after it is saved: asked again after these. */
-const INDEX_WAITS_MS = [1_000, 3_000, 10_000];
 
 // ── What it says ─────────────────────────────────────────────────────────────────────────────
 
-/** A recording in the archive, and the drive's id it is kept in (`null`: a plain folder). */
+/**
+ * A recording, and the drive's id it is kept in (`null`: a plain folder). One that this device's index
+ * does not know, only its drive's rows, has no `absolutePath`.
+ */
 export interface SavedRecording extends RecordingHitVm {
   profileId: string | null;
+  /** Its drive's, where that was read. */
+  domain?: string;
+  /** Its drive has it, and its files are not on this device. */
+  elsewhere?: boolean;
 }
 
 export interface SavedRecordings {
   rows: readonly SavedRecording[];
-  /** In the whole archive, which may be more than `rows`. */
+  /** All there are, which may be more than `rows`. */
   total: number;
-}
-
-/** What the person has chosen so far for the recording they are about to start. */
-export interface RecordingAsk {
-  /** What it is called; it may stay empty. */
-  title: string;
-  /** `null`: the one recorded into last. */
-  profileId: string | null;
-  /** `null`: the default microphone. */
-  sourceId: string | null;
-  systemAudio: boolean;
+  /** Whose could not be read, as one sentence; nothing when all were. */
+  unread?: string;
 }
 
 /** What the stone does. A sentence is a refusal. */
 export interface RecordingsDo {
-  ask(): null;
-  change(part: Partial<RecordingAsk>): void;
-  cancel(): void;
-  start(): Promise<string | null>;
   pause(): Promise<string | null>;
   resume(): Promise<string | null>;
   finish(): Promise<string | null>;
@@ -129,14 +116,18 @@ export interface RecordingsState {
    * when they could not be.
    */
   profiles: readonly RecordingProfileVm[] | "failed" | null;
+  /** Where each drive keeps them. */
   folders: readonly DriveFolder[];
+  /** The node of the module `recordings` in each drive that has one: there it stands on that. */
+  at?: readonly NodeAt[];
   /** Every drive on this device: a domain with several here is said with the drive's own name. */
   drives: readonly DriveHere[];
   /** What this device can record; `null` until it answered. */
   setup: RecordingAudioSetupVm | null;
   /** `null` until it was read; `failed` when it could not be. */
   saved: SavedRecordings | "failed" | null;
-  ask: RecordingAsk | null;
+  /** What can be started here, and what that asks; `null` while no fill says it. */
+  create: NodeCreate | null;
   /** keeper has its Recordings view on this device: the whole archive, with its search. */
   archive: boolean;
   canReveal: boolean;
@@ -170,7 +161,7 @@ export function lengthOf(ms: number): string {
 }
 
 /** Rust's own words for what went wrong, as a sentence; keeper's name keeps its small letter. */
-function sentence(text: string): string {
+export function sentence(text: string): string {
   const said = text.trim();
   if (said === "") return "";
   const capital = said.startsWith("keeper") ? said : said[0].toUpperCase() + said.slice(1);
@@ -261,7 +252,7 @@ function inNoDrive(profiles: RecordingsState["profiles"]): string {
 const steps = (folder: string): string[] => folder.split("/").filter(Boolean);
 
 /** `tgdrive › 40-media › recordings` */
-const trail = (name: string, folder: string): string => [name, ...steps(folder)].join(" › ");
+export const trail = (name: string, folder: string): string => [name, ...steps(folder)].join(" › ");
 
 /** The folder they are kept in, as a neighbour: called what it is called, with the way to it. */
 function folderLink(
@@ -291,34 +282,36 @@ const driveOf = (domain: string | null | undefined) =>
 const isPaused = ({ state, clock }: RecordingStatusVm): boolean =>
   (state === "recording" || state === "rotating") && clock?.runningSinceEpochMs === null;
 
-/** Whether the archive's row is the session on this device. */
+/** Whether the row is the session on this device. */
 const isSession = (hit: RecordingHitVm, status: RecordingStatusVm): boolean =>
   status.outputPath !== null &&
   (hit.absolutePath === status.outputPath || status.outputPath.endsWith(`/${hit.relativePath}`));
 
 function savedRow(state: RecordingsState, hit: SavedRecording): PlaceRow {
-  const { playablePath } = hit;
+  const playablePath = hit.elsewhere ? null : hit.playablePath;
+  const size = hit.durationMs === null ? formatSize(hit.totalBytes) : lengthOf(hit.durationMs);
   return {
     id: hit.sessionId,
     title: listedAs(hit.title, hit.startedTs, hit.relativePath),
-    detail: hit.durationMs === null ? formatSize(hit.totalBytes) : lengthOf(hit.durationMs),
-    icon: "play",
-    drive: driveOf(driveAt(state, hit.profileId)?.domain),
+    detail: hit.elsewhere ? `On the server · ${size}` : size,
+    icon: playablePath !== null ? "play" : hit.elsewhere ? "drive" : "mic",
+    drive: driveOf(hit.domain ?? driveAt(state, hit.profileId)?.domain),
     atMs: hit.startedTs,
     target:
       playablePath === null
         ? undefined
         : { to: "elsewhere", run: () => state.do.play(playablePath) },
-    acts: state.canReveal
-      ? [
-          {
-            id: "reveal",
-            label: REVEAL_LABEL,
-            icon: "folder",
-            run: () => state.do.reveal(hit.absolutePath),
-          },
-        ]
-      : [],
+    acts:
+      state.canReveal && hit.absolutePath !== ""
+        ? [
+            {
+              id: "reveal",
+              label: REVEAL_LABEL,
+              icon: "folder",
+              run: () => state.do.reveal(hit.absolutePath),
+            },
+          ]
+        : [],
   };
 }
 
@@ -327,7 +320,11 @@ function rowsOf(state: RecordingsState): { rows: PlaceRow[]; total: number } {
   const { status, saved } = state;
   const { rows: hits, total } =
     saved === null || saved === "failed" ? { rows: [], total: 0 } : saved;
-  const own = hits.find((hit) => isSession(hit, status));
+  // The same folder in another drive is not this session's: the index says where it is, a row its drive.
+  const into = destinationOf(state)?.domain;
+  const own = hits.find(
+    (hit) => isSession(hit, status) && (hit.absolutePath !== "" || hit.domain === into),
+  );
   const others = hits.filter((hit) => hit !== own).map((hit) => savedRow(state, hit));
   if (status.outputPath === null) return { rows: others, total };
   if (isLiveRecording(status)) {
@@ -359,113 +356,17 @@ function rowsOf(state: RecordingsState): { rows: PlaceRow[]; total: number } {
   return { rows: [just, ...others], total: total + 1 };
 }
 
-/** The start's choices, and the one act that needs them. Taking it back is the stone's to offer. */
-function asking(
-  state: RecordingsState,
-  ask: RecordingAsk,
-  setup: RecordingAudioSetupVm,
-): {
-  lead: string;
-  fields: PlaceField[];
-  choices: PlaceChoice[];
-  acts: PlaceAct[];
-  cancel: () => void;
-} {
-  const { change } = state.do;
-  const at = chosenDestination(ask, setup);
-  const microphone =
-    setup.sources.find(({ id }) => id === ask.sourceId) ??
-    setup.sources.find(({ isDefault }) => isDefault) ??
-    setup.sources[0];
-  const choices: PlaceChoice[] = [
-    {
-      id: "drive",
-      label: "Keep it in",
-      value: at?.profileId ?? null,
-      options: setup.destinations.map((one) => ({
-        id: one.profileId,
-        label: called(state, one),
-        drive: { domain: one.domain },
-      })),
-      choose: (profileId) => change({ profileId }),
-    },
-  ];
-  if (setup.sources.length > 1) {
-    choices.push({
-      id: "microphone",
-      label: "Microphone",
-      value: microphone?.id ?? null,
-      options: setup.sources.map(({ id, name }) => ({ id, label: name })),
-      choose: (sourceId) => change({ sourceId }),
-    });
-  }
-  if (setup.systemAudio) {
-    choices.push({
-      id: "computer-sound",
-      label: "The computer's sound too",
-      value: ask.systemAudio ? "yes" : "no",
-      options: [
-        { id: "no", label: "No" },
-        { id: "yes", label: "Yes" },
-      ],
-      choose: (id) => change({ systemAudio: id === "yes" }),
-    });
-  }
-  return {
-    lead:
-      at === undefined
-        ? "Choose where it goes."
-        : `It goes into ${trail(called(state, at), at.folder)}.`,
-    fields: [
-      {
-        id: "title",
-        label: "Title",
-        value: ask.title,
-        placeholder: "May stay empty",
-        change: (title) => change({ title }),
-      },
-    ],
-    choices,
-    cancel: state.do.cancel,
-    acts: [
-      {
-        id: "start",
-        label: "Start",
-        icon: "mic",
-        main: true,
-        off: off(setup),
-        run: state.do.start,
-      },
-    ],
-  };
-}
-
-/** The drive a start would record into: the one chosen, else the last one used, else the first. */
-export function chosenDestination(ask: RecordingAsk, setup: RecordingAudioSetupVm) {
-  const by = (id: string | null) => setup.destinations.find(({ profileId }) => profileId === id);
-  return by(ask.profileId) ?? by(setup.lastProfileId) ?? setup.destinations[0];
-}
-
-/** Why nothing can be recorded now, or `null`. */
-function off(setup: RecordingAudioSetupVm | null): string | null {
-  if (setup === null) return "Asking this device what it can record.";
-  if (!setup.available) return sentence(setup.sentence ?? "This device cannot record audio");
-  if (setup.destinations.length === 0) {
-    return "No drive here keeps recordings. Give one a recordings folder in Files.";
-  }
-  return null;
-}
-
 /** What Recordings is on the map now; `null` where this device has nothing of it. */
 export function recordingsVm(state: RecordingsState): PlaceVm | null {
-  const { status, setup, saved, title } = state;
+  const { status, setup, saved, title, create } = state;
   const live = isLiveRecording(status);
+  const unread = saved === "failed" ? undefined : saved?.unread;
   const failed = status.state === "failed";
   const { rows, total } = rowsOf(state);
   // Nothing to record with, and nothing recorded: Recordings is not on this device.
   if (!live && !failed && total === 0) {
     if (setup === null || saved === null) return null;
-    if (!setup.available && saved !== "failed") return null;
+    if (!setup.available && saved !== "failed" && !unread) return null;
   }
 
   const into = live ? destinationOf(state) : null;
@@ -474,7 +375,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
     title: "Recordings",
     icon: "mic" as const,
     cloth: "red" as const,
-    folders: state.folders.flatMap(({ link }) => (link === null ? [] : [link])),
+    folders: stonesOf(state.at ?? [], state.folders),
   };
   const links = live
     ? into === null
@@ -488,7 +389,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
         ),
       );
   const empty =
-    saved === "failed"
+    saved === "failed" || unread
       ? "What was recorded could not be read."
       : saved === null
         ? "Reading what was recorded."
@@ -499,7 +400,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
     return {
       ...place,
       reading,
-      face: { ...says, rows, empty, links },
+      face: { ...says, rows, empty, links, note: says.note ?? unread ?? null },
       ties: into?.link ? [{ link: into.link, verb: "Records into" }] : [],
     };
   }
@@ -512,45 +413,35 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
         ? { tone: "quiet", text: "Not read yet" }
         : total > 0
           ? { tone: "quiet", text: `${total.toLocaleString()} saved` }
-          : { tone: "quiet", text: "New", icon: "plus" };
+          : unread
+            ? { tone: "quiet", text: "Not read yet" }
+            : { tone: "quiet", text: "New", icon: "plus" };
 
-  if (state.ask !== null && setup !== null) {
+  if (create !== null && create.asks !== null) {
     return {
       ...place,
       reading: resting,
       // The question has the stone to itself: what was saved stands there again after it.
-      face: { ...asking(state, state.ask, setup), rows: [], empty: "", links: [] },
+      face: { ...create.asks, rows: [], empty: "", links: [] },
       ties: [],
     };
   }
 
-  const acts: PlaceAct[] = [
-    {
-      id: "new",
-      label: "New recording",
-      icon: "mic",
-      main: true,
-      off: off(setup),
-      run: state.do.ask,
-    },
-  ];
+  const acts: PlaceAct[] = create === null ? [] : [create.act];
   if (failed) acts.push({ id: "dismiss", label: "Dismiss", icon: "check", run: state.do.dismiss });
   if (state.archive && total > 0) {
     acts.push({ id: "all", label: "Open Recordings", icon: "arrow", run: state.do.openAll });
   }
   const kept = failed && (status.segmentsClosed > 0 || status.onDiskBytes > 0);
-  const lead = failed
+  const why = failed
     ? [
         title === null || title.trim() === "" ? null : `${title.trim()} was not saved.`,
         sentence(status.error ?? "The recording stopped and keeper does not know why"),
         kept ? "What was recorded until then is kept." : null,
       ]
-        .filter((part) => part !== null)
-        .join(" ")
     : // A control that is off says why where it is read, not only when it is pointed at.
-      setup === null
-      ? null
-      : off(setup);
+      [create?.why];
+  const lead = [...why, unread].filter(Boolean).join(" ") || null;
   return {
     ...place,
     reading: resting,
@@ -688,45 +579,6 @@ function useSame<T>(value: T): T {
   return kept.current;
 }
 
-/** The newest recordings and which drive each is in: the archive answers that a drive at a time. */
-async function readSaved(profiles: readonly RecordingProfileVm[]): Promise<SavedRecordings> {
-  const every = {
-    query: "",
-    tags: [],
-    participant: null,
-    startTs: null,
-    endTs: null,
-    durability: null,
-    profileId: null,
-    limit: ROWS_READ,
-  };
-  const { rows, total } = await searchRecordings(every);
-  if (rows.length === 0) return { rows: [], total };
-  const keptIn = new Map<string, string>();
-  await Promise.all(
-    profiles.map(async ({ id }) => {
-      try {
-        const inDrive = await searchRecordings({ ...every, profileId: id });
-        for (const { sessionId } of inDrive.rows) keptIn.set(sessionId, id);
-      } catch (raw) {
-        // The recordings are listed without that drive's mark.
-        logFailure("places.recordings.drive")(raw);
-      }
-    }),
-  );
-  return {
-    rows: rows.map((hit) => ({ ...hit, profileId: keptIn.get(hit.sessionId) ?? null })),
-    total,
-  };
-}
-
-const NEW_ASK: RecordingAsk = {
-  title: "",
-  profileId: null,
-  sourceId: null,
-  systemAudio: false,
-};
-
 /**
  * What the person did and was told of the session that runs. Outside the feed, as the session is:
  * Rust keeps a warning to the session's end, and River may close and open again under it.
@@ -778,13 +630,18 @@ function useWarning(status: RecordingStatusVm): {
   return { warning, pausing };
 }
 
-/** Publishes Recordings while the map is on screen. */
-export function RecordingsPlace() {
+const NOWHERE: NodeSlotProps["at"] = [];
+
+/**
+ * Publishes Recordings while the map is on screen: the view of the module `recordings`, on the nodes
+ * `at`, and on a drive without one in the folder of its `recordings` role.
+ */
+export function RecordingsPlace({ at = NOWHERE }: Partial<NodeSlotProps>) {
   const hidden = useHiddenViews().includes("recordings");
-  return hidden ? null : <RecordingsHere />;
+  return hidden ? null : <RecordingsHere at={at} />;
 }
 
-function RecordingsHere() {
+function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
   // What a press answered, until the next poll says it (or more) itself.
   const [answered, setAnswered] = useState<{
     over: RecordingStatusVm;
@@ -811,15 +668,14 @@ function RecordingsHere() {
   const { warning, pausing } = useWarning(status);
   const live = isLiveRecording(status);
 
-  const [setup, setSetup] = useState<RecordingAudioSetupVm | null>(null);
+  const setup = useStore(recordingsHere, (s) => s.setup);
+  useEffect(() => {
+    readRecordingSetup();
+    return forgetRecordingsHere;
+  }, []);
   const [profiles, setProfiles] = useState<RecordingsState["profiles"]>(null);
   const [saved, setSaved] = useState<RecordingsState["saved"]>(null);
   const [title, setTitle] = useState<{ of: string; title: string | null } | null>(null);
-  const [ask, setAsk] = useState<RecordingAsk | null>(null);
-  const asked = useRef(ask);
-  asked.current = ask;
-  const setupNow = useRef(setup);
-  setupNow.current = setup;
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -828,90 +684,31 @@ function RecordingsHere() {
     };
   }, []);
 
-  const readSetup = useCallback(() => {
-    recordingAudioSetup().then(
-      (vm) => {
-        if (mounted.current) setSetup(vm);
+  // The list comes once the map has drawn, which waits for none of it.
+  const drawn = useStore(drawnStore, (s) => s.drawn);
+  const [list, setList] = useState<Following | null>(null);
+  useEffect(() => {
+    if (!drawn) return;
+    let here = true;
+    let stop = () => {};
+    import("./recordings-saved").then(
+      ({ followSaved }) => {
+        if (!here) return;
+        const following = followSaved(setProfiles, setSaved);
+        stop = following.stop;
+        setList(following);
       },
       (raw: unknown) => {
-        logFailure("places.recordings.setup")(raw);
-        if (!mounted.current) return;
-        // What it said before stands; a device that never answered cannot record from here.
-        setSetup(
-          (now) =>
-            now ?? {
-              available: false,
-              sentence: "keeper could not ask this device what it can record.",
-              systemAudio: false,
-              sources: [],
-              destinations: [],
-              lastProfileId: null,
-            },
-        );
+        logFailure("places.recordings.saved")(raw);
+        if (here) setSaved("failed");
       },
     );
-  }, []);
-
-  const reading = useRef(0);
-  const readArchive = useCallback(() => {
-    reading.current += 1;
-    const turn = reading.current;
-    const current = () => mounted.current && turn === reading.current;
-    recordingDestinationProfiles()
-      .then(
-        (next) => {
-          if (current()) setProfiles(next);
-          return next;
-        },
-        (raw: unknown) => {
-          logFailure("places.recordings.profiles")(raw);
-          // Those read before still keep recordings; without any, which drive it is is not known.
-          if (current()) setProfiles((now) => now ?? "failed");
-          return [];
-        },
-      )
-      .then(async (next) => {
-        const read = await readSaved(next);
-        if (current()) setSaved(read);
-      })
-      .catch((raw: unknown) => {
-        logFailure("places.recordings.saved")(raw);
-        // What was read before is still what is there.
-        if (current()) setSaved((now) => (now === null || now === "failed" ? "failed" : now));
-      });
-  }, []);
-
-  useEffect(() => {
-    readSetup();
-    readArchive();
-    const stops: (() => void)[] = [];
-    let here = true;
-    for (const listening of [
-      listenRecordingsReconciled(readArchive),
-      listenRecordingRemoved(readArchive),
-    ]) {
-      listening.then((stop) => {
-        if (here) stops.push(stop);
-        else stop();
-      }, logFailure("places.recordings.listen"));
-    }
     return () => {
       here = false;
-      for (const stop of stops) stop();
+      stop();
     };
-  }, [readSetup, readArchive]);
-
-  // Somebody looks again: what could not be read, or could not record, may be there by now.
-  const amiss = useRef({ setup: false, archive: false });
-  amiss.current = {
-    setup: setup !== null && off(setup) !== null,
-    archive: profiles === "failed" || saved === "failed",
-  };
-  useEffect(() => {
-    if (!seen) return;
-    if (amiss.current.setup) readSetup();
-    if (amiss.current.archive) readArchive();
-  }, [seen, readSetup, readArchive]);
+  }, [drawn]);
+  useEffect(() => list?.look(seen), [list, seen]);
 
   // A session that ended is in the archive a moment later.
   const { outputPath } = status;
@@ -921,19 +718,9 @@ function RecordingsHere() {
     outputPath !== null &&
     saved !== null &&
     saved !== "failed" &&
-    !saved.rows.some((hit) => isSession(hit, status));
-  const waits = useRef(0);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: each read that still lacks it waits again.
-  useEffect(() => {
-    if (!missing) {
-      waits.current = 0;
-      return;
-    }
-    if (waits.current >= INDEX_WAITS_MS.length) return;
-    const timer = setTimeout(readArchive, INDEX_WAITS_MS[waits.current]);
-    waits.current += 1;
-    return () => clearTimeout(timer);
-  }, [missing, saved, outputPath, readArchive]);
+    // Its drive's rows may know it first: what plays it is the archive's to say.
+    !saved.rows.some((hit) => hit.absolutePath !== "" && isSession(hit, status));
+  useEffect(() => list?.expect(missing ? outputPath : null), [list, missing, outputPath]);
 
   // What the session is called: its manifest says, which a start writes after its folder.
   const { state } = status;
@@ -950,53 +737,36 @@ function RecordingsHere() {
   }, [outputPath, state]);
 
   // One runs, whoever started it: the choices for another are closed.
+  const create = useStore(createsStore, (s) => s[ID] ?? null);
   useEffect(() => {
-    if (live) setAsk(null);
-  }, [live]);
+    if (live) create?.asks?.cancel?.();
+  }, [live, create]);
 
   const { folders, drives } = useDriveFolders(findRecordingsFolders);
+  useEffect(() => recordingsHere.setState({ folders, drives }), [folders, drives]);
+
+  /** What a press answered is said at once, and the next poll comes soon. */
+  const settle = useCallback((next: RecordingStatusVm) => {
+    if (mounted.current) {
+      setAnswered({ over: polledNow.current, status: next });
+      setPresses((n) => n + 1);
+    }
+    return null;
+  }, []);
+  useEffect(
+    () =>
+      recordingsHere.subscribe(({ started }, before) => {
+        if (started !== null && started !== before.started) settle(started);
+      }),
+    [settle],
+  );
 
   const act = useMemo<RecordingsDo>(() => {
     const refusal = (source: string, fallback: string) => (raw: unknown) => {
       logFailure(source)(raw);
       return sentence(syncErrorMessage(raw, fallback));
     };
-    const settle = (next: RecordingStatusVm) => {
-      if (mounted.current) {
-        setAnswered({ over: polledNow.current, status: next });
-        setPresses((n) => n + 1);
-      }
-      return null;
-    };
     return {
-      ask() {
-        // A microphone may have been plugged in since: asked again as the choices open.
-        readSetup();
-        setAsk(NEW_ASK);
-        return null;
-      },
-      change: (part) => setAsk((now) => (now === null ? now : { ...now, ...part })),
-      cancel: () => setAsk(null),
-      async start() {
-        const [choice, can] = [asked.current, setupNow.current];
-        if (choice === null || can === null) return null;
-        const at = chosenDestination(choice, can);
-        if (at === undefined) return off(can);
-        try {
-          const next = await recordingAudioStart({
-            profileId: at.profileId,
-            title: choice.title.trim() || null,
-            sourceId: choice.sourceId,
-            systemAudio: can.systemAudio && choice.systemAudio,
-          });
-          // The session before this one may have been renamed: that has nothing to say of this one.
-          clearRecordingSessionMove();
-          if (mounted.current) setAsk(null);
-          return settle(next);
-        } catch (raw) {
-          return refusal("places.recordings.start", "keeper could not start the recording")(raw);
-        }
-      },
       pause() {
         // Said before it is done: a poll may bring the standing clock before the answer comes.
         pausing(true);
@@ -1040,7 +810,7 @@ function RecordingsHere() {
         return null;
       },
     };
-  }, [readSetup, pausing]);
+  }, [settle, pausing]);
 
   const archive = useViewsHere().has("recordings");
   const canReveal = useCapabilitiesStore((s) => s.capabilities.revealInFileManager);
@@ -1059,10 +829,11 @@ function RecordingsHere() {
         title: sessionTitle,
         profiles,
         folders,
+        at,
         drives,
         setup,
         saved,
-        ask,
+        create,
         archive,
         canReveal,
         nowMs: Date.now(),
@@ -1077,10 +848,11 @@ function RecordingsHere() {
       sessionTitle,
       profiles,
       folders,
+      at,
       drives,
       setup,
       saved,
-      ask,
+      create,
       archive,
       canReveal,
       act,

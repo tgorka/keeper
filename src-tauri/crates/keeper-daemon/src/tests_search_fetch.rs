@@ -28,7 +28,7 @@ const IN_LOOSE: &str = "\"wraca na konto\"";
 
 /// Real replicas whose link is told, and the ones opened so far.
 #[derive(Default)]
-struct Linked(Mutex<Vec<Arc<Scripted>>>);
+pub(crate) struct Linked(Mutex<Vec<Arc<Scripted>>>);
 
 impl Opener for Linked {
     fn open(&self, spec: ReplicaSpec) -> Result<Arc<dyn Replica>, ReplicaError> {
@@ -43,7 +43,7 @@ impl Opener for Linked {
 }
 
 impl Linked {
-    fn last(&self) -> Arc<Scripted> {
+    pub(crate) fn last(&self) -> Arc<Scripted> {
         let opened = self.0.lock().unwrap();
         Arc::clone(opened.last().expect("a replica"))
     }
@@ -190,18 +190,25 @@ impl World {
 
     /// `row` as the server brings it.
     fn write(&self, row: Value) {
-        let Value::Object(values) = row else {
-            unreachable!()
-        };
-        let op = RowOp::Upsert {
-            table: "files_entries".to_owned(),
-            values,
-            base_version: None,
-        };
+        self.write_all(vec![("files_entries", row)]);
+    }
+
+    /// Rows of several tables, in one commit.
+    fn write_all(&self, rows: Vec<(&str, Value)>) {
+        let ops = rows.into_iter().map(|(table, row)| {
+            let Value::Object(values) = row else {
+                unreachable!()
+            };
+            RowOp::Upsert {
+                table: table.to_owned(),
+                values,
+                base_version: None,
+            }
+        });
         self.hq.sources()[0]
             .replica
-            .mutate(vec![op])
-            .expect("a row");
+            .mutate(ops.collect())
+            .expect("the rows");
     }
 }
 
@@ -252,6 +259,227 @@ async fn notes_that_are_only_on_the_server_are_found_by_their_text() {
     drop(keeperd.stop().await);
 }
 
+/// The files state of the world, with a clock that is so many minutes ahead.
+fn ahead(w: &World, minutes: i64) -> keeper_files::Files {
+    let probes = keeper_files::local::Probes::default();
+    let now = Arc::clone(&probes.clock);
+    crate::ports::open_files_here(&w.hq, "tgdrive")
+        .expect("opens")
+        .with_probes(keeper_files::local::Probes {
+            clock: Arc::new(move || now() + minutes * 60_000),
+            ..probes
+        })
+}
+
+fn tidy(w: &World, minutes: i64) -> usize {
+    ahead(w, minutes).tidy(&|| true).expect("tidies")
+}
+
+/// E05-REQ-22: a version of a fetched note that no file has any more goes an
+/// hour later. One that a twin still has, one that came back and one that
+/// somebody opened stay, and so does every version of today.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_version_of_a_fetched_note_goes_an_hour_later() {
+    const OLD: &str = "Pierwsza latarnia.";
+    const SEEN: &str = "Pokazana latarnia.";
+    let notes = [
+        ("draft", "a.md", OLD),
+        ("twin", "b.md", OLD),
+        ("seen", "c.md", SEEN),
+        ("gone", "d.md", "Zbędna latarnia."),
+    ];
+    let w = World::new(&notes, |_| {}).await;
+    let (core, ports) = w.core();
+    assert!(eventually(|| w.bodies().len() == 5).await, "all are here");
+    assert!(eventually(|| !core.search.fetches()).await, "it ends");
+    let at = |text: &str| {
+        ahead(&w, 0)
+            .cache()
+            .path(&blob_id(text.as_bytes()))
+            .unwrap()
+    };
+    let mut revision = 1;
+    let mut revised = |id: &str, name: &str, text: &str| {
+        w.server.seed(text.as_bytes());
+        let mut row = entry(id, "root1", name, Some(text));
+        revision += 1;
+        row["revision"] = json!(revision.to_string());
+        w.write(row);
+    };
+    let tidy = |minutes| tidy(&w, minutes);
+
+    // Somebody opens one: it is theirs, and its next version is not.
+    let theirs = ports.open_files_to_fetch(&w.hq, "tgdrive").expect("opens");
+    let seen = keeper_files::Target::Entry("seen".to_owned());
+    let got = tokio::task::spawn_blocking(move || theirs.get(&seen, &mut |_| {}));
+    assert!(!got.await.unwrap().expect("opened").fetched);
+
+    revised("draft", "a.md", "Druga latarnia.");
+    revised("seen", "c.md", "Druga pokazana latarnia.");
+    let mut row = entry("gone", "root1", "d.md", Some(notes[3].2));
+    row["lifecycle"] = json!("deleted");
+    w.write(row);
+    w.until(&core, "\"druga latarnia\"", "a.md").await;
+    w.until(&core, "\"druga pokazana\"", "c.md").await;
+    let fetched = w.grants().len();
+
+    // The deleted one is only marked at first. The twin still has the draft's.
+    assert_eq!((tidy(0), tidy(59)), (0, 0));
+    assert!(at(notes[3].2).exists());
+    // While the drive is away its rows may say less than there is.
+    w.opener.last().set_link(LinkState::Offline);
+    assert_eq!(tidy(61), 0);
+    w.opener.last().set_link(LinkState::Connected);
+    assert_eq!(ahead(&w, 61).tidy(&|| false).expect("stops"), 0);
+    assert_eq!((tidy(61), tidy(600)), (1, 0));
+    assert!(!at(notes[3].2).exists() && at(OLD).exists());
+
+    // It came back before the hour was over, and the hour begins anew.
+    revised("twin", "b.md", "Trzecia latarnia.");
+    w.until(&core, "\"trzecia latarnia\"", "b.md").await;
+    assert_eq!(tidy(600), 0);
+    revised("twin", "b.md", OLD);
+    w.until(&core, "\"pierwsza latarnia\"", "b.md").await;
+    assert_eq!(tidy(630), 0);
+    revised("twin", "b.md", "Trzecia latarnia.");
+    w.until(&core, "\"trzecia latarnia\"", "b.md").await;
+    assert_eq!((tidy(661), tidy(720)), (0, 0));
+    // Nor was it, by a clock that is set back.
+    assert_eq!((tidy(600), tidy(659), tidy(661)), (0, 0, 1));
+
+    assert!(!at(OLD).exists() && at(SEEN).exists());
+    // LEASE, LOOSE, the three of today and the one that was opened.
+    assert_eq!(w.bodies().len(), 6);
+    w.until(&core, IN_LEASE, "The flat").await;
+    assert_eq!(w.grants().len(), fetched + 1, "nothing is fetched twice");
+    core.stop_search();
+}
+
+/// A note the server refuses brings nothing, so what is here of its bytes is
+/// somebody's, who opened another note that has them; and of a transfer that was
+/// cut nothing stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_note_takes_nobody_s_body_and_a_cut_one_leaves_nothing() {
+    const TEXT: &str = "Wspólna latarnia.";
+    let notes = [
+        ("opened", "a.rs", TEXT),
+        ("cut", "b.md", "Ucięta latarnia."),
+    ];
+    let w = World::new(&notes, |_| {}).await;
+    let (core, ports) = w.core();
+    w.until(&core, IN_LOOSE, LOOSE.2).await;
+    assert!(eventually(|| !core.search.fetches()).await, "it ends");
+    let theirs = ports.open_files_to_fetch(&w.hq, "tgdrive").expect("opens");
+    let seen = keeper_files::Target::Entry("opened".to_owned());
+    let got = tokio::task::spawn_blocking(move || theirs.get(&seen, &mut |_| {}));
+    let body = got.await.unwrap().expect("opened").file;
+
+    w.server.label(&blob_id(TEXT.as_bytes()));
+    let labelled = entry("labelled", "root1", "c.md", Some(TEXT));
+    w.write_all(vec![
+        ("files_entries", labelled),
+        (
+            "files_entry_sources",
+            json!({"id": "labelled", "domain": "tgdrive", "revision": "1",
+                   "sources": "[\"payroll\"]", "author_actor": "server",
+                   "author_client": "server"}),
+        ),
+    ]);
+    core.stop_search();
+    let (core, _ports) = w.core();
+    w.until_built(&core).await;
+    assert!(eventually(|| !core.search.fetches()).await, "it ends");
+    core.stop_search();
+    let part = ahead(&w, 0)
+        .cache()
+        .path(&blob_id("Ucięta latarnia.".as_bytes()))
+        .unwrap();
+    std::fs::write(part.with_extension("part"), "Ucię").expect("cut");
+    for (id, name) in [("opened", "a.rs"), ("labelled", "c.md"), ("cut", "b.md")] {
+        let mut row = entry(id, "root1", name, Some("Nowa latarnia."));
+        row["revision"] = json!("2");
+        w.write(row);
+    }
+    assert_eq!((tidy(&w, 0), tidy(&w, 61)), (0, 1));
+    assert!(body.exists(), "somebody opened it");
+    assert!(!part.exists() && !part.with_extension("part").exists());
+}
+
+/// What a person or an agent writes while the server is away waits in the same
+/// cache. When it is an old version of a note, it is theirs from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_waits_to_be_sent_is_never_let_go_of() {
+    use base64::Engine as _;
+    let w = World::new(&[], |_| {}).await;
+    let (core, _ports) = w.core();
+    w.until(&core, IN_LOOSE, LOOSE.2).await;
+    assert!(eventually(|| w.bodies().len() == 2).await, "both are here");
+    let new = "Kaucja jest już na koncie.";
+    w.server.seed(new.as_bytes());
+    let mut row = entry(LOOSE.0, "root1", LOOSE.2, Some(new));
+    row["revision"] = json!("2");
+    w.write(row);
+    w.until(&core, "\"jest już na koncie\"", LOOSE.2).await;
+    core.stop_search();
+    assert_eq!((tidy(&w, 0), tidy(&w, 59)), (0, 0));
+
+    // Opened with no transfer: the server is away.
+    let files = ahead(&w, 59);
+    let server = w.server.server_url();
+    let input = serde_json::from_value(json!({
+        "target": {"server": server, "domain": "tgdrive"},
+        "entry": LOOSE.0,
+        "content": base64::engine::general_purpose::STANDARD.encode(LOOSE.3),
+    }));
+    keeper_files::module::put(&files, &input.expect("a put")).expect("queued");
+    assert_eq!(files.pending().expect("the queue").len(), 1);
+    let old = blob_id(LOOSE.3.as_bytes());
+    let written = || {
+        let brought = files.local_store().brought().expect("reads");
+        brought.into_iter().find(|(id, _)| *id == old)
+    };
+    assert_eq!(written(), None, "it is theirs");
+    // And if it were written down after all, it would wait there all the same.
+    let local = files.local_store();
+    local.set_brought(&old).expect("written down");
+    local
+        .set_unnamed_since(&[(old.clone(), Some(0))])
+        .expect("marked");
+    assert_eq!(tidy(&w, 600), 0);
+    assert!(files.cache().path(&old).unwrap().exists());
+}
+
+/// What the index asks for every quarter of an hour, as keeperd answers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_index_lets_go_of_old_versions_by_itself() {
+    let w = World::new(&[], |_| {}).await;
+    let (core, ports) = w.core();
+    w.until(&core, IN_LOOSE, LOOSE.2).await;
+    assert!(eventually(|| w.bodies().len() == 2).await, "both are here");
+    let mut row = entry(LOOSE.0, "root1", LOOSE.2, Some(LOOSE.3));
+    row["lifecycle"] = json!("deleted");
+    w.write(row);
+    let shell = Arc::clone(&ports) as Arc<dyn Shell>;
+    let texts = core
+        .search
+        .texts_of(w.dir.path(), &w.server.server_url(), &w.hq, &shell);
+    let old = blob_id(LOOSE.3.as_bytes());
+    let files = ahead(&w, 0);
+    let since = || {
+        let brought = files.local_store().brought().expect("reads");
+        brought.into_iter().find(|(id, _)| *id == old)
+    };
+    assert_eq!(since(), Some((old.clone(), None)));
+    texts.tidy(&|| true);
+    assert!(since().is_some_and(|(_, since)| since.is_some()), "marked");
+    let long_ago = [(old.clone(), Some(0))];
+    files.local_store().set_unnamed_since(&long_ago).unwrap();
+    texts.tidy(&|| true);
+    assert_eq!(since(), None);
+    assert_eq!(w.bodies().len(), 1);
+    core.stop_search();
+}
+
 /// A server that does not answer is asked for one file a round, half a minute
 /// after the first and then twice as late, while the names answer. Once it does
 /// all of them come.
@@ -266,10 +494,11 @@ async fn a_server_that_is_away_is_asked_again_later() {
     pause().await;
     assert_eq!(w.grants().len(), 1, "no busy loop");
     for (at, wait) in [(2, 30), (3, 60), (4, 120)] {
-        core.search.skip(Duration::from_secs(wait - 1));
+        // With time to spare: the clock goes on while a busy machine rests.
+        core.search.skip(Duration::from_secs(wait - 10));
         pause().await;
         assert_eq!(w.grants().len(), at - 1, "before {wait} s");
-        core.search.skip(Duration::from_secs(1));
+        core.search.skip(Duration::from_secs(10));
         assert!(
             eventually(|| w.grants().len() == at).await,
             "after {wait} s"

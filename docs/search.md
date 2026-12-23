@@ -21,12 +21,17 @@ Press the bar, or Alt K (⌘ K on a Mac, Ctrl K elsewhere), and type. The answer
 
 - Capitals and accents never matter: `lodz` finds `Łódź`. The last word may be half written.
 - `"two words"` finds them side by side. `-word` leaves out what has that word.
+- A drive that takes long holds up no other: the stone shows what the others found, says `Still searching
+  tgdrive.`, and lays the rest in when it comes.
 - Each result shows the passage that matched, with the matched words marked, and says why it is there:
   `name`, `words` or `meaning`.
 - **Nothing narrows the search but the chips under the bar**: which drives, only under the stone you
   are on, folders or files, a priority, a `#tag`, a `key=value`. Each one that is on is named on the
   stone, and a press takes it off. While no word is written the folded bar says what it is limited
   to, and its × clears that.
+- **A `#tag` finds what lies below it too**: `#product` finds what is tagged `product` and what is tagged
+  `product/benchmarks`, never what is tagged `products`. A kept search asks the same way, so one kept with
+  a tag may now find more. A query does not: [there](#what-a-query-can-do) a tag is its exact text.
 - A `key=value` takes a property by its short name, as a query does: `status=final` becomes
   `okf:status=final`. Where several end so it asks which one you mean.
 - The stones on the right are the folders that hold most of what was found. Press one to look only
@@ -58,8 +63,9 @@ On this device, and nowhere else:
   tables, settings, logs and source code (CSV, JSON, TOML, YAML and so on). A file over 2 MiB is found
   by its name.
 
-What lies under a folder called `node_modules`, `.git`, `.svn`, `target` or `__pycache__` is left out
-whole. Text inside PDF and Office files, pictures and sound is not searched yet: such a file is found
+What lies in `temp` (or `99-temp`) at the top of a drive is never searched, not even by its name, and
+what lies under a folder called `node_modules`, `.git`, `.svn`, `target` or `__pycache__` is left out
+whole too. For everything else you say yourself [what is left out](#what-is-left-out). Text inside PDF and Office files, pictures and sound is not searched yet: such a file is found
 by its name.
 
 **Notes that are only on the server** are searched too. keeper fetches the Markdown, Org,
@@ -67,8 +73,9 @@ reStructuredText and plain text files this device does not have, from your keepe
 fetches a file you open, and keeps them in the drive's file cache, never in the drive's folder. It does
 so by itself, one file at a time and out of your way, and begins again by itself after you were
 offline. It fetches nothing while less than 1 GB is free on the disk, and nothing the server does not
-let you read. **Everything else stays where it is**: a web page, a table, a settings file, a log or
-source code that is only on the server is found by its name, until you open it.
+let you read. When a note is written anew or deleted, its old text goes from the cache an hour or so
+later, unless you or an agent opened it. **Everything else stays where it is**: a web page, a table, a
+settings file, a log or source code that is only on the server is found by its name, until you open it.
 
 While keeper reads the files for the first time the stone says how far it is (`Reading the files:
 1,240 of 4,914`), and the results grow by themselves.
@@ -76,8 +83,130 @@ While keeper reads the files for the first time the stone says how far it is (`R
 The meanings are read after the words. Until they are, the stone says `Meanings are still being read, so
 more may be found soon.`; it says so for a moment after keeper starts too, while the model wakes up.
 
+**What a file means is read from its text and from what stands around it.** Each passage of a text is
+given to the model under a few lines: the folders the file is in, its tags, its title (or its name,
+when it is not on the map) and its description. So a file is found by what those mean too. The result
+shows, and marks words in, the text alone. A folder, and anything else on the map with a description,
+is found by that. A longer overview of a file, where there is one, is never read for the search. A text
+of fewer than four words is found by its words alone: neither it nor what stands around it is read for
+its meaning.
+
+keeper makes every meaning itself, on this device; none comes with the context engine's copy of a
+drive. That is once for every passage, some 70 ms each on a quiet computer, in the background and
+behind every question. After a change:
+
+| What changed | What is read again for its meaning |
+| --- | --- |
+| a passage | that passage |
+| a file's folder, its tags on the map, or its name when it is not on the map | every passage of that file |
+| a file's title or description on the map | every passage of that file, and the description itself |
+| a folder's name or place | every passage of every file under it |
+
+The name of a file on the map is no part of its meaning, since its title stands there: renaming it has
+nothing read again. After any other change around a text, the old meaning of its passages answers until
+the new one is there; when keeper is restarted in between, those passages are found by their words until
+it is. An edited text, and a changed description itself, is found by its
+words until it is read again.
+
 **Meaning** needs keeper's embedding model on this device, and the background service `keeperd`,
 which reads with it. Without either the search goes by words and says so in one sentence.
+
+### What is left out
+
+Each drive has a list of what its search leaves out. A line names a folder, with all that is in it, or a
+tag, with all below it (`tag:life/health` stands for `life/health/sleep` too), and what is left of it:
+
+| It is found | What the search makes of it |
+| --- | --- |
+| by its words, not its meaning | its words; nothing of it is given to the model |
+| by its name only | nothing but its name: no word of its text, its description, its properties or its tags |
+
+- **On the map:** `Leave out of the search…` in a stone's menu.
+- **In Settings:** Notes › What the search leaves out. It lists the lines of every drive, each with how
+  many files it stands for, and takes tags as well. There you also say how large a file may be to have
+  its meaning read (16 MB unless you say otherwise; a text over 2 MiB is found by its name in any case).
+- **`temp` is never searched**, on no device and whatever a list says.
+- A tag is one the file has on the map. In your notes it is one the note has itself, too.
+- The list is the drive's, so it holds on every device and for everybody in the drive. Its owner changes
+  it. A drive with no list of its own goes by the organisation's.
+- **No file is deleted or moved by it**, and it says nothing of who may read a file.
+
+What was made of a folder goes within seconds of your keeper server having taken the change: its words,
+its passages and its meanings. Traces of its words in the index's file are written over within the hour.
+When you include it again it comes back: where its words were kept, only its meaning is read anew, and
+otherwise its files are read again, those that are on this device or that keeper fetches for the search.
+
+The search of your [notes](notes.md#finding-text) goes by the same list. What reads the drive itself and
+no index goes by none: the search of everything (`⌘⇧F`), which reads the files, a filter in a stone's own
+list, and the map's search for the moment in which its index opens, or where there is none, by names,
+descriptions and properties. Nor do the searches of recordings, of chats and of sessions.
+
+The list is `drive/search.toml` in the drive's shared configuration, which the organisation's own drive
+holds for everybody else's:
+
+```toml
+version = 1
+
+[words]                           # not found by their words; a file's name still is
+exclude = ["files/scans"]
+
+[meaning]                         # found by their words, and by no meaning
+exclude = ["files/code", "tag:life/health"]
+max_mb = 16                       # a larger file has none
+```
+
+What `words` leaves out, `meaning` leaves out too. `temp` may stand in either and changes nothing. A key
+or a line keeper does not know has the whole document refused; what was left out before then still is,
+Settings says why, and keeper changes nothing of such a list. On a device that never could read one, and
+until the list has come to it, no meaning is read of anything. `keeper-cli serve` goes by the
+organisation's list where it is given that drive with `--home`.
+
+### Which model reads the meanings
+
+keeper reads with `multilingual-e5-small` (`kce-e5-small-384-v1`). On 23 December 2026 it was measured
+beside EmbeddingGemma 2: `gemma2/model` is its unquantised ONNX file, and `gemma2/model_q4` the one of
+4 bits, in a second run in which today's model found exactly the same. 120 questions of FiQA, each in
+Polish and in English, were asked by meaning through keeper's own index over 700 of its documents. Each
+document is in the index in one language, half of them in each, and then the other way round. `pl-en` is
+a question in Polish whose answer is in English; the numbers are how many had a right answer first,
+among the first 5 and among the first 30.
+
+| model | question, answer | asked | first | in 5 | in 30 |
+|---|---|---|---|---|---|
+| kce-e5-small-384-v1 | pl-pl | 156 | 76 | 111 | 133 |
+| kce-e5-small-384-v1 | en-en | 156 | 104 | 127 | 145 |
+| kce-e5-small-384-v1 | pl-en | 156 | 52 | 90 | 120 |
+| kce-e5-small-384-v1 | en-pl | 156 | 33 | 60 | 109 |
+| gemma2/model | pl-pl | 156 | 89 | 121 | 144 |
+| gemma2/model | en-en | 156 | 111 | 133 | 148 |
+| gemma2/model | pl-en | 156 | 32 | 53 | 93 |
+| gemma2/model | en-pl | 156 | 67 | 111 | 133 |
+| gemma2/model_q4 | pl-pl | 156 | 87 | 120 | 145 |
+| gemma2/model_q4 | en-en | 156 | 108 | 131 | 147 |
+| gemma2/model_q4 | pl-en | 156 | 31 | 53 | 87 |
+| gemma2/model_q4 | en-pl | 156 | 66 | 106 | 136 |
+
+What it led to is [D-55](decisions.md). What was measured, all from Hugging Face:
+
+| What | Repository | Revision | Files |
+| --- | --- | --- | --- |
+| EmbeddingGemma 2 | [onnx-community/embeddinggemma-2-ONNX](https://huggingface.co/onnx-community/embeddinggemma-2-ONNX) | `daa72c51243991dfcaf9f9137d2c573d8f7790c0` | `tokenizer.json`, `config_sentence_transformers.json`, and `onnx/model.onnx` or `onnx/model_q4.onnx`, each with its `.onnx_data` |
+| FiQA in English | [mteb/fiqa](https://huggingface.co/datasets/mteb/fiqa) | `5e59eeb3a7df6b85882112b747008547c21587ea` | `corpus.jsonl`, `queries.jsonl`, `qrels/test.tsv` |
+| FiQA in Polish | [clarin-knext/fiqa-pl](https://huggingface.co/datasets/clarin-knext/fiqa-pl) | `2e535829717f8bf9dc829b7f911cc5bbd4e6608e` | the corpus and the queries |
+
+To make the table again, or to measure another model, with Python's `numpy`, `onnxruntime` and
+`tokenizers`:
+
+```sh
+python3 scripts/bilingual-questions.py ~/fiqa ~/fiqa/questions.json   # --help says what ~/fiqa holds
+KEEPER_CONTEXT_DIR=~/.local/share/keeper-native KEEPER_QUESTIONS=~/fiqa/questions.json \
+KEEPER_OTHER_MODEL="python3 $PWD/scripts/embedding-model.py $HOME/gemma2" \
+  cargo nextest run --release --manifest-path src-tauri/Cargo.toml -p keeper-search \
+  --run-ignored only --no-capture two_models
+```
+
+For the file of 4 bits, `--onnx onnx/model_q4.onnx` stands after `$HOME/gemma2`. A run takes from half
+an hour up. The questions are other people's texts and stay out of the repository.
 
 ### Where the index is, and how to drop it
 
@@ -175,7 +304,7 @@ have, such as `Concept`, and one `Tag` for each tag in use. A file that is not o
 | `description` | when it has one |
 | `extension` | a file's, in small letters: `'md'` |
 | `date` | as text: `'2026-12-18'` |
-| `priority` | `'high'`, `'normal'` or `'low'` |
+| `priority` | `'high'`, `'normal'` or `'low'`: 0–33, 34–66 or 67–99 of its `keeper:priority`, and `'normal'` without one. The number itself is `` n.`keeper:priority` `` |
 | `tags` | a list of texts, empty when there are none |
 | `id`, `kind` | its id, and its kind as the drive stores it |
 
@@ -228,7 +357,14 @@ RETURN thing, collect(other) AS links
 ORDER BY size(links) DESC, thing.name
 ```
 
-`OPTIONAL MATCH` keeps a thing that links to nothing; `collect` puts what it found in one list.
+`OPTIONAL MATCH` keeps a thing that links to nothing; `collect` puts what it found in one list. A tag in a
+query is its exact text: `{text: 'sea'}` does not find `sea/tides`. This finds what lies below it too:
+
+```cypher
+MATCH (thing)-[:HAS_TAG]->(tag:Tag)
+WHERE tag.text = 'sea' OR tag.text STARTS WITH 'sea/'
+RETURN DISTINCT thing
+```
 
 ```cypher
 MATCH (note:File)
@@ -347,6 +483,9 @@ With no keeper running, `keeper-cli` reads a `--state` of its own by itself. `ke
 an index there, as `<state>/<drive>.search`, of each drive it lists, and fetches the notes that are only
 on the server for it, as keeper does, into `<state>/<drive>.files`. A command run once fetches nothing.
 Where there is no index, `graph.search` goes by names, descriptions and properties and says so.
+
+`graph.find` and `graph.search` take `--tag product` as the bar takes `#product`: with everything below it. Under
+a [topic](river.md) (`--collection`) lies what it contains and what carries its tag.
 
 **Ask for the names first.** `graph.vocabulary` prints each as a query writes it, ready to paste.
 
