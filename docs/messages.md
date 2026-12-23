@@ -433,6 +433,11 @@ the package's: `nix build --no-link --print-out-paths nixpkgs#matrix-synapse`. W
 administrator reads it, and who asked it what from its own log. The driver is `keeperd/examples/messages_e2e/`; the log and
 the timings (`report.json`) stay in `src-tauri/target/messages-e2e/`. It is no part of CI.
 
+With `--older <driver>`, the same driver built from another version of keeper, two people's data is then opened by the two
+builds in turns, the older first: each has to find what the other left (its keys and backup, the rooms, a message that came
+while keeper was closed, one waiting in the queue, one held for Undo, a draft), and leaves the same again. That is how a
+change of matrix-sdk is proved, forward and back.
+
 | Step | What it holds to |
 | --- | --- |
 | 1 | Sign-in by password, a wrong one leaving nothing; the first sync; the backup set up on a new account, whose own key then signs for its device |

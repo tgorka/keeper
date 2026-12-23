@@ -51,8 +51,9 @@ pub const KEEPER_LOG: &str = "keeper.log";
 pub const TRACE_LOG: &str = "keeper-trace.log";
 
 impl World {
-    /// The sandbox this process stands in, or why it must not run.
-    pub fn enter() -> Result<Self, String> {
+    /// The sandbox this process stands in, or why it must not run. With `again` the
+    /// folders of an earlier run of this sandbox are what it goes on with.
+    pub fn enter(again: bool) -> Result<Self, String> {
         if std::env::var("KEEPER_MESSAGES_E2E").as_deref() != Ok("sandbox") {
             return Err("scripts/messages-e2e.sh runs this, in its sandbox".to_owned());
         }
@@ -66,7 +67,7 @@ impl World {
         }
         let home = Path::new(HOME);
         for own in ["server", "people", "logs", ".local", ".config"] {
-            if home.join(own).exists() {
+            if !again && home.join(own).exists() {
                 return Err(format!(
                     "~/{own} is there already: a person's home, or an old run"
                 ));

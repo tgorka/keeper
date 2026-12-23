@@ -19,6 +19,7 @@ use keeper_core::vm::{
     TimelineBatch, TimelineItemVm, TimelineOp,
 };
 use keeper_core::{auth, registry};
+use serde_json::{json, Value};
 
 use crate::homeserver::{id_of, Homeserver};
 use crate::world::{until, World};
@@ -108,6 +109,39 @@ impl Person {
             }),
             data,
             account: String::new(),
+            up: None,
+            chats: Arc::default(),
+            connection: Arc::default(),
+            backup: Arc::default(),
+        }
+    }
+
+    /// What [`Self::again`] needs to know of this person, whose keeper is closed.
+    pub fn kept(&self) -> Value {
+        let secrets = self.system.secrets.lock().expect("secrets");
+        json!({
+            "id": self.id, "called": self.called, "password": self.password,
+            "home": self.home, "data": self.data, "account": self.account,
+            "secrets": *secrets,
+        })
+    }
+
+    /// The person [`Self::kept`] told of, at the same computer.
+    pub fn again(kept: &Value) -> Self {
+        let text = |field: &str| kept[field].as_str().expect("text").to_owned();
+        let secrets = serde_json::from_value(kept["secrets"].clone()).expect("secrets");
+        let data = PathBuf::from(text("data"));
+        Self {
+            id: text("id"),
+            called: text("called"),
+            password: text("password"),
+            home: text("home").into(),
+            system: Arc::new(System {
+                data: data.clone(),
+                secrets: Mutex::new(secrets),
+            }),
+            data,
+            account: text("account"),
             up: None,
             chats: Arc::default(),
             connection: Arc::default(),
