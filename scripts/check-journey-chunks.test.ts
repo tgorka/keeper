@@ -44,13 +44,14 @@ const entry = (name: string, facts: Partial<ChunkFacts> = {}) =>
     ...facts,
   });
 
-/** Four entries (the detached journey window's among them) and a shared vendor chunk. */
+/** Five entries (the detached journey window's and the messages window's among them) and a shared vendor chunk. */
 function clean(): ChunkFacts[] {
   return [
     entry("main", { imports: ["assets/vendor-x.js"] }),
     entry("capture", { imports: ["assets/vendor-x.js"] }),
     entry("voice"),
     entry("journey", { imports: ["assets/vendor-x.js"] }),
+    entry("messages", { imports: ["assets/vendor-x.js"] }),
     chunk("assets/vendor-x.js", { moduleIds: [`${NM}/react/index.js`] }),
   ];
 }
@@ -91,7 +92,13 @@ describe("check:journey-chunks' analysis (INV-15, E02-REQ-07)", () => {
     const chunks = clean();
     const report = analyseJourneyChunks(chunks, graphOf(chunks));
     expect(report.ok).toBe(true);
-    expect(report.perEntry).toEqual({ main: 0, capture: 0, voice: 0, journey: 0 });
+    expect(report.perEntry).toEqual({
+      main: 0,
+      capture: 0,
+      voice: 0,
+      journey: 0,
+      messages: 0,
+    });
     expect(report.lazyLine).toBe(
       "journey lazy JS: no journey chunk yet (src/components/graph-journey/ does not exist)",
     );
@@ -117,8 +124,15 @@ describe("check:journey-chunks' analysis (INV-15, E02-REQ-07)", () => {
       `main › assets/vendor-x.js › ${VIEW}`,
       `capture › assets/vendor-x.js › ${VIEW}`,
       `journey › assets/vendor-x.js › ${VIEW}`,
+      `messages › assets/vendor-x.js › ${VIEW}`,
     ]);
-    expect(report.perEntry).toEqual({ main: 1, capture: 1, voice: 0, journey: 1 });
+    expect(report.perEntry).toEqual({
+      main: 1,
+      capture: 1,
+      voice: 0,
+      journey: 1,
+      messages: 1,
+    });
   });
 
   it("fails on a journey module main's module graph asks for, even when tree-shaking dropped it", () => {
@@ -129,19 +143,23 @@ describe("check:journey-chunks' analysis (INV-15, E02-REQ-07)", () => {
       ["/repo/capture.html", []],
       ["/repo/voice.html", []],
       ["/repo/journey.html", []],
+      ["/repo/messages.html", []],
     ]);
     const report = analyseJourneyChunks(chunks, graph);
     expect(report.violations).toEqual([`main › assets/main-x.js › ${VIEW}`]);
   });
 
-  it("checks the detached journey window's entry: the river must stay behind its dynamic import", () => {
-    expect(DEFAULT_OPTIONS.entries).toContain("journey");
+  it.each([
+    ["journey", "the detached journey window's: the river must stay behind its dynamic import"],
+    ["messages", "the messages window's: it shows one chat and no river"],
+  ])("checks the entry %s, %s", (name) => {
+    expect(DEFAULT_OPTIONS.entries).toContain(name);
     const chunks = clean().map((item) =>
-      item.name === "journey" ? { ...item, moduleIds: [...item.moduleIds, VIEW] } : item,
+      item.name === name ? { ...item, moduleIds: [...item.moduleIds, VIEW] } : item,
     );
     const report = analyseJourneyChunks(chunks, graphOf(chunks));
     expect(report.ok).toBe(false);
-    expect(report.violations).toEqual([`journey › assets/journey-x.js › ${VIEW}`]);
+    expect(report.violations).toEqual([`${name} › assets/${name}-x.js › ${VIEW}`]);
   });
 
   it("names a missing entry and fails", () => {
@@ -318,6 +336,28 @@ describe("check:journey-chunks' analysis (INV-15, E02-REQ-07)", () => {
     expect(report.elsewhere).toHaveLength(1);
     expect(report.elsewhere[0]).toMatchObject({ name: `${NM}/big/index.js`, allowed: false });
     expect(report.elsewhere[0]?.line).toMatch(/big\/index\.js: \d+\.\d KB gzip \(NOT ALLOWED/);
+  });
+
+  it("counts a feed that comes after the map apart from the river, against a line of its own", () => {
+    const PEOPLE = "/repo/src/lib/places/people.tsx";
+    const [light, heavy] = [20, 40].map((kib) =>
+      analyse(loading(PEOPLE, { code: noise(kib) }, FEEDS)),
+    );
+    expect(light?.ok).toBe(true);
+    expect(light?.lazyChunks).not.toContain("assets/elsewhere-x.js");
+    expect(light?.elsewhere).toEqual([]);
+    expect(light?.later[0]?.line).toMatch(
+      /^loaded after the map, People: 2\d\.\d KB gzip \/ 30\.0 KB \(OK\)$/,
+    );
+    expect(heavy?.ok).toBe(false);
+    expect(heavy?.later[0]?.line).toMatch(/\(OVER\)$/);
+    // What such a feed asks for in its turn is looked at too.
+    const chunks = loading(PEOPLE, { code: "1", dynamicImports: ["assets/more-x.js"] }, FEEDS);
+    const report = analyse([
+      ...chunks,
+      chunk("assets/more-x.js", { isDynamicEntry: true, facadeModuleId: `${NM}/big/index.js` }),
+    ]);
+    expect(report.elsewhere.map(({ allowed }) => allowed)).toEqual([false]);
   });
 
   it("fails on another part of keeper that a panel or a feature loads", () => {

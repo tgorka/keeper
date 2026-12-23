@@ -16,7 +16,7 @@ use rusqlite::Connection;
 use crate::capture::Placement;
 use crate::error::{CoreError, PlatformError};
 use crate::hq::live::AgentViewModeVm;
-use crate::vm::DockBadgeMode;
+use crate::vm::{DockBadgeMode, HeldStuck};
 
 /// Resolve the `keeper.db` path under a data directory.
 fn db_path(data_dir: &Path) -> PathBuf {
@@ -773,13 +773,23 @@ pub fn set_draft(
 ) -> Result<(), CoreError> {
     let body = cap_draft_body(body);
     let conn = open(data_dir)?;
-    conn.execute(
-        "INSERT INTO drafts(account_id, room_id, body, updated_ts) VALUES (?1, ?2, ?3, ?4) \
-         ON CONFLICT(account_id, room_id) DO UPDATE SET \
-            body = excluded.body, updated_ts = excluded.updated_ts",
-        rusqlite::params![account_id, room_id, body.as_ref(), updated_ts],
-    )
-    .map_err(|e| CoreError::Internal(format!("could not write draft: {e}")))?;
+    // One statement, so no sign-out comes between the question and the write: a composer
+    // saves as it goes, also when it goes because its account did, and that text would
+    // outlive the account whose drafts were just deleted ([`delete_account`]).
+    let written = conn
+        .execute(
+            "INSERT INTO drafts(account_id, room_id, body, updated_ts) \
+             SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM accounts WHERE account_id = ?1) \
+             ON CONFLICT(account_id, room_id) DO UPDATE SET \
+                body = excluded.body, updated_ts = excluded.updated_ts",
+            rusqlite::params![account_id, room_id, body.as_ref(), updated_ts],
+        )
+        .map_err(|e| CoreError::Internal(format!("could not write draft: {e}")))?;
+    if written == 0 {
+        return Err(CoreError::Internal(
+            "no draft is kept for an account that is not signed in here".to_owned(),
+        ));
+    }
     Ok(())
 }
 
@@ -953,6 +963,9 @@ fn ensure_incognito_column(conn: &Connection) -> Result<(), CoreError> {
 /// answers — and `attachment`, a held file's JSON ([`HeldAttachment`]), so a
 /// reply or an attachment waits for the same window and comes back whole on
 /// Undo; `NULL` in both is a plain message, which every older row is.
+/// `thread_root` is the event at the root of the thread it was written in
+/// (Companion E05 S3); `NULL` is a message of the room, as every older row is.
+/// `stuck` says why an elapsed row has not left ([`HeldStuck`]); `NULL`, nothing.
 ///
 /// Idempotent and non-destructive, exactly like [`ensure_hue_index_column`]. A
 /// row held before the columns existed keeps `NULL` in both, which reads as
@@ -968,7 +981,14 @@ fn ensure_outbox_columns(conn: &Connection) -> Result<(), CoreError> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| CoreError::Internal(format!("could not read outbox columns: {e}")))?;
     drop(stmt);
-    for column in ["kind", "line", "reply_to", "attachment"] {
+    for column in [
+        "kind",
+        "line",
+        "reply_to",
+        "attachment",
+        "thread_root",
+        "stuck",
+    ] {
         if !existing.iter().any(|c| c == column) {
             conn.execute(&format!("ALTER TABLE outbox ADD COLUMN {column} TEXT"), [])
                 .map_err(|e| {
@@ -3697,6 +3717,11 @@ pub struct OutboxRow {
     pub reply_to: Option<HeldReply>,
     /// A held attachment (Story 101.3, R432): `body` is then its caption.
     pub attachment: Option<HeldAttachment>,
+    /// The event at the root of the thread it was written in, which it goes to
+    /// when the window elapses; `None` for a message of the room (D-53).
+    pub thread_root: Option<String>,
+    /// Why it did not leave when its window passed ([`set_outbox_stuck`]).
+    pub stuck: Option<HeldStuck>,
 }
 
 /// A file held for Undo-Send (Story 101.3, R432): a copy keeper staged
@@ -3726,6 +3751,24 @@ pub struct HeldReply {
     pub sender_display_name: Option<String>,
     #[serde(default)]
     pub body: String,
+    /// Where the original was when the reply was made, which is where the reply
+    /// goes: by the time it does, the original may be deleted and say nothing.
+    #[serde(default)]
+    pub within: ReplyWithin,
+}
+
+/// Where a message that is answered stands (D-53).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReplyWithin {
+    /// keeper did not see it: a row held before keeper kept this, or a message
+    /// deleted before it was answered. Nothing goes to the room on a guess.
+    #[default]
+    Unknown,
+    /// In the room, in no thread.
+    Room,
+    /// In the thread that begins with this event.
+    Thread(String),
 }
 
 impl HeldReply {
@@ -3736,6 +3779,7 @@ impl HeldReply {
             sender: String::new(),
             sender_display_name: None,
             body: String::new(),
+            within: ReplyWithin::Unknown,
         }
     }
 }
@@ -3777,6 +3821,8 @@ pub fn insert_outbox(
             line: Some(line.to_owned()),
             reply_to: None,
             attachment: None,
+            thread_root: None,
+            stuck: None,
         },
     )
 }
@@ -3800,7 +3846,8 @@ pub fn insert_held(data_dir: &Path, row: &OutboxRow) -> Result<(), CoreError> {
     let conn = open(data_dir)?;
     conn.execute(
         "INSERT INTO outbox(id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, \
-         line, reply_to, attachment) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         line, reply_to, attachment, thread_root) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         rusqlite::params![
             row.id,
             row.account_id,
@@ -3811,10 +3858,31 @@ pub fn insert_held(data_dir: &Path, row: &OutboxRow) -> Result<(), CoreError> {
             row.kind.as_stored(),
             row.line,
             reply_to,
-            attachment
+            attachment,
+            row.thread_root
         ],
     )
     .map_err(|e| CoreError::Internal(format!("could not insert outbox row: {e}")))?;
+    Ok(())
+}
+
+/// Keep why the elapsed row `id` has not left, or that nothing holds it any more, so
+/// the person is told also after a restart (D-53).
+pub fn set_outbox_stuck(
+    data_dir: &Path,
+    id: &str,
+    stuck: Option<HeldStuck>,
+) -> Result<(), CoreError> {
+    let stored = stuck.map(|stuck| match stuck {
+        HeldStuck::AnsweredGone => "gone",
+        HeldStuck::AnsweredUnread => "unread",
+    });
+    let conn = open(data_dir)?;
+    conn.execute(
+        "UPDATE outbox SET stuck = ?2 WHERE id = ?1",
+        rusqlite::params![id, stored],
+    )
+    .map_err(|e| CoreError::Internal(format!("could not mark outbox row: {e}")))?;
     Ok(())
 }
 
@@ -3838,7 +3906,7 @@ pub fn list_outbox_rows_for_account(
     let mut stmt = conn
         .prepare(
             "SELECT id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, line, \
-             reply_to, attachment FROM outbox WHERE account_id = ?1 ORDER BY held_at_ts ASC",
+             reply_to, attachment, thread_root, stuck FROM outbox WHERE account_id = ?1 ORDER BY held_at_ts ASC",
         )
         .map_err(|e| CoreError::Internal(format!("could not prepare outbox list: {e}")))?;
     let rows = stmt
@@ -3857,7 +3925,7 @@ pub fn list_outbox_rows(data_dir: &Path) -> Result<Vec<OutboxRow>, CoreError> {
     let mut stmt = conn
         .prepare(
             "SELECT id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, line, \
-             reply_to, attachment FROM outbox ORDER BY held_at_ts ASC",
+             reply_to, attachment, thread_root, stuck FROM outbox ORDER BY held_at_ts ASC",
         )
         .map_err(|e| CoreError::Internal(format!("could not prepare outbox list: {e}")))?;
     let rows = stmt
@@ -3871,7 +3939,7 @@ pub fn list_outbox_rows(data_dir: &Path) -> Result<Vec<OutboxRow>, CoreError> {
 }
 
 /// Map a `SELECT id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, line,
-/// reply_to, attachment` row into an [`OutboxRow`]. Shared by the two outbox list
+/// reply_to, attachment, thread_root, stuck` row into an [`OutboxRow`]. Shared by the two outbox list
 /// queries. An attachment or a reply keeper cannot read fails the read rather than
 /// letting the row leave as its bare caption or as a plain message. A `reply_to`
 /// holding a bare event id — how a build before R447 kept it — is a reply to that
@@ -3907,6 +3975,12 @@ fn map_outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRow> {
         line: r.get(7)?,
         reply_to,
         attachment,
+        thread_root: r.get(10)?,
+        stuck: match r.get::<_, Option<String>>(11)?.as_deref() {
+            Some("gone") => Some(HeldStuck::AnsweredGone),
+            Some("unread") => Some(HeldStuck::AnsweredUnread),
+            _ => None,
+        },
     })
 }
 
@@ -4728,9 +4802,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The accounts a test's drafts are of: an account that is not there keeps none.
+    fn signed_in(dir: &Path, accounts: &[&str]) {
+        for (n, account) in accounts.iter().enumerate() {
+            let user = format!("@{account}:example.org");
+            let created = i64::try_from(n).expect("a few");
+            insert_account(
+                dir,
+                account,
+                &user,
+                "https://example.org",
+                "DEV",
+                created,
+                0,
+                "password",
+            )
+            .expect("account");
+        }
+    }
+
+    /// Companion E05 S2: a composer that goes with its account saves as it goes. What
+    /// the sign-out deleted does not come back, nor does an account that was never here.
+    #[test]
+    fn an_account_that_is_not_there_keeps_no_draft() {
+        let dir = temp_dir();
+        assert!(set_draft(&dir, "acctA", "!r1", "too early", 1).is_err());
+        signed_in(&dir, &["acctA", "acctB"]);
+        set_draft(&dir, "acctA", "!r1", "written here", 2).expect("kept");
+        delete_account(&dir, "acctA").expect("signed out");
+        assert!(set_draft(&dir, "acctA", "!r1", "written here", 3).is_err());
+        assert_eq!(get_draft(&dir, "acctA", "!r1").expect("read"), None);
+        assert!(list_drafts(&dir).expect("list").is_empty());
+        set_draft(&dir, "acctB", "!r1", "another's", 4).expect("kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn drafts_crud_roundtrip_and_upsert() {
         let dir = temp_dir();
+        signed_in(&dir, &["acctA", "acctB"]);
         // Absent draft reads as None; list is empty.
         assert_eq!(get_draft(&dir, "acctA", "!r1").expect("get absent"), None);
         assert!(list_drafts(&dir).expect("list empty").is_empty());
@@ -4768,6 +4878,7 @@ mod tests {
     #[test]
     fn list_drafts_spans_accounts() {
         let dir = temp_dir();
+        signed_in(&dir, &["acctA", "acctB"]);
         set_draft(&dir, "acctA", "!r1", "a1", 1).expect("set A r1");
         set_draft(&dir, "acctA", "!r2", "a2", 2).expect("set A r2");
         set_draft(&dir, "acctB", "!r3", "b3", 3).expect("set B r3");
@@ -5436,6 +5547,7 @@ mod tests {
     #[test]
     fn list_draft_rows_round_trips_full_rows() {
         let dir = temp_dir();
+        signed_in(&dir, &["acctA", "acctB"]);
         assert!(
             list_draft_rows(&dir).expect("list empty rows").is_empty(),
             "empty registry yields no draft rows"
@@ -5504,6 +5616,7 @@ mod tests {
     #[test]
     fn delete_account_drops_its_drafts() {
         let dir = temp_dir();
+        signed_in(&dir, &["acctA", "acctB"]);
         set_draft(&dir, "acctA", "!r1", "a1", 1).expect("draft A r1");
         set_draft(&dir, "acctA", "!r2", "a2", 2).expect("draft A r2");
         set_draft(&dir, "acctB", "!r3", "b3", 3).expect("draft B r3");
@@ -6051,6 +6164,8 @@ mod tests {
             line: Some("caption".to_owned()),
             reply_to: None,
             attachment: None,
+            thread_root: None,
+            stuck: None,
         };
         let reply = OutboxRow {
             reply_to: Some(HeldReply {
@@ -6058,6 +6173,7 @@ mod tests {
                 sender: "@tola:example.org".to_owned(),
                 sender_display_name: Some("Tola".to_owned()),
                 body: "Which trip first?".to_owned(),
+                within: ReplyWithin::Thread("$root".to_owned()),
             }),
             ..row("reply")
         };
@@ -6070,16 +6186,21 @@ mod tests {
             held_at_ts: 3,
             ..row("file")
         };
+        let threaded = OutboxRow {
+            thread_root: Some("$root".to_owned()),
+            held_at_ts: 4,
+            ..row("threaded")
+        };
         let plain = OutboxRow {
             held_at_ts: 5,
             ..row("plain")
         };
-        for held in [&reply, &file, &plain] {
+        for held in [&reply, &file, &threaded, &plain] {
             insert_held(&dir, held).expect("insert");
         }
         assert_eq!(
             list_outbox_rows_for_account(&dir, "acctA").expect("list"),
-            vec![reply, file, plain]
+            vec![reply, file, threaded, plain]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

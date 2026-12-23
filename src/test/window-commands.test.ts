@@ -8,11 +8,15 @@
  * - print and voice: the list is exactly what the page can invoke;
  * - quick capture and a journey window: the list is an explicit subset of what the page can reach
  *   — the shared note editor and viewers reach more, and those are refused there by design;
- * - no list holds a main-only family (`window_gate::main_only`, mirrored below).
+ * - the messages window (D-53): each command in the list is one its code invokes or, until the part
+ *   that will is built, one that part's fixture in `dev/messenger/` names;
+ * - no list holds a main-only family (`window_gate::main_only`, mirrored below), but for the messages
+ *   window's one named exception, sending text.
  */
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import type { Unbuilt } from "../../dev/messenger/shape";
 import { windowCommands } from "../../scripts/window-commands";
 
 const ROOT = resolve(import.meta.dirname, "../..");
@@ -89,6 +93,7 @@ describe("the walk", () => {
       "src/voice-main.tsx",
       "src/capture-main.tsx",
       "src/journey-main.tsx",
+      "src/messages-main.tsx",
     ]) {
       expect(windowCommands(entry).unresolved, entry).toEqual([]);
     }
@@ -120,6 +125,57 @@ describe("each window's allowlist", () => {
     for (const command of granted) {
       expect(page.has(command), command).toBe(true);
       expect(mainOnly(command), command).toBe(false);
+    }
+  });
+
+  /** What each part that is not built yet will have the messages window invoke, by its fixture's name. */
+  const awaited = Object.entries(
+    import.meta.glob<{ unbuilt?: readonly Unbuilt[] }>("../../dev/messenger/*.ts", { eager: true }),
+  ).flatMap(([file, { unbuilt }]) =>
+    (unbuilt ?? []).flatMap(({ window }) => (window ?? []).map((command) => ({ file, command }))),
+  );
+
+  it("the messages window: every command is one its code invokes, or a part not built yet will", () => {
+    const code = windowCommands("src/messages-main.tsx");
+    expect(code.unresolved).toEqual([]);
+    const granted = list("MESSAGES_COMMANDS");
+    expect(granted).toEqual([...new Set(granted)].sort());
+    // Minimal: a name that nothing uses does not stay, and none waits for a part that is built.
+    const named = new Set(awaited.map(({ command }) => command));
+    expect(granted.filter((command) => !code.commands.has(command) && !named.has(command))).toEqual(
+      [],
+    );
+    // Whole: a part finds what it needs granted, so its story does not edit the gate.
+    expect(awaited.filter(({ command }) => !granted.includes(command))).toEqual([]);
+    // What an open chat is made of is there, so the walk saw it.
+    for (const command of ["timeline_subscribe", "send_text", "attachment_pick", "set_draft"]) {
+      expect(code.commands.has(command), command).toBe(true);
+      expect(granted, command).toContain(command);
+    }
+  });
+
+  it("the messages window: of the main-only families sending text alone, and no other part's", () => {
+    const except = /pub\(crate\) const MESSAGES_SENDS: &str = "([a-z_]+)";/.exec(GATE)?.[1];
+    expect(except).toBe("send_text");
+    const granted = list("MESSAGES_COMMANDS");
+    for (const command of granted) {
+      expect(mainOnly(command), command).toBe(command === except);
+    }
+    // Each of the main window's alone is wrapped, and not granted: every account's drafts too.
+    const messenger = readdirSync(resolve(ROOT, "src/lib/ipc/messenger")).map((name) =>
+      readFileSync(resolve(ROOT, "src/lib/ipc/messenger", name), "utf8"),
+    );
+    const wrapped = [CLIENT, ...messenger].join("\n");
+    for (const command of [
+      "messages_open",
+      "room_create",
+      "people_rooms",
+      "session_links_edit",
+      "draft_mirror_subscribe",
+      "draft_mirror_unsubscribe",
+    ]) {
+      expect(wrapped, command).toContain(`"${command}"`);
+      expect(granted, command).not.toContain(command);
     }
   });
 

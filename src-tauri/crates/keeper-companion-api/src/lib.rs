@@ -286,6 +286,10 @@ pub enum ThreadNeeds {
 #[ts(export)]
 pub struct ThreadProjectVm {
     pub id: String,
+    /// What a session's README binds the project by in `t3_projects`:
+    /// `<environment>/<project>`. Compare this, never `id`: another server's home
+    /// may have a project of the same id.
+    pub key: String,
     pub title: String,
     /// The project's folder's last name, when it has one.
     pub folder: Option<String>,

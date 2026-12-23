@@ -19,4 +19,11 @@ ops: Array<TimelineOp>,
  * timeline's history boundary needs no second subscription and no
  * wait for the first batch. Absent where nothing changed.
  */
-pagination?: PaginationStatusBatch, };
+pagination?: PaginationStatusBatch, 
+/**
+ * What keeper calls the thread this view shows while it runs (`thread-3`), on
+ * the first batch of a thread's view and nowhere else (D-53). Its messages and
+ * its held answers carry the same name ([`HeldSendVm::thread`]); it says nothing
+ * about the event the thread begins with.
+ */
+thread?: string, };

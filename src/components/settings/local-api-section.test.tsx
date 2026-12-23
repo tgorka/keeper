@@ -422,6 +422,12 @@ describe("LocalApiSection", () => {
     expect(await screen.findByText(WIRE_VAULTS_EMPTY)).toBeTruthy();
   });
 
+  it("says of each mode that lets a message be drafted that it still waits for the person", () => {
+    expect(WIRE_WRITE_SENTENCES.propose.sentence).toMatch(/draft a message: .*only you send it/);
+    expect(WIRE_WRITE_SENTENCES.apply.sentence).toMatch(/A message .* waits for you in Approvals/);
+    expect(WIRE_WRITE_SENTENCES.refuse.sentence).not.toMatch(/message/);
+  });
+
   it("reflects each write mode, shows all three sentences, and updates to apply", async () => {
     const modes = ["refuse", "propose", "apply"] as const;
 

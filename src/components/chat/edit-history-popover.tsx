@@ -22,6 +22,7 @@ import { logFailure } from "@/lib/failure";
 import { formatMessageTime } from "@/lib/format-time";
 import type { EditVersionVm } from "@/lib/ipc/client";
 import { getEditHistory } from "@/lib/ipc/client";
+import { useConversationTimeline } from "@/lib/stores/conversation-stores";
 
 interface EditHistoryPopoverProps {
   /** The account whose archive holds this message's history. */
@@ -48,13 +49,15 @@ export function EditHistoryPopover({
   children,
 }: EditHistoryPopoverProps) {
   const [state, setState] = useState<FetchState>({ status: "idle" });
+  // The view `messageKey` is a key of: the conversation this bubble is drawn in (D-53).
+  const view = useConversationTimeline((s) => s.view);
   // Monotonic token so a fetch from a previous open cannot overwrite the state
   // after the popover was closed or reopened (stale-resolution guard).
   const requestId = useRef(0);
 
   const onOpenChange = useCallback(
     (open: boolean) => {
-      if (!open) {
+      if (!open || view === null) {
         // Invalidate any in-flight fetch and reset so the next open re-fetches
         // (history may have grown).
         requestId.current += 1;
@@ -64,7 +67,7 @@ export function EditHistoryPopover({
       requestId.current += 1;
       const id = requestId.current;
       setState({ status: "loading" });
-      getEditHistory(accountId, roomId, messageKey)
+      getEditHistory(accountId, roomId, view, messageKey)
         .then((versions) => {
           if (id === requestId.current) setState({ status: "loaded", versions });
         })
@@ -73,7 +76,7 @@ export function EditHistoryPopover({
           if (id === requestId.current) setState({ status: "error" });
         });
     },
-    [accountId, roomId, messageKey],
+    [accountId, roomId, view, messageKey],
   );
 
   return (

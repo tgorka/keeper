@@ -26,6 +26,12 @@ import { placesFixture } from "../../../dev/river-places-fixture";
 import { MessagesPlace, type MessagesState, messagesVm } from "./messages";
 import { publishedStore, publishPlace } from "./published";
 
+const messagesOpen = vi.hoisted(() => vi.fn(async (..._room: string[]) => true));
+vi.mock("@/lib/ipc/messenger/window", async (original) => ({
+  ...(await original<typeof import("@/lib/ipc/messenger/window")>()),
+  messagesOpen,
+}));
+
 const NOW = Date.UTC(2026, 11, 22, 14, 0);
 const ACCOUNT = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 
@@ -332,19 +338,19 @@ describe("the Messages feed", () => {
     expect(ipc.unsubscribeInbox).not.toHaveBeenCalled();
   });
 
-  it("opens a chat and a conversation as the palette and the agents' list do", async () => {
+  it("opens a chat in the messages window and a conversation as the agents' list does", async () => {
     signIn();
     render(<Window />);
     await waitFor(() => expect(ipc.agentsSessionsSubscribe).toHaveBeenCalled());
     inbox([room("ada", { timestamp: NOW })]);
     conversations([session("brief")]);
     const [ada, brief] = place()?.face.rows ?? [];
+    const before = primaryViewStore.getState().view;
     act(() => ada.target?.to === "elsewhere" && ada.target.run());
-    expect(primaryViewStore.getState().view).toBe("inbox");
-    expect(roomsStore.getState().selected).toEqual({
-      accountId: ACCOUNT,
-      roomId: "!ada:example.org",
-    });
+    expect(messagesOpen).toHaveBeenCalledExactlyOnceWith(ACCOUNT, "!ada:example.org");
+    // The map stays, and no chat is chosen behind it.
+    expect(primaryViewStore.getState().view).toBe(before);
+    expect(roomsStore.getState().selected).toBeNull();
     act(() => brief.target?.to === "elsewhere" && brief.target.run());
     expect(primaryViewStore.getState().view).toBe("agents");
     expect(agentSessionsStore.getState().selected).toEqual({

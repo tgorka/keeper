@@ -769,7 +769,8 @@ export function SessionView({
                 onDraftChange={(body) => {
                   written.current = body;
                 }}
-                onSendAttachments={(...given) => whileSending(attach(...given))}
+                // A session's files carry the words as their caption, so none ever follow.
+                onSendAttachments={(files, caption) => whileSending(attach(files, caption))}
                 resolveCommand={(draft) => agentCommandPreview(target, draft)}
                 onCommand={async ({ name, args }) => {
                   try {

@@ -10,6 +10,8 @@ use keeper_ports::companion::{Change, ProjectRecord, Snapshot, ThreadRecord};
 /// The projects and conversations the server listed last.
 #[derive(Clone, Debug, Default)]
 pub struct Listing {
+    /// The home of the server whose list this is.
+    environment: String,
     projects: BTreeMap<String, ProjectRecord>,
     threads: BTreeMap<String, ThreadRecord>,
     older_settled: u32,
@@ -22,6 +24,7 @@ impl Listing {
     /// Take the server's whole list in place of this one.
     pub fn replace(&mut self, snapshot: Snapshot, now_ms: u64) {
         let by_id = |row: ThreadRecord| (row.id.clone(), row);
+        self.environment = snapshot.environment_id;
         self.threads = snapshot.threads.into_iter().map(by_id).collect();
         self.projects.clear();
         self.add_projects(snapshot.projects);
@@ -69,6 +72,15 @@ impl Listing {
             self.as_of_ms = Some(now_ms);
         }
         self.live = live;
+    }
+
+    /// The home of the server that gave the list: empty before the first, when
+    /// there is no row and no project either. What a row is of is read here, not
+    /// from [`crate::Companion::environment`], which the next server found changes
+    /// before its list is there.
+    #[must_use]
+    pub fn environment(&self) -> &str {
+        &self.environment
     }
 
     #[must_use]

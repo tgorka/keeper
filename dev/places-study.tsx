@@ -5,7 +5,8 @@
  * `dusk`; `still` turns Motion off. The real map is the app's own River view.
  *
  * `stone=companion` is the companion's own feed over `companion-fixture.ts`; `companion` names its
- * state (`on`, `down`, `readers`…) and `shelf` its shelf.
+ * state (`on`, `down`, `readers`…) and `shelf` its shelf. `stone=people` is the People place over
+ * `messenger/people-place.ts`.
  */
 import "@/index.css";
 import "@/components/graph-journey/river.css";
@@ -26,6 +27,7 @@ import type { Shelf } from "@/lib/ipc/gen/Shelf";
 import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
 import { companionVm } from "@/lib/places/companion";
 import { companionFake } from "./companion-fixture";
+import { usePeoplePlace } from "./messenger/people-place";
 import { placesFixture } from "./river-places-fixture";
 
 const params = new URLSearchParams(window.location.search);
@@ -92,8 +94,14 @@ function useCompanionPlace() {
 
 function Study() {
   const own = useCompanionPlace();
+  const people = usePeoplePlace();
   const [recordings, messages, ...others] = placesFixture();
-  const places = [recordings, messages, ...(own === null ? [] : [own]), ...others];
+  const places = [
+    recordings,
+    messages,
+    ...[own, people].filter((place) => place !== null),
+    ...others,
+  ];
   const shown = places.find((place) => place.id === stoneId);
   const map = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });

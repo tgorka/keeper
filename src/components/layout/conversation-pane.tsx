@@ -11,6 +11,7 @@ import { type Ref, useState } from "react";
 import { BridgeLoginSheet } from "@/components/bridges/bridge-login-sheet";
 import { ConversationBody } from "@/components/chat/conversation-body";
 import { RoomAvatar } from "@/components/chat/RoomAvatar";
+import { RoomLinks } from "@/components/chat/room-links/room-links";
 import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -27,6 +28,7 @@ import type { IncognitoVm } from "@/lib/ipc/client";
 import { incognitoSetChat, releaseReceipt } from "@/lib/ipc/client";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import { useBridgeHealth } from "@/lib/stores/bridge-health";
+import { useConversationTimeline } from "@/lib/stores/conversation-stores";
 import { exportStore } from "@/lib/stores/export";
 import { refreshIncognito, useIncognito } from "@/lib/stores/incognito";
 import { useRoomsStore } from "@/lib/stores/rooms";
@@ -43,6 +45,11 @@ interface ConversationPaneProps {
    * header row is skipped — timeline, banner, and composer are unchanged.
    */
   showHeader?: boolean;
+  /**
+   * Whether a file dropped anywhere on the window goes into this chat's tray. The messages
+   * window passes `false`: it is told of a drop by keeper, and hears no event of Tauri's (D-53).
+   */
+  acceptsWindowDrops?: boolean;
 }
 
 /**
@@ -146,6 +153,8 @@ export function ConversationIncognitoChip({
 }) {
   const vm = useIncognito(accountId, roomId);
   const caveats = useCouplingCaveats(networkId);
+  // The open conversation's view: the receipt released below is that view's (D-53).
+  const view = useConversationTimeline((s) => s.view);
   // Controlled Popover open state, so an action can close it after firing (and a
   // stale/rapid re-click can't double-fire while it's already dismissing).
   const [open, setOpen] = useState(false);
@@ -219,11 +228,17 @@ export function ConversationIncognitoChip({
               type="button"
               variant="secondary"
               size="sm"
+              // While the chat loads there is no view of it to release from, and another
+              // view of the room is not this one (D-53).
+              disabled={view === null}
               onClick={() => {
+                if (view === null) {
+                  return;
+                }
                 // Explicit user release: dispatch exactly one public m.read. A failure
                 // is said and logged. Close the popover so a stale/rapid re-click can't
                 // double-fire the release.
-                void releaseReceipt(accountId, roomId).catch(
+                void releaseReceipt(accountId, roomId, view).catch(
                   sayFailure("incognito.releaseReceipt", "keeper couldn't mark the chat read."),
                 );
                 setOpen(false);
@@ -336,6 +351,7 @@ export function ConversationPane({
   onToggleDetail,
   toggleRef,
   showHeader = true,
+  acceptsWindowDrops = true,
 }: ConversationPaneProps) {
   const selected = useRoomsStore((s) => s.selected);
   const accountId = selected?.accountId ?? null;
@@ -404,6 +420,11 @@ export function ConversationPane({
           </div>
         </div>
       )}
+      {/* The slot of the sessions that list this room (D-53): under the head, on a
+          phone too, whose header is not this pane's. */}
+      {accountId !== null && selectedRoomId !== null && (
+        <RoomLinks accountId={accountId} roomId={selectedRoomId} />
+      )}
       {/* Non-dismissible in-conversation re-link banner (Story 6.5, UX-DR11): shown iff
           the open room's (accountId, networkId) session is unhealthy → opens the login
           stepper for that exact bridge. Persistent until the session recovers. */}
@@ -412,7 +433,7 @@ export function ConversationPane({
         accountId={accountId}
         roomId={selectedRoomId}
         followsSearch
-        acceptsWindowDrops
+        acceptsWindowDrops={acceptsWindowDrops}
       />
     </main>
   );

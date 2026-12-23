@@ -95,6 +95,21 @@ describe("UndoSendPill", () => {
     expect(screen.getByText(/Sending in \d+ seconds/)).toBeInTheDocument();
   });
 
+  it.each([
+    ["answeredGone", /^Not sent: .* is gone/],
+    ["answeredUnread", /^Not sent yet: .* keeps trying/],
+  ] as const)("says why a reply cannot leave, counts nothing, and offers Undo: %s", async (stuck, why) => {
+    act(() => {
+      const row = { ...held("id1", -5_000), stuck };
+      outboxStore.getState().applySnapshot("acctA", "!r1", [row]);
+    });
+    render(<Conversation />);
+    expect(screen.getByRole("status")).toHaveTextContent(why);
+    expect(screen.queryByText(/Sending in/)).toBeNull();
+    fireEvent.click(screen.getByTestId("undo-send-button"));
+    await waitFor(() => expect(mockCancel).toHaveBeenCalledWith("acctA", "!r1", "id1", null));
+  });
+
   it("clicking Undo cancels the held send and restores the returned body", async () => {
     mockCancel.mockResolvedValue({ line: "restored body", reply: null, attachment: null });
     act(() => {
@@ -103,7 +118,7 @@ describe("UndoSendPill", () => {
     render(<Conversation />);
 
     fireEvent.click(screen.getByTestId("undo-send-button"));
-    await waitFor(() => expect(mockCancel).toHaveBeenCalledWith("acctA", "!r1", "id1"));
+    await waitFor(() => expect(mockCancel).toHaveBeenCalledWith("acctA", "!r1", "id1", null));
     await waitFor(() => expect(composerStore.getState().restoreBody).toBe("restored body"));
     // The restore is scoped to the originating chat so it can't land in another room's
     // composer if the user switched chats during the async cancel.
@@ -132,7 +147,7 @@ describe("UndoSendPill", () => {
     render(<Conversation />);
 
     pressRedo(screen.getByLabelText("Message"));
-    await waitFor(() => expect(mockCancel).toHaveBeenCalledWith("acctA", "!r1", "id1"));
+    await waitFor(() => expect(mockCancel).toHaveBeenCalledWith("acctA", "!r1", "id1", null));
   });
 
   it("plain ⌘Z is ignored (left to composer text-undo)", () => {

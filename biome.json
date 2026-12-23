@@ -35,6 +35,7 @@
       "!src/index.css",
       "!src-tauri/crates/keeper-core/tests/fixtures/agents/sessions/**/log/blobs",
       "!tools/matrix-sdk-sqlite",
+      "!tools/matrix-sdk-ui",
       "!tools/syncular-client",
       "!src-tauri/crates/keeper-ported/tests/fixtures/okf",
       "!catalogue/snapshot.json",

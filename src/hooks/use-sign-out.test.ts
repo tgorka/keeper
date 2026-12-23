@@ -1,4 +1,4 @@
-import { renderHook } from "@testing-library/react";
+import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AccountVm, InboxRoomVm } from "@/lib/ipc/client";
 
@@ -19,7 +19,9 @@ vi.mock("sonner", () => ({
 import { useSignOut } from "@/hooks/use-sign-out";
 import { accountStatusStore } from "@/lib/stores/account-status";
 import { accountsStore } from "@/lib/stores/accounts";
+import { createConversationStores } from "@/lib/stores/conversation-stores";
 import { draftsStore } from "@/lib/stores/drafts";
+import { keepUnsent, outboxStore, useHeldRestores } from "@/lib/stores/outbox";
 import { roomsStore } from "@/lib/stores/rooms";
 import { timelineStore } from "@/lib/stores/timeline";
 
@@ -149,6 +151,21 @@ describe("useSignOut", () => {
     // Bob (still signed in) is untouched.
     expect(draftsStore.getState().keys.has(`${bob.accountId} !b:example.org`)).toBe(true);
     expect(draftsStore.getState().remote.has(`${bob.accountId} !b:example.org`)).toBe(true);
+  });
+
+  it("drops what the account wrote in threads and did not send, and takes in no more", async () => {
+    outboxStore.getState().clear();
+    keepUnsent(alice.accountId, "!a:example.org", "thread-0", "alice unsent", []);
+    accountsStore.getState().hydrateAll([alice, bob]);
+    const { result } = renderHook(() => useSignOut());
+    await act(() => result.current(alice.accountId));
+    keepUnsent(alice.accountId, "!a:example.org", "thread-0", "alice late", []);
+
+    const stores = createConversationStores({ inThread: true });
+    act(() => stores.timeline.getState().applyBatch({ ops: [], thread: "thread-0" }));
+    renderHook(() => useHeldRestores(alice.accountId, "!a:example.org", stores));
+    expect(stores.composer.getState().restoreBody).toBeNull();
+    outboxStore.getState().clear();
   });
 
   it("removes the signed-out account's status entry, keeping the others", async () => {

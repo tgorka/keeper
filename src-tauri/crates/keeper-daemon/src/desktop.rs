@@ -40,6 +40,7 @@ use keeper_wire_api::{DataLock, Detail, OperationEntry};
 use tokio::sync::watch;
 
 use crate::companion::CompanionHost;
+use crate::messages::MessagesHost;
 use crate::settings::{StateSource, WireModule};
 use crate::state::StateStore;
 use crate::{info, modules, Core, Wired};
@@ -109,16 +110,18 @@ pub(crate) fn a2ui_module(slot: A2uiSlot) -> Arc<dyn Module> {
 }
 
 /// The `a2ui` module over `a2ui`, the companion module over `companion`'s one
-/// state, and the `wire` module over `state`, when given, and what the built
+/// state, the messages module over `messages`', and the `wire` module over `state`, when given, and what the built
 /// composition's dispatcher is handed.
 pub(crate) fn extra_modules(
     a2ui: Option<A2uiSlot>,
     state: Option<StateSlot>,
     companion: &CompanionHost,
+    messages: &MessagesHost,
 ) -> (Vec<Arc<dyn Module>>, Wired) {
     let mut extra: Vec<Arc<dyn Module>> = Vec::new();
     extra.extend(a2ui.map(a2ui_module));
     extra.push(companion.module());
+    extra.push(messages.module());
     let Some(state) = state else {
         return (extra, Box::new(|_| {}));
     };
@@ -568,7 +571,7 @@ impl Core {
         info.build.clone_from(&self.build);
         info.reserved_actions.clone_from(&self.reserved_actions);
         let graph_edits = domains.graph.sender();
-        let (extra, wired) = extra_modules(self.a2ui, self.state, &self.companion);
+        let (extra, wired) = extra_modules(self.a2ui, self.state, &self.companion, &self.messages);
         let (runtime, local) = Runtime::build(info, modules(Some(domains), extra))
             .map_err(|error| error.to_string())?;
         wired(&local);

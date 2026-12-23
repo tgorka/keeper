@@ -22,6 +22,7 @@
 import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { readChord } from "@/lib/chord";
 import type { HeldSendVm } from "@/lib/ipc/client";
+import type { HeldStuck } from "@/lib/ipc/gen/HeldStuck";
 import { useConversationStores } from "@/lib/stores/conversation-stores";
 import { undoHeldSend, useHeldSends } from "@/lib/stores/outbox";
 
@@ -105,6 +106,14 @@ export function UndoSendPill({ accountId, roomId, scope }: UndoSendPillProps) {
   );
 }
 
+/** Why a held message did not leave, and what the person can do (D-53). */
+export const HELD_STUCK: Record<HeldStuck, string> = {
+  answeredGone:
+    "Not sent: the message this replies to is gone, so keeper can't tell where the reply belongs. Undo puts it back in the composer.",
+  answeredUnread:
+    "Not sent yet: keeper couldn't read the message this replies to. It keeps trying; Undo puts it back in the composer.",
+};
+
 interface PillRowProps {
   row: HeldSendVm;
   now: number;
@@ -127,6 +136,21 @@ function PillRow({ row, now, onUndo }: PillRowProps) {
   // per-row live region seeded with the initial remaining seconds. Later ticks update
   // the visible number but not this announced value.
   const announced = useRef(`Sending in ${remaining} seconds`);
+
+  // No count: nothing is about to leave.
+  if (row.stuck !== undefined) {
+    return (
+      <div
+        className="flex items-start gap-2 self-start rounded-md border border-held/40 bg-held/10 px-3 py-1.5"
+        data-testid="undo-send-pill"
+      >
+        <span role="status" className="text-held text-xs">
+          {HELD_STUCK[row.stuck]}
+        </span>
+        <UndoButton onClick={() => onUndo(row.id)} />
+      </div>
+    );
+  }
 
   return (
     <div
@@ -170,14 +194,20 @@ function PillRow({ row, now, onUndo }: PillRowProps) {
         </span>
       </span>
       <span className="figures text-held text-xs">Sending in {remaining}s</span>
-      <button
-        type="button"
-        className="rounded-full font-medium text-held text-xs underline underline-offset-2 hover:no-underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-held"
-        onClick={() => onUndo(row.id)}
-        data-testid="undo-send-button"
-      >
-        Undo
-      </button>
+      <UndoButton onClick={() => onUndo(row.id)} />
     </div>
+  );
+}
+
+function UndoButton({ onClick }: { onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      className="rounded-full font-medium text-held text-xs underline underline-offset-2 hover:no-underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-held"
+      onClick={onClick}
+      data-testid="undo-send-button"
+    >
+      Undo
+    </button>
   );
 }

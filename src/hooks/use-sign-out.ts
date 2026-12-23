@@ -20,6 +20,7 @@ import { deleteAccountArchive, signOut } from "@/lib/ipc/client";
 import { accountStatusStore } from "@/lib/stores/account-status";
 import { accountsStore } from "@/lib/stores/accounts";
 import { draftsStore } from "@/lib/stores/drafts";
+import { outboxStore } from "@/lib/stores/outbox";
 import { roomsStore } from "@/lib/stores/rooms";
 import { timelineStore } from "@/lib/stores/timeline";
 
@@ -57,6 +58,9 @@ export function useSignOut(): (accountId: string, options?: SignOutOptions) => P
     // 7.2): the cross-device `remote` map holds actual unsent text, so a signed-out
     // account's drafts must not linger in memory or leave a stale inbox marker.
     draftsStore.getState().clearAccount(accountId);
+    // And what it wrote in threads or took back and has not sent (D-53): what waits
+    // now, and what its conversation hands over when it closes, before this or after.
+    outboxStore.getState().clearAccount(accountId);
 
     const remaining = accountsStore.getState().accounts.filter((a) => a.accountId !== accountId);
     if (remaining.length === 0) {

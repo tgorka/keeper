@@ -7,4 +7,9 @@ import type { HeldReplyVm } from "./HeldReplyVm";
  * R432, R447): the line exactly as typed, the message it replied to, and the
  * staged file a held attachment carried.
  */
-export type HeldRestoreVm = { line: string, reply: HeldReplyVm | null, attachment: HeldFileVm | null, };
+export type HeldRestoreVm = { line: string, reply: HeldReplyVm | null, attachment: HeldFileVm | null, 
+/**
+ * The thread it goes back to, as [`HeldSendVm::thread`] names it; absent for
+ * the room's composer (D-53).
+ */
+thread?: string, };

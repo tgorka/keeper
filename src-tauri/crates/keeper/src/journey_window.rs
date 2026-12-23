@@ -446,7 +446,7 @@ pub async fn journey_open_window(
     title: String,
     mode: Option<String>,
 ) -> Result<&'static str, CoreError> {
-    crate::core_ipc::admit(webview.label())?;
+    crate::core_ipc::admit_call(webview.label())?;
     // A phone opens no window: said before any link is resolved.
     #[cfg(not(desktop))]
     {

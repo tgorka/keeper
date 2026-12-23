@@ -63,6 +63,10 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
   "chat/composer": "the one composer: agents reuse the whole of it on purpose",
   "chat/bubble": "a chat message's bubble, shared by every timeline",
   "chat/RoomAvatar": "a room's avatar, shared by every list that names a room",
+  "chat/room-links/room-links":
+    "the sessions of the open room (D-53): the slot under the head every window that shows a room has",
+  "chat/room-people/room-people":
+    "the people of the open room (D-53): the slot in the details beside every window's conversation",
   "notes/note-editor":
     "the one editor: quick capture mounts it so there are not two (G2 §4.6); its title rule with it",
   "graph/entry-node-button":
@@ -239,7 +243,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(34);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(36);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

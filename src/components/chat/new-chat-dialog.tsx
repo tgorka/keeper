@@ -13,8 +13,12 @@
  * supported on {Network}" shown before any I/O), and an unresolvable identifier shows
  * an inline "Not found on {Network}" keeping the input for correction — never a late
  * failure, never a dismissed dialog.
+ *
+ * Its second mode, *Group*, makes a Matrix room for several ({@link NewGroup}, D-53). The dialog does
+ * not close while a group is being made: whom the server would not invite is said here.
  */
 import { useEffect, useMemo, useState } from "react";
+import { type MadeGroup, NewGroup, NotInvited } from "@/components/chat/room-people/new-group";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -33,6 +37,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useBridgeCatalog } from "@/hooks/use-bridge-catalog";
 import { logFailure } from "@/lib/failure";
 import { goToView } from "@/lib/go-to-view";
@@ -45,7 +50,10 @@ import { roomsStore } from "@/lib/stores/rooms";
 
 export function NewChatDialog() {
   const isOpen = useNewChatStore((s) => s.isOpen);
-  const close = () => newChatStore.getState().close();
+  const close = () => {
+    const { busy, close } = newChatStore.getState();
+    if (!busy) close();
+  };
 
   return (
     <Dialog open={isOpen} onOpenChange={(next) => !next && close()}>
@@ -59,6 +67,24 @@ export function NewChatDialog() {
  * discarded on close (a fresh open starts clean).
  */
 function NewChatBody() {
+  const [made, setMade] = useState<MadeGroup | null>(null);
+  if (made === null) return <NewChatForm onNotInvited={setMade} />;
+  return (
+    <>
+      <DialogHeader>
+        <DialogTitle>Not everybody was invited</DialogTitle>
+        <DialogDescription>
+          The group is open in Chats. You can invite the others again now, or later in its details.
+        </DialogDescription>
+      </DialogHeader>
+      <NotInvited {...made} />
+    </>
+  );
+}
+
+function NewChatForm({ onNotInvited }: { onNotInvited: (made: MadeGroup) => void }) {
+  const [mode, setMode] = useState("chat");
+  const making = useNewChatStore((s) => s.busy);
   const accounts = useAccountsStore((s) => s.accounts);
   const { catalog: rawCatalog } = useBridgeCatalog();
   const catalog = useMemo(() => rawCatalog ?? [], [rawCatalog]);
@@ -179,7 +205,9 @@ function NewChatBody() {
       <DialogHeader>
         <DialogTitle>Start a new chat</DialogTitle>
         <DialogDescription>
-          Pick a network and account, then enter a phone number, username, or Matrix ID.
+          {mode === "group"
+            ? "Pick the account to make the group on, then name it and its people."
+            : "Pick a network and account, then enter a phone number, username, or Matrix ID."}
         </DialogDescription>
       </DialogHeader>
 
@@ -188,12 +216,20 @@ function NewChatBody() {
           Add an account to start a new chat.
         </p>
       ) : (
-        <div className="flex flex-col gap-4">
+        <Tabs value={mode} onValueChange={setMode} className="gap-4">
+          <TabsList className="w-full">
+            <TabsTrigger value="chat" disabled={resolving || making}>
+              One person
+            </TabsTrigger>
+            <TabsTrigger value="group" disabled={resolving || making}>
+              Group
+            </TabsTrigger>
+          </TabsList>
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="new-chat-account">Account</Label>
             {/* Locked while a resolve is in flight so the result can't land on a
                 network/account the user switched to mid-flight. */}
-            <Select value={accountId} onValueChange={setAccountId} disabled={resolving}>
+            <Select value={accountId} onValueChange={setAccountId} disabled={resolving || making}>
               <SelectTrigger id="new-chat-account" aria-label="Account">
                 <SelectValue placeholder="Select an account" />
               </SelectTrigger>
@@ -207,72 +243,81 @@ function NewChatBody() {
             </Select>
           </div>
 
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="new-chat-network">Network</Label>
-            <Select value={networkId} onValueChange={setNetworkId} disabled={resolving}>
-              <SelectTrigger id="new-chat-network" aria-label="Network">
-                <SelectValue placeholder="Select a network" />
-              </SelectTrigger>
-              <SelectContent>
-                {catalog.map((n) => (
-                  <SelectItem key={n.networkId} value={n.networkId}>
-                    {n.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
-          {supportLoading ? (
-            <p className="text-muted-foreground text-sm" data-slot="new-chat-checking">
-              Checking whether {networkName} supports new chats…
-            </p>
-          ) : supported ? (
+          <TabsContent value="group">
+            <NewGroup accountId={accountId} onNotInvited={onNotInvited} />
+          </TabsContent>
+          <TabsContent value="chat" className="flex flex-col gap-4">
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="new-chat-identifier">{support?.identifierHint ?? "Identifier"}</Label>
-              <Input
-                id="new-chat-identifier"
-                aria-label="Identifier"
-                value={identifier}
-                placeholder={support?.placeholder ?? ""}
-                disabled={resolving}
-                onChange={(e) => {
-                  setIdentifier(e.target.value);
-                  if (errorMessage !== null) {
-                    setErrorMessage(null);
-                  }
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && canResolve) {
-                    e.preventDefault();
-                    void resolve();
-                  }
-                }}
-              />
-              {errorMessage !== null && (
-                <p role="alert" className="text-destructive text-xs" data-slot="new-chat-error">
-                  Not found on {networkName} — check the number or username.
-                </p>
-              )}
+              <Label htmlFor="new-chat-network">Network</Label>
+              <Select value={networkId} onValueChange={setNetworkId} disabled={resolving}>
+                <SelectTrigger id="new-chat-network" aria-label="Network">
+                  <SelectValue placeholder="Select a network" />
+                </SelectTrigger>
+                <SelectContent>
+                  {catalog.map((n) => (
+                    <SelectItem key={n.networkId} value={n.networkId}>
+                      {n.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
-          ) : (
-            <p className="text-muted-foreground text-sm" data-slot="new-chat-unsupported">
-              {support?.identifierHint ?? `Starting new chats isn't supported on ${networkName}`}
-            </p>
-          )}
-        </div>
+
+            {supportLoading ? (
+              <p className="text-muted-foreground text-sm" data-slot="new-chat-checking">
+                Checking whether {networkName} supports new chats…
+              </p>
+            ) : supported ? (
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="new-chat-identifier">
+                  {support?.identifierHint ?? "Identifier"}
+                </Label>
+                <Input
+                  id="new-chat-identifier"
+                  aria-label="Identifier"
+                  value={identifier}
+                  placeholder={support?.placeholder ?? ""}
+                  disabled={resolving}
+                  onChange={(e) => {
+                    setIdentifier(e.target.value);
+                    if (errorMessage !== null) {
+                      setErrorMessage(null);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && canResolve) {
+                      e.preventDefault();
+                      void resolve();
+                    }
+                  }}
+                />
+                {errorMessage !== null && (
+                  <p role="alert" className="text-destructive text-xs" data-slot="new-chat-error">
+                    Not found on {networkName} — check the number or username.
+                  </p>
+                )}
+              </div>
+            ) : (
+              <p className="text-muted-foreground text-sm" data-slot="new-chat-unsupported">
+                {support?.identifierHint ?? `Starting new chats isn't supported on ${networkName}`}
+              </p>
+            )}
+          </TabsContent>
+        </Tabs>
       )}
 
-      <DialogFooter>
-        <Button
-          type="button"
-          onClick={() => void resolve()}
-          disabled={!canResolve}
-          aria-label="Start chat"
-        >
-          {resolving ? "Resolving…" : "Start chat"}
-        </Button>
-      </DialogFooter>
+      {mode === "chat" && (
+        <DialogFooter>
+          <Button
+            type="button"
+            onClick={() => void resolve()}
+            disabled={!canResolve}
+            aria-label="Start chat"
+          >
+            {resolving ? "Resolving…" : "Start chat"}
+          </Button>
+        </DialogFooter>
+      )}
     </>
   );
 }

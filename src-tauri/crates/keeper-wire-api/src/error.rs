@@ -71,6 +71,19 @@ fn specific(code: Code, kind: &str) -> Option<&'static str> {
         (Code::Unavailable, "connection_ended") => {
             "the connection ended before the answer; ask again with the same id"
         }
+        // A program's draft (D-53): `keeper-messages-api`'s own sentences, word
+        // for word (`keeper-daemon`'s tests hold them equal). None is about a
+        // room, or about what became of a draft.
+        (Code::Unavailable, "drafts_unavailable") => {
+            "Drafts from other programs are not available in this build of keeper."
+        }
+        (Code::ResourceExhausted, "drafts_waiting") => {
+            "20 drafts already wait in keeper; it takes another once one is sent or discarded."
+        }
+        (Code::Refused, "draft_too_long") => "The draft is longer than 16 KiB.",
+        (Code::Refused, "draft_secret") => {
+            "The draft holds what looks like a secret, so keeper did not keep it."
+        }
         (Code::Unavailable, "projection_unavailable") => {
             "the graph's projection is not available here"
         }

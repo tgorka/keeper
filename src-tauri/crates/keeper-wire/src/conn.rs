@@ -908,14 +908,14 @@ impl Reader {
             return Next::Read;
         };
         // The door's reach, before the frame's kind is checked: a browser
-        // asking for an `a2ui.*` operation with either frame gets the same
-        // refusal, logged as step 11 logs it (KD/AD-6).
+        // asking for an `a2ui.*` or a `messages.*` operation with either frame
+        // gets the same answer, logged as step 11 logs it (KD/AD-6, D-53).
         if let Err(error) = dispatch.door_reach(rt_door, &operation) {
             tracing::info!(
                 target: "keeper::wire",
                 operation = operation.as_str(),
                 door = ?rt_door,
-                outcome = "REFUSED",
+                outcome = error.code.as_str(),
                 reason = %error.reason,
                 "wire call"
             );

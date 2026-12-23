@@ -86,6 +86,7 @@ async fn build_response<R: Runtime>(
         .fetch_media(
             &handle.account_id,
             &handle.room_id,
+            handle.view,
             &handle.item_key,
             variant,
         )

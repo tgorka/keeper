@@ -11,6 +11,7 @@ export const PLACE_ORDER = [
   "recordings",
   "messages",
   "companion",
+  "people",
   "settings",
   "notifications",
   "sync",
@@ -44,7 +45,12 @@ export const publishedPlaces: Live<readonly PlaceVm[]> = {
 /** The places on screen now, as the map says ({@link PlacesPort.showing}). */
 export const showingStore = createStore<{ ids: readonly string[] }>(() => ({ ids: [] }));
 
+/** Whether a map has drawn in this window: what may wait for that waits for this. */
+export const drawnStore = createStore<{ drawn: boolean }>(() => ({ drawn: false }));
+
 export function showPlaces(ids: readonly string[]): void {
+  // The map says what it shows once it has drawn, though it be nothing.
+  if (!drawnStore.getState().drawn) drawnStore.setState({ drawn: true });
   showingStore.setState((held) =>
     held.ids.length === ids.length && held.ids.every((id, at) => id === ids[at]) ? held : { ids },
   );

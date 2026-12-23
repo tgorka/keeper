@@ -8,9 +8,10 @@
 //!
 //! - the pure, round-trippable `keeper-media://` URL builder/parser
 //!   ([`media_url`] / [`parse_media_url`]) whose URL is composed **only** of data
-//!   the frontend already legitimately holds — `account_id`, `room_id`, the opaque
-//!   render `item_key` (`unique_id`), and a `thumb|full` variant. No `mxc`,
-//!   `EncryptedFile`, or key material ever appears in the URL;
+//!   the frontend already legitimately holds — `account_id`, `room_id`, the
+//!   `view` that shows the message, the opaque render `item_key` (`unique_id`)
+//!   of that view, and a `thumb|full` variant. No `mxc`, `EncryptedFile`, or key
+//!   material ever appears in the URL;
 //! - the pure [`select_source`] that chooses the full vs thumbnail
 //!   [`MediaSource`] + [`MediaFormat`] for a msgtype and variant;
 //! - the single [`fetch_media`] async gate that resolves an item by `item_key` in
@@ -83,6 +84,9 @@ pub struct MediaHandle {
     pub account_id: String,
     /// The Matrix room id the media message lives in.
     pub room_id: String,
+    /// The view (its timeline subscription id) the message is shown in: a render
+    /// key names a message in one view only (D-53).
+    pub view: u64,
     /// The opaque render key (`unique_id`) of the media timeline item.
     pub item_key: String,
     /// Which representation (thumbnail / full) is requested.
@@ -103,13 +107,19 @@ pub struct MediaBytes {
 /// Build the opaque `keeper-media://` URL for one media attachment variant
 /// (Story 3.6, AD-4), in this build's spelling ([`UrlForm::HOST`]). Pure and
 /// round-trippable via [`parse_media_url`].
-pub fn media_url(account_id: &str, room_id: &str, item_key: &str, variant: MediaVariant) -> String {
-    media_url_in(UrlForm::HOST, account_id, room_id, item_key, variant)
+pub fn media_url(
+    account_id: &str,
+    room_id: &str,
+    view: u64,
+    item_key: &str,
+    variant: MediaVariant,
+) -> String {
+    media_url_in(UrlForm::HOST, account_id, room_id, view, item_key, variant)
 }
 
 /// [`media_url`] in a given spelling (Epic 98, story 98.3 #3).
 ///
-/// The URL is `keeper-media://media/<account>/<room>/<item>/<variant>` — or,
+/// The URL is `keeper-media://media/<account>/<room>/<view>/<item>/<variant>` — or,
 /// where the webview cannot load a custom scheme, the same host and path under
 /// `http://keeper-media.localhost/` — with each segment percent-encoded by the
 /// `url` crate, so odd room ids (`!a/b:host`) and keys survive intact. It
@@ -119,6 +129,7 @@ pub fn media_url_in(
     form: UrlForm,
     account_id: &str,
     room_id: &str,
+    view: u64,
     item_key: &str,
     variant: MediaVariant,
 ) -> String {
@@ -135,6 +146,7 @@ pub fn media_url_in(
         segments
             .push(account_id)
             .push(room_id)
+            .push(&view.to_string())
             .push(item_key)
             .push(variant.as_str());
     }
@@ -161,13 +173,15 @@ pub fn parse_media_url(raw: &str) -> Option<MediaHandle> {
         // Percent-decode each segment back to its original bytes/string.
         .map(percent_decode)
         .collect::<Option<Vec<String>>>()?;
-    let [account_id, room_id, item_key, variant] = segments.as_slice() else {
+    let [account_id, room_id, view, item_key, variant] = segments.as_slice() else {
         return None;
     };
+    let view = view.parse::<u64>().ok()?;
     let variant = MediaVariant::from_str(variant)?;
     Some(MediaHandle {
         account_id: account_id.clone(),
         room_id: room_id.clone(),
+        view,
         item_key: item_key.clone(),
         variant,
     })
@@ -609,19 +623,21 @@ mod tests {
         let url = media_url(
             "acct-1",
             "!room:example.org",
+            12,
             "unique-42",
             MediaVariant::Full,
         );
         let handle = parse_media_url(&url).expect("round-trip parse");
         assert_eq!(handle.account_id, "acct-1");
         assert_eq!(handle.room_id, "!room:example.org");
+        assert_eq!(handle.view, 12);
         assert_eq!(handle.item_key, "unique-42");
         assert_eq!(handle.variant, MediaVariant::Full);
     }
 
     #[test]
     fn media_url_round_trips_thumbnail_variant() {
-        let url = media_url("a", "!r:h", "k", MediaVariant::Thumbnail);
+        let url = media_url("a", "!r:h", 1, "k", MediaVariant::Thumbnail);
         let handle = parse_media_url(&url).expect("round-trip parse");
         assert_eq!(handle.variant, MediaVariant::Thumbnail);
     }
@@ -633,10 +649,11 @@ mod tests {
         let room = "!weird/id with spaces:example.org";
         let key = "unique#42/variant?x=y";
         for variant in [MediaVariant::Full, MediaVariant::Thumbnail] {
-            let url = media_url(account, room, key, variant);
+            let url = media_url(account, room, u64::MAX, key, variant);
             let handle = parse_media_url(&url).expect("round-trip parse of odd ids");
             assert_eq!(handle.account_id, account);
             assert_eq!(handle.room_id, room);
+            assert_eq!(handle.view, u64::MAX);
             assert_eq!(handle.item_key, key);
             assert_eq!(handle.variant, variant);
         }
@@ -644,7 +661,7 @@ mod tests {
 
     #[test]
     fn media_url_uses_fixed_scheme_and_host() {
-        let url = media_url_in(UrlForm::Scheme, "a", "r", "k", MediaVariant::Full);
+        let url = media_url_in(UrlForm::Scheme, "a", "r", 1, "k", MediaVariant::Full);
         assert!(
             url.starts_with("keeper-media://media/"),
             "unexpected url: {url}"
@@ -655,29 +672,39 @@ mod tests {
 
     #[test]
     fn parse_media_url_rejects_foreign_scheme() {
-        assert_eq!(parse_media_url("https://media/a/r/k/full"), None);
-        assert_eq!(parse_media_url("keeper://media/a/r/k/full"), None);
+        assert_eq!(parse_media_url("https://media/a/r/1/k/full"), None);
+        assert_eq!(parse_media_url("keeper://media/a/r/1/k/full"), None);
     }
 
     #[test]
     fn parse_media_url_rejects_foreign_host() {
-        assert_eq!(parse_media_url("keeper-media://evil/a/r/k/full"), None);
+        assert_eq!(parse_media_url("keeper-media://evil/a/r/1/k/full"), None);
     }
 
     #[test]
     fn parse_media_url_rejects_wrong_arity() {
         // Too few segments.
-        assert_eq!(parse_media_url("keeper-media://media/a/r/full"), None);
+        assert_eq!(parse_media_url("keeper-media://media/a/r/1/full"), None);
+        // An address without its view, as keeper wrote it before D-53.
+        assert_eq!(parse_media_url("keeper-media://media/a/r/k/full"), None);
         // Too many segments.
         assert_eq!(
-            parse_media_url("keeper-media://media/a/r/k/full/extra"),
+            parse_media_url("keeper-media://media/a/r/1/k/full/extra"),
             None
         );
     }
 
     #[test]
+    fn parse_media_url_rejects_a_view_that_is_no_number() {
+        for view in ["", "x", "-1", "+", "1.5", "18446744073709551616"] {
+            let raw = format!("keeper-media://media/a/r/{view}/k/full");
+            assert_eq!(parse_media_url(&raw), None, "{raw}");
+        }
+    }
+
+    #[test]
     fn parse_media_url_rejects_unknown_variant() {
-        assert_eq!(parse_media_url("keeper-media://media/a/r/k/bogus"), None);
+        assert_eq!(parse_media_url("keeper-media://media/a/r/1/k/bogus"), None);
     }
 
     #[test]
@@ -695,21 +722,23 @@ mod tests {
             UrlForm::Localhost,
             "a b",
             "!r/x:h",
+            3,
             "k?1",
             MediaVariant::Thumbnail,
         );
         assert_eq!(
             url,
-            "http://keeper-media.localhost/media/a%20b/!r%2Fx:h/k%3F1/thumb"
+            "http://keeper-media.localhost/media/a%20b/!r%2Fx:h/3/k%3F1/thumb"
         );
         let scheme = media_url_in(
             UrlForm::Scheme,
             "a b",
             "!r/x:h",
+            3,
             "k?1",
             MediaVariant::Thumbnail,
         );
-        assert_eq!(scheme, "keeper-media://media/a%20b/!r%2Fx:h/k%3F1/thumb");
+        assert_eq!(scheme, "keeper-media://media/a%20b/!r%2Fx:h/3/k%3F1/thumb");
         assert_eq!(parse_media_url(&url), parse_media_url(&scheme));
         assert_eq!(
             parse_media_url(&url).map(|handle| handle.room_id),
@@ -722,11 +751,11 @@ mod tests {
         );
         // Another host under the localhost spelling is refused, as in the other.
         assert_eq!(
-            parse_media_url("http://keeper-media.localhost/evil/a/r/k/full"),
+            parse_media_url("http://keeper-media.localhost/evil/a/r/1/k/full"),
             None
         );
         assert_eq!(
-            parse_media_url("http://keeper-file.localhost/media/a/r/k/full"),
+            parse_media_url("http://keeper-file.localhost/media/a/r/1/k/full"),
             None
         );
     }

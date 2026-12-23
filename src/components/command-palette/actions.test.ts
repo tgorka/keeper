@@ -33,10 +33,12 @@ vi.mock("@/lib/recording-control", () => ({
 }));
 
 import { dispatchPaletteAction, paletteActionHandlers } from "@/components/command-palette/actions";
+import { markRoomRead } from "@/lib/ipc/client";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { searchStore } from "@/lib/stores/search";
 import { searchSurfaceStore } from "@/lib/stores/search-surface";
+import { timelineStore } from "@/lib/stores/timeline";
 
 beforeEach(() => {
   recordingRevealFolder.mockReset().mockResolvedValue(undefined);
@@ -48,6 +50,23 @@ beforeEach(() => {
 afterEach(() => {
   primaryViewStore.setState({ view: "inbox" });
   vi.clearAllMocks();
+});
+
+describe("Mark read from the palette and the menu (D-53)", () => {
+  const context = { accountId: "acct", roomId: "!r:h" };
+
+  afterEach(() => timelineStore.getState().clear());
+
+  it("names the view the open chat is drawn in, never another view of the room", async () => {
+    timelineStore.getState().opened(7);
+    await dispatchPaletteAction("mark-read", context);
+    expect(vi.mocked(markRoomRead)).toHaveBeenCalledExactlyOnceWith("acct", "!r:h", 7);
+  });
+
+  it("names none while the chat is not drawn, as a chat row does", async () => {
+    await dispatchPaletteAction("mark-read", context);
+    expect(vi.mocked(markRoomRead)).toHaveBeenCalledExactlyOnceWith("acct", "!r:h", null);
+  });
 });
 
 describe("recording palette handlers (Story 20.4)", () => {

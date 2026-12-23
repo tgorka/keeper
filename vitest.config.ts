@@ -13,7 +13,7 @@ export default defineConfig({
     environment: "jsdom",
     globals: true,
     setupFiles: ["./src/test/setup.ts"],
-    include: ["src/**/*.test.{ts,tsx}", "scripts/**/*.test.ts"],
+    include: ["src/**/*.test.{ts,tsx}", "scripts/**/*.test.ts", "dev/**/*.test.ts"],
     // This exists to keep the two budgets ordered, not to buy time. Vitest's
     // default test timeout is 5 s and `src/test/setup.ts` gives Testing Library
     // a 5 s `asyncUtilTimeout` — the same number, so a `waitFor` that spends its

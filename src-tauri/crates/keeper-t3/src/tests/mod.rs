@@ -822,6 +822,7 @@ async fn the_recorded_shell_is_read() {
         snapshot.sequence,
         shell["snapshotSequence"].as_u64().expect("a sequence")
     );
+    assert_eq!(snapshot.environment_id, ENVIRONMENT, "whose list it is");
     assert_eq!(
         snapshot.threads.len(),
         shell["threads"].as_array().expect("rows").len()

@@ -198,6 +198,8 @@ import {
   markFreshTranscribed,
   mediaBlockMockHandlers,
 } from "./media-block-fixture";
+import { messagesCall, messengerHandlers } from "./messenger";
+import { roomsAtFake } from "./messenger/addresses";
 import {
   MOCK_ACTIONS,
   MOCK_LINUX,
@@ -10392,6 +10394,9 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     if (operation.startsWith("companion.")) {
       return companionCall(operation, payload.input);
     }
+    if (operation.startsWith("messages.")) {
+      return messagesCall(operation, payload.input) ?? Promise.reject(unknownOperation());
+    }
     if (!["a2ui.action_emit", "a2ui.state_get", "a2ui.surface_delete"].includes(operation)) {
       return Promise.reject(unknownOperation());
     }
@@ -10614,6 +10619,8 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   ...placesMockHandlers(),
   ...sessionHandlers,
   ...peopleHandlers,
+  ...messengerHandlers,
+  rooms_at: ({ addresses }) => roomsAtFake(CHAT_ROWS, addresses as string[]),
   ...instanceHandlers,
   git_retirement_notice: () => mockGitRetirementNotice,
   git_retirement_dismiss: () => {
@@ -10718,6 +10725,10 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // Recorded too, so the browser can see which context a slow line went out in (R411).
   send_reply: (payload) => recordSend("reply", payload),
   send_reply_to_event: (payload) => recordSend("reply", payload),
+  // What the composer's Attach is handed.
+  attachment_pick: () => [
+    attachmentsScenario === "chips" ? "/fixtures/agent-photo.png" : "/fixtures/meeting.mov",
+  ],
   // Recorded with its path and caption, so the browser can see which room's file
   // a Send carried (R447).
   send_attachment_path: (payload) =>
@@ -10728,7 +10739,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     String(payload.userId) === "@refused:example.org"
       ? Promise.reject({
           code: "sendFailed",
-          message: "could not send the message: M_FORBIDDEN",
+          message: `${payload.userId} was not invited. The server refused it: that person takes no invitations.`,
           accountId: null,
           retriable: true,
         })

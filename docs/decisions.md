@@ -2231,7 +2231,7 @@ an owner's included — change who is in a domain.
   with story 114.2's contract rung, is the contract and its vectors; enforcement is keeper-hq's
   server side of story 114.2. Owner is the architect.
 
-## D-39 — keeper builds two upstream crates from vendored copies until their fixes are released
+## D-39 — keeper builds three upstream crates from vendored copies until their fixes are released
 
 Story 115.6 moves keeper to Syncular 0.97.0, the newest release, which the owner asked for even at
 the cost of switching Matrix off for a while. It did not come to that: two upstream crates needed
@@ -2252,15 +2252,29 @@ one small change each, and keeper builds both from copies under `tools/`, wired 
   error type ambiguous (E0282/E0283). Nothing else in the copy differs from the published crate.
   **Removal:** when a Syncular release carries the annotation, or otherwise compiles in keeper's
   graph.
-- **Rule for both:** each directory's `VENDORED.md` names the published version, the sha256 of the
+- **`tools/matrix-sdk-ui`** (added 2026-12-23, companion E05 S6) — matrix-sdk-ui 0.19.1 whose room
+  list also asks for every room's `m.bridge` and `uk.half-shot.bridge` state. A sliding sync brings
+  only the state it was asked for, and upstream's list is a constant. Without it no live account
+  knows which network a room is of; asking for one room's state when a person is looked up would
+  tell the server who is. Accounts begin a new room list connection once, so that rooms they had
+  before are brought with it.
+  **Beware of a bump:** the patch is for 0.19.1. When the workspace asks for a version it does not
+  satisfy, Cargo builds the published crate and says only, in a warning, that the patch was not used;
+  everything compiles and no room's bridge is known any more. The test
+  `account::bridged::tests::a_room_from_before_is_not_known_until_the_sync_told_it` (keeper-core)
+  reads what the room list asks a server for, and fails then.
+  **Removal:** when a matrix-sdk-ui release lets the required state of the room list be added to.
+- **Rule for all three:** each directory's `VENDORED.md` names the published version, the sha256 of the
   `.crate` it came from and the exact diff; no other edit is made inside them. A copy is retired by
   deleting its directory and its `[patch.crates-io]` line and running `cargo update -p <crate>`.
 - **Gate:** `bun run check:one-sqlite` — the build holds exactly one `libsqlite3-sys` (0.39.x); and
   `cargo tree -i rusqlite --edges normal,build` shows one `rusqlite` (0.41.x).
-- **Revisit triggers:** either upstream release above; a second change needed inside either copy,
-  which would make it a fork rather than a pinned patch.
-- **Status / owner:** decided within the owner's choice of the newest Syncular release (story
-  115.6), 2026-11-19. Owner is the architect.
+- **Revisit triggers:** any of the three upstream releases above; a second change needed inside any
+  of the copies, which would make it a fork rather than a pinned patch.
+- **Status / owner:** the first two decided within the owner's choice of the newest Syncular release
+  (story 115.6), 2026-11-19; owner is the architect. `tools/matrix-sdk-ui` accepted 2026-12-23, for
+  this copy: the coordinating architect of the companion initiative. The reason is privacy, the
+  change is one constant and its use, and its removal is named above.
 
 ## D-40 — A file's bytes go to the object store the server names, by signed link
 
@@ -2730,3 +2744,57 @@ reading, one by one, on one device.
   them is keeper-hq's to decide first.
 - **What it amends.** D-43's reach, for reading alone. The rest of D-43 stands.
 - **Status / owner.** Decided and built 2026-12-22; the owner.
+
+## D-53 — People stay in keeper's messenger, beside the companion
+
+The companion (D-50) is where a person works with coding agents. People are talked to in keeper's own
+messenger, in a window beside it. Companion E05 S1 fixes how; the architecture names it CO/AD-15.
+What each part is and where it lives: [messages.md](messages.md).
+
+- **No automated send.** An agent drafts, the person sends. The two send triggers of `send.rs` stay
+  two: the composer and Approvals. The test that counts their callers reads every file under
+  `keeper-core/src/account/`, so a new file is no way round it.
+- **The view decides.** A room may be open in more than one view: the main window's, the messages
+  window's, a thread's. A message's key counts up in each view on its own, so every act of an open
+  room — send, reply, edit, react, delete, retry, page, mark read — and the address of every picture
+  name the view they belong to. keeper looks the message up in that view and in no other; when it is
+  not there, or the view is closed, keeper refuses and changes nothing, Undo Send's hold included. One
+  message may be named though the view does not show it: that of a reply Undo gave back, which Rust
+  remembers until it is sent. An
+  act made in no view (Approvals, the outbox, a chat row) uses the newest view of the whole room, or a
+  timeline of its own, and never a thread's: what is sent through that lands in the thread.
+- **One messages window, one room at a time, no chat list.** Rust keeps one inbox and one bridge health
+  subscription a process, and a second window's would stop the main window's. The list stays in Chats
+  and on the Messages place. The window reaches the commands and operations `window_gate` names for it
+  and no other; sending text, otherwise the main window's alone, is its one named exception. It hears of the
+  drafts in the room it shows and not of every account's, and attaches a file by its path only when the person
+  chose it in keeper's own dialog, dropped it on that window or took it back with Undo there. "From the
+  companion" means the Companion place and its sessions' rooms: the companion window is T3 Code's page
+  and can call nothing of keeper's (CO/AD-8).
+- **A program may leave a draft and learns nothing.** `messages.draft` is `write`, itself the proposal,
+  through the command line and MCP only. It is refused while the person refuses writes, and waits even
+  where writes are applied: no new switch. Its answer is an id and "waiting", whether or not the room
+  exists. `messages.drafts` and `messages.next` are `secret`, for the main and the messages window, and
+  `messages.settle` is `decide`, for the main window alone; through every door they are an unknown id,
+  and through the browser's so is `messages.draft`; what lists operations and modules names them to no door that does not reach them.
+  No window may dispatch `messages.draft`, and the detached Atlas none of the four.
+- **A program's draft stays on this device** until the person sends it, apart from the person's own
+  unsent text: a chat says that one waits and leads to it in Approvals, and never writes it into the
+  message field. It is not written as `dev.keeper.draft` account data, as `send.rs` once foresaw:
+  that would put it unencrypted on a server and over the person's own draft.
+- **Threads:** an answer in a thread stays in the room's timeline too, marked, so nothing is hidden and
+  unread counts and receipts work as before. No view model gains an event id: a thread's root is named
+  by its key in a view.
+- **A group room** is a private, encrypted Matrix room on one account. A group on Slack or Discord is
+  made there, and its bridge brings it here.
+- **A contact is a note** of `type: person` with `handles:`, of one drive; the same person's notes in
+  two drives are two people. The forms of an address are `matrix:u/ana:example.org`,
+  `mailto:ana@example.org`, `slack:<team>/<user>` and `discord:<user>`; a bare Matrix id or mail address
+  is read as well. A room is `matrix:roomid/<id>`, as the Matrix URI scheme writes it. Their rooms are
+  the direct chats with them and the rooms of at most 20 people they are in. A note can be wrong, so
+  keeper shows the address beside the name.
+- **A session names its rooms and people** in its README: `rooms:` holds Matrix URIs, `people:` paths of
+  notes from the drive's root, so it can name nobody in another drive. A list gives nobody a right. Both
+  are read from the graph on this device: no new index and no change of a contract.
+- **Status / owner:** decided 2026-12-22 for the companion initiative; the owner. The contract is built;
+  each part says that it is not available until its own story lands.

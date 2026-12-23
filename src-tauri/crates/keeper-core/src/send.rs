@@ -31,11 +31,15 @@
 //!   ([`submit`] is `pub` so the two triggers can call it — the guard is that every
 //!   dispatch carries a caller-supplied user-initiated trigger, not that the function
 //!   is private.)
-//! - **Agents may *propose*; only the *user* approves.** A future agent contributes
-//!   by *writing a draft* (`dev.keeper.draft` account data) — a proposal is a stored
-//!   draft, never a dispatch. Turning a proposal into a sent message always passes
-//!   through the user pressing approve in the pane ([`SendTrigger::ApprovalPaneApprove`]).
-//!   Writing a draft never reaches this gate.
+//! - **Agents may *propose*; only the *user* approves.** An agent contributes by
+//!   leaving a draft through keeper's own door (`messages.draft`, D-53) — a proposal
+//!   is a stored draft, never a dispatch. It is kept on this device, apart from the
+//!   person's own unsent text, and never as `dev.keeper.draft` account data: that
+//!   lies unencrypted on the homeserver and would overwrite the person's draft.
+//!   Turning a proposal into a sent message always passes through the user: pressing
+//!   approve in the pane ([`SendTrigger::ApprovalPaneApprove`]), or taking the text
+//!   into the composer and sending it there ([`SendTrigger::ComposerSend`]).
+//!   Leaving a draft never reaches this gate.
 //! - **Adding a trigger or any unattended send path is a new planning-level
 //!   decision, not merely a code change.** A third [`SendTrigger`] variant, a third
 //!   [`submit`] caller, or any background/scheduled/automated/bulk send path is an
@@ -58,22 +62,28 @@
 //! send verbs each stay one call site), `exactly_two_legal_dispatch_triggers` (the
 //! wildcard-free exhaustiveness gate — a third variant fails to compile), and
 //! `submit_has_exactly_the_two_user_initiated_callers` (a source scan of production
-//! `account.rs` — a third or background [`submit`] caller fails the count, and so
-//! does any `.send_raw(`: since 108.2 keeper sends no event of its own type).
+//! `account.rs` and of every file under `account/` — a third or background
+//! [`submit`] caller in any of them fails the count, and so does any `.send_raw(`:
+//! since 108.2 keeper sends no event of its own type).
 //!
 //! Secret containment (NFR-9): neither the message body, a txn id, an event id,
 //! nor a token ever reaches `tracing` — logs carry the opaque room id only, via
 //! the caller. This module itself logs nothing secret.
 
+use matrix_sdk::attachment::AttachmentConfig;
+use matrix_sdk::config::RequestConfig;
 use matrix_sdk::room::edit::EditedContent;
+use matrix_sdk::ruma::events::relation::Thread;
+use matrix_sdk::ruma::events::room::encrypted::Relation as SaidRelation;
 use matrix_sdk::ruma::events::room::message::{
-    RoomMessageEventContent, RoomMessageEventContentWithoutRelation, TextMessageEventContent,
+    Relation, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
+    TextMessageEventContent,
 };
-use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
-use matrix_sdk::ruma::OwnedEventId;
+use matrix_sdk::ruma::events::{AnyMessageLikeEventContent, AnySyncTimelineEvent, Mentions};
+use matrix_sdk::ruma::{EventId, OwnedEventId};
 use matrix_sdk::send_queue::SendHandle;
 use matrix_sdk::{Room, RoomState};
-use matrix_sdk_ui::timeline::{AttachmentConfig, AttachmentSource, Timeline};
+use matrix_sdk_ui::timeline::{EventTimelineItem, Timeline};
 use mime::Mime;
 
 use crate::error::SendError;
@@ -156,10 +166,14 @@ impl MessageKind {
 /// which event its message became — the spoken question's follower (AD-384) — can
 /// tell it from the queue's own reports. The caller is responsible for the
 /// trim-guard; an empty `text` is treated as a no-op here defensively (`None`).
+///
+/// `thread` is the event at the root of the thread it was written in, `None` for the
+/// room (D-53): where the message goes, and no more a trigger than [`MessageKind`].
 pub async fn submit(
     timeline: &Timeline,
     text: &str,
     kind: MessageKind,
+    thread: Option<&OwnedEventId>,
     trigger: SendTrigger,
 ) -> Result<Option<SendHandle>, SendError> {
     if text.trim().is_empty() {
@@ -172,7 +186,7 @@ pub async fn submit(
         trigger = trigger.as_label(),
         "dispatching content through send gate"
     );
-    dispatch(timeline, text, kind).await.map(Some)
+    dispatch(timeline, text, kind, thread).await.map(Some)
 }
 
 /// The sole SDK-enqueue primitive (FR-41, AD-13): enqueue `text` as a plain-text
@@ -191,18 +205,155 @@ pub(crate) async fn dispatch(
     timeline: &Timeline,
     text: &str,
     kind: MessageKind,
+    thread: Option<&OwnedEventId>,
 ) -> Result<SendHandle, SendError> {
-    join_if_invited(timeline.room()).await?;
     let message = match kind {
         MessageKind::Text => RoomMessageEventContent::text_plain(text),
         MessageKind::Emote => RoomMessageEventContent::emote_plain(text),
     };
+    enqueue(timeline, message, thread, None).await
+}
+
+/// Put `message` on the send queue, for the room or in `thread`, there as an answer
+/// to `answers` when it names one. keeper writes the thread itself ([`in_thread`]).
+async fn enqueue(
+    timeline: &Timeline,
+    mut message: RoomMessageEventContent,
+    thread: Option<&OwnedEventId>,
+    answers: Option<&OwnedEventId>,
+) -> Result<SendHandle, SendError> {
+    join_if_invited(timeline.room()).await?;
+    if let Some(root) = thread {
+        let (relation, mentions) = in_thread(timeline, root, answers).await;
+        message.relates_to = Some(Relation::Thread(relation));
+        message.mentions = mentions;
+    }
     let content = AnyMessageLikeEventContent::RoomMessage(message);
     // SOLE-SEND-GATE: the one and only `Timeline::send` call site (FR-41 guard).
     timeline
         .send(content)
         .await
         .map_err(|e| SendError::Dispatch(e.to_string()))
+}
+
+/// How something new says that it is in the thread at `root`: as an answer to
+/// `answers`, mentioning whoever wrote that, or, with none or one the thread no longer
+/// holds, after the newest message of the thread. The latter is only for clients that
+/// know no threads, says so (`is_falling_back`), and mentions nobody.
+///
+/// The SDK, left to it, reads the thread from the room's copy of a message, and a
+/// deleted one says none: the SDK then makes that message the root of a thread of its
+/// own. An open thread can still show it, as with two threads in memory the SDK gives
+/// a deletion to whichever it finds first (matrix-sdk 0.19,
+/// `event_cache/caches/aggregator.rs`). keeper knows the root and writes it.
+async fn in_thread(
+    timeline: &Timeline,
+    root: &OwnedEventId,
+    answers: Option<&OwnedEventId>,
+) -> (Thread, Option<Mentions>) {
+    let room = timeline.room();
+    if let Some(answered) = answers {
+        if answered == root || said_thread(room, answered).await != Some(None) {
+            let relation = Thread::reply(root.clone(), answered.clone());
+            return (relation, mentions(timeline, answered).await);
+        }
+    }
+    let newest = newest_in_thread(timeline, root).await;
+    (Thread::plain(root.clone(), newest), None)
+}
+
+/// The newest message `timeline` shows that is in the thread at `root` as the room has
+/// it now; the root when there is none.
+async fn newest_in_thread(timeline: &Timeline, root: &OwnedEventId) -> OwnedEventId {
+    for item in timeline.items().await.iter().rev() {
+        let Some(shown) = item.as_event() else {
+            continue;
+        };
+        let Some(event) = shown.event_id() else {
+            continue;
+        };
+        // One the room has no copy of yet, just sent, is as the view shows it.
+        let of = match said_thread(timeline.room(), event).await {
+            Some(of) => of,
+            None => shown.content().thread_root(),
+        };
+        if event == root || of.as_ref() == Some(root) {
+            return event.to_owned();
+        }
+    }
+    root.clone()
+}
+
+/// The thread the room's copy of `event` says it is in: `None` when the room has no
+/// copy, `Some(None)` when that one says no thread, as a deleted one does.
+async fn said_thread(room: &Room, event: &EventId) -> Option<Option<OwnedEventId>> {
+    let (cache, _handles) = room.event_cache().await.ok()?;
+    let copy = cache.find_event(event).await.ok()??;
+    let said = copy.raw().deserialize().ok();
+    Some(said.and_then(|said| thread_in(&said)))
+}
+
+fn thread_in(event: &AnySyncTimelineEvent) -> Option<OwnedEventId> {
+    let AnySyncTimelineEvent::MessageLike(message) = event else {
+        return None;
+    };
+    match message.original_content()?.relation()? {
+        SaidRelation::Thread(thread) => Some(thread.event_id),
+        _ => None,
+    }
+}
+
+/// How long the server may take to give a message that is answered.
+const ASKED_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Where a reply to `event` goes, for one held before keeper kept that: `None` for the
+/// room. The server is asked for a message the room has no copy of. One that is
+/// deleted, or that the server does not have or will not show, says nothing, and never
+/// will: [`SendError::TargetNotFound`]. Any other failure may pass.
+pub(crate) async fn reply_goes_to(
+    room: &Room,
+    event: &EventId,
+) -> Result<Option<OwnedEventId>, SendError> {
+    // Asked once and not for long: whoever asks tries again itself, and the other held
+    // messages of the account wait behind this. Left to it, the SDK repeats a request
+    // the server fails for as long as it fails.
+    let once = RequestConfig::new().disable_retry().timeout(ASKED_FOR);
+    let found = room.load_or_fetch_event(event, Some(once)).await;
+    let found = found.map_err(|e| {
+        let status = e.as_client_api_error().map(|e| e.status_code.as_u16());
+        match status {
+            Some(403 | 404) => SendError::TargetNotFound,
+            _ => SendError::Dispatch(e.to_string()),
+        }
+    })?;
+    let said = found.raw().deserialize();
+    match said.map_err(|_| SendError::TargetNotFound)? {
+        AnySyncTimelineEvent::MessageLike(message) if message.is_redacted() => {
+            Err(SendError::TargetNotFound)
+        }
+        said => Ok(thread_in(&said)),
+    }
+}
+
+/// Whoever wrote `event`, mentioned: a reply mentions them, and nobody themselves.
+async fn mentions(timeline: &Timeline, event: &EventId) -> Option<Mentions> {
+    let items = timeline.items().await;
+    let shown = items
+        .iter()
+        .filter_map(|item| item.as_event())
+        .find(|shown| shown.event_id() == Some(event))
+        .map(|shown: &EventTimelineItem| shown.sender().to_owned());
+    let sender = match shown {
+        Some(sender) => Some(sender),
+        None => {
+            // One no view shows, as a reply an Undo gave back may answer.
+            let once = RequestConfig::new().disable_retry().timeout(ASKED_FOR);
+            let copy = timeline.room().load_or_fetch_event(event, Some(once)).await;
+            copy.ok()
+                .and_then(|copy| copy.raw().get_field("sender").ok().flatten())
+        }
+    }?;
+    (sender != timeline.room().own_user_id()).then(|| Mentions::with_user_ids([sender]))
 }
 
 /// A person's send into a room they are only invited to is their acceptance of
@@ -243,24 +394,35 @@ pub async fn submit_reply(
     timeline: &Timeline,
     in_reply_to_key: &str,
     text: &str,
+    thread: Option<&OwnedEventId>,
 ) -> Result<(), SendError> {
     if text.trim().is_empty() {
         return Ok(());
     }
     let event_id = reply_target(timeline, in_reply_to_key).await?;
-    submit_reply_to(timeline, event_id, text).await
+    submit_reply_to(timeline, event_id, text, thread).await
 }
 
 /// Dispatch a plain-text reply to `event_id` — a reply held for Undo-Send
 /// names its original by event, since a render key lives only as long as one
 /// timeline (Story 101.3, R432). Holds the sole `Timeline::send_reply` call.
+///
+/// With `thread` it goes there, in keeper's own words ([`in_thread`]): a reply to a
+/// message deleted meanwhile is then a message of the thread. Without, `event_id` is in
+/// no thread, which the caller made sure of ([`crate::registry::ReplyWithin`]).
 pub async fn submit_reply_to(
     timeline: &Timeline,
     event_id: OwnedEventId,
     text: &str,
+    thread: Option<&OwnedEventId>,
 ) -> Result<(), SendError> {
     if text.trim().is_empty() {
         return Ok(());
+    }
+    if thread.is_some() {
+        let message = RoomMessageEventContent::text_plain(text);
+        let sent = enqueue(timeline, message, thread, Some(&event_id)).await;
+        return sent.map(drop);
     }
     join_if_invited(timeline.room()).await?;
     let content = RoomMessageEventContentWithoutRelation::text_plain(text);
@@ -478,10 +640,11 @@ async fn queued_redaction(
 
 /// The sole media-dispatch gate (FR-41, AD-13, Story 3.7, FR-13): enqueue an
 /// attachment (`bytes` + `filename` + `mime`) on `timeline`'s send queue as an
-/// `m.room.message` media event, optionally carrying `caption` as its caption.
+/// `m.room.message` media event, optionally carrying `caption` as its caption, in
+/// `thread` when it was written for one, and as an answer to `answers` when it is one.
 ///
-/// This is the only place in the crate that calls `Timeline::send_attachment(..)`.
-/// `.use_send_queue()` makes the whole text send-plumbing apply to media: the SDK
+/// This is the only place in the crate that calls the room queue's
+/// `send_attachment(..)`, which is where `Timeline::send_attachment` ends too: the SDK
 /// produces a local-echo timeline item (which the 3.6 receive path renders), drives
 /// the upload in its background send-queue task, encrypts automatically in E2EE
 /// rooms, emits send-state transitions over the room's existing
@@ -489,32 +652,57 @@ async fn queued_redaction(
 /// (`abort`) operate on the echo — so keeper synthesizes nothing. MVP sends with a
 /// minimal `AttachmentConfig` (no client-generated thumbnail / `info`); receivers
 /// fall back to the full asset per 3.6. Bytes never touch `tracing`.
+///
+/// The relation is written before the file is taken in and goes along as it is
+/// (`extra_content`, which the SDK merges into the event and leaves readable when it
+/// encrypts): the SDK reads a relation only after it cached the media, by when a
+/// deletion may have changed what it reads.
+// One argument per fact of the file and where it goes.
+#[allow(clippy::too_many_arguments)]
 pub async fn submit_attachment(
     timeline: &Timeline,
     bytes: Vec<u8>,
     filename: &str,
     mime: Mime,
     caption: Option<&str>,
+    thread: Option<&OwnedEventId>,
+    answers: Option<&OwnedEventId>,
 ) -> Result<(), SendError> {
-    let source = AttachmentSource::Data {
-        bytes,
-        filename: filename.to_owned(),
+    let (relation, mentions) = match (thread, answers) {
+        (Some(root), _) => {
+            let (relation, mentions) = in_thread(timeline, root, answers).await;
+            let after = relation.in_reply_to.map(|to| to.event_id);
+            let relation = serde_json::json!({
+                "rel_type": "m.thread",
+                "event_id": relation.event_id,
+                "m.in_reply_to": { "event_id": after },
+                "is_falling_back": relation.is_falling_back,
+            });
+            (Some(relation), mentions)
+        }
+        (None, Some(event)) => {
+            let relation = serde_json::json!({ "m.in_reply_to": { "event_id": event } });
+            (Some(relation), mentions(timeline, event).await)
+        }
+        (None, None) => (None, None),
     };
-    // The timeline's `AttachmentConfig` exposes public fields (no builder); MVP
-    // sends with only an optional caption — no client-generated thumbnail / `info`.
+    // MVP sends with only an optional caption — no client-generated thumbnail / `info`.
     let config = AttachmentConfig {
         caption: caption
             .map(str::trim)
             .filter(|c| !c.is_empty())
             .map(TextMessageEventContent::plain),
+        mentions,
+        extra_content: relation
+            .map(|relation| serde_json::Map::from_iter([("m.relates_to".to_owned(), relation)])),
         ..AttachmentConfig::default()
     };
     join_if_invited(timeline.room()).await?;
-    // SOLE-ATTACHMENT-GATE: the one and only `Timeline::send_attachment` call site
-    // (FR-41 guard). `.use_send_queue()` routes it through the text send plumbing.
+    // SOLE-ATTACHMENT-GATE: the one and only `send_attachment` call site (FR-41 guard).
     timeline
-        .send_attachment(source, mime, config)
-        .use_send_queue()
+        .room()
+        .send_queue()
+        .send_attachment(filename, mime, bytes, config)
         .await
         .map_err(|e| SendError::Upload(e.to_string()))?;
     Ok(())
@@ -600,24 +788,32 @@ mod tests {
         );
     }
 
-    /// AD-13 caller gate: `send::submit` has exactly the two user-initiated callers —
-    /// `send_text` (`ComposerSend`) and `send_approval` (`ApprovalPaneApprove`) — and
-    /// no third, background, scheduled, or bulk caller, and no other public API
-    /// dispatches. Scans the PRODUCTION slice of `account.rs` (everything before its
-    /// sole `#[cfg(test)]` marker) so this guard's own literals never self-match.
-    ///
-    /// A future third `send::submit(` call site (or a background/bulk dispatcher)
-    /// changes the count and fails this test, surfacing the change as an invariant
-    /// breach needing a planning decision.
-    #[test]
-    fn submit_has_exactly_the_two_user_initiated_callers() {
-        let full = include_str!("account.rs");
+    /// `account.rs` and every file under `account/`, by name, as the caller gate
+    /// reads them: `account.rs` up to its one `#[cfg(test)]`, every other file
+    /// whole. Left out is `account/tests/`, which `account.rs`'s test module alone
+    /// declares. Reading the directory makes the gate fail closed: a file added
+    /// tomorrow is read without anybody listing it (E05-REQ-11).
+    fn account_sources() -> Vec<(String, String)> {
+        use std::path::Path;
+
+        fn collect(dir: &Path, out: &mut Vec<(String, String)>) {
+            for entry in std::fs::read_dir(dir).expect("read account/") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    collect(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let source = std::fs::read_to_string(&path).expect("read a source");
+                    out.push((path.display().to_string(), source));
+                }
+            }
+        }
 
         // The scan splits production off the test module on the sole `#[cfg(test)]`
         // marker; assert there is exactly one, so a future second `#[cfg(test)]`
-        // block (which would make `.split(..).next()` silently truncate the scanned
-        // slice and could hide a `send::submit` caller after it) fails loudly here
-        // instead of passing on a partial scan.
+        // block (which would silently truncate the scanned slice and could hide a
+        // `send::submit` caller after it) fails loudly here instead of passing on a
+        // partial scan.
+        let full = include_str!("account.rs");
         let markers = full.matches("#[cfg(test)]").count();
         assert_eq!(
             markers, 1,
@@ -626,72 +822,174 @@ mod tests {
              and could hide a `send::submit` caller — the scan must be updated before \
              it can be trusted."
         );
-        let source = full
+        let production = full
             .split("#[cfg(test)]")
             .next()
-            .expect("production source precedes the test module");
+            .expect("production source");
+        let mut sources = vec![("account.rs".to_owned(), production.to_owned())];
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/account");
+        collect(&dir, &mut sources);
+        sources.retain(|(name, _)| !is_a_test(&dir, name));
+        sources
+    }
 
+    /// Whether the source `name` is under `account/tests/`, `dir` being `account/`.
+    fn is_a_test(dir: &std::path::Path, name: &str) -> bool {
+        std::path::Path::new(name).starts_with(dir.join("tests"))
+    }
+
+    /// Whole parts of the path are compared: a production file whose name only
+    /// begins as the folder's is read by the caller gate.
+    #[test]
+    fn only_what_is_under_the_tests_folder_is_left_out() {
+        let dir = std::path::Path::new("src/account");
+        for (name, test) in [
+            ("src/account/tests/views.rs", true),
+            ("src/account/tests/deeper/views.rs", true),
+            ("src/account/tests_helpers.rs", false),
+            ("src/account/tests.rs", false),
+            ("src/account/testsuite/send.rs", false),
+            ("src/account/rooms.rs", false),
+        ] {
+            assert_eq!(is_a_test(dir, name), test, "{name}");
+        }
+    }
+
+    /// What is wrong with who calls the send gate in `sources`, or nothing.
+    ///
+    /// `send::submit` has exactly the two user-initiated callers — `send_text`
+    /// (`ComposerSend`) and `send_approval` (`ApprovalPaneApprove`) — and no
+    /// third, background, scheduled, or bulk caller. The sibling gates keep the
+    /// callers they have, and nothing here reaches past `send.rs` to the SDK. It
+    /// reads text, not types: it stops a slip, not somebody who hides a send.
+    fn caller_faults(sources: &[(String, String)]) -> Vec<String> {
         // Whitespace-normalize before counting so a rustfmt-reformatted or multi-line
         // call site (`send::submit(\n    &tl, ..)`, `SendTrigger::ComposerSend)\n .await`)
         // still counts — the guard must not be defeated by mere reformatting. A
         // `crate::send::submit(` prefix still matches `send::submit(` as a substring.
-        let normalized: String = source.split_whitespace().collect();
+        // Rustdoc names the gates in brackets, with no `(` and no `).await`.
+        let normalized: Vec<(&str, String)> = sources
+            .iter()
+            .map(|(name, source)| (name.as_str(), source.split_whitespace().collect()))
+            .collect();
+        let mut faults = Vec::new();
+        for (what, call, allowed) in [
+            // Composer + approval; a third is a planning decision, not an edit.
+            ("callers of the gate", "send::submit(", 2),
+            ("composer sends", "SendTrigger::ComposerSend).await", 1),
+            ("approvals", "SendTrigger::ApprovalPaneApprove).await", 1),
+            // The deferred completion (Story 8.3): besides `submit`, in send.rs, the
+            // SDK-enqueue primitive's only caller is the outbox scheduler.
+            ("callers of the enqueue primitive", "send::dispatch(", 1),
+            // The sibling gates, each with the callers it has: a reply by key and by
+            // event, held and at once; a file at once and held.
+            ("replies by key", "send::submit_reply(", 1),
+            ("replies by event", "send::submit_reply_to(", 2),
+            ("files", "send::submit_attachment(", 2),
+            ("edits", "send::submit_edit(", 1),
+            // Any event type at all: until the agents left Matrix (108.2) their
+            // events went out through one; now it would be an open door.
+            ("raw events", ".send_raw(", 0),
+            // The SDK's own sends stay in send.rs, and so does what they are given.
+            ("the SDK's replies", ".send_reply(", 0),
+            ("the SDK's files", ".send_attachment(", 0),
+            ("the SDK's sends", "timeline.send(", 0),
+            ("message contents", "RoomMessageEventContent", 0),
+            ("event contents", "AnyMessageLikeEventContent", 0),
+        ] {
+            let found: Vec<&str> = normalized
+                .iter()
+                .flat_map(|(name, source)| source.matches(call).map(move |_| *name))
+                .collect();
+            if found.len() != allowed {
+                faults.push(format!("{what}: {allowed} allowed, found in {found:?}"));
+            }
+        }
+        // A gate brought in by its bare name would be called as `submit(…)`, which
+        // the counts above cannot see: it is always named through `send::`.
+        for (name, source) in &normalized {
+            for gate in ["submit", "dispatch"] {
+                let bare = [format!("send::{gate};"), format!("send::{gate}as")];
+                let listed = source.split("send::{").skip(1).any(|list| {
+                    let list = list.split('}').next().unwrap_or_default();
+                    list.split(',').any(|item| {
+                        item == gate
+                            || item
+                                .strip_prefix(gate)
+                                .is_some_and(|rest| rest.starts_with("as"))
+                    })
+                });
+                if listed || bare.iter().any(|form| source.contains(form)) {
+                    faults.push(format!("{name} brings in `{gate}` by its bare name"));
+                }
+            }
+            if source.contains("send::*") {
+                faults.push(format!("{name} brings in everything of `send`"));
+            }
+            if source.contains("crate::sendas") || source.contains("send::{selfas") {
+                faults.push(format!("{name} calls `send` by another name"));
+            }
+        }
+        faults
+    }
 
-        // The gate must have exactly two call sites. The prose reference in rustdoc
-        // is `[`send::submit`]` (no `(`), so it does not match.
-        let submit_calls = normalized.matches("send::submit(").count();
-        assert_eq!(
-            submit_calls, 2,
-            "AD-13: `send::submit(` must have exactly two production callers \
-             (composer + approval); found {submit_calls}. A third or background caller \
-             is an invariant breach requiring a planning decision."
-        );
+    /// AD-13 caller gate, over `account.rs` and every file under `account/`: see
+    /// [`caller_faults`]. A failure here surfaces an invariant breach that needs a
+    /// planning decision.
+    #[test]
+    fn submit_has_exactly_the_two_user_initiated_callers() {
+        let sources = account_sources();
+        for name in [
+            "open_views.rs",
+            "rooms.rs",
+            "threads.rs",
+            "people.rs",
+            "one_room.rs",
+        ] {
+            assert!(
+                sources.iter().any(|(path, _)| path.ends_with(name)),
+                "account/{name} is read"
+            );
+        }
+        let faults = caller_faults(&sources);
+        assert!(faults.is_empty(), "AD-13: {faults:#?}");
+    }
 
-        // Call forms (with `).await`) dodge the bracketed `[`SendTrigger::…`]` rustdoc
-        // reference at account.rs:2172. Each user-initiated trigger appears exactly
-        // once at a real call site.
-        let composer_calls = normalized
-            .matches("SendTrigger::ComposerSend).await")
-            .count();
-        assert_eq!(
-            composer_calls, 1,
-            "AD-13: exactly one `ComposerSend` dispatch call site expected; found {composer_calls}."
-        );
-        let approval_calls = normalized
-            .matches("SendTrigger::ApprovalPaneApprove).await")
-            .count();
-        assert_eq!(
-            approval_calls, 1,
-            "AD-13: exactly one `ApprovalPaneApprove` dispatch call site expected; found {approval_calls}."
-        );
-
-        // AD-13 (Story 8.3): the deferred completion path. `send::dispatch(` is the
-        // SDK-enqueue primitive; besides `submit` (which lives in send.rs, not
-        // account.rs) its ONLY caller is the outbox scheduler in account.rs. Exactly
-        // one `send::dispatch(` call site may appear in production `account.rs` — the
-        // scheduler. A second one (a new background/bulk drainer) changes this count
-        // and fails the guard, surfacing it as an invariant breach needing a planning
-        // decision. The rustdoc references in this file are `[`send::dispatch`]`
-        // (no `(`), so they don't match.
-        let dispatch_calls = normalized.matches("send::dispatch(").count();
-        assert_eq!(
-            dispatch_calls, 1,
-            "AD-13: `send::dispatch(` must have exactly one non-`submit` production \
-             caller in account.rs (the outbox scheduler); found {dispatch_calls}. A \
-             second caller is an invariant breach requiring a planning decision."
-        );
-
-        // `Room::send_raw` takes any event type. The person's agent events
-        // (stories 91.2, 93.3) went out through one, until the agents left
-        // Matrix (108.2): what keeper tells an agent is now a row on the agents
-        // server, so a `send_raw` here would be an open door for a
-        // `dev.keeper.agent.*` event nobody reads any more.
-        let raw_calls = normalized.matches(".send_raw(").count();
-        assert_eq!(
-            raw_calls, 0,
-            "AD-13: keeper sends no raw Matrix event since 108.2; found {raw_calls} \
-             `.send_raw(` call sites in account.rs."
-        );
+    /// The gate's own test (E05-REQ-11): a third caller fails it, wherever under
+    /// `account/` it stands and however it names the gate.
+    #[test]
+    fn a_third_caller_under_account_fails_the_gate() {
+        for third in [
+            "async fn f() { send::submit(&timeline, body, kind, trigger).await; }",
+            "crate::send::submit(\n    &timeline,\n    body,\n)",
+            "send::dispatch(&timeline, body, kind).await?;",
+            "room.send_raw(\"m.room.message\", content).await?;",
+            "use crate::send::submit;",
+            "use crate::send::submit as go;",
+            "use crate::send::{self, submit};",
+            "use crate::send::{submit as go, SendTrigger};",
+            "use crate::send::{MessageKind, dispatch, SendTrigger};",
+            "use crate::send::*;",
+            "use crate::send as gate;",
+            "use crate::send::{self as gate, MessageKind};",
+            "timeline.send(content).await?;",
+            "view.timeline.send(content.into()).await?;",
+            "open.send(RoomMessageEventContent::text_plain(body).into()).await?;",
+            "timeline.send_reply(content, event).await?;",
+            "timeline.send_attachment(source, mime, config).await?;",
+            "send::submit_reply(&timeline, key, body).await?;",
+            "send::submit_reply_to(&timeline, event, body).await?;",
+            "send::submit_attachment(&timeline, bytes, name, mime, None).await?;",
+        ] {
+            let mut sources = account_sources();
+            assert!(caller_faults(&sources).is_empty());
+            let rooms = sources
+                .iter_mut()
+                .find(|(path, _)| path.ends_with("account/rooms.rs"))
+                .expect("account/rooms.rs");
+            rooms.1.push_str(third);
+            assert!(!caller_faults(&sources).is_empty(), "{third}");
+        }
     }
 
     /// FR-41 / AD-13 single-dispatch-gate guard: the SDK content-send call

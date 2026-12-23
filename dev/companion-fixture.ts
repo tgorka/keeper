@@ -12,6 +12,7 @@ import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { OrganizeInput } from "@/lib/ipc/gen/OrganizeInput";
 import type { Shelf } from "@/lib/ipc/gen/Shelf";
+import type { ThreadProjectVm } from "@/lib/ipc/gen/ThreadProjectVm";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
 
@@ -73,10 +74,18 @@ export function companionStatus(reason: CompanionReason | null): CompanionStatus
   };
 }
 
+/** A project of the fixture's one server: its `key` is how a session's `t3_projects` names it. */
+export const companionProject = (id: string, title: string, folder: string): ThreadProjectVm => ({
+  id,
+  key: `env-fixture/${id}`,
+  title,
+  folder,
+});
+
 export const companionThread = (id: string, parts: Partial<ThreadRowVm> = {}): ThreadRowVm => ({
   id,
   title: id,
-  project: { id: "harbor", title: "Harbor plan", folder: "harbor-plan" },
+  project: companionProject("harbor", "Harbor plan", "harbor-plan"),
   state: "idle",
   needs: null,
   pinned: false,
@@ -103,7 +112,7 @@ export const companionPage = (
   ...parts,
 });
 
-const FERRY = { id: "ferry", title: "Ferry timetable", folder: "ferry" };
+const FERRY = companionProject("ferry", "Ferry timetable", "ferry");
 const MINUTE = 60_000;
 
 /** A person's conversations on every shelf, as of `now`. */

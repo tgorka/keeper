@@ -31,7 +31,7 @@
  * does anything. Only a running app shows that, and each story's spec names its
  * own gate check. This proves the two lists agree.
  */
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -40,20 +40,29 @@ function source(relative: string): string {
 }
 
 const CLIENT = source("lib/ipc/client.ts");
+/** The messenger's wrappers (D-53), a file a story: each invokes through `client.ts`. */
+const MESSENGER = readdirSync(resolve(import.meta.dirname, "../lib/ipc/messenger"))
+  .filter((name) => name.endsWith(".ts") && !name.endsWith(".test.ts"))
+  .map((name) => source(`lib/ipc/messenger/${name}`));
 const SHELL_LIB = readFileSync(
   resolve(import.meta.dirname, "../../src-tauri/crates/keeper/src/lib.rs"),
   "utf8",
 );
 
 /**
- * The command names the frontend asks for, read from the only file allowed to
- * ask. `client.ts` holds the sole `@tauri-apps/api/core` import in `src/`, which
- * is what makes reading one file a complete answer rather than a sample — and
- * the first assertion below is what keeps that true.
+ * The command names the frontend asks for, read from the only files allowed to
+ * ask. `client.ts` holds the sole `@tauri-apps/api/core` import in `src/`, and the
+ * messenger's wrappers beside it call its `invoke` and `subscribe`, which is what
+ * makes reading them a complete answer rather than a sample — and the first
+ * assertion below is what keeps that true.
  */
 const invoked = [
   ...new Set(
-    [...CLIENT.matchAll(/invoke(?:<[^>]*>)?\(\s*"([a-z0-9_]+)"/g)].map(([, name]) => name),
+    [CLIENT, ...MESSENGER].flatMap((text) =>
+      [...text.matchAll(/(?:invoke|subscribe)(?:<[^>]*>)?\(\s*"([a-z0-9_]+)"/g)].map(
+        ([, name]) => name,
+      ),
+    ),
   ),
 ].sort();
 
@@ -106,6 +115,11 @@ describe("the commands the frontend invokes", () => {
     // reach and silently narrow every assertion below to a subset.
     const bridges = [...CLIENT.matchAll(/from "@tauri-apps\/api\/core"/g)];
     expect(bridges).toHaveLength(1);
+    expect(MESSENGER.length).toBeGreaterThan(5);
+    expect(MESSENGER.filter((text) => text.includes("@tauri-apps/api"))).toEqual([]);
+    for (const command of ["messages_open", "thread_subscribe", "rooms_at", "session_links_edit"]) {
+      expect(invoked).toContain(command);
+    }
   });
 
   it("are each registered on the DESKTOP builder", () => {

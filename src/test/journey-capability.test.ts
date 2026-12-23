@@ -79,7 +79,7 @@ describe("the detached journey window", () => {
 
   it("reaches the Core API by its label predicate, but never listens for links", () => {
     expect(CORE_IPC_RS).toMatch(
-      /fn is_core_window\(label: &str\) -> bool \{\s*is_main_window\(label\) \|\| crate::journey_window::is_journey_label\(label\)/,
+      /fn is_core_window\(label: &str\) -> bool \{\s*is_main_window\(label\) \|\| crate::journey_window::is_journey_label\(label\)\s*\}/,
     );
     expect(LINK_IPC_RS).toContain("crate::core_ipc::admit_main(label)?;");
   });
@@ -87,7 +87,7 @@ describe("the detached journey window", () => {
   it("admits the calling window before any work in each command acting as the person", () => {
     // The first statement of each body is the window check: nothing resolves or reads first.
     expect(JOURNEY_WINDOW_RS).toMatch(
-      /pub async fn journey_open_window\([^)]*\) -> Result<[^{]*\{\s*crate::core_ipc::admit\(webview\.label\(\)\)\?;/,
+      /pub async fn journey_open_window\([^)]*\) -> Result<[^{]*\{\s*crate::core_ipc::admit_call\(webview\.label\(\)\)\?;/,
     );
     expect(FILES_READONLY_RS).toMatch(
       /pub async fn files_readonly_text\([^)]*\) -> Result<[^{]*\{\s*crate::core_ipc::admit\(webview\.label\(\)\)\?;/,

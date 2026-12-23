@@ -9,11 +9,15 @@
  * window it currently lives in, or `null` when the selection is unset or the room is
  * not in any window (a future true-windowing or filter-hidden case). The header then
  * degrades gracefully to the account-initial chip alone.
+ *
+ * The messages window holds no inbox (D-53): there the four are empty, and the row is
+ * the one it asked for ({@link oneRoomStore}).
  */
 import { useMemo } from "react";
 import type { InboxRoomVm } from "@/lib/ipc/client";
 import { useArchiveRoomsStore } from "@/lib/stores/archive-rooms";
 import { useFavoritesRoomsStore } from "@/lib/stores/favorites-rooms";
+import { useOneRoom } from "@/lib/stores/one-room";
 import { usePinsRoomsStore } from "@/lib/stores/pins-rooms";
 import { useRoomsStore } from "@/lib/stores/rooms";
 
@@ -29,6 +33,7 @@ export function useSelectedRoomVm(): InboxRoomVm | null {
   const pinsRooms = usePinsRoomsStore((s) => s.rooms);
   const favoritesRooms = useFavoritesRoomsStore((s) => s.rooms);
   const archiveRooms = useArchiveRoomsStore((s) => s.rooms);
+  const one = useOneRoom((s) => s.one);
 
   // Window precedence (inbox → pins → favorites → archive, first match wins) is an
   // intentional, harmless tie-break for the rare transient where a room appears in
@@ -45,7 +50,7 @@ export function useSelectedRoomVm(): InboxRoomVm | null {
       pinsRooms.find(match) ??
       favoritesRooms.find(match) ??
       archiveRooms.find(match) ??
-      null
+      (one !== null && match(one.room) ? one.room : null)
     );
-  }, [selected, inboxRooms, pinsRooms, favoritesRooms, archiveRooms]);
+  }, [selected, inboxRooms, pinsRooms, favoritesRooms, archiveRooms, one]);
 }

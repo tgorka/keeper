@@ -29,6 +29,8 @@ struct Taken {
 
 /// A page taken out of the listing, before its texts are cleaned.
 struct Page {
+    /// The home the list is of.
+    environment: String,
     rows: Vec<Taken>,
     next: Option<Mark>,
     counts: ShelfCountsVm,
@@ -113,6 +115,7 @@ pub(super) async fn page(
         .map(|taken| {
             row_vm(
                 companion,
+                &page.environment,
                 &taken.row,
                 taken.project.as_ref(),
                 taken.subagents,
@@ -307,6 +310,7 @@ fn take(
         })
         .collect();
     Some(Read::Page(Page {
+        environment: listing.environment().to_owned(),
         rows,
         next,
         counts,

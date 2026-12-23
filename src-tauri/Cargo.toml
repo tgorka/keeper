@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/keeper-kce", "crates/keeper-core", "crates/keeper-paths", "crates/keeper-logfile", "crates/keeper-folder", "crates/keeper", "crates/keeper-ported", "crates/keeper-llm", "crates/keeper-agent", "crates/keeper-nse", "crates/keeper-graph-protocol", "crates/keeper-graph-query", "crates/keeper-cli", "crates/keeper-ports", "crates/keeper-replica", "crates/keeper-testkit", "crates/keeper-graph", "crates/keeper-cypher", "crates/keeper-search", "crates/keeper-accounts-api", "crates/keeper-settings-api", "crates/keeper-settings", "crates/keeper-files-api", "crates/keeper-accounts", "crates/keeper-files", "crates/keeper-runtime-api", "crates/keeper-app-api", "crates/keeper-graph-api", "crates/keeper-runtime", "crates/keeper-wire-api", "crates/keeper-wire", "crates/keeper-jobs-api", "crates/keeper-jobs", "crates/keeper-sessions-api", "crates/keeper-notes-api", "crates/keeper-core-adapter", "crates/keeper-a2ui-api", "crates/keeper-a2ui", "crates/keeper-daemon", "crates/keeper-link-api", "crates/keeper-daemon-api", "crates/keeperd", "crates/keeper-web-host", "crates/keeper-companion-api", "crates/keeper-companion", "crates/keeper-t3"]
+members = ["crates/keeper-kce", "crates/keeper-core", "crates/keeper-paths", "crates/keeper-logfile", "crates/keeper-folder", "crates/keeper", "crates/keeper-ported", "crates/keeper-llm", "crates/keeper-agent", "crates/keeper-nse", "crates/keeper-graph-protocol", "crates/keeper-graph-query", "crates/keeper-cli", "crates/keeper-ports", "crates/keeper-replica", "crates/keeper-testkit", "crates/keeper-graph", "crates/keeper-cypher", "crates/keeper-search", "crates/keeper-accounts-api", "crates/keeper-settings-api", "crates/keeper-settings", "crates/keeper-files-api", "crates/keeper-accounts", "crates/keeper-files", "crates/keeper-runtime-api", "crates/keeper-app-api", "crates/keeper-graph-api", "crates/keeper-runtime", "crates/keeper-wire-api", "crates/keeper-wire", "crates/keeper-jobs-api", "crates/keeper-jobs", "crates/keeper-sessions-api", "crates/keeper-notes-api", "crates/keeper-core-adapter", "crates/keeper-a2ui-api", "crates/keeper-a2ui", "crates/keeper-daemon", "crates/keeper-link-api", "crates/keeper-daemon-api", "crates/keeperd", "crates/keeper-web-host", "crates/keeper-companion-api", "crates/keeper-companion", "crates/keeper-t3", "crates/keeper-messages-api", "crates/keeper-messages"]
 
 [workspace.package]
 version = "0.14.4"
@@ -530,7 +530,12 @@ panic = "abort"
 # 0.97.0 on one libsqlite3-sys; and syncular-client 0.97.0 with one type
 # annotation that keeper's graph needs. Each directory's VENDORED.md holds the
 # exact diff and the condition that retires it.
+#
+# A third (D-39, companion E05 S6): matrix-sdk-ui 0.19.1, whose room list asks
+# the server for every room's bridge state too. Upstream names the state it asks
+# for in a constant and lets nobody add to it.
 [patch.crates-io]
 tao = { path = "../tools/tao" }
 matrix-sdk-sqlite = { path = "../tools/matrix-sdk-sqlite" }
+matrix-sdk-ui = { path = "../tools/matrix-sdk-ui" }
 syncular-client = { path = "../tools/syncular-client" }

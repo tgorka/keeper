@@ -3,6 +3,7 @@ import type { MediaVm } from "./MediaVm";
 import type { ReactionGroupVm } from "./ReactionGroupVm";
 import type { ReplyPreviewVm } from "./ReplyPreviewVm";
 import type { SendState } from "./SendState";
+import type { ThreadVm } from "./ThreadVm";
 
 /**
  * A single timeline item rendered in the conversation pane (FR-8, NFR-9,
@@ -86,7 +87,13 @@ media: MediaVm | null,
  * the frontend renders deterministic initials micro-avatars. An own
  * message with a non-empty `readers` additionally shows a read tick.
  */
-readers: Array<string>, } | { "kind": "utd", 
+readers: Array<string>, 
+/**
+ * What this message is to a thread (D-53): the first message of one, or
+ * an answer in one. Absent for a message no thread knows. No event id: a
+ * thread is opened by the key of any of its messages.
+ */
+thread?: ThreadVm, } | { "kind": "utd", 
 /**
  * Stable opaque render key (the item's `unique_id`).
  */

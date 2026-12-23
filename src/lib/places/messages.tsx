@@ -1,7 +1,7 @@
 /**
  * Messages on the river map (epic-journey-places, E06-REQ-15): the person's chats and agent
  * conversations in one list, what is unread and who waits for an answer. Opening one goes where it
- * is read: the map holds no chat.
+ * is read, a chat into the messages window beside the map (D-53): the map holds no chat.
  *
  * {@link messagesVm} is the whole of what the place says, over plain values. {@link MessagesPlace}
  * reads the mirrored stores: the shell's one inbox subscription (`use-inbox-subscription.ts`) keeps
@@ -18,6 +18,7 @@ import type {
 import { askInboxAgain, useInboxStream } from "@/hooks/use-inbox-subscription";
 import { goToView } from "@/lib/go-to-view";
 import type { AgentSessionRowVm, InboxRoomVm } from "@/lib/ipc/client";
+import { openRoom } from "@/lib/open-room";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import {
   agentSessionsStore,
@@ -28,12 +29,7 @@ import { useFavoritesRoomsStore } from "@/lib/stores/favorites-rooms";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { useNetworksStore } from "@/lib/stores/networks";
 import { usePinsRoomsStore } from "@/lib/stores/pins-rooms";
-import {
-  effectiveIsUnread,
-  roomsStore,
-  unreadOverrideKey,
-  useRoomsStore,
-} from "@/lib/stores/rooms";
+import { effectiveIsUnread, unreadOverrideKey, useRoomsStore } from "@/lib/stores/rooms";
 import { useSpacesStore } from "@/lib/stores/spaces";
 import { publishedStore, publishPlace } from "./published";
 
@@ -280,10 +276,7 @@ export function messagesVm({
 
 /** Open one where it is read, as the command palette and the agents' list do. */
 const go: MessagesGo = {
-  chat({ accountId, roomId }) {
-    // The view first: a chat selected behind another view would be invisible.
-    if (goToView("inbox")) roomsStore.getState().selectRoom({ accountId, roomId });
-  },
+  chat: openRoom,
   session({ database, sessionId }) {
     if (goToView("agents")) agentSessionsStore.getState().select({ database, sessionId });
   },

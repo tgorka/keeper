@@ -66,6 +66,8 @@ pub mod linux_secrets;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod manifest;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod messages;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod pair;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod ports;
@@ -172,8 +174,8 @@ type Domains = std::convert::Infallible;
 /// reads the runtime's bound domains, as `app.domains` does); with no domain bound
 /// (the start, and every phone) `files` with no binding, else the bound
 /// modules (`graph`, `accounts`, `jobs`, `files`, `notes`, and with an `Hq`
-/// `sessions`, `agents`, `hq`); then `a2ui`, `companion` (macOS and Linux,
-/// CO/AD-3) and `wire` when this process lists them (`extra`).
+/// `sessions`, `agents`, `hq`); then `a2ui`, `companion` and `messages` (macOS
+/// and Linux, CO/AD-3, D-53) and `wire` when this process lists them (`extra`).
 fn modules(domains: Option<Domains>, extra: Vec<Arc<dyn Module>>) -> Vec<Arc<dyn Module>> {
     let mut modules: Vec<Arc<dyn Module>> =
         vec![app_module(domains.as_ref()), keeper_runtime::link_module()];
@@ -309,6 +311,9 @@ pub struct Core {
     /// The companion module's one state, the same for every binding.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     companion: companion::CompanionHost,
+    /// The messages module's one state, the same for every binding.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    messages: messages::MessagesHost,
     live: RwLock<Live>,
     compositions: AtomicU64,
     /// The wire's host, the same for every binding ([`LiveHost`]).
@@ -351,8 +356,10 @@ impl Core {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let companion = companion::CompanionHost::new(start.state, start.companion);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let (extra, wired) = desktop::extra_modules(start.a2ui, start.state, &companion);
-        // A phone composes neither.
+        let messages = messages::MessagesHost::new(start.state);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let (extra, wired) = desktop::extra_modules(start.a2ui, start.state, &companion, &messages);
+        // A phone composes none of them.
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let (extra, wired): (Vec<Arc<dyn Module>>, Wired) = (Vec::new(), Box::new(|_| {}));
         let (runtime, local) = Runtime::build(
@@ -374,6 +381,8 @@ impl Core {
             state: start.state,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             companion,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            messages,
             live: RwLock::new(Live {
                 wire: runtime.wire_dispatcher(Arc::clone(&host) as Arc<dyn WireHost>),
                 runtime,
@@ -491,6 +500,8 @@ mod tests;
 mod tests_forged;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_headless;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests_messages;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_pair;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]

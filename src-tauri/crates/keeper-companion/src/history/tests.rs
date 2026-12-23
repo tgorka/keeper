@@ -125,7 +125,7 @@ impl Drive {
                     sequence: 1,
                     projects: vec![project()],
                     threads: threads.to_vec(),
-                    older_settled: 0,
+                    ..Snapshot::default()
                 },
                 0,
             );

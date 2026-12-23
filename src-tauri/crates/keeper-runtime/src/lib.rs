@@ -37,6 +37,12 @@ pub use wire::{
 /// no A2UI crate (A2UI/AD-1); `keeper-a2ui`'s module test holds them equal.
 pub const PRESENT_MODULE: &str = "a2ui";
 
+/// The module whose operations no browser reaches, not even the one a program
+/// on this computer does (D-53): through the Web door every `messages.*` is an
+/// unknown id. Named here because the runtime depends on no module's contract;
+/// `keeper-daemon`'s tests hold it to `keeper_messages_api::MODULE`.
+pub const MESSAGES_MODULE: &str = "messages";
+
 /// Static information about the running binary, answered by `app.version`
 /// and `app.domains`.
 #[derive(Clone, Debug, PartialEq, Eq)]

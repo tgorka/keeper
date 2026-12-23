@@ -116,6 +116,9 @@ keeper-daemon-api = { path = "../keeper-daemon-api" }
 # The companion's catalogue (CO/AD-3, story companion E01 S1) for the
 # snapshot: only keeperd and the desktop app compose it, never keeper-cli.
 keeper-companion-api = { path = "../keeper-companion-api" }
+# The messages module's catalogue (D-53) for the snapshot: composed where the
+# companion's is, never by keeper-cli.
+keeper-messages-api = { path = "../keeper-messages-api" }
 # E02 (A2UI/AD-12): the process tests list the real a2ui module over one real
 # store behind a real socket, as the shell does. Dev-only: keeper-cli's
 # normal tree holds no A2UI crate (`bun run check:cli-a2ui-free`).

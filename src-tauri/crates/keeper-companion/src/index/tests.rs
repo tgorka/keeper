@@ -12,7 +12,7 @@ use keeper_ports::companion::{
     ProjectRecord, Refusal, Snapshot, ThreadRecord, WatchEvent,
 };
 use keeper_testkit::companion::{
-    Command, FakeCompanionServer, FakeSwitch, FixedDrives, MemoryHistory, Script,
+    Command, FakeCompanionServer, FakeSwitch, FixedDrives, MemoryHistory, Script, ENVIRONMENT,
 };
 
 use super::state::{shelf_of, state};
@@ -526,6 +526,50 @@ async fn a_new_list_shows_no_row_twice() {
         index::threads(companion, shelf(Shelf::Archived)).await,
         Err(Fault::Unavailable(CompanionReason::NotRunning))
     );
+    bench.companion.stop(running).await;
+}
+
+/// E05-REQ-06: two homes may each have a project of one id, so a row names its
+/// project with the home its list came from, as a session's `t3_projects` does:
+/// on every shelf, one no list named too, and never with the home before.
+#[tokio::test]
+async fn a_row_names_its_project_with_the_home_it_is_of() {
+    let mut script = script(vec![
+        row("t1", 2),
+        ThreadRecord {
+            project_id: "p9".to_owned(),
+            ..row("t2", 1)
+        },
+    ]);
+    script.archived = vec![archived("a1", 9)];
+    let bench = Bench::new(script);
+    let running = following(&bench).await;
+    let companion = &bench.companion;
+    let keys = async |shelf| {
+        let shown = page(companion, shelf, None).await;
+        let rows = shown.rows.into_iter();
+        rows.map(|row| row.project.key).collect::<Vec<_>>()
+    };
+    let bound = |home: &str, project: &str| format!("{home}/{project}");
+    assert_eq!(
+        keys(Shelf::Active).await,
+        [bound(ENVIRONMENT, "p1"), bound(ENVIRONMENT, "p9")]
+    );
+    assert_eq!(keys(Shelf::Archived).await, [bound(ENVIRONMENT, "p1")]);
+
+    // Another home answers now, with the same ids.
+    bench.fake.script(|script| {
+        let facts = script.facts.as_mut().expect("facts");
+        facts.environment_id = "another-home".to_owned();
+    });
+    bench.fake.end_watches(WatchEvent::Resync);
+    soon(bench.fake.called("watch", 2)).await;
+    until(companion, |c| c.listing(|l| l.live())).await;
+    assert_eq!(
+        keys(Shelf::Active).await,
+        [bound("another-home", "p1"), bound("another-home", "p9")]
+    );
+    assert_eq!(keys(Shelf::Archived).await, [bound("another-home", "p1")]);
     bench.companion.stop(running).await;
 }
 
@@ -1484,7 +1528,7 @@ async fn a_thousand_rows_answer_in_time() {
                 sequence: 1,
                 projects: vec![project()],
                 threads: rows,
-                older_settled: 0,
+                ..Snapshot::default()
             },
             1_000,
         );
