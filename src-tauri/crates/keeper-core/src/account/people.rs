@@ -13,9 +13,10 @@
 //! left out by its count before anybody in it is read.
 //!
 //! No server is asked anything here: what is asked when a note is opened says
-//! whose note it is. All of it is what a sync brought to this device. A room that
-//! it does not hold enough of is counted for the handles it may be about, and is
-//! never told as "none".
+//! whose note it is. All of it is what this device holds already: what a sync brought,
+//! and the people of small rooms, which are read in the background whoever is looked
+//! at (`members.rs`). A room that it does not hold enough of is counted for the
+//! handles it may be about, and is never told as "none".
 
 use std::sync::Arc;
 
@@ -34,7 +35,7 @@ use crate::platform::Platform;
 use crate::registry;
 
 /// The most people a room of theirs holds, the person among them.
-const MOST_PEOPLE: u64 = 20;
+pub(super) const MOST_PEOPLE: u64 = 20;
 /// How many rooms are looked into at a time.
 const AT_ONCE: usize = 8;
 /// The longest handle that is read, in bytes: a Matrix id has at most 255.
@@ -206,10 +207,30 @@ struct People {
     all: bool,
 }
 
+/// The people a sync names of `room`, the person first of all: the first few of the
+/// others, for a room without a name to be called after them. Of a room with a name a
+/// server names nobody, and those it named before that are not kept up.
+fn named_in(room: &Room) -> Vec<OwnedUserId> {
+    let mut named = vec![room.own_user_id().to_owned()];
+    if room.name().is_none() {
+        let heroes = room.clone_info().heroes().to_vec();
+        named.extend(heroes.into_iter().map(|hero| hero.user_id));
+    }
+    named.sort_unstable();
+    named.dedup();
+    named
+}
+
+/// Whether the sync names everybody in `room`, so that nobody has to be read.
+pub(super) fn all_named(room: &Room) -> bool {
+    room.invited_members_count() == 0 && named_in(room).len() as u64 == room.joined_members_count()
+}
+
 /// Who is in `room`, or `None` when it holds more than [`MOST_PEOPLE`]. A sync
 /// brings this device some of a room's people; it may hold some who left while it
-/// was away. So it goes by the people it knows it holds all of, else by those the
-/// server names beside its own count of the room.
+/// was away. So it goes by the people it knows it holds all of, as it does of a small
+/// room once that was read in the background (`members.rs`), else by those the server
+/// names beside its own count of the room ([`named_in`]).
 async fn people_in(room: &Room, me: &UserId) -> Result<Option<People>, Unread> {
     let info = room.clone_info();
     let joined = info.joined_members_count();
@@ -228,10 +249,7 @@ async fn people_in(room: &Room, me: &UserId) -> Result<Option<People>, Unread> {
         // Nobody counted it: it may be of any size.
         return Err(Unread);
     }
-    let mut here = vec![me.to_owned()];
-    here.extend(info.heroes().iter().map(|hero| hero.user_id.clone()));
-    here.sort_unstable();
-    here.dedup();
+    let mut here = named_in(room);
     if info.invited_members_count() > 0 {
         // The server names those who were only asked too, and they are not in it yet.
         // A sync brings the membership of few, so most who are in are not known to be.
@@ -261,18 +279,19 @@ enum Found {
 }
 
 /// What a room of `people`, listed as a direct chat with `listed`, is to whoever
-/// `is` says they are.
+/// `is` says they are. In a chat with them alone nobody else counts but the own bot of
+/// the bridge that made the room.
 fn meets(
     people: &People,
+    bridge: &Bridged,
     listed: Option<&UserId>,
     me: &UserId,
     is: impl Fn(&UserId) -> bool,
 ) -> Option<Found> {
     // The person is in every room of theirs.
     let is = |user: &UserId| user != me && is(user);
-    let bot = |user: &UserId| stand_in(user, me).is_some_and(|one| one.id.is_none());
     let listed = listed.is_some_and(is);
-    let alone = (people.here.iter()).all(|user| user == me || is(user) || bot(user));
+    let alone = (people.here.iter()).all(|user| user == me || is(user) || bridge.is_own_bot(user));
     if people.here.iter().any(|user| is(user)) {
         let direct = listed && people.all && alone;
         return Some(Found::Room { direct });
@@ -297,13 +316,13 @@ fn stands_in(
         // Whether it is a room of that network at all is not known yet.
         Bridged::NotKnown => return Some(Found::Unread),
         Bridged::By(bridge) if bridge.network != network => return None,
-        Bridged::By(bridge) => bridge.own,
+        Bridged::By(bridge) => bridge.own.as_ref(),
         Bridged::No => None,
     };
-    let met = own.and_then(|self_hosted| {
-        meets(people, listed, me, |user| {
+    let met = own.and_then(|own| {
+        meets(people, bridge, listed, me, |user| {
             stand_in(user, me).is_some_and(|one| {
-                (one.network, one.self_hosted, one.id) == (network, self_hosted, Some(id))
+                (one.network, one.self_hosted, one.id) == (network, own.self_hosted, Some(id))
             })
         })
     });
@@ -333,15 +352,18 @@ async fn found_in(
     let mut targets = targets.iter().filter_map(|of| of.as_user_id());
     let listed = targets.next().filter(|_| targets.next().is_none());
     let any = |one: &Handle| matches!(one.whom, Whom::StandIn { .. });
-    let bridge = if sought.iter().any(any) {
+    // Where nobody is called as a bridge's bot is, whether one made the room is of no
+    // matter to a Matrix id.
+    let bot = |user: &OwnedUserId| stand_in(user, me).is_some_and(|one| one.id.is_none());
+    let bridge = if sought.iter().any(any) || people.here.iter().any(bot) {
         bridged_among(room, me, told).await
     } else {
-        Bridged::No
+        Bridged::NotKnown
     };
     let found = sought.iter().enumerate().filter_map(|(at, one)| {
         let found = match &one.whom {
             Whom::Nobody => None,
-            Whom::User(id) => meets(&people, listed, me, |user| user == id),
+            Whom::User(id) => meets(&people, &bridge, listed, me, |user| user == id),
             Whom::StandIn { network, id } => stands_in((network, id), &bridge, &people, listed, me),
         };
         Some((at, found?))

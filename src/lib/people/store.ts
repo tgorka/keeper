@@ -11,6 +11,7 @@ import { coreClient, isCoreError } from "@/lib/core";
 import type { Shelf } from "@/lib/ipc/gen/Shelf";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import { peopleRooms } from "@/lib/ipc/messenger/people";
+import { accountsStore } from "@/lib/stores/accounts";
 import { companionStore, lookAtCompanion } from "@/lib/stores/companion";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import type { HandleRooms, Person, SessionLinks } from "./contract";
@@ -319,6 +320,22 @@ peopleStore.subscribe((now, before) => {
   else if (now.chosen?.handles.join("\n") !== before.chosen?.handles.join("\n")) {
     peopleStore.setState({ about: { ...now.about, rooms: NOT_YET } });
   }
+});
+
+// Of an account that signed out nothing stays: not a room of its in what was read, nor in an answer
+// that was asked for while it was here. The others' rooms stand until they are read again.
+accountsStore.subscribe(({ accounts }, before) => {
+  const gone = before.accounts.filter(
+    ({ accountId }) => !accounts.some((one) => one.accountId === accountId),
+  );
+  if (gone.length === 0) return;
+  roomsTurn += 1;
+  const { about } = peopleStore.getState();
+  if (about.rooms.value === null) return;
+  const stays = ({ accountId }: { accountId: string }) =>
+    !gone.some((one) => one.accountId === accountId);
+  const value = about.rooms.value.map((read) => ({ ...read, rooms: read.rooms.filter(stays) }));
+  peopleStore.setState({ about: { ...about, rooms: { ...about.rooms, value } } });
 });
 
 /** Test-only: as a window that has read nothing. */

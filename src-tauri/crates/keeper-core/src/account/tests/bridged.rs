@@ -8,7 +8,7 @@ use serde_json::json;
 
 use super::*;
 use crate::account::tests::homeserver::{
-    bridge_state, member, room_state, sync, Homeserver, Person, BEN, ME,
+    bridge_state, member, message, room_state, sync, text, Homeserver, Person, BEN, ME,
 };
 use crate::forges::testing::Seen;
 
@@ -59,17 +59,27 @@ fn a_bridge_is_its_own_only_when_it_said_so_itself() {
         let content = json!({ "bridgebot": bot, "protocol": { "id": protocol } });
         let event = json!({ "type": "m.bridge", "sender": sender, "content": content });
         let bridge = read(&event, &me).expect("it names a network");
-        (bridge.network, bridge.own)
+        (
+            bridge.network,
+            bridge.own.map(|own| (own.self_hosted, own.bot.to_string())),
+        )
     };
     let slack = "@slackbot:h";
-    let is = |network: &str, own| (network.to_owned(), own);
-    assert_eq!(own(slack, slack, "slackgo"), is("slack", Some(false)));
+    let is = |network: &str, own: Option<(bool, &str)>| {
+        let own = own.map(|(self_hosted, bot)| (self_hosted, bot.to_owned()));
+        (network.to_owned(), own)
+    };
+    assert_eq!(
+        own(slack, slack, "slackgo"),
+        is("slack", Some((false, slack)))
+    );
+    // A stand-in may write it: the bot is the one it names, and never who wrote it.
     assert_eq!(
         own("@slack_t-u:h", slack, "slack"),
-        is("slack", Some(false))
+        is("slack", Some((false, slack)))
     );
     let run = "@sh-slackbot:h";
-    assert_eq!(own(run, run, "slackgo"), is("slack", Some(true)));
+    assert_eq!(own(run, run, "slackgo"), is("slack", Some((true, run))));
     for (sender, bot, protocol, network) in [
         ("@eve:h", slack, "slackgo", "slack"),
         ("@eve:h", "@eve:h", "slackgo", "slack"),
@@ -102,7 +112,10 @@ async fn asked(client: &Client, room: &str) -> Bridged {
 fn by_slack() -> Bridged {
     Bridged::By(Bridge {
         network: "slack".to_owned(),
-        own: Some(false),
+        own: Some(Own {
+            self_hosted: false,
+            bot: id("@slackbot:h"),
+        }),
     })
 }
 
@@ -234,5 +247,80 @@ async fn a_shut_down_account_remembers_no_more() {
     server.queue_sync(sync(2, "!b:h", room_state(BEN), Vec::new(), false));
     crate::account::tests::homeserver::sync_once(&client).await;
     assert_eq!(asked(&client, "!b:h").await, Bridged::NotKnown);
+    assert_eq!(asked(&client, "!a:h").await, Bridged::No);
+}
+
+/// Every answer of the server is taken in as it comes, also while no room is made:
+/// whole answers wait nowhere for the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answers_without_a_new_room_are_not_kept() {
+    let server = Homeserver::new();
+    let first = sync(1, "!a:h", room_state(BEN), Vec::new(), false);
+    let (person, client) = Person::with_rooms(&server, ACCOUNT, first).await;
+    for n in 2..8 {
+        let said = message(BEN, text("hello"), n);
+        server.queue_sync(sync(n, "!a:h", Vec::new(), vec![said], false));
+        crate::account::tests::homeserver::sync_once(&client).await;
+    }
+    let telling = {
+        let accounts = person.manager.accounts.lock().await;
+        let held = accounts.get(ACCOUNT).expect("live");
+        Arc::clone(&held.bridge_teller.telling)
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let behind = telling.lock().await.updates.len();
+        if behind == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{behind} answers are kept");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A store that refuses what was told is tried again with the answers after it, over
+/// the same connection: the room does not stay unknown until the server sends it
+/// again, which it never does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_room_the_store_refused_is_told_with_a_later_answer() {
+    let server = Homeserver::new();
+    let first = sync(1, "!a:h", room_state(BEN), Vec::new(), false);
+    let (person, client) = Person::with_rooms(&server, ACCOUNT, first).await;
+    let sdk = person.platform.data_dir.join("accounts").join(ACCOUNT);
+    let store = rusqlite::Connection::open(sdk.join("sdk").join("matrix-sdk-state.sqlite3"));
+    let store = store.expect("the account's own store");
+    store.busy_timeout(Duration::from_secs(5)).expect("waits");
+    let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON kv_blob \
+                  WHEN NEW.key = CAST('custom:keeper.bridge-state-told' AS BLOB) \
+                  BEGIN SELECT RAISE(ABORT, 'full'); END";
+    store.execute_batch(refuse).expect("refuses");
+
+    let mut two = sync(2, "!b:h", room_state(BEN), Vec::new(), false);
+    two["rooms"]["join"]["!c:h"] = two["rooms"]["join"]["!b:h"].clone();
+    server.queue_sync(two);
+    let began = Instant::now();
+    crate::account::tests::homeserver::sync_once(&client).await;
+    // The sync is held up once for the answer, and not for each of its rooms.
+    assert!(
+        began.elapsed() < Duration::from_millis(1_400),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(asked(&client, "!b:h").await, Bridged::NotKnown);
+
+    store
+        .execute_batch("DROP TRIGGER refuse")
+        .expect("takes it");
+    // Nothing of either room: only that the server answered.
+    let said = message(BEN, text("hello"), 9);
+    server.queue_sync(sync(3, "!a:h", Vec::new(), vec![said], false));
+    crate::account::tests::homeserver::sync_once(&client).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for room in ["!b:h", "!c:h"] {
+        while asked(&client, room).await != Bridged::No {
+            assert!(Instant::now() < deadline, "{room} stays unknown");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
     assert_eq!(asked(&client, "!a:h").await, Bridged::No);
 }

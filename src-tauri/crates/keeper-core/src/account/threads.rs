@@ -21,10 +21,11 @@ type Thread = (String, String, String);
 
 /// The threads the page was told of since keeper started, each called by its
 /// place in `all`. The page must know that a message, a held answer and an open
-/// thread are one thread, and event ids do not cross to it (NFR-9).
+/// thread are one thread, and event ids do not cross to it (NFR-9). The place of one
+/// that was forgotten stays empty: no name is ever another thread's.
 #[derive(Default)]
 struct Named {
-    all: Vec<Thread>,
+    all: Vec<Option<Thread>>,
     places: HashMap<Thread, usize>,
 }
 
@@ -41,7 +42,7 @@ pub(crate) fn name_of(account_id: &str, room_id: &str, root: &str) -> String {
     let next = named.all.len();
     let at = *named.places.entry(thread.clone()).or_insert(next);
     if at == next {
-        named.all.push(thread);
+        named.all.push(Some(thread));
     }
     format!("{NAME}{at}")
 }
@@ -50,11 +51,24 @@ pub(crate) fn name_of(account_id: &str, room_id: &str, root: &str) -> String {
 fn root_named(account_id: &str, room_id: &RoomId, name: &str) -> Option<OwnedEventId> {
     let at: usize = name.strip_prefix(NAME)?.parse().ok()?;
     let named = NAMED.lock().unwrap_or_else(PoisonError::into_inner);
-    let (account, room, root) = named.all.get(at)?;
+    let (account, room, root) = named.all.get(at)?.as_ref()?;
     if account != account_id || room != room_id.as_str() {
         return None;
     }
     OwnedEventId::try_from(root.as_str()).ok()
+}
+
+/// Forget the threads of an account that was taken down.
+pub(super) fn forget(account_id: &str) {
+    let mut named = NAMED.lock().unwrap_or_else(PoisonError::into_inner);
+    let Named { all, places } = &mut *named;
+    places.retain(|(account, ..), at| {
+        let keeps = account != account_id;
+        if !keeps {
+            all[*at] = None;
+        }
+        keeps
+    });
 }
 
 impl AccountManager {
@@ -94,5 +108,30 @@ impl AccountManager {
         };
         self.open_view(platform, account_id, room, Shows::Thread(root), sink)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a page called a thread of an account that was taken down is nobody's
+    /// name, and never another thread's; the other account keeps its own.
+    #[test]
+    fn a_taken_down_account_leaves_no_thread_behind() {
+        let room = RoomId::parse("!r:h").expect("a room id");
+        let gone = name_of("gone", "!r:h", "$one:h");
+        let kept = name_of("kept", "!r:h", "$one:h");
+        forget("gone");
+        assert_eq!(root_named("gone", &room, &gone), None);
+        let root = root_named("kept", &room, &kept).expect("still named");
+        assert_eq!(root, "$one:h");
+        {
+            let named = NAMED.lock().expect("named");
+            let of = |thread: &Thread| thread.0 == "gone";
+            assert!(!named.all.iter().flatten().any(of) && !named.places.keys().any(of));
+        }
+        let later = name_of("kept", "!r:h", "$two:h");
+        assert!(later != gone && later != kept);
     }
 }

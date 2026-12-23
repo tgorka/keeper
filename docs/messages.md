@@ -286,12 +286,15 @@ what this device holds. It asks no server: that would say which room, and so who
 - `bridged(room, me)` answers one of three: `No`; `By(bridge)` with its network; `NotKnown`, which is no "no". The room
   list asks for `m.bridge` and `uk.half-shot.bridge` of every room (`tools/matrix-sdk-ui`, D-39). Rooms an account had
   before that are not known until the room list, over a connection of a new name, was sent each of them once more: the
-  arrival of a room's creation makes it one of the told, which are written once for each answer of the server.
+  arrival of a room's creation makes it one of the told, which are written once for each answer of the server. A store
+  that refuses is tried again with every answer after it.
 - `bridge.own` says that the bridge itself wrote that state. Anybody who may write state in a room can name a bridge
-  there: such a room is `By` it all the same, and nobody in it is then known to be a stand-in.
+  there: such a room is `By` it all the same, and nobody in it is then known to be a stand-in, or a bridge's bot.
 - `stand_in(user, me)` is the one rule of names: a bot of `known-bots.json`, or `<network>_<id>` by the network's id, one
   of its aliases (`slackgo`) or its bot's name, each with `sh-` before it or not, on the account's own server. Never
-  `matrix`, and never the account itself.
+  `matrix`, and never the account itself. It is a rule of names alone: where no bridge is, `@slackbot` is somebody. So
+  a bot is left out of who is in a chat only by `is_own_bot`: the room is known to be bridged, and it is the very bot
+  that bridge calls its own. Whoever may not be invited is refused only where a room shows that bridge to be there.
 
 ## People
 
@@ -308,10 +311,18 @@ met. Its `handles`, one or a list, are read in Rust alone (`keeper-core/src/acco
 - `people_rooms {handles}` answers for each handle its kind, its address and its rooms, in the order given. **It asks no
   server.** Any room of more than 20 people is left out by its count, a direct chat too, before a member of it is read.
   A direct chat (`m.direct`) others are in and they are not is no longer theirs; `direct` says that nobody else is in it.
+- An account that signs out takes its rooms out of what the place read, and the session links are read again.
 - What this device cannot tell it counts and never calls "none": `unread`, the rooms it does not know all people of, or
-  whose bridge is not known; `unproven`, the rooms with somebody only called as the stand-in is. A sync names the first
-  five others of a room, so one of seven to twenty people is known in full once keeper has read its people, as it does
-  when something is sent in an encrypted one.
+  whose bridge is not known; `unproven`, the rooms with somebody only called as the stand-in is.
+- **What a server is asked, and why.** A sync names a few of a room's people only where the room has no name, for it to
+  be called after them; of a named room, as every channel of Slack or Discord is, it names nobody. So keeper reads who is
+  in small rooms by itself (`keeper-core/src/account/members.rs`, `GET /rooms/{room}/members` by the SDK's own call into
+  its own store): rooms of at most 20 people whose people this device does not hold, the one something happened in last
+  first, once the sync has settled and again when a room came or its people may have changed. One at a time, a second
+  apart, at most 300 a day for an account, a room at most once a minute, and not while the server cannot be reached; a
+  keeper that starts again goes on where it stopped. The server learns that keeper reads small rooms, which it sees of
+  any client, and nothing of whom the person looks up: no note, search or place has a part in which rooms are read, in
+  what order or when. Until a room was read, the note says that it is not known yet.
 - The answer is refused only while no account is up. One that is not up is not looked through; the page names it.
 - A note may lie, so its name never stands without the address (`src/lib/places/people.tsx`). An address is drawn letter
   by letter: any but a plain one by its number, so no two look alike, and the whole of a long one stands under the row

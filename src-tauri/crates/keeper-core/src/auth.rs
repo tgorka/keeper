@@ -988,7 +988,8 @@ pub fn is_beeper_homeserver(homeserver_url: &str) -> bool {
 }
 
 /// Delete exactly one account's persisted state — its SDK store dir, its Keychain
-/// session entry, and its `keeper.db` registry row — for local sign-out (AD-10).
+/// session entry, its `keeper.db` registry row, and the staged files of its held
+/// sends — for local sign-out (AD-10).
 ///
 /// Mirrors the private [`rollback`] cleanup, adding the registry-row delete
 /// (sign-out runs *after* the row was written, so removing it is what makes "no
@@ -999,6 +1000,9 @@ pub fn is_beeper_homeserver(homeserver_url: &str) -> bool {
 /// account's state — nothing belonging to another account.
 pub fn sign_out_cleanup(platform: &dyn Platform, account_id: &str) -> Result<(), CoreError> {
     let data_dir = platform.data_dir()?;
+
+    // The files of its held sends, while its rows still name them.
+    crate::account::forget_staged(&data_dir, account_id);
 
     // Delete the two keys `find_restorable_account` relies on FIRST — the registry
     // row, then the Keychain session — propagating their (rare) errors. Removing
