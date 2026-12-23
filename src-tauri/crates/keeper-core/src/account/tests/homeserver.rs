@@ -157,8 +157,11 @@ struct Kept {
     members: HashMap<String, HashMap<String, Value>>,
     /// Every event the server ever said, by its id.
     events: HashMap<String, Value>,
-    /// Each room's state, by its type and key.
-    states: HashMap<String, HashMap<(String, String), Value>>,
+    /// What the room list's sliding syncs are answered with, in turn; `None`
+    /// while the server has no sliding sync.
+    slides: Option<VecDeque<Value>>,
+    /// The room list's sliding syncs bring nothing while they are held.
+    slides_held: bool,
     /// The bytes of each picture and upload, by its name.
     pictures: HashMap<String, String>,
     /// How many files were uploaded.
@@ -172,10 +175,6 @@ impl Kept {
     fn know(&mut self, room: &str, event: &Value) {
         if let Some(id) = event["event_id"].as_str() {
             self.events.insert(id.to_owned(), event.clone());
-        }
-        if let (Some(kind), Some(key)) = (event["type"].as_str(), event["state_key"].as_str()) {
-            let states = self.states.entry(room.to_owned()).or_default();
-            states.insert((kind.to_owned(), key.to_owned()), event.clone());
         }
         if event["type"] == "m.room.member" {
             if let Some(user) = event["state_key"].as_str() {
@@ -229,10 +228,19 @@ impl Homeserver {
         kept.syncs.push_back(body);
     }
 
-    /// `event` is part of `room`'s state, and no sync ever said so: a sliding sync
-    /// brings only the kinds of state it was asked for.
-    pub(crate) fn hold_state(&self, room: &str, event: &Value) {
-        self.kept().know(room, event);
+    /// Have sliding sync, as an account's own sync service uses it, and answer the
+    /// room list's next request with `rooms`; those after it bring nothing.
+    pub(crate) fn slide(&self, rooms: Value) {
+        let count = rooms.as_object().map_or(0, serde_json::Map::len);
+        let slides = &mut self.kept().slides;
+        slides.get_or_insert_default().push_back(json!({
+            "lists": { "all_rooms": { "count": count } }, "rooms": rooms,
+        }));
+    }
+
+    /// Have the room list's sliding syncs bring nothing, or what is due again.
+    pub(crate) fn hold_slides(&self, held: bool) {
+        self.kept().slides_held = held;
     }
 
     /// Answer the page at `from` with `reply`, once. Its events are the server's
@@ -374,11 +382,38 @@ pub(crate) fn decoded(segment: &str) -> String {
         .into_owned()
 }
 
+/// A sliding sync: refused until [`Homeserver::slide`], so an account's own sync
+/// service rests.
+fn slid(kept: &Mutex<Kept>, seen: &Seen) -> Reply {
+    let room_list = seen.json()["conn_id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("room-list"));
+    let next = {
+        let mut kept = kept.lock().expect("homeserver");
+        let held = kept.slides_held;
+        let Some(slides) = kept.slides.as_mut() else {
+            return Reply::json(404, r#"{"errcode":"M_UNRECOGNIZED","error":"no"}"#);
+        };
+        if room_list && !held {
+            slides.pop_front()
+        } else {
+            None
+        }
+    };
+    let mut body = next.unwrap_or_else(|| {
+        // Nothing new: a server lets the request wait.
+        std::thread::sleep(Duration::from_millis(100));
+        json!({})
+    });
+    body["pos"] = json!("p");
+    ok(&body)
+}
+
 fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
     let (lock, wake) = shared;
     let path = seen.path.as_str();
     if path.contains("msc3575") {
-        return Reply::json(404, r#"{"errcode":"M_UNRECOGNIZED","error":"no"}"#);
+        return slid(lock, seen);
     }
     let mut kept = lock.lock().expect("homeserver");
     // At once, as a server answers that refuses a request before it reads it.
@@ -450,11 +485,6 @@ fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
             let people = kept.members.get(&room);
             let chunk: Vec<&Value> = people.into_iter().flat_map(HashMap::values).collect();
             ok(&json!({ "chunk": chunk }))
-        }
-        ("GET", ["state"]) => {
-            let states = kept.states.get(&room);
-            let states: Vec<&Value> = states.into_iter().flat_map(HashMap::values).collect();
-            ok(&json!(states))
         }
         ("GET", ["event", id]) => kept.events.get(*id).map_or_else(not_found, ok),
         ("GET", ["relations", root, "m.thread", ..]) => {

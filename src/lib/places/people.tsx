@@ -28,7 +28,14 @@ import { nodeLink } from "@/lib/links/keeper-link";
 import { openKeeperLink } from "@/lib/links/open-link";
 import { openRoom } from "@/lib/open-room";
 import type { HandleRooms, Person, RoomRef } from "@/lib/people/contract";
-import { logCode, PEOPLE_MOST, plain, shortAddress } from "@/lib/people/people";
+import {
+  isUnusual,
+  logCode,
+  PEOPLE_MOST,
+  plain,
+  shortAddress,
+  spelling,
+} from "@/lib/people/people";
 import {
   type About,
   chooseDrive,
@@ -40,6 +47,7 @@ import {
   type PeopleState,
   peopleStore,
   readAbout,
+  showPeople,
 } from "@/lib/people/store";
 import { accountStatusStore } from "@/lib/stores/account-status";
 import { useAccountsStore } from "@/lib/stores/accounts";
@@ -60,7 +68,7 @@ export interface PeopleGo {
   conversation(threadId: string): void;
   file(link: string): Promise<string | null>;
   copy(address: string): Promise<string | null>;
-  /** Read again what is known of the person chosen. */
+  /** Read again: the drives, and what is known of the person chosen. */
   again(): Promise<null>;
 }
 
@@ -92,8 +100,14 @@ const bare = (text: string) =>
   text.normalize("NFD").replace(/\p{M}/gu, "").replace(/ł/gi, "l").toLocaleLowerCase();
 
 const hasPeople = ({ people }: DrivePeople) => people.length > 0;
-/** Whether there is a place: a drive on this device holds a person. */
-const peopleHere = (drives: PeopleState["drives"]) => drives?.some(hasPeople) ?? false;
+/** Why nobody knows whether there is anybody more: the drives, or each that could not be read. */
+const unreadOf = ({ drives, failed }: Pick<PeopleState, "drives" | "failed">): string[] => [
+  ...(failed !== null && drives === null ? [failed] : []),
+  ...(drives ?? []).flatMap((drive) => (drive.failed === null ? [] : [drive.failed])),
+];
+/** Whether there is a place: a drive on this device holds a person, or may and was not read. */
+const peopleHere = (state: Pick<PeopleState, "drives" | "failed">): boolean =>
+  (state.drives?.some(hasPeople) ?? false) || unreadOf(state).length > 0;
 
 /** The drive whose people are listed: the one chosen, else the first that has any. */
 function driveShown({ drives, domain, chosen }: PeopleState): DrivePeople | undefined {
@@ -140,7 +154,7 @@ const KIND: Record<HandleKindVm, string> = {
 
 /** What a handle's row says of the rooms it leads to. */
 function handleSays(
-  { kind, address, rooms }: HandleRooms,
+  { kind, address, rooms, unread, unproven }: HandleRooms,
   accounts: PeoplePlaceState["accounts"],
 ): string {
   if (kind === "unknown") return KIND.unknown;
@@ -152,8 +166,8 @@ function handleSays(
         ? counted(rooms.length, "room")
         : accounts.some(({ userId }) => userId === address)
           ? "your own address"
-          : accounts.some(({ up }) => !up)
-            ? "no room found yet"
+          : unread > 0 || unproven > 0 || accounts.some(({ up }) => !up)
+            ? "no room found so far"
             : "no room with this address";
   return `${KIND[kind]}, ${found}`;
 }
@@ -171,7 +185,7 @@ function handleRows(
   if (rooms.value === null) {
     return person.handles.slice(0, HANDLES_MOST).map((handle, at) => ({
       id: `handle:${at}`,
-      title: plain(handle),
+      title: shortAddress(handle),
       detail: rooms.failed ?? "Looking for rooms",
       icon: rooms.failed === null ? "person" : "warning",
       tone: rooms.failed === null ? undefined : "warn",
@@ -179,17 +193,32 @@ function handleRows(
     }));
   }
   return rooms.value.flatMap((read, at): PlaceRow[] => {
-    const address = plain(read.address);
+    const address = shortAddress(read.address);
+    const unusual = isUnusual(read.address);
     const icon: PlaceIcon =
-      read.kind === "unknown" ? "warning" : read.kind === "mail" ? "mail" : "person";
+      unusual || read.kind === "unknown" ? "warning" : read.kind === "mail" ? "mail" : "person";
+    const lines = spelling(read.address);
+    const says = handleSays(read, accounts);
     return [
       {
         id: `handle:${at}`,
         title: address,
-        detail: handleSays(read, accounts),
+        detail: unusual ? `Unusual letters, ${says}` : says,
         icon,
+        tone: unusual ? "warn" : undefined,
         acts: [copy(read.address)],
       },
+      // The whole of it stands right under what copies it and over the rooms it opens, wherever the
+      // row above cannot show it.
+      ...(lines.length < 2 && !unusual ? [] : lines).map(
+        (line, n): PlaceRow => ({
+          id: `spelled:${at}:${n}`,
+          title: line,
+          detail:
+            lines.length < 2 ? "As it is spelled" : `As it is spelled, ${n + 1} of ${lines.length}`,
+          inset: true,
+        }),
+      ),
       ...read.rooms.map((room): PlaceRow => {
         const own = accounts.find(({ accountId }) => accountId === room.accountId);
         const said = [
@@ -209,6 +238,28 @@ function handleRows(
           },
         };
       }),
+      ...(read.unread === 0
+        ? []
+        : [
+            {
+              id: `unread:${at}`,
+              title: `${counted(read.unread, "more room")} may have them`,
+              detail: "This device does not know who is in",
+              icon: "warning" as const,
+              inset: true,
+            },
+          ]),
+      ...(read.unproven === 0
+        ? []
+        : [
+            {
+              id: `unproven:${at}`,
+              title: `${counted(read.unproven, "room")} with a like name`,
+              detail: "Nothing there shows that it is them",
+              icon: "warning" as const,
+              inset: true,
+            },
+          ]),
     ];
   });
 }
@@ -287,9 +338,14 @@ function personFace(person: Person, state: PeoplePlaceState) {
   const acts: PlaceAct[] = [
     { id: "people", label: "All people", icon: "person", run: () => void go.person(null) },
   ];
-  if (failed) acts.push({ id: "again", label: "Try again", icon: "sync", run: go.again });
+  if (failed || from?.failed) {
+    acts.push({ id: "again", label: "Try again", icon: "sync", run: go.again });
+  }
   const note = [
     "Rooms of more than 20 people are not listed.",
+    about.rooms.value?.some(({ unread }) => unread > 0)
+      ? "Some rooms could not be read: more may be theirs."
+      : null,
     away.length > 0 ? `Not looked through, as it is not up yet: ${away.join(", ")}.` : null,
     from?.failed ?? null,
     person.handles.length > HANDLES_MOST
@@ -332,15 +388,17 @@ function personFace(person: Person, state: PeoplePlaceState) {
 
 // ── The place ────────────────────────────────────────────────────────────────────────────────
 
-/** What People is on the map now; `null` while no drive on this device is known to hold a person. */
+/** What People is on the map now; `null` while no drive on this device holds a person. */
 export function peopleVm(state: PeoplePlaceState): PlaceVm | null {
-  const { drives, chosen, name, messages, go } = state;
-  const shown = driveShown(state);
-  if (drives === null || shown === undefined || !peopleHere(drives)) return null;
+  const { chosen, name, messages, go } = state;
+  if (!peopleHere(state)) return null;
 
+  const drives = state.drives ?? [];
+  const shown = driveShown(state);
   const total = drives.reduce((sum, { people }) => sum + people.length, 0);
   const over = drives.some(({ more }) => more);
-  const unread = drives.flatMap(({ failed }) => (failed === null ? [] : [failed]));
+  const unread = unreadOf(state);
+  const tryAgain: PlaceAct = { id: "again", label: "Try again", icon: "sync", run: go.again };
   const place = {
     ...PEOPLE_SIGN,
     folders: [],
@@ -372,6 +430,16 @@ export function peopleVm(state: PeoplePlaceState): PlaceVm | null {
       ...place,
       face: { ...face, empty: "", links: [link, ...toMessages] },
       ties: [{ link: linkOf(chosen), verb: "Shows" }],
+    };
+  }
+
+  if (shown === undefined || total === 0) {
+    // Nobody is known, and it is not known that there is nobody.
+    return {
+      ...place,
+      reading: { tone: "warn", text: "Not checked", icon: "warning" },
+      face: { lead: null, acts: [tryAgain], rows: [], empty: unread.join(" "), links: toMessages },
+      ties: [],
     };
   }
 
@@ -408,7 +476,7 @@ export function peopleVm(state: PeoplePlaceState): PlaceVm | null {
       fields: [
         { id: "name", label: "Name", value: name, placeholder: "Find by name", change: go.narrow },
       ],
-      acts: [],
+      acts: unread.length > 0 ? [tryAgain] : [],
       rows,
       total: shown.people.length,
       empty:
@@ -452,6 +520,7 @@ const go: PeopleGo = {
     }
   },
   async again() {
+    await lookForPeople();
     const { chosen } = peopleStore.getState();
     if (chosen !== null) await readAbout(chosen);
     return null;
@@ -489,6 +558,46 @@ function watchDrives(
 
 const LOADING = loadingPlace(PEOPLE_SIGN);
 
+/** Back's own control at the head of the map (`visit-controls.tsx`). */
+const BACK = '[aria-keyshortcuts^="Alt+ArrowLeft"]';
+
+/** Whether `event` is the map's Back: its control, `Alt ←`, `[` or the mouse's own button (`keys.ts`). */
+function isBack(event: Event): boolean {
+  const { target } = event;
+  if (!(target instanceof Element) || event.defaultPrevented) return false;
+  if (event.type === "click") return target.closest(BACK) !== null;
+  const { ctrlKey, metaKey, shiftKey, altKey } = event as KeyboardEvent | MouseEvent;
+  if (ctrlKey || metaKey || shiftKey) return false;
+  if (event instanceof MouseEvent) return !altKey && event.button === 3;
+  const { key, isComposing } = event as KeyboardEvent;
+  if (isComposing || target.matches("input, textarea, select, [contenteditable]")) return false;
+  return altKey ? key === "ArrowLeft" : key === "[";
+}
+
+/**
+ * Back leaves a chosen person before it leaves the place. The person is a state of this feed and not
+ * a visit of the map's, which would step past them; so while one stands on the stone, the map's Back
+ * is heard here first, once, and leads to the list. The map is asked for nothing it does not draw.
+ */
+function useBack(chosen: boolean): void {
+  useEffect(() => {
+    if (!chosen) return;
+    const hear = (event: Event) => {
+      if (!isBack(event)) return;
+      const map = (event.target as Element).closest(".journey-view");
+      if (map?.querySelector(`[data-place-stone="${ID}"]`) == null) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      choosePerson(null);
+    };
+    const kinds = ["click", "keydown", "mouseup"] as const;
+    for (const kind of kinds) window.addEventListener(kind, hear, true);
+    return () => {
+      for (const kind of kinds) window.removeEventListener(kind, hear, true);
+    };
+  }, [chosen]);
+}
+
 /** Publishes People while the map is on screen and a drive on this device holds a person. */
 export function PeoplePlace() {
   const state = useStore(peopleStore);
@@ -509,11 +618,18 @@ export function PeoplePlace() {
   );
   const seen = useSeen(ID);
   const { chosen, drives } = state;
-  const here = peopleHere(drives);
+  const here = peopleHere(state);
   /** The first look ended, whatever it found: until then nobody knows whether there is a place. */
   const [looked, setLooked] = useState(drives !== null);
   /** Rises when a drive said that it changed. */
   const [changed, setChanged] = useState(0);
+
+  // First of all: what is read below is read only for somebody who sees it.
+  useEffect(() => {
+    showPeople(seen);
+    return () => showPeople(false);
+  }, [seen]);
+  useBack(chosen !== null);
 
   // Coming to the map is asking whether there is a place; seeing it again, whether it still is so.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `changed` is the ask to read again.

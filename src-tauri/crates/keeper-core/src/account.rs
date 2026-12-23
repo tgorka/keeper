@@ -82,6 +82,8 @@ use crate::vm::{
 
 mod inbox_owners;
 pub(crate) mod lifetime;
+// Whether a bridge made a room, and who is a stand-in: one answer for all of it.
+pub(crate) mod bridged;
 // D-52: a room by its address, one room without the inbox, a group and its
 // people, a person's rooms, and a room's threads — each a file of its own, over
 // the accounts here.
@@ -781,6 +783,13 @@ pub struct AccountManager {
     /// not show it (D-52).
     restored_replies: restored_replies::RestoredReplies,
 }
+
+/// The room list's sliding sync connection, at most 16 characters. What a server
+/// sent over a connection it does not send again, and the SDK goes on from where
+/// the last launch was: another name begins anew, once. So every account is told
+/// the bridge state of the rooms it had before keeper asked for it (`bridged`).
+/// Change it whenever the state asked for grows (`tools/matrix-sdk-ui`).
+const ROOM_LIST_CONNECTION: &str = "room-list-2";
 
 /// Monotonic source of subscription ids handed back to the frontend.
 static NEXT_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
@@ -5893,7 +5902,12 @@ async fn activate(
     let session_persister =
         spawn_session_persister(platform.clone(), client.clone(), account_id.to_owned());
 
+    // The room list asks for every room's bridge state too (D-39), so whether a
+    // bridge made a room is read here and no server is asked about one room. Each
+    // room it told of is marked before the sync goes on.
+    bridged::mark_told(&client);
     let sync = SyncService::builder(client.clone())
+        .with_room_list_conn_id(ROOM_LIST_CONNECTION.to_owned())
         .with_offline_mode()
         .build()
         .await

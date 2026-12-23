@@ -530,7 +530,12 @@ panic = "abort"
 # 0.97.0 on one libsqlite3-sys; and syncular-client 0.97.0 with one type
 # annotation that keeper's graph needs. Each directory's VENDORED.md holds the
 # exact diff and the condition that retires it.
+#
+# A third (D-39, companion E05 S6): matrix-sdk-ui 0.19.1, whose room list asks
+# the server for every room's bridge state too. Upstream names the state it asks
+# for in a constant and lets nobody add to it.
 [patch.crates-io]
 tao = { path = "../tools/tao" }
 matrix-sdk-sqlite = { path = "../tools/matrix-sdk-sqlite" }
+matrix-sdk-ui = { path = "../tools/matrix-sdk-ui" }
 syncular-client = { path = "../tools/syncular-client" }

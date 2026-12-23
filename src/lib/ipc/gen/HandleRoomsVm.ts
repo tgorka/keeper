@@ -16,6 +16,16 @@ handle: string, kind: HandleKindVm,
  */
 address: string, 
 /**
- * The direct chats with it, and the rooms of at most 20 people it is in.
+ * The direct chats with it and the rooms it is in, of at most 20 people.
  */
-rooms: Array<HandleRoomVm>, };
+rooms: Array<HandleRoomVm>, 
+/**
+ * How many more rooms may be one of these: this device does not know who is in
+ * them, or could not read it.
+ */
+unread: number, 
+/**
+ * How many rooms hold somebody called as this handle's stand-in would be,
+ * where the room does not show that they are one.
+ */
+unproven: number, };

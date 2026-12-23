@@ -140,6 +140,7 @@ export function usePeoplePlace(): PlaceVm | null {
     chosen,
     name,
     drives,
+    failed: null,
     about: chosen === null ? NOTHING_KNOWN : aboutOf(chosen, scene),
     accounts: [{ accountId: "acct-1", userId: "@me:example.org", up: true }],
     messages: "3 unread",

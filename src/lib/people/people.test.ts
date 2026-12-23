@@ -3,12 +3,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import {
   drivesHere,
+  isUnusual,
   PEOPLE_MOST,
   pathOf,
   peopleOf,
   plain,
   readPeople,
   shortAddress,
+  spelling,
 } from "./people";
 
 const row = (id: string, title: string, extra: unknown) => [
@@ -131,9 +133,27 @@ it("shows what a note hides in a name instead of obeying it", () => {
   for (const name of ["Ada 👩🏽‍💻", "Bo ❤️", "می‌خواهم"]) expect(plain(name)).toBe(name);
 });
 
-it("shortens an address in its middle, so what is after it is still seen", () => {
-  expect(shortAddress("@ada:example.org")).toBe("@ada:example.org");
-  const short = shortAddress(`@${"a".repeat(300)}:evil.example`);
-  expect([...short]).toHaveLength(64);
-  expect(short).toMatch(/^@a+…a+:evil\.example$/);
+describe("an address", () => {
+  // The first letter after the sign is of another alphabet.
+  const alike = "@\u0430na:example.org";
+
+  it("is spelled so that no other one ever looks the same", () => {
+    expect(isUnusual("@ana:example.org")).toBe(false);
+    expect(isUnusual(alike)).toBe(true);
+    expect(shortAddress(alike)).toBe("@\\u{430}na:example.org");
+    expect(shortAddress("@a\u200Bna:h")).toBe("@a\\u{200b}na:h");
+    expect(spelling(alike).join("")).toBe("@\\u{430}na:example.org");
+  });
+
+  it("is cut in its middle where others stand after it, and whole where it is spelled", () => {
+    const [one, other] = ["1", "2"].map((n) => `@${"a".repeat(60)}${n}${"b".repeat(60)}:h`);
+    expect(shortAddress(one)).toBe(shortAddress(other));
+    expect(shortAddress(one)).toMatch(/^@a+…b+:h$/);
+    expect(spelling(one)).not.toEqual(spelling(other));
+    expect(spelling(one).join("")).toBe(one);
+    // No line is longer than a row shows, and none breaks a letter's number.
+    const lines = spelling(`@${"\u0430".repeat(40)}:h`);
+    expect(Math.max(...lines.map((line) => line.length))).toBeLessThanOrEqual(36);
+    expect(lines.every((line) => /^([@:h]|\\u\{430\})+$/.test(line))).toBe(true);
+  });
 });

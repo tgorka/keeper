@@ -39,13 +39,35 @@ const UNSEEN =
 /** `text` of a note or a room as it is shown: what hides in it is drawn, not obeyed. */
 export const plain = (text: string): string => text.replace(UNSEEN, "\uFFFD");
 
-/** The longest an address is where others stand after it: its beginning and its end say whose it is. */
+/** A letter an address of plain ones has none of: another alphabet's `а` looks as `a` does. */
+const UNUSUAL = /[^ -~]/u;
+/** Whether `address` holds a letter that may be taken for another, or that nobody sees. */
+export const isUnusual = (address: string): boolean => UNUSUAL.test(address);
+
+/** `address` letter by letter, each unusual one by its number, so no two are ever spelled alike. */
+const lettersOf = (address: string): string[] =>
+  [...address].map((letter) =>
+    isUnusual(letter) ? `\\u{${letter.codePointAt(0)?.toString(16)}}` : letter,
+  );
+
+/** The longest an address is where others stand beside it. */
 const ADDRESS_MOST = 64;
-/** An address as a note writes it, short enough to leave the next one its room. */
-export function shortAddress(written: string): string {
-  const letters = [...plain(written)];
-  if (letters.length <= ADDRESS_MOST) return letters.join("");
-  return `${letters.slice(0, 31).join("")}…${letters.slice(-32).join("")}`;
+/** An address as it is spelled, cut in its middle where it is long: {@link spelling} is the whole. */
+export function shortAddress(address: string): string {
+  const spelled = lettersOf(address).join("");
+  return spelled.length <= ADDRESS_MOST ? spelled : `${spelled.slice(0, 31)}…${spelled.slice(-32)}`;
+}
+
+/** What a line of the place holds without being cut. */
+const LINE = 36;
+/** The whole of an address as it is spelled, in lines that are never cut. */
+export function spelling(address: string): string[] {
+  const lines = [""];
+  for (const letter of lettersOf(address)) {
+    if (lines[lines.length - 1].length + letter.length > LINE) lines.push("");
+    lines[lines.length - 1] += letter;
+  }
+  return lines;
 }
 
 /** What to say where the people of a drive would stand: never "none". */
@@ -136,25 +158,33 @@ function pathIn(listed: CoreOutput<"files.ls">, entry: string): string | null {
 /**
  * The path of a person's note in its drive, or `null` when no listing here has it. The graph knows a
  * note's title and not its file's name, so its folder is listed: ask for one person, not for a list.
+ * Before each question `wanted` is asked: once it says no, nothing more is, and the answer is `null`.
  */
-export async function pathOf({ domain, node }: Person): Promise<string | null> {
+export async function pathOf(
+  { domain, node }: Person,
+  wanted: () => boolean = () => true,
+): Promise<string | null> {
   const client = coreClient();
+  if (!wanted()) return null;
   const target = await driveOf(domain);
+  if (!wanted()) return null;
   const view = await client.call("graph.view_node", { target, node });
   const entry = view.locator?.entry_id;
   if (!entry) return null;
-  if (view.parent != null) {
+  if (view.parent != null && wanted()) {
     const folder = folderEntry(
       await client.call("graph.view_node", { target, node: view.parent.id }),
     );
-    if (folder !== null) {
+    if (folder !== null && wanted()) {
       const path = pathIn(await client.call("files.ls", { target, entry: folder }), entry);
       if (path !== null) return path;
     }
   }
   // At the top of a drive its folder is the drive's own root.
+  if (!wanted()) return null;
   const { drives } = await client.call("files.drives", { target });
   for (const drive of drives as { root_id?: unknown }[]) {
+    if (!wanted()) return null;
     if (typeof drive?.root_id !== "string") continue;
     const path = pathIn(await client.call("files.ls", { target, entry: drive.root_id }), entry);
     if (path !== null) return path;
