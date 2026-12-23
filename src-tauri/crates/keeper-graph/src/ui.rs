@@ -56,7 +56,7 @@ use crate::queue::{Intent, State, Written};
 #[path = "entry_edits.rs"]
 pub(crate) mod entry_edits;
 pub(crate) use entry_edits::content_of;
-pub use entry_edits::{DocumentFacts, DocumentLink, DocumentReader, UNCHANGED};
+pub use entry_edits::{DocumentFacts, DocumentLink, DocumentReader, DocumentRules, UNCHANGED};
 
 /// The most nodes the structure view draws; beyond it the view says so.
 pub const MAX_STRUCTURE_NODES: usize = 300;

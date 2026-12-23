@@ -6382,11 +6382,11 @@ pub struct BotOkfFactsVm {
     pub generated_by: Option<String>,
     /// What kind of actor that was, in words.
     pub generated_actor: Option<String>,
-    /// The most recent reviewer, where there is one.
+    /// Who reviewed the text as it now is, where somebody did.
     pub verified_by: Option<String>,
     /// What kind of actor reviewed it, in words.
     pub verified_actor: Option<String>,
-    /// Whether any review was by a person.
+    /// Whether a person reviewed the text as it now is.
     pub human_reviewed: bool,
     /// The provenance line the model was shown, verbatim.
     pub sentence: String,

@@ -3230,4 +3230,31 @@ graph-modules E13 S1: a recording made outside keeper stands among keeper's own.
 - **keeper writes only a title into the document.** Participants, a note and tags are refused rather than lost, as the
   format has no place for them.
 - **Not here:** transcribing it on arrival (E13 S2). Until then such a recording is not offered for transcription.
+
+## D-67 — A page is read by the OKF version its drive declares, and 0.3 is the newest
+
+OKF 0.3 was released on 2026-11-18. keeper had two readers for 0.2, one for the import and the map
+(`keeper-ported::okf`) and one for notes (`keeper-core::notes::okf`). graph-modules E06 S1 brings both to 0.3; the
+rules are in `syncular/README.md` (*What a page says*) and `syncular/okf-format.vectors.json` holds both readers.
+
+- **The drive says which rules hold, not the page.** `okf_version` in `.okf/config.yaml`, else in the `index.md` at
+  its root. The format knows only the index; the config comes first because the index is written from it, and no
+  program of keeper writes one. A drive that declares none is read as one of 0.2, so its paths, tags and words mean
+  what they meant until it declares 0.3. A version nobody can place is read by the newest rules.
+- **What moves on every drive** is what the format never let mean anything else: an empty `status:` is no status, no
+  longer the word `None`; one source written without its list is a source; and a path field of a drive before 0.3 that
+  names no file beside its page may name one from the root.
+- **One text of rules, two ways to the bytes.** What a word, a date, a check or a path means is one function for both.
+  The notes' reader keeps its own scan, which reads a block YAML refuses; before 0.3 the scan's answer comes first, as
+  ever, and from 0.3 on YAML's.
+- **A check holds until the text changes.** What a model is told of a note (`okf_facts`) counts and names only who
+  checked the present text: not before `generated.at`, and at a time the check names. This is so for 0.2 too, as the
+  format asks, since trust can only go down. The panel that promotes a note still lists everybody who ever checked it.
+- **A name is used only where the domain has it.** `okf:superseded_by`, `okf:stale_after` and `okf:resource` are profile
+  version 5. The map reads the names from the domain's root; without them these keys stay where they were.
+- **`okf:resource` takes only what a `$locator` admits**, and the server is to refuse the rest. An address with a
+  password in it, or in a scheme the grammar lacks (`http`), stays in `okf:extra`, where it was.
+- **Kept beside the format:** a bare text among the `sources` is read as its entry's `resource`. And `user:` stays a
+  person in a drive before 0.3 and where the version is not known, as in what a model is told; from 0.3 on only
+  `human:` is one.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.

@@ -1,5 +1,5 @@
-//! OKF v0.2 frontmatter, as a typed and *tolerant* view over
-//! [`Frontmatter`](crate::notes::frontmatter::Frontmatter).
+//! OKF 0.3 frontmatter, and 0.2's and 0.1's, as a typed and *tolerant* view
+//! over [`Frontmatter`](crate::notes::frontmatter::Frontmatter).
 //!
 //! [`Frontmatter`] is a span-recording scanner: it answers *which bytes does key
 //! `K` occupy*, which is what FR-121's byte-level promise needs and is
@@ -7,8 +7,14 @@
 //! only ever **reads** — every write still goes through the scanner, so nothing
 //! here can reflow a block keeper did not author.
 //!
-//! The local record of the format is `.okf/OKF-0.2-digest.md` on the drive. OKF
-//! v0.2 was published after the training cutoff of the models that work on this
+//! What the format says from 0.3 on — the words of a value, when a check still
+//! holds, what a date is, where a path leads — is `keeper-ported::okf::facts`',
+//! one text of rules for the import and for this view, and
+//! `syncular/okf-format.vectors.json` holds both to it. [`read_in`] is told the
+//! version a drive declares; [`read`] knows none and reads as before 0.3.
+//!
+//! The local record of 0.2 is `.okf/OKF-0.2-digest.md` on the drive. OKF was
+//! published after the training cutoff of the models that work on this
 //! repository, so an implementation written from memory is a guess. What the
 //! digest requires is what shapes every function below:
 //!
@@ -47,11 +53,15 @@
 
 use std::collections::BTreeMap;
 
+use keeper_ported::okf::config::is_older;
+use keeper_ported::okf::facts::{self, Facts, StaleAfter};
+use keeper_ported::okf::yaml::Value;
+
 use crate::notes::frontmatter::{FieldValue, Frontmatter};
 use crate::notes::line_bounds;
 
-/// The standardized section of an OKF v0.2 frontmatter block, plus everything
-/// else the block said.
+/// The standardized section of an OKF frontmatter block, plus everything else
+/// the block said.
 ///
 /// Every field is optional or empty-able because OKF makes every field except
 /// `type` optional, and `type` is optional *here* — refusing to build a view of
@@ -59,6 +69,9 @@ use crate::notes::line_bounds;
 /// conformance section forbids.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OkfDoc {
+    /// Whether the document was read by the rules of OKF 0.3, which its drive
+    /// declares; before it, and where nobody says, by those of 0.2.
+    pub by_0_3: bool,
     /// `type:` — the format's one hard requirement, and still an `Option` here.
     /// A document missing it is non-conformant, which is a thing to *report*,
     /// not a thing to fail a read over.
@@ -66,14 +79,22 @@ pub struct OkfDoc {
     /// `title:` — a display name. Identity stays with the file's path.
     pub title: Option<String>,
     pub description: Option<String>,
+    /// `resource:` — the address of what the document describes.
+    pub resource: Option<String>,
+    /// `tags:`, as written. One text is one tag from 0.3 on; before, commas
+    /// part it.
+    pub tags: Vec<String>,
     /// `version:` — not an OKF key. A producer extension, read because the
     /// format sanctions extensions and this one is common enough to type.
     pub version: Option<String>,
     /// `status:` — `draft`, `stable` or `deprecated`, unvalidated. OKF's default
     /// is `stable`; the default is not applied here, because "the author said
     /// stable" and "the author said nothing" are different facts and only one of
-    /// them is worth prompting about.
+    /// them is worth prompting about. [`OkfDoc::is_stable`] applies it.
     pub status: Option<String>,
+    /// `superseded_by:` — the path of the document that replaces this one. It
+    /// has a meaning only beside the status `deprecated`.
+    pub superseded_by: Option<String>,
     /// `generated:` — who produced the content, and when.
     pub generated: Option<Generated>,
     /// `verified:` — every review of this document, in the order written.
@@ -85,18 +106,18 @@ pub struct OkfDoc {
     /// `sources:` — where the content came from, in the order written.
     pub sources: Vec<Source>,
     /// `stale_after:` — the document is stale once today is on or after this
-    /// date. Kept as written; no date parsing, because a malformed date is the
-    /// author's to see and not this reader's to reinterpret.
+    /// date. Kept as written, because a malformed date is the author's to see;
+    /// [`OkfDoc::stale_from`] reads it.
     pub stale_after: Option<String>,
     /// The prefix map for resolving CURIEs in this file: [`default_prefixes`]
     /// **extended** by the file's own `prefixes:` map, never replaced by it. A
     /// file that redeclares a default prefix wins for that one prefix and
     /// changes nothing else.
     pub prefixes: BTreeMap<String, String>,
-    /// Every key the standardized section above does not claim, in source order
-    /// — OKF-recommended keys this view does not model (`tags`, `resource`),
-    /// this vault's own extensions (`relations`, `iri`), keeper's `keeper:`
-    /// namespace, and any producer extension nobody has met yet.
+    /// Every key no writer of the standardized section rewrites, in source
+    /// order — `tags`, `resource` and `superseded_by`, though this view reads
+    /// them, this vault's own extensions (`relations`, `iri`), keeper's
+    /// `keeper:` namespace, and any producer extension nobody has met yet.
     ///
     /// This field is where the format's "consumers **must preserve** unknown
     /// keys and must not reject a document for having them" is enforced on the
@@ -106,6 +127,57 @@ pub struct OkfDoc {
     /// the whole point, and matching on the value is then the caller's problem
     /// rather than a silent deletion.
     pub retained: Vec<(String, Option<FieldValue>)>,
+}
+
+impl OkfDoc {
+    /// Whether `check` still holds: it was made at or after the last change of
+    /// the text (OKF 0.3, section 5.3). An older one, and one that names no
+    /// time, is history: nothing is trusted for it.
+    pub fn is_current(&self, check: &Verification) -> bool {
+        facts::holds(
+            check.at.as_deref(),
+            self.generated.as_ref().map(|made| made.at.as_deref()),
+        )
+    }
+
+    /// The check that says most of the document as it now is: a person's
+    /// before any other, then the latest. `None` when no check still holds.
+    pub fn best_check(&self) -> Option<&Verification> {
+        self.verified
+            .iter()
+            .filter(|check| self.is_current(check))
+            .max_by_key(|check| {
+                let at = check.at.as_deref().and_then(facts::instant);
+                (self.by_person(check), at)
+            })
+    }
+
+    /// Whether a person made `check`. From 0.3 on only `human:` says so;
+    /// before, this vault's `user:` does too ([`ActorKind::Person`]).
+    pub fn by_person(&self, check: &Verification) -> bool {
+        if self.by_0_3 {
+            facts::by_person(&check.by)
+        } else {
+            check.actor_kind() == ActorKind::Person
+        }
+    }
+
+    /// Whether a person has checked the document as it now is.
+    pub fn human_reviewed(&self) -> bool {
+        self.best_check().is_some_and(|check| self.by_person(check))
+    }
+
+    /// Whether the document is ready to be used: its status is `stable`, or it
+    /// names none. A word OKF does not have is not `stable`.
+    pub fn is_stable(&self) -> bool {
+        facts::is_stable(self.status.as_deref())
+    }
+
+    /// From when on the document is to be checked again, or that nobody can
+    /// tell because `stale_after:` is no date.
+    pub fn stale_from(&self) -> Option<StaleAfter> {
+        self.stale_after.as_deref().map(StaleAfter::read)
+    }
 }
 
 /// `generated: {by, at}` — the v0.2 replacement for v0.1's `timestamp:`.
@@ -118,8 +190,9 @@ pub struct Generated {
     /// trust there is — so a malformed block can never read as more trusted
     /// than a well-formed one.
     pub by: String,
-    /// Last meaningful content change. Falls back to v0.1's `timestamp:`, which
-    /// the digest explicitly allows readers to keep reading.
+    /// Last meaningful content change. A document of a drive before 0.3 with no
+    /// `generated:` at all falls back to v0.1's `timestamp:`, which the format
+    /// explicitly allows readers to keep reading.
     pub at: Option<String>,
 }
 
@@ -331,24 +404,152 @@ pub fn expand(prefixes: &BTreeMap<String, String>, curie: &str) -> Option<String
     Some(iri)
 }
 
-/// Read the OKF view of a frontmatter block. Cannot fail: see the module docs
-/// for why a reader that could would be the non-conformant party.
+/// Read the OKF view of a frontmatter block whose drive's version nobody
+/// knows here: as one before 0.3. Cannot fail: see the module docs for why a
+/// reader that could would be the non-conformant party.
 pub fn read(fm: &Frontmatter) -> OkfDoc {
+    read_in(fm, None)
+}
+
+/// [`read`], in a drive that declares `version`.
+pub fn read_in(fm: &Frontmatter, version: Option<&str>) -> OkfDoc {
     let block = fm.raw_block();
-    let (verified, verified_shape) = read_verified(fm, block);
-    OkfDoc {
-        doc_type: string_of(fm, "type"),
-        title: string_of(fm, "title"),
-        description: string_of(fm, "description"),
-        version: string_of(fm, "version"),
-        status: string_of(fm, "status"),
-        generated: read_generated(fm, block),
+    let (scanned, scanned_shape) = read_verified(fm, block);
+    let said = Said::of(fm, version);
+    let Facts {
+        kind,
+        title,
+        description,
+        resource,
+        tags,
+        sources,
+        generated,
         verified,
+        status,
+        superseded_by,
+        stale_after,
+        ..
+    } = Facts::of(&said.map, version);
+    let verified_shape = if scanned.is_empty() && !verified.is_empty() {
+        // Checks in a shape only YAML has, a list in brackets: read, and for
+        // a writer to rewrite.
+        VerifiedShape::Simplified
+    } else {
+        scanned_shape
+    };
+    OkfDoc {
+        by_0_3: !said.older,
+        doc_type: said.or("type", string_of(fm, "type"), kind),
+        title: said.or("title", string_of(fm, "title"), title),
+        description: said.or("description", string_of(fm, "description"), description),
+        resource,
+        tags,
+        version: string_of(fm, "version"),
+        status: said.or("status", string_of(fm, "status"), status),
+        superseded_by,
+        generated: if said.unread.contains(&"generated") {
+            // Something is written there, so no check is known to be newer.
+            Some(read_generated(fm, block))
+        } else {
+            generated.map(|made| Generated {
+                by: made.by,
+                at: made.at,
+            })
+        },
+        verified: said.or(
+            "verified",
+            scanned,
+            verified
+                .into_iter()
+                .map(|check| Verification {
+                    by: check.by,
+                    at: check.at,
+                })
+                .collect(),
+        ),
         verified_shape,
-        sources: read_sources(fm, block),
-        stale_after: string_of(fm, "stale_after"),
+        sources: said.or(
+            "sources",
+            read_sources(fm, block),
+            sources
+                .into_iter()
+                .map(|source| Source {
+                    id: source.id,
+                    resource: source.resource,
+                    title: source.title,
+                    author: source.author,
+                    usage_count: source.usage_count,
+                    last_modified: source.last_modified,
+                })
+                .collect(),
+        ),
+        stale_after: said.or("stale_after", string_of(fm, "stale_after"), stale_after),
         prefixes: read_prefixes(fm, block),
         retained: retained_keys(fm),
+    }
+}
+
+/// The keys of OKF as YAML reads them, which knows shapes the property subset
+/// does not (a list of maps in brackets, a folded text) and gives the import's
+/// answer to the same bytes.
+struct Said {
+    map: Value,
+    older: bool,
+    /// The keys whose own lines are no YAML the reader knows.
+    unread: Vec<&'static str>,
+}
+
+impl Said {
+    /// The whole block, or key by key where one of them spoils the rest.
+    fn of(fm: &Frontmatter, version: Option<&str>) -> Said {
+        const KEYS: [&str; 12] = [
+            "type",
+            "title",
+            "description",
+            "resource",
+            "tags",
+            "sources",
+            "generated",
+            "timestamp",
+            "verified",
+            "status",
+            "superseded_by",
+            "stale_after",
+        ];
+        let older = is_older(version);
+        if let Ok(map @ (Value::Map(_) | Value::Null)) = facts::said(fm.inner_text(), version) {
+            return Said {
+                map,
+                older,
+                unread: Vec::new(),
+            };
+        }
+        let mut pairs = Vec::new();
+        let mut unread = Vec::new();
+        for key in KEYS {
+            match facts::said(&fm.lines_of(key), version) {
+                Ok(Value::Map(read)) => pairs.extend(read),
+                Ok(Value::Null) => {}
+                _ => unread.push(key),
+            }
+        }
+        Said {
+            map: Value::Map(pairs),
+            older,
+            unread,
+        }
+    }
+
+    /// The value of `key`, which this module's own scan has as `scanned` and
+    /// YAML as `said`. Before 0.3 the scan's answer stands as it ever did, and
+    /// YAML's only where the scan has none; from 0.3 on it is YAML's, which the
+    /// format names, and the scan's only for lines that are none.
+    fn or<T: Default + PartialEq>(&self, key: &str, scanned: T, said: T) -> T {
+        if (self.older || self.unread.contains(&key)) && scanned != T::default() {
+            scanned
+        } else {
+            said
+        }
     }
 }
 
@@ -357,8 +558,8 @@ pub fn read(fm: &Frontmatter) -> OkfDoc {
 /// `verified:` in place of every `verified:` line there was, and no
 /// `verified_by:` beside it. An empty `entries` writes no `verified:` at
 /// all. Every other byte is kept, and [`read`] reads back exactly
-/// `entries` — so a flow map, which [`Frontmatter::set_in`] would render
-/// and the block reader would not, is never what keeper writes.
+/// `entries` — so a flow map, which [`Frontmatter::set_in`] would render, is
+/// never what keeper writes.
 pub fn write_verified(source: &str, entries: &[Verification]) -> String {
     let (fm, _) = Frontmatter::parse(source);
     let newline = if fm.raw_block().contains("\r\n") {
@@ -438,19 +639,13 @@ fn retained_keys(fm: &Frontmatter) -> Vec<(String, Option<FieldValue>)> {
         .collect()
 }
 
-fn read_generated(fm: &Frontmatter, block: &str) -> Option<Generated> {
+/// What the scan makes of a `generated:` no YAML reader takes.
+fn read_generated(fm: &Frontmatter, block: &str) -> Generated {
     let pairs = map_pairs(fm, block, "generated");
-    // v0.1 wrote `timestamp:` where v0.2 writes `generated.at`, and the digest
-    // says readers may still fall back to it. It is a fallback and never an
-    // override: a document carrying both means the newer key.
-    let at = pick(&pairs, "at").or_else(|| string_of(fm, "timestamp"));
-    if pairs.is_empty() && at.is_none() {
-        return None;
-    }
-    Some(Generated {
+    Generated {
         by: pick(&pairs, "by").unwrap_or_default(),
-        at,
-    })
+        at: pick(&pairs, "at"),
+    }
 }
 
 fn read_verified(fm: &Frontmatter, block: &str) -> (Vec<Verification>, VerifiedShape) {
@@ -751,7 +946,8 @@ fn map_pairs(fm: &Frontmatter, block: &str, key: &str) -> Vec<(String, String)> 
 /// - a flow map on the key's own line (`generated: {by: x}`) is one entry. The
 ///   vault's own digest writes `usage_window:` that way, so this is not a
 ///   hypothetical shape. Commas inside a quoted value are not accounted for,
-///   which is one of the reasons the block form is the canonical one.
+///   which is one of the reasons the block form is the canonical one;
+/// - so is one written as a list item (`- {by: x, at: y}`).
 ///
 /// A second level of nesting flattens into the entry it sits under rather than
 /// being dropped. Flattening loses structure; dropping loses knowledge.
@@ -825,6 +1021,10 @@ fn block_entries(block: &str, key: &str) -> Vec<BlockEntry> {
             continue;
         };
         if item.is_empty() {
+            continue;
+        }
+        if let Some(pairs) = flow_map(strip_comment(item).trim_end()) {
+            entry.pairs.extend(pairs);
             continue;
         }
         match split_key(item) {
@@ -1477,6 +1677,58 @@ sources:
             okf.sources[0].title.as_deref(),
             Some("Original revision: the framing #1")
         );
+    }
+
+    /// A list of maps in braces, which the specification writes too: every
+    /// check is read, whoever is told the drive's version or not.
+    #[test]
+    fn a_list_of_maps_in_braces_is_read_whole() {
+        let source = "---
+type: Note
+verified:
+  - { by: human:marta, at: 2026-01-02 } # by hand
+  - { by: process:nightly, at: 2026-01-03 }
+---
+";
+        let (fm, _) = Frontmatter::parse(source);
+        for version in [None, Some("0.3")] {
+            let okf = read_in(&fm, version);
+            let checks: Vec<_> = okf
+                .verified
+                .iter()
+                .map(|check| (check.by.as_str(), check.at.as_deref()))
+                .collect();
+            assert_eq!(
+                checks,
+                [
+                    ("human:marta", Some("2026-01-02")),
+                    ("process:nightly", Some("2026-01-03"))
+                ],
+                "{version:?}"
+            );
+            assert!(okf.human_reviewed());
+        }
+    }
+
+    /// One line no YAML reader takes spoils its own key and no other, and what
+    /// only YAML knows is still read from the rest.
+    #[test]
+    fn a_line_that_is_no_yaml_spoils_its_own_key_alone() {
+        let source = "---
+type: Note
+title: \"a \\q quote\"
+tags: [a, b]
+verified: [{ by: human:marta, at: 2026-01-02 }]
+---
+";
+        let (fm, _) = Frontmatter::parse(source);
+        for version in [None, Some("0.3")] {
+            let okf = read_in(&fm, version);
+            assert_eq!(okf.title.as_deref(), Some("a \\q quote"), "{version:?}");
+            assert_eq!(okf.tags, ["a", "b"]);
+            assert_eq!(okf.verified.len(), 1);
+            assert_eq!(okf.verified_shape, VerifiedShape::Simplified);
+        }
     }
 
     /// The block reader stops at the next top-level key. A `verified:` list must

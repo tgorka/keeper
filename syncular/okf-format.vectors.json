@@ -1,0 +1,1652 @@
+{
+  "about": "How keeper reads a page of the Open Knowledge Format 0.3 (sections 4 to 7, 11.2 and 12.1 of its specification) and of the versions before it. `version` is what the page's drive declares, null for none. `says` holds what the page says: a key that is not there is absent, `page` is false for a file that is no page of the bundle, `stable` reads `status`, `person` says whether a person made a check and `current` whether it still holds, `from` is the instant of a `stale_after`. `leads` says where a path goes among the drive's `files`: to a `file`, to one that is `missing`, `outside` the drive, or `here`, in the same page. Every reader reproduces `pages`.",
+  "format": "okf",
+  "reads": "0.3",
+  "pages": [
+    {
+      "why": "the worked example of the specification, section 4.3",
+      "version": "0.3",
+      "path": "tables/orders.md",
+      "text": "---\ntype: BigQuery Table\ntitle: Customer Orders\ndescription: One row per completed customer order across all channels.\nresource: https://console.cloud.google.com/bigquery?p=acme&d=sales&t=orders\ntags: [sales, orders, revenue]\ngenerated: { by: reference_agent/gemini-2.5-pro, at: \"2026-05-28T14:30:00Z\" }\n---\n\n# Schema\n\n| Column        | Type      | Description                              |\n|---------------|-----------|------------------------------------------|\n| `order_id`    | STRING    | Globally unique order identifier.        |\n| `customer_id` | STRING    | Foreign key into [customers](customers.md). |\n| `total_usd`   | NUMERIC   | Order total in US dollars.               |\n| `placed_at`   | TIMESTAMP | When the customer submitted the order.   |\n\n# Joins\n\nJoined with [customers](customers.md) on `customer_id`.\n",
+      "says": {
+        "page": true,
+        "type": "BigQuery Table",
+        "title": "Customer Orders",
+        "description": "One row per completed customer order across all channels.",
+        "resource": "https://console.cloud.google.com/bigquery?p=acme&d=sales&t=orders",
+        "tags": ["sales", "orders", "revenue"],
+        "generated": {
+          "by": "reference_agent/gemini-2.5-pro",
+          "at": "2026-05-28T14:30:00Z"
+        },
+        "stable": true
+      }
+    },
+    {
+      "why": "a page with every key of sections 4 to 7, and one of its producer's own",
+      "version": "0.3",
+      "path": "metrics/net-revenue.md",
+      "files": ["tables/orders.md", "metrics/gross-revenue.md"],
+      "text": "---\ntype: Metric\ntitle: \"Net revenue: 2026\"\ndescription: Revenue less refunds.\nresource: /data/net-revenue.csv\ntags:\n  - finance\n  - revenue/net\nsources:\n  - id: policy\n    resource: https://example.com/finance/policy\n    title: Revenue policy\n    author: \"team:finance\"\n    usage_count: 5000\n    last_modified: \"2026-05-30T00:00:00Z\"\n  - id: orders\n    resource: ../tables/orders.md\n  - resource: all queries in project acme\nusage_window: { from: \"2026-06-01T00:00:00Z\", to: \"2026-06-30T00:00:00Z\" }\ngenerated:\n  by: report_agent/2.1\n  at: \"2026-06-20T14:00:00Z\"\nverified:\n  - { by: \"human:ana\", at: \"2026-06-25T09:00:00Z\" }\n  - by: \"process:nightly\"\n    at: \"2026-06-19T02:00:00Z\"\nstatus: deprecated\nsuperseded_by: ./gross-revenue.md\nstale_after: \"2026-12-31T00:00:00Z\"\nx-acme-owner: finance\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Metric",
+        "title": "Net revenue: 2026",
+        "description": "Revenue less refunds.",
+        "resource": "/data/net-revenue.csv",
+        "tags": ["finance", "revenue/net"],
+        "sources": [
+          {
+            "id": "policy",
+            "resource": "https://example.com/finance/policy",
+            "title": "Revenue policy",
+            "author": "team:finance",
+            "usage_count": 5000,
+            "last_modified": "2026-05-30T00:00:00Z",
+            "leads": {
+              "outside": "https://example.com/finance/policy"
+            }
+          },
+          {
+            "id": "orders",
+            "resource": "../tables/orders.md",
+            "leads": {
+              "file": "tables/orders.md"
+            }
+          },
+          {
+            "resource": "all queries in project acme",
+            "leads": {
+              "missing": "metrics/all queries in project acme"
+            }
+          }
+        ],
+        "generated": {
+          "by": "report_agent/2.1",
+          "at": "2026-06-20T14:00:00Z"
+        },
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-25T09:00:00Z",
+            "current": true,
+            "person": true
+          },
+          {
+            "by": "process:nightly",
+            "at": "2026-06-19T02:00:00Z",
+            "current": false,
+            "person": false
+          }
+        ],
+        "status": "deprecated",
+        "stable": false,
+        "superseded_by": {
+          "path": "./gross-revenue.md",
+          "leads": {
+            "file": "metrics/gross-revenue.md"
+          }
+        },
+        "stale_after": {
+          "text": "2026-12-31T00:00:00Z",
+          "from": "2026-12-31T00:00:00Z"
+        }
+      }
+    },
+    {
+      "why": "a page with every key of sections 4 to 7, and one of its producer's own",
+      "version": "0.2",
+      "path": "metrics/net-revenue.md",
+      "files": ["tables/orders.md", "metrics/gross-revenue.md"],
+      "text": "---\ntype: Metric\ntitle: \"Net revenue: 2026\"\ndescription: Revenue less refunds.\nresource: /data/net-revenue.csv\ntags:\n  - finance\n  - revenue/net\nsources:\n  - id: policy\n    resource: https://example.com/finance/policy\n    title: Revenue policy\n    author: \"team:finance\"\n    usage_count: 5000\n    last_modified: \"2026-05-30T00:00:00Z\"\n  - id: orders\n    resource: ../tables/orders.md\n  - resource: all queries in project acme\nusage_window: { from: \"2026-06-01T00:00:00Z\", to: \"2026-06-30T00:00:00Z\" }\ngenerated:\n  by: report_agent/2.1\n  at: \"2026-06-20T14:00:00Z\"\nverified:\n  - { by: \"human:ana\", at: \"2026-06-25T09:00:00Z\" }\n  - by: \"process:nightly\"\n    at: \"2026-06-19T02:00:00Z\"\nstatus: deprecated\nsuperseded_by: ./gross-revenue.md\nstale_after: \"2026-12-31T00:00:00Z\"\nx-acme-owner: finance\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Metric",
+        "title": "Net revenue: 2026",
+        "description": "Revenue less refunds.",
+        "resource": "/data/net-revenue.csv",
+        "tags": ["finance", "revenue/net"],
+        "sources": [
+          {
+            "id": "policy",
+            "resource": "https://example.com/finance/policy",
+            "title": "Revenue policy",
+            "author": "team:finance",
+            "usage_count": 5000,
+            "last_modified": "2026-05-30T00:00:00Z",
+            "leads": {
+              "outside": "https://example.com/finance/policy"
+            }
+          },
+          {
+            "id": "orders",
+            "resource": "../tables/orders.md",
+            "leads": {
+              "file": "tables/orders.md"
+            }
+          },
+          {
+            "resource": "all queries in project acme",
+            "leads": {
+              "missing": "metrics/all queries in project acme"
+            }
+          }
+        ],
+        "generated": {
+          "by": "report_agent/2.1",
+          "at": "2026-06-20T14:00:00Z"
+        },
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-25T09:00:00Z",
+            "current": true,
+            "person": true
+          },
+          {
+            "by": "process:nightly",
+            "at": "2026-06-19T02:00:00Z",
+            "current": false,
+            "person": false
+          }
+        ],
+        "status": "deprecated",
+        "stable": false,
+        "superseded_by": {
+          "path": "./gross-revenue.md",
+          "leads": {
+            "file": "metrics/gross-revenue.md"
+          }
+        },
+        "stale_after": {
+          "text": "2026-12-31T00:00:00Z",
+          "from": "2026-12-31T00:00:00Z"
+        }
+      }
+    },
+    {
+      "why": "a null, an empty text and an empty list are an absent key",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ntitle: \"\"\ndescription: null\nresource: ~\ntags: []\nsources: []\ngenerated:\nverified: null\nstatus:\nsuperseded_by: \"\"\nstale_after:\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "stable": true
+      }
+    },
+    {
+      "why": "a null, an empty text and an empty list are an absent key",
+      "version": "0.2",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ntitle: \"\"\ndescription: null\nresource: ~\ntags: []\nsources: []\ngenerated:\nverified: null\nstatus:\nsuperseded_by: \"\"\nstale_after:\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "stable": true
+      }
+    },
+    {
+      "why": "a null, an empty text and an empty list are an absent key",
+      "version": null,
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ntitle: \"\"\ndescription: null\nresource: ~\ntags: []\nsources: []\ngenerated:\nverified: null\nstatus:\nsuperseded_by: \"\"\nstale_after:\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "stable": true
+      }
+    },
+    {
+      "why": "a null inside a list or an entry is absent there",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ntags: [a, null, b]\nsources: [null, { resource: https://example.com/a, title: ~ }]\nverified: [{ by: \"human:ana\", at: null }]\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "tags": ["a", "b"],
+        "sources": [
+          {
+            "resource": "https://example.com/a",
+            "leads": {
+              "outside": "https://example.com/a"
+            }
+          }
+        ],
+        "verified": [
+          {
+            "by": "human:ana",
+            "current": false,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "one item where a list belongs is a list of one",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ntags: finance\nsources: { resource: https://example.com/a, id: a }\nverified: { by: \"human:ana\", at: \"2026-06-25T09:00:00Z\" }\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "tags": ["finance"],
+        "sources": [
+          {
+            "id": "a",
+            "resource": "https://example.com/a",
+            "leads": {
+              "outside": "https://example.com/a"
+            }
+          }
+        ],
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-25T09:00:00Z",
+            "current": true,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "one item where a list belongs is a list of one",
+      "version": "0.2",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ntags: finance\nsources: { resource: https://example.com/a, id: a }\nverified: { by: \"human:ana\", at: \"2026-06-25T09:00:00Z\" }\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "tags": ["finance"],
+        "sources": [
+          {
+            "id": "a",
+            "resource": "https://example.com/a",
+            "leads": {
+              "outside": "https://example.com/a"
+            }
+          }
+        ],
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-25T09:00:00Z",
+            "current": true,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a bare text among the sources is read as the entry's resource",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "files": ["notes/b.md"],
+      "text": "---\ntype: Note\nsources:\n  - https://example.com/a\n  - b.md\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "sources": [
+          {
+            "resource": "https://example.com/a",
+            "leads": {
+              "outside": "https://example.com/a"
+            }
+          },
+          {
+            "resource": "b.md",
+            "leads": {
+              "file": "notes/b.md"
+            }
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "an entry without its required key is no entry",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\nsources:\n  - title: Nowhere\n  - resource: https://example.com/a\n    usage_count: often\nverified:\n  - at: \"2026-06-25T09:00:00Z\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "sources": [
+          {
+            "resource": "https://example.com/a",
+            "leads": {
+              "outside": "https://example.com/a"
+            }
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a file without a type is no page, and says the rest all the same",
+      "version": "0.3",
+      "path": "AGENTS.md",
+      "text": "---\ntitle: House rules\ntags: [rules]\nstatus: draft\n---\nText.\n",
+      "says": {
+        "page": false,
+        "title": "House rules",
+        "tags": ["rules"],
+        "status": "draft",
+        "stable": false
+      }
+    },
+    {
+      "why": "a file without a type is no page, and says the rest all the same",
+      "version": "0.2",
+      "path": "AGENTS.md",
+      "text": "---\ntitle: House rules\ntags: [rules]\nstatus: draft\n---\nText.\n",
+      "says": {
+        "page": false,
+        "title": "House rules",
+        "tags": ["rules"],
+        "status": "draft",
+        "stable": false
+      }
+    },
+    {
+      "why": "a file without frontmatter is no page",
+      "version": "0.3",
+      "path": "README.md",
+      "text": "# House rules\n",
+      "says": {
+        "page": false,
+        "stable": true
+      }
+    },
+    {
+      "why": "a hidden file is no page",
+      "version": "0.3",
+      "path": ".agents/a.md",
+      "text": "---\ntype: Note\n---\nText.\n",
+      "says": {
+        "page": false,
+        "type": "Note",
+        "stable": true
+      }
+    },
+    {
+      "why": "a file that is not Markdown is no page",
+      "version": "0.3",
+      "path": "notes/a.txt",
+      "text": "---\ntype: Note\n---\nText.\n",
+      "says": {
+        "page": false,
+        "type": "Note",
+        "stable": true
+      }
+    },
+    {
+      "why": "a reserved name is no page, whatever it says",
+      "version": "0.3",
+      "path": "notes/index.md",
+      "text": "---\ntype: Note\ntitle: Listing\n---\nText.\n",
+      "says": {
+        "page": false,
+        "type": "Note",
+        "title": "Listing",
+        "stable": true
+      }
+    },
+    {
+      "why": "a source's path written from the drive's root without its slash",
+      "version": "0.2",
+      "path": "notes/a.md",
+      "files": ["tables/x.md"],
+      "text": "---\ntype: Note\nsources: [{resource: tables/x.md}]\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "sources": [
+          {
+            "resource": "tables/x.md",
+            "leads": {
+              "file": "tables/x.md"
+            }
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a source's path written from the drive's root without its slash",
+      "version": null,
+      "path": "notes/a.md",
+      "files": ["tables/x.md"],
+      "text": "---\ntype: Note\nsources: [{resource: tables/x.md}]\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "sources": [
+          {
+            "resource": "tables/x.md",
+            "leads": {
+              "file": "tables/x.md"
+            }
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a source's path written from the drive's root without its slash",
+      "version": "0.1",
+      "path": "notes/a.md",
+      "files": ["tables/x.md"],
+      "text": "---\ntype: Note\nsources: [{resource: tables/x.md}]\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "sources": [
+          {
+            "resource": "tables/x.md",
+            "leads": {
+              "file": "tables/x.md"
+            }
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a source's path written from the drive's root without its slash",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "files": ["tables/x.md"],
+      "text": "---\ntype: Note\nsources: [{resource: tables/x.md}]\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "sources": [
+          {
+            "resource": "tables/x.md",
+            "leads": {
+              "missing": "notes/tables/x.md"
+            }
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a path beside its own file comes first, also before 0.3",
+      "version": "0.2",
+      "path": "notes/a.md",
+      "files": ["tables/x.md", "notes/tables/x.md"],
+      "text": "---\ntype: Note\nsources:\n  - resource: tables/x.md\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "sources": [
+          {
+            "resource": "tables/x.md",
+            "leads": {
+              "file": "notes/tables/x.md"
+            }
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a comma in a text of tags",
+      "version": "0.2",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ntags: a, b\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "tags": ["a", "b"],
+        "stable": true
+      }
+    },
+    {
+      "why": "a comma in a text of tags",
+      "version": null,
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ntags: a, b\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "tags": ["a", "b"],
+        "stable": true
+      }
+    },
+    {
+      "why": "a comma in a text of tags",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ntags: a, b\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "tags": ["a, b"],
+        "stable": true
+      }
+    },
+    {
+      "why": "a comma inside an item of the list parts nothing",
+      "version": "0.2",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ntags: [\"a, b\", c]\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "tags": ["a, b", "c"],
+        "stable": true
+      }
+    },
+    {
+      "why": "a status the format does not have keeps its word and is not stable",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\nstatus: archived\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "status": "archived",
+        "stable": false
+      }
+    },
+    {
+      "why": "a status the format does not have keeps its word and is not stable",
+      "version": "0.2",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\nstatus: archived\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "status": "archived",
+        "stable": false
+      }
+    },
+    {
+      "why": "a status is compared as written",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\nstatus: Stable\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "status": "Stable",
+        "stable": false
+      }
+    },
+    {
+      "why": "the default, said aloud",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\nstatus: stable\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "status": "stable",
+        "stable": true
+      }
+    },
+    {
+      "why": "the page that replaces another, written from the drive's root without its slash",
+      "version": "0.2",
+      "path": "notes/a.md",
+      "files": ["metrics/gross.md"],
+      "text": "---\ntype: Note\nstatus: deprecated\nsuperseded_by: metrics/gross.md\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "status": "deprecated",
+        "stable": false,
+        "superseded_by": {
+          "path": "metrics/gross.md",
+          "leads": {
+            "file": "metrics/gross.md"
+          }
+        }
+      }
+    },
+    {
+      "why": "the page that replaces another, written from the drive's root without its slash",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "files": ["metrics/gross.md"],
+      "text": "---\ntype: Note\nstatus: deprecated\nsuperseded_by: metrics/gross.md\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "status": "deprecated",
+        "stable": false,
+        "superseded_by": {
+          "path": "metrics/gross.md",
+          "leads": {
+            "missing": "notes/metrics/gross.md"
+          }
+        }
+      }
+    },
+    {
+      "why": "a check on the day before the last change",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ngenerated: { by: report_agent/2.1, at: \"2026-06-20T14:00:00Z\" }\nverified:\n  - by: \"human:ana\"\n    at: \"2026-06-19T14:00:00Z\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {
+          "by": "report_agent/2.1",
+          "at": "2026-06-20T14:00:00Z"
+        },
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-19T14:00:00Z",
+            "current": false,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a check at the instant of the last change",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ngenerated: { by: report_agent/2.1, at: \"2026-06-20T14:00:00Z\" }\nverified:\n  - by: \"human:ana\"\n    at: \"2026-06-20T14:00:00Z\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {
+          "by": "report_agent/2.1",
+          "at": "2026-06-20T14:00:00Z"
+        },
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-20T14:00:00Z",
+            "current": true,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a check on the day after the last change",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ngenerated: { by: report_agent/2.1, at: \"2026-06-20T14:00:00Z\" }\nverified:\n  - by: \"human:ana\"\n    at: \"2026-06-21T14:00:00Z\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {
+          "by": "report_agent/2.1",
+          "at": "2026-06-20T14:00:00Z"
+        },
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-21T14:00:00Z",
+            "current": true,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a check of a page that does not say when it changed: no generated",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\nverified:\n  - by: \"human:ana\"\n    at: \"2026-06-19T14:00:00Z\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-19T14:00:00Z",
+            "current": true,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a check on the day before the last change",
+      "version": "0.2",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ngenerated: { by: report_agent/2.1, at: \"2026-06-20T14:00:00Z\" }\nverified:\n  - by: \"human:ana\"\n    at: \"2026-06-19T14:00:00Z\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {
+          "by": "report_agent/2.1",
+          "at": "2026-06-20T14:00:00Z"
+        },
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-19T14:00:00Z",
+            "current": false,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a check at the instant of the last change",
+      "version": "0.2",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ngenerated: { by: report_agent/2.1, at: \"2026-06-20T14:00:00Z\" }\nverified:\n  - by: \"human:ana\"\n    at: \"2026-06-20T14:00:00Z\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {
+          "by": "report_agent/2.1",
+          "at": "2026-06-20T14:00:00Z"
+        },
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-20T14:00:00Z",
+            "current": true,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a check on the day after the last change",
+      "version": "0.2",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ngenerated: { by: report_agent/2.1, at: \"2026-06-20T14:00:00Z\" }\nverified:\n  - by: \"human:ana\"\n    at: \"2026-06-21T14:00:00Z\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {
+          "by": "report_agent/2.1",
+          "at": "2026-06-20T14:00:00Z"
+        },
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-21T14:00:00Z",
+            "current": true,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a check of a page that does not say when it changed: no generated",
+      "version": "0.2",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\nverified:\n  - by: \"human:ana\"\n    at: \"2026-06-19T14:00:00Z\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-19T14:00:00Z",
+            "current": true,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "the same instant in another zone",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ngenerated: { by: report_agent/2.1, at: \"2026-06-20T14:00:00Z\" }\nverified:\n  - by: \"human:ana\"\n    at: \"2026-06-20T16:00:00+02:00\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {
+          "by": "report_agent/2.1",
+          "at": "2026-06-20T14:00:00Z"
+        },
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-20T16:00:00+02:00",
+            "current": true,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "an hour earlier in another zone, though its digits are later",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ngenerated: { by: report_agent/2.1, at: \"2026-06-20T14:00:00Z\" }\nverified:\n  - by: \"human:ana\"\n    at: \"2026-06-20T15:00:00+02:00\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {
+          "by": "report_agent/2.1",
+          "at": "2026-06-20T14:00:00Z"
+        },
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-20T15:00:00+02:00",
+            "current": false,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a check with a date alone is made as that day begins in UTC",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ngenerated: { by: report_agent/2.1, at: \"2026-06-20T14:00:00Z\" }\nverified:\n  - by: \"human:ana\"\n    at: \"2026-06-20\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {
+          "by": "report_agent/2.1",
+          "at": "2026-06-20T14:00:00Z"
+        },
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-20",
+            "current": false,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a check that names no time",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ngenerated: { by: report_agent/2.1, at: \"2026-06-20T14:00:00Z\" }\nverified:\n  - by: \"human:ana\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {
+          "by": "report_agent/2.1",
+          "at": "2026-06-20T14:00:00Z"
+        },
+        "verified": [
+          {
+            "by": "human:ana",
+            "current": false,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a check whose time is no date",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ngenerated: { by: report_agent/2.1, at: \"2026-06-20T14:00:00Z\" }\nverified:\n  - by: \"human:ana\"\n    at: \"yesterday\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {
+          "by": "report_agent/2.1",
+          "at": "2026-06-20T14:00:00Z"
+        },
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "yesterday",
+            "current": false,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a last change nobody can place",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ngenerated: { by: report_agent/2.1, at: \"last week\" }\nverified:\n  - by: \"human:ana\"\n    at: \"2026-06-25T09:00:00Z\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {
+          "by": "report_agent/2.1",
+          "at": "last week"
+        },
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-25T09:00:00Z",
+            "current": false,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a generated nobody can read: no check is known to be newer",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ngenerated: \"2026-06-20T14:00:00Z\"\nverified:\n  - by: \"human:ana\"\n    at: \"2026-06-25T09:00:00Z\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {},
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-25T09:00:00Z",
+            "current": false,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "the same, as a list of two",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ngenerated: [{ by: a/1, at: 2026-06-20 }, { by: b/1, at: 2026-06-30 }]\nverified:\n  - by: \"human:ana\"\n    at: \"2026-06-25T09:00:00Z\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {},
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-25T09:00:00Z",
+            "current": false,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a timestamp says nothing beside a generated, also before 0.3",
+      "version": "0.2",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ngenerated: { by: report_agent/2.1 }\ntimestamp: \"2026-01-02T03:04:05Z\"\nverified:\n  - by: \"human:ana\"\n    at: \"2026-06-25T09:00:00Z\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {
+          "by": "report_agent/2.1"
+        },
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-25T09:00:00Z",
+            "current": false,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "only the scheme human: names a person",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\nverified:\n  - { by: \"human:ana\", at: 2026-06-25 }\n  - { by: \"user:ana\", at: 2026-06-25 }\n  - { by: \"team:finance\", at: 2026-06-25 }\n  - { by: report_agent/2.1, at: 2026-06-25 }\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-25",
+            "current": true,
+            "person": true
+          },
+          {
+            "by": "user:ana",
+            "at": "2026-06-25",
+            "current": true,
+            "person": false
+          },
+          {
+            "by": "team:finance",
+            "at": "2026-06-25",
+            "current": true,
+            "person": false
+          },
+          {
+            "by": "report_agent/2.1",
+            "at": "2026-06-25",
+            "current": true,
+            "person": false
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a generated that does not say when",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ngenerated: { by: report_agent/2.1 }\nverified:\n  - by: \"human:ana\"\n    at: \"2026-06-25T09:00:00Z\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {
+          "by": "report_agent/2.1"
+        },
+        "verified": [
+          {
+            "by": "human:ana",
+            "at": "2026-06-25T09:00:00Z",
+            "current": false,
+            "person": true
+          }
+        ],
+        "stable": true
+      }
+    },
+    {
+      "why": "a stale_after that is no date is malformed, never fresh",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\nstale_after: soon\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "stable": true,
+        "stale_after": {
+          "text": "soon",
+          "malformed": true
+        }
+      }
+    },
+    {
+      "why": "a date alone is the start of that day in UTC",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\nstale_after: 2026-09-23\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "stable": true,
+        "stale_after": {
+          "text": "2026-09-23",
+          "from": "2026-09-23T00:00:00Z"
+        }
+      }
+    },
+    {
+      "why": "an empty stale_after is none",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\nstale_after:\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "stable": true
+      }
+    },
+    {
+      "why": "a stale_after that is no date is malformed, never fresh",
+      "version": "0.2",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\nstale_after: soon\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "stable": true,
+        "stale_after": {
+          "text": "soon",
+          "malformed": true
+        }
+      }
+    },
+    {
+      "why": "a date alone is the start of that day in UTC",
+      "version": "0.2",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\nstale_after: 2026-09-23\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "stable": true,
+        "stale_after": {
+          "text": "2026-09-23",
+          "from": "2026-09-23T00:00:00Z"
+        }
+      }
+    },
+    {
+      "why": "an empty stale_after is none",
+      "version": "0.2",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\nstale_after:\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "stable": true
+      }
+    },
+    {
+      "why": "a time without its offset names no instant",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\nstale_after: \"2026-09-23T00:00:00\"\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "stable": true,
+        "stale_after": {
+          "text": "2026-09-23T00:00:00",
+          "malformed": true
+        }
+      }
+    },
+    {
+      "why": "YAML 1.2: a word is a word, and a text key keeps the digits it is written with",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ntitle: No\ndescription: 2026\ntags: [on, 1.50, 2026-01-02]\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "title": "No",
+        "description": "2026",
+        "tags": ["on", "1.50", "2026-01-02"],
+        "stable": true
+      }
+    },
+    {
+      "why": "a folded description",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ndescription: >-\n  Revenue less\n  refunds.\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "description": "Revenue less refunds.",
+        "stable": true
+      }
+    },
+    {
+      "why": "a folded description",
+      "version": "0.2",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ndescription: >-\n  Revenue less\n  refunds.\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "description": "Revenue less refunds.",
+        "stable": true
+      }
+    },
+    {
+      "why": "0.1's timestamp says when a page last changed, until 0.3",
+      "version": "0.1",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ntimestamp: 2026-01-02T03:04:05Z\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {
+          "at": "2026-01-02T03:04:05Z"
+        },
+        "stable": true
+      }
+    },
+    {
+      "why": "0.1's timestamp says when a page last changed, until 0.3",
+      "version": "0.2",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ntimestamp: 2026-01-02T03:04:05Z\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {
+          "at": "2026-01-02T03:04:05Z"
+        },
+        "stable": true
+      }
+    },
+    {
+      "why": "0.1's timestamp says when a page last changed, until 0.3",
+      "version": null,
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ntimestamp: 2026-01-02T03:04:05Z\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {
+          "at": "2026-01-02T03:04:05Z"
+        },
+        "stable": true
+      }
+    },
+    {
+      "why": "0.1's timestamp says when a page last changed, until 0.3",
+      "version": "0.3",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ntimestamp: 2026-01-02T03:04:05Z\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "stable": true
+      }
+    },
+    {
+      "why": "a timestamp beside generated.at is not asked",
+      "version": "0.1",
+      "path": "notes/a.md",
+      "text": "---\ntype: Note\ntimestamp: 2026-01-02T03:04:05Z\ngenerated: { by: report_agent/2.1, at: \"2026-06-20T14:00:00Z\" }\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Note",
+        "generated": {
+          "by": "report_agent/2.1",
+          "at": "2026-06-20T14:00:00Z"
+        },
+        "stable": true
+      }
+    },
+    {
+      "why": "the keys of a computation (section 10) are no keys this reads",
+      "version": "0.3",
+      "path": "computations/revenue.md",
+      "text": "---\ntype: Attested Computation\ntitle: Revenue\nruntime: bigquery\nparameters:\n  - { name: year, type: integer, required: true }\nexecutor:\n  resource: /references/run.md\n  receipt: [job_id, result]\nattester:\n  resource: /references/equality.py\n---\nText.\n",
+      "says": {
+        "page": true,
+        "type": "Attested Computation",
+        "title": "Revenue",
+        "stable": true
+      }
+    }
+  ],
+  "paths": [
+    {
+      "why": "beside its own file, a space percent-encoded",
+      "version": "0.3",
+      "file": "notes/a.md",
+      "value": "./a%20b.md",
+      "files": ["notes/a b.md", "a b.md"],
+      "leads": {
+        "file": "notes/a b.md"
+      }
+    },
+    {
+      "why": "a leading slash starts at the root",
+      "version": "0.3",
+      "file": "notes/a.md",
+      "value": "/x.md",
+      "files": ["x.md", "notes/x.md"],
+      "leads": {
+        "file": "x.md"
+      }
+    },
+    {
+      "why": "a path that climbs out of the drive is outside it",
+      "version": "0.3",
+      "file": "notes/a.md",
+      "value": "../../out.md",
+      "files": ["out.md"],
+      "leads": {
+        "outside": "../../out.md"
+      }
+    },
+    {
+      "why": "a folder up and still inside",
+      "version": "0.3",
+      "file": "notes/a.md",
+      "value": "../tables/x.md#part",
+      "files": ["tables/x.md"],
+      "leads": {
+        "file": "tables/x.md"
+      }
+    },
+    {
+      "why": "a URL",
+      "version": "0.3",
+      "file": "notes/a.md",
+      "value": "https://example.com/a.md",
+      "leads": {
+        "outside": "https://example.com/a.md"
+      }
+    },
+    {
+      "why": "an address with a scheme and no slashes",
+      "version": "0.3",
+      "file": "notes/a.md",
+      "value": "mailto:ana@example.com",
+      "leads": {
+        "outside": "mailto:ana@example.com"
+      }
+    },
+    {
+      "why": "a part of the same page",
+      "version": "0.3",
+      "file": "notes/a.md",
+      "value": "#part",
+      "leads": {
+        "here": true
+      }
+    },
+    {
+      "why": "paths are case-sensitive",
+      "version": "0.3",
+      "file": "notes/a.md",
+      "value": "X.md",
+      "files": ["notes/x.md"],
+      "leads": {
+        "missing": "notes/X.md"
+      }
+    },
+    {
+      "why": "beside its own file, a space percent-encoded",
+      "version": "0.2",
+      "file": "notes/a.md",
+      "value": "./a%20b.md",
+      "files": ["notes/a b.md", "a b.md"],
+      "leads": {
+        "file": "notes/a b.md"
+      }
+    },
+    {
+      "why": "a leading slash starts at the root",
+      "version": "0.2",
+      "file": "notes/a.md",
+      "value": "/x.md",
+      "files": ["x.md", "notes/x.md"],
+      "leads": {
+        "file": "x.md"
+      }
+    },
+    {
+      "why": "a path that climbs out of the drive is outside it",
+      "version": "0.2",
+      "file": "notes/a.md",
+      "value": "../../out.md",
+      "files": ["out.md"],
+      "leads": {
+        "outside": "../../out.md"
+      }
+    },
+    {
+      "why": "a folder up and still inside",
+      "version": "0.2",
+      "file": "notes/a.md",
+      "value": "../tables/x.md#part",
+      "files": ["tables/x.md"],
+      "leads": {
+        "file": "tables/x.md"
+      }
+    },
+    {
+      "why": "a URL",
+      "version": "0.2",
+      "file": "notes/a.md",
+      "value": "https://example.com/a.md",
+      "leads": {
+        "outside": "https://example.com/a.md"
+      }
+    },
+    {
+      "why": "an address with a scheme and no slashes",
+      "version": "0.2",
+      "file": "notes/a.md",
+      "value": "mailto:ana@example.com",
+      "leads": {
+        "outside": "mailto:ana@example.com"
+      }
+    },
+    {
+      "why": "a part of the same page",
+      "version": "0.2",
+      "file": "notes/a.md",
+      "value": "#part",
+      "leads": {
+        "here": true
+      }
+    },
+    {
+      "why": "paths are case-sensitive",
+      "version": "0.2",
+      "file": "notes/a.md",
+      "value": "X.md",
+      "files": ["notes/x.md"],
+      "leads": {
+        "missing": "notes/X.md"
+      }
+    },
+    {
+      "why": "every percent-encoded byte is decoded",
+      "version": "0.3",
+      "file": "notes/a.md",
+      "value": "%C5%BC%C3%B3%C5%82w.md",
+      "files": ["notes/żółw.md"],
+      "leads": {
+        "file": "notes/żółw.md"
+      }
+    },
+    {
+      "why": "before 0.3 only a space was",
+      "version": "0.2",
+      "file": "notes/a.md",
+      "value": "%C5%BC%C3%B3%C5%82w.md",
+      "files": ["notes/żółw.md"],
+      "leads": {
+        "missing": "notes/%C5%BC%C3%B3%C5%82w.md"
+      }
+    },
+    {
+      "why": "a percent sign that encodes nothing stays",
+      "version": "0.3",
+      "file": "notes/a.md",
+      "value": "100%.md",
+      "files": ["notes/100%.md"],
+      "leads": {
+        "file": "notes/100%.md"
+      }
+    },
+    {
+      "why": "an encoded slash is no way up",
+      "version": "0.3",
+      "file": "notes/a.md",
+      "value": "..%2F..%2Fout.md",
+      "files": ["out.md"],
+      "leads": {
+        "outside": "..%2F..%2Fout.md"
+      }
+    },
+    {
+      "why": "encoded dots climb as dots do",
+      "version": "0.3",
+      "file": "notes/a.md",
+      "value": "%2e%2e/%2e%2e/out.md",
+      "files": ["out.md"],
+      "leads": {
+        "outside": "%2e%2e/%2e%2e/out.md"
+      }
+    },
+    {
+      "why": "a leading slash does not climb out either",
+      "version": "0.3",
+      "file": "notes/a.md",
+      "value": "/../out.md",
+      "files": ["out.md"],
+      "leads": {
+        "outside": "/../out.md"
+      }
+    },
+    {
+      "why": "bytes that are no UTF-8 name no file",
+      "version": "0.3",
+      "file": "notes/a.md",
+      "value": "%FF.md",
+      "leads": {
+        "outside": "%FF.md"
+      }
+    },
+    {
+      "why": "before 0.3 a path that climbs out beside its file is not tried from the root",
+      "version": "0.2",
+      "file": "notes/a.md",
+      "value": "../../tables/x.md",
+      "files": ["tables/x.md"],
+      "leads": {
+        "outside": "../../tables/x.md"
+      }
+    }
+  ],
+  "versions": [
+    {
+      "why": "the drive's config says it",
+      "config": "okf_version: \"0.3\"\nbundles: []\n",
+      "index": null,
+      "version": "0.3",
+      "older": false
+    },
+    {
+      "why": "the config's word comes before the index's",
+      "config": "okf_version: \"0.2\"\n",
+      "index": "---\nokf_version: \"0.3\"\ntitle: Shelf\n---\n# Notes\n",
+      "version": "0.2",
+      "older": true
+    },
+    {
+      "why": "the index at the drive's root says it",
+      "config": null,
+      "index": "---\nokf_version: \"0.3\"\n---\n# Notes\n",
+      "version": "0.3",
+      "older": false
+    },
+    {
+      "why": "a config that names none leaves it to the index",
+      "config": "exclude: []\n",
+      "index": "---\nokf_version: 0.3\n---\n",
+      "version": "0.3",
+      "older": false
+    },
+    {
+      "why": "nothing says it",
+      "config": "exclude: []\n",
+      "index": "# Notes\n",
+      "version": null,
+      "older": true
+    },
+    {
+      "why": "no config and no index",
+      "config": null,
+      "index": null,
+      "version": null,
+      "older": true
+    },
+    {
+      "why": "an empty version is none",
+      "config": "okf_version: \"\"\n",
+      "index": null,
+      "version": null,
+      "older": true
+    },
+    {
+      "why": "0.1",
+      "config": "okf_version: \"0.1\"\n",
+      "index": null,
+      "version": "0.1",
+      "older": true
+    },
+    {
+      "why": "a minor version is a number, not a decimal",
+      "config": "okf_version: 0.10\n",
+      "index": null,
+      "version": "0.10",
+      "older": false
+    },
+    {
+      "why": "1.0",
+      "config": "okf_version: \"1.0\"\n",
+      "index": null,
+      "version": "1.0",
+      "older": false
+    },
+    {
+      "why": "a version nobody can place is read by the newest rules",
+      "config": "okf_version: next\n",
+      "index": null,
+      "version": "next",
+      "older": false
+    }
+  ],
+  "instants": [
+    {
+      "text": "2026-06-30T14:00:00Z",
+      "instant": "2026-06-30T14:00:00Z"
+    },
+    {
+      "text": "2026-06-30",
+      "instant": "2026-06-30T00:00:00Z"
+    },
+    {
+      "text": "2026-06-30T14:00:00+02:00",
+      "instant": "2026-06-30T12:00:00Z"
+    },
+    {
+      "text": "2024-02-29",
+      "instant": "2024-02-29T00:00:00Z"
+    },
+    {
+      "text": "2026-06-30T14:00:00",
+      "instant": null
+    },
+    {
+      "text": "2026-06-30T14:00Z",
+      "instant": null
+    },
+    {
+      "text": "2026-02-30",
+      "instant": null
+    },
+    {
+      "text": "2026-6-3",
+      "instant": null
+    },
+    {
+      "text": "2026-06",
+      "instant": null
+    },
+    {
+      "text": "20260630",
+      "instant": null
+    },
+    {
+      "text": "30.06.2026",
+      "instant": null
+    },
+    {
+      "text": "1782828000",
+      "instant": null
+    },
+    {
+      "text": "soon",
+      "instant": null
+    }
+  ]
+}

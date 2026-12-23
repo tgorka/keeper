@@ -16,6 +16,23 @@ ruling R137 (b) this module was written from the drive's documentation — the O
 config's comments — and its every undocumented rule was settled by running the tools and
 recording their answers. Not one line of the scripts was read.
 
+## OKF 0.3
+
+The rules of 0.3 come from the format's own specification, not from the drive's tools:
+[SPEC.md](https://github.com/open-knowledge-format/open-knowledge-format/blob/527e81aff55992be21507e97004286789126f88c/SPEC.md)
+of 2026-11-18, version 0.3, sections 4 to 9, 11, 12.1 and 13 and appendix B. Only that text was read; no
+code of the project was read or copied. Its worked example of section 4.3 is a row of
+`syncular/okf-format.vectors.json`, which `tests/okf_format.rs` reproduces.
+
+- `facts.rs`: what a page says of itself, by the version its drive declares; `config.rs`:
+  `declared_version` and `is_older`; `links.rs`: `lead`; `yaml.rs`: the core schema of YAML 1.2.
+- The answers of the drive's tools (the fixtures below) stay what a drive before 0.3 gets.
+- Read more kindly than the text asks: a bare text in `sources` is its entry's `resource`.
+- Not read: `usage_window`, the keys of computations (section 10), and 0.1's `# Citations`.
+- `is_page` keeps section 3.2's rule for which files are pages; nothing here walks a drive by it.
+- YAML 1.2 is read as far as this subset goes: a flow collection over several lines, an anchor or a
+  tag is still an error, and so is a nesting deeper than 64.
+
 ## The fixtures
 
 `tests/fixtures/okf/generate.py` writes inputs, runs the drive's tools over them and records the
