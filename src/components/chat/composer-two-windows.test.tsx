@@ -335,3 +335,92 @@ describe("what was sent", () => {
     expect(row).toBeNull();
   });
 });
+
+describe("what Undo gives back", () => {
+  /** Undo in `there`: Rust puts the text before what is kept (`cancel_held_send`), and answers it. */
+  const undo = (there: ConversationStores, text: string, kept = row) => {
+    row = kept === null ? text : `${text}\n\n${kept}`;
+    act(() => there.composer.getState().restore("a", "!r:h", text));
+  };
+
+  it("comes before what the person writes in that chat, and the caret stands at the end", async () => {
+    const here = windowOf();
+    await settle();
+    here.type("mine");
+    await saved();
+    // The last words are not saved yet.
+    here.type("mine, and more");
+    here.field.setSelectionRange(2, 2);
+    undo(open[0], "given back");
+    await saved();
+    const both = "given back\n\nmine, and more";
+    expect([here.field.value, row]).toEqual([both, both]);
+    expect([here.field.selectionStart, here.field.selectionEnd]).toEqual([
+      both.length,
+      both.length,
+    ]);
+    // Sent, all of it is gone.
+    await here.send();
+    expect([here.field.value, row]).toEqual(["", null]);
+  });
+
+  it.each([
+    "here",
+    "in the messages window",
+  ])("replaces nothing that is written %s", async (where) => {
+    const [main, messages] = [windowOf(), windowOf()];
+    await settle();
+    const [writes, other] = where === "here" ? [main, messages] : [messages, main];
+    writes.type("mine");
+    await saved();
+    // Undo is pressed in the other one, whose field is empty.
+    undo(open[where === "here" ? 1 : 0], "given back");
+    await saved();
+    expect(writes.field).toHaveValue("mine");
+    expect([other.field.value, row]).toEqual(["given back\n\nmine", "given back\n\nmine"]);
+    await writes.close();
+    await other.close();
+    expect(row).toBe("given back\n\nmine");
+  });
+
+  it("comes before what was kept of a chat that no window shows, once it is opened", async () => {
+    row = "given back\n\nmine";
+    const here = windowOf();
+    // It waited for the chat (`useHeldRestores`), and comes before the kept draft was read.
+    act(() => open[0].composer.getState().restore("a", "!r:h", "given back"));
+    await saved();
+    expect([here.field.value, row]).toEqual(["given back\n\nmine", "given back\n\nmine"]);
+  });
+
+  it("is not lost where the row is read before the field shows it", async () => {
+    row = "given back\n\nmine";
+    const here = windowOf();
+    vi.mocked(loadDraft).mockReturnValue({
+      // biome-ignore lint/suspicious/noThenProperty: a read that is answered at once.
+      then: (read: (kept: string | null) => void) => read(row),
+    } as unknown as Promise<string | null>);
+    act(() => open[0].composer.getState().restore("a", "!r:h", "given back"));
+    await saved();
+    expect([here.field.value, row]).toEqual(["given back\n\nmine", "given back\n\nmine"]);
+  });
+
+  it("comes before what was kept, also where Rust could not put it there", async () => {
+    row = "mine";
+    const here = windowOf();
+    act(() => open[0].composer.getState().restore("a", "!r:h", "given back"));
+    await saved();
+    expect([here.field.value, row]).toEqual(["given back\n\nmine", "given back\n\nmine"]);
+  });
+
+  it.each([
+    ["mine", "mine"],
+    ["mine", "mine\n\nand more"],
+  ])("comes once where %j stands there already: %j", async (text, stands) => {
+    row = stands;
+    const here = windowOf();
+    await waitFor(() => expect(here.field).toHaveValue(stands));
+    act(() => open[0].composer.getState().restore("a", "!r:h", text));
+    await saved();
+    expect([here.field.value, row]).toEqual([stands, stands]);
+  });
+});

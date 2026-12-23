@@ -614,7 +614,9 @@ async fn an_undo_in_a_closed_view_or_another_room_changes_nothing() {
         .await
         .expect("no view was open where it was pressed");
     assert_eq!(undone.line, "held");
-    assert_eq!(kept(&person), (Vec::new(), Some("held".to_owned())));
+    // What was typed since stays, after it.
+    let both = "held\n\ntyped since".to_owned();
+    assert_eq!(kept(&person), (Vec::new(), Some(both)));
     assert!(server.said().is_empty(), "nothing left");
 }
 

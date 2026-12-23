@@ -76,6 +76,37 @@ async fn an_approved_draft_can_be_taken_back() {
     assert!(server.asked(SENT).is_empty(), "nothing left");
 }
 
+/// What the person writes in that chat meanwhile is kept there, whichever window
+/// shows it or none: what is taken back comes before it, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_draft_taken_back_replaces_nothing_of_the_persons() {
+    let (_server, person, _client) = in_the_room().await;
+    let (manager, platform) = (&person.manager, person.platform());
+    let data_dir = &person.platform.data_dir;
+    registry::set_undo_send_window(data_dir, 60).expect("a window");
+    let text = "The build is green.";
+    let both = "The build is green.\n\nMine, not sent";
+    for (kept, after) in [
+        (None, text),
+        (Some(""), text),
+        (Some("Mine, not sent"), both),
+        (Some(text), text),
+        (Some(both), both),
+    ] {
+        registry::delete_draft(data_dir, ACCOUNT, ROOM).expect("none");
+        if let Some(kept) = kept {
+            registry::set_draft(data_dir, ACCOUNT, ROOM, kept, 1).expect("kept");
+        }
+        let approved = manager.send_drafted(&platform, ADDRESS, ACCOUNT, ROOM, text);
+        approved.await.expect("held");
+        let rows = registry::list_outbox_rows_for_account(data_dir, ACCOUNT).expect("the outbox");
+        let back = manager.cancel_held_send(&platform, ACCOUNT, ROOM, None, &rows[0].id);
+        assert_eq!(back.await.expect("taken back").line, text);
+        let now = registry::get_draft(data_dir, ACCOUNT, ROOM).expect("read");
+        assert_eq!(now.as_deref(), Some(after), "{kept:?}");
+    }
+}
+
 /// What is sent goes to the account and the room the person was shown, or nowhere:
 /// refused, and not held for Undo either, once the account left the room or signed
 /// out, and where the draft's address leads to another room.

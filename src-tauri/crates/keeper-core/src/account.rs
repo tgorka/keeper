@@ -639,6 +639,18 @@ fn sweep_staged(data_dir: &Path) {
     }
 }
 
+/// `line`, which Undo gives back, before `theirs`, the draft kept in its chat, as the
+/// composer puts them together; `theirs` alone where it begins with that line already.
+fn given_back(line: &str, theirs: &str) -> String {
+    if theirs.is_empty() {
+        return line.to_owned();
+    }
+    if theirs == line || theirs.starts_with(&format!("{line}\n\n")) {
+        return theirs.to_owned();
+    }
+    format!("{line}\n\n{theirs}")
+}
+
 /// How long the outbox waits after a held send's `failures`-th failed dispatch:
 /// 250 ms doubled per failure, at most a minute.
 fn outbox_retry_delay_ms(failures: u32) -> i64 {
@@ -3231,8 +3243,8 @@ impl AccountManager {
     }
 
     /// Cancel a held send by its `id` (Story 8.3): delete the `outbox` row, persist its
-    /// body as the Chat's Draft ([`registry::set_draft`]) so the composer can restore
-    /// it, notify the outbox broadcast, and return the restored body. Performs **zero**
+    /// body as the Chat's Draft ([`registry::set_draft`]), before what is kept there, so
+    /// the composer can restore it, notify the outbox broadcast, and return the restored body. Performs **zero**
     /// network dispatch. Cancel of an already-dispatched or absent row is an idempotent
     /// no-op that returns an empty body. The body is never logged.
     ///
@@ -3281,9 +3293,13 @@ impl AccountManager {
         // The line exactly as typed comes back — `/me waves` stays an action, `//etc`
         // keeps its escape, an alias stays the alias (R393).
         let restored = row.typed_line().to_owned();
-        if let Err(e) =
-            registry::set_draft(&data_dir, account_id, &row.room_id, &restored, now_ms())
-        {
+        // What the person writes in that chat stays, after it (D-52): in whichever
+        // window, or in none.
+        let kept = registry::get_draft(&data_dir, account_id, &row.room_id)
+            .map(|theirs| given_back(&restored, theirs.as_deref().unwrap_or_default()));
+        if let Err(e) = kept.and_then(|kept| {
+            registry::set_draft(&data_dir, account_id, &row.room_id, &kept, now_ms())
+        }) {
             tracing::warn!(account_id = %account_id, error = %e, "cancel: could not persist restored draft; returning body for live restore");
         }
         self.notify_outbox(account_id).await;
@@ -8562,6 +8578,7 @@ pub(crate) mod tests {
             ("/m waves", "waves", MessageKind::Emote),
         ];
         for (line, body, kind) in typed {
+            registry::delete_draft(&data_dir, "acctA", room).expect("the field emptied");
             manager
                 .hold_text(&platform, "acctA", &room_id(room), body, kind, line)
                 .await

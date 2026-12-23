@@ -271,6 +271,13 @@ const isKeptAs = (row: string, text: string | null): boolean =>
   row === text ||
   (text !== null && text.length > DRAFT_KEEPS && row.startsWith(text.slice(0, DRAFT_KEEPS)));
 
+/** `back`, which Undo gave back, before `theirs`, which has it already where it stands there first. */
+const givenBack = (back: string, theirs: string): string => {
+  const rest = theirs.trim();
+  if (rest === "") return back;
+  return rest === back.trim() || rest.startsWith(`${back}\n\n`) ? theirs : `${back}\n\n${rest}`;
+};
+
 /**
  * What the composer says when its draft could not be saved (Epic 100, R387):
  * leaving the chat or reloading would lose the words, so the person is told
@@ -752,8 +759,8 @@ export function Composer({
   // returns the held body and the pill calls `composer.restore(accountId, roomId,
   // body)`, bumping `restoreNonce`. Apply it here, establishing the composer text
   // (latching `restoreConsumed` so a late mount-restore can't clobber it) and persisting
-  // it as the durable draft — replacing current composer content per the documented
-  // "restored text is the user's most recent intent" trade-off. Seeded to the current
+  // it as the durable draft. What the person is writing stays, after it (D-52): the message
+  // may have gone from Approvals, which never emptied this field. Seeded to the current
   // nonce so a fresh mount does not self-apply a stale, already-consumed restore. The
   // restore only applies when its target matches this composer's chat, so a restore that
   // resolves after the user switched rooms never lands in the wrong room's composer.
@@ -776,11 +783,27 @@ export function Composer({
       return;
     }
     restoreConsumed.current = true;
-    // Rust kept it as this chat's draft (`cancel_held_send`).
-    ownDraft.current.kept = body;
-    setDraft(body);
-    setError(null);
-    scheduleDraftSave(body);
+    const own = [body, ownDraft.current.kept, ownDraft.current.saving];
+    const isOwn = (kept: string) => own.some((text) => isKeptAs(kept, text));
+    const put = (text: string) => {
+      ownDraft.current.kept = text;
+      setDraft(text);
+      setError(null);
+      scheduleDraftSave(text);
+    };
+    const written = draftRef.current;
+    const text = givenBack(body, written);
+    put(text);
+    if (!matrixDrafts.current) return;
+    // Rust put it before what was kept for the chat (`cancel_held_send`). Written in another
+    // window, or before this one showed the chat, that stays as well.
+    loadDraft(target.accountId, target.roomId).then((row) => {
+      if (!row || isOwn(row)) return;
+      const rest = row.startsWith(`${body}\n\n`) ? row.slice(body.length + 2) : row;
+      if (isOwn(rest)) return;
+      const now = draftRef.current;
+      put(givenBack(now === written ? text : now, rest));
+    }, logFailure("composer.loadDraft"));
   }, [restoreNonce, scheduleDraftSave, composer]);
 
   // Restore the persisted draft and reconcile the remote mirror once on mount (Story

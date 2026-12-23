@@ -73,8 +73,9 @@ written. The composer (`src/components/chat/composer.tsx`) minds what a second w
   that shows in the room, or waits there for Undo, with the same words and not before they were written here. Sent in
   other words, the text comes back: one too many is better than one lost.
 
-What Undo gives back replaces what stands in the message field of that chat and in the row, also when it is a program's
-text that was sent from Approvals.
+What Undo gives back, a program's text that was sent from Approvals too, replaces nothing the person writes in that chat.
+It comes first, then an empty line, then theirs: in the row (`cancel_held_send`), whichever window shows the chat or
+none, and in the message field of the window Undo was pressed in, with the caret at the end.
 
 ## A room by its address
 
