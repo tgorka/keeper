@@ -4,7 +4,7 @@
  * the messages window writes to no drive. With no drive that keeps sessions there is nothing here.
  */
 import { X } from "lucide-react";
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { IconHint } from "@/components/ui/tooltip";
@@ -83,6 +83,8 @@ function SessionsOfRoom({ roomId }: Pick<RoomLinksProps, "roomId">) {
 
 function SessionChip({ session, main }: { session: RoomSession; main: boolean }) {
   const [leaving, setLeaving] = useState(false);
+  // A second click comes before the button is drawn as disabled.
+  const busy = useRef(false);
   const { title, folder, domain, active, stone, written } = session;
   const open = () => {
     const link = viewLink("journey", stone);
@@ -90,17 +92,23 @@ function SessionChip({ session, main }: { session: RoomSession; main: boolean })
     else journeyOpenWindow(link, title, "river").catch(sayFailure("roomLinks.open", NOT_OPENED));
   };
   const leave = async () => {
+    if (busy.current) return;
+    busy.current = true;
     setLeaving(true);
-    // A README may write one room in two ways: it is taken out whole.
-    for (const address of written) {
-      const refusal = await takeOut(session, "rooms", address, true);
-      if (refusal !== null) {
-        // Wherever the person is by now, they hear of it.
-        toast.error(refusal);
-        break;
+    try {
+      // A README may write one room in two ways: it is taken out whole.
+      for (const address of written) {
+        const refusal = await takeOut(session, "rooms", address, true);
+        if (refusal !== null) {
+          // Wherever the person is by now, they hear of it.
+          toast.error(refusal);
+          break;
+        }
       }
+    } finally {
+      busy.current = false;
+      setLeaving(false);
     }
-    setLeaving(false);
   };
   return (
     <li className="inline-flex min-w-0 max-w-full items-center rounded-sm border border-border">

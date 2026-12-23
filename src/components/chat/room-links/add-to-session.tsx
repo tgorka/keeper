@@ -1,6 +1,6 @@
 /** Adding the open room to an active session (D-52): the person picks which; nothing is suggested. */
 import { Plus } from "lucide-react";
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -71,15 +71,22 @@ function Choices({
   const read = useCallback(() => activeSessions(), []);
   const { found, failed } = useSessionsRead(read);
   const [adding, setAdding] = useState(false);
+  // A second click comes before the list is drawn as busy.
+  const busy = useRef(false);
 
   const pick = async (choice: SessionChoice) => {
-    if (adding) return;
+    if (busy.current) return;
+    busy.current = true;
     setAdding(true);
-    const refusal = await add(choice, roomId);
-    setAdding(false);
-    if (refusal === null) onDone();
-    // The person may have closed this meanwhile, or gone to another room: they hear of it there.
-    else toast.error(refusal);
+    try {
+      const refusal = await add(choice, roomId);
+      if (refusal === null) onDone();
+      // The person may have closed this meanwhile, or gone to another room: they hear of it there.
+      else toast.error(refusal);
+    } finally {
+      busy.current = false;
+      setAdding(false);
+    }
   };
   const listed = ({ domain, drive, name }: SessionChoice) =>
     sessions.some(

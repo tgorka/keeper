@@ -82,6 +82,8 @@ export interface CompanionSessions {
   of: Readonly<Record<string, ProjectLinks>>;
   /** The drives whose sessions could not be read. */
   unread: readonly string[];
+  /** Whether the last reading found nothing out: what `of` holds is from the one before. */
+  failed: boolean;
   /** Who the person is in a room, by account: said where two of their accounts are in one. */
   account(accountId: string): string;
   room(room: RoomRef): void;
@@ -280,6 +282,15 @@ function linkRows(key: string, links: ProjectLinks, go: CompanionSessions): Plac
   ];
 }
 
+const NOT_READ = "keeper could not read the sessions of these conversations now.";
+const FROM_BEFORE = "Their rooms and people are as it read them last.";
+
+/** What the person is told of sessions that were not read, or not all. */
+function unreadNote({ of, unread, failed }: CompanionSessions): string | null {
+  if (failed) return Object.keys(of).length === 0 ? NOT_READ : `${NOT_READ} ${FROM_BEFORE}`;
+  return unread.length > 0 ? unreadSentence(unread) : null;
+}
+
 /** What the place's stone says of a session, and the edge that joins them. */
 const WORKS_IN = "Works in";
 const sessionLink = ({ domain, node, title, folder, active, stone }: SessionHere): PlaceLink => ({
@@ -392,7 +403,7 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
     page !== null && threads.length > 0 && held > threads.length
       ? `The first ${threads.length.toLocaleString()} of ${held.toLocaleString()}.`
       : null,
-    sessions !== null && sessions.unread.length > 0 ? unreadSentence(sessions.unread) : null,
+    sessions === null ? null : unreadNote(sessions),
   ].filter((part) => part !== null);
 
   return {
@@ -488,24 +499,30 @@ const linksDone = {
     accountId,
   room: openRoom,
   takeOut,
-} satisfies Omit<CompanionSessions, "of" | "unread">;
+} satisfies Omit<CompanionSessions, "of" | "unread" | "failed">;
 
 /**
  * What the sessions of `keys` lead to, read while a person can see the place: when it comes in sight,
- * and when `moved` says that a drive's graph did.
+ * and when `moved` says that a drive's graph did. With no place `here` nothing is kept either.
  */
 function useProjectSessions(
   keys: readonly string[],
+  here: boolean,
   seen: boolean,
   moved: number,
 ): CompanionSessions | null {
   const asked = keys.join("\n");
+  const reads = here && seen && moved > 0 && asked !== "";
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `moved` is an ask to read again.
   const read = useMemo(
-    () => (seen && moved > 0 && asked !== "" ? () => projectLinks(asked.split("\n")) : null),
-    [asked, seen, moved],
+    () => (reads ? () => projectLinks(asked.split("\n")) : null),
+    [asked, reads, moved],
   );
-  const { found } = useSessionsRead(read);
-  return useMemo(() => found && { ...found, ...linksDone }, [found]);
+  const { found, failed } = useSessionsRead(read, here);
+  return useMemo(
+    () => (found || failed ? { of: {}, unread: [], ...found, failed, ...linksDone } : null),
+    [found, failed],
+  );
 }
 
 /** How often an age is said anew. */
@@ -544,16 +561,22 @@ export function CompanionPlace() {
   // The drives' folders are found again whenever a drive's graph moved, and so are the sessions.
   const [moved, setMoved] = useState(0);
   const findFolders = useCallback(async () => {
-    const found = await findSessionsFolders();
-    setMoved((n) => n + 1);
-    return found;
+    try {
+      const found = await findSessionsFolders();
+      setMoved((n) => n + 1);
+      return found;
+    } catch (raw: unknown) {
+      // The sessions do not wait for the folders, and are not read again with each try.
+      setMoved((n) => Math.max(n, 1));
+      throw raw;
+    }
   }, []);
   const { folders } = useDriveFolders(here ? findFolders : null);
   const keys = useMemo(() => {
     const rows = [...(active?.rows ?? []), ...(other?.page?.rows ?? [])];
     return [...new Set(rows.map(({ project }) => project.key))].sort();
   }, [active, other]);
-  const sessions = useProjectSessions(keys, here && seen, moved);
+  const sessions = useProjectSessions(keys, here, seen, moved);
   const nowMs = useNow(here && seen && active?.live !== true);
 
   // Coming to the map is asking whether there is a place; so is connecting in Settings over it.

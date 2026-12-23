@@ -61,6 +61,12 @@ fn uri_of(room: &RoomId) -> String {
     room.matrix_uri(false).to_string()
 }
 
+/// Whether `address` is a room's address as keeper writes it: the one spelling that
+/// goes into a file, and leads back to its room.
+pub fn is_as_written(address: &str) -> bool {
+    room_at(address).is_some_and(|room| uri_of(&room) == address)
+}
+
 impl AccountManager {
     /// What each of `addresses` is, in their order, and the person's accounts
     /// that are in its room. It reads what this device holds and asks no server.
@@ -138,7 +144,29 @@ mod tests {
     fn an_address_leads_back_to_its_room() {
         for id in ["!a/b?c#d%e:example.org", "!żółć:example.org"] {
             let room: OwnedRoomId = RoomId::parse(id).expect("a room id");
+            assert!(is_as_written(&uri_of(&room)), "{id}");
             assert_eq!(room_at(&uri_of(&room)), Some(room), "{id}");
+        }
+    }
+
+    #[test]
+    fn one_spelling_of_an_address_is_the_written_one() {
+        assert!(is_as_written("matrix:roomid/abc:example.org"));
+        for address in [
+            "",
+            "!abc:example.org",
+            "matrix:roomid/",
+            "matrix:roomid//",
+            "matrix:roomid/abc:example.org/",
+            "matrix:roomid/abc:example.org ",
+            "matrix:roomid/a bc:example.org",
+            "matrix:roomid/a\\bc:example.org",
+            "matrix:roomid/a\u{1}bc:example.org",
+            "matrix:roomid/abc:example.org?via=one.example",
+            "matrix:roomid/abc:example.org/e/event",
+            "matrix:r/general:example.org",
+        ] {
+            assert!(!is_as_written(address), "{address:?}");
         }
     }
 

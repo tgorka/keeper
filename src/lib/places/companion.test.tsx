@@ -17,7 +17,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   companionOpen: vi.fn(async () => true),
   filesReadonlyList: vi.fn(),
   filesReadonlyRoots: vi.fn(async () => []),
-  filesReadonlyGet: vi.fn(async () => undefined),
+  filesReadonlyGet: vi.fn(),
   filesReadonlyText: vi.fn(),
   filesRoles: vi.fn(),
   frontendErrorReport: vi.fn(async () => undefined),
@@ -34,6 +34,7 @@ import { PlaceStone } from "@/components/graph-journey/places/place-stone";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import {
   companionOpen,
+  filesReadonlyGet,
   filesReadonlyList,
   filesReadonlyRoots,
   filesReadonlyText,
@@ -53,7 +54,7 @@ import {
   resetSessionLinksForTest,
   type SessionHere,
 } from "@/lib/people/sessions";
-import { resetCompanionForTest } from "@/lib/stores/companion";
+import { companionSwitched, lookAtCompanion, resetCompanionForTest } from "@/lib/stores/companion";
 import { homeStore } from "@/lib/stores/hidden-views";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
@@ -314,6 +315,7 @@ describe("what a conversation's session leads to", () => {
       "env-fixture/harbor": { sessions: [session], rooms: [], people: [], more: 0, ...parts },
     },
     unread: [],
+    failed: false,
     account: (id: string) => `@${id}:h`,
     room: vi.fn(),
     takeOut: vi.fn(async () => null),
@@ -414,6 +416,18 @@ describe("what a conversation's session leads to", () => {
     // What is counted is conversations.
     expect(place.face.note).toBe(
       "The first 3 of 5. keeper could not read every session of family.",
+    );
+  });
+
+  it("says that the sessions were not read, and what stands there then", () => {
+    const active = companionPage([companionThread("a")]);
+    const nothing = here({ active, sessions: linked({}, { of: {}, failed: true }) });
+    expect(nothing.face.note).toBe(
+      "keeper could not read the sessions of these conversations now.",
+    );
+    const before = here({ active, sessions: linked({}, { unread: ["family"], failed: true }) });
+    expect(before.face.note).toBe(
+      "keeper could not read the sessions of these conversations now. Their rooms and people are as it read them last.",
     );
   });
 
@@ -612,9 +626,12 @@ describe("the Companion feed", () => {
     const companion = connect(scene);
     const drives = sessionDrives(documents);
     let moved = () => {};
+    /** Whether nothing of the drives answers. */
+    const now = { down: false };
     resetCoreClientForTest({
       call: (operation: string, input: unknown) => {
         if (operation.startsWith("companion.")) return companion.call(operation, input);
+        if (now.down) return Promise.reject(new Error("starting"));
         return drives.call(operation, input);
       },
       watch: (_operation: string, _input: unknown, { onEvent }: { onEvent(): void }) => {
@@ -622,6 +639,7 @@ describe("the Companion feed", () => {
         return { started: Promise.resolve(), stop() {} };
       },
     } as unknown as CoreClient);
+    vi.mocked(filesReadonlyGet).mockImplementation(drives.get);
     vi.mocked(filesReadonlyText).mockImplementation(drives.text);
     vi.mocked(filesReadonlyList).mockResolvedValue({
       queued: null,
@@ -637,7 +655,7 @@ describe("the Companion feed", () => {
       ),
     );
     resetSessionLinksForTest();
-    return { drives, move: () => moved() };
+    return { drives, now, move: () => moved() };
   };
   const HARBOR = "60-sessions/active/2026-12-20-harbor/README.md";
   const readme = (rooms: string[]) =>
@@ -683,6 +701,69 @@ describe("the Companion feed", () => {
     act(move);
     await later(10_000);
     expect(inset()).toEqual(["matrix:roomid/away:h"]);
+  });
+
+  const oneDrive = () => {
+    vi.mocked(filesReadonlyRoots).mockResolvedValue([
+      { domain: "harbor", drive: "harbor" },
+    ] as Awaited<ReturnType<typeof filesReadonlyRoots>>);
+    vi.mocked(filesRoles).mockResolvedValue({});
+  };
+  const NOT_READ = "keeper could not read the sessions of these conversations now.";
+
+  it("reads the sessions though the drives' folders cannot be found", async () => {
+    vi.mocked(filesReadonlyRoots).mockRejectedValue(new Error("no roots"));
+    vi.mocked(filesRoles).mockResolvedValue({});
+    const { drives } = connectOver("on", readme(["matrix:roomid/pier:h"]));
+    render(<CompanionPlace />);
+    act(() => showPlaces(["companion"]));
+    await later();
+    expect(inset()).toEqual(["Pier"]);
+    // The folders are tried again; the sessions are not read again with them.
+    const asked = drives.calls.length;
+    await later(20_000);
+    expect(drives.calls.length).toBe(asked);
+  });
+
+  it("says when the sessions could not be read, and reads them again by itself", async () => {
+    oneDrive();
+    const { now } = connectOver("on", readme(["matrix:roomid/pier:h"]));
+    now.down = true;
+    render(<CompanionPlace />);
+    act(() => showPlaces(["companion"]));
+    await later();
+    expect(place()?.face.note).toContain(NOT_READ);
+    expect(inset()).toEqual([]);
+    now.down = false;
+    await later(3_000);
+    expect(place()?.face.note ?? "").not.toContain(NOT_READ);
+    expect(inset()).toEqual(["Pier"]);
+    await later(10_000);
+    now.down = true;
+    act(() => void window.dispatchEvent(new Event("focus")));
+    await later();
+    expect(inset()).toEqual(["Pier"]);
+    expect(place()?.face.note).toContain(
+      `${NOT_READ} Their rooms and people are as it read them last.`,
+    );
+  });
+
+  it("keeps nothing of the sessions when the companion is switched off", async () => {
+    oneDrive();
+    const { now } = connectOver("on", readme(["matrix:roomid/pier:h"]));
+    render(<CompanionPlace />);
+    act(() => showPlaces(["companion"]));
+    await later();
+    expect(inset()).toEqual(["Pier"]);
+    act(() => companionSwitched(false));
+    await later();
+    expect(place()).toBeUndefined();
+    now.down = true;
+    act(() => companionSwitched(true));
+    await act(() => lookAtCompanion());
+    await later();
+    expect(place()).toBeDefined();
+    expect(inset()).toEqual([]);
   });
 
   it("asks nothing of the sessions while the companion is off", async () => {

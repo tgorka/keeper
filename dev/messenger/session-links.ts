@@ -88,8 +88,16 @@ export function sessionDrives(documents: readonly FakeDocument[]) {
       node: unmapped ? null : `n:${domain}:${path}`,
       text,
       known: text,
+      revision: 1,
+      /** The text this device's cache holds: one it brought here, while no other took its place. */
+      cached: null as null | string,
     };
   });
+  const change = (file: (typeof files)[number], text: string) => {
+    file.text = text;
+    file.revision += 1;
+    file.cached = null;
+  };
   const calls: { operation: string; input: Record<string, unknown> }[] = [];
   const away = new Set<string>();
   const state = {
@@ -131,6 +139,7 @@ export function sessionDrives(documents: readonly FakeDocument[]) {
       path: one,
       name: one.slice(one.lastIndexOf("/") + 1),
       kind: "dir",
+      revision: "1",
       node: { id: folderNode(domain, one), title: one, kind: "Collection" },
     });
     const inside = new Set(
@@ -146,16 +155,23 @@ export function sessionDrives(documents: readonly FakeDocument[]) {
         ...[...inside].map(dir),
         ...held
           .filter((file) => file.drive === drive && file.folder === path)
-          .map(({ id, name, path, node, title }) => ({
+          .map(({ id, name, path, node, title, revision }) => ({
             id,
             drive,
             path,
             name,
             kind: "file",
+            revision: String(revision),
             node: node && { id: node, title, kind: "Resource" },
           })),
       ],
     };
+  };
+
+  const held = (domain: string, entry: string) => {
+    const file = files.find((one) => one.domain === domain && one.id === entry);
+    if (file === undefined) throw refused("NOT_FOUND", "not_found");
+    return file;
   };
 
   const cell = (value: unknown) => ({
@@ -217,7 +233,7 @@ export function sessionDrives(documents: readonly FakeDocument[]) {
         // `late`: accepted, and the drive answers the old text for a while.
         if (outcome.outcome === "accepted" && outcome.late !== true) {
           const bytes = Uint8Array.from(atob(String(input.content)), (one) => one.charCodeAt(0));
-          file.text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
+          change(file, new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes));
         }
         return outcome;
       }
@@ -244,19 +260,24 @@ export function sessionDrives(documents: readonly FakeDocument[]) {
       calls.push({ operation, input: asked });
       return answer(operation, asked);
     },
-    /** `files_readonly_text`. */
-    async text(domain: string, entry: string): Promise<{ text: string; truncated: boolean }> {
+    /** `files_readonly_get`: the text comes to this device. */
+    async get(domain: string, entry: string): Promise<undefined> {
       reads += 1;
       state.beforeRead?.(reads);
-      const file = files.find((one) => one.domain === domain && one.id === entry);
-      if (file === undefined) throw refused("NOT_FOUND", "not_found");
-      return { text: file.text, truncated: false };
+      const file = held(domain, entry);
+      file.cached = file.text;
+    },
+    /** `files_readonly_text`: what this device holds of it, and nothing it did not bring here. */
+    async text(domain: string, entry: string): Promise<{ text: string; truncated: boolean }> {
+      const { cached } = held(domain, entry);
+      if (cached === null) throw refused("UNAVAILABLE", "not_cached");
+      return { text: cached, truncated: false };
     },
     /** The text at `path` now. */
     at: (path: string) => files.find((file) => file.path === path)?.text,
     /** Another device writes `path`. */
     edit(path: string, text: string) {
-      for (const file of files) if (file.path === path) file.text = text;
+      for (const file of files) if (file.path === path) change(file, text);
     },
   };
 }

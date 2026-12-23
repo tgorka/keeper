@@ -114,15 +114,22 @@ one:
 
 - One `graph.cypher` a drive finds the documents with the key that is asked about. The graph knows no file names: the
   listing of the folder a document stands in says whether it is the `README.md` of a session, `<zone>/active/<name>` or
-  `<zone>/archive/<year>/<name>`. In the main window the zone is the folder the drive's `sessions` role names; the messages
-  window may not ask for a role, so there the shape is the whole test.
+  `<zone>/archive/<year>/<name>`. In the main window the zone is the folder the drive's `sessions` role names. The shape is
+  the whole test where no role says more: in the messages window, which may not ask for one, and in the main window for a
+  drive that names no such folder or did not answer for its roles.
 - Rooms are compared by the `uri` of `rooms_at`, so two ways of writing one address are one room. A path in `people` is
   asked for only when it is a plain one, by the rule of `keeper://` links.
-- `session_links_edit` changes the text and nothing else (`crates/keeper/src/session_links_ipc.rs`). `linkToSession` reads
-  the README, has it changed, reads it again right before `files.put`, and tells the graph with `sync_document`. While a file
-  of that folder waits in this device's queue it changes nothing: the text the drive answers is not the last one then.
+- `session_links_edit` changes the text and nothing else (`crates/keeper/src/session_links_ipc.rs`). It writes a room as
+  `rooms_at` writes its `uri`, and no path with a backslash or a control character: it could not take that one out again.
+- `linkToSession` reads the README and its `revision`, has it changed, reads both again right before `files.put`, and tells
+  the graph with `sync_document`. `files.put` takes no revision to write over: a change that comes between that last look
+  and the put is written over, unless this device has not heard of it, and then the drive keeps both (`conflict_copy`).
+- It changes no text that is not the last one: none while a file of that folder waits in this device's queue, and none while
+  the drive still answers the revision that was last written over from here. It waits five seconds for a later one, then says
+  so and writes nothing, however often it is asked. One that had waited in the queue holds the README back once: the drive may
+  have refused it since.
 - `useSessionsRead` (`src/lib/people/use-sessions.ts`) reads again when a list was changed here, when the person comes back
-  to keeper, and ever more rarely while a drive could not be read.
+  to keeper, and ever more rarely while a drive could not be read. While the window is hidden it tries nothing again.
 - Under an open room's head (`src/components/chat/room-links/`) each session leads to its stone: on the map of the main
   window, or from the messages window in a window of the map. Adding and taking out are the main window's.
 

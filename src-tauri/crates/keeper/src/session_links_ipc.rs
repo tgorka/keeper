@@ -10,6 +10,7 @@
 //! escapes) is left alone, and a new key goes in last, where every value above it
 //! has ended.
 
+use keeper_core::account::addresses;
 use keeper_core::notes::frontmatter::Frontmatter;
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,8 @@ enum NotEdited {
         "This is no path inside the session's drive, so keeper does not write it into a README."
     )]
     NoPath,
+    #[error("This note's path has a backslash or a sign that is not seen in it, so keeper does not write it into a README. Give the note another name first.")]
+    Sign,
     #[error("keeper cannot change `{0}` in this README the way it is written there. Open the file and change it by hand.")]
     Shape(&'static str),
 }
@@ -75,13 +78,12 @@ fn edited(text: &str, key: SessionLinkKey, value: &str, remove: bool) -> Result<
     if !keys_stand_apart(&block) {
         return Err(shape());
     }
+    // `? rooms` or `!!tag rooms:`, which the reader skips: the key, or the key once more.
+    let skipped = block.unclaimed_lines();
+    if (skipped.iter()).any(|line| !line.starts_with([' ', '\t']) && line.contains(name)) {
+        return Err(shape());
+    }
     let held = match block.count(name) {
-        // `? rooms` or `!!tag rooms:`, which the reader skips.
-        0 if (block.unclaimed_lines().iter())
-            .any(|line| !line.starts_with([' ', '\t']) && line.contains(name)) =>
-        {
-            return Err(shape());
-        }
         0 => Vec::new(),
         1 => block.as_list(name).ok_or_else(shape)?,
         _ => return Err(shape()),
@@ -121,11 +123,16 @@ fn edited(text: &str, key: SessionLinkKey, value: &str, remove: bool) -> Result<
 }
 
 /// Whether each key of the block begins a line of its own, so a line can be added:
-/// not where the whole block is indented, or one map in braces.
+/// the first line that says something is a key's. It is not where the whole block is
+/// indented, a list or a text. Of a map in braces, a list in brackets and a text in
+/// quotes the reader may take the beginning for a key: one that begins with that sign.
 fn keys_stand_apart(block: &Frontmatter) -> bool {
     let first = (block.inner_text().lines())
         .find(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'));
-    first.is_none_or(|line| !line.starts_with([' ', '\t', '{']))
+    let key = block.keys().next();
+    first.is_none()
+        || block.unclaimed_lines().first().copied() != first
+            && key.is_some_and(|key| !key.starts_with(['{', '[', '"', '\'']))
 }
 
 /// Whether the value of `name` goes on below the lines the reader took for it: the
@@ -145,12 +152,17 @@ fn goes_on(text: &str, block: &Frontmatter, name: &str) -> bool {
         .is_some_and(|line| line.starts_with([' ', '\t']))
 }
 
-/// Whether keeper itself would follow `value`: it writes nothing else.
+/// Whether keeper itself would follow `value`, and could take it out again: it writes
+/// nothing else. A room's address has neither blanks nor a backslash in it; a path may,
+/// and an entry with a backslash is one [`edited`] does not change.
 fn may_stand(key: SessionLinkKey, value: &str) -> Result<(), NotEdited> {
     match key {
-        SessionLinkKey::Rooms if value.starts_with("matrix:roomid/") => Ok(()),
+        SessionLinkKey::Rooms if addresses::is_as_written(value) => Ok(()),
         SessionLinkKey::Rooms => Err(NotEdited::NoRoom),
         SessionLinkKey::People => match keeper_paths::plain_segments(value) {
+            Ok(_) if value.contains(|sign: char| sign == '\\' || sign.is_control()) => {
+                Err(NotEdited::Sign)
+            }
             Ok(names) if !names.is_empty() && !value.trim().is_empty() => Ok(()),
             _ => Err(NotEdited::NoPath),
         },
@@ -483,8 +495,26 @@ mod tests {
                 "{path:?}"
             );
         }
+        for path in [
+            "20-people/a\\b.md",
+            "20-people/a\nb.md",
+            "20-people/a\u{7f}.md",
+        ] {
+            assert_eq!(
+                edited(readme, SessionLinkKey::People, path, false),
+                Err(NotEdited::Sign),
+                "{path:?}"
+            );
+        }
         for room in [
             "",
+            "matrix:roomid/",
+            "matrix:roomid/ ",
+            "matrix:roomid/a:h ",
+            "matrix:roomid/a b:h",
+            "matrix:roomid/a\\b:h",
+            "matrix:roomid/a\u{1}:h",
+            "matrix:roomid/a:h?via=one",
             "#general:h",
             "https://matrix.to/#/!a:h",
             "matrix:u/ana:h",
@@ -520,6 +550,17 @@ mod tests {
             "---\nrooms: [a]\nrooms: [matrix:roomid/a:h]\n---\n",
             "---\n? rooms\n: [matrix:roomid/a:h]\n---\n",
             "---\n!!str rooms: [matrix:roomid/a:h]\n---\n",
+            "---\n!!str rooms: [matrix:roomid/a:h]\nrooms: [matrix:roomid/a:h]\n---\n",
+            "---\nrooms: [matrix:roomid/a:h]\n? rooms\n: [b]\n---\n",
+            // No map: a list, a list in brackets, a text, a text in quotes.
+            "---\n- a\n- b\n---\n",
+            "---\n# x\n- a: matrix:roomid/a:h\n---\n",
+            "---\n-\n  a\n---\n",
+            "---\n[a]\n---\n",
+            "---\n[a: 1]\n---\n",
+            "---\na text\n---\n",
+            "---\n\"a: text\"\n---\n",
+            "---\n|\n  a text\n---\n",
             // The whole block indented, or in braces.
             "---\n  rooms: [matrix:roomid/a:h]\n---\n",
             "---\n# x\n  t3_projects: [a]\n---\n",

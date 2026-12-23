@@ -3,12 +3,12 @@
  * (`dev/messenger/session-links.ts`): which sessions list a room or a note, where a list leads and
  * what is not followed, and the one write there is.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("sonner", () => ({ toast: Object.assign(vi.fn(), { error: vi.fn() }) }));
 vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<typeof import("@/lib/ipc/client")>()),
-  filesReadonlyGet: vi.fn(async () => undefined),
+  filesReadonlyGet: vi.fn(),
   filesReadonlyList: vi.fn(),
   filesReadonlyRoots: vi.fn(),
   filesReadonlyText: vi.fn(),
@@ -21,6 +21,7 @@ vi.mock("@/lib/ipc/messenger/session-links", () => ({ sessionLinksEdit: vi.fn() 
 import { toast } from "sonner";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import {
+  filesReadonlyGet,
   filesReadonlyList,
   filesReadonlyRoots,
   filesReadonlyText,
@@ -44,6 +45,7 @@ import {
   asWritten,
   linkToSession,
   MOST_FOLLOWED,
+  MOST_SENT,
   pathOfNote,
   projectLinks,
   resetSessionLinksForTest,
@@ -69,10 +71,11 @@ const inbox = [
 function drives(...documents: FakeDocument[]) {
   const fake = sessionDrives(documents);
   resetCoreClientForTest({ call: fake.call } as unknown as CoreClient);
+  vi.mocked(filesReadonlyGet).mockReset().mockImplementation(fake.get);
   vi.mocked(filesReadonlyText).mockImplementation(fake.text);
-  vi.mocked(filesReadonlyList).mockImplementation(
-    async () => ({ queued: fake.state.queued }) as ReadOnlyListingVm,
-  );
+  vi.mocked(filesReadonlyList)
+    .mockReset()
+    .mockImplementation(async () => ({ queued: fake.state.queued }) as ReadOnlyListingVm);
   return fake;
 }
 const note = (domain: string, path: string, title: string): FakeDocument => ({
@@ -307,6 +310,15 @@ describe("adding to a session and taking out of it", () => {
     people: [],
     projects: [],
   };
+  /** `linkToSession`, and what it answers once `ms` have gone by. */
+  const linked = async (ms: number, ...of: Parameters<typeof linkToSession>) => {
+    const answer = linkToSession(...of);
+    await vi.advanceTimersByTimeAsync(ms);
+    return await answer;
+  };
+  /** Accepted, and its row is late. */
+  const late = () => ({ outcome: "accepted", late: true });
+  const NOT_BACK = /not come back from the drive yet.* Try again/;
   const puts = (fake: ReturnType<typeof drives>) =>
     fake.calls.filter(({ operation }) => operation === "files.put");
 
@@ -323,6 +335,17 @@ describe("adding to a session and taking out of it", () => {
     expect(await linkToSession(session, "rooms", PIER, true)).toBeNull();
     expect(await sessionsOf(ROOM)).toEqual([]);
     expect(await sessionsOf(ana)).toHaveLength(1);
+  });
+
+  it("asks the queue of the README's own folder, and brings its text here for each look", async () => {
+    harbor();
+    expect(await linkToSession(session, "rooms", PIER)).toBeNull();
+    expect(vi.mocked(filesReadonlyList).mock.calls).toEqual([
+      ["harbor", "harbor", `60-sessions/${HARBOR}`],
+    ]);
+    const readme = ["harbor", `file:harbor:harbor:${README}`];
+    // Before the change, and once more right before the write.
+    expect(vi.mocked(filesReadonlyGet).mock.calls).toEqual([readme, readme]);
   });
 
   it("writes nothing twice", async () => {
@@ -357,6 +380,15 @@ describe("adding to a session and taking out of it", () => {
     expect(sessionLinksStore.getState().round).toBeGreaterThan(round);
     expect(await linkToSession(session, "rooms", PIER)).toBeNull();
     expect(fake.at(README)).toContain("more\n");
+  });
+
+  it("writes nothing when the README moved on between its place and its text", async () => {
+    const fake = harbor();
+    fake.state.beforeRead = (times) => {
+      if (times === 1) fake.edit(README, `${before}more\n`);
+    };
+    expect(await linkToSession(session, "rooms", PIER)).toMatch(/has just changed/);
+    expect(puts(fake)).toEqual([]);
   });
 
   it.each([
@@ -396,34 +428,90 @@ describe("adding to a session and taking out of it", () => {
     expect(fake.at(README)).toBe(`---\nrooms: ["${PIER}"]\npeople: ["${ANA}"]\n---\n`);
   });
 
-  it("waits a little for a text the drive accepted, and never for good", async () => {
-    vi.useFakeTimers();
-    const fake = harbor();
-    // Accepted, and its row is late.
-    fake.state.put = () => ({ outcome: "accepted", late: true });
-    const first = linkToSession(session, "rooms", PIER);
-    const second = linkToSession(session, "people", ANA);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(await first).toBeNull();
-    fake.state.put = null;
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(puts(fake)).toHaveLength(1);
-    fake.edit(README, `---\nrooms: ["${PIER}"]\n---\n`);
-    await vi.advanceTimersByTimeAsync(300);
-    expect(await second).toBeNull();
-    expect(fake.at(README)).toBe(`---\nrooms: ["${PIER}"]\npeople: ["${ANA}"]\n---\n`);
+  describe("while the drive has not answered the last change", () => {
+    beforeEach(() => void vi.useFakeTimers());
+    afterEach(() => void vi.useRealTimers());
 
-    // The server refused it in the end: the next change goes on from what the drive holds.
-    fake.state.put = () => ({ outcome: "accepted", late: true });
-    const refused = linkToSession(session, "rooms", "matrix:roomid/quay:h");
-    await vi.advanceTimersByTimeAsync(0);
-    expect(await refused).toBeNull();
-    fake.state.put = null;
-    const next = linkToSession(session, "people", ANA, true);
-    await vi.advanceTimersByTimeAsync(6_000);
-    expect(await next).toBeNull();
-    expect(fake.at(README)).toBe(`---\nrooms: ["${PIER}"]\npeople: []\n---\n`);
-    vi.useRealTimers();
+    it("waits a little for it", async () => {
+      const fake = harbor();
+      fake.state.put = late;
+      expect(await linked(0, session, "rooms", PIER)).toBeNull();
+      fake.state.put = null;
+      const second = linkToSession(session, "people", ANA);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(puts(fake)).toHaveLength(1);
+      fake.edit(README, `---\nrooms: ["${PIER}"]\n---\n`);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(await second).toBeNull();
+      expect(fake.at(README)).toBe(`---\nrooms: ["${PIER}"]\npeople: ["${ANA}"]\n---\n`);
+    });
+
+    it("changes no text from before it, however often it is asked", async () => {
+      const fake = harbor();
+      fake.state.put = late;
+      expect(await linked(0, session, "rooms", PIER)).toBeNull();
+      fake.state.put = null;
+      for (const _ of [1, 2, 3]) {
+        expect(await linked(6_000, session, "people", ANA)).toMatch(NOT_BACK);
+      }
+      expect(puts(fake)).toHaveLength(1);
+      fake.edit(README, `---\nrooms: ["${PIER}"]\n---\n`);
+      expect(await linked(0, session, "people", ANA)).toBeNull();
+      expect(fake.at(README)).toBe(`---\nrooms: ["${PIER}"]\npeople: ["${ANA}"]\n---\n`);
+    });
+
+    it("knows it of each README, whichever was written last", async () => {
+      const BOAT = "60-sessions/active/2026-12-21-boat/README.md";
+      const readme = (path: string) => ({ domain: "harbor", path, title: "S", text: before });
+      const fake = drives(readme(README), readme(BOAT));
+      const boat = { ...session, node: `n:harbor:${BOAT}` };
+      fake.state.put = late;
+      expect(await linked(0, session, "rooms", PIER)).toBeNull();
+      expect(await linked(0, boat, "rooms", PIER)).toBeNull();
+      fake.state.put = null;
+      expect(await linked(6_000, session, "rooms", "matrix:roomid/quay:h")).toMatch(NOT_BACK);
+      expect(await linked(6_000, boat, "rooms", "matrix:roomid/quay:h")).toMatch(NOT_BACK);
+      expect(puts(fake)).toHaveLength(2);
+    });
+
+    it("goes on once another device wrote the README, though its text is the one from before", async () => {
+      const fake = harbor();
+      fake.state.put = late;
+      expect(await linked(0, session, "rooms", PIER)).toBeNull();
+      fake.state.put = null;
+      // Both arrived at once: ours, and another device's that took it back.
+      fake.edit(README, before);
+      expect(await linked(0, session, "people", ANA)).toBeNull();
+      expect(fake.at(README)).toContain(`people: ["${ANA}"]`);
+    });
+
+    it("is not held back for good by one the drive refused after it had waited in the queue", async () => {
+      const fake = harbor();
+      fake.state.put = () => ({ outcome: "queued" });
+      expect(await linked(0, session, "rooms", PIER)).toBeNull();
+      fake.state.put = null;
+      expect(await linked(6_000, session, "people", ANA)).toMatch(NOT_BACK);
+      expect(await linked(0, session, "people", ANA)).toBeNull();
+      expect(fake.at(README)).toContain(`people: ["${ANA}"]`);
+    });
+
+    it("remembers no more than the last of them", async () => {
+      const paths = Array.from(
+        { length: MOST_SENT + 1 },
+        (_, at) => `60-sessions/active/2026-12-20-s${at}/README.md`,
+      );
+      const fake = drives(
+        ...paths.map((path) => ({ domain: "harbor", path, title: "S", text: before })),
+      );
+      const of = (at: number) => ({ ...session, node: `n:harbor:${paths[at]}` });
+      fake.state.put = late;
+      for (const at of paths.keys()) {
+        expect(await linked(0, of(at), "rooms", PIER)).toBeNull();
+      }
+      fake.state.put = null;
+      expect(await linked(6_000, of(1), "rooms", "!x:h")).toMatch(NOT_BACK);
+      expect(await linked(0, of(0), "rooms", "!x:h")).toBeNull();
+    });
   });
 
   it("adds nothing that leads nowhere, and no note of another drive", async () => {

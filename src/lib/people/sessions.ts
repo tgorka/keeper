@@ -80,6 +80,8 @@ interface Entry {
   path: string;
   name: string;
   file: boolean;
+  /** Rises with every change of the entry on its drive, whoever makes it. */
+  revision: string;
   node: { id: string; title: string } | null;
 }
 
@@ -92,8 +94,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 function entryOf(raw: unknown): Entry[] {
   if (!isRecord(raw)) return [];
-  const { id, drive, path, name, kind, node } = raw;
-  if (![id, drive, path, name].every((text) => typeof text === "string")) return [];
+  const { id, drive, path, name, kind, node, revision } = raw;
+  if (![id, drive, path, name, revision].every((text) => typeof text === "string")) return [];
   const mark = isRecord(node) && typeof node.id === "string" ? node : null;
   return [
     {
@@ -102,6 +104,7 @@ function entryOf(raw: unknown): Entry[] {
       path: String(path),
       name: String(name),
       file: kind === "file",
+      revision: String(revision),
       node: mark && { id: String(mark.id), title: String(mark.title ?? "") },
     },
   ];
@@ -130,11 +133,14 @@ function directoryIn({ domain }: DomainVm, value: unknown): string | null {
   return typeof value === "string" && value.startsWith(own) ? value.slice(own.length) : null;
 }
 
-/** Where the document `node` stands: its entry and the folder that holds it, or `null`. */
-async function documentAt(
-  target: DomainVm,
-  node: string,
-): Promise<{ entry: Entry; folder: Folder } | null> {
+/** A document where it stands: its entry and the folder that holds it. */
+interface Place {
+  entry: Entry;
+  folder: Folder;
+}
+
+/** Where the document `node` stands, or `null`. */
+async function documentAt(target: DomainVm, node: string): Promise<Place | null> {
   const { rows } = await coreClient().call("graph.cypher", {
     target,
     query:
@@ -614,6 +620,8 @@ export async function sessionAt({
 const CHANGED =
   "This session's README has just changed. Look at what it lists now, and try once more if you still want to.";
 const ON_ITS_WAY = "Try again when it is on the drive.";
+const NOT_BACK =
+  "The last change made here has not come back from the drive yet, and this one could undo it. Try again in a moment.";
 const NOT_LISTED =
   "This session's README does not list it any more. The map shows that after the drive's next import.";
 const LISTED = "This session's README lists it already.";
@@ -622,28 +630,66 @@ const NOT_SAVED = "keeper could not change this session's README.";
 const NOT_ON_THE_MAP =
   "It is written in the README, but the map does not show it before the drive's next import.";
 
-/** How long the drive may take to answer a text it accepted. */
+/** How long a change waits for the one before it to come back from the drive, and between two looks. */
 const ARRIVES_MS = 5_000;
-/** The last README the drive accepted from here, and what it held before. */
-let last: { domain: string; entry: string; before: string } | null = null;
+const LOOK_MS = 250;
+/** The most READMEs in {@link sent}; the oldest goes first. */
+export const MOST_SENT = 50;
+/**
+ * The READMEs written from here that the drive was not yet seen to answer, each with the `revision` that
+ * was written `over`. While it still answers that one, its text is the one from before: a change of it
+ * would take the last one back. Any later revision ends that, also another device's with the same text.
+ */
+const sent = new Map<string, { over: string; accepted: boolean }>();
 /** One README after another: two at once would each write the text without the other's entry. */
 let writing: Promise<unknown> = Promise.resolve();
 
-/** The text the drive holds now, brought to this device first. */
-async function textOf(domain: string, entry: string): Promise<string> {
-  await filesReadonlyGet(domain, entry);
-  return (await filesReadonlyText(domain, entry)).text;
+const keyOf = (domain: string, entry: string) => JSON.stringify([domain, entry]);
+
+function remember(key: string, one: { over: string; accepted: boolean }): void {
+  sent.delete(key);
+  sent.set(key, one);
+  for (const oldest of sent.keys()) {
+    if (sent.size <= MOST_SENT) break;
+    sent.delete(oldest);
+  }
 }
 
-/** Once the drive answers what it accepted last: a text changed before that would be changed twice. */
-async function lastArrived(domain: string, entry: string): Promise<void> {
-  if (last?.domain !== domain || last.entry !== entry) return;
-  const { before } = last;
+/** The revision the drive answers for a document now; `null` when it is not there any more. */
+async function revisionOf(target: DomainVm, { entry, folder }: Place): Promise<string | null> {
+  const now = await folderAt(target, { entry: folder.id });
+  return now?.entries.find(({ id }) => id === entry.id)?.revision ?? null;
+}
+
+/** Whether the drive answers what was written here last, waiting a little for it. */
+async function lastIsBack(target: DomainVm, place: Place): Promise<boolean> {
+  const key = keyOf(target.domain, place.entry.id);
+  const last = sent.get(key);
+  if (last === undefined) return true;
   const untilMs = Date.now() + ARRIVES_MS;
-  while ((await textOf(domain, entry)) === before && Date.now() < untilMs) {
-    await new Promise((resolve) => setTimeout(resolve, 200));
+  while ((await revisionOf(target, place)) === last.over) {
+    if (Date.now() >= untilMs) {
+      // One that had waited in the queue may have been refused since, and nobody says so here: it holds
+      // the README back once and not for good.
+      if (!last.accepted) sent.delete(key);
+      return false;
+    }
+    await new Promise((resolve) => setTimeout(resolve, LOOK_MS));
   }
-  last = null;
+  sent.delete(key);
+  return true;
+}
+
+/** A document as the drive holds it now, its text brought to this device first. */
+async function readNow(
+  target: DomainVm,
+  place: Place,
+): Promise<{ revision: string; text: string } | null> {
+  const revision = await revisionOf(target, place);
+  if (revision === null) return null;
+  await filesReadonlyGet(target.domain, place.entry.id);
+  const { text } = await filesReadonlyText(target.domain, place.entry.id);
+  return { revision, text };
 }
 
 function base64Of(text: string): string {
@@ -711,18 +757,21 @@ async function write(
   const written = remove ? { entry: value } : await toWrite(target, drive, key, value);
   if (typeof written === "string") return written;
 
-  await lastArrived(domain, id);
-  const before = await textOf(domain, id);
-  const text = await sessionLinksEdit(before, key, written.entry, remove);
-  if (text === before) {
+  if (!(await lastIsBack(target, place))) return NOT_BACK;
+  const before = await readNow(target, place);
+  if (before === null) return NOT_FOUND;
+  const text = await sessionLinksEdit(before.text, key, written.entry, remove);
+  if (text === before.text) {
     // The map may still say otherwise: another device changed the file.
     if (remove) return NOT_LISTED;
     toast(LISTED);
     readAgain();
     return null;
   }
-  // `files.put` writes over whatever is there: it is read once more, right before.
-  if ((await textOf(domain, id)) !== before) {
+  // `files.put` takes no revision to write over, only what is there when it runs: it is read once more,
+  // right before.
+  const now = await readNow(target, place);
+  if (now?.revision !== before.revision || now.text !== before.text) {
     readAgain();
     return CHANGED;
   }
@@ -737,11 +786,11 @@ async function write(
     readAgain();
     return refusal;
   }
-  last = { domain, entry: id, before };
+  remember(keyOf(domain, id), { over: before.revision, accepted: put.outcome === "accepted" });
   try {
     const kept = await client.call("graph.edit", {
       target,
-      edit: { kind: "sync_document", node_id: node, before, text },
+      edit: { kind: "sync_document", node_id: node, before: before.text, text },
     });
     if (!kept.ok) toast(NOT_ON_THE_MAP);
   } catch (raw: unknown) {
@@ -797,7 +846,7 @@ export async function takeOut(
 
 /** Test-only: forget what was written here. */
 export function resetSessionLinksForTest(): void {
-  last = null;
+  sent.clear();
   writing = Promise.resolve();
   sessionLinksStore.setState({ round: 0 });
 }

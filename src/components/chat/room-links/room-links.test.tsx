@@ -11,7 +11,7 @@ vi.mock("sonner", () => ({ toast: Object.assign(vi.fn(), { error: vi.fn() }) }))
 vi.mock("@/lib/links/open-link", () => ({ openKeeperLink: vi.fn(async () => true) }));
 vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<typeof import("@/lib/ipc/client")>()),
-  filesReadonlyGet: vi.fn(async () => undefined),
+  filesReadonlyGet: vi.fn(),
   filesReadonlyList: vi.fn(async () => ({ queued: null })),
   filesReadonlyRoots: vi.fn(),
   filesReadonlyText: vi.fn(),
@@ -25,6 +25,7 @@ vi.mock("@/lib/ipc/messenger/session-links", () => ({ sessionLinksEdit: vi.fn() 
 import { toast } from "sonner";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import {
+  filesReadonlyGet,
   filesReadonlyRoots,
   filesReadonlyText,
   filesRoles,
@@ -51,6 +52,7 @@ const stone = (folder: string) =>
 function drives(...documents: FakeDocument[]) {
   const fake = sessionDrives(documents);
   resetCoreClientForTest({ call: fake.call } as unknown as CoreClient);
+  vi.mocked(filesReadonlyGet).mockImplementation(fake.get);
   vi.mocked(filesReadonlyText).mockImplementation(fake.text);
   vi.mocked(filesReadonlyRoots).mockResolvedValue(
     [...new Set(documents.map(({ domain }) => domain))].map((domain) => ({
@@ -77,7 +79,9 @@ beforeEach(() => {
   vi.mocked(filesRoles).mockClear().mockResolvedValue({ sessions: "60-sessions" });
   vi.mocked(toast.error).mockClear();
   vi.mocked(roomsAt).mockImplementation(async (addresses) => roomsAtFake([], addresses));
-  vi.mocked(sessionLinksEdit).mockImplementation(async (...edit) => editFake(...edit));
+  vi.mocked(sessionLinksEdit)
+    .mockClear()
+    .mockImplementation(async (...edit) => editFake(...edit));
 });
 afterEach(() => {
   cleanup();
@@ -198,6 +202,46 @@ describe("in keeper's main window", () => {
     );
     expect(screen.getByRole("option", { name: "2026-12-20-harbor" })).toBeVisible();
     expect(fake.at(README)).toBe("---\nrooms: []\n---\nnew\n");
+  });
+
+  /** Two clicks before the page is drawn again. */
+  const twice = (button: HTMLElement) =>
+    act(async () => {
+      button.click();
+      button.click();
+    });
+  const edits = () => vi.mocked(sessionLinksEdit).mock.calls.length;
+
+  it("adds once for two quick clicks, and may be asked again after a refusal", async () => {
+    const fake = harbor([]);
+    fake.state.put = () => ({ outcome: "refused", refused: "read_only" });
+    await show();
+    fireEvent.click(await screen.findByRole("button", { name: "Add to a session" }));
+    await twice(await screen.findByRole("option", { name: "2026-12-20-harbor" }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    await act(async () => {});
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(edits()).toBe(1);
+    fake.state.put = null;
+    fireEvent.click(screen.getByRole("option", { name: "2026-12-20-harbor" }));
+    await waitFor(() => expect(fake.at(README)).toContain(`rooms: ["${PIER}"]`));
+  });
+
+  it("takes out once for two quick clicks, and may be asked again after a refusal", async () => {
+    const fake = harbor([PIER]);
+    fake.state.put = () => ({ outcome: "refused", refused: "read_only" });
+    await show();
+    const out = await screen.findByRole("button", {
+      name: "Take the room out of 2026-12-20-harbor",
+    });
+    await twice(out);
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    await act(async () => {});
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(edits()).toBe(1);
+    fake.state.put = null;
+    fireEvent.click(out);
+    await waitFor(() => expect(fake.at(README)).toContain("rooms: []"));
   });
 
   it("takes the room out, in every way the README writes it", async () => {
