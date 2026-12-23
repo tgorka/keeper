@@ -846,6 +846,10 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
     let first = TimelineBatch {
         ops: reset,
         pagination: Some(status_sent),
+        thread: match &shows {
+            Shows::Room => None,
+            Shows::Thread(root) => Some(threads::name_of(&account_id, &room_id_str, root.as_str())),
+        },
     };
     if !sink(first) {
         tracing::info!(room_id = %room_id, "timeline channel closed before first batch");
@@ -900,7 +904,7 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
                         start.paged = false;
                     }
                 }
-                TimelineBatch { ops, pagination: None }
+                TimelineBatch { ops, ..TimelineBatch::default() }
             }
             paged = next_done(&mut filling) => {
                 filling = None;
@@ -950,7 +954,7 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
                         item_to_vm(item, &index, &own_user_id, &account_id, &room_id_str, view);
                     seen.correct(item, watch.missed.correct(item, vm))
                 });
-                TimelineBatch { ops, pagination: None }
+                TimelineBatch { ops, ..TimelineBatch::default() }
             }
             change = watch.next() => {
                 let draw = |item: &Arc<TimelineItem>| {
@@ -972,7 +976,7 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
                         items: mirror.iter().map(draw).collect(),
                     }],
                 };
-                TimelineBatch { ops, pagination: None }
+                TimelineBatch { ops, ..TimelineBatch::default() }
             }
         };
         shown.apply(&batch.ops);

@@ -15,7 +15,6 @@ use super::{AccountManager, TimelineSink};
 use crate::error::{CoreError, SendError};
 use crate::platform::Platform;
 use crate::timeline::Shows;
-use crate::vm::ThreadViewVm;
 
 /// A thread, by its account, its room and the event at its root.
 type Thread = (String, String, String);
@@ -59,8 +58,8 @@ fn root_named(account_id: &str, room_id: &RoomId, name: &str) -> Option<OwnedEve
 }
 
 impl AccountManager {
-    /// Open a view of a thread for view `view` of the room, and answer it with
-    /// what keeper calls the thread. `root_key` is the key of any message of the
+    /// Open a view of a thread for view `view` of the room, and answer the new view's
+    /// id; its first batch says what keeper calls the thread. `root_key` is the key of any message of the
     /// thread as `view` draws it — the one it begins with, an answer, whose first
     /// message may not be loaded, or one nobody answered yet — or the thread's own
     /// name, as a held answer carries it. No event id reaches the page for it.
@@ -78,7 +77,7 @@ impl AccountManager {
         view: u64,
         root_key: &str,
         sink: TimelineSink,
-    ) -> Result<ThreadViewVm, CoreError> {
+    ) -> Result<u64, CoreError> {
         let room: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
         let timeline = self.view_of(account_id, &room, view).await?;
         let root = match root_named(account_id, &room, root_key) {
@@ -93,10 +92,7 @@ impl AccountManager {
                     .ok_or(SendError::TargetNotFound)?
             }
         };
-        let thread = name_of(account_id, room.as_str(), root.as_str());
-        let view = self
-            .open_view(platform, account_id, room, Shows::Thread(root), sink)
-            .await?;
-        Ok(ThreadViewVm { view, thread })
+        self.open_view(platform, account_id, room, Shows::Thread(root), sink)
+            .await
     }
 }

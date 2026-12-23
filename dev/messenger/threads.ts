@@ -4,7 +4,6 @@
  * `?thread=failed`. The rig sends nothing, so nothing arrives in it.
  */
 import type { TimelineBatch, TimelineItemVm } from "@/lib/ipc/client";
-import type { ThreadViewVm } from "@/lib/ipc/gen/ThreadViewVm";
 import type { Handlers } from "./shape";
 
 /** Views of threads, apart from the ids the rig's rooms count up from one. */
@@ -35,7 +34,7 @@ function said(
   };
 }
 
-function openThread(payload: Record<string, unknown>): ThreadViewVm {
+function openThread(payload: Record<string, unknown>): number {
   const channel = payload.channel as { onmessage?: (batch: TimelineBatch) => void };
   const view = nextView++;
   const root = `${payload.roomId} ${payload.rootKey}`;
@@ -43,6 +42,7 @@ function openThread(payload: Record<string, unknown>): ThreadViewVm {
   names.set(root, name);
   const failed = new URLSearchParams(window.location.search).get("thread") === "failed";
   channel.onmessage?.({
+    thread: name,
     ops: [
       {
         op: "reset",
@@ -55,7 +55,7 @@ function openThread(payload: Record<string, unknown>): ThreadViewVm {
     ],
     pagination: failed ? { state: "failed", hitStart: false } : { state: "idle", hitStart: true },
   });
-  return { view, thread: name };
+  return view;
 }
 
 export const threadHandlers: Handlers = { thread_subscribe: openThread };

@@ -450,6 +450,7 @@ export function ConversationBody({
         }
         lastBatchKind.current = classifyBatch(b);
         timeline.getState().applyBatch(b);
+        threadName.current = timeline.getState().thread;
         // The back-pagination status rides on the stream: on the first batch,
         // then whenever it changed (102.6). Mirrored verbatim; Rust's own fill
         // of the window failing is the boundary's retriable error, which a
@@ -464,20 +465,19 @@ export function ConversationBody({
         setLoaded(true);
       }
     };
-    const opening: Promise<{ view: number; thread?: string }> =
+    const opening =
       threadView === null || threadKey === null
-        ? subscribeTimeline(accountId, roomId, onBatch).then((id) => ({ view: id }))
+        ? subscribeTimeline(accountId, roomId, onBatch)
         : subscribeThread(accountId, roomId, threadView, threadKey, onBatch);
     opening
-      .then(({ view: id, thread: name }) => {
+      .then((id) => {
         if (cancelled) {
           // Unmounted / room changed before the id resolved — tear down now.
           void unsubscribeTimeline(accountId, id);
           return;
         }
         subscriptionId = id;
-        threadName.current = name ?? null;
-        timeline.getState().opened(id, name);
+        timeline.getState().opened(id);
       })
       .catch((raw: unknown) => {
         logFailure("chat.subscribeTimeline")(raw);

@@ -1489,7 +1489,7 @@ pub enum TimelineOp {
 pub enum ThreadVm {
     /// The thread begins with it.
     Begins {
-        /// What keeper calls the thread, as [`ThreadViewVm::thread`] does.
+        /// What keeper calls the thread, as [`TimelineBatch::thread`] does.
         name: String,
         /// How many answers it has; a deleted one is not counted.
         answers: u32,
@@ -1498,7 +1498,7 @@ pub enum ThreadVm {
     },
     /// It is an answer in a thread.
     Answer {
-        /// What keeper calls the thread, as [`ThreadViewVm::thread`] does.
+        /// What keeper calls the thread, as [`TimelineBatch::thread`] does.
         name: String,
     },
 }
@@ -1515,19 +1515,6 @@ pub struct ThreadLastVm {
     /// When: ms since the Unix epoch (UTC).
     #[ts(type = "number")]
     pub timestamp: i64,
-}
-
-/// An open view of a thread (D-52).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct ThreadViewVm {
-    /// The view: its timeline subscription id, which every act in the thread names.
-    #[ts(type = "number")]
-    pub view: u64,
-    /// What keeper calls the thread while it runs (`thread-3`), as its held
-    /// answers do ([`HeldSendVm::thread`]). It says nothing about the event.
-    pub thread: String,
 }
 
 /// A batch of timeline ops delivered over the subscription's `Channel` (AD-8).
@@ -1547,6 +1534,13 @@ pub struct TimelineBatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub pagination: Option<PaginationStatusBatch>,
+    /// What keeper calls the thread this view shows while it runs (`thread-3`), on
+    /// the first batch of a thread's view and nowhere else (D-52). Its messages and
+    /// its held answers carry the same name ([`HeldSendVm::thread`]); it says nothing
+    /// about the event the thread begins with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub thread: Option<String>,
 }
 
 /// One member currently typing in the open room (Story 3.9, typing, AD-14,
@@ -2715,7 +2709,7 @@ pub struct HeldSendVm {
     pub filename: Option<String>,
     /// Whether it is a reply (Story 101.3, R432).
     pub reply: bool,
-    /// The thread it was written in, by the name [`ThreadViewVm::thread`] gives
+    /// The thread it was written in, by the name [`TimelineBatch::thread`] gives
     /// it; absent for a message of the room (D-52).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -8719,6 +8713,7 @@ mod tests {
                 },
             ],
             pagination: None,
+            thread: None,
         };
         let json = serde_json::to_string(&batch).expect("serialize batch");
         assert!(json.contains("\"ops\":"), "json was: {json}");

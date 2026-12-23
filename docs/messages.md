@@ -84,8 +84,8 @@ on a message nobody answered begins one. A bridged Slack channel's threads are M
 
 - **A thread is one more view** (`Shows::Thread`), opened by `thread_subscribe {accountId, roomId, view, rootKey, channel}`
   and closed by `timeline_unsubscribe`. `rootKey` is the key, in the room's view, of any message of the thread: the first
-  one, an answer whose first message is not loaded, or one nobody answered yet. It answers `{view, thread}`.
-- **`thread` is keeper's name for the thread** (`thread-3`), good while keeper runs. A message's `thread`, a held answer's
+  one, an answer whose first message is not loaded, or one nobody answered yet. It answers the view's id.
+- **`thread` is keeper's name for the thread** (`thread-3`), good while keeper runs. The first batch of its view says it. A message's `thread`, a held answer's
   and an undone one's carry the same name, so the page can tell they are one thread; no event id reaches it. A thread opens
   by its name as well.
 - **What is written there lands there.** The composer's one gate sends it with the thread's root, which keeper writes itself

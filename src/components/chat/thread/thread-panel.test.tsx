@@ -168,9 +168,10 @@ beforeEach(() => {
       threadBatch = onBatch;
       onBatch({
         ops: [{ op: "reset", items: IN_THE_THREAD }],
+        thread: NAME,
         pagination: { state: "idle", hitStart: true },
       });
-      return Promise.resolve({ view: THREAD_VIEW, thread: NAME });
+      return Promise.resolve(THREAD_VIEW);
     },
   );
   calls.subscribeOutbox.mockImplementation(

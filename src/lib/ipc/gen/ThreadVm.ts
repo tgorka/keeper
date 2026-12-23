@@ -6,7 +6,7 @@ import type { ThreadLastVm } from "./ThreadLastVm";
  */
 export type ThreadVm = { "kind": "begins", 
 /**
- * What keeper calls the thread, as [`ThreadViewVm::thread`] does.
+ * What keeper calls the thread, as [`TimelineBatch::thread`] does.
  */
 name: string, 
 /**
@@ -18,6 +18,6 @@ answers: number,
  */
 last: ThreadLastVm | null, } | { "kind": "answer", 
 /**
- * What keeper calls the thread, as [`ThreadViewVm::thread`] does.
+ * What keeper calls the thread, as [`TimelineBatch::thread`] does.
  */
 name: string, };

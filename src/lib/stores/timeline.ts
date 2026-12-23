@@ -45,12 +45,12 @@ export interface TimelineState {
    * act on them names (D-52), or `null` while none is open.
    */
   view: number | null;
-  /** What keeper calls the thread this view shows; `null` for a room's, and until it is open. */
+  /** What keeper calls the thread this view shows; `null` for a room's, and until its first batch. */
   thread: string | null;
   /** The thread open beside this room, or `null`. */
   beside: OpenThread | null;
-  /** The view was opened: its subscription answered `view`, and `thread` for a thread's. */
-  opened: (view: number, thread?: string) => void;
+  /** The view was opened: its subscription answered `view`. */
+  opened: (view: number) => void;
   /** Open `thread` beside the room, or close the one that is. */
   openBeside: (thread: OpenThread | null) => void;
   /** The thread opened by `key` is the one keeper calls `name`. */
@@ -68,7 +68,7 @@ export function createTimelineStore(): StoreApi<TimelineState> {
     view: null,
     thread: null,
     beside: null,
-    opened: (view, thread) => set({ view, thread: thread ?? null }),
+    opened: (view) => set({ view }),
     openBeside: (beside) => set({ beside }),
     nameBeside: (key, name) =>
       set(({ beside }) =>
@@ -79,6 +79,7 @@ export function createTimelineStore(): StoreApi<TimelineState> {
     applyBatch: (batch) =>
       set((state) => ({
         items: batch.ops.reduce(applyOp, state.items),
+        thread: batch.thread ?? state.thread,
       })),
     clear: () => set({ items: [], view: null, thread: null, beside: null }),
   }));

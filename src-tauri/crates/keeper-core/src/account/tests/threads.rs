@@ -95,11 +95,19 @@ async fn open_thread(person: &Person, view: u64, key: &str) -> (View, String) {
         .subscribe_thread(&platform, ACCOUNT, ROOM, view, key, sink)
         .await
         .expect("the thread");
-    let view = View {
-        id: opened.view,
-        drawn: Drawn { batches },
+    let drawn = Drawn { batches };
+    let name = |drawn: &Drawn| {
+        drawn
+            .batches
+            .lock()
+            .expect("batches")
+            .first()?
+            .thread
+            .clone()
     };
-    (view, opened.thread)
+    drawn.until("its name", |drawn| name(drawn).is_some()).await;
+    let name = name(&drawn).expect("just said");
+    (View { id: opened, drawn }, name)
 }
 
 async fn say(person: &Person, view: u64, said: &str) {
