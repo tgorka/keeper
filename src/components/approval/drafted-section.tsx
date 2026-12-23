@@ -4,7 +4,7 @@
  * pressed, and then exactly the text that stands there goes, once.
  */
 import { TriangleAlert } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
@@ -19,9 +19,12 @@ import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
 import { openRoom } from "@/lib/open-room";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import {
-  clearDrafted,
+  discardDrafted,
   editDrafted,
   goesFromApprovals,
+  rowsJustMoved,
+  rowsMoved,
+  sameRoom,
   sendDrafted,
   standingOf,
   textOf,
@@ -35,7 +38,10 @@ export const NO_SUCH_ROOM = "None of your accounts is in this room, so it cannot
 export const LIKE_A_COMMAND =
   "It begins with /, as a command in a chat does. Open the room and use it there, where it is sent as text, or change how it begins.";
 export const MAYBE_SENT =
-  "keeper stopped while it was sending this, so it may have gone. Look in the room before you send it again.";
+  "keeper stopped while it was sending this, or putting it into your message, so it may have gone. Look in the room before you send it again.";
+export const ACCOUNT_GONE =
+  "The account that would have sent this is no longer in its room. Choose who sends it.";
+export const ROOM_CHANGED = "Its room changed while you read this. Look again before you send it.";
 
 /** The section, and nothing at all while no program's draft waits. */
 export function DraftedSection() {
@@ -96,19 +102,38 @@ function DraftedCard({ draft }: { draft: MessagesDraftVm }) {
   const sending = useDrafted((state) => state.sending);
   const { phone } = useShellLayout();
   const headingId = useId();
-  const [account, setAccount] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
+  // The account that sends and its room, as the person read them. Only the person puts another in
+  // their place: one that is gone leaves nobody to send.
+  const [read, setRead] = useState<AddressedRoomVm | null>(null);
+  const [accountGone, setAccountGone] = useState(false);
+  const now = rooms?.find(
+    ({ accountId, roomId }) => accountId === read?.accountId && roomId === read.roomId,
+  );
+  if (rooms !== undefined && read !== null && now === undefined) {
+    setRead(null);
+    setAccountGone(true);
+  } else if (rooms?.length === 1 && read === null && !accountGone) {
+    // One account needs no question, the first time.
+    setRead(rooms[0]);
+  }
 
   const standing = standingOf(draft, sending);
   const text = textOf(draft, edits);
   const changed = text !== draft.text;
-  // Which of several accounts it goes from is the person's to say; one needs no question.
-  const room =
-    rooms?.length === 1 ? rooms[0] : rooms?.find(({ accountId }) => accountId === account);
-  const here = room ?? rooms?.[0];
+  const here = now ?? rooms?.[0];
+  const looksAgain = read !== null && now !== undefined && !sameRoom(read, now);
   const busy = standing === "sending";
   const size = phone ? "h-11" : undefined;
 
+  // What the person says of the room and the account, unless the press was meant for what stood here
+  // a moment ago. What it asked goes, and Send stands where that was.
+  const agree = (to: AddressedRoomVm | undefined) => {
+    if (to === undefined || rowsJustMoved()) return;
+    setRead(to);
+    setAccountGone(false);
+    rowsMoved();
+  };
   const send = async (to: AddressedRoomVm) => {
     setEditing(false);
     if (await sendDrafted(draft.id, to)) {
@@ -141,7 +166,7 @@ function DraftedCard({ draft }: { draft: MessagesDraftVm }) {
         {here !== undefined && (
           <p>
             {readersOf(here)}.
-            {rooms?.length === 1 && (
+            {rooms?.length === 1 && now !== undefined && (
               <>
                 {" "}
                 You send it as <AccountName accountId={here.accountId} />.
@@ -188,13 +213,14 @@ function DraftedCard({ draft }: { draft: MessagesDraftVm }) {
         )}
       </figure>
 
-      {rooms !== undefined && rooms.length > 1 && (
+      {accountGone && rooms?.length !== 0 && <Warns>{ACCOUNT_GONE}</Warns>}
+      {rooms !== undefined && (rooms.length > 1 || (accountGone && rooms.length > 0)) && (
         <div className="flex flex-col gap-2">
           <p id={`${headingId}-as`}>Which of your accounts sends it?</p>
           <RadioGroup
             aria-labelledby={`${headingId}-as`}
-            value={account ?? ""}
-            onValueChange={setAccount}
+            value={read?.accountId ?? ""}
+            onValueChange={(accountId) => agree(rooms.find((one) => one.accountId === accountId))}
             disabled={busy}
             className="gap-2"
           >
@@ -202,6 +228,16 @@ function DraftedCard({ draft }: { draft: MessagesDraftVm }) {
               <AccountChoice key={one.accountId} accountId={one.accountId} phone={phone} />
             ))}
           </RadioGroup>
+        </div>
+      )}
+      {looksAgain && read !== null && (
+        <div className="flex flex-wrap items-center gap-2">
+          <Warns>
+            {ROOM_CHANGED} It was <bdi>{read.name}</bdi>, {readersOf(read)}.
+          </Warns>
+          <Button type="button" variant="outline" className={size} onClick={() => agree(now)}>
+            I have looked
+          </Button>
         </div>
       )}
       {rooms !== undefined && rooms.length === 0 && <Warns>{NO_SUCH_ROOM}</Warns>}
@@ -214,8 +250,8 @@ function DraftedCard({ draft }: { draft: MessagesDraftVm }) {
             <Button
               type="button"
               className={size}
-              disabled={room === undefined || busy || !goesFromApprovals(text)}
-              onClick={() => room !== undefined && void send(room)}
+              disabled={read === null || looksAgain || busy || !goesFromApprovals(text)}
+              onClick={() => read !== null && void send(read)}
             >
               {busy ? "Sending…" : standing === "maybe_sent" ? "Send it again" : "Send"}
             </Button>
@@ -224,7 +260,10 @@ function DraftedCard({ draft }: { draft: MessagesDraftVm }) {
               variant="outline"
               className={size}
               disabled={busy}
-              onClick={() => setEditing((now) => !now)}
+              onClick={() => {
+                setEditing((now) => !now);
+                rowsMoved();
+              }}
             >
               {editing ? "Done" : "Edit"}
             </Button>
@@ -234,18 +273,16 @@ function DraftedCard({ draft }: { draft: MessagesDraftVm }) {
                 variant="ghost"
                 className={size}
                 disabled={busy}
-                onClick={() => editDrafted(draft.id, null)}
+                onClick={() => {
+                  editDrafted(draft.id, null);
+                  rowsMoved();
+                }}
               >
                 Undo my changes
               </Button>
             )}
             {here !== undefined && (
-              <Button
-                type="button"
-                variant="ghost"
-                className={size}
-                onClick={() => openRoom(room ?? here)}
-              >
+              <Button type="button" variant="ghost" className={size} onClick={() => openRoom(here)}>
                 Open the room
               </Button>
             )}
@@ -256,7 +293,7 @@ function DraftedCard({ draft }: { draft: MessagesDraftVm }) {
           variant="ghost"
           className={size}
           disabled={busy}
-          onClick={() => void clearDrafted(draft.id, "discarded")}
+          onClick={() => void discardDrafted(draft.id)}
         >
           Discard
         </Button>
@@ -285,7 +322,7 @@ function AccountChoice({ accountId, phone }: { accountId: string; phone: boolean
   );
 }
 
-function Warns({ children }: { children: string }) {
+function Warns({ children }: { children: ReactNode }) {
   return (
     <p role="status" className="flex items-start gap-2 text-foreground">
       <TriangleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-held" />

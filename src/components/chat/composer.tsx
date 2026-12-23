@@ -582,8 +582,11 @@ export function Composer({
     draftsStore.getState().mark(a, r, true);
   }, []);
 
-  /** Persist the queued draft now (trimmed-empty deletes the row). Fire-and-forget. */
-  const flushDraft = useCallback(() => {
+  /**
+   * Persist the queued draft now (trimmed-empty deletes the row). Fire-and-forget: it says itself what
+   * it could not do, and resolves once that is known.
+   */
+  const flushDraft = useCallback(async (): Promise<void> => {
     if (!matrixDrafts.current) return;
     if (draftSaveTimer.current !== null) {
       clearTimeout(draftSaveTimer.current);
@@ -619,6 +622,7 @@ export function Composer({
         setUnsavedDraft((unsaved) => (unsaved === key ? null : unsaved));
       }
     };
+    draftsStore.getState().mark(a, r, trimmed.length > 0);
     if (trimmed.length > 0) {
       // What another window wrote there since is set aside first (D-52). The save waits for nothing:
       // read too late, the row is this text, and nothing is.
@@ -627,11 +631,10 @@ export function Composer({
         logFailure("composer.loadDraft"),
       );
       unsent.current.row(trimmed);
-      void saveDraft(a, r, trimmed).then(landed, failed("composer.saveDraft"));
+      await saveDraft(a, r, trimmed).then(landed, failed("composer.saveDraft"));
     } else {
-      void leaveRow(a, r).then(landed, failed("composer.clearDraft"));
+      await leaveRow(a, r).then(landed, failed("composer.clearDraft"));
     }
-    draftsStore.getState().mark(a, r, trimmed.length > 0);
   }, [leaveRow]);
 
   /**
@@ -982,9 +985,11 @@ export function Composer({
         setCommandNote(null);
         scheduleDraftSave(text);
         composer.getState().requestFocus();
+        // Kept at once: until it is, the draft it came from is all there is of it.
+        return flushDraft();
       },
     });
-  }, [composer, scheduleDraftSave]);
+  }, [composer, scheduleDraftSave, flushDraft]);
 
   const hasAttachments = attachments.length > 0;
   // Send is enabled when there is a trimmed body OR at least one pending

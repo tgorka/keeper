@@ -35,15 +35,15 @@ describe("a text as long as one may be", () => {
 
 describe("mentions", () => {
   it.each([
-    ["@room the build is green, @ana:example.org!", ["@room", "@ana:example.org"]],
-    ["<!channel> and <@U123>", ["<!channel>", "<@U123>"]],
-    ["(@zoë) and @zoë.", ["@zoë"]],
-    ["write to ana@example.org", []],
-    // A room is called by the word, whatever stands before it.
-    [".@room -@ana x@everyone", ["@room", "@ana", "@everyone"]],
-    ["an @ alone", []],
-  ])("%s", (text, called) => {
-    expect(mentions(text)).toEqual(called);
+    ["@ana:example.org and (@zoë), then @zoë.", [], ["@ana:example.org", "@zoë"]],
+    ["<@U123> and <!subteam^S1>", [], ["<@U123>", "<!subteam^S1>"]],
+    ["write to ana@example.org, or an @ alone", [], []],
+    // A room is called by the word, whatever stands before it and in any letters.
+    [".@room -@ana x@everyone", ["@room", "@everyone"], ["@ana"]],
+    ["@Room @ROOM <!channel> <!Channel|all of you> @channel", ["@room", "@channel"], []],
+    ["@roomies, @allan", [], ["@roomies", "@allan"]],
+  ])("%s", (text, everybody, others) => {
+    expect(mentions(text)).toEqual({ everybody, others });
   });
 });
 

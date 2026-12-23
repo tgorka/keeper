@@ -18,8 +18,11 @@ export type ComposerStands = "free" | "text" | "editing" | "busy";
 export interface ComposerField {
   /** What stands there now. */
   stands(): Promise<ComposerStands>;
-  /** Put `text` there, in place of what stands: the person said so, or nothing did. */
-  put(text: string): void;
+  /**
+   * Put `text` there, in place of what stands: the person said so, or nothing did. Resolves once it is
+   * kept as their unsent text, or the composer said that it could not be.
+   */
+  put(text: string): Promise<void>;
 }
 
 const fields = new WeakMap<StoreApi<ComposerState>, ComposerField>();

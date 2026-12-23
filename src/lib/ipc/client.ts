@@ -1615,9 +1615,17 @@ export async function listPendingDrafts(): Promise<ApprovalDraftVm[]> {
  * 7.3). Resolves once enqueued; the local echo arrives over the existing timeline
  * subscription. Rejects with the {@link IpcError} envelope on an enqueue failure —
  * callers MUST retain the draft on rejection so a failed send never loses text.
+ *
+ * `address` is the room's as a program's draft names it (D-52): Rust then refuses unless it leads to
+ * `roomId` on `accountId` still. The person's own draft has none.
  */
-export async function approveDraft(accountId: string, roomId: string, body: string): Promise<void> {
-  await invoke<void>("approve_draft", { accountId, roomId, body });
+export async function approveDraft(
+  accountId: string,
+  roomId: string,
+  body: string,
+  address: string | null = null,
+): Promise<void> {
+  await invoke<void>("approve_draft", { accountId, roomId, body, address });
 }
 
 /**

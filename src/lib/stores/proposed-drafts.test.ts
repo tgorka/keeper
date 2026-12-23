@@ -16,17 +16,25 @@ vi.mock("sonner", () => ({ toast: Object.assign(said, { error: said }) }));
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import { approveDraft, invoke } from "@/lib/ipc/client";
 import type { AddressedRoomVm } from "@/lib/ipc/gen/AddressedRoomVm";
+import type { InboxRoomVm } from "@/lib/ipc/gen/InboxRoomVm";
 import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
+import { accountsStore } from "@/lib/stores/accounts";
+import { roomsStore } from "@/lib/stores/rooms";
+import { draftFixture, draftsFake } from "../../../dev/messenger/drafts";
 import {
   BETWEEN_MS,
-  clearDrafted,
+  DRAFTED_NOT_TAKEN,
+  DRAFTED_STILL_WAITS,
+  discardDrafted,
   editDrafted,
   followDrafted,
   proposedDraftsStore,
   RIPE_MS,
   resetDraftedForTest,
+  restForTest,
   sendDrafted,
   standingOf,
+  takeDrafted,
 } from "./proposed-drafts";
 
 const ROOM = "matrix:roomid/team:h";
@@ -37,74 +45,58 @@ const team: AddressedRoomVm = {
   network: "Slack",
   members: 12,
 };
-const draft = (id: string, more: Partial<MessagesDraftVm> = {}): MessagesDraftVm => ({
-  id,
-  room: ROOM,
-  text: `text of ${id}`,
-  session: null,
-  from: null,
-  door: "mcp",
-  atMs: 5,
-  state: "waiting",
-  ...more,
-});
+const draft = (id: string, more: Partial<MessagesDraftVm> = {}) =>
+  draftFixture(id, { room: ROOM, text: `text of ${id}`, ...more });
 
-/** keeper's module: the list, its revision, and every step it was told. */
-let list: MessagesDraftVm[];
-let revision: number;
-let steps: string[];
+let keeper: ReturnType<typeof draftsFake>;
+/** What the operation, or the step of `messages.settle`, is refused with. */
 let refuse: Partial<Record<string, unknown>>;
-let waits: ((value: unknown) => void)[];
-const answer = () => ({ revision, drafts: list });
+/** The person's accounts in each room now, and how an answer about them comes. */
+let rooms: Record<string, AddressedRoomVm[]>;
+let looked: string[][];
+let answering: <T>(answer: T) => Promise<T>;
+let polls: number;
 
 const later = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
 const state = () => proposedDraftsStore.getState();
 const ids = () => state().drafts?.map(({ id }) => id);
-
-function moved(next: MessagesDraftVm[]) {
-  list = next;
-  revision += 1;
-  for (const wake of waits.splice(0)) wake(answer());
+/** The list is read and its rooms are looked up, and the rows came to rest. */
+async function followed() {
+  const stop = followDrafted();
+  await later();
+  restForTest();
+  return stop;
 }
 
 beforeEach(() => {
   vi.useFakeTimers({ now: 1_000_000 });
   resetDraftedForTest();
   said.mockReset();
-  list = [draft("d1"), draft("d2")];
-  revision = 1;
-  steps = [];
+  keeper = draftsFake([draft("d1"), draft("d2")]);
   refuse = {};
-  waits = [];
+  rooms = { [ROOM]: [team] };
+  looked = [];
+  answering = async (answer) => answer;
+  polls = 0;
   vi.mocked(approveDraft).mockReset().mockResolvedValue(undefined);
   vi.mocked(invoke)
     .mockReset()
     .mockImplementation(async (command, args) => {
       expect(command).toBe("rooms_at");
       const { addresses } = args as { addresses: string[] };
-      return addresses.map((address) => ({
-        address,
-        uri: address,
-        rooms: address === ROOM ? [team] : [],
-      }));
+      looked.push(addresses);
+      return await answering(
+        addresses.map((address) => ({ address, uri: address, rooms: rooms[address] ?? [] })),
+      );
     });
   resetCoreClientForTest({
-    call: async (operation: string, input: { draft: string; step: string; revision: number }) => {
-      const step = operation === "messages.settle" ? input.step : operation;
-      if (refuse[step] !== undefined) throw refuse[step];
-      if (operation === "messages.drafts") return answer();
-      if (operation === "messages.next") {
-        if (input.revision !== revision) return answer();
-        return await new Promise((resolve) => waits.push(resolve));
-      }
-      steps.push(`${input.draft} ${step}`);
-      const next = list.flatMap((one) => {
-        if (one.id !== input.draft) return [one];
-        if (step === "sending") return [{ ...one, state: "sending" as const }];
-        return step === "failed" ? [{ ...one, state: "waiting" as const }] : [];
-      });
-      moved(next);
-      return { revision };
+    call: async (operation: string, input: { step: string }) => {
+      if (operation === "messages.next") polls += 1;
+      const refused = refuse[operation === "messages.settle" ? input.step : operation];
+      if (refused !== undefined) throw refused;
+      const answer = await keeper.operations[operation](input);
+      if (refuse[operation] !== undefined) throw refuse[operation];
+      return answer;
     },
   } as unknown as CoreClient);
 });
@@ -112,6 +104,8 @@ beforeEach(() => {
 afterEach(() => {
   resetDraftedForTest();
   resetCoreClientForTest();
+  accountsStore.getState().clear();
+  roomsStore.getState().clear();
   vi.useRealTimers();
 });
 
@@ -121,18 +115,18 @@ describe("reading", () => {
     await later();
     expect(ids()).toEqual(["d1", "d2"]);
     expect(state().rooms[ROOM]).toEqual([team]);
-    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(looked).toEqual([[ROOM]]);
     await later(BETWEEN_MS);
-    moved([...list, draft("d3", { room: "matrix:roomid/other:h" })]);
+    keeper.leave(draft("d3", { room: "matrix:roomid/other:h" }));
     await later();
     expect(ids()).toEqual(["d1", "d2", "d3"]);
     expect(state().rooms["matrix:roomid/other:h"]).toEqual([]);
     first();
     second();
     await later(BETWEEN_MS);
-    const waiting = waits.length;
+    const before = polls;
     await later(120_000);
-    expect(waits.length).toBe(waiting);
+    expect(polls).toBe(before);
   });
 
   it("holds nothing where keeper has no drafts, and says nothing of it", async () => {
@@ -154,37 +148,113 @@ describe("reading", () => {
     const lost = { code: "UNAVAILABLE", reason: "core_not_attached", message: "Not attached." };
     refuse["messages.next"] = lost;
     refuse["messages.drafts"] = lost;
-    moved(list);
+    keeper.leave(draft("d3"));
     await later(BETWEEN_MS);
     expect(state()).toMatchObject({ failed: "Not attached." });
     expect(ids()).toEqual(["d1", "d2"]);
     refuse = {};
     await later(60_000);
     expect(state().failed).toBeNull();
+    expect(ids()).toEqual(["d1", "d2", "d3"]);
+    stop();
+  });
+
+  it("shows the newest lookup of a room, whichever answer comes last", async () => {
+    const stop = await followed();
+    const waits: (() => void)[] = [];
+    answering = (answer) => new Promise((resolve) => waits.push(() => resolve(answer)));
+    accountsStore.setState({ accounts: [] });
+    rooms[ROOM] = [{ ...team, accountId: "b" }];
+    accountsStore.setState({ accounts: [] });
+    expect(waits).toHaveLength(2);
+    waits[1]();
+    await later();
+    waits[0]();
+    await later();
+    expect(state().rooms[ROOM].map(({ accountId }) => accountId)).toEqual(["b"]);
+    stop();
+  });
+
+  it("looks a room up again once the inbox names it otherwise, and for nothing less", async () => {
+    const stop = await followed();
+    const row = (displayName: string, lastMessage: string) =>
+      ({
+        accountId: "a",
+        roomId: "!team:h",
+        displayName,
+        network: "Slack",
+        lastMessage,
+      }) as InboxRoomVm;
+    roomsStore.setState({ rooms: [row("Team", "one")] });
+    await later(1_000);
+    const before = looked.length;
+    roomsStore.setState({ rooms: [row("Team", "two")] });
+    await later(1_000);
+    expect(looked).toHaveLength(before);
+    rooms[ROOM] = [{ ...team, name: "Everybody" }];
+    roomsStore.setState({ rooms: [row("Everybody", "two")] });
+    await later(1_000);
+    expect(state().rooms[ROOM][0].name).toBe("Everybody");
+    stop();
+  });
+});
+
+describe("the rows under the pointer", () => {
+  /** Whether a press of Send on the first draft does anything now. */
+  const pressed = async () => {
+    const before = keeper.steps.length;
+    const { rooms: held } = state();
+    await sendDrafted("d1", held[ROOM][0]);
+    return keeper.steps.length > before;
+  };
+
+  it("rest for a moment after a draft came, went, or its room said more", async () => {
+    const stop = await followed();
+    keeper.leave(draft("d3"));
+    await later(BETWEEN_MS);
+    expect(ids()).toEqual(["d1", "d2", "d3"]);
+    expect(await pressed()).toBe(false);
+    await later(RIPE_MS);
+    await discardDrafted("d3");
+    expect(await pressed()).toBe(false);
+    await later(RIPE_MS);
+    rooms[ROOM] = [{ ...team, name: "A much longer name than before" }];
+    accountsStore.setState({ accounts: [] });
+    await later();
+    expect(await pressed()).toBe(false);
+    await later(RIPE_MS);
+    expect(await pressed()).toBe(true);
+    stop();
+  });
+
+  it("do not rest again for an answer that says what is there", async () => {
+    const stop = await followed();
+    accountsStore.setState({ accounts: [] });
+    await later();
+    expect(await pressed()).toBe(true);
     stop();
   });
 });
 
 describe("sending", () => {
   it("says that it begins, sends what is shown to the account chosen, and says that it went", async () => {
-    const stop = followDrafted();
-    await later();
+    const stop = await followed();
     editDrafted("d1", "my words");
     const order: string[] = [];
     vi.mocked(approveDraft).mockImplementation(async (...args) => {
-      order.push(...steps, args.join(" "));
+      order.push(...keeper.steps, args.join(" "));
     });
-    await sendDrafted("d1", team);
-    expect(order).toEqual(["d1 sending", "a !team:h my words"]);
-    expect(steps).toEqual(["d1 sending", "d1 sent"]);
+    expect(await sendDrafted("d1", team)).toBe(true);
+    // The address goes along: Rust looks once more whether it leads there.
+    expect(order).toEqual(["d1 sending", `a !team:h my words ${ROOM}`]);
+    expect(keeper.steps).toEqual(["d1 sending", "d1 sent"]);
     expect(ids()).toEqual(["d2"]);
     expect(state().edits).toEqual({});
     stop();
   });
 
   it("sends once however often it is pressed", async () => {
-    const stop = followDrafted();
-    await later();
+    const stop = await followed();
     await Promise.all([sendDrafted("d1", team), sendDrafted("d1", team)]);
     await sendDrafted("d1", team);
     expect(approveDraft).toHaveBeenCalledTimes(1);
@@ -192,12 +262,11 @@ describe("sending", () => {
   });
 
   it("does nothing with the draft that takes the place of one that went", async () => {
-    const stop = followDrafted();
-    await later();
+    const stop = await followed();
     await sendDrafted("d1", team);
     // The second half of a double click.
     await sendDrafted("d2", team);
-    await clearDrafted("d2", "discarded");
+    await discardDrafted("d2");
     expect(approveDraft).toHaveBeenCalledTimes(1);
     expect(ids()).toEqual(["d2"]);
     await later(RIPE_MS);
@@ -206,9 +275,34 @@ describe("sending", () => {
     stop();
   });
 
+  it.each([
+    ["the account left it", []],
+    ["another account is in it now", [{ ...team, accountId: "b" }]],
+    ["it has another name", [{ ...team, name: "Everybody" }]],
+    ["more people read it", [{ ...team, members: 400 }]],
+  ])("sends nothing where the room is not what the person read: %s", async (_, now) => {
+    const stop = await followed();
+    // Nobody told this window yet.
+    rooms[ROOM] = now;
+    expect(await sendDrafted("d1", team)).toBe(false);
+    expect([keeper.steps, vi.mocked(approveDraft).mock.calls]).toEqual([[], []]);
+    // The card has the new answer to say.
+    expect(state().rooms[ROOM]).toEqual(now);
+    stop();
+  });
+
+  it("sends nothing where the room cannot be looked at", async () => {
+    const stop = await followed();
+    answering = async () => {
+      throw { code: "internal", message: "Locked." };
+    };
+    expect(await sendDrafted("d1", team)).toBe(false);
+    expect([keeper.steps, said.mock.calls]).toEqual([[], [["Locked."]]]);
+    stop();
+  });
+
   it("sends nothing where keeper did not take note of it first", async () => {
-    const stop = followDrafted();
-    await later();
+    const stop = await followed();
     refuse.sending = { code: "NOT_FOUND", reason: "unknown_draft", message: "No such draft." };
     await sendDrafted("d1", team);
     expect(approveDraft).not.toHaveBeenCalled();
@@ -218,74 +312,107 @@ describe("sending", () => {
   });
 
   it("keeps the draft, with what the person changed, when it could not be sent", async () => {
-    const stop = followDrafted();
-    await later();
+    const stop = await followed();
     editDrafted("d1", "my words");
     vi.mocked(approveDraft).mockRejectedValue(new Error("offline"));
     await sendDrafted("d1", team);
     await later(BETWEEN_MS);
-    expect(steps).toEqual(["d1 sending", "d1 failed"]);
+    expect(keeper.steps).toEqual(["d1 sending", "d1 failed"]);
     expect(ids()).toEqual(["d1", "d2"]);
     expect(state().edits).toEqual({ d1: "my words" });
     expect(said).toHaveBeenCalledTimes(1);
     stop();
   });
 
-  it("asks of one that went but could not be noted, and of one another start was sending", async () => {
-    const stop = followDrafted();
-    await later();
+  it("is being sent until keeper says otherwise, and asks once nobody ended it", async () => {
+    const stop = await followed();
     refuse.sent = { code: "UNAVAILABLE", reason: "disconnected", message: "gone" };
     await sendDrafted("d1", team);
     await later(BETWEEN_MS);
-    const [one] = state().drafts ?? [];
-    expect([one.state, standingOf(one, state().sending)]).toEqual(["sending", "maybe_sent"]);
+    const stands = () => standingOf(state().drafts?.[0] as MessagesDraftVm, state().sending);
+    expect(stands()).toBe("sending");
+    // Nothing is done with it meanwhile: whoever began may still be about it.
+    await sendDrafted("d1", team);
+    expect(approveDraft).toHaveBeenCalledTimes(1);
+    keeper.lapse("d1");
+    await later(BETWEEN_MS);
+    expect(stands()).toBe("maybe_sent");
     // Pressed again on purpose, it is sent again: the person was asked.
     refuse = {};
+    restForTest();
     await sendDrafted("d1", team);
-    expect(steps).toEqual(["d1 sending", "d1 failed", "d1 sending", "d1 sent"]);
+    expect(approveDraft).toHaveBeenCalledTimes(2);
+    expect(ids()).toEqual(["d2"]);
     stop();
   });
 
   it("sends nothing empty, and nothing that a composer would run", async () => {
-    const stop = followDrafted();
-    await later();
+    const stop = await followed();
     for (const text of ["  \n", "/leave", " /me waves\n"]) {
       editDrafted("d1", text);
       expect(await sendDrafted("d1", team)).toBe(false);
     }
-    expect(steps).toEqual([]);
+    expect(keeper.steps).toEqual([]);
     stop();
   });
 });
 
-describe("clearing", () => {
-  it("clears one at once, and one that went by saying that it went", async () => {
-    const stop = followDrafted();
-    await later();
-    await clearDrafted("d1", "discarded");
-    expect([steps, ids()]).toEqual([["d1 discarded"], ["d2"]]);
-    moved([draft("d2", { state: "sending" })]);
-    await later(RIPE_MS);
-    await clearDrafted("d2", "discarded");
-    expect(steps).toEqual(["d1 discarded", "d2 sent"]);
-    stop();
-  });
-
-  it("clears it once however often it is pressed", async () => {
-    const stop = followDrafted();
-    await later();
-    const pressed = [clearDrafted("d1", "discarded"), clearDrafted("d1", "discarded")];
-    expect(await Promise.all(pressed)).toEqual([true, false]);
-    expect(steps).toEqual(["d1 discarded"]);
+describe("taking", () => {
+  it("places it only after keeper held it, and is then rid of it", async () => {
+    const stop = await followed();
+    const order: string[] = [];
+    await takeDrafted("d1", async () => {
+      order.push(...keeper.steps, "placed");
+      return true;
+    });
+    expect(order).toEqual(["d1 sending", "placed"]);
+    expect(keeper.steps).toEqual(["d1 sending", "d1 taken"]);
+    expect(ids()).toEqual(["d2"]);
     expect(said).not.toHaveBeenCalled();
     stop();
   });
 
-  it("keeps it on the list when it could not be cleared", async () => {
-    const stop = followDrafted();
-    await later();
+  it("places nothing that is being sent elsewhere, though this window does not know it yet", async () => {
+    const stop = await followed();
+    await keeper.operations["messages.settle"]({ draft: "d1", step: "sending" });
+    expect(state().drafts?.[0].state).toBe("waiting");
+    const put = vi.fn(async () => true);
+    await takeDrafted("d1", put);
+    expect(put).not.toHaveBeenCalled();
+    expect(said).toHaveBeenCalledWith(DRAFTED_NOT_TAKEN);
+    stop();
+  });
+
+  it.each([
+    ["is not wanted there any more", async () => false],
+    ["could not be placed", () => Promise.reject(new Error("no field"))],
+  ])("lets it wait again, and says where, when it %s", async (_, put) => {
+    const stop = await followed();
+    editDrafted("d1", "my words");
+    await takeDrafted("d1", put);
+    await later(BETWEEN_MS);
+    expect(keeper.steps).toEqual(["d1 sending", "d1 failed"]);
+    expect(state().drafts?.[0]).toMatchObject({ id: "d1", state: "waiting" });
+    expect(state().edits).toEqual({ d1: "my words" });
+    expect(said).toHaveBeenCalledWith(DRAFTED_STILL_WAITS);
+    stop();
+  });
+});
+
+describe("discarding", () => {
+  it("takes it off at once, and once however often it is pressed", async () => {
+    const stop = await followed();
+    const pressed = [discardDrafted("d1"), discardDrafted("d1")];
+    expect(await Promise.all(pressed)).toEqual([true, false]);
+    expect([keeper.steps, ids()]).toEqual([["d1 discarded"], ["d2"]]);
+    expect(said).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("keeps it on the list when it could not be taken off", async () => {
+    const stop = await followed();
     refuse.discarded = { code: "INTERNAL", reason: "drafts_store", message: "The disk is full." };
-    expect(await clearDrafted("d1", "discarded")).toBe(false);
+    expect(await discardDrafted("d1")).toBe(false);
     expect(ids()).toEqual(["d1", "d2"]);
     expect(said).toHaveBeenCalledWith("The disk is full.");
     stop();

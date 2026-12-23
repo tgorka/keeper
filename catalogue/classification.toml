@@ -489,7 +489,7 @@ sha256 = "8894b135f4f2283b8f7990750893b2062105cd4aed5121ba1c4693dcdd1c96b4"
 id = "messages.draft"
 change = "added"
 reviewer = "companion E05 S1 (keeper-messages-api), Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18), and an independent security review of the door comes before the merge of companion E05 S5, which builds it"
-reason = "write (D-52): a program on this computer leaves the text of a message for one room it names, kept on this device until the person sends, uses or discards it; proposal \"itself\", so it waits in every write mode and is refused while wire.writes refuses; scope App, no domain named, so no line in proposals.jsonl; it sends nothing, and its answer is the draft's id and \"waiting\" whether or not the room exists; through the browser's door it is an unknown id (WireDispatcher::door_reach), and the three operations about waiting drafts are secret or decide; not built yet: it answers unavailable; wire_forbid []"
+reason = "write (D-52): a program on this computer leaves the text of a message for one room it names, kept on this device until the person sends, uses or discards it; proposal \"itself\", so it waits in every write mode and is refused while wire.writes refuses; scope App, no domain named, so no line in proposals.jsonl; it sends nothing, and its answer is the draft's id and \"waiting\" whether or not the room exists; through the browser's door it is an unknown id (WireDispatcher::door_reach), and the three operations about waiting drafts are secret or decide; a refusal is about its own input or a limit (16 KiB, 20 waiting, the redactor); wire_forbid []"
 sha256 = "1e5b561ddc59a03902f4c7ef02bb9a0e9aed0c0fc11da45557d88faf797fbc3e"
 
 [[classified]]

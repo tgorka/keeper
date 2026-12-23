@@ -24,7 +24,10 @@ const LINK = new RegExp(
  * address; and the marks Slack and Discord keep a call in.
  */
 const MENTION =
-  /<[!@#][^>\s]+>|@(?:room|here|channel|everyone)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])@[\p{L}\p{N}_](?:[\p{L}\p{N}._=/+:-]*[\p{L}\p{N}_])?/gu;
+  /<[!@#][^>\s]+>|@(?:room|here|channel|everyone|all)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])@[\p{L}\p{N}_](?:[\p{L}\p{N}._=/+:-]*[\p{L}\p{N}_])?/giu;
+/** One of {@link MENTION} that calls everybody: a chat program looks at no capitals, nor at a label. */
+const WHOLE_ROOM =
+  /^(?:@(room|here|channel|everyone|all)|<!(room|here|channel|everyone)(?:\|[^>]*)?>)$/iu;
 
 /** `link` without what ends a sentence and not an address. */
 function trimmed(link: string): string {
@@ -53,9 +56,22 @@ export function linkHosts(text: string): string[] {
   return [...new Set(links.map(hostOf))];
 }
 
-/** Whom `text` calls, each once, in the order they stand. */
-export function mentions(text: string): string[] {
-  return [...new Set([...text.matchAll(MENTION)].map(([mention]) => mention))];
+export interface Mentions {
+  /** The words that call everybody in the room, each once: a handful at most. */
+  everybody: string[];
+  /** Whom else it calls, each once, in the order they stand. */
+  others: string[];
+}
+
+/** Whom `text` calls. */
+export function mentions(text: string): Mentions {
+  const [everybody, others] = [new Set<string>(), new Set<string>()];
+  for (const [mention] of text.matchAll(MENTION)) {
+    const whole = WHOLE_ROOM.exec(mention);
+    if (whole === null) others.add(mention);
+    else everybody.add(`@${(whole[1] ?? whole[2]).toLowerCase()}`);
+  }
+  return { everybody: [...everybody], others: [...others] };
 }
 
 /**

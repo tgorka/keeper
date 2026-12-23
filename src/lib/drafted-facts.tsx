@@ -58,15 +58,26 @@ export function readersOf({ network, members }: AddressedRoomVm): string {
   return `${network ?? "Matrix"}, ${readers}${members === 0 ? "" : " in it"}`;
 }
 
-function Listed({ words, icon, items }: { words: string; icon: ReactNode; items: string[] }) {
+/** `items` after `words`; of more than `most` the number of the others is said. */
+function Listed({
+  words,
+  icon,
+  items,
+  most = LISTED,
+}: {
+  words: string;
+  icon: ReactNode;
+  items: string[];
+  most?: number;
+}) {
   if (items.length === 0) return null;
-  const more = items.length - LISTED;
+  const more = items.length - most;
   return (
     <span className="inline-flex min-w-0 max-w-full items-start gap-1.5">
       <span className="mt-0.5 shrink-0 text-held [&_svg]:size-3.5">{icon}</span>
       <span className="min-w-0">
         {words}{" "}
-        {items.slice(0, LISTED).map((item, at) => (
+        {items.slice(0, most).map((item, at) => (
           <span key={item}>
             {at > 0 && ", "}
             <Theirs>{item}</Theirs>
@@ -80,16 +91,24 @@ function Listed({ words, icon, items }: { words: string; icon: ReactNode; items:
 
 /** Where the links in `text` lead and whom it calls; nothing where it does neither. */
 export function LeadsAndCalls({ text, className }: { text: string; className?: string }) {
-  const [hosts, called] = [linkHosts(text), mentions(text)];
-  if (hosts.length === 0 && called.length === 0) return null;
+  const hosts = linkHosts(text);
+  const { everybody, others } = mentions(text);
+  if (hosts.length + everybody.length + others.length === 0) return null;
   return (
     <p className={cn("flex flex-wrap gap-x-4 gap-y-1", className)}>
+      {/* First, and never among those only counted: it reaches the most people. */}
+      <Listed
+        words="It calls everybody in the room:"
+        icon={<AtSign aria-hidden="true" />}
+        items={everybody}
+        most={everybody.length}
+      />
       <Listed
         words={hosts.length === 1 ? "A link to" : "Links to"}
         icon={<Link2 aria-hidden="true" />}
         items={hosts}
       />
-      <Listed words="It calls" icon={<AtSign aria-hidden="true" />} items={called} />
+      <Listed words="It calls" icon={<AtSign aria-hidden="true" />} items={others} />
     </p>
   );
 }

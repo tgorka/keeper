@@ -119,20 +119,31 @@ what it is told, is in [local-api.md](local-api.md#a-draft-of-a-message-messages
   person reads is what is kept and what is sent.
 - **In Approvals** (`src/components/approval/drafted-section.tsx`). Above Send stand the whole text, the room with its
   network, how many are in it and its address, the account it goes from, the door, the name the program gives itself, the
-  session, where each link leads and whom the text calls (`src/lib/drafted-facts.tsx`, `drafted-text.ts`). With several
+  session, where each link leads and whom the text calls (`src/lib/drafted-facts.tsx`, `drafted-text.ts`); a word that calls
+  everybody in the room comes first and is never only counted. With several
   accounts in the room the person picks one. With none there is only Discard. What the person changes is kept while the
   window is open.
+- **What was read is what is sent.** A card remembers the account and the room as the person read them, and puts no other
+  in their place. When the account left the room or signed out, Send is off until the person picks one. When the room's
+  name, its network or how many are in it changed, Send is off until the person says that they looked again. The room is
+  looked up again at the press of Send, and Rust sends only while the draft's address leads to that room on that account
+  (`send_drafted`): nothing is held for Undo otherwise.
 - **Above the composer** (`src/components/chat/drafted/`). The same in short, while a draft waits for the open room. *Use
   it* puts the text into the composer, where it is the person's. The composer says what stands in it
   (`composer-field.ts`), and the person is asked first when text of theirs is there, in another window, on another
   device, or could not be read. The text goes in with a second `/` when it would be a command.
-- **Send** (`src/lib/stores/proposed-drafts.ts`) tells keeper `sending`, calls `approve_draft` as every approved draft
-  does, Undo Send with it, and then tells `sent` or `failed`. keeper takes `sending` once, so two presses send once. A
-  row found in `sending` when the store opens is `maybe_sent`, and so is one that no page is sending: the person is asked
-  to look before it goes again. A text that begins with `/` does not go from Approvals, because Undo would give it back to
-  the composer as a command: it is used in its room.
-- **Nothing falls on the next one.** For half a second after a draft left Approvals no other is sent, used or discarded
-  there, the person's own among them: the second half of a double click would land on it.
+- **Sent or taken once.** Send and *Use it* begin alike: the page tells keeper `sending`, and keeper lets one begin. Until
+  it said yes nothing is sent and the message is as it was. Send then calls `approve_draft`, with Undo Send as for every
+  approved draft, and tells `sent` or `failed`. *Use it* looks whether the person is still in that room and wrote nothing
+  there meanwhile, puts the text into the message, has it kept as their unsent text, and tells `taken`. Otherwise it tells
+  `failed`: the draft waits as before, and the person is told where.
+- **A page or keeper that stopped in between** leaves a draft that nobody ended. After 30 seconds, or at keeper's next
+  start, it is `maybe_sent`: the person is asked to look in the room, and in their message, before it goes again.
+- A text that begins with `/` does not go from Approvals, because Undo would give it back to the composer as a command: it
+  is used in its room.
+- **Nothing falls on the next one.** For half a second after a row of Approvals came, went, grew or shrank no draft there is
+  sent or discarded, the person's own among them, and none is used above the composer: a press meant for what stood there
+  before would land on it.
 - Notifications has one row for all of them, which leads to Approvals and holds none of their words.
 
 ## People

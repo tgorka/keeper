@@ -23,9 +23,16 @@ import type { AddressedRoomVm } from "@/lib/ipc/gen/AddressedRoomVm";
 import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
 import { openRoom } from "@/lib/open-room";
 import { accountsStore } from "@/lib/stores/accounts";
-import { resetDraftedForTest } from "@/lib/stores/proposed-drafts";
+import { resetDraftedForTest, restForTest } from "@/lib/stores/proposed-drafts";
 import { draftFixture, draftsFake } from "../../../dev/messenger/drafts";
-import { DRAFTED_TITLE, LIKE_A_COMMAND, MAYBE_SENT, NO_SUCH_ROOM } from "./drafted-section";
+import {
+  ACCOUNT_GONE,
+  DRAFTED_TITLE,
+  LIKE_A_COMMAND,
+  MAYBE_SENT,
+  NO_SUCH_ROOM,
+  ROOM_CHANGED,
+} from "./drafted-section";
 
 const TEAM = "matrix:roomid/team:h";
 const team = (over: Partial<AddressedRoomVm> = {}): AddressedRoomVm => ({
@@ -48,13 +55,26 @@ async function show(...drafts: MessagesDraftVm[]) {
   await screen.findByRole("heading", { name: DRAFTED_TITLE });
   // The rooms were looked up.
   await waitFor(() => expect(screen.queryByText("Looking for its room…")).toBeNull());
+  restForTest();
   return { ...fake, ...drawn };
 }
 
 const card = (name: RegExp) => within(screen.getByRole("article", { name }));
 const press = (name: string, where = screen as Pick<typeof screen, "getByRole">) =>
   fireEvent.click(where.getByRole("button", { name }));
+/** A press once the rows came to rest. */
+const calmly = (name: string) => {
+  restForTest();
+  press(name);
+};
 const text = () => document.querySelector("[data-slot='drafted-text']");
+const sends = () => screen.getByRole("button", { name: "Send" });
+/** The rooms are looked up again: anything that tells of an account or a room does it. */
+async function changes(next: AddressedRoomVm[]) {
+  rooms[TEAM] = next;
+  await act(async () => accountsStore.setState(({ accounts }) => ({ accounts: [...accounts] })));
+  restForTest();
+}
 
 beforeEach(() => {
   resetDraftedForTest();
@@ -105,7 +125,7 @@ describe("what a person reads before Send", () => {
       `the room ${TEAM} and the session keeper://d/work/path/s/README.md`,
     );
     expect(it).toHaveTextContent("A link to evil.test");
-    expect(it).toHaveTextContent("It calls @room");
+    expect(it).toHaveTextContent("It calls everybody in the room: @room");
     expect(text()?.textContent).toBe("Done: https://example.org@evil.test/x\n@room see");
     // Nothing went anywhere for being shown.
     expect(approveDraft).not.toHaveBeenCalled();
@@ -154,7 +174,7 @@ describe("Send", () => {
     press("Send");
     press("Sending…");
     await waitFor(() => expect(steps).toEqual(["d1 sending", "d1 sent"]));
-    expect(vi.mocked(approveDraft).mock.calls).toEqual([["a", "!team:h", words]]);
+    expect(vi.mocked(approveDraft).mock.calls).toEqual([["a", "!team:h", words, TEAM]]);
     await waitFor(() => expect(screen.queryByRole("article")).toBeNull());
     // The way to the room, where Undo is.
     const [told, { action }] = said.mock.calls[0];
@@ -179,8 +199,8 @@ describe("Send", () => {
     expect(text()?.textContent).toBe("The bild is green");
     press("Edit");
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "Mine" } });
-    press("Send");
-    await waitFor(() => expect(approveDraft).toHaveBeenCalledWith("a", "!team:h", "Mine"));
+    calmly("Send");
+    await waitFor(() => expect(approveDraft).toHaveBeenCalledWith("a", "!team:h", "Mine", TEAM));
   });
 
   it("sends nothing that would be a command once Undo gives it back", async () => {
@@ -206,8 +226,8 @@ describe("Send", () => {
     expect(within(which).getAllByRole("radio", { checked: false })).toHaveLength(2);
     fireEvent.click(within(which).getByRole("radio", { name: "@me:work" }));
     expect(send).toBeEnabled();
-    fireEvent.click(send);
-    await waitFor(() => expect(approveDraft).toHaveBeenCalledWith("b", "!team:h", "hi"));
+    calmly("Send");
+    await waitFor(() => expect(approveDraft).toHaveBeenCalledWith("b", "!team:h", "hi", TEAM));
   });
 
   it("keeps the draft and says so when it could not be sent", async () => {
@@ -237,20 +257,115 @@ describe("Send", () => {
     expect(text()?.textContent).toBe("two");
   });
 
-  it("asks before it sends again what may have gone", async () => {
-    for (const state of ["maybe_sent", "sending"] as const) {
-      vi.mocked(approveDraft).mockClear();
-      const { steps, unmount } = await show(draftFixture("d1", { room: TEAM, text: "hi", state }));
-      expect(screen.getByText(MAYBE_SENT)).toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
-      expect(approveDraft).not.toHaveBeenCalled();
-      press("Send it again");
-      await waitFor(() => expect(steps).toContain("d1 sent"));
-      expect(approveDraft).toHaveBeenCalledTimes(1);
-      unmount();
-      resetDraftedForTest();
-    }
+  it("asks before it sends again what may have gone, and holds one that is still being sent", async () => {
+    const { steps, lapse, operations } = await show(draftFixture("d1", { room: TEAM, text: "hi" }));
+    // Another page began, and went away.
+    await act(async () => {
+      await operations["messages.settle"]({ draft: "d1", step: "sending" });
+    });
+    expect(await screen.findByRole("button", { name: "Sending…" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Discard" })).toBeDisabled();
+    act(() => lapse("d1"));
+    expect(await screen.findByText(MAYBE_SENT)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
+    expect(approveDraft).not.toHaveBeenCalled();
+    press("Send it again");
+    await waitFor(() => expect(steps).toContain("d1 sent"));
+    expect(approveDraft).toHaveBeenCalledTimes(1);
   });
+});
+
+describe("the account and the room a person read", () => {
+  it("puts nobody in the place of the account that was picked and is gone", async () => {
+    rooms[TEAM] = [team(), team({ accountId: "b" })];
+    await show(draftFixture("d1", { room: TEAM, text: "hi" }));
+    fireEvent.click(screen.getByRole("radio", { name: "@me:h" }));
+    expect(sends()).toBeEnabled();
+    await changes([team({ accountId: "b" })]);
+    expect(sends()).toBeDisabled();
+    expect(screen.getByText(ACCOUNT_GONE)).toBeInTheDocument();
+    // Nor does the only one left stand in as chosen; the person says so.
+    expect(screen.queryByText(/You send it as/)).toBeNull();
+    const other = screen.getByRole("radio", { name: "@me:work" });
+    expect(other).not.toBeChecked();
+    fireEvent.click(other);
+    expect(screen.queryByText(ACCOUNT_GONE)).toBeNull();
+    calmly("Send");
+    await waitFor(() => expect(approveDraft).toHaveBeenCalledWith("b", "!team:h", "hi", TEAM));
+  });
+
+  it("nor in the place of the only one there was", async () => {
+    await show(draftFixture("d1", { room: TEAM, text: "hi" }));
+    expect(screen.getByText(/You send it as/)).toHaveTextContent("@me:h");
+    await changes([team({ accountId: "b" })]);
+    expect(sends()).toBeDisabled();
+    expect(screen.getByText(ACCOUNT_GONE)).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "@me:work" })).not.toBeChecked();
+    // Back again, it is not taken for chosen either.
+    await changes([team()]);
+    expect(sends()).toBeDisabled();
+    await changes([]);
+    expect(screen.getByText(NO_SUCH_ROOM)).toBeInTheDocument();
+  });
+
+  it("keeps the one that stood there when another comes into the room", async () => {
+    await show(draftFixture("d1", { room: TEAM, text: "hi" }));
+    await changes([team(), team({ accountId: "b" })]);
+    expect(screen.getByRole("radio", { name: "@me:h" })).toBeChecked();
+    expect(sends()).toBeEnabled();
+  });
+
+  it.each([
+    ["its name", { name: "Everybody" }, "It was Team, Slack, 12 people in it."],
+    ["how many read it", { members: 400 }, "It was Team, Slack, 12 people in it."],
+  ])("wants a fresh look when %s changed", async (_, over, was) => {
+    await show(draftFixture("d1", { room: TEAM, text: "hi" }));
+    await changes([team(over)]);
+    expect(sends()).toBeDisabled();
+    const told = screen.getByText(
+      (_, element) => element?.tagName === "P" && !!element.textContent?.startsWith(ROOM_CHANGED),
+    );
+    expect(told).toHaveTextContent(was);
+    press("I have looked");
+    expect(sends()).toBeEnabled();
+    // The warning went, and Send stands where its button was: the second half of a double click.
+    press("Send");
+    await act(async () => {});
+    expect(approveDraft).not.toHaveBeenCalled();
+    calmly("Send");
+    await waitFor(() => expect(approveDraft).toHaveBeenCalledTimes(1));
+  });
+
+  it("says what changed when the press of Send finds it out first", async () => {
+    await show(draftFixture("d1", { room: TEAM, text: "hi" }));
+    rooms[TEAM] = [team({ members: 400 })];
+    press("Send");
+    await waitFor(() => expect(screen.getByText(/400 people in it/)).toBeInTheDocument());
+    expect(sends()).toBeDisabled();
+    expect(approveDraft).not.toHaveBeenCalled();
+  });
+});
+
+it("takes no press that was meant for what stood there before", async () => {
+  await show(draftFixture("d1", { room: TEAM, text: "hi" }));
+  rooms[TEAM] = [team({ name: "Everybody" })];
+  await act(async () => accountsStore.setState(({ accounts }) => ({ accounts: [...accounts] })));
+  // The warning came under the pointer that was on its way to Send.
+  press("I have looked");
+  expect(screen.getByRole("button", { name: "I have looked" })).toBeInTheDocument();
+  restForTest();
+  press("Edit");
+  press("Send");
+  await act(async () => {});
+  expect(approveDraft).not.toHaveBeenCalled();
+});
+
+it("names first what calls everybody, however many others it calls", async () => {
+  const many = "@a1 @a2 @a3 @a4 @a5 @a6 @a7 @a8";
+  await show(draftFixture("d1", { room: TEAM, text: `${many} @Room and <!channel>` }));
+  const it = screen.getByRole("article");
+  expect(it).toHaveTextContent("It calls everybody in the room: @room, @channel");
+  expect(it).toHaveTextContent("It calls @a1, @a2, @a3, @a4, @a5, @a6 and 2 more");
 });
 
 it("a draft that comes shows without anybody asking, after those that wait", async () => {

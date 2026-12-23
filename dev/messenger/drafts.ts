@@ -58,7 +58,10 @@ export const UNKNOWN_DRAFT = refusal(
   "No such draft waits in keeper.",
 );
 
-/** `messages.*` over `list`, which each step changes, and what was done with each draft. */
+/**
+ * `messages.*` over `list`, by Rust's rules (`keeper-messages/src/lib.rs`): what was done with each
+ * draft, a program that leaves one more, and a beginning nobody ended.
+ */
 export function draftsFake(list: MessagesDraftVm[]) {
   let drafts = list;
   let revision = 1;
@@ -72,18 +75,44 @@ export function draftsFake(list: MessagesDraftVm[]) {
     waiting = [];
     for (const one of wake) one();
   };
+  /** Who began to send or take which draft, and whether it may have gone before (`Beginning`). */
+  const begun = new Map<string, { doubted: boolean }>();
+  /** `Messages::settle`, step by step: a step that does not follow meets no such draft. */
   const settle = ({ draft: id, step }: MessagesSettleInput) => {
     const draft = drafts.find((one) => one.id === id);
-    const begins = step === "sending";
-    // Of two that begin to send it one is refused.
-    if (draft === undefined || (begins && draft.state === "sending")) throw UNKNOWN_DRAFT;
+    if (draft === undefined) throw UNKNOWN_DRAFT;
+    const beginning = begun.get(id);
+    const follows = {
+      sending: draft.state !== "sending",
+      discarded: draft.state !== "sending",
+      sent: beginning !== undefined,
+      taken: beginning !== undefined,
+      failed: beginning !== undefined,
+    }[step];
+    if (!follows) throw UNKNOWN_DRAFT;
     steps.push(`${id} ${step}`);
-    const others = drafts.filter((one) => one !== draft);
-    if (begins) draft.state = "sending";
-    else if (step === "failed") draft.state = "waiting";
-    change(begins || step === "failed" ? drafts.map((one) => ({ ...one })) : others);
+    begun.delete(id);
+    if (step === "sending") begun.set(id, { doubted: draft.state === "maybe_sent" });
+    const state: MessagesDraftVm["state"] | null =
+      step === "sending"
+        ? "sending"
+        : step === "failed"
+          ? beginning?.doubted
+            ? "maybe_sent"
+            : "waiting"
+          : null;
+    change(
+      drafts.flatMap((one) => (one !== draft ? [one] : state === null ? [] : [{ ...one, state }])),
+    );
     return { revision };
   };
+  /** Nobody ended `id` in the time there is for it (`SENDING_LASTS`). */
+  const lapse = (id: string) =>
+    change(
+      drafts.map((one) =>
+        one.id === id && one.state === "sending" ? { ...one, state: "maybe_sent" } : one,
+      ),
+    );
   const operations: Record<string, (input: unknown) => Promise<unknown>> = {
     // A program's own operation is refused to every window (`window_gate::admit_effect`).
     "messages.draft": () =>
@@ -99,7 +128,8 @@ export function draftsFake(list: MessagesDraftVm[]) {
     },
     "messages.settle": async (input) => settle(input as MessagesSettleInput),
   };
-  return { operations, steps, leave: (draft: MessagesDraftVm) => change([...drafts, draft]) };
+  const leave = (draft: MessagesDraftVm) => change([...drafts, draft]);
+  return { operations, steps, leave, lapse };
 }
 
 const asked = new URLSearchParams(globalThis.location?.search ?? "").get("drafts");

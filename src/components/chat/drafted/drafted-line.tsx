@@ -28,9 +28,10 @@ import { neverACommand } from "@/lib/drafted-text";
 import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
 import { useConversationStores } from "@/lib/stores/conversation-stores";
 import {
-  clearDrafted,
+  discardDrafted,
   proposedDraftsStore,
   ripe,
+  takeDrafted,
   textOf,
   useDrafted,
 } from "@/lib/stores/proposed-drafts";
@@ -41,7 +42,7 @@ export interface DraftedLineProps {
 }
 
 export const MAY_HAVE_GONE =
-  "keeper stopped while it was sending this here, so it may have gone: look above first.";
+  "keeper stopped while it was sending this here, or putting it into your message, so it may have gone: look above first.";
 export const REPLACE_TITLE = "Replace what you wrote?";
 export const REPLACE_BODY =
   "Your own unsent text stands in this chat. The program's draft would take its place.";
@@ -98,28 +99,30 @@ function LineOfRoom({ accountId, roomId }: DraftedLineProps) {
   /** Put the draft into the composer, after the person's yes where something stands there. */
   const use = async (id: string, agreed: boolean) => {
     const field = fieldOf(composer);
-    const stands = (await field?.stands()) ?? "busy";
-    // Looked at after the answer: the draft may have gone, or the person to another room.
+    // What keeps the text out of the message now: the person is elsewhere, or wrote there meanwhile.
+    const kept = async () => {
+      const stands = (await field?.stands()) ?? "busy";
+      if (field === undefined || fieldOf(composer) !== field || !shown.current) return "gone";
+      return stands === "free" || (stands === "text" && agreed) ? null : stands;
+    };
+    const why = await kept();
     const one = ripe(id);
-    // One that Approvals began to send meanwhile is not taken: it would go twice.
     if (one === undefined || one.state === "sending" || !shown.current) return;
-    if (field === undefined || stands === "busy" || stands === "editing") {
-      toast(stands === "editing" ? FINISH_EDITING : STILL_OPENING);
-      return;
-    }
-    if (stands === "text" && !agreed) {
-      setAsking(id);
-      return;
-    }
-    field.put(neverACommand(textOf(one, proposedDraftsStore.getState().edits)));
-    void clearDrafted(id, "taken");
+    if (why === "text") setAsking(id);
+    else if (why !== null) toast(why === "editing" ? FINISH_EDITING : STILL_OPENING);
+    if (why !== null || field === undefined) return;
+    const text = neverACommand(textOf(one, proposedDraftsStore.getState().edits));
+    // keeper holds it first: the message box is as it was until then.
+    await takeDrafted(id, async () => {
+      if ((await kept()) !== null) return false;
+      await field.put(text);
+      return true;
+    });
   };
   const discard = async (id: string) => {
     // The button goes with the line: the keyboard goes on in the message, but for the phone, where
     // that would open its own.
-    if ((await clearDrafted(id, "discarded")) && shown.current && !phone) {
-      composer.getState().requestFocus();
-    }
+    if ((await discardDrafted(id)) && shown.current && !phone) composer.getState().requestFocus();
   };
 
   return (

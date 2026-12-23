@@ -8,6 +8,15 @@
 //! device's domains. It lends it where drafts are kept, the time and keeper's
 //! redactor ([`Lent`]).
 //!
+//! # Sent or taken once
+//!
+//! Whoever sends a draft, or takes its text into a message of the person's, begins
+//! with [`MessagesStep::Sending`]: of two that begin one is refused, so nothing is
+//! done with a draft before the module said yes. Only who began ends it, with
+//! `Sent` or `Taken`, and it is gone, or with `Failed`, and it waits again. One that
+//! was begun and not ended may have gone, after a start of keeper's or after
+//! [`SENDING_LASTS`]: it asks the person, and is never lost.
+//!
 //! # What a program can learn
 //!
 //! Only what it said itself and that a limit is reached. Nothing here looks at a
@@ -16,7 +25,8 @@
 //! leave another once [`MAX_WAITING`] waited does say that one of them is gone,
 //! and not which, nor whether it was sent.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use keeper_messages_api::{
@@ -32,6 +42,9 @@ pub mod module;
 /// A draft the person did not look at in this time goes, as every other
 /// proposal of a program does.
 pub const KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// How long one that began to send or take a draft may be about it. A page that went
+/// away meanwhile says nothing more.
+pub const SENDING_LASTS: Duration = Duration::from_secs(30);
 /// How long [`Messages::next`] waits before it answers the list as it is: less
 /// than a call may take.
 pub const NEXT_WAIT: Duration = Duration::from_secs(25);
@@ -84,12 +97,22 @@ pub struct Lent {
     pub redactor: Arc<dyn Redactor>,
 }
 
+/// The drafts somebody began to send or take in this run, by their ids.
+type Begun = HashMap<String, Beginning>;
+
+#[derive(Clone, Copy)]
+struct Beginning {
+    at_ms: u64,
+    /// It may have gone before this beginning already.
+    doubted: bool,
+}
+
 /// The module's state, one per data directory.
 pub struct Messages {
     lent: Lent,
     /// One change at a time: a limit counts what stands, a step looks at where
     /// its draft stands.
-    turn: Mutex<()>,
+    turn: Mutex<Begun>,
     /// Begins at the time of the start, so that no number an earlier start gave
     /// is taken for this one's.
     revision: watch::Sender<u64>,
@@ -101,7 +124,7 @@ impl Messages {
         let begins = lent.clock.now_ms();
         Arc::new(Self {
             lent,
-            turn: Mutex::new(()),
+            turn: Mutex::default(),
             revision: watch::Sender::new(begins),
         })
     }
@@ -127,8 +150,8 @@ impl Messages {
         {
             return Err(Fault::Said(MessagesReason::DraftSecret));
         }
-        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
-        let waiting = self.standing()?.len();
+        let begun = self.turn();
+        let waiting = self.standing(&begun)?.len();
         if waiting >= MAX_WAITING {
             return Err(Fault::Said(MessagesReason::DraftsWaiting));
         }
@@ -153,8 +176,8 @@ impl Messages {
 
     /// Every draft that stands, oldest first, and the list's revision.
     pub fn drafts(&self) -> Result<MessagesDraftsVm, Fault> {
-        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
-        let drafts = self.standing()?;
+        let begun = self.turn();
+        let drafts = self.standing(&begun)?;
         Ok(MessagesDraftsVm {
             revision: *self.revision.borrow(),
             drafts,
@@ -162,67 +185,120 @@ impl Messages {
     }
 
     /// [`Self::drafts`] once its revision is another than `seen`, or after
-    /// [`NEXT_WAIT`].
+    /// [`NEXT_WAIT`], or when one that was begun is no longer thought to go on.
     pub async fn next(&self, seen: u64) -> Result<MessagesDraftsVm, Fault> {
         let mut revision = self.revision.subscribe();
+        // What ended by itself since is news, and moves the revision.
+        self.drafts()?;
+        let wait = self
+            .ends_within()
+            .map_or(NEXT_WAIT, |ends| ends.min(NEXT_WAIT));
         let passes = revision.wait_for(|now| *now != seen);
         // Late is an answer too; the sender lives as long as `self`.
-        let _ = tokio::time::timeout(NEXT_WAIT, passes).await;
+        let _ = tokio::time::timeout(wait, passes).await;
         self.drafts()
     }
 
     /// Record what the person did with a draft. A step that does not follow from
-    /// where the draft stands meets no such draft: of two that begin to send it
-    /// one is refused.
+    /// where the draft stands meets no such draft.
     pub fn settle(&self, input: &MessagesSettleInput) -> Result<MessagesSettledVm, Fault> {
         use MessagesDraftState::{MaybeSent, Sending, Waiting};
 
-        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
-        let drafts = self.standing()?;
-        let draft = drafts
-            .iter()
-            .find(|draft| draft.id == input.draft)
-            .ok_or(Fault::Said(MessagesReason::UnknownDraft))?;
-        // One the person was sending is never lost to its age: where it is too old
-        // to wait, it goes on asking.
-        let again = if self.is_old(draft) {
-            MaybeSent
-        } else {
-            Waiting
-        };
+        let unknown = Fault::Said(MessagesReason::UnknownDraft);
+        let mut begun = self.turn();
+        let drafts = self.standing(&begun)?;
+        let id = &input.draft;
+        let draft = drafts.iter().find(|draft| draft.id == *id).ok_or(unknown)?;
         let store = &self.lent.store;
-        match (input.step, draft.state) {
-            (MessagesStep::Sending, Waiting | MaybeSent) => store.stands(&input.draft, Sending),
-            (MessagesStep::Failed, Sending | MaybeSent) => store.stands(&input.draft, again),
-            (MessagesStep::Sent, Sending | MaybeSent)
-            | (MessagesStep::Discarded | MessagesStep::Taken, Waiting | MaybeSent) => {
-                store.remove(&input.draft)
+        match input.step {
+            MessagesStep::Sending if draft.state != Sending => {
+                store.stands(id, Sending).map_err(said)?;
+                let beginning = Beginning {
+                    at_ms: self.lent.clock.now_ms(),
+                    doubted: draft.state == MaybeSent,
+                };
+                begun.insert(id.clone(), beginning);
             }
-            (MessagesStep::Sending | MessagesStep::Discarded | MessagesStep::Taken, Sending)
-            | (MessagesStep::Sent | MessagesStep::Failed, Waiting) => {
-                return Err(Fault::Said(MessagesReason::UnknownDraft))
+            MessagesStep::Sent | MessagesStep::Taken if begun.contains_key(id) => {
+                store.remove(id).map_err(said)?;
+                begun.remove(id);
             }
+            MessagesStep::Failed => {
+                let doubted = begun.get(id).ok_or(unknown)?.doubted;
+                // One the person was sending is never lost to its age: where it is too
+                // old to wait, it goes on asking.
+                let asks = doubted || self.is_old(draft);
+                let state = if asks { MaybeSent } else { Waiting };
+                store.stands(id, state).map_err(said)?;
+                begun.remove(id);
+            }
+            MessagesStep::Discarded if draft.state != Sending => {
+                store.remove(id).map_err(said)?;
+                begun.remove(id);
+            }
+            MessagesStep::Sending
+            | MessagesStep::Sent
+            | MessagesStep::Taken
+            | MessagesStep::Discarded => return Err(unknown),
         }
-        .map_err(said)?;
         Ok(MessagesSettledVm {
             revision: self.moved(),
         })
     }
 
+    fn turn(&self) -> MutexGuard<'_, Begun> {
+        self.turn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// What is kept now. One nobody decided in [`KEPT_FOR`] goes first; one that
-    /// may have been sent stays until the person says what became of it.
-    fn standing(&self) -> Result<Vec<MessagesDraftVm>, Fault> {
-        let all = self.lent.store.all().map_err(said)?.into_iter();
-        let (old, stand): (Vec<_>, Vec<_>) =
-            all.partition(|draft| draft.state == MessagesDraftState::Waiting && self.is_old(draft));
-        for draft in &old {
-            self.lent.store.remove(&draft.id).map_err(said)?;
+    /// was begun and not ended in time asks whether it went, and stays until the
+    /// person says so.
+    fn standing(&self, begun: &Begun) -> Result<Vec<MessagesDraftVm>, Fault> {
+        let store = &self.lent.store;
+        let mut stand = Vec::new();
+        let (mut old, mut lost) = (0, 0);
+        for mut draft in store.all().map_err(said)? {
+            if draft.state == MessagesDraftState::Waiting && self.is_old(&draft) {
+                store.remove(&draft.id).map_err(said)?;
+                old += 1;
+                continue;
+            }
+            if draft.state == MessagesDraftState::Sending
+                && self.goes_on(begun, &draft.id).is_none()
+            {
+                draft.state = MessagesDraftState::MaybeSent;
+                store.stands(&draft.id, draft.state).map_err(said)?;
+                lost += 1;
+            }
+            stand.push(draft);
         }
-        if !old.is_empty() {
+        if old + lost > 0 {
             self.moved();
-            tracing::info!(count = old.len(), "drafts nobody decided on went");
+            tracing::info!(
+                old,
+                lost,
+                "drafts nobody decided on went, or were not ended"
+            );
         }
         Ok(stand)
+    }
+
+    /// How long who began with `id` may still be about it.
+    fn goes_on(&self, begun: &Begun, id: &str) -> Option<Duration> {
+        let age = self
+            .lent
+            .clock
+            .now_ms()
+            .saturating_sub(begun.get(id)?.at_ms);
+        let left = SENDING_LASTS.checked_sub(Duration::from_millis(age))?;
+        (!left.is_zero()).then_some(left)
+    }
+
+    /// When the first of what was begun is no longer thought to go on.
+    fn ends_within(&self) -> Option<Duration> {
+        let begun = self.turn();
+        let ends = begun.keys().filter_map(|id| self.goes_on(&begun, id));
+        ends.min()
     }
 
     fn is_old(&self, draft: &MessagesDraftVm) -> bool {

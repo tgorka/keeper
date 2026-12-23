@@ -6,9 +6,11 @@
  * on which accounts, as Rust reads it ({@link roomsAt}). One read serves whoever looks in this window
  * ({@link followDrafted}).
  *
- * Nothing here sends by itself. {@link sendDrafted} is what a press of Send does: keeper is told that
- * it begins, the text goes through the messenger's one gate as any approved draft does, and keeper is
- * told what came of it. A stop in between is found again as a draft that may have gone.
+ * Nothing here sends by itself. {@link sendDrafted} is what a press of Send does: the room is looked up
+ * once more and has to be what the person read, keeper is told that it begins, the text goes through the
+ * messenger's one gate as any approved draft does, and keeper is told what came of it.
+ * {@link takeDrafted}, a press of *Use it*, begins the same way: keeper lets one begin, so nothing is
+ * both sent and taken. A stop in between is found again as a draft that may have gone.
  */
 import { useEffect } from "react";
 import { toast } from "sonner";
@@ -25,6 +27,7 @@ import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
 import { roomsAt } from "@/lib/ipc/messenger/addresses";
 import { nextDrafts, settleDraft, waitingDrafts } from "@/lib/ipc/messenger/drafts";
 import { accountsStore } from "@/lib/stores/accounts";
+import { roomsStore } from "@/lib/stores/rooms";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 /** Between two waits, so that a list that changes all the time is not all this window does. */
@@ -32,17 +35,22 @@ export const BETWEEN_MS = 250;
 /** After a read that failed, ever more rarely. */
 const AGAIN_MS = [2_000, 5_000, 15_000, 30_000];
 /**
- * For so long after a draft left the list nothing is done with another: the next one stands where it
- * stood, and the second half of a double click falls on it.
+ * For so long after a row came, went or grew nothing is done with any: another stands under the
+ * pointer now, and a press meant for the one before falls on it.
  */
 export const RIPE_MS = 500;
+/** The rooms' names move with every message: they are looked at this often at most. */
+const LOOK_MS = 500;
 
 export const DRAFTED_NOT_READ = "The drafts from other programs could not be read.";
 export const DRAFTED_NOT_SENT = "Couldn't send this draft. It's still here — try again.";
 const NOT_BEGUN = "keeper couldn't begin to send this draft, so nothing was sent.";
 const NOT_CLEARED = "keeper couldn't take this draft off the list.";
+const NOT_LOOKED = "keeper couldn't look at the room of this draft, so nothing was sent.";
 export const DRAFTED_NOT_TAKEN =
-  "The text is in your message, but keeper couldn't take the draft off its list. Look in Approvals whether it was sent already.";
+  "This draft is not here any more: it was sent, used or discarded meanwhile. Your message is as it was.";
+export const DRAFTED_STILL_WAITS =
+  "The draft was not put into your message. It still waits, in its chat and in Approvals.";
 
 export interface ProposedDraftsState {
   /** Oldest first; `null` until they were read. */
@@ -70,38 +78,67 @@ export const proposedDraftsStore = createStore<ProposedDraftsState>()(() => NOTH
 /** The revision of the list shown, and the newest one heard of: an older answer changes nothing. */
 let shown = 0;
 let newest = 0;
-/** When a draft last left the list. */
-let leftAtMs = 0;
+/** When a row last came, went or grew. */
+let movedAtMs = 0;
 /** The drafts something is being done with: one thing at a time, however often it is pressed. */
 const acting = new Set<string>();
+
+/** The lookups of rooms in their order, and the newest that answered for each address. */
+let looks = 0;
+const answered = new Map<string, number>();
 
 /** Show `drafts`, and forget what was held of those that are gone. */
 function show(drafts: readonly MessagesDraftVm[]): void {
   const { drafts: before, edits } = proposedDraftsStore.getState();
+  const order = (list: readonly MessagesDraftVm[]) => list.map(({ id }) => id).join(" ");
+  if (order(before ?? []) !== order(drafts)) movedAtMs = Date.now();
   const stands = new Set(drafts.map(({ id }) => id));
-  if (before?.some(({ id }) => !stands.has(id))) leftAtMs = Date.now();
   proposedDraftsStore.setState({
     drafts,
     edits: Object.fromEntries(Object.entries(edits).filter(([id]) => stands.has(id))),
   });
 }
 
-/** Which of the person's accounts are in the rooms of `drafts`, now. */
-async function lookUpRooms(drafts: readonly MessagesDraftVm[]): Promise<void> {
+/** Whether two answers say the same of a room to somebody who reads them. */
+export const sameRoom = (one: AddressedRoomVm, other: AddressedRoomVm): boolean =>
+  one.accountId === other.accountId &&
+  one.roomId === other.roomId &&
+  one.name === other.name &&
+  one.network === other.network &&
+  one.members === other.members;
+
+/**
+ * Look up which of the person's accounts are in the rooms of `addresses` now. Rejects where that
+ * cannot be known; what was known then stands. An answer to an older question than the one that was
+ * answered last says nothing.
+ */
+async function lookUp(addresses: readonly string[]): Promise<void> {
+  looks += 1;
+  const turn = looks;
+  const read = await roomsAt(addresses);
+  const { rooms, drafts } = proposedDraftsStore.getState();
+  const named = new Set(drafts?.map(({ room }) => room));
+  const next = Object.fromEntries(Object.entries(rooms).filter(([address]) => named.has(address)));
+  for (const { address, rooms: found } of read) {
+    if (!named.has(address) || turn < (answered.get(address) ?? 0)) continue;
+    answered.set(address, turn);
+    const had = next[address];
+    if (had?.length === found.length && had.every((room, at) => sameRoom(room, found[at]))) {
+      continue;
+    }
+    next[address] = found;
+    // A card says more or less than before, and those under it move.
+    movedAtMs = Date.now();
+  }
+  for (const address of answered.keys()) if (!named.has(address)) answered.delete(address);
+  proposedDraftsStore.setState({ rooms: next });
+}
+
+/** The rooms of every draft there is, looked up again. */
+function lookAgain(): void {
+  const drafts = proposedDraftsStore.getState().drafts ?? [];
   const addresses = [...new Set(drafts.map(({ room }) => room))];
-  if (addresses.length === 0) {
-    proposedDraftsStore.setState({ rooms: {} });
-    return;
-  }
-  try {
-    const read = await roomsAt(addresses);
-    proposedDraftsStore.setState({
-      rooms: Object.fromEntries(read.map(({ address, rooms }) => [address, rooms])),
-    });
-  } catch (raw: unknown) {
-    // What was looked up before stands; a room never looked up can be sent nothing.
-    logFailure("drafted.rooms")(raw);
-  }
+  if (addresses.length > 0) lookUp(addresses).catch(logFailure("drafted.rooms"));
 }
 
 function heard({ revision, drafts }: MessagesDraftsVm, afresh: boolean): void {
@@ -110,7 +147,7 @@ function heard({ revision, drafts }: MessagesDraftsVm, afresh: boolean): void {
   [shown, newest] = [revision, revision];
   proposedDraftsStore.setState({ failed: null });
   show(drafts);
-  void lookUpRooms(drafts);
+  lookAgain();
 }
 
 /** Whether keeper keeps no drafts here: on a phone, or before it holds its data. */
@@ -159,18 +196,46 @@ function follow(): () => void {
     }
   };
   void run();
-  // An account that came back may be in a room no account was in.
-  const leave = accountsStore.subscribe((now, before) => {
-    if (now.accounts !== before.accounts) {
-      void lookUpRooms(proposedDraftsStore.getState().drafts ?? []);
-    }
+  // An account that came back may be in a room no account was in; one that left is in none.
+  const leaveAccounts = accountsStore.subscribe((now, before) => {
+    if (now.accounts !== before.accounts) lookAgain();
+  });
+  // A room that was renamed, joined or left shows in the inbox first. How many are in it does not:
+  // that is looked at every time the list is, and at the press of Send.
+  let known = inboxFacts();
+  let looking: ReturnType<typeof setTimeout> | undefined;
+  const leaveRooms = roomsStore.subscribe((now, before) => {
+    if (now.rooms === before.rooms || looking !== undefined) return;
+    looking = setTimeout(() => {
+      looking = undefined;
+      const facts = inboxFacts();
+      if (facts === known) return;
+      known = facts;
+      lookAgain();
+    }, LOOK_MS);
   });
   return () => {
     on = false;
-    leave();
+    leaveAccounts();
+    leaveRooms();
+    clearTimeout(looking);
     wake();
   };
 }
+
+/** What the inbox says of its rooms that a card says too. */
+const inboxFacts = (): string =>
+  JSON.stringify(
+    roomsStore
+      .getState()
+      .rooms.map(({ accountId, roomId, displayName, network }) => [
+        accountId,
+        roomId,
+        displayName,
+        network,
+      ])
+      .sort(),
+  );
 
 /** Hold the list while the answer is not called: the first to look begins, the last ends it. */
 export function followDrafted(): () => void {
@@ -200,14 +265,11 @@ export const useDraftedCount = (): number => useDrafted(({ drafts }) => drafts?.
 export const textOf = (draft: MessagesDraftVm, edits: ProposedDraftsState["edits"]): string =>
   edits[draft.id] ?? draft.text;
 
-/**
- * Where `draft` stands for the person. One that is being sent, and not by this window, was begun by
- * one that is gone: only keeper's main window sends drafts, and there is one.
- */
-export function standingOf(draft: MessagesDraftVm, sending: readonly string[]): MessagesDraftState {
-  if (sending.includes(draft.id)) return "sending";
-  return draft.state === "sending" ? "maybe_sent" : draft.state;
-}
+/** Where `draft` stands for the person: what this window sends is being sent, whatever was read. */
+export const standingOf = (
+  draft: MessagesDraftVm,
+  sending: readonly string[],
+): MessagesDraftState => (sending.includes(draft.id) ? "sending" : draft.state);
 
 /** Change the text of a draft, here alone; `null` takes the program's back. */
 export function editDrafted(id: string, text: string | null): void {
@@ -221,12 +283,17 @@ function gone(id: string, revision: number): void {
   show((proposedDraftsStore.getState().drafts ?? []).filter((draft) => draft.id !== id));
 }
 
-/** Whether a draft left the list so short a time ago that a press now was meant for it. */
-export const draftJustLeft = (): boolean => Date.now() - leftAtMs < RIPE_MS;
+/** Whether the rows moved so short a time ago that a press now was meant for another. */
+export const rowsJustMoved = (): boolean => Date.now() - movedAtMs < RIPE_MS;
+
+/** What a person did in a card made it longer or shorter: the rows moved. */
+export function rowsMoved(): void {
+  movedAtMs = Date.now();
+}
 
 /** The draft `id` when something may be done with it now. */
 export function ripe(id: string): MessagesDraftVm | undefined {
-  if (acting.has(id) || draftJustLeft()) return undefined;
+  if (acting.has(id) || rowsJustMoved()) return undefined;
   return proposedDraftsStore.getState().drafts?.find((draft) => draft.id === id);
 }
 
@@ -238,34 +305,42 @@ export function ripe(id: string): MessagesDraftVm | undefined {
 export const goesFromApprovals = (text: string): boolean => text.trim() !== "" && !isACommand(text);
 
 /**
- * What a press of Send on draft `id` does: its text as it is shown goes to `room`, once. Whether it
- * went; why it did not is said.
+ * What a press of Send on draft `id` does: its text as it is shown goes, once, to `read`, the room and
+ * the account as the person read them. Where they are not so now nothing goes, and the card says it.
+ * Whether it went; why it did not is said.
  */
-export async function sendDrafted(id: string, room: AddressedRoomVm): Promise<boolean> {
+export async function sendDrafted(id: string, read: AddressedRoomVm): Promise<boolean> {
   const draft = ripe(id);
   const { edits, sending } = proposedDraftsStore.getState();
-  if (draft === undefined || !goesFromApprovals(textOf(draft, edits))) return false;
+  if (draft === undefined || draft.state === "sending") return false;
   const text = textOf(draft, edits);
+  if (!goesFromApprovals(text)) return false;
   acting.add(id);
   proposedDraftsStore.setState({ sending: [...sending, id] });
   try {
     try {
-      // Begun before, by a window that is gone: the person was asked, and sends it again.
-      if (draft.state === "sending") await settleDraft(id, "failed");
+      await lookUp([draft.room]);
+    } catch (raw: unknown) {
+      sayFailure("drafted.look", NOT_LOOKED)(raw);
+      return false;
+    }
+    const now = proposedDraftsStore.getState().rooms[draft.room] ?? [];
+    if (!now.some((room) => sameRoom(room, read))) return false;
+    try {
       await settleDraft(id, "sending");
     } catch (raw: unknown) {
       sayFailure("drafted.begin", NOT_BEGUN)(raw);
       return false;
     }
     try {
-      await approveDraft(room.accountId, room.roomId, text);
+      await approveDraft(read.accountId, read.roomId, text, draft.room);
     } catch (raw: unknown) {
       logFailure("drafted.send")(raw);
       await settleDraft(id, "failed").catch(logFailure("drafted.failed"));
       toast.error(DRAFTED_NOT_SENT);
       return false;
     }
-    // Where this is not heard the draft goes on asking whether it went.
+    // Where this is not heard the draft asks after a while whether it went.
     await settleDraft(id, "sent").then(
       ({ revision }) => gone(id, revision),
       logFailure("drafted.sent"),
@@ -279,25 +354,50 @@ export async function sendDrafted(id: string, room: AddressedRoomVm): Promise<bo
 }
 
 /**
- * Take draft `id` off the list: the person does not want it, or has its text now. Whether it is off;
- * why it is not is said.
+ * What a press of *Use it* on draft `id` does. keeper holds the draft first, and refuses where it is
+ * being sent or is gone; only then does `put` place it, and says whether it did. Placed, it is off the
+ * list. Not placed, because the person is elsewhere by now, it waits again as before.
  */
-export async function clearDrafted(id: string, step: "discarded" | "taken"): Promise<boolean> {
-  const draft = ripe(id);
-  if (draft === undefined) return false;
+export async function takeDrafted(id: string, put: () => Promise<boolean>): Promise<void> {
+  if (ripe(id) === undefined) return;
   acting.add(id);
   try {
-    // One that was being sent is not discarded: as far as keeper is concerned it went.
-    const { revision } = await settleDraft(id, draft.state === "sending" ? "sent" : step);
+    try {
+      await settleDraft(id, "sending");
+    } catch (raw: unknown) {
+      logFailure("drafted.take")(raw);
+      toast.error(DRAFTED_NOT_TAKEN);
+      return;
+    }
+    const placed = await put().catch((raw: unknown) => {
+      logFailure("drafted.put")(raw);
+      return false;
+    });
+    if (placed) {
+      // As with Send: unheard, it asks later.
+      await settleDraft(id, "taken").then(
+        ({ revision }) => gone(id, revision),
+        logFailure("drafted.taken"),
+      );
+    } else {
+      await settleDraft(id, "failed").catch(logFailure("drafted.failed"));
+      toast(DRAFTED_STILL_WAITS);
+    }
+  } finally {
+    acting.delete(id);
+  }
+}
+
+/** Take draft `id` off the list: the person does not want it. Whether it is off; why not is said. */
+export async function discardDrafted(id: string): Promise<boolean> {
+  if (ripe(id) === undefined) return false;
+  acting.add(id);
+  try {
+    const { revision } = await settleDraft(id, "discarded");
     gone(id, revision);
     return true;
   } catch (raw: unknown) {
-    if (step === "taken") {
-      logFailure("drafted.taken")(raw);
-      toast.error(DRAFTED_NOT_TAKEN);
-    } else {
-      sayFailure("drafted.clear", NOT_CLEARED)(raw);
-    }
+    sayFailure("drafted.discard", NOT_CLEARED)(raw);
     return false;
   } finally {
     acting.delete(id);
@@ -306,13 +406,19 @@ export async function clearDrafted(id: string, step: "discarded" | "taken"): Pro
 
 /** Test-only: as a window that has read nothing. */
 export function resetDraftedForTest(
-  state: Partial<ProposedDraftsState & { leftAtMs: number }> = {},
+  state: Partial<ProposedDraftsState & { movedAtMs: number }> = {},
 ): void {
   stop?.();
   stop = null;
   followers = 0;
-  const { leftAtMs: left = 0, ...held } = state;
-  [shown, newest, leftAtMs] = [0, 0, left];
+  const { movedAtMs: moved = 0, ...held } = state;
+  [shown, newest, movedAtMs, looks] = [0, 0, moved, 0];
   acting.clear();
+  answered.clear();
   proposedDraftsStore.setState({ ...NOTHING, ...held });
+}
+
+/** Test-only: the rows came to rest. */
+export function restForTest(): void {
+  movedAtMs = 0;
 }

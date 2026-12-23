@@ -48,7 +48,7 @@ import {
   saveDraft,
 } from "@/lib/ipc/client";
 import { draftsStore, usePendingDraftKeys } from "@/lib/stores/drafts";
-import { draftJustLeft, RIPE_MS, useDraftedCount } from "@/lib/stores/proposed-drafts";
+import { RIPE_MS, rowsJustMoved, useDraftedCount } from "@/lib/stores/proposed-drafts";
 import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
 import { cn } from "@/lib/utils";
 
@@ -119,9 +119,11 @@ export function ApprovalPane() {
   // Approvals in flight, keyed by composite row key: a rapid double ⌘Enter must not
   // dispatch the same draft twice (Story 7.3, P4).
   const inFlight = useRef<Set<string>>(new Set());
-  // When a row last went by Approve: the next one stands where it stood, and the second half of a
-  // double tap would send it.
+  // When the rows last moved: another stands where one stood, and a press meant for that one, or the
+  // second half of a double tap, would send it.
   const leftAt = useRef(0);
+  // The rows' order as it was last read.
+  const ordered = useRef<string | null>(null);
 
   // Re-query the authoritative rows on mount and whenever the presence-set contents
   // change (any draft add/remove/replace anywhere). Depending on the serialized keys
@@ -129,6 +131,10 @@ export function ApprovalPane() {
   const requery = useCallback(() => {
     listPendingDrafts()
       .then((next) => {
+        // Rows that came or went by themselves moved the others under the pointer.
+        const order = next.map((row) => rowKey(row.accountId, row.roomId)).join("\n");
+        if (ordered.current !== null && ordered.current !== order) leftAt.current = Date.now();
+        ordered.current = order;
         setRows(next);
         setQueryFailed(false);
       })
@@ -165,7 +171,7 @@ export function ApprovalPane() {
   const onApprove = useCallback(
     async (draft: ApprovalDraftVm) => {
       const key = rowKey(draft.accountId, draft.roomId);
-      if (inFlight.current.has(key) || draftJustLeft() || Date.now() - leftAt.current < RIPE_MS) {
+      if (inFlight.current.has(key) || rowsJustMoved() || Date.now() - leftAt.current < RIPE_MS) {
         return;
       }
       inFlight.current.add(key);

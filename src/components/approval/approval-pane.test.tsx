@@ -249,10 +249,24 @@ describe("ApprovalPane approve", () => {
     await act(async () => {});
     expect(approveDraft).toHaveBeenCalledTimes(1);
     // A program's draft that leaves moves the person's own rows as well.
-    resetDraftedForTest({ leftAtMs: Date.now() });
+    resetDraftedForTest({ movedAtMs: Date.now() });
     approve(screen.getByRole("button", { name: /Draft in Room Two/ }));
     await act(async () => {});
     expect(approveDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it("approves nothing right after another draft came above it", async () => {
+    const two = draft({ roomId: "!r2:x", displayName: "Room Two" });
+    listPendingDrafts.mockResolvedValue([two]);
+    render(<ApprovalPane />);
+    await screen.findByText("Room Two");
+    listPendingDrafts.mockResolvedValue([draft({ roomId: "!r1:x", displayName: "Room One" }), two]);
+    act(() => draftsStore.getState().mark("a1", "!r1:x", true));
+    await screen.findByText("Room One");
+    const row = screen.getByRole("button", { name: /Draft in Room Two/ });
+    fireEvent.keyDown(row, { key: "Enter", metaKey: true });
+    await act(async () => {});
+    expect(approveDraft).not.toHaveBeenCalled();
   });
 
   it("retains the draft and shows an error when the send fails", async () => {
