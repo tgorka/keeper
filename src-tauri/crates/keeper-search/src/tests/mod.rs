@@ -49,6 +49,8 @@ pub struct Bytes {
     news: Mutex<(Option<News>, Option<Waker>)>,
     /// The lease of what is lent.
     lease: Mutex<Option<Lease>>,
+    /// How often what is needed no more was to go.
+    pub tidied: AtomicU64,
 }
 
 impl Bytes {
@@ -123,6 +125,10 @@ impl Texts for Bytes {
                 Poll::Pending
             }
         }
+    }
+
+    fn tidy(&self, _: &dyn Fn() -> bool) {
+        self.tidied.fetch_add(1, Ordering::SeqCst);
     }
 }
 

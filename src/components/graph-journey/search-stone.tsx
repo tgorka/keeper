@@ -157,7 +157,15 @@ export function SearchStone(props: SearchStoneProps) {
   const cypher = question.how === "cypher";
   const narrowed = narrowedBy(question);
   const filters = narrowed ? namedFilters(question, drives) : [];
-  const none = answer.status === "ready" && answer.problem === null && answer.count === 0;
+  // A row that is not among what some drives found may come with the rest: it is waited for.
+  const { reveal } = props;
+  const later = reveal !== null && !answer.hits.some(({ id }) => id === reveal);
+  const revealed = answer.slow.length > 0 && later ? null : reveal;
+  const none =
+    answer.status === "ready" &&
+    answer.problem === null &&
+    answer.count === 0 &&
+    answer.slow.length === 0;
   return (
     <li
       className={cn(
@@ -174,7 +182,7 @@ export function SearchStone(props: SearchStoneProps) {
       <section
         className="journey-face"
         aria-labelledby={heading}
-        aria-busy={waiting}
+        aria-busy={waiting || answer.slow.length > 0}
         data-search-answer=""
         data-titled={!cypher ? undefined : question.sentence === null ? "code" : "sentence"}
         tabIndex={-1}
@@ -283,7 +291,7 @@ export function SearchStone(props: SearchStoneProps) {
               onOpen={props.onOpen}
               onMenu={props.onMenu}
               onLeaveTop={props.onLeaveTop}
-              reveal={props.reveal}
+              reveal={revealed}
               onRevealed={props.onRevealed}
               fresh={freshIds}
             />
@@ -306,7 +314,7 @@ export function SearchStone(props: SearchStoneProps) {
             onMore={props.onMore}
             onRetry={props.onRetry}
             onLeaveTop={props.onLeaveTop}
-            reveal={props.reveal}
+            reveal={revealed}
             onRevealed={props.onRevealed}
             pager={PAGER}
             measure={measure}
@@ -363,14 +371,15 @@ const AnswerCopy = lazy<ComponentType<AnswerCopyProps>>(async () => {
   }
 });
 
-function foundLabel({ question, index }: SearchAnswer): string {
-  if (question.how === "cypher") return "Answer";
-  return index?.words === "building" ? "Found so far" : "Found";
+function foundLabel({ question, index, slow }: SearchAnswer): string {
+  const some = slow.length > 0;
+  if (question.how === "cypher") return some ? "Answer so far" : "Answer";
+  return some || index?.words === "building" ? "Found so far" : "Found";
 }
 
 function foundTotal(answer: SearchAnswer): string {
-  const { question, index, count: total, drives, nowhere } = answer;
-  if (nowhere) return "nothing yet";
+  const { question, index, count: total, drives, nowhere, slow } = answer;
+  if (nowhere || (total === 0 && slow.length > 0)) return "nothing yet";
   if (question.how === "cypher") return `${count(total)} ${total === 1 ? "row" : "rows"}`;
   if (index?.words === "building") return counted(answer);
   return total === 0 ? "nothing" : `${counted(answer)} ${whereFound(drives)}`;
@@ -427,12 +436,13 @@ function Notes({
   order: SearchOrder;
   onRetry(): void;
 }) {
-  const { question, index, problem, partial, error, cut, apart, away, gone, notes } = answer;
+  const { question, index, problem, partial, error, cut, apart, slow, away, gone, notes } = answer;
   const said = [
     ...(gone === null
       ? []
       : [`The folder “${gone.title}” is gone, so ${wholeOf(question)} was searched instead.`]),
     ...(problem === null ? [] : [quoted(problem.message)]),
+    ...(slow.length === 0 ? [] : [`Still searching ${both(slow)}.`]),
     ...(away.length === 0 ? [] : [awaited(away)]),
     ...(index?.meaning === "absent" && question.how !== "words"
       ? ["Searching by words only: this device has no meaning model."]

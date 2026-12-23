@@ -628,6 +628,7 @@ impl Files {
         let reference = DownloadReference::Entry {
             entry_id: &revision.entry_id,
         };
+        self.now_theirs(content_id);
         let file = if let Some(file) = self.cache.valid(content_id, size)? {
             self.may_hand_out(content_id, reference, &revision.entry_id)?;
             file

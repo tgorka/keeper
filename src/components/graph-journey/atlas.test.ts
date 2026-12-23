@@ -582,6 +582,33 @@ describe("the order of what a stone holds (D-54)", () => {
   });
 });
 
+describe("folders two drives share", () => {
+  it.each([
+    ["renamed", () => growRiver.rename(TEAM_IDS.agents, "Crew"), "Crew", "neuradrive"],
+    ["deleted", () => growRiver.remove(TEAM_IDS.agents), "Agents", "tgdrive"],
+  ])("holds one drive's folders alone once the other's is %s", async (_, move, name, drive) => {
+    const { atlas } = open();
+    const children = async (focus: string | null) =>
+      (await atlas.river({ ...ASK, focus, pageSize: 40, minPriority: "low" })).stones
+        .filter(({ role }) => role === "child")
+        .map(({ node }) => node);
+    const called = (nodes: GraphRiverNodeVm[], title: string) =>
+      nodes.find((node) => node.title === title)?.id as string;
+    const both = called(await children(null), "Agents");
+    expect(domains(atlas, called(await children(both), "Workflows"))).toHaveLength(2);
+
+    move();
+    bumpRiverRevision();
+    atlas.forget(TEAM_DOMAIN);
+    const alone = called(await children(called(await children(null), name)), "Workflows");
+    expect(domains(atlas, alone)).toEqual([drive]);
+    // Opened, it is that drive's too, and not the folder they shared.
+    const frame = await atlas.river({ ...ASK, focus: alone });
+    expect(domains(atlas, frame.focus)).toEqual([drive]);
+    expect(titles(frame.path)).toEqual([ALL_DRIVES, name, "Workflows"]);
+  });
+});
+
 describe("a module of several drives (D-54)", () => {
   beforeEach(() => shapeRiver());
 

@@ -322,6 +322,23 @@ impl Search {
         self.fetching.threads() > 0
     }
 
+    /// The texts of the first domain, as a binding would have them.
+    #[cfg(test)]
+    pub(crate) fn texts_of(
+        &self,
+        data_dir: &Path,
+        server: &str,
+        hq: &Arc<Hq>,
+        shell: &Arc<dyn Shell>,
+    ) -> Arc<dyn Texts> {
+        let bringing = Bringing {
+            fetcher: Fetcher::new(&self.fetching),
+            refusals: Arc::clone(&self.refusals),
+        };
+        let mut wanted = domains(data_dir, server, hq, shell, &bringing);
+        wanted.domains.remove(0).texts
+    }
+
     /// Whether an index is open now.
     #[cfg(test)]
     pub(crate) fn is_open(&self) -> bool {
@@ -531,6 +548,19 @@ impl Texts for HeldTexts {
             news.lent = moved.files;
         }
         news.map_or(Poll::Pending, Poll::Ready)
+    }
+
+    fn tidy(&self, goes_on: &dyn Fn() -> bool) {
+        let domain = &self.domain;
+        match self.with_files(|files| Some(files.tidy(goes_on))) {
+            None | Some(Ok(0)) => {}
+            Some(Ok(gone)) => {
+                tracing::debug!(%domain, gone, "search: old versions of fetched notes went");
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%domain, %error, "search: old versions of fetched notes are still here");
+            }
+        }
     }
 }
 

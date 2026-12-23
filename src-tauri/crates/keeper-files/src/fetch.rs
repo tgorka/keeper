@@ -53,6 +53,28 @@ impl Files {
         target: &Target,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Fetched, FilesError> {
+        self.obtain(target, progress, &|content_id| self.now_theirs(content_id))
+    }
+
+    /// The cached body `content_id` is about to be handed to somebody, so it is
+    /// theirs, whatever it was brought for ([`Files::bring`]): [`Files::tidy`]
+    /// lets go of it no more. It may have the moment before, so this comes before
+    /// the look whether it is there.
+    pub(crate) fn now_theirs(&self, content_id: &str) {
+        if let Err(error) = self.local.forget_brought(content_id) {
+            // At worst it is fetched once more.
+            tracing::warn!(%error, "files: an opened body may be let go of");
+        }
+    }
+
+    /// [`Files::get`], with `taken` told of the body before it is looked for, and
+    /// again when it came.
+    pub(crate) fn obtain(
+        &self,
+        target: &Target,
+        progress: &mut dyn FnMut(Progress),
+        taken: &dyn Fn(&str),
+    ) -> Result<Fetched, FilesError> {
         self.guard_left()?;
         let entry = self.resolve(target)?;
         if entry.kind != Kind::File {
@@ -62,6 +84,7 @@ impl Files {
         let (Some(content_id), Some(size)) = (entry.content_id.as_deref(), entry.size) else {
             return Err(FilesError::Row(format!("file {} has no content", entry.id)));
         };
+        taken(content_id);
         let empty = content_id == EMPTY_CONTENT_ID;
         let cached = if empty {
             None
@@ -119,6 +142,7 @@ impl Files {
                 // Cached while this fetch waited for the lock, under the
                 // grant just held: answered as it is.
                 Ok(crate::cache::Room::Warm(body)) => {
+                    taken(content_id);
                     crate::cache::Cache::touch(&body);
                     self.local.note_use(&entry.id, self.now())?;
                     return Ok(Fetched {
@@ -152,6 +176,7 @@ impl Files {
             // partial download, and the first to end puts it in its place under
             // the second, which was granted it as well.
             Err(ReplicaError::Client(_)) if self.cache.valid(content_id, size)?.is_some() => {
+                taken(content_id);
                 self.local.note_use(&entry.id, self.now())?;
                 return Ok(Fetched {
                     entry: listed,
@@ -163,6 +188,7 @@ impl Files {
             }
             Err(error) => return Err(labelled_or(error, &listed.path)),
         };
+        taken(content_id);
         crate::readers::arrived(&self.at.server, &self.at.domain, &entry.id);
         self.local.note_use(&entry.id, self.now())?;
         Ok(Fetched {
@@ -262,6 +288,7 @@ impl Files {
         size: u64,
     ) -> Result<PathBuf, FilesError> {
         self.guard_left()?;
+        self.now_theirs(content_id);
         let cached = self.cache.valid(content_id, size)?;
         let empty = content_id == EMPTY_CONTENT_ID;
         if cached.is_some() || empty {
