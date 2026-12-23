@@ -1,5 +1,5 @@
 /**
- * A room's thread beside it (D-52; Companion E05 S3): opened from its first message or an answer,
+ * A room's thread beside it (D-53; Companion E05 S3): opened from its first message or an answer,
  * acting in its own view, its held answers its own, and its text never the room's draft.
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -632,6 +632,31 @@ describe("a room under its thread", () => {
     act(() => stores.timeline.getState().openBeside(null));
     await waitFor(() => expect(calls.markRoomRead.mock.calls.length).toBeGreaterThan(seen));
     expect(calls.markRoomRead).toHaveBeenLastCalledWith(ACCOUNT, ROOM, ROOM_VIEW);
+  });
+
+  it("is read once its thread closed and its window is in front, both", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    calls.phone = true;
+    const stores = open();
+    await waitFor(() => expect(calls.markRoomRead).toHaveBeenCalled());
+    await act(async () => vi.advanceTimersByTime(2_000));
+    fireEvent.click(screen.getByRole("button", { name: /^2 replies/ }));
+    await screen.findByRole("button", { name: "Back to the chat" });
+    const seen = calls.markRoomRead.mock.calls.length;
+    act(() =>
+      stores.timeline.getState().applyBatch({
+        ops: [{ op: "pushBack", item: said("v41-9", "new") }],
+      }),
+    );
+    act(() => void window.dispatchEvent(new Event("blur")));
+    act(() => stores.timeline.getState().openBeside(null));
+    await act(async () => vi.advanceTimersByTime(3_000));
+    expect(calls.markRoomRead).toHaveBeenCalledTimes(seen);
+    act(() => void window.dispatchEvent(new Event("focus")));
+    // Its opening anew at once, and what came once it settled.
+    expect(calls.markRoomRead).toHaveBeenCalledTimes(seen + 1);
+    await act(async () => vi.advanceTimersByTime(1_000));
+    expect(calls.markRoomRead).toHaveBeenCalledTimes(seen + 2);
   });
 });
 

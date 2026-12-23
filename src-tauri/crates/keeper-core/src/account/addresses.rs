@@ -1,8 +1,10 @@
-//! A room's address and the rooms it leads to (D-52). A room is written
+//! A room's address and the rooms it leads to (D-53). A room is written
 //! `matrix:roomid/abc:example.org`, as the Matrix URI scheme writes it: in a
 //! session's README, and in the draft another program leaves. The commands of an
 //! open room take an account and a room id. This is the one place that goes from
 //! the one to the other and back; the page never reads an address itself.
+
+use std::sync::Arc;
 
 use matrix_sdk::ruma::matrix_uri::MatrixId;
 use matrix_sdk::ruma::{MatrixUri, OwnedRoomId, RoomId};
@@ -12,6 +14,8 @@ use ts_rs::TS;
 
 use super::{resolved_room_name, AccountManager};
 use crate::bridge;
+use crate::error::{CoreError, SendError};
+use crate::platform::Platform;
 
 /// One of the person's accounts that is in a room, and the room as it sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -102,6 +106,28 @@ impl AccountManager {
             });
         }
         read
+    }
+
+    /// Approve the draft a program left for `address`, as [`Self::send_approval`]
+    /// approves the person's own, to the account and the room the person was shown.
+    /// Whether that account is in that room still, and the address leads there, is
+    /// looked at here, now: a page may show what was. Where it does not, or the
+    /// account signed out, nothing is sent and nothing is held for Undo.
+    pub async fn send_drafted(
+        &self,
+        platform: &Arc<dyn Platform>,
+        address: &str,
+        account_id: &str,
+        room_id: &str,
+        body: &str,
+    ) -> Result<(), CoreError> {
+        let read = self.rooms_at(&[address.to_owned()]).await;
+        let mut rooms = read.iter().flat_map(|address| &address.rooms);
+        if !rooms.any(|room| room.account_id == account_id && room.room_id == room_id) {
+            return Err(SendError::RoomNotFound.into());
+        }
+        self.send_approval(platform, account_id, room_id, body)
+            .await
     }
 }
 

@@ -1,5 +1,5 @@
 /**
- * The open room in its details (D-52): its name and topic, who is in it and who is invited, and
+ * The open room in its details (D-53): its name and topic, who is in it and who is invited, and
  * what the room lets this account change. Rust says what that is; nothing else is offered.
  *
  * It is no subscription: the list is read from this device first and from the server once after,

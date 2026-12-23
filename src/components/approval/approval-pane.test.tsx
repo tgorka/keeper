@@ -31,7 +31,10 @@ vi.mock("sonner", () => ({
 }));
 
 import { ApprovalPane } from "@/components/approval/approval-pane";
+import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import { draftsStore } from "@/lib/stores/drafts";
+import { resetDraftedForTest } from "@/lib/stores/proposed-drafts";
+import { draftsFake } from "../../../dev/messenger/drafts";
 
 function draft(overrides: Partial<ApprovalDraftVm> = {}): ApprovalDraftVm {
   return {
@@ -60,10 +63,17 @@ beforeEach(() => {
   saveDraft.mockResolvedValue(undefined);
   mirrorDraft.mockResolvedValue(undefined);
   draftsStore.getState().clear();
+  // No program left a draft.
+  const { operations } = draftsFake([]);
+  resetCoreClientForTest({
+    call: (operation: string, input: unknown) => operations[operation](input),
+  } as unknown as CoreClient);
 });
 
 afterEach(() => {
+  resetCoreClientForTest();
   draftsStore.getState().clear();
+  resetDraftedForTest();
 });
 
 describe("ApprovalPane grouping", () => {
@@ -231,6 +241,40 @@ describe("ApprovalPane approve", () => {
     resolveApprove?.();
     await waitFor(() => expect(clearDraft).toHaveBeenCalledTimes(1));
     expect(approveDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it("approves nothing that took the place of a draft which just left", async () => {
+    listPendingDrafts.mockResolvedValue([
+      draft({ roomId: "!r1:x", displayName: "Room One" }),
+      draft({ roomId: "!r2:x", displayName: "Room Two" }),
+    ]);
+    render(<ApprovalPane />);
+    const approve = (row: HTMLElement) => fireEvent.keyDown(row, { key: "Enter", metaKey: true });
+    approve(await screen.findByRole("button", { name: /Draft in Room One/ }));
+    await waitFor(() => expect(screen.queryByText("Room One")).not.toBeInTheDocument());
+    // The second half of a double tap.
+    approve(screen.getByRole("button", { name: /Draft in Room Two/ }));
+    await act(async () => {});
+    expect(approveDraft).toHaveBeenCalledTimes(1);
+    // A program's draft that leaves moves the person's own rows as well.
+    resetDraftedForTest({ movedAtMs: Date.now() });
+    approve(screen.getByRole("button", { name: /Draft in Room Two/ }));
+    await act(async () => {});
+    expect(approveDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it("approves nothing right after another draft came above it", async () => {
+    const two = draft({ roomId: "!r2:x", displayName: "Room Two" });
+    listPendingDrafts.mockResolvedValue([two]);
+    render(<ApprovalPane />);
+    await screen.findByText("Room Two");
+    listPendingDrafts.mockResolvedValue([draft({ roomId: "!r1:x", displayName: "Room One" }), two]);
+    act(() => draftsStore.getState().mark("a1", "!r1:x", true));
+    await screen.findByText("Room One");
+    const row = screen.getByRole("button", { name: /Draft in Room Two/ });
+    fireEvent.keyDown(row, { key: "Enter", metaKey: true });
+    await act(async () => {});
+    expect(approveDraft).not.toHaveBeenCalled();
   });
 
   it("retains the draft and shows an error when the send fails", async () => {

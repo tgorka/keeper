@@ -10,6 +10,6 @@ import type { HeldReplyVm } from "./HeldReplyVm";
 export type HeldRestoreVm = { line: string, reply: HeldReplyVm | null, attachment: HeldFileVm | null, 
 /**
  * The thread it goes back to, as [`HeldSendVm::thread`] names it; absent for
- * the room's composer (D-52).
+ * the room's composer (D-53).
  */
 thread?: string, };

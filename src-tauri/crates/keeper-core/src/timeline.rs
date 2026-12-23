@@ -93,7 +93,7 @@ fn uint_to_u32(value: matrix_sdk::ruma::UInt) -> u32 {
 /// enters the returned VM; the URLs are built from the opaque
 /// `account_id`/`room_id`/`view`/`item_key` coordinates by [`media::media_url`]:
 /// the view is named, so a second view of the room never shows another
-/// message's picture (D-52).
+/// message's picture (D-53).
 ///
 /// A text/notice/emote/other msgtype yields `None`. `thumbnail_url` is set only
 /// for image/video (where a bubble thumbnail is renderable); audio/file get a
@@ -348,7 +348,7 @@ fn readers_of<'a>(
         .collect()
 }
 
-/// What the message `content` is to a thread (D-52): an answer in one, or the
+/// What the message `content` is to a thread (D-53): an answer in one, or the
 /// first message of one that has answers. An answer is never also a beginning —
 /// Matrix knows no thread inside a thread. The SDK counts the answers this device
 /// knows and leaves out the deleted ones.
@@ -601,7 +601,7 @@ type TimelineDiffStream = Pin<Box<dyn Stream<Item = Vec<VectorDiff<Arc<TimelineI
 /// produced the subscribed items (AD-19).
 pub struct OpenTimeline {
     /// The view this timeline is: its subscription id, named in every
-    /// picture's address and at the head of every render key (D-52).
+    /// picture's address and at the head of every render key (D-53).
     view: u64,
     timeline: Arc<Timeline>,
     initial: Vector<Arc<TimelineItem>>,
@@ -661,7 +661,7 @@ impl HistoryAsks {
     }
 }
 
-/// What of a room a view shows (D-52): the whole of it, or one thread.
+/// What of a room a view shows (D-53): the whole of it, or one thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shows {
     /// The room's live timeline, its threads' messages among the others.
@@ -690,7 +690,7 @@ impl Shows {
 /// Every render key begins with the view's id: the SDK numbers the items of
 /// each `Timeline` from zero, so without it one key would name different
 /// messages in two views of a room, and an act of one could meet the message
-/// of the other (D-52).
+/// of the other (D-53).
 ///
 /// This is deliberately **synchronous** with respect to the subscribe command:
 /// a missing room or a build failure returns a [`TimelineError`] to the caller
@@ -769,7 +769,7 @@ pub async fn open_timeline(
 ///
 /// A thread's window fills to the thread's first message, which its person came
 /// to read, and says itself that this is the start: the SDK streams no status for
-/// a thread (D-52).
+/// a thread (D-53).
 ///
 /// The `Timeline` is kept alive for the whole loop — its drop handle cancels the
 /// SDK's background timeline tasks (AD-19). The producer breaks when the channel
@@ -838,7 +838,7 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
             None,
         ),
     };
-    // A thread's start, which the SDK streams nothing of (D-52).
+    // A thread's start, which the SDK streams nothing of (D-53).
     let mut thread_start = match &shows {
         Shows::Room => None,
         Shows::Thread(root) => Some(ThreadStart {
@@ -1224,7 +1224,7 @@ impl Fill {
     }
 }
 
-/// Where a thread begins, and whether its window is there (D-52).
+/// Where a thread begins, and whether its window is there (D-53).
 struct ThreadStart {
     root: OwnedEventId,
     /// keeper's last page was told that nothing is older.

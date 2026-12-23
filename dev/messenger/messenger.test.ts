@@ -1,5 +1,5 @@
 /**
- * The rig says what Rust says (D-52): the contract's commands each have an answer, and a part that is
+ * The rig says what Rust says (D-53): the contract's commands each have an answer, and a part that is
  * not built answers in the sentence its Rust half does. Nothing here changes when a story lands: its
  * own fixture file stops naming its commands as unbuilt.
  */

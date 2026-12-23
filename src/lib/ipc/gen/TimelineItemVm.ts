@@ -89,7 +89,7 @@ media: MediaVm | null,
  */
 readers: Array<string>, 
 /**
- * What this message is to a thread (D-52): the first message of one, or
+ * What this message is to a thread (D-53): the first message of one, or
  * an answer in one. Absent for a message no thread knows. No event id: a
  * thread is opened by the key of any of its messages.
  */

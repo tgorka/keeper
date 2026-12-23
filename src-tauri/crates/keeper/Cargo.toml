@@ -256,7 +256,7 @@ keeper-graph = { path = "../keeper-graph", features = ["module"] }
 # window gate's rules and the native opener. Never on a phone
 # (`check:ios-graph`, `check:android-graph`).
 keeper-companion-api = { path = "../keeper-companion-api" }
-# The messages operations' names (D-52): the window gate's rules. Never on a phone.
+# The messages operations' names (D-53): the window gate's rules. Never on a phone.
 keeper-messages-api = { path = "../keeper-messages-api" }
 
 # iOS-only keychain fallback (Story 12.3, AD-29). Spike verdict: keyring's `apple-native`

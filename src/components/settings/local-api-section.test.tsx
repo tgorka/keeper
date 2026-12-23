@@ -9,6 +9,8 @@ import {
   WIRE_EMBEDDED_FALLBACK,
   WIRE_FILE_KIND,
   WIRE_GATED,
+  WIRE_GROUPS_SENTENCE,
+  WIRE_GROUPS_TITLE,
   WIRE_LIMITS,
   WIRE_LOCK_HELD,
   WIRE_LOCK_PENDING,
@@ -79,6 +81,7 @@ function makeReach(overrides: Partial<WireReachVm> = {}): WireReachVm {
     server: "srv-a",
     domain: "personal",
     listed: false,
+    group: false,
     reason: null,
     ...overrides,
   };
@@ -335,6 +338,48 @@ describe("LocalApiSection", () => {
     );
   });
 
+  it("lists a group's domain apart, with what it means, and writes the groups' list alone", async () => {
+    const domains: Array<WireReachVm> = [
+      makeReach({ domain: "tgdrive", listed: true }),
+      makeReach({ domain: "neuradrive", group: true }),
+      makeReach({ domain: "crew", group: true, listed: true }),
+    ];
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ domains }));
+    mockWireSettingsSet.mockResolvedValue(
+      makeSettings({ domains: domains.map((entry) => ({ ...entry, listed: true })) }),
+    );
+    render(<LocalApiSection open />);
+
+    const groups = within(await screen.findByRole("region", { name: WIRE_GROUPS_TITLE }));
+    expect(groups.getByText(WIRE_GROUPS_SENTENCE)).toBeTruthy();
+    expect(groups.queryByRole("checkbox", { name: "List tgdrive on srv-a" })).toBeNull();
+    const group = groups.getByRole("checkbox", { name: "List neuradrive on srv-a" });
+    expect(isChecked(group)).toBe(false);
+    fireEvent.click(group);
+    await waitFor(() => {
+      expect(mockWireSettingsSet).toHaveBeenCalledTimes(1);
+    });
+    expect(mockWireSettingsSet.mock.calls[0]?.[0]).toEqual({
+      groupDomains: [
+        { server: "srv-a", domain: "neuradrive" },
+        { server: "srv-a", domain: "crew" },
+      ],
+    });
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "List tgdrive on srv-a" }));
+    await waitFor(() => {
+      expect(mockWireSettingsSet).toHaveBeenCalledTimes(2);
+    });
+    expect(mockWireSettingsSet.mock.calls[1]?.[0]).toEqual({ domains: [] });
+  });
+
+  it("says nothing of groups where this device holds no group's domain", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ domains: [makeReach()] }));
+    render(<LocalApiSection open />);
+    expect(await screen.findByText(WIRE_VAULTS_TITLE)).toBeTruthy();
+    expect(screen.queryByText(WIRE_GROUPS_TITLE)).toBeNull();
+  });
+
   it("ticks a vault beside the ticked ones, naming no sync remote (123.8, 121.4)", async () => {
     const vaults = [
       { id: "v-main", name: "Notes", ticked: true },
@@ -375,6 +420,12 @@ describe("LocalApiSection", () => {
     mockWireSettingsGet.mockResolvedValue(makeSettings({ vaults: [] }));
     render(<LocalApiSection open />);
     expect(await screen.findByText(WIRE_VAULTS_EMPTY)).toBeTruthy();
+  });
+
+  it("says of each mode that lets a message be drafted that it still waits for the person", () => {
+    expect(WIRE_WRITE_SENTENCES.propose.sentence).toMatch(/draft a message: .*only you send it/);
+    expect(WIRE_WRITE_SENTENCES.apply.sentence).toMatch(/A message .* waits for you in Approvals/);
+    expect(WIRE_WRITE_SENTENCES.refuse.sentence).not.toMatch(/message/);
   });
 
   it("reflects each write mode, shows all three sentences, and updates to apply", async () => {
@@ -458,7 +509,7 @@ describe("LocalApiSection", () => {
       makeSettings({
         enabled: true,
         lockHolder: "keeper (the app), pid 4242",
-        domains: [{ server: "srv-a", domain: "tgdrive", listed: false, reason: null }],
+        domains: [makeReach({ domain: "tgdrive" })],
         vaults: [{ id: "v1", name: "Notes", ticked: false }],
       }),
     );

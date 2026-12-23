@@ -1,4 +1,4 @@
-//! The replies Undo Send gave back to the person (D-52): the one reason a reply
+//! The replies Undo Send gave back to the person (D-53): the one reason a reply
 //! may name a message its view does not show.
 //!
 //! A held reply comes back a reply to its event, loaded or not (R447), so the

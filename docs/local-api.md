@@ -19,7 +19,7 @@ The app's socket is switched on in Settings › Agents › Local socket, on macO
 
 ## What it serves
 
-Only the `app` reads, `companion.status` and `describe`:
+Only the `app` reads, `companion.status`, `messages.draft` and `describe`:
 
 - `app.version`
 - `app.modules`
@@ -28,6 +28,7 @@ Only the `app` reads, `companion.status` and `describe`:
 - `app.domains` (empty for a caller on the socket)
 - `app.home` (see [This device's home](#this-devices-home-apphome))
 - `companion.status`, from keeper's background service and the desktop app only (see [The companion, `companion.status`](#the-companion-companionstatus))
+- `messages.draft`, from the same two, and not through the browser's door (see [A draft of a message](#a-draft-of-a-message-messagesdraft))
 
 Every other operation answers `NOT_FOUND`.
 
@@ -421,6 +422,48 @@ arguments or its environment, and no `KEEPER_` variable reaches it.
   so does a list it cannot read. keeper writes nothing into T3 Code's home and changes no theme of any other T3 Code
   client.
 
+## A draft of a message, `messages.draft`
+
+A program on this computer may leave the text of a message for a room. The person reads it, may change it, and sends
+it, or does not (D-53; [messages.md](messages.md#drafts-from-other-programs)):
+
+```sh
+keeper-cli messages draft --room matrix:roomid/abc:example.org --text "The build is green." --from release-bot
+```
+
+```json
+{"draft":"01JFQ7Z0M3V8T1K5R9X2W4C6D8","state":"waiting"}
+```
+
+- `room` is the room's address by its id, as a session's README lists it under `rooms`. No operation lists, finds or
+  checks a room. `text` is plain text of at most 16 KiB. `session` is the `keeper://d/` link of the session it belongs to.
+  `from` is the name the program gives itself, of at most 40 characters. The person sees it as the program's own word.
+- **It sends nothing.** It is refused (`writes_refused`) while `wire.writes` is `refuse`, and waits for the person under
+  `propose` and `apply` alike. It is a write, so it counts to the ten a minute.
+- **The answer is the same** whether there is such a room, whether the person is in it, and whatever became of any draft
+  before. keeper's module does not know rooms, so it has nothing to tell. `messages.drafts`, `messages.next` and
+  `messages.settle` answer every door the bytes of an unknown id.
+- **Refusals** are about the input or a limit: `draft_too_long`, `draft_secret` (keeper's redactor found what looks like a
+  key), `drafts_waiting` (20 wait), `drafts_unavailable`, and `INVALID_ARGUMENT` naming `/room`, `/text`, `/session` or
+  `/from`.
+- Two equal drafts are two drafts. An answer with the first one's id would say that it still waits.
+- Through the browser's door, on `keeper-cli serve` and on a phone there is no such operation.
+
+## A group's domain through `serve`
+
+`keeper-cli serve` reads a group's domain (D-52) only when told to, with `--group-domain`, repeated for more:
+
+```sh
+keeper-cli serve --state <dir> --url <url> --actor <actor> --client <client> \
+  --database <own> --database <group> --domain <own> --group-domain <group>
+```
+
+- `--group-domain` names one of the `--database`s (else exit `3`), never `--home`'s (else exit `2`).
+- It is only read: a write to it is refused under `--writes apply` too.
+- Its membership and kind are asked at every call, and what the group does never keeps `--domain`'s domains from being
+  served: one that may not be read now is said on stderr, and is served once it may.
+- `--node-context` keeps to the one `--domain`, with or without a `--group-domain` beside it.
+
 ## Graph rows of an unlisted domain
 
 A domain taken off the list keeps its graph rows until it is revoked: there is no unsubscribe yet.
@@ -473,8 +516,17 @@ The dispatcher enforces these rules on every request arriving over the local soc
 - A caller can never set `approval_id`, `event_time_ms`, or a proposal's reviewers, base revision,
   id, or expiry.
 - Reachable domains are `wire.domains` intersected with domains the person holds and domains
-  eligible now. A domain is eligible only if its directory names this person and no other,
-  re-checked at every call. Any other domain returns `NOT_FOUND` with identical bytes.
+  eligible now. A domain is eligible only if it is the person's own personal domain and its
+  directory names this person and no other, re-checked at every call. Any other domain returns
+  `NOT_FOUND` with identical bytes.
+- A group's domain is reached only through its own list, `wire.group_domains` (D-52), empty until
+  the person lists one in Settings on this device. It must be a group's now and its directory must
+  name this person, both re-checked at every call. Every operation that reads answers for it. Every
+  write to it, a proposal included, is `REFUSED` (`group_read_only`), whatever `wire.writes` says.
+  Neither list stands in for the other: a personal domain that becomes a group's is reached through
+  neither until the person lists it again. The organisation's general domain is in neither.
+- The `keeper_context` tools (`keeper-cli mcp --context`) read the one listed personal domain. A
+  listed group's domain changes nothing for them, and they do not read it.
 - `app.home` is a fact of this device, not a domain's: it takes every domain the device holds into account, and its
   answer cannot name one.
 - Each device is capped at 20 open wire-made proposals, 4 MiB of open changes, and 10 writes a
@@ -482,9 +534,11 @@ The dispatcher enforces these rules on every request arriving over the local soc
 - Wire-made proposals are recorded locally in `<data dir>/wire/proposals.jsonl`. Settings lists
   them; a decision keeper-hq refused (`proposal_stale` included) says nothing was applied, and one
   it has not answered yet says it may still land.
+- A program's draft of a message is no proposal in that list: it waits in Approvals, in every mode but `refuse`.
 - Each call writes one log line recording operation, class, door, and outcome, with no input or
   output.
-- `wire.enabled`, `wire.domains`, `wire.writes`, `wire.vaults`, `wire.surfaces` and `wire.web` are
+- `wire.enabled`, `wire.domains`, `wire.group_domains`, `wire.writes`, `wire.vaults`,
+  `wire.surfaces` and `wire.web` are
   `SessionState`. No file can set them, they never leave the device, and no operation on the socket
   reads or changes them.
 - The browser door (`web`) takes the MCP door's caps under its own switch `wire.web`, and draws no
@@ -684,11 +738,13 @@ Revoke the server grant to end the execution. Already delivered text cannot be r
 ### Assets
 
 - The data in the person's listed domains (`wire.domains`).
+- The data in the group domains the person listed (`wire.group_domains`): other people's notes, files
+  and agent conversations too. They are not asked, and keeper does not tell them.
 - The graph's history.
 - Proposals and decisions.
 - Credentials and tokens. These belong to the `secret` class and are never reachable over the
   socket.
-- The socket's own settings (`wire.enabled`, `wire.domains`, `wire.writes`). These are not
+- The socket's own settings (`wire.enabled`, `wire.domains`, `wire.group_domains`, `wire.writes`). These are not
   reachable over the socket.
 
 ### Who can reach the socket
@@ -710,6 +766,12 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   change to your data; with panels allowed, an agent draws its own panels at once. An agent that
   can also run commands uses keeper-cli and gets what this device allows." Panels are A2UI
   surfaces: `present` operations, admitted only while `wire.surfaces` is `on` (A2UI/AD-8).
+- **A draft of a message (`messages.draft`, D-53).** A program running as you can put words before you that you may
+  send as your own. What stands between is your reading: Approvals shows the whole text, the room, its network, how many
+  are in it, where its links lead and whom it calls, and calls the name what the program says of itself. The program can
+  carry into the text what it read elsewhere and people in the room may not know. It learns nothing of the room or the
+  fate of a draft, with one exception: when 20 wait and it is refused, a later draft that is taken tells it that one of
+  them is gone, not which one or how. A text with a hidden or a direction character is made plain before you see it.
 - **Agent panels (`present`, A2UI/AD-8).** `a2ui.surface_upsert`, `a2ui.surface_delete` and
   `a2ui.state_patch` run at once, never as a proposal and whatever `wire.writes` says, but only
   while the person switched "Let agents on this computer draw panels in keeper" on and keeper's own
@@ -741,7 +803,7 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
 ### keeper's background service (KD/AD-16)
 
 - **Longer exposure.** With daemon mode on, the socket answers while no keeper window is open. The switches are the
-  same (`wire.enabled`, `wire.domains`, `wire.writes`, `wire.surfaces`), read from `wire/state.db` at every call, and
+  same (`wire.enabled`, `wire.domains`, `wire.group_domains`, `wire.writes`, `wire.surfaces`), read from `wire/state.db` at every call, and
   every door's rules are the app's; Settings › Agents › Local socket says "keeper keeps answering on this computer
   while its window is closed." Without a window `app.*`, `a2ui.*` (agent panels, stored and shown when the window
   opens; drawing one never opens or focuses a window) and, since E05 S1, the domains' modules (`graph`, `files`,

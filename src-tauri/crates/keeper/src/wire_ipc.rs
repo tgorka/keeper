@@ -30,6 +30,8 @@ pub struct WireSettingsChange {
     pub enabled: Option<bool>,
     pub writes: Option<String>,
     pub domains: Option<Vec<WirePair>>,
+    /// The listed group domains (`wire.group_domains`, D-52).
+    pub group_domains: Option<Vec<WirePair>>,
     /// The ticked notes vaults, by id (`wire.vaults`, story 123.8).
     pub vaults: Option<Vec<String>>,
     /// Whether agents may draw surfaces in keeper (`wire.surfaces`,
@@ -88,7 +90,7 @@ pub(crate) mod linked {
         WireDecisionVm, WireProposalsVm, WireReachVm, WireSettingsVm, WireVaultVm,
     };
     use keeper_runtime::system_now_ms;
-    use keeper_runtime_api::{DomainRef, ErrorCode, OpError, WireHost as _};
+    use keeper_runtime_api::{DomainRef, ErrorCode, OpError, Standing, WireHost as _};
     use serde_json::{json, Value};
     use tauri::async_runtime::JoinHandle;
     use tauri::ipc::Channel;
@@ -156,6 +158,7 @@ pub(crate) mod linked {
         SettingsAnswer {
             enabled: false,
             domains: Vec::new(),
+            group_domains: Vec::new(),
             writes: WriteModeName::Refuse,
             vaults: Vec::new(),
             surfaces: false,
@@ -187,16 +190,13 @@ pub(crate) mod linked {
     /// this window's domains (with whether each may be listed) and vaults.
     pub(crate) async fn settings_in(data_dir: &Path) -> Result<WireSettingsVm, IpcError> {
         let answer = answer().await?;
-        let listed: Vec<DomainRef> = answer
-            .domains
-            .iter()
-            .map(|pair| DomainRef::new(&pair.server, &pair.domain))
-            .collect();
+        let (own, groups) = (refs(&answer.domains), refs(&answer.group_domains));
         let domains = held(data_dir, &answer)?
             .into_iter()
-            .map(|(d, reason)| WireReachVm {
-                listed: listed.contains(&d),
-                reason,
+            .map(|(d, standing)| WireReachVm {
+                listed: if standing.group { &groups } else { &own }.contains(&d),
+                group: standing.group,
+                reason: standing.reason,
                 server: d.server,
                 domain: d.domain,
             })
@@ -215,19 +215,32 @@ pub(crate) mod linked {
         })
     }
 
-    /// The domains the core's host holds, each with why it may not be listed
-    /// (`None`: it may): in keeper's window attached to `keeperd`, keeperd's
+    fn refs(pairs: &[WirePair]) -> Vec<DomainRef> {
+        pairs
+            .iter()
+            .map(|pair| DomainRef::new(&pair.server, &pair.domain))
+            .collect()
+    }
+
+    /// The domains the core's host holds, each with its list and why it may
+    /// not be listed there (`None`: it may): in keeper's window attached to `keeperd`, keeperd's
     /// own (`SettingsAnswer::held`, story E05 S1: the window holds no
     /// replica); embedded, this process's agents server's.
     fn held(
         data_dir: &Path,
         answer: &SettingsAnswer,
-    ) -> Result<Vec<(DomainRef, Option<String>)>, IpcError> {
+    ) -> Result<Vec<(DomainRef, Standing)>, IpcError> {
         if crate::shell_mode::is_shell() {
             return Ok(answer
                 .held
                 .iter()
-                .map(|d| (DomainRef::new(&d.server, &d.domain), d.eligible.clone()))
+                .map(|d| {
+                    let standing = Standing {
+                        group: d.group,
+                        reason: d.eligible.clone(),
+                    };
+                    (DomainRef::new(&d.server, &d.domain), standing)
+                })
                 .collect());
         }
         let composed = crate::wire::compose_runtime(data_dir).map_err(internal)?;
@@ -236,8 +249,8 @@ pub(crate) mod linked {
             .held()
             .into_iter()
             .map(|d| {
-                let reason = host.eligible(&d).err();
-                (d, reason)
+                let standing = host.standing(&d);
+                (d, standing)
             })
             .collect())
     }
@@ -297,42 +310,43 @@ pub(crate) mod linked {
                 keeper_runtime_api::WriteMode::Apply => WriteModeName::Apply,
             });
         }
-        if let Some(domains) = change.domains {
-            // Only a domain that passes the eligibility rule now may be
-            // listed (MA/OQ-3); one already listed may stay, and stops being
+        if change.domains.is_some() || change.group_domains.is_some() {
+            // Only a domain that passes its list's rule now may be listed
+            // (MA/OQ-3, D-52); one already listed may stay, and stops being
             // visible at the next call while it fails.
             let current = answer().await?;
             let held = held(data_dir, &current)?;
-            let listed: Vec<DomainRef> = current
-                .domains
-                .iter()
-                .map(|pair| DomainRef::new(&pair.server, &pair.domain))
-                .collect();
-            for pair in &domains {
-                let d = DomainRef::new(&pair.server, &pair.domain);
-                if listed.contains(&d) {
-                    continue;
-                }
-                match held.iter().find(|(h, _)| *h == d) {
-                    None => {
-                        return Err(internal(format!(
-                            "{} is not held on this device",
-                            pair.domain
-                        )));
+            let check = |pairs: Option<Vec<super::WirePair>>, group: bool| {
+                let Some(pairs) = pairs else { return Ok(None) };
+                let listed = refs(if group {
+                    &current.group_domains
+                } else {
+                    &current.domains
+                });
+                let mut kept = Vec::with_capacity(pairs.len());
+                for super::WirePair { server, domain } in pairs {
+                    let d = DomainRef::new(&server, &domain);
+                    if !listed.contains(&d) {
+                        let Some((_, standing)) = held.iter().find(|(h, _)| *h == d) else {
+                            return Err(internal(format!("{domain} is not held on this device")));
+                        };
+                        if let Some(reason) = &standing.reason {
+                            return Err(internal(reason.clone()));
+                        }
+                        if standing.group != group {
+                            return Err(internal(if group {
+                                format!("{domain} is not a group's domain")
+                            } else {
+                                format!("{domain} is a group's domain, listed apart from your own")
+                            }));
+                        }
                     }
-                    Some((_, Some(reason))) => return Err(internal(reason.clone())),
-                    Some((_, None)) => {}
+                    kept.push(WirePair { server, domain });
                 }
-            }
-            sent.domains = Some(
-                domains
-                    .into_iter()
-                    .map(|pair| WirePair {
-                        server: pair.server,
-                        domain: pair.domain,
-                    })
-                    .collect(),
-            );
+                Ok(Some(kept))
+            };
+            sent.domains = check(change.domains, false)?;
+            sent.group_domains = check(change.group_domains, true)?;
         }
         if let Some(vaults) = change.vaults {
             // Only a vault this device holds may be ticked (DR-13).

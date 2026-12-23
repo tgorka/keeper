@@ -28,6 +28,7 @@ import {
   recordingsSignal,
   syncSignal,
   useAgentsRead,
+  useDraftsRead,
   useSignal,
 } from "./signals";
 import { syncReading } from "./sync-state";
@@ -40,13 +41,14 @@ export type Kept = Pick<PlacesPort, "doc" | "change">;
 type Seen = Readonly<Record<string, number>>;
 
 /** What could not be read, by name, and whether an answer is still to come. */
-function gaps({ sync, jobs, approvals, proposals, agents }: NoticeSignals) {
+function gaps({ sync, jobs, approvals, proposals, drafts, agents }: NoticeSignals) {
   const sources = [
     { name: "sync", value: sync.vm, failed: sync.failed },
     { name: "jobs", ...jobs },
     { name: "agents", ...agents },
     { name: "agents", ...approvals },
     { name: "proposed changes", ...proposals },
+    { name: "drafted messages", ...drafts },
   ];
   const unread = sources.filter(({ failed }) => failed !== null).map(({ name }) => name);
   return {
@@ -164,6 +166,7 @@ export function NotificationsPlace({ kept }: { kept: Kept }) {
   const agents = useAgentsRead();
   const approvals = useSignal(approvalsSignal);
   const proposals = useSignal(proposalsSignal);
+  const drafts = useDraftsRead();
   const sync = useSignal(syncSignal);
   const jobs = useSignal(jobsSignal);
   const recordings = useSignal(recordingsSignal);
@@ -177,6 +180,7 @@ export function NotificationsPlace({ kept }: { kept: Kept }) {
       agents,
       approvals,
       proposals,
+      drafts,
       sync,
       jobs,
       recordings,
@@ -196,6 +200,7 @@ export function NotificationsPlace({ kept }: { kept: Kept }) {
     agents,
     approvals,
     proposals,
+    drafts,
     sync,
     jobs,
     recordings,

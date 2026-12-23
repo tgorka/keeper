@@ -21,6 +21,7 @@ const KIND: Record<KeeperWindowVm["kind"], { words: string; icon: PlaceIcon }> =
   main: { words: "This window", icon: "computer" },
   river: { words: "River map", icon: "folder" },
   file: { words: "File", icon: "file" },
+  messages: { words: "Messages", icon: "mail" },
   note: { words: "Note", icon: "file" },
   other: { words: "Window", icon: "window" },
 };

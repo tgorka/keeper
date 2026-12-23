@@ -227,13 +227,14 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
                     parse_policy(
                         Listener::App,
                         policy_settings.get("wire.domains").as_deref(),
+                        policy_settings.get("wire.group_domains").as_deref(),
                         policy_settings.get("wire.writes").as_deref(),
                         policy_settings.get("wire.surfaces").as_deref(),
                         policy_settings.get("wire.web").as_deref(),
                     )
                 };
                 let listed: Vec<String> = policy()
-                    .domains
+                    .listed()
                     .into_iter()
                     .filter(|d| d.server == LOCAL_SERVER)
                     .map(|d| d.domain)
@@ -267,13 +268,17 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
                     .join("servers")
                     .join(LOCAL_SERVER)
                     .join("domains.json");
+                let kept_groups = kept.clone();
                 let host = GraphWireHost::new(
                     Box::new(policy),
                     held,
                     move |d: &DomainRef| keeper_accounts::listable_in(&kept, &d.domain),
                     data_dir.clone(),
                     Arc::new(system_now_ms),
-                );
+                )
+                .with_groups(move |d: &DomainRef| {
+                    keeper_accounts::group_listable_in(&kept_groups, &d.domain)
+                });
                 let bindings = compose_sources
                     .iter()
                     .map(|source| DomainBinding {

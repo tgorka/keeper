@@ -25,7 +25,7 @@ export interface ConversationStores {
   timeline: StoreApi<TimelineState>;
   composer: StoreApi<ComposerState>;
   attachments: StoreApi<AttachmentsState>;
-  /** Whether the conversation is a thread's, beside its room's (D-52). */
+  /** Whether the conversation is a thread's, beside its room's (D-53). */
   inThread?: boolean;
 }
 

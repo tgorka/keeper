@@ -72,8 +72,11 @@ impl DomainRef {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WirePolicy {
     pub listener: Listener,
-    /// The reach list: the pairs the person listed.
+    /// The reach list: the person's own domains, as they listed them.
     pub domains: Vec<DomainRef>,
+    /// The group domains the person listed (`wire.group_domains`, D-52):
+    /// reached for reading alone, whatever `writes` says.
+    pub group_domains: Vec<DomainRef>,
     pub writes: WriteMode,
     /// `wire.surfaces` (A2UI/AD-8): whether a `present` call through a door
     /// may draw, change or remove an agent surface on this device. Read as
@@ -97,11 +100,34 @@ impl WirePolicy {
         Self {
             listener,
             domains: Vec::new(),
+            group_domains: Vec::new(),
             writes: WriteMode::Refuse,
             surfaces: false,
             web: false,
         }
     }
+
+    /// Every pair the person listed, their own and their groups'.
+    #[must_use]
+    pub fn listed(&self) -> Vec<DomainRef> {
+        let mut listed = self.domains.clone();
+        for domain in &self.group_domains {
+            if !listed.contains(domain) {
+                listed.push(domain.clone());
+            }
+        }
+        listed
+    }
+}
+
+/// How Settings offers a domain this device holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Standing {
+    /// It is listed with the group domains (`wire.group_domains`), else with
+    /// the person's own (`wire.domains`).
+    pub group: bool,
+    /// Why it may not be listed there now, in a sentence.
+    pub reason: Option<String>,
 }
 
 /// What the device-local record counts as still open (DR-11).
@@ -142,6 +168,34 @@ pub trait WireHost: Send + Sync {
     /// Whether `domain` may be listed now (MA/OQ-3; A-9, m13): `Err` is the
     /// reason, in a sentence for Settings.
     fn eligible(&self, domain: &DomainRef) -> Result<(), String>;
+    /// Whether `domain` is a group's that may be listed now (D-52): `Err` is
+    /// the reason, in a sentence for Settings. A host that does not answer
+    /// lists no group's domain.
+    fn group_eligible(&self, _domain: &DomainRef) -> Result<(), String> {
+        Err("this keeper lists no group's domain".to_owned())
+    }
+    /// How Settings offers `domain`. A listed group's domain that fails its
+    /// rule stays with the groups, with why, unless it is now the person's
+    /// own.
+    fn standing(&self, domain: &DomainRef) -> Standing {
+        let group = self.group_eligible(domain);
+        let own = self.eligible(domain);
+        let listed = own.is_err() && self.policy().group_domains.contains(domain);
+        match group {
+            Ok(()) => Standing {
+                group: true,
+                reason: None,
+            },
+            Err(reason) if listed => Standing {
+                group: true,
+                reason: Some(reason),
+            },
+            Err(_) => Standing {
+                group: false,
+                reason: own.err(),
+            },
+        }
+    }
     /// What a gate may ask of `domain`'s replica.
     fn facts(&self, domain: &DomainRef) -> Box<dyn Facts + Send + '_>;
     /// The device's person in `domain` (`Fixed::DeviceActor`).

@@ -48,6 +48,10 @@ export type PendingAttachment = PathAttachment | BytesAttachment;
 export interface AttachmentsState {
   /** The tray of attachments awaiting Send (empty when there are none). */
   pending: PendingAttachment[];
+  /** Batches of files still being read into the tray: each shows a chip, and has none here yet. */
+  reading: number;
+  /** A batch began to be read (`1`), or landed, failed or was dropped (`-1`). */
+  reads: (by: 1 | -1) => void;
   /** Append one attachment to the tray. */
   add: (attachment: PendingAttachment) => void;
   /** Append several attachments to the tray (e.g. a multi-file drop / pick). */
@@ -71,6 +75,8 @@ export function attachmentId(): string {
 export function createAttachmentsStore(): StoreApi<AttachmentsState> {
   return createStore<AttachmentsState>()((set) => ({
     pending: [],
+    reading: 0,
+    reads: (by) => set((s) => ({ reading: s.reading + by })),
     add: (attachment) => set((s) => ({ pending: [...s.pending, attachment] })),
     addMany: (attachments) =>
       set((s) => (attachments.length === 0 ? s : { pending: [...s.pending, ...attachments] })),

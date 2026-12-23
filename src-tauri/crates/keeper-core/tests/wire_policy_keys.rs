@@ -19,12 +19,20 @@ struct Case {
     default: &'static str,
 }
 
-const CASES: [Case; 4] = [
+const CASES: [Case; 5] = [
     Case {
         key: "wire.domains",
         toml_value: r#"'[{"server":"https://hq.example","domain":"tgdrive"}]'"#,
         local_value: r#"[{"server":"https://hq.example","domain":"tgdrive"}]"#,
         why: "what keeper's local socket reaches is chosen on this device, by you; no file can widen it",
+        default: "[]",
+    },
+    // D-52: the listed group domains never travel, as the person's own.
+    Case {
+        key: "wire.group_domains",
+        toml_value: r#"'[{"server":"https://hq.example","domain":"neuradrive"}]'"#,
+        local_value: r#"[{"server":"https://hq.example","domain":"neuradrive"}]"#,
+        why: "which group domains keeper's local socket reads is chosen on this device, by you; no file can widen it",
         default: "[]",
     },
     Case {

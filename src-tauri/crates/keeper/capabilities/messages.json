@@ -1,0 +1,23 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "messages",
+  "description": "Capability for the messages window: keeper's messenger in a window of its own, one room at a time (D-53). Its page shows what other people wrote, so it reaches no other window: it has none of Tauri's core. `core:window` commands take the label of any window (`destroy` would close keeper's app window past its own question), `core:event` reaches every window's page and hears what is sent to another's, and `core:menu` and `core:tray` are the app's. keeper's own commands need no grant here, since keeper builds no app manifest: which of them this window invokes is decided in Rust by its label, `window_gate::MESSAGES_COMMANDS` and `window_gate::MESSAGES_OPERATIONS`. What it needed of the core it has as commands of its own (`messages_window`): it hears keeper on a channel it gives (`messages_ready`), and closes itself, and no other window, by `messages_close`. The one grant is `opener:allow-open-url` scoped to `http://*`, `https://*` and `mailto:*`, so a web link opens in the browser after the person confirms its address. No dialog: files are chosen in the one Rust opens (`attachment_pick`). `messages_window`'s navigation guard keeps the window on its own document.",
+  "windows": ["messages"],
+  "platforms": ["macOS", "windows", "linux"],
+  "permissions": [
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        {
+          "url": "http://*"
+        },
+        {
+          "url": "https://*"
+        },
+        {
+          "url": "mailto:*"
+        }
+      ]
+    }
+  ]
+}

@@ -554,10 +554,12 @@ async fn an_absent_credential_warns_once_and_starts_unpaired() {
     let secrets = Scripted::new(vec![Ok(None)]);
     let (_dir, hq) = daemon_hq(Arc::clone(&secrets) as Arc<dyn Secrets>);
     hq.start(|| {});
-    assert!(eventually(Duration::from_secs(10), || started(&hq)).await);
-    assert!(hq.is_ready());
-    // The warning's line is written by the logger, not before `started`:
-    // wait for it, then hold that there is exactly one.
+    // The `Hq` names its server while it starts; ready is said, and its own
+    // read of the credential is over, once the start has ended.
+    assert!(eventually(Duration::from_secs(10), || hq.is_ready()).await);
+    assert!(started(&hq));
+    // The warning's line is written by the logger, maybe after that: wait for
+    // it, then hold that there is exactly one.
     assert!(eventually(Duration::from_secs(10), || warnings() >= 1).await);
     assert_eq!(warnings(), 1);
     assert_eq!(secrets.reads(), 2, "the check, then the Hq's own read");

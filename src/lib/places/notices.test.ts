@@ -18,6 +18,7 @@ const NOTHING: NoticeSignals = {
   agents: { value: [], failed: null },
   approvals: { value: [], failed: null },
   proposals: { value: { entries: [] }, failed: null },
+  drafts: { value: [], failed: null },
   sync: { ...NOT_READ, vm: overviewFixture(domainFixture("neuradrive")) },
   jobs: { value: { domains: [] }, failed: null },
   recordings: [],
@@ -103,6 +104,27 @@ describe("what each cause says, and where it leads", () => {
       session("s3", { attention: "needsYou", archived: true }),
     ];
     expect(said(of({ agents: { value: rows, failed: null } }))).toEqual(["Nixi needs you"]);
+  });
+
+  it("messages a program drafted wait together in Approvals, and none of their words are here", () => {
+    const draft = (id: string, atMs: number) =>
+      ({ id, atMs, text: "SENTINEL", from: "SENTINEL", room: "matrix:roomid/SENTINEL" }) as never;
+    const drafts = { value: [draft("d1", NOW - HOUR), draft("d2", NOW)], failed: null };
+    const [notice, ...others] = of({ drafts });
+    expect(others).toEqual([]);
+    expect(notice).toMatchObject({
+      title: "2 messages wait for you to send",
+      tone: "warn",
+      atMs: NOW,
+      lead: { to: "view", view: "approval" },
+      covers: ["draft:d1", "draft:d2"],
+    });
+    expect(JSON.stringify(notice)).not.toContain("SENTINEL");
+    expect(said(of({ drafts: { value: [draft("d1", NOW)], failed: null } }))).toEqual([
+      "1 message waits for you to send",
+    ]);
+    // Where Approvals is not on this device there is nowhere to send one.
+    expect(of({ drafts, hidden: ["approval"] })).toEqual([]);
   });
 
   it("proposals wait together, where they are decided; a decided one does not", () => {

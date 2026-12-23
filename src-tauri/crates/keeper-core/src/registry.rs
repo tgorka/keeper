@@ -773,13 +773,23 @@ pub fn set_draft(
 ) -> Result<(), CoreError> {
     let body = cap_draft_body(body);
     let conn = open(data_dir)?;
-    conn.execute(
-        "INSERT INTO drafts(account_id, room_id, body, updated_ts) VALUES (?1, ?2, ?3, ?4) \
-         ON CONFLICT(account_id, room_id) DO UPDATE SET \
-            body = excluded.body, updated_ts = excluded.updated_ts",
-        rusqlite::params![account_id, room_id, body.as_ref(), updated_ts],
-    )
-    .map_err(|e| CoreError::Internal(format!("could not write draft: {e}")))?;
+    // One statement, so no sign-out comes between the question and the write: a composer
+    // saves as it goes, also when it goes because its account did, and that text would
+    // outlive the account whose drafts were just deleted ([`delete_account`]).
+    let written = conn
+        .execute(
+            "INSERT INTO drafts(account_id, room_id, body, updated_ts) \
+             SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM accounts WHERE account_id = ?1) \
+             ON CONFLICT(account_id, room_id) DO UPDATE SET \
+                body = excluded.body, updated_ts = excluded.updated_ts",
+            rusqlite::params![account_id, room_id, body.as_ref(), updated_ts],
+        )
+        .map_err(|e| CoreError::Internal(format!("could not write draft: {e}")))?;
+    if written == 0 {
+        return Err(CoreError::Internal(
+            "no draft is kept for an account that is not signed in here".to_owned(),
+        ));
+    }
     Ok(())
 }
 
@@ -3747,7 +3757,7 @@ pub struct OutboxRow {
     /// A held attachment (Story 101.3, R432): `body` is then its caption.
     pub attachment: Option<HeldAttachment>,
     /// The event at the root of the thread it was written in, which it goes to
-    /// when the window elapses; `None` for a message of the room (D-52).
+    /// when the window elapses; `None` for a message of the room (D-53).
     pub thread_root: Option<String>,
     /// Why it did not leave when its window passed ([`set_outbox_stuck`]).
     pub stuck: Option<HeldStuck>,
@@ -3786,7 +3796,7 @@ pub struct HeldReply {
     pub within: ReplyWithin,
 }
 
-/// Where a message that is answered stands (D-52).
+/// Where a message that is answered stands (D-53).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ReplyWithin {
@@ -3914,7 +3924,7 @@ pub fn insert_held(data_dir: &Path, row: &OutboxRow) -> Result<(), CoreError> {
 }
 
 /// Keep why the elapsed row `id` has not left, or that nothing holds it any more, so
-/// the person is told also after a restart (D-52).
+/// the person is told also after a restart (D-53).
 pub fn set_outbox_stuck(
     data_dir: &Path,
     id: &str,
@@ -4923,9 +4933,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The accounts a test's drafts are of: an account that is not there keeps none.
+    fn signed_in(dir: &Path, accounts: &[&str]) {
+        for (n, account) in accounts.iter().enumerate() {
+            let user = format!("@{account}:example.org");
+            let created = i64::try_from(n).expect("a few");
+            insert_account(
+                dir,
+                account,
+                &user,
+                "https://example.org",
+                "DEV",
+                created,
+                0,
+                "password",
+            )
+            .expect("account");
+        }
+    }
+
+    /// Companion E05 S2: a composer that goes with its account saves as it goes. What
+    /// the sign-out deleted does not come back, nor does an account that was never here.
+    #[test]
+    fn an_account_that_is_not_there_keeps_no_draft() {
+        let dir = temp_dir();
+        assert!(set_draft(&dir, "acctA", "!r1", "too early", 1).is_err());
+        signed_in(&dir, &["acctA", "acctB"]);
+        set_draft(&dir, "acctA", "!r1", "written here", 2).expect("kept");
+        delete_account(&dir, "acctA").expect("signed out");
+        assert!(set_draft(&dir, "acctA", "!r1", "written here", 3).is_err());
+        assert_eq!(get_draft(&dir, "acctA", "!r1").expect("read"), None);
+        assert!(list_drafts(&dir).expect("list").is_empty());
+        set_draft(&dir, "acctB", "!r1", "another's", 4).expect("kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn drafts_crud_roundtrip_and_upsert() {
         let dir = temp_dir();
+        signed_in(&dir, &["acctA", "acctB"]);
         // Absent draft reads as None; list is empty.
         assert_eq!(get_draft(&dir, "acctA", "!r1").expect("get absent"), None);
         assert!(list_drafts(&dir).expect("list empty").is_empty());
@@ -4963,6 +5009,7 @@ mod tests {
     #[test]
     fn list_drafts_spans_accounts() {
         let dir = temp_dir();
+        signed_in(&dir, &["acctA", "acctB"]);
         set_draft(&dir, "acctA", "!r1", "a1", 1).expect("set A r1");
         set_draft(&dir, "acctA", "!r2", "a2", 2).expect("set A r2");
         set_draft(&dir, "acctB", "!r3", "b3", 3).expect("set B r3");
@@ -5631,6 +5678,7 @@ mod tests {
     #[test]
     fn list_draft_rows_round_trips_full_rows() {
         let dir = temp_dir();
+        signed_in(&dir, &["acctA", "acctB"]);
         assert!(
             list_draft_rows(&dir).expect("list empty rows").is_empty(),
             "empty registry yields no draft rows"
@@ -5699,6 +5747,7 @@ mod tests {
     #[test]
     fn delete_account_drops_its_drafts() {
         let dir = temp_dir();
+        signed_in(&dir, &["acctA", "acctB"]);
         set_draft(&dir, "acctA", "!r1", "a1", 1).expect("draft A r1");
         set_draft(&dir, "acctA", "!r2", "a2", 2).expect("draft A r2");
         set_draft(&dir, "acctB", "!r3", "b3", 3).expect("draft B r3");

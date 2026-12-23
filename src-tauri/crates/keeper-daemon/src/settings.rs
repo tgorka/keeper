@@ -22,7 +22,7 @@ use keeper_graph::wire_list::{decide_input, decide_operation};
 use keeper_graph_api::{WireProposalStatus, WireProposalVm};
 use keeper_runtime::LocalDispatcher;
 use keeper_runtime_api::{
-    Bindings, Contributions, ErrorCode, Manifest, Module, OpError, WriteMode,
+    Bindings, Contributions, DomainRef, ErrorCode, Manifest, Module, OpError, WriteMode,
 };
 
 use crate::state::{StateError, StateStore};
@@ -206,16 +206,19 @@ fn settings(
         .get("wire.enabled")
         .map_err(|e| internal(&e))?
         .is_some_and(|value| value.trim() == "1");
-    Ok(SettingsAnswer {
-        enabled,
-        domains: policy
-            .domains
+    let pairs = |listed: Vec<DomainRef>| -> Vec<WirePair> {
+        listed
             .into_iter()
             .map(|d| WirePair {
                 server: d.server,
                 domain: d.domain,
             })
-            .collect(),
+            .collect()
+    };
+    Ok(SettingsAnswer {
+        enabled,
+        domains: pairs(policy.domains),
+        group_domains: pairs(policy.group_domains),
         writes: match policy.writes {
             WriteMode::Refuse => WriteModeName::Refuse,
             WriteMode::Propose => WriteModeName::Propose,
@@ -252,14 +255,18 @@ fn set(
 ) -> Result<SettingsAnswer, OpError> {
     let web = change.web;
     let mut values: Vec<(&str, String)> = Vec::new();
-    if let Some(domains) = &change.domains {
-        for (at, pair) in domains.iter().enumerate() {
-            word(format!("domains.{at}.server"), &pair.server)?;
-            word(format!("domains.{at}.domain"), &pair.domain)?;
+    for (field, key, pairs) in [
+        ("domains", "wire.domains", &change.domains),
+        ("group_domains", "wire.group_domains", &change.group_domains),
+    ] {
+        let Some(pairs) = pairs else { continue };
+        for (at, pair) in pairs.iter().enumerate() {
+            word(format!("{field}.{at}.server"), &pair.server)?;
+            word(format!("{field}.{at}.domain"), &pair.domain)?;
         }
-        let json = serde_json::to_string(domains)
-            .map_err(|e| OpError::new(ErrorCode::Internal, "domains", e.to_string()))?;
-        values.push(("wire.domains", json));
+        let json = serde_json::to_string(pairs)
+            .map_err(|e| OpError::new(ErrorCode::Internal, field, e.to_string()))?;
+        values.push((key, json));
     }
     if let Some(vaults) = &change.vaults {
         for (at, id) in vaults.iter().enumerate() {

@@ -1,4 +1,4 @@
-//! A room's threads for the page (D-52): `keeper_core::account::threads` decides,
+//! A room's threads for the page (D-53): `keeper_core::account::threads` decides,
 //! this file is the call site.
 
 use std::path::PathBuf;

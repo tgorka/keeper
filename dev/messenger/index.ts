@@ -1,5 +1,5 @@
 /**
- * The messenger beside the companion without keeper's core (D-52): what `bun run dev`'s mock shell
+ * The messenger beside the companion without keeper's core (D-53): what `bun run dev`'s mock shell
  * answers to its commands and operations, one file a story, so no two stories edit the same one. Each
  * file answers as Rust does now: a part that is not built says so in Rust's own sentence.
  */

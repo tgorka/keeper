@@ -3,4 +3,4 @@
 /**
  * One open window of keeper. `link` is the node it shows, for a map or a file window.
  */
-export type KeeperWindowVm = { label: string, kind: "main" | "river" | "file" | "note" | "other", title: string, link: string | null, focused: boolean, };
+export type KeeperWindowVm = { label: string, kind: "main" | "river" | "file" | "messages" | "note" | "other", title: string, link: string | null, focused: boolean, };

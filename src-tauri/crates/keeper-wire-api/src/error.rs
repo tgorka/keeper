@@ -17,6 +17,9 @@ pub fn sentence(code: Code, kind: &str) -> &'static str {
 fn specific(code: Code, kind: &str) -> Option<&'static str> {
     Some(match (code, kind) {
         (Code::Refused, "writes_refused") => "this device's wire does not accept changes",
+        (Code::Refused, "group_read_only") => {
+            "a group's domain is only read through this device's wire, never changed"
+        }
         (Code::Refused, "no_proposal_form") => "this change cannot be made as a proposal",
         (Code::Refused, "surfaces_refused") => {
             "this device does not let programs draw surfaces in keeper"
@@ -68,7 +71,7 @@ fn specific(code: Code, kind: &str) -> Option<&'static str> {
         (Code::Unavailable, "connection_ended") => {
             "the connection ended before the answer; ask again with the same id"
         }
-        // A program's draft (D-52): `keeper-messages-api`'s own sentences, word
+        // A program's draft (D-53): `keeper-messages-api`'s own sentences, word
         // for word (`keeper-daemon`'s tests hold them equal). None is about a
         // room, or about what became of a draft.
         (Code::Unavailable, "drafts_unavailable") => {

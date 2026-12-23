@@ -106,7 +106,7 @@ export function UndoSendPill({ accountId, roomId, scope }: UndoSendPillProps) {
   );
 }
 
-/** Why a held message did not leave, and what the person can do (D-52). */
+/** Why a held message did not leave, and what the person can do (D-53). */
 export const HELD_STUCK: Record<HeldStuck, string> = {
   answeredGone:
     "Not sent: the message this replies to is gone, so keeper can't tell where the reply belongs. Undo puts it back in the composer.",

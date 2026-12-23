@@ -2,7 +2,7 @@
 import type { ThreadLastVm } from "./ThreadLastVm";
 
 /**
- * What a message is to a thread of its room (D-52, Companion E05 S3).
+ * What a message is to a thread of its room (D-53, Companion E05 S3).
  */
 export type ThreadVm = { "kind": "begins", 
 /**

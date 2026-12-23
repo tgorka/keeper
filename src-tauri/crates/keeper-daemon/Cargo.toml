@@ -50,7 +50,7 @@ keeper-jobs = { path = "../keeper-jobs", features = ["module"] }
 keeper-t3 = { path = "../keeper-t3" }
 keeper-companion = { path = "../keeper-companion", features = ["module"] }
 keeper-companion-api = { path = "../keeper-companion-api" }
-# The messages module (D-52, `src/messages.rs`): the drafts programs on this
+# The messages module (D-53, `src/messages.rs`): the drafts programs on this
 # computer leave. Never on a phone.
 keeper-messages = { path = "../keeper-messages" }
 keeper-messages-api = { path = "../keeper-messages-api" }

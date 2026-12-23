@@ -48,6 +48,7 @@ import { hydrateFilesTree } from "@/lib/stores/files-tree";
 import { useHiddenViews } from "@/lib/stores/home";
 import { hydratePanels, usePanelsStore } from "@/lib/stores/panels";
 import { usePrimaryView } from "@/lib/stores/primary-view";
+import { useHasApprovals } from "@/lib/stores/proposed-drafts";
 import { presentViews, useShellRegistry } from "@/lib/stores/shell-registry";
 import { hydrateSidebarFold, sidebarFoldStore, useSidebarFold } from "@/lib/stores/sidebar-fold";
 import { beginTitleBarDrag } from "@/lib/titlebar-drag";
@@ -96,6 +97,8 @@ export function AppShell() {
   useSessionsShortcut();
   // Wire ⌘3 to the Approval Pane (Story 7.3).
   useApprovalShortcut();
+  // What leads to Approvals from a chat may do so here, where they are (D-53).
+  useHasApprovals();
   // Wire ⌘K to toggle the command palette (Story 9.1).
   useCommandPaletteShortcut();
   // Wire ⌘? to toggle the shortcut cheat sheet (Story 9.3).

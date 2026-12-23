@@ -206,6 +206,10 @@ impl WireHost for DaemonHost {
         self.live().eligible(domain)
     }
 
+    fn group_eligible(&self, domain: &DomainRef) -> Result<(), String> {
+        self.live().group_eligible(domain)
+    }
+
     fn facts(&self, domain: &DomainRef) -> Box<dyn Facts + Send + '_> {
         Box::new(BoundFacts {
             host: self.live(),
@@ -560,15 +564,19 @@ fn modules(
 }
 
 /// The held domains as Settings lists them, from the inner core's live
-/// binding: each with why it may not join the reach list now.
+/// binding: each with its list, and why it may not join it now.
 fn held_domains(inner: &Core) -> Vec<HeldDomain> {
     let host = inner.live_host();
     host.held()
         .into_iter()
-        .map(|d| HeldDomain {
-            eligible: host.eligible(&d).err(),
-            server: d.server,
-            domain: d.domain,
+        .map(|d| {
+            let standing = host.standing(&d);
+            HeldDomain {
+                eligible: standing.reason,
+                group: standing.group,
+                server: d.server,
+                domain: d.domain,
+            }
         })
         .collect()
 }
@@ -1184,6 +1192,8 @@ impl Headless {
                 if !settings.switched_on() {
                     return None;
                 }
+                // The person's own domain alone: a listed group's (D-52)
+                // neither takes its place nor stops it.
                 let policy = settings.policy();
                 let [scope] = policy.domains.as_slice() else {
                     return None;
@@ -1621,7 +1631,8 @@ fn follow_hq(
     tasks
 }
 
-/// While the switch is on, subscribe the listed domains (`wire.domains`)
+/// While the switch is on, subscribe the listed domains (`wire.domains`,
+/// `wire.group_domains`)
 /// to the graph's units on keeperd's replicas whenever `wire/state.db`
 /// changes the switch or the list, until `quit` (a binding made while it is
 /// on, the start's included, follows them itself: `Core::bind_if_changed`).
@@ -1638,7 +1649,7 @@ fn follow_listed(
         // What the start found is the binding's to follow (it follows the
         // listed domains while the switch is on); only a change is this
         // task's.
-        let mut last: Option<Vec<DomainRef>> = store.switched_on().then(|| store.policy().domains);
+        let mut last: Option<Vec<DomainRef>> = store.switched_on().then(|| store.policy().listed());
         loop {
             tokio::select! {
                 changed = changes.changed() => {
@@ -1652,7 +1663,7 @@ fn follow_listed(
                     }
                 }
             }
-            let now = store.switched_on().then(|| store.policy().domains);
+            let now = store.switched_on().then(|| store.policy().listed());
             if now != last {
                 if let Some(listed) = now.clone().filter(|listed| !listed.is_empty()) {
                     let (inner, dir, ports) = (Arc::clone(&inner), dir.clone(), Arc::clone(&ports));

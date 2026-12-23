@@ -111,6 +111,12 @@ export interface ComposerState {
    */
   focusWhenReady: { accountId: string; roomId: string } | null;
   /**
+   * The submission under way, or `null`: it settles once Rust answered, `true` when what stood in
+   * the field was sent or run and is spent, `false` when it stands there still, refused or failed,
+   * and the composer says why. It never rejects. A window that is about to go waits for it (D-53).
+   */
+  submitting: Promise<boolean> | null;
+  /**
    * Enter reply mode for `target`. The typed draft is left untouched (reply keeps
    * the user's text), so nothing is stashed.
    */
@@ -132,6 +138,8 @@ export interface ComposerState {
   select: (key: string) => void;
   /** Clear the keyboard selection. */
   clearSelection: () => void;
+  /** A submission began: it is {@link ComposerState.submitting} until it settles. */
+  submits: (run: Promise<boolean>) => void;
   /** Request programmatic composer focus by bumping {@link ComposerState.focusNonce}. */
   requestFocus: () => void;
   /** Ask `room`'s composer to take focus once it is enabled; replaces any waiting request. */
@@ -172,6 +180,7 @@ export function createComposerStore(): StoreApi<ComposerState> {
     restoreNonce: 0,
     focusNonce: 0,
     focusWhenReady: null,
+    submitting: null,
     startReply: ({ targetKey, sender, bodyPreview, eventId, intoThread }) =>
       // Reply leaves the typed draft alone: no stash, clear any prior edit stash.
       set({
@@ -198,6 +207,10 @@ export function createComposerStore(): StoreApi<ComposerState> {
     clear: () => set({ pending: null, stashedDraft: null }),
     select: (key) => set({ selectedKey: key }),
     clearSelection: () => set({ selectedKey: null }),
+    submits: (run) => {
+      set({ submitting: run });
+      void run.finally(() => set((s) => (s.submitting === run ? { submitting: null } : {})));
+    },
     requestFocus: () => set((state) => ({ focusNonce: state.focusNonce + 1 })),
     focusRoomWhenReady: ({ accountId, roomId }) => set({ focusWhenReady: { accountId, roomId } }),
     focusLanded: (request) =>

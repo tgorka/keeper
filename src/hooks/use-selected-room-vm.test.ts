@@ -4,6 +4,7 @@ import { useSelectedRoomVm } from "@/hooks/use-selected-room-vm";
 import type { InboxRoomVm } from "@/lib/ipc/client";
 import { archiveRoomsStore } from "@/lib/stores/archive-rooms";
 import { favoritesRoomsStore } from "@/lib/stores/favorites-rooms";
+import { oneRoomStore } from "@/lib/stores/one-room";
 import { pinsRoomsStore } from "@/lib/stores/pins-rooms";
 import { roomsStore } from "@/lib/stores/rooms";
 
@@ -38,6 +39,7 @@ function resetAll() {
   pinsRoomsStore.getState().clear();
   favoritesRoomsStore.getState().clear();
   archiveRoomsStore.getState().clear();
+  oneRoomStore.setState({ one: null, here: null });
 }
 
 afterEach(resetAll);
@@ -87,5 +89,20 @@ describe("useSelectedRoomVm", () => {
     const { result } = renderHook(() => useSelectedRoomVm());
     expect(result.current?.accountId).toBe("acctB");
     expect(result.current?.network).toBe("Signal");
+  });
+
+  it("answers the one room a window without an inbox asked for, and no other", () => {
+    const one = { accountUserId: "@ana:example.org", room: room("!one") };
+    oneRoomStore.setState({ one, here: true });
+    roomsStore.getState().selectRoom({ accountId: "acctA", roomId: "!one" });
+    expect(renderHook(() => useSelectedRoomVm()).result.current).toBe(one.room);
+    // Another room, or the same one on another account, is not the one that was read.
+    for (const other of [
+      { accountId: "acctA", roomId: "!two" },
+      { accountId: "acctB", roomId: "!one" },
+    ]) {
+      roomsStore.getState().selectRoom(other);
+      expect(renderHook(() => useSelectedRoomVm()).result.current).toBeNull();
+    }
   });
 });

@@ -1349,7 +1349,7 @@ pub enum TimelineItemVm {
         /// the frontend renders deterministic initials micro-avatars. An own
         /// message with a non-empty `readers` additionally shows a read tick.
         readers: Vec<String>,
-        /// What this message is to a thread (D-52): the first message of one, or
+        /// What this message is to a thread (D-53): the first message of one, or
         /// an answer in one. Absent for a message no thread knows. No event id: a
         /// thread is opened by the key of any of its messages.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1478,7 +1478,7 @@ pub enum TimelineOp {
     },
 }
 
-/// What a message is to a thread of its room (D-52, Companion E05 S3).
+/// What a message is to a thread of its room (D-53, Companion E05 S3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(
     tag = "kind",
@@ -1535,7 +1535,7 @@ pub struct TimelineBatch {
     #[ts(optional)]
     pub pagination: Option<PaginationStatusBatch>,
     /// What keeper calls the thread this view shows while it runs (`thread-3`), on
-    /// the first batch of a thread's view and nowhere else (D-52). Its messages and
+    /// the first batch of a thread's view and nowhere else (D-53). Its messages and
     /// its held answers carry the same name ([`HeldSendVm::thread`]); it says nothing
     /// about the event the thread begins with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2715,7 +2715,7 @@ pub struct HeldSendVm {
     /// Whether it is a reply (Story 101.3, R432).
     pub reply: bool,
     /// The thread it was written in, by the name [`TimelineBatch::thread`] gives
-    /// it; absent for a message of the room (D-52).
+    /// it; absent for a message of the room (D-53).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub thread: Option<String>,
@@ -2725,7 +2725,7 @@ pub struct HeldSendVm {
     pub stuck: Option<HeldStuck>,
 }
 
-/// Why a held send whose window has passed is still held (D-52): keeper cannot tell
+/// Why a held send whose window has passed is still held (D-53): keeper cannot tell
 /// where the reply belongs, and sends nothing to the room on a guess. The person may
 /// always undo it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2749,7 +2749,7 @@ pub struct HeldRestoreVm {
     pub reply: Option<HeldReplyVm>,
     pub attachment: Option<HeldFileVm>,
     /// The thread it goes back to, as [`HeldSendVm::thread`] names it; absent for
-    /// the room's composer (D-52).
+    /// the room's composer (D-53).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub thread: Option<String>,

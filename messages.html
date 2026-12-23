@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- keeper's messenger in a window of its own (D-53): the window `messages_window.rs` builds loads
+         this document with `?account=…&room=…`. Deliberately thinner than index.html: no sync,
+         hotkeys, deep-link listener or tray chrome, only the theme and one room
+         (`src/messages-main.tsx`). The appearance script is index.html's, verbatim. The window's title
+         follows this one, which names the room. -->
+    <title>keeper</title>
+    <script>
+      (() => {
+        let chosen = "system";
+        try {
+          chosen = localStorage.getItem("theme") || "system";
+        } catch {}
+        if (chosen === "system") {
+          chosen = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        }
+        document.documentElement.classList.add(chosen);
+        document.documentElement.style.colorScheme = chosen;
+      })();
+    </script>
+  </head>
+
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/messages-main.tsx"></script>
+  </body>
+</html>

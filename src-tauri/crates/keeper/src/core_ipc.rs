@@ -31,7 +31,7 @@
 //! The person's authority (`Caller::Local`: `write`, `decide`, `secret`)
 //! reaches the Core API only from keeper's app window and the river map's
 //! detached node windows ([`is_core_window`]), and `core_call` alone from the
-//! messages window, for the operations named to it ([`admit_call`], D-52):
+//! messages window, for the operations named to it ([`admit_call`], D-53):
 //! `core_call`, `core_watch` and
 //! `core_describe` from any other webview (print, voice, quick capture)
 //! answer `REFUSED` `core_window_refused`
@@ -366,7 +366,7 @@ pub(crate) fn admit(label: &str) -> Result<(), CoreError> {
 }
 
 /// Whether webview `label` may ask for one operation, or for a stone's own
-/// window: the windows of [`admit`], and the messages window (D-52). Which
+/// window: the windows of [`admit`], and the messages window (D-53). Which
 /// operations each dispatches is `window_gate::admit_effect`'s next question.
 pub(crate) fn admit_call(label: &str) -> Result<(), CoreError> {
     if label == crate::messages_window::LABEL {
