@@ -53,7 +53,7 @@ import {
   TRIAGE_TITLE,
 } from "@/components/a2ui/fixtures";
 import { CATALOGUE_DIGEST, type CoreFrame } from "@/lib/core";
-import type { Cypher } from "@/lib/core/gen/operations";
+import type { CalendarDaysInput, Cypher } from "@/lib/core/gen/operations";
 import type {
   AccountDeviceVm,
   AccountOffersVm,
@@ -186,9 +186,11 @@ import SHELL_REGISTRY_SNAPSHOT from "../catalogue/shell-registry.json";
 // docs rather than holding a third copy.
 import ANDROID_DOC from "../docs/android.md?raw";
 import IOS_DOC from "../docs/ios.md?raw";
+import { calendarDays } from "./calendar-fixture";
 import { companionFake } from "./companion-fixture";
 import photoFixture from "./fixtures/agent-photo.png";
 import photoThumbnail from "./fixtures/agent-photo-thumbnail.png";
+import { leftOutMockHandlers } from "./left-out-fixture";
 // Nixi's picture (story 100.4): an SVG from her home, served by Vite here as
 // keeper-file:// serves it in the app — an `<img>` source, never inlined. The
 // other agents have none and keep their letter.
@@ -217,6 +219,8 @@ import {
   riverLeafText,
   shapeRiver,
   TEAM_DOMAIN,
+  TOPIC_DRIVES,
+  topicRiver,
 } from "./river-fixture";
 import { growSearch } from "./river-search-fixture";
 import { riverTransport } from "./river-transport";
@@ -10293,7 +10297,7 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  * `graph.view_node`, `graph.find`, `graph.edit` and the `graph.watch` stream. An edit kept in the
  * queue is accepted 1.5 s later with a watch tick, as the server's answer would land.
  * `?river=drives` holds its three drives, one map of them; `?river=modules` two drives of modules
- * that each name in their own way; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
+ * that each name in their own way, with an agenda each (`dev/calendar-fixture.ts`), `?river=unnumbered` the same without a priority; `?river=topics` two with a topic; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
  * this device does; `?door=web` answers every edit as a proposal (E02-REQ-31).
  *
  * The search bar's `graph.search` answers over it too (`dev/river-search-fixture.ts`):
@@ -10302,6 +10306,7 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  * it answers no search and no query, and with `?stops=neuradrive` every query takes too long there.
  */
 const riverParam = new URLSearchParams(window.location.search).get("river");
+const modulesParam = riverParam === "modules" || riverParam === "unnumbered";
 const RIVER_OPERATIONS = [
   "app.domains",
   "graph.river",
@@ -10341,11 +10346,14 @@ const riverFake = riverTransport({
       ? []
       : riverParam === "drives"
         ? [...RIVER_DRIVES]
-        : riverParam === "modules"
+        : modulesParam
           ? [RIVER_DOMAIN, TEAM_DOMAIN]
-          : [RIVER_DOMAIN],
+          : riverParam === "topics"
+            ? TOPIC_DRIVES
+            : [RIVER_DOMAIN],
 });
-if (riverParam === "modules") shapeRiver();
+if (modulesParam) shapeRiver(riverParam === "modules");
+else if (riverParam === "topics") topicRiver();
 else growSearch();
 function riverCall(operation: string, input: unknown): Promise<unknown> {
   if (operation === "link.resolve") {
@@ -10407,6 +10415,9 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     }
     if (operation.startsWith("companion.")) {
       return companionCall(operation, payload.input);
+    }
+    if (operation === "calendar.days") {
+      return calendarDays(payload.input as CalendarDaysInput) ?? Promise.reject(unknownOperation());
     }
     if (operation.startsWith("messages.")) {
       return messagesCall(operation, payload.input) ?? Promise.reject(unknownOperation());
@@ -10637,6 +10648,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   ...a2uiHandlers,
   ...graphMockHandlers(),
   ...placesMockHandlers(),
+  ...leftOutMockHandlers,
   ...sessionHandlers,
   ...peopleHandlers,
   ...messengerHandlers,

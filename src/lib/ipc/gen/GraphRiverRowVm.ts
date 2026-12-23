@@ -6,6 +6,11 @@ import type { GraphRiverNodeVm } from "./GraphRiverNodeVm";
  */
 export type GraphRiverRowVm = { node: GraphRiverNodeVm, 
 /**
+ * The module it lies in: the nearest collection above it that has a
+ * `keeper:module`.
+ */
+module?: GraphRiverNodeVm, 
+/**
  * How many active `okf:links_to` edges end on it.
  */
 incoming: number, 

@@ -38,6 +38,7 @@ use keeper_files_api::roles::{DeviceUse, DriveRoles};
 use keeper_graph::wire_host::{GraphWireHost, HeldDomain, WireProposalRecord};
 use keeper_ports::server::ServerUrl;
 use keeper_runtime_api::{ErrorCode, OpError};
+use keeper_settings::left_out::SearchLeftOutChange;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -132,6 +133,9 @@ pub const COMMANDS: &[&str] = &[
     "files_cached_file",
     "settings_publish",
     "settings_publication",
+    "search_left_out",
+    "search_leave_out",
+    "search_rules",
     "hq_blob",
     "hq_blob_thumbnail",
 ];
@@ -420,6 +424,15 @@ args!(SettingsFile {
     domain: String,
     file: DriveFile,
     text: String,
+});
+args!(LeftOut {
+    domain: Option<String>,
+    node: Option<String>,
+});
+args!(LeaveOut {
+    domain: String,
+    change: SearchLeftOutChange,
+    node: Option<String>,
 });
 args!(Blob {
     database: String,
@@ -1246,6 +1259,31 @@ async fn drive_reads(
                 Ok(hq.settings_publication(&domain, &file, &text))
             })
             .await
+        }
+        // What a drive leaves out of the search, and the person's change of it:
+        // `keeper_core::hq::left_out`'s answers.
+        "search_left_out" => {
+            let LeftOut { domain, node } = read_args(args)?;
+            blocking(host, move |hq| {
+                Ok(hq.search_left_out(domain.as_deref(), node.as_deref()))
+            })
+            .await
+        }
+        "search_leave_out" => {
+            let LeaveOut {
+                domain,
+                change,
+                node,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                Ok(hq.search_leave_out(&domain, &change, node.as_deref()))
+            })
+            .await
+        }
+        // The same, for the window's index of the drive's notes.
+        "search_rules" => {
+            let Domain { domain } = read_args(args)?;
+            blocking(host, move |hq| Ok(hq.search_rules(&domain))).await
         }
         // A read-only root's cached body (`keeper-hq-file://`,
         // `files_readonly_text`): the path keeperd's cache holds it at,

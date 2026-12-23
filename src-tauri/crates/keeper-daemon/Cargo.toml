@@ -54,6 +54,11 @@ keeper-companion-api = { path = "../keeper-companion-api" }
 # computer leave. Never on a phone.
 keeper-messages = { path = "../keeper-messages" }
 keeper-messages-api = { path = "../keeper-messages-api" }
+# The calendar module (D-62, `src/calendar.rs`): a drive's agenda files by day, and
+# the documents that say which connection brings them. Never on a phone.
+keeper-calendar = { path = "../keeper-calendar" }
+keeper-calendar-api = { path = "../keeper-calendar-api" }
+keeper-settings-api = { path = "../keeper-settings-api" }
 keeper-ports = { path = "../keeper-ports" }
 # The OKF reader (`document_facts`): what a saved document says of itself.
 keeper-ported = { path = "../keeper-ported" }

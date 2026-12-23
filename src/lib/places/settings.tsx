@@ -60,6 +60,7 @@ export const SECTION_NAME: Record<SettingsSectionId, string> = {
   sessions: "Sessions",
   capture: "Quick capture",
   "notes-search": "Notes search",
+  search: "What the search leaves out",
   "model-providers": "Model providers",
   sync: "Drives",
   jobs: "Jobs",

@@ -8,6 +8,7 @@
  */
 import { FilePlus, FolderPlus, Loader2, Pencil, Trash2, X } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from "react";
+import type { LeftOutPort } from "@/hooks/use-left-out";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import type { Place } from "./atlas";
@@ -39,6 +40,8 @@ export type JourneyActionRequest = InDrives &
     | { kind: "create-folder"; parentId: string; parentTitle: string }
     | { kind: "rename"; node: GraphRiverNodeVm; currentName: string }
     | { kind: "delete"; node: GraphRiverNodeVm }
+    // Another dialog's ({@link LeaveOutDialog}), which stands in this one's place.
+    | { kind: "leave-out"; node: GraphRiverNodeVm }
   );
 
 export type JourneyActionOutcome =
@@ -52,6 +55,8 @@ export interface JourneyActionDialogProps {
   /** The drive of a request that names no place. */
   domain: DomainVm;
   filesShell?: JourneyFilesShell;
+  /** What a drive leaves out of the search: the other dialog's alone. */
+  leftOut?: LeftOutPort;
   onClose(): void;
   onComplete(outcome: JourneyActionOutcome): void;
 }
@@ -101,7 +106,7 @@ export function JourneyActionDialog({
   useEffect(() => {
     const again = started.current === request;
     started.current = request;
-    if (request === null) return;
+    if (request === null || request.kind === "leave-out") return;
     if (previousFocusRef.current === null && document.activeElement instanceof HTMLElement) {
       previousFocusRef.current = document.activeElement;
     }
@@ -181,7 +186,7 @@ export function JourneyActionDialog({
     return () => window.removeEventListener("keydown", onWindowKeyDown, true);
   }, [request, restoreFocusAndClose]);
 
-  if (request === null) return null;
+  if (request === null || request.kind === "leave-out") return null;
 
   const heading =
     request.kind === "create-file"

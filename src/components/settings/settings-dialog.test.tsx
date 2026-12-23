@@ -29,6 +29,8 @@ vi.mock("@/lib/ipc/client", () => ({
   agentGrantsUnsubscribe: vi.fn(() => Promise.resolve()),
   // Settings › Sync & drives › Jobs (122.4): never answers here, so the section stays reading.
   jobsSubscribe: vi.fn(() => new Promise(() => {})),
+  // What the search leaves out (D-60): never answered here, so the section only says it reads.
+  searchLeftOut: vi.fn(() => new Promise(() => {})),
   jobsUnsubscribe: vi.fn(() => Promise.resolve()),
   frontendErrorReport: vi.fn(() => Promise.resolve()),
   // The About sub-block's background-update plan and its writer.

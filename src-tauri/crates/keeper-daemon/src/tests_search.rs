@@ -21,6 +21,7 @@ use crate::desktop::Shell;
 use crate::headless::Headless;
 use crate::test_support::{holding_tgdrive_routed, keeperd_over, Discovers, TEST_SERVER};
 use crate::tests_replicas::{directory_synced, keep_tgdrive, private_dir};
+use crate::tests_window::{attach, call, report};
 use crate::{Core, Start};
 
 pub(crate) const DB: &str = "tgdrive";
@@ -397,6 +398,82 @@ async fn an_edited_file_is_found_by_its_new_words() {
     println!("found {} ms after its row", began.elapsed().as_millis());
     let old = search(&local, json!({"text": "\"wraca na konto\""})).await;
     assert_eq!(shown(&old), Vec::<&str>::new());
+    drop(w.keeperd.stop().await);
+}
+
+/// E02-REQ-22 to -25: what the drive's document leaves out is not found by its
+/// words, comes back once it is included again, and the window is told how many
+/// files each line leaves out. No file of the drive is touched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_drive_leaves_out_is_not_found_through_keeperd() {
+    let w = World::new().await;
+    w.until_built().await;
+    let replica = Arc::clone(&w.hq.sources()[0].replica);
+    let server = keeper_ports::server::ServerUrl::parse(TEST_SERVER);
+    let server = server.unwrap().unwrap();
+    let file = keeper_core::hq::databases::replica(w.dir.path(), &server, DB, "ana");
+    // As a sync leaves it there: a change made here counts once the server took
+    // it. A row of the drive then says that something moved.
+    let rules = |text: &str| {
+        let db = rusqlite::Connection::open(&file).expect("the replica");
+        db.busy_timeout(Duration::from_secs(5)).expect("waits");
+        db.execute("DELETE FROM config_values", [])
+            .expect("no other");
+        let row = json!({
+            "key": "drive/search.toml", "dir": DB, "value": json!(text).to_string(),
+            "value_blob": null, "revision": 1, "issuer": "ana", "updated_at_ms": 1,
+            "author_actor": "ana", "author_client": "dev1",
+        });
+        insert(&db, "config_values", &row);
+        let Value::Object(values) = entry("dir1", "root1", "notes", None) else {
+            unreachable!()
+        };
+        let op = RowOp::Upsert {
+            table: "files_entries".to_owned(),
+            values,
+            base_version: None,
+        };
+        replica.mutate(vec![op]).expect("the row");
+    };
+    let local = w.keeperd.local();
+    let until = async |text: &str, found: &[&str]| {
+        let began = Instant::now();
+        while shown(&search(&local, json!({"text": text})).await) != found {
+            assert!(began.elapsed() < Duration::from_secs(20), "{text}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let phrase = "\"two months of rent\"";
+    until(phrase, &["The flat"]).await;
+    rules("version = 1\n[words]\nexclude = [\"notes\", \"tag:rent\"]\n");
+    until(phrase, &[]).await;
+    until("flat", &["The flat"]).await;
+    until("\"wraca na konto\"", &[LOOSE.2]).await;
+    let kept = std::fs::read_to_string(w.file("notes/lease.md")).expect("the file");
+    assert_eq!(kept, LEASE.3);
+
+    let channel = attach(&w.keeperd, report()).await;
+    let args = json!({"domain": null, "node": null});
+    let told = call(&channel, "search_left_out", args).await;
+    let told = told.expect("answers");
+    assert_eq!(told.as_array().expect("drives").len(), 1);
+    assert_eq!(
+        told[0]["lines"],
+        json!([
+            {"line": "temp", "leaves": "nothing", "files": 0},
+            {"line": "notes", "leaves": "name", "files": 1},
+            {"line": "tag:rent", "leaves": "name", "files": 0},
+        ])
+    );
+    let change = json!({"kind": "line", "line": "temp", "leaves": "all"});
+    let args = json!({"domain": DB, "change": change, "node": null});
+    let told = call(&channel, "search_leave_out", args).await;
+    let said = told.expect("answers")["said"].take();
+    assert_eq!(said, "temp is never searched, and no setting changes that.");
+    drop(channel);
+
+    rules("version = 1\n");
+    until(phrase, &["The flat"]).await;
     drop(w.keeperd.stop().await);
 }
 

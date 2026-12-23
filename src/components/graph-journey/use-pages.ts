@@ -43,6 +43,11 @@ export interface PagesOptions<H> {
    * a reading still in flight, never instead of it.
    */
   quiet?: boolean;
+  /**
+   * Read on before anything of a new question is laid in, until this many are there or all: for a
+   * list whose later pages would stand among the first.
+   */
+  whole?: number;
   idOf(hit: H): string;
   /** What to say of a failure that carries no sentence of its own. */
   failure: string;
@@ -86,7 +91,7 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
   given.current = options;
   const key = question === null ? "" : JSON.stringify(question);
 
-  /** Read a page: the next one, or the first with as many after it as hold `held` hits. */
+  /** Read a page: the next one, or the first with as many after it as hold `held` hits, or `whole`. */
   const read = useCallback(
     async (input: Q, page: number, held = 0) => {
       if (ask === null) return;
@@ -95,7 +100,8 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
         const first = await ask(input);
         let output = first;
         const read = [...first.hits];
-        while (read.length < held && output.next !== null && generation.current === page) {
+        const most = input.after == null ? Math.max(held, given.current.whole ?? 0) : 0;
+        while (read.length < most && output.next !== null && generation.current === page) {
           output = await ask({ ...input, after: output.next });
           read.push(...output.hits);
         }

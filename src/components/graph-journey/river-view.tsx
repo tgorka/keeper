@@ -79,7 +79,6 @@ import { coreClient } from "@/lib/core";
 import type {
   DomainVm,
   GraphRiverBankVm,
-  GraphRiverEdgeVm,
   GraphRiverLinkVm,
   GraphRiverNodeVm,
   GraphRiverOutput,
@@ -166,6 +165,7 @@ import {
   ACTION_DIALOG,
   came,
   FEATURE_STONE,
+  LEAVE_OUT,
   RELATION_NOTE,
   RIVER_MENU,
   SEARCH_ANSWER,
@@ -173,6 +173,7 @@ import {
   WATER_INSPECTOR,
 } from "./pressed";
 import {
+  containsEdge,
   type DrawnEdge,
   drawnEdges,
   FOUND_IN,
@@ -285,6 +286,7 @@ function syntheticChildStone(
     node: hit.node,
     role: "child",
     bank: focusId,
+    tagged: hit.tagged,
     view: { mode: "title", rows: 1, sort: "order", stored: false },
     collections: -1,
     entries: -1,
@@ -662,16 +664,12 @@ function JourneyMap(
           const slot = landscape.right[i];
           return slot === undefined ? [] : [{ stone, place: "right" as const, slot }];
         });
-        const childEdges: GraphRiverEdgeVm[] = visible
-          .filter((stone) => filteredDirectIds === null || filteredDirectIds.has(stone.node.id))
-          .map((stone) => ({
-            id: `contains:${frame.focus}:${stone.node.id}`,
-            relation: "contains",
-            from: frame.focus,
-            to: stone.node.id,
-            from_stone: frame.focus,
-            to_stone: stone.node.id,
-          }));
+        const childEdges = visible
+          .filter(
+            ({ node, tagged }) =>
+              !tagged && (filteredDirectIds === null || filteredDirectIds.has(node.id)),
+          )
+          .map(({ node }) => containsEdge(frame.focus, node.id));
         const bank: GraphRiverBankVm = {
           owner: frame.focus,
           stones: visible.map((s) => s.node.id),
@@ -733,14 +731,9 @@ function JourneyMap(
         const slot = landscape.right[i];
         return slot === undefined ? [] : [{ stone, place: "right" as const, slot }];
       });
-      const childEdges: GraphRiverEdgeVm[] = windowStones.map((stone) => ({
-        id: `contains:${frame.focus}:${stone.node.id}`,
-        relation: "contains",
-        from: frame.focus,
-        to: stone.node.id,
-        from_stone: frame.focus,
-        to_stone: stone.node.id,
-      }));
+      const childEdges = windowStones
+        .filter(({ tagged }) => !tagged)
+        .map(({ node }) => containsEdge(frame.focus, node.id));
       const bank: GraphRiverBankVm = {
         ...ownBank,
         stones: windowStones.map((s) => s.node.id),
@@ -1460,7 +1453,8 @@ export default function RiverView({
         : rows,
     );
   }, []);
-  const ActionDialog = usePressed(ACTION_DIALOG, actionDialog !== null, {
+  const dialog = actionDialog?.kind === "leave-out" ? LEAVE_OUT : ACTION_DIALOG;
+  const ActionDialog = usePressed(dialog, actionDialog !== null, {
     close: () => setActionDialog(null),
     refuse: (sentence) => setRefusal(sentence),
     until: "press",
@@ -3242,7 +3236,11 @@ export default function RiverView({
       parentTitle: node.title,
       places: atlas === null ? [] : onMap(atlas.foldersOf(node.id)),
     });
-  const change = (kind: "rename" | "delete", node: GraphRiverNodeVm, places?: readonly Place[]) => {
+  const change = (
+    kind: "rename" | "delete" | "leave-out",
+    node: GraphRiverNodeVm,
+    places?: readonly Place[],
+  ) => {
     const at = places ?? (atlas === null ? [] : onMap(atlas.placesOf(node.id)));
     setActionDialog(
       kind === "rename"
@@ -3309,6 +3307,17 @@ export default function RiverView({
     frame?.path[0]?.id === node.id
       ? []
       : [
+          ...(shell?.leftOut && node.kind === "Collection"
+            ? [
+                {
+                  kind: "item" as const,
+                  id: `leave-out-${id}`,
+                  label: "Leave out of the search…",
+                  icon: <Search className="size-3.5" />,
+                  onSelect: () => change("leave-out", node),
+                },
+              ]
+            : []),
           {
             kind: "item",
             id: `rename-${id}`,
@@ -4042,6 +4051,7 @@ export default function RiverView({
             client={client}
             domain={atlas.drives[0]}
             filesShell={shell?.files}
+            leftOut={shell?.leftOut}
             onClose={() => setActionDialog(null)}
             onComplete={(outcome) => {
               const left = settleOutcome(outcome);

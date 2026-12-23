@@ -718,7 +718,7 @@ in a sentence whenever the state is not `current`.
 | `unreadable` | the file's text could not be had here now |
 
 - `generated` is true when a model wrote the text.
-- `members` are in the drive's own order, each with its title, its level 0 and that level's own state.
+- `members` are in the order the map lists them (D-54), each with its title, its level 0 and that level's own state.
   They are read when you ask, so a new file is there at once; no text lists them. `count` is how many
   there are.
 - An answer comes in pages: the text first, then the members. `limit` is 0 to 50 members (20 when

@@ -1,12 +1,14 @@
-//! A topic lists what carries its tag (graph-modules 8.1, D-58): `graph.find`
-//! and `graph.river` over a real on-disk replica, through the real dispatcher.
+//! A topic lists what carries its tag (graph-modules 8.1, D-58), and says of
+//! each the module it lies in (8.2, D-63): `graph.find` and `graph.river` over a
+//! real on-disk replica, through the real dispatcher.
 //! The fixture is fictional: the domains `alpha` and `beta`, whose rows lie in
 //! one replica, so nothing but the reads themselves keeps the two apart.
 
 use std::sync::Arc;
 
 use keeper_graph_api::{
-    GraphFindVm, GraphLevelVm, GraphRiverFrameVm, GraphRiverStoneVm, GraphSearchVm,
+    GraphFindVm, GraphLevelVm, GraphRiverFrameVm, GraphRiverNodeVm, GraphRiverStoneVm,
+    GraphSearchVm, GraphViewNodeVm,
 };
 use keeper_ports::{Replica, ReplicaSpec, RowOp, Source};
 use keeper_replica::SyncularReplica;
@@ -289,14 +291,14 @@ async fn a_topic_lists_its_subtopics_and_what_carries_its_tag() {
     let all = w.found(json!({"collection": id(PRODUCT)})).await;
     assert_eq!(
         hits(&all),
-        ["Benchmarks", "Data", "Numbers", "Plan", "Vision"]
+        ["Vision", "Numbers", "Plan", "Benchmarks", "Data"]
     );
-    // And so are the members beside its level, in the drive's own order: what
-    // has no place in it comes last.
+    // And so are the members beside its level: both by date, as saved on the
+    // topic (D-54), and what has none last.
     let input = json!({"node": id(PRODUCT), "level": 0});
     let level: GraphLevelVm = w.ask("graph.level", ALPHA, input).await;
     let members: Vec<&str> = level.members.iter().map(|m| m.title.as_str()).collect();
-    assert_eq!(members, ["Benchmarks", "Data", "Numbers", "Plan", "Vision"]);
+    assert_eq!(members, ["Vision", "Numbers", "Plan", "Benchmarks", "Data"]);
     assert_eq!(level.count, 5);
 }
 
@@ -455,8 +457,61 @@ async fn a_page_contained_and_tagged_is_there_once() {
     let page = w
         .found(json!({"collection": id(PRODUCT), "kind": "Resource"}))
         .await;
-    assert_eq!(hits(&page), ["Numbers", "Plan", "Vision"]);
+    // By date, as saved on the topic.
+    assert_eq!(hits(&page), ["Vision", "Numbers", "Plan"]);
     assert_eq!(page.count, 3);
+}
+
+/// D-54 for a topic: while nothing in it has a priority, what it contains
+/// keeps its place in the drive's own order and what it only tags comes after
+/// that by title; a priority of either, a page that is only tagged too, and
+/// all are by priority and title. One that only tags is by title.
+#[tokio::test(flavor = "current_thread")]
+async fn a_topic_keeps_the_drives_order_until_something_in_it_has_a_number() {
+    const TOPIC: u32 = 70;
+    let drive = |contains: bool, number: Option<u8>| {
+        alpha(move |s| {
+            let topic = json!({"keeper:tag": "sea"});
+            s.member(WIKI, TOPIC, "Collection", "Sea", topic, Some("z"));
+            if contains {
+                for (n, title, key) in [(71, "Wind", "a"), (72, "Tide", "b")] {
+                    s.member(TOPIC, n, "Resource", title, json!({}), Some(key));
+                }
+            }
+            for (n, title) in [(73, "Swell"), (74, "Beach")] {
+                let props = match number {
+                    Some(number) if n == 73 => json!({"keeper:priority": number}),
+                    _ => json!({}),
+                };
+                s.member(FILES, n, "Resource", title, props, Some("m"));
+            }
+            s.tag(75, "sea/coast", &[73, 74]);
+        })
+    };
+    for (contains, number, sort, expected) in [
+        (true, None, "order", &["Wind", "Tide", "Beach", "Swell"][..]),
+        (
+            true,
+            Some(99),
+            "title",
+            &["Swell", "Beach", "Tide", "Wind"][..],
+        ),
+        (false, None, "title", &["Beach", "Swell"][..]),
+    ] {
+        let w = drive(contains, number);
+        let ask = json!({"focus": id(TOPIC), "rows_per_stone": 8, "min_priority": "low"});
+        let frame = w.frame(ask).await;
+        assert_eq!(rows(&frame, TOPIC), expected, "{sort}");
+        let view = frame.stones.iter().find(|s| s.node.id == id(TOPIC));
+        let view = view.map(|s| (s.view.sort.as_str(), s.view.sort_chosen));
+        assert_eq!(view, Some((sort, false)));
+        let list = w.found(json!({"collection": id(TOPIC)})).await;
+        assert_eq!(hits(&list), expected, "{sort}");
+        let input = json!({"node": id(TOPIC), "level": 0});
+        let level: GraphLevelVm = w.ask("graph.level", ALPHA, input).await;
+        let members: Vec<&str> = level.members.iter().map(|m| m.title.as_str()).collect();
+        assert_eq!(members, expected, "{sort}");
+    }
 }
 
 /// A topic is no member of its own, whether it carries its tag or contains
@@ -549,6 +604,188 @@ async fn a_topics_tag_is_read_as_every_tag() {
     });
     let frame = w.frame(json!({"focus": id(30)})).await;
     assert_eq!(rows(&frame, 30), ["Numbers"]);
+}
+
+// ── E08-REQ-05, E08-REQ-06 ─────────────────────────────────────────────
+
+/// `Files` and four more modules, one of them in another, and a folder of none;
+/// in each of them one thing tagged `events/talks`, which `Talks` defines.
+fn modules(s: &mut Seed) {
+    let module = |s: &mut Seed, owner, n, title: &str, id: &str, number: u32| {
+        let props = json!({"keeper:module": id, "keeper:priority": number});
+        s.member(owner, n, "Collection", title, props, Some("m"));
+    };
+    module(s, ROOT, 30, "Archive", "files", 60);
+    module(s, ROOT, 31, "Media", "media", 40);
+    module(s, 31, 32, "Recordings", "recordings", 45);
+    module(s, ROOT, 33, "Handbook", "wiki", 30);
+    module(s, ROOT, 34, "To do", "tasks", 20);
+    let folder = |s: &mut Seed, owner, n, title: &str, props| {
+        s.member(owner, n, "Collection", title, props, Some("m"));
+    };
+    folder(s, 33, 35, "Guides", json!({}));
+    folder(s, ROOT, 36, "Loose", json!({}));
+    folder(s, 33, 37, "Talks", json!({"keeper:tag": "events/talks"}));
+    let things = [(30, 40, "Plan"), (32, 41, "Talk"), (35, 42, "Guide")];
+    let more = [(34, 43, "Book the hall"), (36, 44, "Names")];
+    for (owner, n, title) in things.into_iter().chain(more) {
+        s.member(owner, n, "Resource", title, json!({}), Some("m"));
+    }
+    s.tag(70, "events/talks", &[40, 41, 42, 43, 44]);
+}
+
+/// A row's module as its id, its title and its number.
+fn lies_in(module: Option<&GraphRiverNodeVm>) -> Option<(&str, &str, Option<u8>)> {
+    let node = module?;
+    Some((node.module.as_deref()?, &node.title, node.priority_number))
+}
+
+/// A page, a file, a recording, a task and a thing of no module: each row of
+/// the topic, and each hit of its list, says the nearest module above it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_row_says_the_module_it_lies_in() {
+    let w = alpha(modules);
+    let frame = w.frame(json!({"focus": id(37), "rows_per_stone": 8})).await;
+    let rows = stone(&frame, 37).rows.iter();
+    let of_rows: Vec<_> = rows
+        .map(|row| (row.node.title.as_str(), lies_in(row.module.as_ref())))
+        .collect();
+    let expected = [
+        ("Book the hall", Some(("tasks", "To do", Some(20)))),
+        ("Guide", Some(("wiki", "Handbook", Some(30)))),
+        ("Names", None),
+        ("Plan", Some(("files", "Archive", Some(60)))),
+        ("Talk", Some(("recordings", "Recordings", Some(45)))),
+    ];
+    assert_eq!(of_rows, expected);
+    let page = w.found(json!({"collection": id(37)})).await;
+    let listed = page.groups.iter().flat_map(|group| &group.hits);
+    let of_hits: Vec<_> = listed
+        .map(|hit| (hit.node.title.as_str(), lies_in(hit.module.as_ref())))
+        .collect();
+    assert_eq!(of_hits, expected);
+    // Every row of the map says it, and a module lies in the one above it.
+    let media = w.frame(json!({"focus": id(31)})).await;
+    let row = &stone(&media, 31).rows[0];
+    let above = Some(("media", "Media", Some(40)));
+    assert_eq!(row.node.title, "Recordings");
+    assert_eq!(lies_in(row.module.as_ref()), above);
+    // Only a topic's list needs it: any other answer of `graph.find` is as it was.
+    let found = w.found(json!({"text": "Talk", "kind": "Resource"})).await;
+    assert_eq!(hits(&found), ["Talk"]);
+    assert_eq!(found.groups[0].hits[0].module, None);
+}
+
+/// What two folders hold lies in the nearer module, and in the first by title of
+/// two as near. A `keeper:module` that is no module id is none. A loop ends.
+#[tokio::test(flavor = "current_thread")]
+async fn of_two_modules_above_the_nearer_is_the_one() {
+    let w = alpha(|s| {
+        modules(s);
+        // `Guide` lies in `Guides`, in the wiki, and now in the archive itself.
+        s.edge("contains", 30, 42, json!({}));
+        // `Names` lies in two modules, as near.
+        s.edge("contains", 34, 44, json!({}));
+        s.edge("contains", 32, 44, json!({}));
+        let bad = json!({"keeper:module": "No Module"});
+        s.member(33, 50, "Collection", "Odd", bad, Some("m"));
+        s.member(50, 51, "Resource", "Inside", json!({}), Some("m"));
+        s.node(52, "Collection", "Ring", json!({}));
+        s.member(52, 53, "Collection", "Round", json!({}), Some("m"));
+        s.edge("contains", 53, 52, json!({}));
+        s.member(53, 54, "Resource", "Lost", json!({}), Some("m"));
+        s.tag(71, "events/talks/more", &[51, 54]);
+    });
+    let page = w.found(json!({"collection": id(37)})).await;
+    let hits = page.groups.iter().flat_map(|group| &group.hits);
+    let modules: Vec<_> = hits
+        .map(|hit| {
+            let module = hit.module.as_ref().and_then(|node| node.module.as_deref());
+            (hit.node.title.as_str(), module)
+        })
+        .collect();
+    assert_eq!(
+        modules,
+        [
+            ("Book the hall", Some("tasks")),
+            ("Guide", Some("files")),
+            ("Inside", Some("wiki")),
+            ("Lost", None),
+            ("Names", Some("recordings")),
+            ("Plan", Some("files")),
+            ("Talk", Some("recordings")),
+        ]
+    );
+}
+
+/// A topic says its tag, wherever it is named: as a stone, on a path, as a row's
+/// node and to the inspector. A bad tag is none.
+#[tokio::test(flavor = "current_thread")]
+async fn a_topic_says_the_tag_it_defines() {
+    let w = alpha(|s| {
+        for (n, tag) in [(30, " #Product/ Plans/"), (31, "a/b/c")] {
+            let props = json!({"keeper:tag": tag});
+            s.member(WIKI, n, "Collection", "Other", props, Some("m"));
+        }
+        let page = json!({"keeper:tag": "product"});
+        s.member(WIKI, 32, "Resource", "Page", page, Some("m"));
+    });
+    let frame = w.frame(json!({"focus": id(DATA)})).await;
+    let tags: Vec<_> = frame.path.iter().map(|node| node.tag.as_deref()).collect();
+    assert_eq!(tags, [None, None, Some("product"), Some("product/data")]);
+    let wiki = w.frame(json!({"focus": id(WIKI), "page_size": 5})).await;
+    for (n, tag) in [
+        (PRODUCT, Some("product")),
+        (30, Some("product/plans")),
+        (31, None),
+    ] {
+        assert_eq!(stone(&wiki, n).node.tag.as_deref(), tag, "{n}");
+        let view: GraphViewNodeVm = w
+            .ask("graph.view_node", ALPHA, json!({"node": id(n)}))
+            .await;
+        assert_eq!(view.node.tag.as_deref(), tag, "{n}");
+    }
+    let view: GraphViewNodeVm = w
+        .ask("graph.view_node", ALPHA, json!({"node": id(32)}))
+        .await;
+    assert_eq!(view.node.tag, None);
+}
+
+/// A folder a topic only tags says so, as a stone and in the list: no edge joins
+/// it to the topic, and the window draws none. One that is contained as well,
+/// and a member of any other collection, is not.
+#[tokio::test(flavor = "current_thread")]
+async fn a_folder_that_is_only_tagged_says_so() {
+    let w = alpha(|s| {
+        s.member(FILES, 20, "Collection", "Dataset", json!({}), Some("m"));
+        s.tag(60, "product/data", &[20, BENCHMARKS]);
+    });
+    let frame = w.frame(json!({"focus": id(PRODUCT)})).await;
+    let children: Vec<_> = frame
+        .stones
+        .iter()
+        .filter(|stone| stone.bank.is_some())
+        .map(|stone| (stone.node.title.as_str(), stone.tagged))
+        .collect();
+    let expected = [("Benchmarks", false), ("Data", false), ("Dataset", true)];
+    assert_eq!(children, expected);
+    let joined: Vec<&str> = frame.edges.iter().map(|edge| edge.to.as_str()).collect();
+    assert_eq!(joined.len(), 3, "{joined:?}");
+    assert!(!joined.contains(&id(20).as_str()));
+    let list = |page: GraphFindVm| -> Vec<(String, bool)> {
+        let hits = page.groups.into_iter().flat_map(|group| group.hits);
+        hits.map(|hit| (hit.node.title, hit.tagged)).collect()
+    };
+    let folders = json!({"collection": id(PRODUCT), "kind": "Collection"});
+    let named = |(title, tagged): (&str, bool)| (title.to_owned(), tagged);
+    assert_eq!(list(w.found(folders).await), expected.map(named));
+    for input in [
+        json!({"collection": id(FILES)}),
+        json!({"collection": id(PRODUCT), "text": "Dataset"}),
+        json!({"tags": ["product"]}),
+    ] {
+        assert!(list(w.found(input).await).iter().all(|(_, tagged)| !tagged));
+    }
 }
 
 // ── INV-1 ──────────────────────────────────────────────────────────────

@@ -29,7 +29,7 @@ generated: boolean,
  */
 note?: string, 
 /**
- * In the drive's own order, from the page the text ends on.
+ * In the order the map lists them, from the page the text ends on.
  */
 members: Array<GraphLevelMemberVm>, 
 /**

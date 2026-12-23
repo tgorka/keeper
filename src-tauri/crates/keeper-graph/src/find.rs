@@ -15,10 +15,14 @@
 //! type, and each property read as text.
 //!
 //! **A topic's members** ([`crate::river::held`]) are what carries its tag too,
-//! so they are listed with it, and lie under it and under what it lies in.
+//! so they are listed with it, and lie under it and under what it lies in. In
+//! its list each says which module it lies in ([`Reader::modules`]), and whether
+//! it is there by its tag alone (`tagged`).
 //!
-//! **Order and pages.** Priority (lower first, none last), then the sort
-//! (`title` unless asked), then title, then id; a page is at most `graphFindPage` hits, and `next` is the offset of the
+//! **Order and pages.** Priority (lower first, none last), then the sort,
+//! then title, then id. Without a sort a search is by `title`, and a
+//! collection's own members stand as its stone lists them
+//! ([`Reader::sort_of`]), whichever page is asked for; a page is at most `graphFindPage` hits, and `next` is the offset of the
 //! following one. Hits are grouped by the collection holding them, in the
 //! order of each group's first hit, each with its path from the root.
 //!
@@ -62,7 +66,8 @@ pub struct Parsed {
     /// Whether the `Vocabulary` definitions are among what is found: they
     /// name the graph's words, and are nothing a person kept in it.
     definitions: bool,
-    sort: Sort,
+    /// The sort asked for, if one was.
+    sort: Option<Sort>,
     pub(crate) limit: usize,
     pub(crate) offset: usize,
 }
@@ -125,10 +130,10 @@ pub fn parse(input: &Find) -> Result<Parsed, OpError> {
     }
     let direct = input.collection.is_some() && input.direct.unwrap_or(text.is_none());
     let sort = match input.sort.as_deref() {
-        None => Sort::Title,
-        Some(sort) => Sort::parse(sort).ok_or_else(|| {
+        None => None,
+        Some(sort) => Some(Sort::parse(sort).ok_or_else(|| {
             OpError::invalid_argument("/sort", "order, title, date or a property key")
-        })?,
+        })?),
     };
     let offset = match input.after.as_deref() {
         None => 0,
@@ -216,7 +221,7 @@ fn under(reader: &Reader<'_>, collection: &Item) -> Result<String, RiverError> {
     // Each topic as its id, its tag and the tag as `LIKE` takes it.
     let topics = reader.topics()?;
     let topics = topics.iter().filter_map(|topic| {
-        let tag = topic.tag.as_deref()?;
+        let tag = topic.node.tag.as_deref()?;
         Some(json!([topic.id(), tag, ui::like(tag)]))
     });
     let sql = format!(
@@ -374,7 +379,14 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
     let revision = source.replica.state().rows.to_string();
     let scope = scope(&reader, parsed)?;
     let from = body(parsed, &source.database, scope.as_ref());
-    let (key, direction, path) = parsed.sort.sql();
+    let sort = match (&parsed.sort, &scope) {
+        (Some(sort), _) => sort.clone(),
+        (None, Some(scope)) if parsed.direct && parsed.text.is_none() => {
+            reader.sort_of(&scope.collection)?
+        }
+        (None, _) => Sort::Title,
+    };
+    let (key, direction, path) = sort.sql();
     let mut page = Sql::default();
     page.push(
         &format!("SELECT {NODE}, MIN({key}) AS sort_key"),
@@ -405,6 +417,17 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
     let incoming = reader.links_in(&ids)?;
     let mut extensions = file_extensions(&reader, &ids)?;
     let holders = shown_in(&reader, parsed, scope.as_ref(), &ids)?;
+    // Of a topic's list: the module of each, and which of them it contains; what
+    // else is in it carries its tag.
+    let topic = scope.as_ref().map(|scope| &scope.collection);
+    let (mut modules, contained) =
+        match topic.filter(|topic| parsed.direct && topic.node.tag.is_some()) {
+            Some(topic) => {
+                let own = holders_in(&reader, &json!([topic.id()]).to_string(), &ids)?;
+                (reader.modules(&ids)?, Some(own))
+            }
+            None => (HashMap::new(), None),
+        };
     let root = reader.root()?;
     let mut groups: Vec<GraphFindGroupVm> = Vec::new();
     let mut at: HashMap<Option<String>, usize> = HashMap::new();
@@ -434,6 +457,10 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
         groups[index].hits.push(GraphFindHitVm {
             incoming: incoming.get(hit.id()).copied().unwrap_or(0),
             file_extension: extensions.remove(hit.id()),
+            module: modules.remove(hit.id()),
+            tagged: contained
+                .as_ref()
+                .is_some_and(|contained| !contained.contains_key(hit.id())),
             node: hit.node,
         });
     }

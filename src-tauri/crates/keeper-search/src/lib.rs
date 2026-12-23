@@ -32,6 +32,7 @@ mod html;
 mod kind;
 mod later;
 mod lead;
+mod left;
 mod lists;
 mod meaning;
 mod question;
@@ -49,7 +50,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use keeper_graph_api::{SearchIndex, SearchQuestion, SearchRanking};
-use keeper_ports::Source;
+use keeper_ports::{Replica, Source};
 
 use drive::Drive;
 use encoder::Encoder;
@@ -60,6 +61,11 @@ pub struct Domain {
     /// The agents server's address, as [`SearchIndex::rank`] is asked by it.
     pub server: String,
     pub source: Source,
+    /// The general domain's replica: what it leaves out of the search is left
+    /// out here too, unless this domain has a document of its own. `None` for
+    /// the general domain itself, and where it is not on this device. No other
+    /// row of it is read.
+    pub default: Option<Arc<dyn Replica>>,
     /// The index's file: `<replica>.search`. Its directory exists.
     pub file: PathBuf,
     pub texts: Arc<dyn Texts>,

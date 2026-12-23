@@ -617,14 +617,16 @@ async fn a_records_stone_lists_its_newest_rows() {
     assert_eq!(current.rows[0].incoming, 3);
     assert_eq!((current.entries, current.collections), (32, 0));
     assert_eq!(current.hidden_nodes, 28);
-    // Journal's stored view is not valid: Journey's defaults.
+    // Journal's stored view is not valid: Journey's defaults, and no sort
+    // chosen, so its years without a priority keep the drive's own order.
     let journal = stone(&frame, JOURNAL);
     assert_eq!(journal.view.mode, GraphStoneMode::Names);
     assert_eq!(
         (journal.view.rows, journal.view.sort.as_str()),
-        (2, "title")
+        (2, "order")
     );
-    assert!(journal.view.stored);
+    assert!(journal.view.stored && !journal.view.sort_chosen);
+    assert_eq!(row_titles(&frame, JOURNAL), ["2026", "2025"]);
     assert_eq!(journal.rows.len(), 2);
     assert_eq!((journal.collections, journal.entries), (5, 12));
     // An override for every stone, clamped by the contract's bound.
@@ -1690,6 +1692,208 @@ async fn a_stone_lists_its_members_by_priority_then_title() {
         row_titles(&frame, RECIPES),
         ["first", "next", "last", "beta", "alpha"]
     );
+}
+
+/// A collection of 130 members, every fifth a folder, whose titles run
+/// against the drive's own order; `number` is the last but one's priority,
+/// a file far past every first page and not the first by title.
+const HEAP: u32 = 7_100;
+fn heap(view: Value, number: Option<u8>) -> World {
+    world_with(|s| {
+        s.member(RECIPES, HEAP, "Collection", "Heap", view, Some("a"));
+        for i in 0..130u32 {
+            let kind = if i % 5 == 0 { "Collection" } else { "Resource" };
+            let props = match number {
+                Some(n) if i == 128 => numbered(n),
+                _ => json!({}),
+            };
+            s.member(
+                HEAP,
+                HEAP + 1 + i,
+                kind,
+                &format!("T{:03}", 129 - i),
+                props,
+                Some(&format!("k{i:03}")),
+            );
+        }
+    })
+}
+
+/// Every way the heap's members are read: a frame's names, its bank's first
+/// and third page, a find's second page alone and both, the folders among
+/// them, and a level's second page.
+async fn read_heap(w: &World) -> BTreeMap<&'static str, Vec<String>> {
+    let mut out = BTreeMap::new();
+    let ask = json!({"focus": id(HEAP), "rows_per_stone": 4, "min_priority": "low"});
+    let frame = w.frame(ask).await;
+    out.insert("names", row_titles(&frame, HEAP));
+    for (name, page) in [("bank", 0), ("bank, page 3", 2)] {
+        let frame = w
+            .frame(json!({"focus": id(HEAP), "page": page, "min_priority": "low"}))
+            .await;
+        out.insert(name, stone_titles(&frame, 0));
+    }
+    let find = |more: Value| {
+        let mut input = json!({"target": target(), "collection": id(HEAP)});
+        for (key, value) in obj(more) {
+            input[key] = value;
+        }
+        async {
+            let answer = w.d.call("graph.find", input).await.expect("a page");
+            let page: keeper_graph_api::GraphFindVm =
+                serde_json::from_value(answer).expect("a page's shape");
+            page.groups
+                .iter()
+                .flat_map(|g| &g.hits)
+                .map(|h| h.node.title.clone())
+                .collect::<Vec<_>>()
+        }
+    };
+    let second = find(json!({"after": "100"})).await;
+    let mut all = find(json!({})).await;
+    out.insert("list, page 2", second.clone());
+    all.extend(second);
+    out.insert("list", all);
+    out.insert("folders", find(json!({"kind": "Collection"})).await);
+    let level = json!({"target": target(), "node": id(HEAP), "level": 0, "limit": 50,
+                       "after": "members:50"});
+    let level = w.d.call("graph.level", level).await.expect("a level");
+    let level: keeper_graph_api::GraphLevelVm = serde_json::from_value(level).expect("shape");
+    assert_eq!(level.count, 130);
+    out.insert(
+        "level, page 2",
+        level.members.into_iter().map(|m| m.title).collect(),
+    );
+    out
+}
+
+/// D-54's guard: while none of a collection's members has a priority they
+/// stand in the drive's own order wherever they are read, whichever page is
+/// asked for first; one number, on the last page of them, and every read is
+/// by priority and then title.
+#[tokio::test(flavor = "current_thread")]
+async fn a_collection_keeps_the_drives_order_until_one_member_has_a_number() {
+    let title = |i: usize| format!("T{i:03}");
+    let of = |order: &[String]| {
+        let folder = |t: &&String| {
+            let i: usize = t[1..].parse().expect("a number");
+            (129 - i).is_multiple_of(5)
+        };
+        let folders: Vec<String> = order.iter().filter(folder).cloned().collect();
+        BTreeMap::from([
+            ("names", order[..4].to_vec()),
+            ("bank", folders[..4].to_vec()),
+            ("bank, page 3", folders[8..12].to_vec()),
+            ("list", order.to_vec()),
+            ("list, page 2", order[100..].to_vec()),
+            ("folders", folders),
+            ("level, page 2", order[50..100].to_vec()),
+        ])
+    };
+    let own: Vec<String> = (0..130).rev().map(title).collect();
+    let w = heap(json!({}), None);
+    assert_eq!(read_heap(&w).await, of(&own));
+    let frame = w.frame(json!({"focus": id(HEAP)})).await;
+    let view = &stone(&frame, HEAP).view;
+    assert_eq!((view.sort.as_str(), view.sort_chosen), ("order", false));
+
+    // An archived member's priority is none of the collection's.
+    let mut gone = raw_node(HEAP + 200, DB, "Resource", "Gone", numbered(1));
+    gone.insert("lifecycle".into(), json!("archived"));
+    w._replica
+        .mutate(vec![
+            row("kg_nodes", gone),
+            edge(399_998, "contains", HEAP, HEAP + 200, json!({})),
+        ])
+        .expect("an archived member");
+    assert_eq!(read_heap(&w).await, of(&own));
+
+    // The last but one in the drive's own order: "T001". Hidden as low, it
+    // counts, and it stands first.
+    for number in [99, 5] {
+        let rest = (0..130).filter(|i| *i != 1);
+        let by_title: Vec<String> = std::iter::once(1).chain(rest).map(title).collect();
+        let w = heap(json!({}), Some(number));
+        assert_eq!(read_heap(&w).await, of(&by_title), "{number}");
+        let frame = w.frame(json!({"focus": id(HEAP)})).await;
+        let view = &stone(&frame, HEAP).view;
+        assert_eq!((view.sort.as_str(), view.sort_chosen), ("title", false));
+        let vm: GraphViewNodeVm =
+            serde_json::from_value(w.view(&id(HEAP)).await.expect("a node")).expect("shape");
+        let view = vm.view.expect("a view");
+        assert_eq!((view.sort.as_str(), view.sort_chosen), ("title", false));
+    }
+}
+
+/// A sort a person saved, or a caller asks for, stays what it is, numbers or
+/// none; a saved view that names no sort chose none.
+#[tokio::test(flavor = "current_thread")]
+async fn a_chosen_sort_is_not_the_guards() {
+    let saved = |view: Value| json!({"okf:extra": {"keeper": {"view": view}}});
+    let first = |w: World, sort: Option<&'static str>| async move {
+        let mut input = json!({"focus": id(HEAP), "rows_per_stone": 2, "min_priority": "low"});
+        if let Some(sort) = sort {
+            input["sort"] = json!(sort);
+        }
+        let frame = w.frame(input).await;
+        if sort.is_none() {
+            // Listed without a sort, and as a level: as the stone has them.
+            let rows = row_titles(&frame, HEAP);
+            let read = read_heap(&w).await;
+            assert_eq!(read["list"][..2], rows);
+            let level = json!({"target": target(), "node": id(HEAP), "level": 0, "limit": 2});
+            let level = w.d.call("graph.level", level).await.expect("a level");
+            assert_eq!(level["members"][0]["title"], json!(rows[0]));
+            assert_eq!(level["members"][1]["title"], json!(rows[1]));
+        }
+        let view = &stone(&frame, HEAP).view;
+        (
+            view.sort.clone(),
+            view.sort_chosen,
+            row_titles(&frame, HEAP),
+        )
+    };
+    let own = vec!["T129".to_owned(), "T128".to_owned()];
+    let by_title = vec!["T000".to_owned(), "T001".to_owned()];
+    let numbered_first = vec!["T001".to_owned(), "T129".to_owned()];
+    let numbered_then_title = vec!["T001".to_owned(), "T000".to_owned()];
+    for (view, number, asked, expected) in [
+        (
+            json!({"sort": "title"}),
+            None,
+            None,
+            ("title", true, &by_title),
+        ),
+        (json!({"sort": "order"}), None, None, ("order", true, &own)),
+        (
+            json!({"sort": "order"}),
+            Some(5),
+            None,
+            ("order", true, &numbered_first),
+        ),
+        (json!({"rows": 2}), None, None, ("order", false, &own)),
+        (
+            json!({"rows": 2}),
+            Some(5),
+            None,
+            ("title", false, &numbered_then_title),
+        ),
+        (json!({}), None, Some("title"), ("title", true, &by_title)),
+        (
+            json!({"sort": "title"}),
+            None,
+            Some("order"),
+            ("order", true, &own),
+        ),
+    ] {
+        let got = first(heap(saved(view.clone()), number), asked).await;
+        let (sort, chosen, rows) = expected;
+        assert_eq!(
+            got,
+            (sort.to_owned(), chosen, rows.clone()),
+            "{view} {number:?}"
+        );
+    }
 }
 
 /// D-54: a collection names its module, in the frame and in the inspector;
