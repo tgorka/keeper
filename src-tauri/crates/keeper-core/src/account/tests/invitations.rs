@@ -128,3 +128,33 @@ async fn a_join_no_sync_tells_of_is_believed_in_the_end() {
     server.until_asked(SEND, 1).await;
     assert!(!ever_failed(&view), "{:#?}", view.drawn.items());
 }
+
+/// A room that was not encrypted when the person left it, and is by the time they answer
+/// the next invitation to it. No sync has said so yet, nor does the invitation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_room_encrypted_since_the_person_left_it_is_answered_encrypted() {
+    let server = Homeserver::new();
+    server.name_everybody();
+    let open = sync(1, ROOM, room_state(BEN), Vec::new(), false);
+    let (person, client) = Person::with_rooms(&server, ACCOUNT, open).await;
+    let room = matrix_sdk::ruma::RoomId::parse(ROOM).expect("a room id");
+    let room = client.get_room(&room).expect("the room");
+    room.request_encryption_state().await.expect("asked");
+    let left = json!({ "timeline": { "events": [member(ME, ME, "leave", 20)] } });
+    let left = json!({ "next_batch": "s2", "rooms": { "leave": { ROOM: left } } });
+    bring(&server, &client, left).await;
+    let mut held = room_state(BEN);
+    held.truncate(2);
+    held.push(member(ME, BEN, "invite", 21));
+    let again = json!({
+        "next_batch": "s3",
+        "rooms": { "invite": { ROOM: { "invite_state": { "events": held } } } },
+    });
+    bring(&server, &client, again).await;
+    let sealing = json!({ "algorithm": "m.megolm.v1.aes-sha2" });
+    server.holds_state(ROOM, "m.room.encryption", sealing);
+    let view = person.open(ACCOUNT, ROOM, Shows::Room).await;
+    say(&person, &view, "I am coming").await;
+    server.until_asked(SEND, 1).await;
+    assert_eq!(server.asked("/send/").len(), 1);
+}

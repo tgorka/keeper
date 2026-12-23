@@ -27,7 +27,7 @@ use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::RoomId;
-use matrix_sdk::{Client, EncryptionState, HttpError, Room, RoomState};
+use matrix_sdk::{Client, EncryptionState, HttpError, Room, RoomState, StoreError};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
@@ -189,8 +189,8 @@ pub(crate) async fn is_open(room: &Room) -> bool {
 /// How long a server may take to say it.
 const SAYS: Duration = Duration::from_secs(10);
 
-/// Whether the server says now that `room` is encrypted. A refusal is no "no"; `None`
-/// where nobody answered.
+/// Whether the server says now that `room` is encrypted. `None` where it does not say:
+/// nobody answered, or it refused to.
 pub(crate) async fn is_encrypted_now(room: &Room) -> Option<bool> {
     let request = get_state_event_for_key::v3::Request::new(
         room.room_id().to_owned(),
@@ -202,7 +202,7 @@ pub(crate) async fn is_encrypted_now(room: &Room) -> Option<bool> {
     match client.send(request).with_request_config(once).await {
         Ok(_) => Some(true),
         Err(error) if is_none_there(&error) => Some(false),
-        Err(error) => error.as_client_api_error().map(|_| true),
+        Err(_) => None,
     }
 }
 
@@ -211,21 +211,28 @@ pub(crate) fn is_none_there(error: &HttpError) -> bool {
     error.client_api_error_kind() == Some(&ErrorKind::NotFound)
 }
 
-/// The person is in `room` again, or for the first time, by an act of theirs here. That
-/// it was unencrypted when they were in it last says nothing, and no sync has told of it
-/// yet: that is forgotten, so whoever sends into it asks the server first. That it was
-/// encrypted is not.
+/// The person is in `room` again, or for the first time, by an act of theirs here, and no
+/// sync has told of it yet. Somebody may have encrypted it since they were in it last, so
+/// the server is asked. Its word only ever adds encryption: that it has none is no news,
+/// and takes back nothing that this device was told, by the invitation or by a sync.
 pub(crate) async fn joined_anew(room: &Room) {
-    if room.encryption_state() != EncryptionState::NotEncrypted {
+    if room.encryption_state().is_encrypted() || is_encrypted_now(room).await != Some(true) {
         return;
     }
-    let forgotten = room.update_and_save_room_info(|mut info| {
-        info.mark_encryption_state_missing();
-        (info, Default::default())
-    });
-    if forgotten.await.is_err() {
+    if seal(room).await.is_err() {
         tracing::warn!("a room joined again is still taken for what it was");
     }
+}
+
+/// Have the SDK take `room` for encrypted: whatever is sent into it goes out so.
+async fn seal(room: &Room) -> Result<(), StoreError> {
+    let sealed = room.update_and_save_room_info(|mut info| {
+        let how = RoomEncryptionEventContent::with_recommended_defaults();
+        info.set_encryption_event(Some(how.into()));
+        info.mark_encryption_state_synced();
+        (info, Default::default())
+    });
+    sealed.await
 }
 
 /// Let the account send: the one place that switches its queue on, at its start, after a
@@ -288,13 +295,9 @@ async fn seal_queued(client: &Client) -> Result<(), &'static str> {
             Some(true) => {}
             None => return Err("which rooms were made here could not be read"),
         }
-        let sealed = room.update_and_save_room_info(|mut info| {
-            let how = RoomEncryptionEventContent::with_recommended_defaults();
-            info.set_encryption_event(Some(how.into()));
-            info.mark_encryption_state_synced();
-            (info, Default::default())
-        });
-        sealed.await.map_err(|_| "a room could not be sealed")?;
+        seal(&room)
+            .await
+            .map_err(|_| "a room could not be sealed")?;
         tracing::warn!("what waited for a room made here goes out encrypted");
     }
     Ok(())
