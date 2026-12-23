@@ -86,6 +86,22 @@ async fn one_person_is_refused_where_another_is_invited() {
     assert_eq!(server.membership(ROOM, CY).as_deref(), Some("invite"));
 }
 
+/// A span made of a function takes down every argument it has, and stands in each
+/// line written under it: an account's began with the notification settings, and the
+/// id of the chat that is open among them. So each names the few it wants.
+#[test]
+fn no_span_takes_down_every_argument() {
+    let mut spans = 0;
+    for (name, code) in crate::forges::testing::sources() {
+        for attribute in code.split("tracing::instrument").skip(1) {
+            spans += 1;
+            let given = attribute.split(']').next().unwrap_or_default();
+            assert!(given.starts_with("(skip_all"), "{name}: instrument{given}");
+        }
+    }
+    assert!(spans > 0, "the scan still finds them");
+}
+
 /// A span writes its fields into every line logged below it: none of an account's
 /// carries which room, so a line about anything else does not say it either.
 #[test]

@@ -355,14 +355,6 @@ impl Person {
         .unwrap_or_else(|error| panic!("{} could not say it: {error}", self.id));
     }
 
-    /// Press Retry on the message `view` draws under `key`.
-    #[track_caller]
-    pub fn retry(&self, view: &View, key: &str) {
-        let manager = self.manager();
-        self.wait(manager.retry_send(&self.account, &view.room, view.id, key))
-            .unwrap_or_else(|error| panic!("{} could not retry: {error}", self.id));
-    }
-
     /// Send `said` from `view`'s composer as a reply to the message it draws under
     /// `key`.
     #[track_caller]

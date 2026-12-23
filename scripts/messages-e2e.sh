@@ -5,6 +5,10 @@
 # keeperd and keeper-cli where a program drafts a message.
 #
 #   scripts/messages-e2e.sh --synapse /path/to/matrix-synapse [--port 8448]
+#                           [--answers 100]
+#
+# The first thing that is not so ends the run. --answers only answers invitations,
+# that many times: a sync that crosses the join shows itself once in a while.
 #
 # --synapse names the folder that holds bin/synapse_homeserver, as the package
 # matrix-synapse of nixpkgs has it:
@@ -25,11 +29,12 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SANDBOX="$REPO_ROOT/src-tauri/crates/keeper-t3/probe/sandbox.sh"
-synapse="" port=8448
+synapse="" port=8448 more=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --synapse) synapse="${2:-}"; shift 2 ;;
     --port) port="${2:-}"; shift 2 ;;
+    --answers) more+=(--answers "${2:-}"); shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -79,7 +84,7 @@ ln -s "$(readlink -f "$(command -v bash)")" "$run/bin/bash"
 
 status=0
 SANDBOX_HOME="$run" "$SANDBOX" --setenv KEEPER_MESSAGES_E2E sandbox \
-  /home/user/bin/messages_e2e --synapse "$synapse" --port "$port" || status=$?
+  /home/user/bin/messages_e2e --synapse "$synapse" --port "$port" "${more[@]}" || status=$?
 
 # The logs stay; the sandbox's home goes, unless something in it says why the
 # run failed.

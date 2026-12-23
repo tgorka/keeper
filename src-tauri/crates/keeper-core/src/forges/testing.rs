@@ -224,6 +224,32 @@ impl Platform for FakePlatform {
     }
 }
 
+/// The sources of keeper-core without their tests, each by its path below `src`:
+/// what a rule every one of them is to keep is read from.
+pub fn sources() -> Vec<(String, String)> {
+    fn below(at: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(at).expect("the sources").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                below(&path, found);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    below(&root, &mut files);
+    let named = files.into_iter().filter_map(|file| {
+        let name = file.strip_prefix(&root).ok()?.to_string_lossy();
+        let test = name.ends_with("tests.rs") || name.contains("tests/");
+        let text = std::fs::read_to_string(&file).ok().filter(|_| !test)?;
+        let code = text.split("mod tests {").next().unwrap_or_default();
+        Some((name.into_owned(), code.to_owned()))
+    });
+    named.collect()
+}
+
 /// An account whose access token is fresh in `p`'s keychain, so
 /// `oidc::access_token` answers `account-token` without the network.
 pub fn signed_in_account(

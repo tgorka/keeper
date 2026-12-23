@@ -248,6 +248,9 @@ operation for any of it.
 - **A bridge's room** shows the same people and offers no change; a removal or a new name is refused in
   Rust too, naming the network where it is done. Whose room it is has three answers, read from this device alone (`account/bridged.rs`): a
   network's, Matrix's own, or not known yet. What is not known is not changed: the details offer nothing, say why (`settled`) and can be read again. A group made here is known at once.
+- **Writing into a room one is only invited to joins it.** The server's answer to the join decides, and the message waits for
+  the sync that says so, ten seconds at most (`join_if_invited` in `send.rs`): a sync answered before the join says *invited*
+  once more, and the SDK's queue would refuse the message for good.
 - **Inviting and the topic** go the same way whether they are asked for in the details, by `/invite` and `/topic`, or by
   another try after a group was made (`room_invite`, `room_set_topic`): the same checks, the same bound, Rust's sentence.
 - **A name is its owner's to choose.** `who.tsx` draws it cleaned by `plain`, kept to itself, and never without the
@@ -267,6 +270,13 @@ it without a server): the key of what the person said last may be on that device
 
 *Restore* takes that key on another device. A message the device cannot read then has its key fetched from the backup when
 it is met (`settings` in `backup.rs`), one after another; the SDK by itself fetches none.
+
+## What is deleted is gone
+
+Every database keeper writes words into overwrites what is deleted from it (`overwrites_what_it_deletes` in `registry.rs`):
+`keeper.db`, `archive.db` and `wire/state.db`. Deleting an account's archive also merges its search index and empties its
+log, for the index alone only notes that an entry is gone. That takes 1.3 s of 120,000 messages and 12 s of a million; no
+other deletion does it. The SDK's own store is deleted whole at a sign-out.
 
 ## Drafts from other programs
 
@@ -435,8 +445,8 @@ the timings (`report.json`) stay in `src-tauri/target/messages-e2e/`. It is no p
 | 9 | After signing out: no secret, no store, no draft, no held message, not even as bytes `keeper.db` forgot. A late Undo or Send writes nothing back. Signed in again, the recovery key opens all that was said |
 | Logs | `keeper.log` as a person has it, and at `keeper_core=trace`: no message, no name or topic of a room, no person's or file's name, no password, token or recovery key. Ids of accounts, rooms and events are there |
 
-A line `KNOWN FAULT` says what keeper should do and does not yet, with the events, and what will mend it. It does not end
-the run; anything else that is not so does.
+The first thing that is not so ends the run, with what was there instead. `--answers 100` only answers invitations, a
+hundred times two: a sync that crosses the join shows itself once in a while.
 
 ## For whoever builds a part
 

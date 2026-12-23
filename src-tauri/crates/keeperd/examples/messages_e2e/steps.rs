@@ -1,7 +1,7 @@
 //! The run, step by step.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use keeper_core::account::people::HandleRoomsVm;
@@ -42,9 +42,22 @@ const HELD: u16 = 12;
 /// How long keeper may take to read by itself who is in the rooms a sync brought.
 const READING: Duration = Duration::from_secs(20);
 
-pub fn run(world: &World, synapse: &Path, port: u16) {
-    let mut run = Run::begin(world, synapse, port);
+/// What the run was asked for.
+#[derive(Default)]
+pub struct Asked {
+    pub synapse: PathBuf,
+    pub port: u16,
+    /// Answer invitations this many times and do nothing else.
+    pub answers: u32,
+}
+
+pub fn run(world: &World, asked: &Asked) {
+    let mut run = Run::begin(world, asked);
     run.encryption_is_set_up();
+    if asked.answers > 0 {
+        run.invitations_are_answered(asked.answers);
+        return run.report.end();
+    }
     run.a_group_is_made();
     run.a_thread_is_answered();
     run.what_is_held_survives();
@@ -96,11 +109,11 @@ fn sentence<T>(refused: &Result<T, RoomActError>) -> String {
 }
 
 impl<'a> Run<'a> {
-    fn begin(world: &'a World, synapse: &Path, port: u16) -> Self {
+    fn begin(world: &'a World, asked: &Asked) -> Self {
         let mut report = Report::new(world);
         report.step("a server of the run's own, and three people on it");
         let begun = Instant::now();
-        let server = Homeserver::start(world, synapse, port);
+        let server = Homeserver::start(world, &asked.synapse, asked.port);
         report.took("the server set up and answering", begun.elapsed());
         let ana = Person::new(world, &server, "ana", "Ana Quarry");
         let ben = Person::new(world, &server, "ben", "Ben Slater");
@@ -279,6 +292,51 @@ impl<'a> Run<'a> {
                 (&signing, signatures),
             );
         }
+    }
+
+    /// Ana makes a group `times` over, each with two people who just signed in, and they
+    /// answer their first invitation one after the other, as in step 2. Opening the room
+    /// asks for it in a sync, whose answer says *invited*: now and then that one is
+    /// taken in after the join.
+    fn invitations_are_answered(&mut self, times: u32) {
+        self.report.step("invitations answered, over and over");
+        let address = self.server.address();
+        let mut took = Vec::new();
+        for n in 1..=times {
+            let guests = ["one", "two"].map(|which| {
+                let name = format!("{which}{n}");
+                let mut guest = Person::new(self.world, &self.server, &name, &name);
+                guest.open_keeper();
+                let password = guest.password.clone();
+                guest.sign_in(&address, &password).expect("signed in");
+                guest.holds_for(0);
+                guest.go_online();
+                guest
+            });
+            let asked = [guests[0].id.clone(), guests[1].id.clone()];
+            let name = format!("Group {n}");
+            let making = self.ana.manager();
+            let making = making.create_room(&self.ana.account, &name, &asked);
+            let room = self.ana.wait(making).expect("the group is made").room_id;
+            let view = self.ana.open(&room);
+            self.ana.say(&view, "who comes?");
+            for guest in &guests {
+                guest.chat("the invitation", &room, |_| true);
+                let sees = guest.open(&room);
+                let begun = Instant::now();
+                let said = format!("{} does", guest.called);
+                answers_an_invitation(&mut self.report, guest, &sees, &said);
+                took.push(begun.elapsed());
+            }
+            self.ana.close(view);
+            for mut guest in guests {
+                guest.quit();
+            }
+        }
+        took.sort();
+        self.report.took("the quickest", took[0]);
+        self.report.took("the middle one", took[took.len() / 2]);
+        self.report.took("the slowest", took[took.len() - 1]);
     }
 
     /// Step 2: a private, encrypted group; one invitation refused by the server.
@@ -617,16 +675,11 @@ impl<'a> Run<'a> {
             let lines = view.lines();
             let stays = lines.iter().any(|line| line.ends_with(": deleted"));
             let what = format!("{who} draws it as deleted, in its place");
-            if who.ends_with("room") {
-                self.report.holds(&what, stays, lines);
-                continue;
-            }
             let events = json!({
                 "root": root, "deleted": slipped, "deletion": raw["event_id"],
                 "redacts": raw["content"]["redacts"], "drawn": lines,
             });
-            let fixed_by = "companion/people-held";
-            self.report.should_hold(&what, fixed_by, stays, events);
+            self.report.holds(&what, stays, events);
         }
         let after = self.whisper("half past six it is");
         self.ana.say(&ana_thread, &after);
@@ -1092,12 +1145,19 @@ impl<'a> Run<'a> {
             names(&found[0]),
             in_group.clone(),
         );
-        // Opened again and again, as long as keeper may be reading.
+        // Opened again and again while keeper reads: one room, a pause, the next.
+        let both = [portal, quiet];
+        let read_by_itself = |run: &Self| {
+            let (_, lists) = but_members(run.server.asked(joined, &ana));
+            both.iter()
+                .all(|room| lists.iter().any(|read| read == room))
+        };
         let mut opened = 1;
-        while begun.elapsed() < READING && names(&found[1]) != in_channel {
+        while begun.elapsed() < READING && !(names(&found[1]) == in_channel && read_by_itself(self))
+        {
             self.report.quietly(
                 "what is not known of Dee's address is counted, never told as none",
-                found[1].rooms.is_empty() && found[1].unread > 0,
+                names(&found[1]) == in_channel || found[1].unread > 0,
                 &found[1],
             );
             std::thread::sleep(Duration::from_millis(100));
@@ -1114,23 +1174,18 @@ impl<'a> Run<'a> {
             asked.is_empty(),
             asked,
         );
-        let fixed_by = "companion/people-known";
-        let both = [portal, quiet];
-        self.report.should_hold(
-            "keeper reads by itself who is in both channels, also the one of no note",
-            fixed_by,
+        self.report.holds(
+            "keeper read by itself who is in both channels, also the one of no note",
             both.iter()
                 .all(|room| lists.iter().any(|read| read == room)),
             json!({ "channels": both, "read": lists }),
         );
-        self.report.should_hold(
-            "Dee is met in the channel, though nobody opened that",
-            fixed_by,
+        self.report.holds(
+            "and Dee is met in the channel, though nobody opened that",
             names(&found[1]) == in_channel,
             json!({
                 "handle": handles[1], "answer": found[1], "room": portal,
                 "m.room.name": CHANNEL, "joined": [id_of(BOT), id_of(STAND_IN), ana],
-                "why": "Synapse's sliding sync names the people of a room without a name only",
             }),
         );
         let address = address_of(portal);
@@ -1565,9 +1620,8 @@ impl<'a> Run<'a> {
         );
         service.down();
         let left = found_in(&self.ana.data, &[DISCARDED.to_owned()]);
-        self.report.should_hold(
+        self.report.holds(
             "what the person discarded is in no file, not even as deleted bytes",
-            "wire/state.db overwrites what it deletes",
             left.is_empty(),
             left,
         );
@@ -1659,7 +1713,6 @@ impl<'a> Run<'a> {
         );
         // The archive of what was said stays by the person's choice (FR-6); what was
         // never said is not in it.
-        let known = "companion/people-known";
         let names: Vec<String> = [GROUP, RENAMED, TOPIC, CHANNEL, QUIET]
             .map(str::to_owned)
             .to_vec();
@@ -1677,28 +1730,22 @@ impl<'a> Run<'a> {
             rows,
         );
         let rows = rows_holding(&self.ana.data, &[account.clone(), room.clone()]);
-        self.report.should_hold(
+        self.report.holds(
             "no row outside the archive is about the account or a room of it",
-            known,
             rows.is_empty(),
             rows,
         );
         let staged = left.iter().filter(|path| path.starts_with("outbox-files"));
         let staged: Vec<&String> = staged.collect();
-        self.report.should_hold(
-            "no file of a held send is left",
-            known,
-            staged.is_empty(),
-            staged,
-        );
-        let mut words = found_in(&self.ana.data, &unsent);
+        self.report
+            .holds("no file of a held send is left", staged.is_empty(), staged);
+        let words = found_in(&self.ana.data, &unsent);
         let kept = archive(&words);
         self.report.holds(
             "the archive never had what was not sent",
             kept.is_empty(),
             kept,
         );
-        words.retain(|line| !line.contains("/outbox-files/"));
         self.report.holds(
             "and no database has it, not even as bytes it forgot",
             words.is_empty(),
@@ -1718,11 +1765,10 @@ impl<'a> Run<'a> {
         let purge = self.ana.manager().delete_account_archive(&account);
         self.ana.wait(purge).expect("the archive deleted");
         let left = found_in(&self.ana.data, &self.whispered);
-        self.report.should_hold(
+        self.report.holds(
             "the archive deleted, no word of any message is in any file",
-            "archive.db overwrites what it deletes",
-            left.iter().all(|line| line.contains("/outbox-files/")),
-            left.len(),
+            left.is_empty(),
+            left,
         );
 
         self.nothing_else("and nothing that was held was sent", &room);
@@ -1835,6 +1881,21 @@ impl<'a> Run<'a> {
             }
             let text = std::fs::read_to_string(&at).unwrap_or_default();
             let rooms = [&self.group, &self.portal];
+            // An act on a room or its people says that it was done, or why not.
+            let acts = text
+                .lines()
+                .filter(|line| line.contains(" keeper_core::account::rooms: "));
+            let named: Vec<&str> = acts
+                .filter(|line| {
+                    line.contains(":example.org")
+                        || rooms.iter().any(|room| line.contains(room.as_str()))
+                })
+                .collect();
+            self.report.holds(
+                &format!("{log} says of no act which room or whom it was about"),
+                named.is_empty(),
+                named,
+            );
             let naming = |own: bool| {
                 let lines = text
                     .lines()
@@ -1852,42 +1913,25 @@ impl<'a> Run<'a> {
 }
 
 /// `person` says `said` in a room they are only invited to: that is how keeper joins
-/// it. The message may be refused, as a sync that was under way while they joined
-/// says once more that they are only invited, and the SDK's send queue goes by that.
-/// The person sees it as failed; what Retry then does is held to.
+/// it. It is sent, and never drawn as failed: a sync that was under way during the
+/// join says once more that they are only invited.
 #[track_caller]
 fn answers_an_invitation(report: &mut Report, person: &Person, view: &View, said: &str) {
     person.say(view, said);
-    let (failed, _) = view.until("the answer sent, or failed", |items| {
+    let (sent, _) = view.until("the answer sent, or failed", |items| {
         items.iter().find_map(|item| match item {
             TimelineItemVm::Message {
-                body,
-                key,
-                send_state,
-                ..
+                body, send_state, ..
             } if body == said => match send_state {
-                Some(SendState::Failed) => Some(Some(key.clone())),
-                None | Some(SendState::Sent) => Some(None),
+                Some(SendState::Failed) => Some(false),
+                None | Some(SendState::Sent) => Some(true),
                 Some(SendState::Sending) => None,
             },
             _ => None,
         })
     });
-    report.should_hold(
-        &format!(
-            "{} answers an invitation, and that is sent at once",
-            person.called
-        ),
-        "a sync under way during the join cannot undo it for the send queue",
-        failed.is_none(),
-        view.lines(),
-    );
-    if let Some(key) = failed {
-        std::thread::sleep(Duration::from_secs(1));
-        person.retry(view, &key);
-        view.shows(said);
-        report.holds("Retry sends it", true, ());
-    }
+    let what = format!("{} answers an invitation, and that is sent", person.called);
+    report.holds(&what, sent, view.lines());
 }
 
 /// Whether the details of a room offer any change.

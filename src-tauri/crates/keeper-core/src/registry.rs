@@ -62,6 +62,15 @@ fn cap_draft_body(body: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(capped)
 }
 
+/// What is deleted through `conn` is overwritten in its file. SQLite by itself only
+/// forgets where it stands, and a draft, a held message or a conversation would be
+/// read from the file for long after it was deleted. Every connection that writes
+/// what a person or a program wrote is opened with it: it holds for one connection
+/// and not for the file (`every_writer_of_words_overwrites_them`).
+pub fn overwrites_what_it_deletes(conn: &Connection) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "secure_delete", "ON")
+}
+
 /// Open `keeper.db` in WAL mode, ensuring the data dir and `accounts` schema
 /// exist. Every call is idempotent (`CREATE TABLE IF NOT EXISTS`).
 ///
@@ -85,10 +94,7 @@ fn open(data_dir: &Path) -> Result<Connection, CoreError> {
     // WAL for crash resilience (NFR-8). `pragma_update` runs the PRAGMA.
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|e| CoreError::Internal(format!("could not set WAL mode: {e}")))?;
-    // What is deleted here is overwritten: SQLite by itself only forgets where it
-    // stands, and a draft or a held message would be read from the file for long
-    // after it was sent, or its account signed out.
-    conn.pragma_update(None, "secure_delete", "ON")
+    overwrites_what_it_deletes(&conn)
         .map_err(|e| CoreError::Internal(format!("could not set secure_delete: {e}")))?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS accounts(\
@@ -4343,6 +4349,12 @@ pub fn delete_account(data_dir: &Path, account_id: &str) -> Result<(), CoreError
         rusqlite::params![account_id],
     )
     .map_err(|e| CoreError::Internal(format!("could not delete account drafts: {e}")))?;
+    // Which of its chats were read in Incognito names each of those rooms.
+    conn.execute(
+        "DELETE FROM chat_incognito WHERE account_id = ?1",
+        rusqlite::params![account_id],
+    )
+    .map_err(|e| CoreError::Internal(format!("could not delete account incognito: {e}")))?;
     // Drop any held-send outbox rows the signed-out account owned (Story 8.3): a held
     // send has no meaning once its account is gone. Idempotent — an account with no
     // held sends deletes zero.
@@ -5016,6 +5028,77 @@ mod tests {
             )
             .expect("account");
         }
+    }
+
+    /// Each file of keeper-core that opens a database to write it has what it deletes
+    /// overwritten, but for those that hold no word a person or a program wrote for
+    /// somebody: they are named here, with what they hold.
+    #[test]
+    fn every_writer_of_words_overwrites_them() {
+        const OTHERS: [&str; 2] = [
+            "agents/index.rs",       // an index made of a zone's own files
+            "notes/search_index.rs", // an index made of a drive's own notes
+        ];
+        let mut writers = 0;
+        for (name, code) in crate::forges::testing::sources() {
+            if !code.contains("Connection::open(") || OTHERS.contains(&&*name) {
+                continue;
+            }
+            writers += 1;
+            assert!(
+                code.contains("overwrites_what_it_deletes("),
+                "{name} opens a database and does not overwrite what it deletes"
+            );
+        }
+        assert!(writers >= 6, "the scan still finds them: {writers}");
+    }
+
+    /// A signed-out account is in no table any more, whichever keeps something by
+    /// account: each one there is gets a row of it, made of the table's own columns.
+    #[test]
+    fn a_signed_out_account_is_in_no_table() {
+        let dir = temp_dir();
+        signed_in(&dir, &["gone", "kept"]);
+        let conn = open(&dir).expect("keeper.db");
+        let names = |sql: &str| -> Vec<String> {
+            let mut asked = conn.prepare(sql).expect("a query");
+            let rows = asked.query_map([], |row| row.get(0)).expect("rows");
+            rows.map(|row| row.expect("a name")).collect()
+        };
+        let mut by_account = names("SELECT name FROM sqlite_master WHERE type = 'table'");
+        by_account.retain(|table| {
+            let columns = names(&format!("SELECT name FROM pragma_table_info('{table}')"));
+            columns.iter().any(|column| column == "account_id")
+        });
+        assert!(by_account.len() >= 6, "{by_account:?}");
+        let count = |table: &str, account: &str| -> i64 {
+            let sql = format!("SELECT COUNT(*) FROM {table} WHERE account_id = ?1");
+            conn.query_row(&sql, [account], |row| row.get(0))
+                .expect("a count")
+        };
+        for table in by_account.iter().filter(|table| *table != "accounts") {
+            let columns = names(&format!("SELECT name FROM pragma_table_info('{table}')"));
+            for account in ["gone", "kept"] {
+                let held = columns.iter().map(|column| match column.as_str() {
+                    "account_id" => format!("'{account}'"),
+                    "id" => format!("'{table}-{account}'"),
+                    _ => "'1'".to_owned(),
+                });
+                let held = held.collect::<Vec<_>>().join(", ");
+                let row = format!(
+                    "INSERT INTO {table}({}) VALUES ({held})",
+                    columns.join(", ")
+                );
+                conn.execute(&row, []).expect("a row");
+            }
+        }
+        delete_account(&dir, "gone").expect("signed out");
+        for table in &by_account {
+            assert_eq!(count(table, "gone"), 0, "{table}");
+            assert_eq!(count(table, "kept"), 1, "{table}");
+        }
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What was deleted is in no file of the folder any more, not even as bytes

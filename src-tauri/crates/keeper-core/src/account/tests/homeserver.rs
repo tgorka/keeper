@@ -151,6 +151,9 @@ struct Kept {
     held: HashSet<String>,
     /// Requests held unanswered, by a part of their path.
     stalled: HashSet<String>,
+    /// Whether a question for somebody's devices is answered with none of theirs,
+    /// not with nobody: the SDK waits five seconds for whoever is not in an answer.
+    names_everybody: bool,
     /// What is refused: a part of the path, and the answer it gets.
     refused: Vec<(String, u16, String)>,
     /// Whose invitation is refused, by user id, and the answer it gets.
@@ -316,6 +319,11 @@ impl Homeserver {
             self.kept().held.remove(from);
         }
         self.kept.1.notify_all();
+    }
+
+    /// Say of each person asked about that they have no device.
+    pub(crate) fn name_everybody(&self) {
+        self.kept().names_everybody = true;
     }
 
     /// Hold every request whose path holds `part` unanswered, or answer them.
@@ -496,6 +504,13 @@ fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
     if path.ends_with("/keys/upload") {
         return Reply::json(200, r#"{"one_time_key_counts":{"signed_curve25519":50}}"#);
     }
+    if path.ends_with("/keys/query") && kept.names_everybody {
+        let asked = seen.json()["device_keys"].as_object().cloned();
+        let users = asked.unwrap_or_default().into_iter();
+        let none: serde_json::Map<String, Value> =
+            users.map(|(user, _)| (user, json!({}))).collect();
+        return ok(&json!({ "device_keys": none, "failures": {} }));
+    }
     if path.ends_with("/keys/query") {
         return Reply::json(200, r#"{"device_keys":{},"failures":{}}"#);
     }
@@ -601,6 +616,10 @@ fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
         ("PUT", ["redact", ..]) => ok(&json!({ "event_id": "$redaction:h" })),
         ("PUT", ["state", ..]) => ok(&json!({ "event_id": "$state:h" })),
         ("PUT", ["typing", _]) | ("POST", ["receipt", ..] | ["read_markers"]) => ok(&json!({})),
+        ("POST", ["join"]) => {
+            kept.move_member(&room, ME, ME, "join");
+            ok(&json!({ "room_id": room }))
+        }
         ("POST", ["invite"]) => {
             let user = seen.json()["user_id"]
                 .as_str()
