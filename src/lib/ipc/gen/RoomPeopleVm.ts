@@ -17,4 +17,13 @@ total: number,
  * The network whose bridge made the room: its people are seen here and
  * changed there. `null` for a room of Matrix's own.
  */
-network: string | null, canInvite: boolean, canRename: boolean, };
+network: string | null, canInvite: boolean, 
+/**
+ * Whether this account may change the name (`m.room.name`).
+ */
+canRename: boolean, 
+/**
+ * Whether it may change the topic (`m.room.topic`): a room may allow the one
+ * and not the other.
+ */
+canSetTopic: boolean, };

@@ -2344,6 +2344,34 @@ describe("ConversationPane — Incognito control (Story 8.2)", () => {
     );
   });
 
+  it("offers no public release until the chat's own view is open (D-52)", async () => {
+    couplingCaveats.mockResolvedValue([]);
+    let opened: (view: number) => void = () => {};
+    subscribeTimeline.mockImplementation(
+      () =>
+        new Promise<number>((resolve) => {
+          opened = resolve;
+        }),
+    );
+    renderWithRoom(null, incognitoVm());
+    fireEvent.click(
+      screen.getByRole("button", { name: "Incognito — this chat overrides account" }),
+    );
+    const release = await screen.findByRole("button", { name: "Mark read publicly" });
+    expect(release).toBeDisabled();
+    fireEvent.click(release);
+    expect(releaseReceipt).not.toHaveBeenCalled();
+
+    await act(async () => opened(4));
+    await waitFor(() => expect(release).toBeEnabled());
+    fireEvent.click(release);
+    expect(releaseReceipt).toHaveBeenCalledExactlyOnceWith(
+      account.accountId,
+      "!room:example.org",
+      4,
+    );
+  });
+
   it("turns Incognito off for the chat and closes the popover (effective → off)", async () => {
     couplingCaveats.mockResolvedValue([]);
     renderWithRoom(null, incognitoVm());

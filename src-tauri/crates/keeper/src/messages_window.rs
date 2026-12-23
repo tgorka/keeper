@@ -5,8 +5,10 @@
 //! Not built yet: no window has this label. The messages window's story
 //! (Companion E05 S2) builds it here.
 
+use keeper_core::account::one_room::ConversationRoomVm;
 use keeper_core::error::CoreError;
-use keeper_core::vm::{InboxRoomVm, IpcError};
+use keeper_core::vm::{DraftMirrorBatch, IpcError};
+use tauri::ipc::Channel;
 use tauri::State;
 
 use crate::ipc::{to_ipc_error, AppState};
@@ -24,17 +26,37 @@ pub async fn messages_open(account_id: String, room_id: String) -> Result<bool, 
     )))
 }
 
-/// One room's row as the inbox would show it, for a window that holds no inbox;
-/// `null` when the account is not in the room.
+/// One room and its account, for the head of a window that holds no inbox and no
+/// list of accounts; `null` when the account is not in the room.
 #[tauri::command]
 pub async fn conversation_room(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
-) -> Result<Option<InboxRoomVm>, IpcError> {
+) -> Result<Option<ConversationRoomVm>, IpcError> {
     state
         .accounts
         .conversation_room(&account_id, &room_id)
+        .await
+        .map_err(to_ipc_error)
+}
+
+/// The person's edits of one room's draft on other devices, over `channel`: of the
+/// room open view `view` shows, and only while it shows it. `draft_mirror_subscribe`,
+/// which streams every account's, is keeper's main window's alone; this ends with
+/// the view, so there is no unsubscribing.
+#[tauri::command]
+pub async fn room_drafts_subscribe(
+    state: State<'_, AppState>,
+    account_id: String,
+    room_id: String,
+    view: u64,
+    channel: Channel<DraftMirrorBatch>,
+) -> Result<(), IpcError> {
+    let sink = Box::new(move |edit: DraftMirrorBatch| channel.send(edit).is_ok());
+    state
+        .accounts
+        .subscribe_room_drafts(&account_id, &room_id, view, sink)
         .await
         .map_err(to_ipc_error)
 }

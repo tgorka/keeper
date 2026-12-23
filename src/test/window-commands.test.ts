@@ -8,14 +8,15 @@
  * - print and voice: the list is exactly what the page can invoke;
  * - quick capture and a journey window: the list is an explicit subset of what the page can reach
  *   — the shared note editor and viewers reach more, and those are refused there by design;
- * - the messages window (D-52), whose page is not built yet: the list is what an open chat's own
- *   wrappers can invoke;
+ * - the messages window (D-52): each command in the list is one its code invokes or, until the part
+ *   that will is built, one that part's fixture in `dev/messenger/` names;
  * - no list holds a main-only family (`window_gate::main_only`, mirrored below), but for the messages
  *   window's one named exception, sending text.
  */
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import type { Unbuilt } from "../../dev/messenger/shape";
 import { windowCommands } from "../../scripts/window-commands";
 
 const ROOT = resolve(import.meta.dirname, "../..");
@@ -126,35 +127,76 @@ describe("each window's allowlist", () => {
     }
   });
 
-  it("the messages window: wrappers that exist, and of the main-only families sending text alone", () => {
-    const except = /pub\(crate\) const MESSAGES_SENDS: &str = "([a-z_]+)";/.exec(GATE)?.[1];
-    expect(except).toBe("send_text");
-    // Until its page is there to walk, every wrapper keeper's pages have.
+  /**
+   * What the messages window's code can invoke: its page's, once `src/messages-main.tsx` is there, and
+   * until then that of the two panes the page shows, an open chat and its details.
+   */
+  function messagesWindow() {
+    const page = "src/messages-main.tsx";
+    if (existsSync(resolve(ROOT, page))) return windowCommands(page);
     const probe = resolve(ROOT, "src/__messages_window_probe.ts");
-    const messenger = readdirSync(resolve(ROOT, "src/lib/ipc/messenger")).map((name) =>
-      name.replace(/\.ts$/, ""),
-    );
     writeFileSync(
       probe,
-      messenger.map((name) => `import "@/lib/ipc/messenger/${name}";\n`).join(""),
+      [
+        'import "@/components/layout/conversation-pane";',
+        'import "@/components/layout/detail-panel";\n',
+      ].join("\n"),
     );
     try {
-      const own = windowCommands("src/__messages_window_probe.ts");
-      expect(own.unresolved).toEqual([]);
-      const granted = list("MESSAGES_COMMANDS");
-      expect(granted).toEqual([...new Set(granted)].sort());
-      for (const command of granted) {
-        const wrapped = own.commands.has(command) || CLIENT.includes(`"${command}"`);
-        expect(wrapped, command).toBe(true);
-        expect(mainOnly(command), command).toBe(command === except);
-      }
-      // The three of the main window's alone are wrapped, and not granted.
-      for (const command of ["messages_open", "people_rooms", "session_links_edit"]) {
-        expect(own.commands.has(command), command).toBe(true);
-        expect(granted, command).not.toContain(command);
-      }
+      return windowCommands("src/__messages_window_probe.ts");
     } finally {
       rmSync(probe, { force: true });
+    }
+  }
+
+  /** What each part that is not built yet will have the messages window invoke, by its fixture's name. */
+  const awaited = Object.entries(
+    import.meta.glob<{ unbuilt?: readonly Unbuilt[] }>("../../dev/messenger/*.ts", { eager: true }),
+  ).flatMap(([file, { unbuilt }]) =>
+    (unbuilt ?? []).flatMap(({ window }) => (window ?? []).map((command) => ({ file, command }))),
+  );
+
+  it("the messages window: every command is one its code invokes, or a part not built yet will", () => {
+    const code = messagesWindow();
+    expect(code.unresolved).toEqual([]);
+    const granted = list("MESSAGES_COMMANDS");
+    expect(granted).toEqual([...new Set(granted)].sort());
+    // Minimal: a name that nothing uses does not stay, and none waits for a part that is built.
+    const named = new Set(awaited.map(({ command }) => command));
+    expect(granted.filter((command) => !code.commands.has(command) && !named.has(command))).toEqual(
+      [],
+    );
+    // Whole: a part finds what it needs granted, so its story does not edit the gate.
+    expect(awaited.filter(({ command }) => !granted.includes(command))).toEqual([]);
+    // What an open chat is made of is there, so the walk saw it.
+    for (const command of ["timeline_subscribe", "send_text", "attachment_pick", "set_draft"]) {
+      expect(code.commands.has(command), command).toBe(true);
+      expect(granted, command).toContain(command);
+    }
+  });
+
+  it("the messages window: of the main-only families sending text alone, and no other part's", () => {
+    const except = /pub\(crate\) const MESSAGES_SENDS: &str = "([a-z_]+)";/.exec(GATE)?.[1];
+    expect(except).toBe("send_text");
+    const granted = list("MESSAGES_COMMANDS");
+    for (const command of granted) {
+      expect(mainOnly(command), command).toBe(command === except);
+    }
+    // Each of the main window's alone is wrapped, and not granted: every account's drafts too.
+    const messenger = readdirSync(resolve(ROOT, "src/lib/ipc/messenger")).map((name) =>
+      readFileSync(resolve(ROOT, "src/lib/ipc/messenger", name), "utf8"),
+    );
+    const wrapped = [CLIENT, ...messenger].join("\n");
+    for (const command of [
+      "messages_open",
+      "room_create",
+      "people_rooms",
+      "session_links_edit",
+      "draft_mirror_subscribe",
+      "draft_mirror_unsubscribe",
+    ]) {
+      expect(wrapped, command).toContain(`"${command}"`);
+      expect(granted, command).not.toContain(command);
     }
   });
 

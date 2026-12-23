@@ -5,12 +5,6 @@ import { attachmentsStore } from "@/lib/stores/attachments";
 import { composerStore } from "@/lib/stores/composer";
 import { draftsStore } from "@/lib/stores/drafts";
 
-// Mock the native file picker; each test sets its return value.
-const open = vi.fn();
-vi.mock("@tauri-apps/plugin-dialog", () => ({
-  open: (...args: unknown[]) => open(...args),
-}));
-
 // The composer persists drafts through the typed IPC client (Story 7.1); mock those
 // so tests run without a live Tauri backend. `loadDraft` resolves `null` (no stored
 // draft) by default; individual tests override it.
@@ -18,6 +12,8 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/ipc/client")>();
   return {
     ...actual,
+    // The native file picker, which Rust opens; each test says what was chosen.
+    attachmentPick: vi.fn(async () => null),
     loadDraft: vi.fn(async () => null),
     saveDraft: vi.fn(async () => {}),
     clearDraft: vi.fn(async () => {}),
@@ -30,6 +26,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
 });
 
 import {
+  attachmentPick,
   clearDraft,
   clearDraftMirror,
   loadDraft,
@@ -43,7 +40,7 @@ beforeEach(() => {
   attachmentsStore.getState().clear();
   composerStore.setState({ focusNonce: 0 });
   draftsStore.getState().clear();
-  open.mockReset();
+  vi.mocked(attachmentPick).mockReset();
   vi.mocked(loadDraft).mockResolvedValue(null);
   vi.mocked(saveDraft).mockClear();
   vi.mocked(saveDraft).mockResolvedValue(undefined);
@@ -292,7 +289,7 @@ describe("Composer", () => {
   });
 
   it("adds a chip when a file is picked via the attach button", async () => {
-    open.mockResolvedValue("/home/alice/photo.png");
+    vi.mocked(attachmentPick).mockResolvedValue(["/home/alice/photo.png"]);
     render(
       <Composer
         accountId="01ARZ3NDEKTSV4RRFFQ69G5FAV"
@@ -305,11 +302,11 @@ describe("Composer", () => {
     await waitFor(() => {
       expect(screen.getByText("photo.png")).toBeInTheDocument();
     });
-    expect(open).toHaveBeenCalledWith({ multiple: true });
+    expect(attachmentPick).toHaveBeenCalledExactlyOnceWith(undefined);
   });
 
   it("is a no-op when the attach dialog is cancelled", async () => {
-    open.mockResolvedValue(null);
+    vi.mocked(attachmentPick).mockResolvedValue(null);
     render(
       <Composer
         accountId="01ARZ3NDEKTSV4RRFFQ69G5FAV"
@@ -320,7 +317,7 @@ describe("Composer", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Attach file" }));
     await waitFor(() => {
-      expect(open).toHaveBeenCalled();
+      expect(attachmentPick).toHaveBeenCalled();
     });
     expect(attachmentsStore.getState().pending).toHaveLength(0);
   });
@@ -425,7 +422,7 @@ describe("Composer", () => {
   });
 
   it("removes a chip when its × is clicked (pre-upload cancel)", async () => {
-    open.mockResolvedValue("/home/alice/doc.pdf");
+    vi.mocked(attachmentPick).mockResolvedValue(["/home/alice/doc.pdf"]);
     render(
       <Composer
         accountId="01ARZ3NDEKTSV4RRFFQ69G5FAV"
@@ -444,7 +441,7 @@ describe("Composer", () => {
   });
 
   it("Send dispatches a single path attachment with the typed text as caption", async () => {
-    open.mockResolvedValue("/home/alice/photo.png");
+    vi.mocked(attachmentPick).mockResolvedValue(["/home/alice/photo.png"]);
     const onSend = vi.fn().mockResolvedValue(undefined);
     const onSendAttachments = vi.fn().mockResolvedValue(undefined);
     render(
@@ -500,7 +497,7 @@ describe("Composer", () => {
   });
 
   it("keeps the tray when an attachment send rejects", async () => {
-    open.mockResolvedValue("/home/alice/photo.png");
+    vi.mocked(attachmentPick).mockResolvedValue(["/home/alice/photo.png"]);
     const onSendAttachments = vi.fn().mockRejectedValue(new Error("nope"));
     render(
       <Composer
@@ -1103,7 +1100,7 @@ describe("Composer phone deltas (Story 13.5)", () => {
   });
 
   it("phone: attach is a ≥44pt + presenting the native picker", async () => {
-    open.mockResolvedValue("/home/alice/photo.png");
+    vi.mocked(attachmentPick).mockResolvedValue(["/home/alice/photo.png"]);
     render(
       <Composer accountId={ACCT} roomId={ROOM} onSend={vi.fn()} onSendAttachments={vi.fn()} />,
     );
@@ -1117,7 +1114,7 @@ describe("Composer phone deltas (Story 13.5)", () => {
     await waitFor(() => {
       expect(screen.getByText("photo.png")).toBeInTheDocument();
     });
-    expect(open).toHaveBeenCalledWith({ multiple: true });
+    expect(attachmentPick).toHaveBeenCalledExactlyOnceWith(undefined);
   });
 
   it("phone: autogrow caps at 5 lines then scrolls", () => {

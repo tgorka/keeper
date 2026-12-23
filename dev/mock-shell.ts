@@ -10701,6 +10701,10 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // Recorded too, so the browser can see which context a slow line went out in (R411).
   send_reply: (payload) => recordSend("reply", payload),
   send_reply_to_event: (payload) => recordSend("reply", payload),
+  // What the composer's Attach is handed.
+  attachment_pick: () => [
+    attachmentsScenario === "chips" ? "/fixtures/agent-photo.png" : "/fixtures/meeting.mov",
+  ],
   // Recorded with its path and caption, so the browser can see which room's file
   // a Send carried (R447).
   send_attachment_path: (payload) =>

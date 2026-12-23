@@ -1,7 +1,7 @@
 //! The one loopback homeserver keeper-core's tests of rooms stand on: `/sync`s
 //! queued by the test, a room's older pages, its members, bridge state, threads
-//! and pictures, creating, inviting and removing, and a refusal of any of it on
-//! demand. Beside it a person signed in to it ([`Person`]) and what a view of a
+//! and pictures, uploads, creating, inviting and removing, and a refusal of any of
+//! it on demand, of one person's invitation among them. Beside it a person signed in to it ([`Person`]) and what a view of a
 //! room shows ([`Drawn`]).
 //!
 //! No test here reaches a real server: everything is on a loopback port of the
@@ -151,12 +151,16 @@ struct Kept {
     held: HashSet<String>,
     /// What is refused: a part of the path, and the answer it gets.
     refused: Vec<(String, u16, String)>,
+    /// Whose invitation is refused, by user id, and the answer it gets.
+    unwelcome: HashMap<String, (u16, String)>,
     /// Each room's people, by user id: their membership event.
     members: HashMap<String, HashMap<String, Value>>,
     /// Every event the server ever said, by its id.
     events: HashMap<String, Value>,
-    /// The bytes of each picture, by its name.
+    /// The bytes of each picture and upload, by its name.
     pictures: HashMap<String, String>,
+    /// How many files were uploaded.
+    uploads: usize,
     /// How many rooms were made here.
     made: usize,
 }
@@ -219,9 +223,17 @@ impl Homeserver {
         kept.syncs.push_back(body);
     }
 
-    /// Answer the page at `from` with `reply`, once.
+    /// Answer the page at `from` with `reply`, once. Its events are the server's
+    /// from now on, asked for one by one too.
     pub(crate) fn serve_page(&self, from: &str, reply: Reply) {
-        self.kept().pages.insert(from.to_owned(), reply);
+        let said: Value = serde_json::from_str(&reply.body).unwrap_or(Value::Null);
+        let mut kept = self.kept();
+        for event in said["chunk"].as_array().into_iter().flatten() {
+            if let Some(id) = event["event_id"].as_str() {
+                kept.events.insert(id.to_owned(), event.clone());
+            }
+        }
+        kept.pages.insert(from.to_owned(), reply);
     }
 
     /// Hold the page at `from` unanswered, or answer it again.
@@ -243,6 +255,34 @@ impl Homeserver {
     /// Take back what [`Self::refuse`] refused of `part`.
     pub(crate) fn allow(&self, part: &str) {
         self.kept().refused.retain(|(refused, ..)| refused != part);
+    }
+
+    /// Refuse the invitation of `user`, and of nobody else, until
+    /// [`Self::allow_invite`].
+    pub(crate) fn refuse_invite(&self, user: &str, status: u16, errcode: &str, error: &str) {
+        let said = json!({ "errcode": errcode, "error": error }).to_string();
+        self.kept()
+            .unwelcome
+            .insert(user.to_owned(), (status, said));
+    }
+
+    /// Take back [`Self::refuse_invite`] of `user`.
+    pub(crate) fn allow_invite(&self, user: &str) {
+        self.kept().unwelcome.remove(user);
+    }
+
+    /// `user`'s membership of `room` as the server has it; `None` for one it never
+    /// heard of there.
+    pub(crate) fn membership(&self, room: &str, user: &str) -> Option<String> {
+        let kept = self.kept();
+        let event = kept.members.get(room)?.get(user)?;
+        event["content"]["membership"].as_str().map(str::to_owned)
+    }
+
+    /// The bytes uploaded as `name`, the last part of the `mxc://h/…` the server
+    /// answered.
+    pub(crate) fn uploaded(&self, name: &str) -> String {
+        self.kept().pictures.get(name).cloned().unwrap_or_default()
     }
 
     /// Serve `bytes` as the picture `name`.
@@ -352,6 +392,15 @@ fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
         kept.move_member(&room, ME, ME, "join");
         return ok(&json!({ "room_id": room }));
     }
+    if path.ends_with("/media/config") {
+        return ok(&json!({ "m.upload.size": 50 * 1024 * 1024 }));
+    }
+    if seen.method == "POST" && path.ends_with("/upload") {
+        kept.uploads += 1;
+        let name = format!("upload{}", kept.uploads);
+        kept.pictures.insert(name.clone(), seen.body.clone());
+        return ok(&json!({ "content_uri": format!("mxc://h/{name}") }));
+    }
     if path.contains("/media/") {
         // `…/download/<server>/<name>` and `…/thumbnail/<server>/<name>`.
         let name = path.rsplit('/').next().unwrap_or_default();
@@ -413,6 +462,9 @@ fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
                 .as_str()
                 .unwrap_or_default()
                 .to_owned();
+            if let Some((status, said)) = kept.unwelcome.get(&user) {
+                return Reply::json(*status, said);
+            }
             kept.move_member(&room, &user, ME, "invite");
             ok(&json!({}))
         }

@@ -8,7 +8,6 @@ import { draftsStore } from "@/lib/stores/drafts";
 
 const layout = vi.hoisted(() => ({ phone: false }));
 vi.mock("@/hooks/use-shell-layout", () => ({ useShellLayout: () => layout }));
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(async () => null) }));
 vi.mock("@/lib/failure", () => ({ logFailure: vi.fn(() => vi.fn()), sayFailure: vi.fn() }));
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof IpcClient>()),

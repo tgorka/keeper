@@ -2679,13 +2679,17 @@ What each part is and where it lives: [messages.md](messages.md).
   window's, a thread's. A message's key counts up in each view on its own, so every act of an open
   room — send, reply, edit, react, delete, retry, page, mark read — and the address of every picture
   name the view they belong to. keeper looks the message up in that view and in no other; when it is
-  not there, or the view is closed, keeper refuses and changes nothing, Undo Send's hold included. An
+  not there, or the view is closed, keeper refuses and changes nothing, Undo Send's hold included. One
+  message may be named though the view does not show it: that of a reply Undo gave back, which Rust
+  remembers until it is sent. An
   act made in no view (Approvals, the outbox, a chat row) uses the newest view of the whole room, or a
   timeline of its own, and never a thread's: what is sent through that lands in the thread.
 - **One messages window, one room at a time, no chat list.** Rust keeps one inbox and one bridge health
   subscription a process, and a second window's would stop the main window's. The list stays in Chats
   and on the Messages place. The window reaches the commands and operations `window_gate` names for it
-  and no other; sending text, otherwise the main window's alone, is its one named exception. "From the
+  and no other; sending text, otherwise the main window's alone, is its one named exception. It hears of the
+  drafts in the room it shows and not of every account's, and attaches a file by its path only when the person
+  chose it in keeper's own dialog, dropped it on that window or took it back with Undo there. "From the
   companion" means the Companion place and its sessions' rooms: the companion window is T3 Code's page
   and can call nothing of keeper's (CO/AD-8).
 - **A program may leave a draft and learns nothing.** `messages.draft` is `write`, itself the proposal,

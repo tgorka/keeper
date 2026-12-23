@@ -21,7 +21,6 @@ const mock = vi.hoisted(() => ({
   preview: vi.fn(),
   command: vi.fn(),
 }));
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: mock.picker }));
 vi.mock("@tauri-apps/api/webview", () => ({
   getCurrentWebview: () => ({
     onDragDropEvent: vi.fn(async (callback) => {
@@ -38,6 +37,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
     return "subscription";
   }),
   agentSessionClose: vi.fn().mockResolvedValue(undefined),
+  attachmentPick: mock.picker,
   agentAttachPath: mock.path,
   agentAttachBytes: mock.bytes,
   agentAttachCommit: mock.commit,

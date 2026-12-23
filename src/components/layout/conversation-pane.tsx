@@ -223,7 +223,13 @@ export function ConversationIncognitoChip({
               type="button"
               variant="secondary"
               size="sm"
+              // While the chat loads there is no view of it to release from, and another
+              // view of the room is not this one (D-52).
+              disabled={view === null}
               onClick={() => {
+                if (view === null) {
+                  return;
+                }
                 // Explicit user release: dispatch exactly one public m.read. A failure
                 // is said and logged. Close the popover so a stale/rapid re-click can't
                 // double-fire the release.

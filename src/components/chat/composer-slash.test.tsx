@@ -25,7 +25,6 @@ import { attachmentsStore } from "@/lib/stores/attachments";
 import type { PendingContext } from "@/lib/stores/composer";
 import { draftsStore } from "@/lib/stores/drafts";
 
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 vi.mock("@/lib/ipc/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/ipc/client")>();
