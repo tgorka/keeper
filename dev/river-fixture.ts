@@ -136,8 +136,20 @@ function file(
   return add(id, title, parent, { collection: false, date, ...extra });
 }
 
+/** Put node `id` into the folder `parent` instead of the one it is in. */
+function move(id: string, parent: string): void {
+  const from = NODES.get(PARENT.get(id) ?? "");
+  if (from !== undefined) from.members = from.members.filter((member) => member !== id);
+  PARENT.set(id, parent);
+  NODES.get(parent)?.members.push(id);
+}
+
 /** Grow the fixture for one test; the next {@link resetRiverFixture} forgets it. */
-export const growRiver = { folder: add, file };
+export const growRiver = { folder: add, file, move };
+
+/** A node as the drive's files stand for it (`river-inbox-fixture.ts`). */
+export const riverNode = (id: string) => NODES.get(id);
+export const riverHolder = (id: string) => PARENT.get(id);
 
 const HIGH = 20;
 const LOW = 80;

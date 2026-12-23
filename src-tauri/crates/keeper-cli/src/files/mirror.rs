@@ -101,7 +101,7 @@ fn bring(args: &Args, mirror: &MirrorArgs) -> Result<Value, Value> {
             announced,
         )?;
         let layout = Layout::under(&args.state);
-        let files = files_over(url, &source, transfer.as_ref(), &layout, None)?
+        let files = files_over(url, &source, transfer.as_ref(), &layout, &args.state, None)?
             .with_receipt_wait(RECEIPT_WAIT);
         let wait = if args.opening.wait_given {
             args.opening.wait

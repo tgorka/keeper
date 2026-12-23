@@ -555,6 +555,7 @@ mod tests {
             conflict_of: None,
             recreates: false,
             refused: refused.map(str::to_owned),
+            written: false,
         }
     }
 

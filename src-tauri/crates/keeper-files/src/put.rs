@@ -11,6 +11,12 @@
 //! folders above it brought back first when they were deleted too. Such a
 //! put the server refuses stays in the queue, named on the card, and goes
 //! again with every flush.
+//!
+//! Before bytes that keeper's own editor did not write go into a file, the
+//! mark that its text is the person's own is taken off it, and nothing of them
+//! is sent until that is accepted ([`crate::editor`]). It is asked again on
+//! every attempt, so a put cut short keeps the order; and once more when the
+//! bytes are there, for a node another device made meanwhile.
 
 use std::path::Path;
 use std::time::UNIX_EPOCH;
@@ -21,6 +27,7 @@ use keeper_ports::transfer::Progress;
 use serde_json::json;
 
 use crate::command::{refusal, unreachable, Delivered, ReceiptRow};
+use crate::editor::Unmarked;
 use crate::queue::{Pending, PendingBody, PendingOp};
 use crate::writeback::{in_temp, ChangeSent, TEMP_SENTENCE};
 use crate::{Files, FilesError, Target};
@@ -134,9 +141,22 @@ impl Files {
         target: &Target,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<PutReport, FilesError> {
+        self.put_by(file, target, false, progress)
+    }
+
+    /// [`Files::put`], where `written` says that keeper's own editor wrote the
+    /// bytes at the person's hand: only then does a file keep the mark that
+    /// its text is theirs. Nobody but keeper's own window may say so.
+    pub fn put_by(
+        &self,
+        file: &Path,
+        target: &Target,
+        written: bool,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<PutReport, FilesError> {
         self.guard_left()?;
         let (drive, op) = self.plan(target)?;
-        self.put_planned(file, drive, op, None, progress, &|| true)
+        self.put_planned(file, drive, op, None, written, progress, &|| true)
     }
 
     /// [`Files::put`] of an operation already planned. `still` is asked after
@@ -145,12 +165,14 @@ impl Files {
     /// (tier 4, 119.2), and nothing is queued or sent — the put answers
     /// [`Dropped::SourceChanged`]. A failed upload of a file that moved is the
     /// same answer, not an error.
+    #[allow(clippy::too_many_arguments)] // One put, each part of it once.
     pub(crate) fn put_planned(
         &self,
         file: &Path,
         drive: String,
         op: PendingOp,
         conflict_of: Option<String>,
+        written: bool,
         progress: &mut dyn FnMut(Progress),
         still: &dyn Fn() -> bool,
     ) -> Result<PutReport, FilesError> {
@@ -170,7 +192,22 @@ impl Files {
             parts_sent: 0,
             parts_skipped: 0,
         };
-        let uploaded = match &self.transfer {
+        // Bytes from elsewhere that never went up may be what these were made
+        // from: this put takes their place in the queue, and their word.
+        let written = written
+            && !self
+                .queue
+                .load()?
+                .iter()
+                .any(|earlier| !earlier.written && same_place(&earlier.op, &op));
+        // Until its mark is gone nothing goes up: the put waits in the queue.
+        let may_go = match &op {
+            PendingOp::Replace { entry_id, .. } if !written => {
+                self.unmark(entry_id)? == Unmarked::Done
+            }
+            _ => true,
+        };
+        let uploaded = match self.transfer.as_ref().filter(|_| may_go) {
             Some(transfer) => match transfer.stage_put(
                 file,
                 Some(keeper_files_api::names::media_type(place(&op).1)),
@@ -226,6 +263,7 @@ impl Files {
             conflict_of,
             recreates: false,
             refused: None,
+            written,
         };
         // A put to the same place that never reached the store (its upload
         // cut, or made offline) was never sent: this put replaces it rather
@@ -446,6 +484,17 @@ impl Files {
                 }
             }
             let handoff = self.queue.handoff(&pending.request_id);
+            match self.unmark_for(&pending) {
+                Ok(Unmarked::Done) => {}
+                Ok(Unmarked::Waiting) => return Ok(report),
+                // As a put the server refuses: the file keeps what it has.
+                Err(refused @ FilesError::Marked(_)) => {
+                    self.queue.settle(&pending.request_id, None)?;
+                    crate::queue::Queue::release_handoff(&handoff)?;
+                    return Err(refused);
+                }
+                Err(error) => return Err(error),
+            }
             if matches!(pending.body, Some(PendingBody::Source(_)))
                 && !self.recover_staged(&mut pending)?
             {
@@ -536,6 +585,13 @@ impl Files {
                 }
                 Sent::Answer(receipt) => match receipt.outcome {
                     Outcome::Accepted => {
+                        // Another device may have made a marked node of it
+                        // since it was asked. Until that is seen to, the put
+                        // stays: the next flush gets the same receipt.
+                        if self.unmark_for(&pending)? == Unmarked::Waiting {
+                            report.outcome = PutOutcome::Sent;
+                            return Ok(report);
+                        }
                         self.queue.settle(&pending.request_id, None)?;
                         report.request_id.clone_from(&pending.request_id);
                         report.entry_id = pending.entry_id().to_owned();
@@ -585,6 +641,15 @@ impl Files {
             "{COPY_ATTEMPTS} conflict copies of {} were refused",
             report.entry_id
         )))
+    }
+
+    /// [`Files::unmark`] for a put of new bytes into a file, unless keeper's
+    /// own editor wrote them.
+    fn unmark_for(&self, pending: &Pending) -> Result<Unmarked, FilesError> {
+        match &pending.op {
+            PendingOp::Replace { entry_id, .. } if !pending.written => self.unmark(entry_id),
+            _ => Ok(Unmarked::Done),
+        }
     }
 
     /// The put that keeps `pending`'s bytes after a conflict, decided by
@@ -659,6 +724,7 @@ impl Files {
             conflict_of: Some(original_id),
             recreates,
             refused: None,
+            written: pending.written,
         })
     }
 

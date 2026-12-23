@@ -44,17 +44,18 @@ use crate::annotation::resource_node;
 use crate::protocol::change::{Change, ChangeOp, NodeFields};
 use crate::protocol::file_ref::{self, EntryKind, SUMMARY};
 use crate::protocol::generated::{read_node, revision_text, GENERATED_TITLE};
-use crate::protocol::okf::PRIORITY;
+use crate::protocol::okf::{Sender, PRIORITY, WRITTEN};
 use crate::protocol::scope::GRAPH_VARIABLE;
 use crate::protocol::tag::normalise;
 use crate::protocol::value::{property_key, RESERVED_MEMBERS};
 use crate::protocol::vocabulary::{stored_edge_type, stored_node_kind, RESERVED_RELATIONS};
 use crate::protocol::walk::GeneratedField;
 use crate::protocol::{is_ulid, Refusal};
-use crate::queue::{Intent, State};
+use crate::queue::{Intent, State, Written};
 
 #[path = "entry_edits.rs"]
-mod entry_edits;
+pub(crate) mod entry_edits;
+pub(crate) use entry_edits::content_of;
 pub use entry_edits::{DocumentFacts, DocumentLink, DocumentReader, UNCHANGED};
 
 /// The most nodes the structure view draws; beyond it the view says so.
@@ -274,6 +275,10 @@ pub struct Graph<'a> {
     documents: Option<DocumentReader>,
     /// An `archive_tree` lets go of the folders the drive no longer has.
     freeing: bool,
+    /// The person at keeper's own window, as the mark's rule asks for them
+    /// ([`admits_mark`](crate::protocol::okf::admits_mark)); without them no
+    /// node is marked.
+    person: Option<Sender>,
 }
 
 /// Why a read could not be made.
@@ -306,7 +311,16 @@ impl<'a> Graph<'a> {
             domain,
             documents: None,
             freeing: false,
+            person: None,
         }
+    }
+
+    /// With the person whose own edit this is, made at keeper's own window: a
+    /// note they begin there may be marked as theirs.
+    #[must_use]
+    pub fn by(mut self, person: Option<Sender>) -> Self {
+        self.person = person;
+        self
     }
 
     /// With `freeing`, an `archive_tree` is planned as the change that lets
@@ -1338,13 +1352,17 @@ fn property_vm(key: &str, value: &Value, pending: Option<&str>) -> GraphProperty
     let (display, value_kind) = display(value);
     let kept = kept_key(key);
     let structured = value_kind == GraphValueKind::Structured;
+    let mark = key == WRITTEN;
     GraphPropertyVm {
         key: key.to_owned(),
         display,
         value_kind,
-        editable: kept.is_none() && !structured,
+        editable: kept.is_none() && !structured && !mark,
         removable: kept.is_none(),
         reason: kept.map(str::to_owned).or_else(|| {
+            if mark {
+                return Some(MARK_REFUSED.to_owned());
+            }
             structured.then(|| "A structured value: it can be removed here, not edited.".to_owned())
         }),
         pending: pending.map(str::to_owned),
@@ -2150,6 +2168,11 @@ fn suggest_keys(
     Ok(keys.into_iter().take(limit).map(|(key, _)| key).collect())
 }
 
+/// Said of an edit that would lay the mark of a person's own writing on a node
+/// that stands (D-59): nobody can tell what its file held meanwhile.
+pub const MARK_REFUSED: &str = "Whether a note was written in keeper is set by keeper alone, \
+     with a note you begin there.";
+
 fn relation_ok(relation: &str) -> Result<(), String> {
     if relation == "HAS_TAG" {
         return Err("A tag is added as a tag, not as a connection.".to_owned());
@@ -2163,6 +2186,9 @@ fn relation_ok(relation: &str) -> Result<(), String> {
 }
 
 fn key_ok(key: &str) -> Result<(), String> {
+    if key == WRITTEN {
+        return Err(MARK_REFUSED.to_owned());
+    }
     if let Some(kept) = kept_key(key) {
         return Err(format!("{key} is not a person's to set here. {kept}"));
     }
@@ -2199,6 +2225,9 @@ pub struct Planned {
     /// The waiting edits, never sent, this change holds as well: withdrawn
     /// once it is kept ([`keep`]).
     pub replaces: Vec<Joined>,
+    /// The node it makes with the mark `keeper:written`, if one, and what its
+    /// file holds: kept beside the change, or the mark is never sent.
+    pub written: Vec<Written>,
 }
 
 /// A waiting edit a planned change holds as well.
@@ -2285,6 +2314,7 @@ pub fn plan(
         return Err(sentence.clone());
     }
     let mut created_node = None;
+    let mut written = Vec::new();
     let (ops, summary) = match edit {
         GraphEditVm::SetTitle { node_id, title } => {
             let now = current(graph, overlay, node_id)?;
@@ -2656,12 +2686,24 @@ pub fn plan(
                 )
             }
         }
-        GraphEditVm::AddEntry { entry_id, text } => {
-            let (made, ops, summary) =
-                entry_edits::add(graph, overlay, entry_id, text.as_deref(), mint)?;
-            created_node = made;
-            (ops, summary)
+        GraphEditVm::AddEntry {
+            entry_id,
+            text,
+            target,
+            written: begun,
+        } => {
+            let asked = entry_edits::Adding {
+                entry: entry_id,
+                text: text.as_deref(),
+                target: target.as_deref(),
+                written: *begun == Some(true),
+            };
+            let added = entry_edits::add(graph, overlay, &asked, mint)?;
+            created_node = added.node;
+            written.extend(added.written);
+            (added.ops, added.summary)
         }
+        GraphEditVm::HoldEntry { node_id } => entry_edits::hold(graph, overlay, node_id, mint)?,
         GraphEditVm::SyncDocument {
             node_id,
             before,
@@ -2778,6 +2820,7 @@ pub fn plan(
         moves: moved,
         created_node,
         replaces,
+        written,
     })
 }
 

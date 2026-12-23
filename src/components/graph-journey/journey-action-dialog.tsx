@@ -1,23 +1,28 @@
 /**
- * Reusable River Journey modal dialog for creating files (`.md`), creating folders (stones),
- * renaming files/folders, and confirming deletions (with Rust's `deletePlan` when available).
+ * Reusable River Journey modal dialog for creating files (`.md`), adding files, creating folders
+ * (stones), renaming files/folders, and confirming deletions (with Rust's `deletePlan` when available).
+ *
+ * In a drive with an inbox something new waits there, meant for the place it was made on; the dialog
+ * says so, and `Put it there now` skips the wait for this one alone (graph-modules E04).
  *
  * Uses only Riverlight/semantic CSS tokens (`check:design`-clean), attaches a window-level Escape
  * guard so Escape always works even during loading/refusal, restores focus on close, and never
  * auto-focuses the destructive Delete button.
  */
-import { FilePlus, FolderPlus, Loader2, Pencil, Trash2, X } from "lucide-react";
+import { FilePlus, Files, FolderPlus, Loader2, Pencil, Trash2, X } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import type { Place } from "./atlas";
 import {
   actionErrorSentence,
+  addDriveFiles,
   type CreatedItem,
   createDriveFile,
   createDriveFolder,
   type DeleteNodePlan,
   deleteJourneyNode,
+  destinationOf,
   driveNameOf,
   planDeleteJourneyNode,
   renameJourneyNode,
@@ -36,6 +41,7 @@ interface InDrives {
 export type JourneyActionRequest = InDrives &
   (
     | { kind: "create-file"; parentId: string; parentTitle: string }
+    | { kind: "add-files"; parentId: string; parentTitle: string }
     | { kind: "create-folder"; parentId: string; parentTitle: string }
     | { kind: "rename"; node: GraphRiverNodeVm; currentName: string }
     | { kind: "delete"; node: GraphRiverNodeVm }
@@ -88,6 +94,9 @@ export function JourneyActionDialog({
   const [notice, setNotice] = useState<string | null>(null);
   const [deletePlan, setDeletePlan] = useState<DeleteNodePlan | null>(null);
   const [planningDelete, setPlanningDelete] = useState(false);
+  const [files, setFiles] = useState<readonly File[]>([]);
+  /** Where this goes unless it is put there now: whether it waits in the inbox, and for a place. */
+  const [waits, setWaits] = useState<{ meant: boolean } | null>(null);
 
   const restoreFocusAndClose = useCallback(() => {
     const returnTo = previousFocusRef.current;
@@ -139,9 +148,10 @@ export function JourneyActionDialog({
         open = false;
       };
     }
-    if (request.kind === "create-file" || request.kind === "create-folder") {
+    if (request.kind !== "delete") {
       if (again) return;
       setName("");
+      setFiles([]);
       requestAnimationFrame(() => inputRef.current?.focus());
       return;
     }
@@ -167,6 +177,23 @@ export function JourneyActionDialog({
     };
   }, [request, client, domain, target, filesShell]);
 
+  const adds = request?.kind === "create-file" || request?.kind === "add-files";
+  useEffect(() => {
+    setWaits(null);
+    if (!adds) return;
+    let live = true;
+    destinationOf(client, domain, target).then(
+      (to) => {
+        if (live && to?.waits === true) setWaits({ meant: to.meantFor !== null });
+      },
+      // What keeps it from being told is said when it is made.
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [adds, client, domain, target]);
+
   // Window-level Escape listener guarantees Escape closes the modal even while delete planning
   // is loading or when the Delete button is disabled by a refusal.
   useEffect(() => {
@@ -186,14 +213,15 @@ export function JourneyActionDialog({
   const heading =
     request.kind === "create-file"
       ? `New file in ${request.parentTitle}`
-      : request.kind === "create-folder"
-        ? `New folder in ${request.parentTitle}`
-        : request.kind === "rename"
-          ? `Rename “${request.currentName}”`
-          : deletePlan?.question || `Delete “${request.node.title}”?`;
+      : request.kind === "add-files"
+        ? `Add files to ${request.parentTitle}`
+        : request.kind === "create-folder"
+          ? `New folder in ${request.parentTitle}`
+          : request.kind === "rename"
+            ? `Rename “${request.currentName}”`
+            : deletePlan?.question || `Delete “${request.node.title}”?`;
 
-  const onSubmit = async (event: FormEvent) => {
-    event.preventDefault();
+  const submit = async (now: boolean) => {
     if (busyRef.current || notice !== null) return;
     if (
       request.kind === "delete" &&
@@ -216,9 +244,23 @@ export function JourneyActionDialog({
       requestAnimationFrame(() => cancelRef.current?.focus());
     };
     try {
+      if (request.kind === "add-files") {
+        const { items, refused } = await addDriveFiles(client, domain, target, files, { now });
+        for (const item of items) onComplete({ kind: "created", item });
+        const said = [
+          ...refused.map(({ name, why }) => `${name}: ${why}`),
+          ...items.flatMap(({ name, notice }) =>
+            notice === undefined ? [] : [`${name}: ${notice}`],
+          ),
+        ];
+        finish(said.length === 0 ? undefined : said.join(" "));
+        return;
+      }
       if (request.kind === "create-file" || request.kind === "create-folder") {
-        const create = request.kind === "create-file" ? createDriveFile : createDriveFolder;
-        const item = await create(client, domain, target, name);
+        const item =
+          request.kind === "create-file"
+            ? await createDriveFile(client, domain, target, name, { now })
+            : await createDriveFolder(client, domain, target, name);
         onComplete({ kind: "created", item });
         finish(item.notice);
         return;
@@ -271,6 +313,13 @@ export function JourneyActionDialog({
     }
   };
 
+  const onSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    void submit(false);
+  };
+  const plural = files.length > 1;
+  const ready = request.kind === "add-files" ? files.length > 0 : name.trim() !== "";
+
   return (
     <div className="journey-action-backdrop">
       <div
@@ -287,6 +336,7 @@ export function JourneyActionDialog({
         <header className="journey-action-head">
           <h2 id={titleId} className="journey-action-title">
             {request.kind === "create-file" && <FilePlus className="size-4 shrink-0" aria-hidden />}
+            {request.kind === "add-files" && <Files className="size-4 shrink-0" aria-hidden />}
             {request.kind === "create-folder" && (
               <FolderPlus className="size-4 shrink-0" aria-hidden />
             )}
@@ -352,31 +402,55 @@ export function JourneyActionDialog({
           ) : (
             <div className="journey-action-body">
               <label htmlFor={inputId} className="journey-action-label">
-                {request.kind === "create-file"
-                  ? "File name (defaults to .md)"
-                  : request.kind === "create-folder"
-                    ? "Folder name"
-                    : "New name"}
-              </label>
-              <input
-                id={inputId}
-                ref={inputRef}
-                type="text"
-                className="journey-action-input"
-                value={name}
-                disabled={busy}
-                placeholder={
-                  request.kind === "create-file"
-                    ? "note.md"
+                {request.kind === "add-files"
+                  ? "Files (up to 2.9 MB each)"
+                  : request.kind === "create-file"
+                    ? "File name (defaults to .md)"
                     : request.kind === "create-folder"
-                      ? "New collection"
-                      : request.currentName
-                }
-                onChange={(event) => {
-                  setName(event.target.value);
-                  if (error !== null) setError(null);
-                }}
-              />
+                      ? "Folder name"
+                      : "New name"}
+              </label>
+              {request.kind === "add-files" ? (
+                <input
+                  id={inputId}
+                  ref={inputRef}
+                  type="file"
+                  multiple
+                  className="journey-action-input"
+                  disabled={busy}
+                  onChange={(event) => {
+                    setFiles([...(event.target.files ?? [])]);
+                    if (error !== null) setError(null);
+                  }}
+                />
+              ) : (
+                <input
+                  id={inputId}
+                  ref={inputRef}
+                  type="text"
+                  className="journey-action-input"
+                  value={name}
+                  disabled={busy}
+                  placeholder={
+                    request.kind === "create-file"
+                      ? "note.md"
+                      : request.kind === "create-folder"
+                        ? "New collection"
+                        : request.currentName
+                  }
+                  onChange={(event) => {
+                    setName(event.target.value);
+                    if (error !== null) setError(null);
+                  }}
+                />
+              )}
+              {adds && waits !== null && (
+                <p className="journey-action-hint" role="status">
+                  {waits.meant
+                    ? `${plural ? "They wait" : "It waits"} in the inbox, meant for ${"parentTitle" in request ? request.parentTitle : ""}.`
+                    : `${plural ? "They wait" : "It waits"} in the inbox, without a place yet.`}
+                </p>
+              )}
               {error !== null && (
                 <p className="journey-action-error" role="alert">
                   {error}
@@ -395,6 +469,16 @@ export function JourneyActionDialog({
             >
               {notice === null ? "Cancel" : "Close"}
             </button>
+            {adds && waits?.meant === true && notice === null && (
+              <button
+                type="button"
+                className="journey-action-btn"
+                disabled={busy || !ready}
+                onClick={() => void submit(true)}
+              >
+                {plural ? "Put them there now" : "Put it there now"}
+              </button>
+            )}
             <button
               type="submit"
               hidden={notice !== null}
@@ -407,7 +491,7 @@ export function JourneyActionDialog({
                 busy ||
                 (request.kind === "delete"
                   ? planningDelete || deletePlan === null || deletePlan.refusal !== null
-                  : name.trim() === "")
+                  : !ready)
               }
             >
               {busy && <Loader2 className="size-3.5 journey-spin" aria-hidden />}
@@ -415,7 +499,9 @@ export function JourneyActionDialog({
                 ? "Delete"
                 : request.kind === "rename"
                   ? "Rename"
-                  : "Create"}
+                  : request.kind === "add-files"
+                    ? "Add"
+                    : "Create"}
             </button>
           </footer>
         </form>

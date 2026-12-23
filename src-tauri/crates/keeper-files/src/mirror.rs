@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::command::{code_of, refusal, unreachable, Delivered};
+use crate::editor::Unmarked;
 use crate::tree::entry_of;
 use crate::writeback::dir_create;
 use crate::{Files, FilesError, Target};
@@ -547,6 +548,19 @@ impl Files {
         change_set: &str,
         up: &mut HashSet<String>,
     ) -> Result<Went, FilesError> {
+        // A note its person wrote in keeper is theirs no longer (D-59). One
+        // this device does not know of yet is told by who saved it.
+        let marked = self.marked_entries()?;
+        for step in batch {
+            let WireOp::Replace { id, .. } = &step.op else {
+                continue;
+            };
+            if marked.contains(id) && self.unmark(id)? == Unmarked::Waiting {
+                return Err(FilesError::Offline(
+                    "a note's mark is not off it yet; the same list continues".to_owned(),
+                ));
+            }
+        }
         let uploads: Vec<&Upload> = {
             let mut seen = HashSet::new();
             batch

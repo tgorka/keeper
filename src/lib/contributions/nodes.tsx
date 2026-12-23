@@ -14,6 +14,7 @@
  * bind, and on a binding nothing names.
  */
 import type { SlotFills } from "@/components/layout/slot";
+import { INBOX_SIGN, laterFeed } from "@/lib/places/later";
 import type { NodeAt } from "@/lib/places/module-nodes";
 import { RecordingsPlace } from "@/lib/places/recordings";
 
@@ -37,9 +38,16 @@ export interface NodeSlotProps {
 /** What a module says on its node. */
 export const NODE_VIEW_SLOT = "node/view/v1";
 
+/** Its code comes once the map has drawn, and only where a drive has an inbox. */
+const LateInboxPlace = laterFeed<NodeSlotProps>(
+  INBOX_SIGN,
+  async () => ({ default: (await import("@/lib/places/inbox")).InboxPlace }),
+  ({ at }) => at.length > 0,
+);
+
 /** Slot → fill component id → what is mounted for it. */
 export const NODE_SLOTS: Readonly<Record<string, SlotFills<NodeSlotProps>>> = {
-  [NODE_VIEW_SLOT]: { "recordings.view": RecordingsPlace },
+  [NODE_VIEW_SLOT]: { "recordings.view": RecordingsPlace, "inbox.view": LateInboxPlace },
   "node/create/v1": {},
   "node/settings/v1": {},
   "node/open/v1": {},

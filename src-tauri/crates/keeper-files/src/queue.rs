@@ -94,6 +94,11 @@ pub struct Pending {
     /// card names the path while it waits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+    /// Keeper's own editor wrote these bytes ([`crate::editor`]). A put that
+    /// does not say so, an older keeper's too, takes the mark of the person's
+    /// own writing off its file before it sends anything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub written: bool,
 }
 
 impl Pending {

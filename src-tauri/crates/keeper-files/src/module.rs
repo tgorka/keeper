@@ -148,6 +148,8 @@ fn entry_text(files: &Files, entry: &str, most: u64) -> EntryText {
 pub struct FilesModule {
     evidence: Evidence,
     bindings: Arc<Vec<FilesBinding>>,
+    /// Whether this composition serves keeper's own window.
+    editing: bool,
 }
 
 impl FilesModule {
@@ -157,7 +159,17 @@ impl FilesModule {
         Self {
             bindings: Arc::new(bindings),
             evidence: Evidence::Off,
+            editing: false,
         }
+    }
+
+    /// The module with keeper's own editor in front of it: its local caller is
+    /// the person at keeper's window, and a put it calls `written` is theirs
+    /// ([`PutInput::written`]). From anybody else the word counts for nothing.
+    #[must_use]
+    pub fn editing(mut self) -> Self {
+        self.editing = true;
+        self
     }
 
     /// What reads a file's text for the graph's levels, over the same
@@ -229,6 +241,7 @@ pub fn code_of(error: &FilesError) -> String {
             .ok()
             .and_then(|code| code.as_str().map(str::to_owned))
             .unwrap_or_else(|| "refused".to_owned()),
+        FilesError::Marked(_) => "marked".to_owned(),
         FilesError::Row(_) => "row".to_owned(),
         FilesError::Storage(_) => "storage".to_owned(),
         FilesError::Replica(error) => replica_code(error),
@@ -289,6 +302,7 @@ pub fn op_error(error: &FilesError) -> OpError {
         | FilesError::Local(_)
         | FilesError::Declined(_)
         | FilesError::Labelled(_)
+        | FilesError::Marked(_)
         | FilesError::Replica(ReplicaError::Remote { .. } | ReplicaError::Rejected { .. }) => {
             ErrorCode::Refused
         }
@@ -593,7 +607,7 @@ pub fn put(files: &Files, input: &PutInput) -> Result<Value, OpError> {
         return Ok(proposed_answer(&proposed));
     }
     let report = files
-        .put(&file, &at, &mut |_| {})
+        .put_by(&file, &at, input.written, &mut |_| {})
         .map_err(|e| op_error(&e))?;
     Ok(put_answer(&report))
 }
@@ -967,7 +981,20 @@ impl Module for FilesModule {
             EventInput,
             review::preview_reversal
         );
-        bind!(write, Write, "files.put", PutInput, put);
+        // Only keeper's own window says that its editor wrote the bytes.
+        let held = Arc::clone(&self.bindings);
+        let editing = self.editing;
+        bindings.write(
+            "files.put",
+            move |ctx: CallContext<Write>, mut input: PutInput| {
+                let held = Arc::clone(&held);
+                input.written &= editing && ctx.caller().is_local();
+                async move {
+                    let target = input.target.clone();
+                    blocking(&held, target, run_round, move |files| put(files, &input)).await
+                }
+            },
+        );
         bind!(write, Write, "files.mkdir", MkdirInput, mkdir);
         // A wire caller never moves or deletes a drive's root: named by
         // path it is refused before the write mode (`wire_refuse`); named

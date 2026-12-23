@@ -9,12 +9,14 @@
 import { describe, expect, it, vi } from "vitest";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm, GraphViewNodeOutput } from "@/lib/core/gen/operations";
+import { type InboxItem, inboxOf, workOn } from "@/lib/drive-inbox";
 import {
+  addDriveFiles,
   createDriveFile,
   createDriveFolder,
   deleteJourneyNode,
-  extractEntryIdFromDirRef,
   normalizeSingleName,
+  type PickedFile,
   planDeleteJourneyNode,
   renameJourneyNode,
   saveFileText,
@@ -85,14 +87,6 @@ describe("drive-actions helpers", () => {
     expect(decoded).toBe(sample);
   });
 
-  it("parses entry ids from okf:directory values", () => {
-    expect(extractEntryIdFromDirRef("files:tgdrive/01M9RN5F7VR4GNPFK957YK46VS")).toBe(
-      "01M9RN5F7VR4GNPFK957YK46VS",
-    );
-    expect(extractEntryIdFromDirRef("not-a-ref")).toBeNull();
-    expect(extractEntryIdFromDirRef(null)).toBeNull();
-  });
-
   it("normalises names, defaults files to .md, and refuses slashes, dot-segments, NUL and oversize", () => {
     expect(normalizeSingleName("  daily log  ", "md")).toBe("daily log.md");
     expect(normalizeSingleName("notes.txt", "md")).toBe("notes.txt");
@@ -124,6 +118,7 @@ describe("drive-actions operations", () => {
           target: { server: DOMAIN.server, domain: DOMAIN.domain },
           entry: "e-md-1",
           content: utf8ToBase64("# Updated\n"),
+          written: true,
         },
       },
     ]);
@@ -191,6 +186,7 @@ describe("drive-actions operations", () => {
         };
       }
       if (op === "files.put") return { outcome: "accepted", entry_id: "e-new-file" };
+      if (op === "graph.find") return { ok: true, count: 0, groups: [] };
       if (op === "graph.edit") return { ok: true, kept: true, sentence: "Saved." };
       throw new Error(`unexpected ${op}`);
     });
@@ -221,7 +217,12 @@ describe("drive-actions operations", () => {
     expect(calls.filter((c) => c.op === "graph.edit").map((c) => c.input)).toEqual([
       {
         target: { server: DOMAIN.server, domain: DOMAIN.domain },
-        edit: { kind: "add_entry", entry_id: "e-new-file", text: "# Field log\n\n" },
+        edit: {
+          kind: "add_entry",
+          entry_id: "e-new-file",
+          text: "# Field log\n\n",
+          written: true,
+        },
       },
     ]);
   });
@@ -538,5 +539,200 @@ describe("drive-actions operations", () => {
     await expect(renameJourneyNode(refusedClient, DOMAIN, makeNode(), "Renamed")).rejects.toThrow(
       "Node is locked.",
     );
+  });
+});
+
+// ── inbox (graph-modules E04) ──────────────────────────────────────────────────────────────
+
+/** A drive as `files.*` and `graph.*` answer it, shaped by modules unless it is told otherwise. */
+function shapedDrive({ inbox = "inbox", declares = true, progress = true, taken = "" } = {}) {
+  const calls: { op: string; input: Record<string, unknown> }[] = [];
+  const dir = (id: string, path: string, parent: string) => ({
+    id,
+    drive: "main",
+    name: path.slice(path.lastIndexOf("/") + 1),
+    path,
+    kind: "dir",
+    parent_id: parent,
+  });
+  const folders = [
+    dir("e-root", "", "e-root"),
+    dir("e-notes", "Notes", "e-root"),
+    dir("e-inbox", inbox, "e-root"),
+    dir("e-new", `${inbox}/new`, "e-inbox"),
+    ...(progress ? [dir("e-progress", `${inbox}/progress`, "e-inbox")] : []),
+  ];
+  const nodes: Record<string, string> = { drive: "e-root", notes: "e-notes", "m-inbox": "e-inbox" };
+  let made = 0;
+  const client = stubClient((op, raw) => {
+    const input = raw as Record<string, unknown>;
+    calls.push({ op, input });
+    switch (op) {
+      case "graph.view_node": {
+        const node = String(input.node);
+        const value = nodes[node] === undefined ? null : `files:tgdrive/${nodes[node]}`;
+        const properties = value === null ? [] : [{ key: "okf:directory", display: value, value }];
+        return makeView({
+          node: makeNode({ id: node, kind: "Collection", title: node }),
+          parent: node === "root" ? null : makeNode({ id: "root", kind: "Collection" }),
+          properties: properties as unknown as GraphViewNodeOutput["properties"],
+        });
+      }
+      case "graph.find": {
+        const asked = input.kind === "Vocabulary" ? declares : inbox === "inbox";
+        const node = makeNode({ id: "m-inbox", kind: "Collection" });
+        const groups = [{ collection: null, path: [], hits: [{ node, incoming: 0 }] }];
+        return { ok: true, count: asked ? 1 : 0, groups: asked ? groups : [] };
+      }
+      case "files.ls": {
+        const folder = folders.find(({ id }) => id === input.entry);
+        const inside = folders.filter(
+          ({ id, parent_id }) => parent_id === input.entry && id !== parent_id,
+        );
+        const file = {
+          ...dir("e-taken", `${folder?.path}/${taken}`, String(input.entry)),
+          kind: "file",
+        };
+        return { folder, entries: taken === "" ? inside : [...inside, file] };
+      }
+      case "files.put":
+        made += 1;
+        return { outcome: "accepted", entry_id: `e-made-${made}` };
+      case "files.move":
+        return { outcome: "accepted" };
+      case "graph.edit":
+        return { ok: true, kept: true, created_node: `n-made-${made}` };
+      default:
+        throw new Error(`unexpected ${op}`);
+    }
+  });
+  const inputs = (op: string) => calls.filter((call) => call.op === op).map(({ input }) => input);
+  return {
+    client,
+    puts: () => inputs("files.put").map(({ path }) => path),
+    edits: () => inputs("graph.edit").map(({ edit }) => edit),
+    moves: () => inputs("files.move"),
+  };
+}
+
+const picked = (name: string, text: string): PickedFile => ({
+  name,
+  arrayBuffer: async () => new TextEncoder().encode(text).buffer as ArrayBuffer,
+});
+
+describe("something new in a drive with an inbox", () => {
+  it("begins a note in inbox/new, meant for its place and marked, in one change", async () => {
+    const drive = shapedDrive();
+    const made = await createDriveFile(drive.client, DOMAIN, "notes", "Idea");
+    expect(made).toMatchObject({ path: "inbox/new/Idea.md", nodeId: "n-made-1" });
+    expect(made.notice).toBeUndefined();
+    expect(drive.puts()).toEqual(["inbox/new/Idea.md"]);
+    expect(drive.edits()).toEqual([
+      {
+        kind: "add_entry",
+        entry_id: "e-made-1",
+        text: "# Idea\n\n",
+        target: "notes",
+        written: true,
+      },
+    ]);
+  });
+
+  it("gives an item no place where the person stood on none", async () => {
+    // The drive's own top, the domain's own collection, and the inbox itself.
+    for (const node of ["drive", "root", "m-inbox"]) {
+      const drive = shapedDrive();
+      await createDriveFile(drive.client, DOMAIN, node, "Idea");
+      expect(drive.puts()).toEqual(["inbox/new/Idea.md"]);
+      expect(drive.edits()[0]).not.toHaveProperty("target");
+    }
+  });
+
+  it("adds three files as three items of one target, with a mark on none", async () => {
+    const drive = shapedDrive();
+    const files = [picked("a.md", "# A\n"), picked("b.png", "b"), picked("c.txt", "c")];
+    const { items, refused } = await addDriveFiles(drive.client, DOMAIN, "notes", files);
+    expect(items.map(({ path }) => path)).toEqual([
+      "inbox/new/a.md",
+      "inbox/new/b.png",
+      "inbox/new/c.txt",
+    ]);
+    expect(refused).toEqual([]);
+    const add = (n: number) => ({
+      kind: "add_entry",
+      entry_id: `e-made-${n}`,
+      text: undefined,
+      target: "notes",
+    });
+    expect(drive.edits()).toEqual([add(1), add(2), add(3)]);
+  });
+
+  it("adds what it can and says why of the rest", async () => {
+    const drive = shapedDrive({ taken: "A.md" });
+    const files = [picked("a.md", "x"), picked("b.md", "x"), picked("big.bin", "")];
+    files[2].arrayBuffer = async () => new ArrayBuffer(4 * 1024 * 1024);
+    const { items, refused } = await addDriveFiles(drive.client, DOMAIN, "notes", files);
+    expect(items.map(({ name }) => name)).toEqual(["b.md"]);
+    expect(refused.map(({ name }) => name)).toEqual(["a.md", "big.bin"]);
+    expect(refused[0].why).toMatch(/already waits in the inbox/);
+    expect(refused[1].why).toMatch(/too large/);
+  });
+
+  it("puts it there now, with no target, when that is chosen", async () => {
+    const drive = shapedDrive();
+    await createDriveFile(drive.client, DOMAIN, "notes", "Idea", { now: true });
+    const files = [picked("a.md", "x")];
+    await addDriveFiles(drive.client, DOMAIN, "notes", files, { now: true });
+    expect(drive.puts()).toEqual(["Notes/Idea.md", "Notes/a.md"]);
+    for (const edit of drive.edits()) expect(edit).not.toHaveProperty("target");
+    expect(drive.edits()[0]).toHaveProperty("written", true);
+    // Chosen for that one alone.
+    await createDriveFile(drive.client, DOMAIN, "notes", "Next");
+    expect(drive.puts()[2]).toBe("inbox/new/Next.md");
+  });
+
+  it.each([
+    ["has an older 00-inbox and no inbox", { inbox: "00-inbox" }],
+    ["does not declare where an item is meant to go", { declares: false }],
+  ])("makes it in its place where the drive %s", async (_, shape) => {
+    const drive = shapedDrive(shape);
+    const made = await createDriveFile(drive.client, DOMAIN, "notes", "Idea");
+    expect(made).toMatchObject({ path: "Notes/Idea.md", nodeId: "n-made-1" });
+    expect(made.notice).toBeUndefined();
+    expect(drive.edits()).toHaveLength(1);
+    expect(drive.edits()[0]).not.toHaveProperty("target");
+  });
+
+  it("moves an item worked on to progress, the same entry, and leaves its target", async () => {
+    const drive = shapedDrive();
+    const inbox = await inboxOf(drive.client, DOMAIN, "main");
+    if (inbox === null) throw new Error("no inbox");
+    const item: InboxItem = {
+      ...inbox.lists.new,
+      ...DOMAIN,
+      list: "new",
+      entryId: "e-idea",
+      path: "inbox/new/Idea.md",
+      name: "Idea.md",
+      nodeId: "n-idea",
+      title: "Idea",
+      folder: false,
+      atMs: 1,
+      target: { nodeId: "notes", title: "Notes" },
+    };
+    expect(await workOn(drive.client, inbox, item)).toBeNull();
+    expect(drive.moves()).toEqual([
+      {
+        target: { server: DOMAIN.server, domain: DOMAIN.domain },
+        entry: "e-idea",
+        to_drive: "main",
+        to: "inbox/progress/Idea.md",
+      },
+    ]);
+    expect(drive.edits()).toEqual([{ kind: "hold_entry", node_id: "n-idea" }]);
+    const none = shapedDrive({ progress: false });
+    const without = await inboxOf(none.client, DOMAIN, "main");
+    if (without === null) throw new Error("no inbox");
+    await expect(workOn(none.client, without, item)).rejects.toThrow(/no “progress” folder/);
   });
 });

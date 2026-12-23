@@ -38,6 +38,7 @@ import {
   BookOpen,
   Copy,
   FilePlus,
+  Files,
   FolderOpen,
   FolderPlus,
   Info,
@@ -3235,7 +3236,7 @@ export default function RiverView({
 
   // Something new goes to a stone's folder in a drive, and a rename or a delete to one drive's node:
   // the dialog asks which when there are several.
-  const createIn = (kind: "create-file" | "create-folder", node: GraphRiverNodeVm) =>
+  const createIn = (kind: "create-file" | "add-files" | "create-folder", node: GraphRiverNodeVm) =>
     setActionDialog({
       kind,
       parentId: node.id,
@@ -3279,6 +3280,13 @@ export default function RiverView({
       label: `New file in ${node.title}…`,
       icon: <FilePlus className="size-3.5" />,
       onSelect: () => createIn("create-file", node),
+    },
+    {
+      kind: "item",
+      id: `${id}add-files`,
+      label: `Add files to ${node.title}…`,
+      icon: <Files className="size-3.5" />,
+      onSelect: () => createIn("add-files", node),
     },
     {
       kind: "item",

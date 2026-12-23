@@ -392,11 +392,28 @@ pub enum GraphEditVm {
     /// `contains` edge its path gives, in the order its name gives. `text` is
     /// a document's own words, read for its title, description, tags,
     /// properties and links. A node archived with the entry is restored.
+    /// `target` is the collection an item in `inbox` is meant for: tied to it
+    /// by `keeper:target` in the same change. `written` says that `text` was
+    /// begun in keeper's own editor and that the file holds nothing else: its
+    /// new node gets `keeper:written`, by the rules of D-59, and none where
+    /// one of them fails.
     AddEntry {
         entry_id: String,
         #[serde(default)]
         #[ts(optional)]
         text: Option<String>,
+        #[serde(default)]
+        #[ts(optional)]
+        target: Option<String>,
+        #[serde(default)]
+        #[ts(optional)]
+        written: Option<bool>,
+    },
+    /// A file or folder moved on its drive: its node held by the collection
+    /// its path gives now, and by no other folder of the drive. Every other
+    /// edge of it stays, its `keeper:target` among them.
+    HoldEntry {
+        node_id: String,
     },
     /// A document saved over `before`: what its text says of itself now
     /// (title, description, tags, properties, links), written where its node

@@ -2206,6 +2206,21 @@ pub fn write_note(vault: &Vault, rel: &str, text: &str) -> Result<(), NotesError
     Ok(())
 }
 
+/// [`write_note`] of what the person wrote in keeper's own editor over
+/// `before`, the note as it was read for it. On a drive that is noted down
+/// first, so the note keeps the mark that its text is theirs when the drive
+/// takes it (D-59, `keeper_files::editor`); a text from anywhere else, another
+/// version's or a conflict's, goes through [`write_note`] and is not.
+pub fn write_edited(vault: &Vault, rel: &str, before: &str, text: &str) -> Result<(), NotesError> {
+    keeper_files::editor::wrote(
+        &vault.local_path,
+        &crate::notes_files::drive_rel(vault, rel),
+        before.as_bytes(),
+        text.as_bytes(),
+    );
+    write_note(vault, rel, text)
+}
+
 /// [`write_note`] for a note that must be new: refused, nothing replaced,
 /// when anything is at `rel` already, however close the race; and written
 /// only where `rel` lands inside the vault once every link on the way is

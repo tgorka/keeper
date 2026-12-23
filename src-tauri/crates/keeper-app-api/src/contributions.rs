@@ -337,6 +337,10 @@ pub const NODE_OPEN_SLOT: &str = "node/open/v1";
 /// component id is its own id.
 pub const RECORDINGS_VIEW_FILL: &str = "recordings.view";
 
+/// Fill: what waits in the drives' inboxes, said on a node of the module
+/// `inbox` (graph-modules E04 S3); its component id is its own id.
+pub const INBOX_VIEW_FILL: &str = "inbox.view";
+
 /// The modules whose slots the app module fills: `files`, the host of
 /// Files' header (story 123.7), optional so a list without it still starts.
 pub static REQUIRES: &[Requirement] = &[Requirement {
@@ -787,7 +791,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         SlotDecl {
             id: NODE_VIEW_SLOT,
             agents: false,
-            order: &[RECORDINGS_VIEW_FILL],
+            order: &[RECORDINGS_VIEW_FILL, INBOX_VIEW_FILL],
         },
         SlotDecl {
             id: NODE_CREATE_SLOT,
@@ -824,6 +828,12 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             id: RECORDINGS_VIEW_FILL,
             slot: NODE_VIEW_SLOT,
             component: RECORDINGS_VIEW_FILL,
+            condition: Condition::ALWAYS,
+        },
+        SlotFill {
+            id: INBOX_VIEW_FILL,
+            slot: NODE_VIEW_SLOT,
+            component: INBOX_VIEW_FILL,
             condition: Condition::ALWAYS,
         },
     ],
