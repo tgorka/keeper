@@ -23,6 +23,7 @@
  */
 import { type ComponentType, type ReactNode, useEffect } from "react";
 import { logFailure } from "@/lib/failure";
+import type { RegistryFillVm } from "@/lib/ipc/gen/RegistryFillVm";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { presentFills, useShellRegistry } from "@/lib/stores/shell-registry";
 
@@ -52,6 +53,8 @@ export interface SlotProps<P> {
   props: P;
   /** The host's binding module's table for this slot. */
   fills: SlotFills<P>;
+  /** Optional: which of the present fills stand here. Without it, all of them. */
+  only?: (fill: RegistryFillVm) => boolean;
   /**
    * Optional: draw the present fills yourself — a separator only when one is
    * there. Receives the keyed elements in order; an empty array when none is
@@ -61,10 +64,11 @@ export interface SlotProps<P> {
 }
 
 /** The present fills of one slot, in host order, as siblings. */
-export function Slot<P extends object>({ id, props, fills, children }: SlotProps<P>) {
+export function Slot<P extends object>({ id, props, fills, only, children }: SlotProps<P>) {
   const registry = useShellRegistry((s) => s.registry);
   const capabilities = useCapabilitiesStore((s) => s);
-  const nodes = presentFills(registry, capabilities, id).map((fill) => {
+  const present = presentFills(registry, capabilities, id);
+  const nodes = (only === undefined ? present : present.filter(only)).map((fill) => {
     const Fill = fills[fill.component];
     return Fill === undefined ? (
       <UnboundFill key={fill.id} slot={id} component={fill.component} />

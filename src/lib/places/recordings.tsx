@@ -24,6 +24,7 @@ import {
   recordedMsAt,
   useRecordingSession,
 } from "@/hooks/use-recording-session";
+import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { logFailure, sayFailure } from "@/lib/failure";
 import { goToView } from "@/lib/go-to-view";
 import {
@@ -54,6 +55,7 @@ import { REVEAL_LABEL } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { type DriveFolder, findRecordingsFolders, useDriveFolders } from "./drive-folders";
 import { type DriveHere, driveName } from "./drive-name";
+import { type NodeAt, stonesOf } from "./module-nodes";
 import { publishPlace } from "./published";
 import { useSeen, useViewsHere } from "./views-here";
 
@@ -129,7 +131,10 @@ export interface RecordingsState {
    * when they could not be.
    */
   profiles: readonly RecordingProfileVm[] | "failed" | null;
+  /** Where each drive keeps them. */
   folders: readonly DriveFolder[];
+  /** The node of the module `recordings` in each drive that has one: there it stands on that. */
+  at?: readonly NodeAt[];
   /** Every drive on this device: a domain with several here is said with the drive's own name. */
   drives: readonly DriveHere[];
   /** What this device can record; `null` until it answered. */
@@ -474,7 +479,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
     title: "Recordings",
     icon: "mic" as const,
     cloth: "red" as const,
-    folders: state.folders.flatMap(({ link }) => (link === null ? [] : [link])),
+    folders: stonesOf(state.at ?? [], state.folders),
   };
   const links = live
     ? into === null
@@ -778,13 +783,18 @@ function useWarning(status: RecordingStatusVm): {
   return { warning, pausing };
 }
 
-/** Publishes Recordings while the map is on screen. */
-export function RecordingsPlace() {
+const NOWHERE: NodeSlotProps["at"] = [];
+
+/**
+ * Publishes Recordings while the map is on screen: the view of the module `recordings`, on the nodes
+ * `at`, and on a drive without one in the folder of its `recordings` role.
+ */
+export function RecordingsPlace({ at = NOWHERE }: Partial<NodeSlotProps>) {
   const hidden = useHiddenViews().includes("recordings");
-  return hidden ? null : <RecordingsHere />;
+  return hidden ? null : <RecordingsHere at={at} />;
 }
 
-function RecordingsHere() {
+function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
   // What a press answered, until the next poll says it (or more) itself.
   const [answered, setAnswered] = useState<{
     over: RecordingStatusVm;
@@ -1059,6 +1069,7 @@ function RecordingsHere() {
         title: sessionTitle,
         profiles,
         folders,
+        at,
         drives,
         setup,
         saved,
@@ -1077,6 +1088,7 @@ function RecordingsHere() {
       sessionTitle,
       profiles,
       folders,
+      at,
       drives,
       setup,
       saved,
