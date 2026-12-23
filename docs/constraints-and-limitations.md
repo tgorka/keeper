@@ -51,6 +51,15 @@ risk sections.
   (D-1, D-4). A free Personal Team's build strips all three and has no push; it is what the owner
   installs until enrolment, and the device run that closes 98.1 is owed until then
   ([docs/ios.md](ios.md) § *Push*). No TestFlight.
+- **What is in a drive's `temp` stays on its device.** The folder named `temp` at a drive's root, in any
+  capitals, is left alone by write-back like a session's `workspace/`: nothing saved there goes up, the folder
+  itself is not made in the drive, and the folder card names nothing in it. A put, a proposal or a Files pane
+  upload into it is refused with a sentence, and a put still waiting when its folder becomes `temp` is taken out
+  of the queue (`stays_here`) unless its bytes had already gone up. Rows a drive already holds under `temp` are
+  left as they are: editing or removing their files on a device changes no row, and only a person's own rename,
+  move or delete in keeper does. A file moved into `temp` from another folder keeps its row in that folder until it
+  is edited in `temp`; then keeper no longer recognises it and deletes the old row, which can be reversed like any
+  delete. A `temp` deeper down, a file named `temp` and `99-temp` are ordinary.
 
 ## Hard / risky (do with eyes open)
 

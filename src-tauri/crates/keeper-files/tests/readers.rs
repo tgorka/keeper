@@ -1148,3 +1148,30 @@ fn two_that_fetch_one_file_at_a_time_both_have_it() {
     assert_eq!(first.file, second.file);
     assert_eq!(fs::read(first.file).expect("reads"), bytes);
 }
+
+/// E01-REQ-08: a file only here in the drive's `temp` is marked as staying
+/// here, never as waiting, whatever the drive's roles; a `temp` folder deeper
+/// down and a file named `temp` still wait.
+#[test]
+fn a_local_file_in_temp_is_scratch_not_waiting() {
+    use keeper_files::readers::EntryStatus;
+    let world = World::new();
+    let dev = person(&world, "ana.1");
+    let write = |rel: &str| {
+        fs::create_dir_all(dev.path(rel).parent().expect("parent")).expect("folders");
+        fs::write(dev.path(rel), b"x").expect("write");
+    };
+    let status = |rel: &str| dev.files.entry_status(DRIVE, rel, false);
+    write("temp");
+    assert_eq!(status("temp"), EntryStatus::Waiting);
+    fs::remove_file(dev.path("temp")).expect("rm");
+    for rel in ["temp/a.txt", "temp/deep/b.txt", "other/temp/c.txt"] {
+        write(rel);
+    }
+    for given in [DriveRoles::default(), roles()] {
+        dev.files.set_roles(DRIVE, &given).expect("roles");
+        assert_eq!(status("temp/a.txt"), EntryStatus::Scratch);
+        assert_eq!(status("temp/deep/b.txt"), EntryStatus::Scratch);
+        assert_eq!(status("other/temp/c.txt"), EntryStatus::Waiting);
+    }
+}

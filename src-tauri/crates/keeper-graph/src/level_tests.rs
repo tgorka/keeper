@@ -1,0 +1,713 @@
+//! `graph.level` over a real on-disk replica, through the real dispatcher.
+//! The fixture is fictional: a drive `tgdrive` bound to its root folder, a
+//! module `Wiki` in it, a topic `Harbours` with an overview and one, `Boats`,
+//! without, and rows of another domain, `quayside`, in the same replica.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use keeper_graph_api::{EntryText, EntryTexts, GraphLevelState, GraphLevelVm};
+use keeper_ports::{Replica, RowOp, Source};
+use keeper_replica::SyncularReplica;
+use keeper_runtime::LocalDispatcher;
+use keeper_runtime_api::{ErrorCode, OpError};
+use serde_json::{json, Value};
+use tempfile::{tempdir, TempDir};
+
+use crate::module::{DomainBinding, GraphConfig, GraphModule};
+use crate::protocol::file_ref;
+use crate::protocol::generated::{GENERATOR, GENERATOR_NAME, SOURCE_NAME, SUMMARY};
+use crate::river_tests::{edge, id, open, target, unknown, upsert, DB, SERVER};
+
+const OTHER: &str = "quayside";
+
+const ROOT: u32 = 1;
+const DRIVE: u32 = 2;
+const WIKI: u32 = 3;
+const HARBOURS: u32 = 4;
+const BOATS: u32 = 5;
+const DEEP: u32 = 6;
+const ASKED: u32 = 7;
+const MARKED: u32 = 8;
+const BELOW_MARKED: u32 = 9;
+const PIER: u32 = 10;
+const LIGHT: u32 = 11;
+const TIDES: u32 = 12;
+const SHORT: u32 = 20;
+const LONG: u32 = 21;
+const PHOTO: u32 = 22;
+const SOUND: u32 = 23;
+const GONE: u32 = 24;
+const LINK: u32 = 25;
+const PERSON: u32 = 26;
+const NOTED: u32 = 27;
+const FOREIGN: u32 = 28;
+const LOST: u32 = 29;
+const SUM_LONG: u32 = 30;
+const BORROWED: u32 = 31;
+/// A drawing whose text is longer than any short page can be.
+const DRAWING: u32 = 32;
+const THEIRS: u32 = 90;
+
+/// The entry of node `n`'s file.
+fn file(n: u32) -> String {
+    id(5_000 + n)
+}
+/// The entry of the folder collection `n` stands for.
+fn folder(n: u32) -> String {
+    id(4_000 + n)
+}
+/// The content that is node `n`'s summary.
+fn summary(n: u32) -> u32 {
+    7_000 + n
+}
+
+fn node(graph: &str, n: u32, kind: &str, about: Option<&str>, props: Value) -> RowOp {
+    let source = props.get(SUMMARY).map(|_| id(summary(n)));
+    upsert(
+        "kg_nodes",
+        json!({
+            "graph": graph, "author_actor": "server", "author_client": "server",
+            "id": id(n), "kind": kind, "title": format!("Node {n}"), "description": about,
+            "description_source_id": source, "properties": props.to_string(),
+            "lifecycle": "active", "merged_into_id": null, "revision": "1",
+            "lifecycle_revision": "1", "created_event_id": "e", "updated_event_id": "e",
+        }),
+    )
+}
+
+fn content(graph: &str, n: u32, owner: u32, text: &str, by: Option<&str>) -> RowOp {
+    upsert(
+        "kg_contents",
+        json!({
+            "graph": graph, "author_actor": "server", "author_client": "server",
+            "id": id(n), "owner_node_id": id(owner), "revision": "1",
+            "body": json!({"inline_text": text}).to_string(), "generated_by": by,
+            "created_event_id": "e", "updated_event_id": "e",
+        }),
+    )
+}
+
+fn entry(domain: &str, entry: &str, parent: &str, size: Option<u64>, media: &str) -> RowOp {
+    upsert(
+        "files_entries",
+        json!({
+            "id": entry, "domain": domain, "drive_key": format!("{domain}/{domain}"),
+            "parent_id": parent, "name": entry, "name_fold": entry,
+            "kind": if size.is_some() { "file" } else { "dir" },
+            "content_id": size.map(|_| "sha256:0"), "size": size,
+            "media_type": size.map(|_| media), "mtime_ms": 1, "mode": "normal",
+            "revision": "3", "lifecycle": "live", "created_event_id": "e",
+            "updated_event_id": "e", "updated_seq": "1", "author_actor": "a",
+            "author_client": "c",
+        }),
+    )
+}
+
+fn directory(entry: &str) -> Value {
+    json!({ file_ref::DIRECTORY: file_ref::text(DB, entry) })
+}
+
+fn locator(kind: &str, text: &str) -> Value {
+    json!({"$locator": {"kind": kind, "management": "managed", "locator": text,
+                        "selector": null, "version": null, "format": null}})
+}
+
+/// With a summary of its own; `made_from` is the document and revision a
+/// describe made it from, and with none a person wrote it.
+fn summed(n: u32, mut props: Value, made_from: Option<(&str, &str)>) -> Value {
+    let (content, revision) = (id(summary(n)), "1");
+    props[SUMMARY] =
+        json!({"$ref": {"entity_type": "content", "id": content, "revision": revision}});
+    if let Some((entry, revision)) = made_from {
+        props[GENERATOR_NAME] = json!(GENERATOR);
+        props[SOURCE_NAME] = json!({"entry_id": entry, "revision": revision});
+    }
+    props
+}
+
+fn harbour() -> Vec<RowOp> {
+    let drive = id(4_000);
+    let file_of = |n: u32| locator("internal", &file_ref::text(DB, &file(n)));
+    let none = || json!({});
+    let mut rows = vec![
+        node(
+            DB,
+            ROOT,
+            "Collection",
+            Some("All there is."),
+            summed(ROOT, json!({"okf:profile_version": 2}), None),
+        ),
+        content(DB, summary(ROOT), ROOT, "A stored text of the root.", None),
+        node(DB, DRIVE, "Collection", None, directory(&drive)),
+        entry(DB, &drive, &drive, None, ""),
+        node(
+            DB,
+            WIKI,
+            "Collection",
+            Some("What we know."),
+            summed(WIKI, none(), None),
+        ),
+        content(DB, summary(WIKI), WIKI, "A stored text of a module.", None),
+        node(
+            DB,
+            HARBOURS,
+            "Collection",
+            Some("Where ships rest."),
+            summed(HARBOURS, directory(&folder(HARBOURS)), None),
+        ),
+        content(DB, summary(HARBOURS), HARBOURS, "Harbours, in short.", None),
+        node(
+            DB,
+            BOATS,
+            "Collection",
+            Some("  "),
+            directory(&folder(BOATS)),
+        ),
+        node(DB, DEEP, "Collection", None, directory(&folder(DEEP))),
+        // Folders of the drive, none of them its root.
+        entry(DB, &folder(HARBOURS), &drive, None, ""),
+        entry(DB, &folder(BOATS), &drive, None, ""),
+        entry(DB, &folder(DEEP), &folder(BOATS), None, ""),
+        node(DB, ASKED, "Collection", None, summed(ASKED, none(), None)),
+        content(DB, summary(ASKED), ASKED, "Asked for by a person.", None),
+        node(
+            DB,
+            MARKED,
+            "Collection",
+            None,
+            json!({"keeper:module": "photos"}),
+        ),
+        node(DB, BELOW_MARKED, "Collection", None, none()),
+        // Three members of Harbours: generated and current, stale, unknowable.
+        node(
+            DB,
+            PIER,
+            "Resource",
+            Some("The pier."),
+            summed(PIER, none(), Some((&file(SHORT), "3"))),
+        ),
+        node(
+            DB,
+            LIGHT,
+            "Resource",
+            Some("The light."),
+            summed(LIGHT, none(), Some((&file(SHORT), "2"))),
+        ),
+        node(
+            DB,
+            TIDES,
+            "Resource",
+            Some("The tides."),
+            summed(TIDES, none(), Some((&file(THEIRS), "3"))),
+        ),
+        node(
+            DB,
+            SHORT,
+            "Resource",
+            None,
+            summed(SHORT, file_of(SHORT), None),
+        ),
+        content(
+            DB,
+            summary(SHORT),
+            SHORT,
+            "Not read for a short page.",
+            None,
+        ),
+        node(DB, LONG, "Resource", None, file_of(LONG)),
+        node(DB, PHOTO, "Resource", None, file_of(PHOTO)),
+        node(DB, SOUND, "Resource", None, file_of(SOUND)),
+        node(DB, DRAWING, "Resource", None, file_of(DRAWING)),
+        node(DB, GONE, "Resource", None, file_of(GONE)),
+        node(DB, LOST, "Resource", None, file_of(LOST)),
+        node(
+            DB,
+            SUM_LONG,
+            "Resource",
+            None,
+            summed(SUM_LONG, file_of(SUM_LONG), Some((&file(SUM_LONG), "2"))),
+        ),
+        node(
+            DB,
+            LINK,
+            "Resource",
+            None,
+            locator("https", "https://harbour.example/tides"),
+        ),
+        node(DB, PERSON, "Concept", None, summed(PERSON, none(), None)),
+        content(DB, summary(PERSON), PERSON, "   ", None),
+        // Notes: two of a person, one a describe made and left behind.
+        node(DB, NOTED, "Concept", None, summed(NOTED, none(), None)),
+        content(DB, summary(NOTED), NOTED, "Its summary, no note.", None),
+        content(DB, 8_001, NOTED, "First note.", None),
+        content(DB, 8_002, NOTED, "Out of use.", Some(GENERATOR)),
+        content(DB, 8_003, NOTED, "Second note.", None),
+        // It names a file of the other domain, and a summary another node owns.
+        node(
+            DB,
+            FOREIGN,
+            "Resource",
+            None,
+            locator("internal", &file_ref::text(OTHER, &file(THEIRS))),
+        ),
+        node(
+            DB,
+            BORROWED,
+            "Collection",
+            None,
+            json!({SUMMARY: {"$ref": {"entity_type": "content",
+                                      "id": id(summary(HARBOURS)), "revision": "1"}}}),
+        ),
+        node(OTHER, THEIRS, "Collection", Some("Secret quay."), none()),
+        content(OTHER, 8_090, THEIRS, "Secret note.", None),
+        entry(OTHER, &file(THEIRS), &drive, Some(10), "text/plain"),
+        entry(DB, &file(SHORT), &drive, Some(4_100), "text/markdown"),
+        entry(DB, &file(LONG), &drive, Some(9_000), "text/markdown"),
+        entry(DB, &file(SUM_LONG), &drive, Some(50_000), "text/markdown"),
+        entry(DB, &file(PHOTO), &drive, Some(9_000_000), "image/jpeg"),
+        entry(DB, &file(SOUND), &drive, Some(300), "audio/mpeg"),
+        entry(DB, &file(DRAWING), &drive, Some(18_000), "image/svg+xml"),
+        entry(DB, &file(GONE), &drive, Some(12), "text/plain"),
+    ];
+    let holds = [
+        (ROOT, DRIVE),
+        (DRIVE, WIKI),
+        (WIKI, HARBOURS),
+        (WIKI, BOATS),
+        (WIKI, BORROWED),
+        (BOATS, DEEP),
+        (BOATS, ASKED),
+        (BOATS, MARKED),
+        (MARKED, BELOW_MARKED),
+        (HARBOURS, PIER),
+        (HARBOURS, LIGHT),
+        (HARBOURS, TIDES),
+    ];
+    for (n, (from, to)) in (100_000..).zip(holds) {
+        let key = json!({"order_key": format!("a{:02}", n % 100)});
+        rows.push(edge(n, "contains", from, to, key));
+    }
+    // An edge that leads out of the domain.
+    rows.push(edge(200_000, "contains", BOATS, THEIRS, json!({})));
+    rows
+}
+
+/// The files there are, and which were read.
+#[derive(Default)]
+struct Shelf {
+    texts: HashMap<String, EntryText>,
+    read: Mutex<Vec<String>>,
+}
+
+impl EntryTexts for Shelf {
+    fn text(&self, server: &str, domain: &str, entry: &str, most: u64) -> EntryText {
+        assert_eq!((server, domain), (SERVER, DB));
+        self.read.lock().expect("read").push(entry.to_owned());
+        match self.texts.get(entry) {
+            Some(EntryText::Text(text)) if text.len() as u64 > most => EntryText::TooLarge,
+            Some(text) => text.clone(),
+            None => EntryText::Unreadable("offline: not cached".to_owned()),
+        }
+    }
+}
+
+struct World {
+    _dir: TempDir,
+    replica: Arc<SyncularReplica>,
+    shelf: Arc<Shelf>,
+    d: LocalDispatcher,
+}
+
+fn world() -> World {
+    let text = |n: usize| EntryText::Text("ż".repeat(n));
+    let shelf = Arc::new(Shelf {
+        texts: HashMap::from([
+            (file(SHORT), text(4_000)),
+            (file(LONG), text(4_001)),
+            (file(DRAWING), text(9_000)),
+            (file(PHOTO), EntryText::TooLarge),
+            (file(SOUND), EntryText::NotText),
+        ]),
+        read: Mutex::default(),
+    });
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    replica.mutate(harbour()).expect("seeded");
+    let d = dispatcher(&replica, Some(Arc::clone(&shelf) as Arc<dyn EntryTexts>));
+    World {
+        _dir: dir,
+        replica,
+        shelf,
+        d,
+    }
+}
+
+fn dispatcher(
+    replica: &Arc<SyncularReplica>,
+    texts: Option<Arc<dyn EntryTexts>>,
+) -> LocalDispatcher {
+    let module = GraphModule::composed(
+        GraphConfig {
+            state: std::env::temp_dir(),
+            worker: None,
+            macos_evidence: false,
+            worker_sha256: None,
+            ledger: None,
+        },
+        vec![DomainBinding {
+            server: SERVER.to_owned(),
+            database: DB.to_owned(),
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+            source: Ok(Source {
+                database: DB.to_owned(),
+                replica: Arc::clone(replica) as Arc<dyn Replica>,
+                actor: "ana".to_owned(),
+                client: "dev1".to_owned(),
+            }),
+        }],
+        None,
+        None,
+        texts,
+    );
+    let info = keeper_runtime::AppInfo {
+        version: "test".into(),
+        build: "test".into(),
+        snapshot_digest: String::new(),
+        domains: Vec::new(),
+        reserved_actions: Vec::new(),
+    };
+    let (_, dispatcher) =
+        keeper_runtime::Runtime::build(info, vec![Arc::new(module)]).expect("starts");
+    dispatcher
+}
+
+async fn ask(d: &LocalDispatcher, mut input: Value) -> Result<GraphLevelVm, OpError> {
+    input["target"] = target();
+    let answer = d.call("graph.level", input).await?;
+    let answer: GraphLevelVm = serde_json::from_value(answer).expect("the answer's shape");
+    // Whatever is asked, nothing of the other domain is in it, and every
+    // state but `current` says why.
+    let told = serde_json::to_string(&answer).expect("json");
+    for secret in ["Secret", OTHER, &id(THEIRS), &file(THEIRS)] {
+        assert!(!told.contains(secret), "{secret} in {told}");
+    }
+    if answer.state != GraphLevelState::Current {
+        assert!(answer.note.is_some(), "{told}");
+    }
+    Ok(answer)
+}
+
+impl World {
+    async fn at(&self, node: u32, level: u32) -> GraphLevelVm {
+        let input = json!({"node": id(node), "level": level});
+        ask(&self.d, input).await.expect("an answer")
+    }
+
+    async fn refused(&self, input: Value) -> OpError {
+        ask(&self.d, input).await.expect_err("refused")
+    }
+}
+
+type State = GraphLevelState;
+
+fn shown(answer: &GraphLevelVm) -> (State, Option<&str>, bool) {
+    (answer.state, answer.text.as_deref(), answer.generated)
+}
+
+/// E02-REQ-10, E02-REQ-11: level 0 is the description, and says whether a
+/// model wrote it and whether it still holds; no file is opened for it.
+#[tokio::test]
+async fn level_0_is_the_sentence_and_how_it_stands() {
+    let w = world();
+    let cases = [
+        (HARBOURS, State::Current, Some("Where ships rest."), false),
+        (BOATS, State::Missing, None, false),
+        (SHORT, State::Missing, None, false),
+    ];
+    for (node, state, text, generated) in cases {
+        assert_eq!(shown(&w.at(node, 0).await), (state, text, generated));
+    }
+    // A description is generated only while the node owns the summary it
+    // names: without that content a person wrote it, as far as is known.
+    assert_eq!(
+        shown(&w.at(PIER, 0).await),
+        (State::Current, Some("The pier."), false)
+    );
+    for n in [PIER, LIGHT, TIDES] {
+        let made = content(DB, summary(n), n, "More of it.", Some(GENERATOR));
+        w.replica.mutate(vec![made]).expect("written");
+    }
+    let pier = w.at(PIER, 0).await;
+    assert_eq!(shown(&pier), (State::Current, Some("The pier."), true));
+    assert_eq!(pier.note, None);
+    assert_eq!(
+        shown(&w.at(LIGHT, 0).await),
+        (State::Stale, Some("The light."), true)
+    );
+    // It was made from what another domain holds: not known here.
+    assert_eq!(
+        shown(&w.at(TIDES, 0).await),
+        (State::Unchecked, Some("The tides."), true)
+    );
+    // The members say the same of themselves.
+    let states: Vec<_> = w.at(HARBOURS, 0).await.members;
+    let states: Vec<_> = states.iter().map(|m| (m.state, m.generated)).collect();
+    assert_eq!(
+        states,
+        [
+            (State::Current, true),
+            (State::Stale, true),
+            (State::Unchecked, true)
+        ]
+    );
+    assert_eq!(w.shelf.read.lock().expect("read").len(), 0, "none opened");
+}
+
+/// E02-REQ-04: a folder's overview, and its members beside it; a member added
+/// is in the next answer with nothing written to the folder.
+#[tokio::test]
+async fn level_1_of_a_directory_is_its_overview_and_its_members_stand_beside_it() {
+    let w = world();
+    let before = w.at(HARBOURS, 1).await;
+    let overview = (State::Current, Some("Harbours, in short."), false);
+    assert_eq!(shown(&before), overview);
+    let titles: Vec<&str> = before.members.iter().map(|m| m.title.as_str()).collect();
+    assert_eq!(titles, ["Node 10", "Node 11", "Node 12"]);
+    assert_eq!(before.members[0].text.as_deref(), Some("The pier."));
+    assert_eq!((before.count, before.next), (3, None));
+
+    let added = vec![
+        node(DB, 40, "Resource", None, json!({})),
+        edge(300_000, "contains", HARBOURS, 40, json!({"order_key": "z"})),
+    ];
+    w.replica.mutate(added).expect("added");
+    let after = w.at(HARBOURS, 1).await;
+    assert_eq!(shown(&after), overview);
+    assert_eq!(after.count, 4);
+    let last = after.members.last().expect("a member");
+    assert_eq!(
+        (last.title.as_str(), last.state),
+        ("Node 40", State::Missing)
+    );
+}
+
+/// E02-REQ-11, E02-REQ-18: where an overview belongs its absence is said; a
+/// module and a deep folder are told by their members, whatever is stored on
+/// a module.
+#[tokio::test]
+async fn level_1_without_an_overview_says_which_kind_of_absence_it_is() {
+    let w = world();
+    for module in [ROOT, DRIVE, WIKI, MARKED] {
+        let answer = w.at(module, 1).await;
+        assert_eq!(shown(&answer), (State::Members, None, false), "{module}");
+        assert!(!answer.members.is_empty(), "{module}");
+    }
+    let root = ask(&w.d, json!({"level": 1})).await.expect("the root");
+    assert_eq!(root.node.id, id(ROOT));
+    let boats = w.at(BOATS, 1).await;
+    assert_eq!(shown(&boats), (State::Missing, None, false));
+    // The edge that leaves the domain leads nowhere.
+    assert_eq!((boats.count, boats.members.len()), (3, 3));
+    // Below a marked module, wherever that is, an overview belongs too.
+    for directory in [BELOW_MARKED, BORROWED] {
+        let answer = w.at(directory, 1).await;
+        assert_eq!(shown(&answer), (State::Missing, None, false));
+    }
+    assert_eq!(shown(&w.at(DEEP, 1).await), (State::Members, None, false));
+    let asked = w.at(ASKED, 1).await;
+    let text = Some("Asked for by a person.");
+    assert_eq!(shown(&asked), (State::Current, text, false));
+}
+
+/// E02-REQ-17: a page of at most 4,000 characters is its own overview, by
+/// characters and not bytes, though a summary is stored.
+#[tokio::test]
+async fn level_1_of_a_short_page_is_its_text() {
+    let w = world();
+    let whole = "ż".repeat(4_000);
+    let short = w.at(SHORT, 1).await;
+    assert_eq!(shown(&short), (State::Current, Some(whole.as_str()), false));
+    assert_eq!(short.next, None, "never cut");
+    assert_eq!(shown(&w.at(LONG, 1).await), (State::Missing, None, false));
+    let gone = w.at(GONE, 1).await;
+    assert_eq!(shown(&gone), (State::Unreadable, None, false));
+    let note = "Its text could not be read here now: offline: not cached.";
+    assert_eq!(gone.note.as_deref(), Some(note));
+    assert_eq!(shown(&w.at(LOST, 1).await).0, State::Unreadable);
+    // Too large to be short: its summary, stale, and no file opened.
+    w.shelf.read.lock().expect("read").clear();
+    let made = content(
+        DB,
+        summary(SUM_LONG),
+        SUM_LONG,
+        "A long one.",
+        Some(GENERATOR),
+    );
+    w.replica.mutate(vec![made]).expect("written");
+    let long = w.at(SUM_LONG, 1).await;
+    assert_eq!(shown(&long), (State::Stale, Some("A long one."), true));
+    assert_eq!(shown(&w.at(PHOTO, 1).await).0, State::None);
+    assert_eq!(shown(&w.at(DRAWING, 1).await).0, State::Missing);
+    assert_eq!(w.shelf.read.lock().expect("read").len(), 0);
+    assert_eq!(shown(&w.at(SOUND, 1).await).0, State::Missing);
+    for node in [LINK, PERSON, FOREIGN] {
+        assert_eq!(shown(&w.at(node, 1).await), (State::None, None, false));
+    }
+}
+
+/// E02-REQ-10: level 2 of a file is its text, a page at a time, also where it
+/// has more bytes than level 1 ever reads.
+#[tokio::test]
+async fn level_2_of_a_file_is_its_text_until_the_end() {
+    let w = world();
+    for (node, length, expected) in [(LONG, 4_001, 3), (DRAWING, 9_000, 6)] {
+        let (mut whole, mut after, mut pages) = (String::new(), Value::Null, 0);
+        loop {
+            let input = json!({"node": id(node), "level": 2, "chars": 1_500, "after": after});
+            let page = ask(&w.d, input).await.expect("a page");
+            assert_eq!(page.state, State::Current);
+            whole.push_str(page.text.as_deref().expect("text"));
+            pages += 1;
+            match page.next {
+                Some(next) => after = json!(next),
+                None => break,
+            }
+        }
+        assert_eq!((whole, pages), ("ż".repeat(length), expected));
+    }
+    for (node, state) in [
+        (PHOTO, State::None),
+        (SOUND, State::None),
+        (GONE, State::Unreadable),
+        (LOST, State::Unreadable),
+    ] {
+        let answer = w.at(node, 2).await;
+        assert_eq!(shown(&answer), (state, None, false), "{node}");
+        let names_get = answer.note.expect("a note").contains("files.get");
+        assert_eq!(names_get, state == State::None, "{node}");
+    }
+}
+
+/// E02-REQ-10: with no file, level 2 is what a person wrote on the node.
+#[tokio::test]
+async fn level_2_without_a_file_is_the_notes_on_the_node() {
+    let w = world();
+    let noted = w.at(NOTED, 2).await;
+    let notes = Some("First note.\n\nSecond note.");
+    assert_eq!(shown(&noted), (State::Current, notes, false));
+    let harbours = w.at(HARBOURS, 2).await;
+    assert_eq!(shown(&harbours), (State::Members, None, false));
+    assert_eq!(harbours.members.len(), 3);
+    for node in [PERSON, LINK, FOREIGN] {
+        assert_eq!(shown(&w.at(node, 2).await), (State::None, None, false));
+    }
+    assert_eq!(w.shelf.read.lock().expect("read").len(), 0, "none followed");
+}
+
+/// The text first, then the members: no page repeats the text, none is cut
+/// short, and `limit` 0 asks for no members.
+#[tokio::test]
+async fn one_cursor_pages_the_text_and_then_the_members() {
+    let w = world();
+    let page = |after: Value, limit: u32| {
+        let input = json!({"node": id(HARBOURS), "level": 1, "chars": 12, "limit": limit,
+                           "after": after});
+        ask(&w.d, input)
+    };
+    let first = page(Value::Null, 2).await.expect("first");
+    assert_eq!(first.text.as_deref(), Some("Harbours, in"));
+    assert_eq!((first.members.len(), first.count), (0, 3));
+    assert_eq!(first.next.as_deref(), Some("text:12"));
+    let second = page(json!("text:12"), 2).await.expect("second");
+    assert_eq!(second.text.as_deref(), Some(" short."));
+    assert_eq!(second.members.len(), 2);
+    assert_eq!(second.next.as_deref(), Some("members:2"));
+    let third = page(json!("members:2"), 2).await.expect("third");
+    assert_eq!((third.text, third.state), (None, State::Current));
+    assert!(third.note.is_some(), "says where the text is");
+    assert_eq!((third.members.len(), third.next), (1, None));
+    let none = page(json!("text:12"), 0).await.expect("no members");
+    assert_eq!((none.members.len(), none.count, none.next), (0, 3, None));
+}
+
+/// A text that goes between two of its pages: the next one says how the level
+/// stands now, with the first members, and refuses no cursor it gave.
+#[tokio::test]
+async fn a_text_gone_between_two_pages_is_said_to_be_gone() {
+    let w = world();
+    let input = json!({"node": id(LONG), "level": 2, "chars": 1_500});
+    let first = ask(&w.d, input.clone()).await.expect("first");
+    let RowOp::Upsert { mut values, .. } =
+        entry(DB, &file(LONG), &id(4_000), Some(9_000), "text/markdown")
+    else {
+        panic!("an upsert");
+    };
+    values.insert("lifecycle".to_owned(), json!("deleted"));
+    let gone = upsert("files_entries", Value::Object(values));
+    w.replica.mutate(vec![gone]).expect("deleted");
+    let mut input = input;
+    input["after"] = json!(first.next.expect("a cursor"));
+    let second = ask(&w.d, input).await.expect("no refusal");
+    assert_eq!(shown(&second), (State::Unreadable, None, false));
+    assert_eq!(second.next, None);
+
+    let input = json!({"node": id(HARBOURS), "level": 1, "chars": 12, "limit": 2});
+    let first = ask(&w.d, input.clone()).await.expect("first");
+    let bare = node(DB, HARBOURS, "Collection", None, json!({}));
+    w.replica.mutate(vec![bare]).expect("summary let go");
+    let mut input = input;
+    input["after"] = json!(first.next.expect("a cursor"));
+    let second = ask(&w.d, input).await.expect("no refusal");
+    assert_eq!(shown(&second), (State::Missing, None, false));
+    assert_eq!((second.members.len(), second.count), (2, 3));
+    assert_eq!(second.next.as_deref(), Some("members:2"));
+}
+
+/// Input out of its bounds is refused by the member's name.
+#[tokio::test]
+async fn an_input_out_of_bounds_is_refused_by_name() {
+    let w = world();
+    for (member, value) in [
+        ("level", json!(3)),
+        ("limit", json!(51)),
+        ("chars", json!(0)),
+        ("chars", json!(32_001)),
+        ("after", json!("7")),
+        ("after", json!("text:")),
+        ("after", json!("text:+1")),
+        ("after", json!("files:1")),
+        // Past the end of the text.
+        ("after", json!("text:19")),
+    ] {
+        let mut input = json!({"node": id(HARBOURS), "level": 1});
+        input[member] = value.clone();
+        let error = w.refused(input).await;
+        assert_eq!(error.code, ErrorCode::InvalidArgument, "{member} {value}");
+        assert_eq!(error.reason, format!("/{member}"), "{value}");
+    }
+}
+
+/// INV-1: a node of another domain is one that does not exist.
+#[tokio::test]
+async fn a_node_of_another_domain_is_an_unknown_one() {
+    let w = world();
+    for level in 0..3 {
+        for node in [id(THEIRS), id(999)] {
+            let error = w.refused(json!({"node": node, "level": level})).await;
+            assert_eq!(error, unknown());
+        }
+    }
+}
+
+/// A program that opens no files says so of a file, and answers the rest.
+#[tokio::test]
+async fn without_a_reader_a_file_is_unreadable() {
+    let w = world();
+    let d = dispatcher(&w.replica, None);
+    for (node, state) in [(SHORT, State::Unreadable), (HARBOURS, State::Current)] {
+        let input = json!({"node": id(node), "level": 1});
+        assert_eq!(ask(&d, input).await.expect("an answer").state, state);
+    }
+}

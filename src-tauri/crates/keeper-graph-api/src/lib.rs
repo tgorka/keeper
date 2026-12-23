@@ -1,8 +1,8 @@
 //! The graph module's catalogue (story 123.2; A-4): one operation per verb
-//! of `keeper-cli graph` — thirty-two (113.5's seventeen, 116.5's
+//! of `keeper-cli graph` — thirty-three (113.5's seventeen, 116.5's
 //! `annotate`, 117.5's `outline` and `neighbours`, and the river journey's
 //! `river`, `view-node`, `find`, `watch` and `edit`, RJ/AD-3, its search's
-//! `search`, `cypher` and `vocabulary`, JS/AD-1, plus three
+//! `search`, `cypher` and `vocabulary`, JS/AD-1, `level`, plus three
 //! execution-scoped context reads) — each naming
 //! the `(server, domain)` pair it addresses at `/target`.
 //!
@@ -22,6 +22,7 @@ mod context;
 mod gate;
 mod inputs;
 mod journey_vm;
+mod level_vm;
 mod river_vm;
 pub mod schemas;
 mod search_vm;
@@ -32,12 +33,13 @@ pub use context::*;
 pub use gate::{edit_gate, edit_to_proposal, propose_gate, to_proposal, wire_gate};
 pub use inputs::{
     Acknowledge, Annotate, Cypher, Direction, Discard, Edit, Entity, EventId, Find,
-    GraphSearchMode, Inspect, Neighbours, Outline, Page, ProposalRead, Proposals, Query, Reverse,
-    River, Search, Sync, Target, TargetOnly, Targeted, ViewNode, Vocabulary, Watch,
+    GraphSearchMode, Inspect, Level, Neighbours, Outline, Page, ProposalRead, Proposals, Query,
+    Reverse, River, Search, Sync, Target, TargetOnly, Targeted, ViewNode, Vocabulary, Watch,
 };
 pub use journey_vm::{
     GraphEditAnswerVm, GraphFindGroupVm, GraphFindHitVm, GraphFindVm, GraphWatchEventVm,
 };
+pub use level_vm::*;
 pub use river_vm::{
     node_link, GraphInspectorPropertyVm, GraphLocatorVm, GraphLock, GraphRiverBankVm,
     GraphRiverEdgeVm, GraphRiverFrameVm, GraphRiverLayout, GraphRiverLinkVm, GraphRiverNodeVm,
@@ -371,7 +373,7 @@ const CONTEXT_PAGE: Option<PageSpec> = Some(PageSpec {
     next: "/continuation",
 });
 
-/// `graph.find`: the page's own `next` offset.
+/// `graph.find`, `graph.search`, `graph.level`: the page's own `next`.
 const FOUND: Option<PageSpec> = Some(PageSpec {
     cursor: "/after",
     limit: "/limit",
@@ -673,6 +675,16 @@ pub static OPERATIONS: &[OperationSpec] = &[
         &["graph", "vocabulary"],
         &[],
     ),
+    OperationSpec {
+        page: FOUND,
+        ..read(
+            "graph.level",
+            "what a node is at level 0 (a sentence), 1 (an overview) or 2 (its text), whether that is current, and its members with their sentences, from this device's replica",
+            (lean_defs::<Level>, lean::<GraphLevelVm>),
+            &["graph", "level"],
+            &["/node"],
+        )
+    },
     base(
         "graph.watch",
         Kind::Stream,
