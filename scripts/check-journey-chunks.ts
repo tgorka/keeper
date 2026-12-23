@@ -102,6 +102,7 @@ export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
   { name: "Modules' nodes", module: /\/src\/lib\/places\/follow-nodes\.ts$/ },
   { name: "Spike", module: /\/src\/components\/graph-journey\/spike\.tsx$/ },
   { name: "What was recorded", module: /\/src\/lib\/places\/recordings-saved\.ts$/ },
+  { name: "New recording", module: /\/src\/lib\/places\/recordings-create\.ts$/ },
 ];
 
 const KB = 1024;

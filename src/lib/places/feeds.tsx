@@ -13,6 +13,7 @@ import { type ComponentType, useEffect, useMemo, useState } from "react";
 import { Slot } from "@/components/layout/slot";
 import {
   moduleOf,
+  NODE_CREATE_SLOT,
   NODE_SLOTS,
   NODE_VIEW_SLOT,
   type NodeSlotProps,
@@ -69,7 +70,13 @@ export const PLACE_FEEDS: readonly (readonly [string, ComponentType])[] = [
 
 const NONE: NodeSlotProps["at"] = [];
 
-/** What each module says on its nodes: a view for each module a present fill is called after. */
+/** What stands on a module's nodes as data. */
+const MOUNTED = [NODE_VIEW_SLOT, NODE_CREATE_SLOT];
+
+/**
+ * What each module says on its nodes: a view for each module a present fill is called after, and
+ * beside it what the module can make new there, which the view puts on the stone.
+ */
 export function ModuleViews() {
   const registry = useShellRegistry((s) => s.registry);
   const capabilities = useCapabilitiesStore((s) => s);
@@ -78,15 +85,17 @@ export function ModuleViews() {
     return [...new Set(views.map(({ id }) => moduleOf(id)))];
   }, [registry, capabilities]);
   const nodes = useModuleNodes(modules);
-  return modules.map((module) => (
-    <Slot<NodeSlotProps>
-      key={module}
-      id={NODE_VIEW_SLOT}
-      fills={NODE_SLOTS[NODE_VIEW_SLOT]}
-      only={({ id }) => moduleOf(id) === module}
-      props={{ module, space: "stone", settings: NONE, at: nodes.get(module) ?? NONE }}
-    />
-  ));
+  return modules.flatMap((module) =>
+    MOUNTED.map((slot) => (
+      <Slot<NodeSlotProps>
+        key={`${module} ${slot}`}
+        id={slot}
+        fills={NODE_SLOTS[slot]}
+        only={({ id }) => moduleOf(id) === module}
+        props={{ module, space: "stone", settings: NONE, at: nodes.get(module) ?? NONE }}
+      />
+    )),
+  );
 }
 
 export default function PlaceFeeds() {

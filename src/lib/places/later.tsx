@@ -1,14 +1,14 @@
 /**
- * A feed whose code comes once the map has drawn: a chunk of its own, so what opening the river loads
- * keeps its size (`check:journey-chunks`, which names every one of these and holds it to a line).
- * Until it is there its place says that it is loading, never that it is empty, and where it did not
- * come, that, with a way to try again.
+ * A feed, or a module's new action, whose code comes once the map has drawn: a chunk of its own, so
+ * what opening the river loads keeps its size (`check:journey-chunks`, which names every one of these
+ * and holds it to a line). Until it is there its place says that it is loading, never that it is empty,
+ * and where it did not come, that, with a way to try again.
  */
 import { type ComponentType, useCallback, useEffect, useState } from "react";
 import { useStore } from "zustand";
-import type { PlaceVm } from "@/components/graph-journey/places/contract";
+import type { PlaceAct, PlaceVm } from "@/components/graph-journey/places/contract";
 import { logFailure } from "@/lib/failure";
-import { drawnStore, publishPlace } from "./published";
+import { drawnStore, giveCreate, publishPlace } from "./published";
 
 /** What a place is called and drawn as, whatever it holds. */
 export type PlaceSign = Pick<PlaceVm, "id" | "title" | "icon" | "cloth">;
@@ -61,6 +61,53 @@ export function laterFeed<P extends object = object>(
   load: () => Promise<{ default: ComponentType<P> }>,
   useWanted: (given: P) => boolean = () => true,
 ): ComponentType<P> {
+  return laterCode(
+    sign.id,
+    load,
+    (now, again) => {
+      if (now === null) publishPlace(sign.id, null);
+      else
+        publishPlace(sign.id, now === "failed" ? unloadedPlace(sign, again) : loadingPlace(sign));
+    },
+    useWanted,
+  );
+}
+
+/**
+ * What `module` makes new on its node, as {@link laterFeed} brings a feed. Its view may be there long
+ * before: until then the act stands on the stone and is off.
+ */
+export function laterCreate<P extends object = object>(
+  module: string,
+  act: Pick<PlaceAct, "id" | "label" | "icon">,
+  load: () => Promise<{ default: ComponentType<P> }>,
+): ComponentType<P> {
+  const nothing = () => null;
+  return laterCode(`${module}.create`, load, (now, again) => {
+    if (now === null) giveCreate(module, null);
+    else if (now === "loading") {
+      giveCreate(module, {
+        act: { ...act, main: true, off: "keeper is still loading this.", run: nothing },
+        why: null,
+        asks: null,
+      });
+    } else {
+      giveCreate(module, {
+        act: { id: act.id, label: "Try again", icon: "sync", main: true, run: again },
+        why: `${act.label} could not be loaded.`,
+        asks: null,
+      });
+    }
+  });
+}
+
+/** Code that comes later, and who is told while it is not there; `null` as it goes with the map. */
+function laterCode<P extends object>(
+  id: string,
+  load: () => Promise<{ default: ComponentType<P> }>,
+  say: (now: "loading" | "failed" | null, again: () => null) => void,
+  useWanted: (given: P) => boolean = () => true,
+): ComponentType<P> {
   // A feed that came once is there at once when the map is opened again.
   let held: ComponentType<P> | null = null;
   return function LaterFeed(props: P) {
@@ -77,10 +124,10 @@ export function laterFeed<P extends object = object>(
     useEffect(() => {
       if (Feed !== null) return;
       if (!wanted) {
-        publishPlace(sign.id, null);
+        say(null, tryAgain);
         return;
       }
-      publishPlace(sign.id, failed ? unloadedPlace(sign, tryAgain) : loadingPlace(sign));
+      say(failed ? "failed" : "loading", tryAgain);
       if (failed || !drawn) return;
       let here = true;
       // After the frame the map is in: its first drawing waits for none of this.
@@ -91,7 +138,7 @@ export function laterFeed<P extends object = object>(
             if (here) setFeed(() => module.default);
           },
           (raw: unknown) => {
-            logFailure(`places.${sign.id}.load`)(raw);
+            logFailure(`places.${id}.load`)(raw);
             if (here) setFailed(true);
           },
         );
@@ -101,7 +148,7 @@ export function laterFeed<P extends object = object>(
         clearTimeout(timer);
       };
     }, [Feed, failed, drawn, wanted, tryAgain]);
-    useEffect(() => () => publishPlace(sign.id, null), []);
+    useEffect(() => () => say(null, tryAgain), [tryAgain]);
 
     return Feed === null ? null : <Feed {...props} />;
   };

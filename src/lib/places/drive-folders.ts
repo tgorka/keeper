@@ -16,6 +16,7 @@ import {
   filesRoles,
   type ReadOnlyRootVm,
 } from "@/lib/ipc/client";
+import type { WriteVerdict } from "@/lib/ipc/gen/WriteVerdict";
 import { nodeLink } from "@/lib/links/keeper-link";
 import type { DriveHere } from "./drive-name";
 
@@ -29,11 +30,16 @@ export interface DriveFolder extends DriveHere {
   profileId: string | null;
 }
 
+/** A drive that was asked, and whether anything can be written into it, in Rust's words. */
+export interface DriveAsked extends DriveHere {
+  write: WriteVerdict;
+}
+
 /** What one read found, and whether a drive kept it from finding all. */
 export interface FoldersFound {
   folders: DriveFolder[];
   /** Every drive asked, whether it has such a folder or not. */
-  drives: DriveHere[];
+  drives: DriveAsked[];
   /** The domains read, for whose changes to listen. */
   domains: string[];
   whole: boolean;
@@ -74,7 +80,7 @@ async function inEvery(
   }
   return {
     folders,
-    drives: roots.map(({ domain, drive }) => ({ domain, drive })),
+    drives: roots.map(({ domain, drive, write }) => ({ domain, drive, write })),
     domains: [...new Set(roots.map(({ domain }) => domain))],
     whole: found.every(({ status }) => status === "fulfilled"),
   };

@@ -9,7 +9,7 @@ import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import RiverView from "@/components/graph-journey/river-view";
-import { type NodeSlotProps, NODE_VIEW_SLOT as VIEW } from "@/lib/contributions/nodes";
+import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import {
   type CoreFrame,
   type CoreTransport,
@@ -38,7 +38,10 @@ import {
 } from "./published";
 
 /** What a test binds beside keeper's own, or in place of it. */
-const bound = vi.hoisted(() => ({ views: {} as Record<string, unknown> }));
+const bound = vi.hoisted(() => ({
+  views: {} as Record<string, unknown>,
+  creates: {} as Record<string, unknown>,
+}));
 vi.mock("@/lib/contributions/nodes", async (original) => {
   const real = await original<typeof import("@/lib/contributions/nodes")>();
   return {
@@ -47,6 +50,9 @@ vi.mock("@/lib/contributions/nodes", async (original) => {
       ...real.NODE_SLOTS,
       get [real.NODE_VIEW_SLOT]() {
         return { ...real.NODE_SLOTS[real.NODE_VIEW_SLOT], ...bound.views };
+      },
+      get [real.NODE_CREATE_SLOT]() {
+        return { ...real.NODE_SLOTS[real.NODE_CREATE_SLOT], ...bound.creates };
       },
     },
   };
@@ -58,7 +64,7 @@ vi.mock("@/lib/failure", async (original) => ({
   logFailure: (source: string) => () => void failures.said.push(source),
 }));
 
-/** The registry with one more fill of `node/view/v1`, as another module's manifest brings it. */
+/** The registry with more fills of a node's slots, as another module's manifest brings them. */
 function declare(...fills: string[]): void {
   const { registry } = shellRegistryStore.getState();
   if (registry === null) throw new Error("no registry");
@@ -67,12 +73,14 @@ function declare(...fills: string[]): void {
     registry: {
       ...registry,
       slots: registry.slots.map((slot) =>
-        slot.id === VIEW
+        slot.id.startsWith("node/")
           ? {
               ...slot,
               fills: [
                 ...slot.fills,
-                ...fills.map((id) => ({ id, module: "app", component: id, condition })),
+                ...fills
+                  .filter((id) => slot.id === `node/${id.split(".")[1]}/v1`)
+                  .map((id) => ({ id, module: "app", component: id, condition })),
               ],
             }
           : slot,
@@ -91,6 +99,7 @@ const pass = (ms: number) =>
 
 beforeEach(() => {
   bound.views = {};
+  bound.creates = {};
   failures.said = [];
   drawnStore.setState({ drawn: false });
 });
@@ -223,6 +232,32 @@ describe("the nodes of a module (E03-REQ-02, E03-REQ-03)", () => {
     await pass(600_000);
     expect(finds()).toEqual(["alpha", "beta"]);
     expect(failures.said).toEqual([]);
+  });
+
+  it("are given to what a module makes new beside its view, to that module's alone (E03 S3)", async () => {
+    declare("tides.view", "tides.create", "wind.create");
+    const made: NodeSlotProps[] = [];
+    bound.views = { "recordings.view": Probe, "tides.view": Probe };
+    bound.creates = {
+      "recordings.create": () => null,
+      "tides.create": (props: NodeSlotProps) => {
+        made.push(props);
+        return null;
+      },
+      // A module without a view has no stone to put it on.
+      "wind.create": (props: NodeSlotProps) => {
+        made.push(props);
+        return null;
+      },
+    };
+    drives.beta.Tides = { node: "b2", module: "tides" };
+    render(<ModuleViews />);
+    await pass(0);
+    expect(new Set(made.map(({ module }) => module))).toEqual(new Set(["tides"]));
+    expect(made[made.length - 1]).toEqual(last("tides"));
+    expect(made[made.length - 1]?.at.map(({ domain, node }) => [domain, node])).toEqual([
+      ["beta", "b2"],
+    ]);
   });
 
   it("are each module's own, and a view that is given the same is not drawn again", async () => {

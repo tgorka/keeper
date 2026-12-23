@@ -337,6 +337,10 @@ pub const NODE_OPEN_SLOT: &str = "node/open/v1";
 /// component id is its own id.
 pub const RECORDINGS_VIEW_FILL: &str = "recordings.view";
 
+/// Fill: the start of a recording on such a node, into the drive the person
+/// chooses (graph-modules E03 S3); its component id is its own id.
+pub const RECORDINGS_CREATE_FILL: &str = "recordings.create";
+
 /// The modules whose slots the app module fills: `files`, the host of
 /// Files' header (story 123.7), optional so a list without it still starts.
 pub static REQUIRES: &[Requirement] = &[Requirement {
@@ -792,7 +796,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         SlotDecl {
             id: NODE_CREATE_SLOT,
             agents: false,
-            order: &[],
+            order: &[RECORDINGS_CREATE_FILL],
         },
         SlotDecl {
             id: NODE_SETTINGS_SLOT,
@@ -824,6 +828,13 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             id: RECORDINGS_VIEW_FILL,
             slot: NODE_VIEW_SLOT,
             component: RECORDINGS_VIEW_FILL,
+            condition: Condition::ALWAYS,
+        },
+        // Always, as its view: where nothing can be recorded it says why.
+        SlotFill {
+            id: RECORDINGS_CREATE_FILL,
+            slot: NODE_CREATE_SLOT,
+            component: RECORDINGS_CREATE_FILL,
             condition: Condition::ALWAYS,
         },
     ],
@@ -903,7 +914,7 @@ mod tests {
         assert_eq!(CONTRIBUTIONS.panel_kinds.len(), 3);
         // Files' header slot is the files module's since 123.7; a node has four.
         assert_eq!(CONTRIBUTIONS.slots.len(), 5);
-        assert_eq!(CONTRIBUTIONS.fills.len(), 3);
+        assert_eq!(CONTRIBUTIONS.fills.len(), 4);
     }
 
     /// E03-REQ-01, E03-REQ-03: a node's four slots take modules' fills alone,
