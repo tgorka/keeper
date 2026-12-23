@@ -247,6 +247,26 @@ A conversation of the companion is one of a session's when the conversation's `p
 `t3_projects`: both are `<environment>/<project>`. `companion.threads`, `companion.next` and `companion.settings` answer
 the key, to the person's windows alone. The project's `id` is not enough: another environment may have the same one.
 
+## Proved on a real homeserver
+
+`scripts/messages-e2e.sh --synapse <folder>` runs the real `keeper-core`, with three people signed in, against a real
+Synapse in keeper-t3's sandbox (bubblewrap): its own loopback and process tree, no real home, an account, a secret and a
+database made for the run and gone with it. It refuses a server under `/home` and any place but that sandbox. The folder is
+the package's: `nix build --no-link --print-out-paths nixpkgs#matrix-synapse`. What the server holds is read as its
+administrator reads it, and who asked it what from its own log. The driver is `keeperd/examples/messages_e2e/`; the log and
+the timings (`report.json`) stay in `src-tauri/target/messages-e2e/`. It is no part of CI.
+
+| Step | What it holds to |
+| --- | --- |
+| 1 | Sign-in by password, a wrong one leaving nothing; the first sync; the backup set up on a new account, whose own key then signs for its device |
+| 2 | A private group, encrypted from its first event; one invitation Synapse itself refuses, said in its words, tried again, and no second room; messages each way, a cipher on the server and in none of its files as text |
+| 3 | A thread by the events the server holds: an answer, a reply to one from the room, a file under a reply, an edit, a deletion of the newest answer. Each carries `m.thread` with its root and the fallback a bridge reads, and nothing goes to the room |
+| 4 | Undo Send; a held reply over keeper's sudden end; held replies whose original was deleted meanwhile |
+| 5 | A new name, a topic and a removal seen by the others; an act without the right to it refused with no request; the next message sealed with a key the removed one never had |
+
+A line `KNOWN FAULT` says what this page promises and keeper does not do yet, with the events, and what will mend it. It
+does not end the run; anything else that is not so does.
+
 ## For whoever builds a part
 
 The types the parts share are in `src/lib/people/contract.ts`. Each part has a fixture of its own in
