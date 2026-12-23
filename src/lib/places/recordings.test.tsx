@@ -638,6 +638,34 @@ describe("what Recordings says", () => {
     expect(place.face.lead).toBeNull();
   });
 
+  it("says who made one from elsewhere, each with its drive's mark (E13-REQ-02, INV-1)", () => {
+    const outside = {
+      source: "omi",
+      device: "Omi",
+      timeUncertain: false,
+      revision: 1,
+      here: true,
+    };
+    const rows = [
+      hit("a", { domain: "alpha", elsewhere: false, title: null, outside }),
+      hit("b", {
+        domain: "beta",
+        profileId: "files-beta",
+        elsewhere: true,
+        outside: { ...outside, source: "omi-cloud", timeUncertain: true, here: false },
+      }),
+      // No drive was read: the disk alone says that its sound is not here.
+      hit("c", { domain: "alpha", playablePath: null, outside: { ...outside, here: false } }),
+    ];
+    const { face } = here({ saved: { rows, total: 3 } });
+    expect(face.rows.map(({ drive, detail }) => [drive?.domain, detail])).toEqual([
+      ["alpha", "48 min · Omi · from omi"],
+      ["beta", "On the server · time uncertain · 48 min · Omi · from omi-cloud"],
+      ["alpha", "On the server · 48 min · Omi · from omi"],
+    ]);
+    expect(face.rows.map(({ icon }) => icon)).toEqual(["play", "drive", "drive"]);
+  });
+
   it("names a drive that could not be read, and lists the others (E03-REQ-10)", () => {
     const said = "The recordings of beta could not be read, so some may be missing here.";
     const saved = { rows: [hit("a", { domain: "alpha" })], total: 1, unread: said };

@@ -10962,8 +10962,8 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // --- Recordings browser -----------------------------------------------------
   //
   // Two sessions: one already transcribed (Show transcript), one with media and
-  // no transcript yet (Transcribe, whose job the transcription mock drives).
-  // Both are in a plain folder: a search in one drive finds neither.
+  // no transcript yet (Transcribe, whose job the transcription mock drives); and
+  // two another program made. All are in a plain folder: a search in one drive finds none.
   search_recordings: (payload) => {
     if ((payload.filter as { profileId?: string | null } | undefined)?.profileId) {
       return { rows: [], total: 0 } satisfies RecordingSearchVm;
@@ -10999,6 +10999,27 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
         transcript: null,
         transcribable: true,
       },
+      // Made by another program: one whose audio is here, and one whose is on the server.
+      ...[true, false].map((here) => {
+        const source = here ? "omi" : "omi-cloud";
+        const folder = `2026/2026-09-23 1403 ${source}`;
+        return {
+          sessionId: `outside.${source}.one`,
+          relativePath: folder,
+          absolutePath: `/Users/alice/Movies/keeper/${folder}`,
+          title: here ? null : "Harbor walk",
+          startedTs: 1_790_164_987_480,
+          endedTs: 1_790_167_315_120,
+          durationMs: 2_327_640,
+          totalBytes: here ? 37_000_000 : 0,
+          durability: "pushed",
+          tags: [],
+          playablePath: here ? `/Users/alice/Movies/keeper/${folder}/audio.mp3` : null,
+          transcript: null,
+          transcribable: false,
+          outside: { source, device: "Omi", timeUncertain: !here, revision: 1, here },
+        };
+      }),
     ].filter((row) => !removedRecordings.has(row.sessionId));
     return { rows, total: rows.length } satisfies RecordingSearchVm;
   },

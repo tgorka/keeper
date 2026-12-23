@@ -447,6 +447,7 @@ mod tests {
             fps: None,
             durability: "local".to_owned(),
             manifest_version: 1,
+            outside_json: None,
         };
         keeper_core::archive::recordings::upsert_recording(&conn, &row).expect("index the session");
     }

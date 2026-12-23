@@ -411,6 +411,7 @@ mod tests {
             fps: Some(30),
             durability: durability_label(RecordingDurabilityState::Local).to_owned(),
             manifest_version: 1,
+            outside_json: None,
         }
     }
 
@@ -463,6 +464,7 @@ mod tests {
                     fps: r.get(15)?,
                     durability: r.get(16)?,
                     manifest_version: r.get(17)?,
+                    outside_json: None,
                 })
             },
         );

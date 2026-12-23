@@ -38,6 +38,8 @@ pub enum RemovalRefusal {
     OutsideRoots,
     #[error("This recording's folder does not hold the recording keeper was asked to remove, so keeper will not delete it.")]
     NotThisSession,
+    #[error("This recording's audio is not on this device, so removing it here would leave the audio in the drive. Remove it on a device that has the audio.")]
+    AudioElsewhere,
     #[error("The recordings index could not be read: {0}")]
     Index(String),
     #[error("keeper could not delete {folder}: {reason}")]
@@ -67,8 +69,10 @@ pub struct SessionFolder {
 /// `roots`, when the stored path has an empty, `.` or `..` component, when
 /// the folder is not on disk, when — every symlink resolved on both sides —
 /// it is not strictly inside that root (a symlinked folder may point
-/// anywhere), and when its `manifest.json` does not name this session: a
-/// stale row must never aim a deletion at whatever now sits at its path.
+/// anywhere), and when its `manifest.json`, or another program's
+/// `recording.json`, does not name this session: a stale row must never aim a
+/// deletion at whatever now sits at its path. Refused too while a recording from
+/// elsewhere has its audio only in the drive.
 pub fn session_folder(
     conn: &Connection,
     session_id: &str,
@@ -112,13 +116,19 @@ pub fn session_folder(
     if folder == canonical_root || !folder.starts_with(&canonical_root) || !folder.is_dir() {
         return Err(RemovalRefusal::OutsideRoots);
     }
-    let named = SessionManifest::load(&folder)
-        .map_err(|_| RemovalRefusal::NotThisSession)?
+    let session = SessionManifest::load(&folder).map_err(|_| RemovalRefusal::NotThisSession)?;
+    let audio_elsewhere =
+        root.profile_id.is_some() && session.outside().is_some_and(|one| !one.audio_here);
+    let named = session
         .meta
         .and_then(|meta| meta.session_id)
         .unwrap_or_else(|| fallback_session_id(&relative_path));
     if named != session_id {
         return Err(RemovalRefusal::NotThisSession);
+    }
+    // A deletion takes from the drive only what was on this disk.
+    if audio_elsewhere {
+        return Err(RemovalRefusal::AudioElsewhere);
     }
     Ok(SessionFolder {
         folder,
@@ -211,6 +221,7 @@ mod tests {
                 fps: None,
                 durability: "pushed".to_owned(),
                 manifest_version: 1,
+                outside_json: None,
             };
             upsert_recording(&conn, &row).expect("row");
         }

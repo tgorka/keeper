@@ -3157,4 +3157,39 @@ graph-modules E03 S3: the start of a recording left the Recordings feed for a fi
 - **No microphone** turns the act off, unless the computer's own sound can be recorded: then Start waits for that choice.
 - **Refused:** a drive of the device that is not on the stone, offered "because it could"; the start in the view with
   only its data moved, which would keep every later module's action in the map's opening code.
+
+## D-66 — A recording another program made is a folder with its `recording.json`
+
+graph-modules E13 S1: a recording made outside keeper stands among keeper's own. The format is open and is described in
+[recording.md](recording.md), *A recording made by another program*.
+
+- **One kind of session.** `SessionManifest::load` answers a session for a folder with a `manifest.json` and, where
+  there is none, for one with a `recording.json` (`recording::outside`). So the index, the search, the player, a note's
+  block and the removal have one path. A folder with a manifest never comes to the second rule, also when its manifest
+  is broken.
+- **The format is one module for both readers**, `keeper_files_api::recording`: the index reads folders on this disk,
+  the Recordings stone the drives' rows (D-61), and `keeper-files` may not link `keeper-core`.
+- **Its id is `outside.<source>.<source_id>`**, in which only letters, digits, `-` and `_` stand as they are. So two
+  pairs never share one, none can be an id of keeper's own or of a session named by its path, and a player's address
+  can carry it.
+- **Which of two folders counts:** the higher revision, then the document that changed last, then the path that sorts
+  first, within one recordings folder and between two. The stone matches the index by the id, so that both sides
+  may hold another of the two folders.
+- **What the stone reads.** A `recording.json` that is on this device is opened, unlike a manifest (D-61), since a folder's
+  name is a label here. Until it is here the recording is listed under its folder's name, with no time.
+- **A document the index does not know, or knows in another revision, brings the index up** (`recordings_reconcile_now`),
+  once for each, also before the audio is here.
+- **A device keeps the document wherever it keeps the manifests.** A pin rule that ends in `**/manifest.json` also keeps
+  `**/recording.json`. It holds for devices that were set up before, whose rules a new default would not reach, and a
+  person's rules stay as they wrote them.
+- **Audio that is not in the folder is on the server** in a drive, and the row says so. In a plain folder there is no
+  server, so that is no recording. The index cannot ask the drive while it reads the folders: a document whose audio
+  the drive has lost too stays in the Recordings view, while the stone, which has the rows, leaves it out.
+- **It is not removed where its audio is not.** A deletion takes from the drive only what was on this disk, so the
+  audio would stay there with nothing to name it.
+- **A document that is no JSON tells nothing**, so no row is forgotten because of it. A whole one of another `schema` is
+  no recording.
+- **keeper writes only a title into the document.** Participants, a note and tags are refused rather than lost, as the
+  format has no place for them.
+- **Not here:** transcribing it on arrival (E13 S2). Until then such a recording is not offered for transcription.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.

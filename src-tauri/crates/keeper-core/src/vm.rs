@@ -6,6 +6,7 @@
 //! never strings. Bindings are emitted to `src/lib/ipc/gen/` by the ts-rs
 //! export test step (`cargo nextest run`).
 
+use keeper_files_api::recording::OutsideRecordingVm;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -4035,6 +4036,11 @@ pub struct RecordingHitVm {
     /// Whether the session can be transcribed now: it has stopped recording
     /// and every audio segment is on this machine (none is a pointer).
     pub transcribable: bool,
+    /// Who made it and with what, for a recording another program made (D-66);
+    /// absent for keeper's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub outside: Option<OutsideRecordingVm>,
 }
 
 /// One page of the Recordings browser, with the count behind it (Story 44.11,

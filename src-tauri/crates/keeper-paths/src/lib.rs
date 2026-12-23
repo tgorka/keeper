@@ -10,7 +10,7 @@ pub mod names;
 mod stamp;
 mod write;
 pub use names::{ForDisplay, UnspellableName};
-pub use stamp::{civil_from_unix_ms, conflict_stamp};
+pub use stamp::{civil_from_unix_ms, conflict_stamp, epoch_ms_from_rfc3339};
 pub use write::{
     last_segment, resolve_existing, CreateTarget, UnmanagedPath, VaultPath, WriteOwner,
     WriteRefusal, WriteRoute, WriteScope, MAX_NAME_BYTES,

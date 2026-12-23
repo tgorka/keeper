@@ -239,8 +239,8 @@ pub async fn files_readonly_list(
 }
 
 /// The recordings of every drive this device holds, from the drives' rows
-/// alone (graph-modules E03 S2): one made elsewhere is there before its files
-/// are. Each domain is read by itself; one that cannot be is answered as unread,
+/// (graph-modules E03 S2): one made elsewhere is there before its files are.
+/// Nothing is fetched; a `recording.json` that is here is read (D-66). Each domain is read by itself; one that cannot be is answered as unread,
 /// so the window names it and lists the others.
 #[tauri::command]
 pub async fn recordings_in_drives() -> Result<Relayed<Vec<RecordingsInDriveVm>>, IpcError> {

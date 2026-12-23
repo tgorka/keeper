@@ -34,6 +34,10 @@
  * Files pane uses — the bar, the phase, the elapsed time, Cancel and Try again —
  * so a session transcribed from here reads the same as one transcribed there.
  *
+ * A recording another program made also says what it was heard with and where it
+ * comes from, as its own document has them, whether its time is uncertain, and that
+ * its audio is on the server while it is.
+ *
  * The durability glyph reuses epic 41's exact vocabulary (the constants
  * exported beside `durabilityLabel`) rather than inventing a second set of
  * words for the same four states: the live banner and this row must never word
@@ -77,7 +81,7 @@ import { IconHint } from "@/components/ui/tooltip";
 import { formatElapsed } from "@/hooks/use-recording-session";
 import { sayFailure } from "@/lib/failure";
 import type { RecordingHitVm, TranscriptionProgressVm } from "@/lib/ipc/client";
-import { formatSize } from "@/lib/recording-format";
+import { formatSize, outsideSaid, TIME_UNCERTAIN } from "@/lib/recording-format";
 import { REVEAL_LABEL } from "@/lib/stores/platform";
 
 /**
@@ -104,6 +108,9 @@ export const RECORDINGS_SHOW_TRANSCRIPT_LABEL = "Show transcript";
 
 /** What a session with no start stamp (a pre-21.5 manifest) says instead of a date. */
 export const RECORDINGS_NO_DATE_LABEL = "Date unknown";
+
+/** What stands in the place of the size while the audio is not on this device. */
+export const RECORDINGS_ON_SERVER_LABEL = "On the server";
 
 /** Test id for the row's one durability glyph — the banner's convention, since
  * the visible part is an icon and the word beside it is `sr-only`. */
@@ -172,13 +179,16 @@ export function RecordingRow({
     // Already in the headline when the session is untitled — printing it twice
     // would be the row repeating itself.
     title === null ? null : dateLabel,
+    hit.outside?.timeUncertain ? TIME_UNCERTAIN : null,
     hit.durationMs === null ? null : formatElapsed(hit.durationMs),
-    formatSize(hit.totalBytes),
+    hit.outside?.here === false ? RECORDINGS_ON_SERVER_LABEL : formatSize(hit.totalBytes),
+    ...(hit.outside === undefined ? [] : outsideSaid(hit.outside)),
   ]
     .filter((part): part is string => part !== null)
     .join(" · ");
 
-  const glyph = DURABILITY_GLYPH[hit.durability];
+  // How far the bytes on this device have travelled: there are none while its audio is on the server.
+  const glyph = hit.outside?.here === false ? undefined : DURABILITY_GLYPH[hit.durability];
   // A job that has just finished knows its transcript before the list is read
   // again; the row does not wait for the re-query to offer it.
   const transcript = hit.transcript ?? (job?.phase === "done" ? job.transcriptPath : null);
