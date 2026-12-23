@@ -572,7 +572,15 @@ async fn a_new_binding_keeps_the_companions_state() {
     let slot = slot();
     let (store, _lock) = fill(slot, dir.path());
     store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
-    let server = FakeCompanionServer::new(Script::connected());
+    let row = ThreadRecord {
+        id: "t1".to_owned(),
+        ..ThreadRecord::default()
+    };
+    // The follower lists the server once it is bound: the same row.
+    let server = FakeCompanionServer::new(Script {
+        threads: vec![row.clone()],
+        ..Script::connected()
+    });
     let core = Arc::new(
         Core::start(Start {
             build: "test-build".to_owned(),
@@ -590,10 +598,7 @@ async fn a_new_binding_keeps_the_companions_state() {
         listing.replace(
             Snapshot {
                 sequence: 3,
-                threads: vec![ThreadRecord {
-                    id: "t1".to_owned(),
-                    ..ThreadRecord::default()
-                }],
+                threads: vec![row],
                 ..Snapshot::default()
             },
             1,
@@ -613,7 +618,8 @@ async fn a_new_binding_keeps_the_companions_state() {
     assert_eq!(heard.next().await, Notice::DrivesChanged);
     let same = core.companion.companion();
     assert!(Arc::ptr_eq(same, &companion));
-    assert_eq!(same.notices().revision(), 1);
+    // Never less than before: the follower, begun by the binding, adds its own.
+    assert!(same.notices().revision() >= 1);
     assert_eq!(same.listing(|l| l.threads().count()), 1);
     // The new binding's own dispatcher answers from it.
     let status = core
@@ -624,6 +630,10 @@ async fn a_new_binding_keeps_the_companions_state() {
     assert_eq!(status["connected"], true, "{status}");
     assert_eq!(same.environment().as_deref(), Some("env-fake"));
 
+    // Told to stop before it began, it would have nothing to forget.
+    tokio::time::timeout(Duration::from_secs(30), same.notices().passes(1))
+        .await
+        .expect("it follows the server");
     quit.send_replace(true);
     tokio::time::timeout(Duration::from_secs(5), following)
         .await
