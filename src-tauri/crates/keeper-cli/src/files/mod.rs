@@ -758,6 +758,9 @@ fn opener(
     })
 }
 
+/// How long a listing by an entry's id waits for a drive's first rows when
+/// `--wait-ms` does not say.
+const ENTRY_WAIT: Duration = Duration::from_secs(150);
 /// How often `settle` looks at the replica while it waits.
 const SETTLE_POLL: Duration = Duration::from_millis(20);
 
@@ -810,6 +813,44 @@ pub(crate) fn settle_on(
             .drives_pending(&drives)
             .map_or(true, |pending| pending.is_empty())
     });
+}
+
+/// Rows this device has not been given yet: asking again goes on from here.
+fn not_here_yet() -> Value {
+    failure(
+        "not_here_yet",
+        "the drive's rows are still arriving; the next call goes on from here",
+    )
+}
+
+/// Whether every row of every drive the domain names is on this device, waited
+/// for at most `limit` while the server may still send them. A program that
+/// lists a folder by its entry's id takes a name that is missing for a file
+/// that is gone, so a drive that is half here answers nothing to it.
+fn all_here(source: &Source, files: &Files, limit: Duration) -> Result<bool, FilesError> {
+    let started = Instant::now();
+    let mut drives = None;
+    loop {
+        let heads = source
+            .replica
+            .granted("files_head", keeper_files::DOMAIN_VARIABLE)?;
+        if drives.is_none() && heads.contains(&source.database) {
+            drives = Some(files.subscribe_drives()?);
+        }
+        if let Some(drives) = &drives {
+            if files.drives_pending(drives)?.is_empty() {
+                return Ok(true);
+            }
+        }
+        let online = matches!(
+            source.replica.state().link,
+            LinkState::Connected | LinkState::Connecting
+        );
+        if !online || started.elapsed() >= limit {
+            return Ok(false);
+        }
+        std::thread::sleep(SETTLE_POLL);
+    }
 }
 
 /// Wait, for at most `limit`, until the server was heard in this process and
@@ -875,10 +916,7 @@ pub(crate) fn arrived(
             }
         }
         if started.elapsed() >= limit {
-            return Err(failure(
-                "not_here_yet",
-                "the drive's rows are still arriving; the next call goes on from here",
-            ));
+            return Err(not_here_yet());
         }
         std::thread::sleep(SETTLE_POLL);
     }
@@ -1405,6 +1443,8 @@ async fn dispatch(
 ) -> Result<Value, Value> {
     let url = args.url.trim_end_matches('/');
     let layout = Layout::under(&args.state);
+    // Whether a listing by an entry's id speaks of a drive that is all here.
+    let mut half = false;
     let transfer = if is_context_query(&verb.id) || verb.id == "files.memory_review" {
         None
     } else {
@@ -1424,6 +1464,14 @@ async fn dispatch(
             args.opening.cache_bytes,
         )?;
         settle(source, &first, args.opening.wait);
+        if verb.id == "files.ls" && parsed.input.contains_key("entry") {
+            let limit = if args.opening.wait_given {
+                args.opening.wait
+            } else {
+                ENTRY_WAIT
+            };
+            half = !all_here(source, &first, limit).map_err(|e| files_failure(&e))?;
+        }
         transfer
     };
     let binding = FilesBinding {
@@ -1466,7 +1514,17 @@ async fn dispatch(
             }),
         None => call.await,
     };
-    Ok(shaped(reply))
+    let answer = shaped(reply);
+    // Offline, what this device holds is the answer; what it does not hold is
+    // not missing from the drive.
+    let online = matches!(
+        source.replica.state().link,
+        LinkState::Connected | LinkState::Connecting
+    );
+    if half && (online || answer["code"] == "not_found") {
+        return Err(not_here_yet());
+    }
+    Ok(answer)
 }
 
 /// The files module of every domain the person serves over `sources` (the

@@ -39,6 +39,8 @@ pub struct DomainSpec {
     rows: BTreeMap<(String, String), KeptRow>,
     /// Units the server refuses, as `(variable, value)`.
     refused: BTreeSet<(String, String)>,
+    /// Units whose first rows are never sent, as `(variable, value)`.
+    withheld: BTreeSet<(String, String)>,
     /// What `GET /<name>/connections` answers; `None`: no such route.
     pub connections: Option<Value>,
     unit_scopes: HashMap<String, Vec<(String, String)>>,
@@ -59,6 +61,7 @@ impl DomainSpec {
             config: Vec::new(),
             rows: BTreeMap::new(),
             refused: BTreeSet::new(),
+            withheld: BTreeSet::new(),
             connections: None,
             unit_scopes: HashMap::new(),
             registered: HashMap::new(),
@@ -229,11 +232,21 @@ impl StandInServer {
             .insert((variable.to_owned(), value.to_owned()));
     }
 
+    /// The first rows of `db`'s unit `value` of `variable` stay on their way.
+    pub fn withhold_unit(&self, db: &str, variable: &str, value: &str) {
+        let mut guard = self.shared.lock().unwrap();
+        let domain = guard.domains.get_mut(db).expect("known domain");
+        domain
+            .withheld
+            .insert((variable.to_owned(), value.to_owned()));
+    }
+
     /// The server gives every unit of `db` again.
     pub fn allow_units(&self, db: &str) {
         let mut guard = self.shared.lock().unwrap();
         let domain = guard.domains.get_mut(db).expect("known domain");
         domain.refused.clear();
+        domain.withheld.clear();
     }
 
     /// What `GET /<db>/connections` answers from now on.
@@ -681,6 +694,9 @@ fn sync_answer(shared: &Mutex<Shared>, db: &str, req: &Message) -> Option<Vec<u8
     }];
     for id in progress_ids {
         let scopes = domain.unit_scopes.get(&id).cloned().unwrap_or_default();
+        if scopes.iter().any(|scope| domain.withheld.contains(scope)) {
+            continue;
+        }
         if scopes.iter().any(|scope| domain.refused.contains(scope)) {
             frames.push(Frame::SubStart {
                 id,

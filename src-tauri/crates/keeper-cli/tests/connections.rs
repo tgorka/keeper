@@ -253,6 +253,16 @@ impl Hq {
         self.done("connections", &["claim", "--json", "--runner", "runner-1"])
     }
 
+    /// What another machine, under a client of its own, claims.
+    fn claimed_by(&self, runner: &str) -> Value {
+        let client = format!("connection-alpha.{runner}");
+        let claim = ["claim", "--json", "--runner", runner];
+        let (code, claimed) = answer(self.command("connections", &client, &claim));
+        assert_eq!(code, 0, "{claimed}");
+        assert!(claimed["run"].is_object(), "{claimed}");
+        claimed["run"].clone()
+    }
+
     /// The run in hand, or a panic.
     fn claimed(&self) -> (String, String, Value) {
         let run = self.claim()["run"].clone();
@@ -603,12 +613,31 @@ fn another_machine_takes_no_run() {
     let jobs = ["jobs.submit", "jobs.claim"].map(|operation| hq.asked(operation));
     assert_eq!(jobs, [0, 0]);
     // The machine it names now does not wait for that one.
-    let new = answer(hq.command(
-        "connections",
-        "connection-alpha.runner-2",
-        &["claim", "--json", "--runner", "runner-2"],
-    ));
-    assert_eq!(new.1["run"]["params"]["runner"], "runner-2", "{new:?}");
+    let new = hq.claimed_by("runner-2");
+    assert_eq!(new["params"]["runner"], "runner-2");
+}
+
+/// A run the former machine started and gave back is not the new machine's,
+/// though both come after the same last run: it starts one of its own.
+#[test]
+fn a_run_of_the_former_machine_is_not_the_new_one_s() {
+    let hq = Hq::new();
+    hq.configure("github", &document());
+    hq.ran(2.0);
+    let former = hq.claimed();
+    let away = "connection.sync.source_unavailable";
+    let failed = hq.finish(&former, &["--failed", away, "--sentence", "Away."]);
+    assert_eq!(failed.0, 0);
+    hq.configure("github", &github(|d| d.replace("runner-1", "runner-2")));
+    let new = hq.claimed_by("runner-2");
+    assert_ne!(new["job_id"], former.0);
+    let job = hq.job(new["job_id"].as_str().unwrap());
+    assert_eq!(job.input.unwrap()["params"]["runner"], "runner-2");
+    assert_eq!(hq.job(&former.0).state, JobState::Queued);
+    assert!(
+        hq.claim()["run"].is_null(),
+        "nor is it the former one's any more"
+    );
 }
 
 /// A run a person asked for comes before what is due, with what they asked;
@@ -674,6 +703,18 @@ fn a_failed_run_is_tried_again_only_when_the_source_was_away() {
         (job.state, job.error_code.as_deref()),
         (JobState::Queued, Some(away))
     );
+    // Not at once: an outage of a moment would use up every attempt.
+    let resting = hq.claim();
+    assert!(resting["run"].is_null());
+    let next = job.updated_at_ms + 5 * 60_000;
+    assert_eq!(resting["next_due_ms"], next);
+    let mut row = object(serde_json::to_value(&job).unwrap());
+    row.insert(
+        "updated_at_ms".to_owned(),
+        json!(job.updated_at_ms - 5 * 60_000),
+    );
+    hq.jobs.hub().put("jobs", row);
+    hq.publish();
     let again = hq.claimed();
     assert_eq!(again.0, run.0);
     let gone = "connection.sync.target_missing";
@@ -919,6 +960,50 @@ fn files_mirror_says_whether_to_try_again() {
     assert_eq!(hq.asked("jobs.submit"), 0, "no attempt is spent on it");
 }
 
+/// A runner's first call finds a drive whose rows are still arriving: nothing
+/// is taken for missing, no run is spent, and the next call goes on.
+#[test]
+fn a_drive_half_here_is_no_empty_one() {
+    let hq = Hq::new();
+    hq.configure("github", &document());
+    hq.standin
+        .withhold_unit(DOMAIN, "files_drive", "alpha/main");
+    let list = stage(&hq.dir.path().join("stage"), &[("a".to_owned(), "a")]);
+    let list = list.display().to_string();
+    let calls: [(&str, &[&str]); 3] = [
+        ("files", &["ls", "--json", "--entry", &hq.code]),
+        (
+            "files",
+            &[
+                "mirror",
+                "--json",
+                "--drive",
+                "main",
+                "--to",
+                &hq.code,
+                "--changes",
+                &list,
+            ],
+        ),
+        ("connections", &["claim", "--json", "--runner", "runner-1"]),
+    ];
+    for (module, words) in calls {
+        let mut words = words.to_vec();
+        words.extend(["--wait-ms", "400"]);
+        let (code, answer) = hq.ask(module, &words);
+        assert_eq!(
+            (code, &answer["code"]),
+            (1, &json!("not_here_yet")),
+            "{words:?}"
+        );
+    }
+    assert_eq!(hq.asked("jobs.submit") + hq.asked("files.change"), 0);
+    hq.standin.allow_units(DOMAIN);
+    let ls = hq.done("files", &["ls", "--json", "--entry", &hq.code]);
+    assert_eq!(ls["entries"], json!([]));
+    assert_eq!(hq.claimed().2["target_entry_id"], hq.code);
+}
+
 impl Hq {
     /// `files/code/app` with a file in it, and the map down to `files`.
     fn with_map(&self) -> String {
@@ -1019,6 +1104,26 @@ fn a_description_a_person_changed_stays() {
         let set = &graph.changes.last().unwrap()["ops"][0]["set"];
         assert_eq!(*set, json!({ "title": title }));
         assert_eq!(graph.nodes[&id]["description"], "My own words.");
+    }
+    // A folder somebody else put on the map, with no word about it: the source's
+    // words come with the mark of outside content.
+    let site = hq.files.mkdir("owner", &hq.code, "site");
+    hq.publish();
+    let theirs = {
+        let mut graph = hq.graph.lock().unwrap();
+        graph.seed(&hq.standin, &site, "Our site", "ada")
+    };
+    let nodes = json!([{"path": "site", "title": "site", "description": "From outside.",
+                        "url": "https://github.example/ada/site"}]);
+    assert_eq!(hq.end_with_nodes(&nodes).0, 0);
+    {
+        let graph = hq.graph.lock().unwrap();
+        let node = &graph.nodes[&theirs];
+        assert_eq!(
+            (&node["title"], &node["description"]),
+            (&json!("Our site"), &json!("From outside."))
+        );
+        assert_eq!(node["properties"]["okf:integrity"], "untrusted");
     }
     // With the title settled there is nothing left to say.
     let sent = hq.asked("graph.apply");

@@ -208,6 +208,12 @@
       "refused": "Branch"
     },
     {
+      "name": "a-token-where-a-key-stands",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA = \"x\"\n",
+      "refused": "document"
+    },
+    {
       "name": "a-table",
       "connection": "github",
       "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n\n[github]\napp = \"x\"\n",
@@ -320,6 +326,12 @@
       "name": "a-secret-with-a-query",
       "connection": "github",
       "text": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nsecret = \"op://runners/ada?attribute=otp\"\n",
+      "refused": "secret"
+    },
+    {
+      "name": "github-with-a-secret",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nsecret = \"op://runners/ada\"\n",
       "refused": "secret"
     },
     {

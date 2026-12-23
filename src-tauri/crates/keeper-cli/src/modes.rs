@@ -174,7 +174,7 @@ pub fn hold(state: &Path, holder: &str) -> Result<DataLock, Refusal> {
         .map_err(|error| Refusal::new("runtime", error.to_string(), EXIT_FAILURE))?;
     match runtime.block_on(lock_local(state, holder))? {
         Local::Locked(lock) => Ok(lock),
-        Local::Thin(_) => Err(Refusal::new("wire_off", SERVED_HERE, EXIT_PREREQUISITE)),
+        Local::Thin(_) => Err(Refusal::new("served_here", SERVED_HERE, EXIT_PREREQUISITE)),
     }
 }
 

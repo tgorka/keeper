@@ -280,7 +280,7 @@ travel data, generated from the key registry (`keeper-settings-api`) and never e
   `secret`, `include`, `branch`, `direction`, `every`, `runner`, `target`, `keep_days` and `trusted`.
   `keeper-settings-api::connections` reads it and `connections.vectors.json` pins every key. Any other
   key is refused, so is a value shaped like a credential under any key (`secret` is a reference,
-  `op://<vault>/<item>`), and so is a second document with a `target` the drive's other documents have,
+  `op://<vault>/<item>`, which a `github` document never has), and so is a second document with a `target` the drive's other documents have,
   names compared by their fold. The server judges a write by these rules after its own and refuses it
   `config.malformed`; a refusal names the key, never the value. A runner's credential holds no `dir`
   value, so it reads them at `GET <mount>/connections`, answered `{"connections": [{"name", "document",

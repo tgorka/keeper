@@ -179,7 +179,8 @@ pub struct Document {
     pub provider: Provider,
     /// A label for people, never a sign-in.
     pub account: String,
-    /// `op://<vault>/<item>`; `None`: the provider's token comes from a broker.
+    /// `op://<vault>/<item>`; `None`: the provider's token comes from a broker,
+    /// as GitHub's always does.
     pub secret: Option<String>,
     pub include: Vec<String>,
     /// GitHub's alone: `default` stands for each repository's own main branch.
@@ -237,6 +238,10 @@ pub fn parse(name: &str, text: &str) -> Result<Document, Refused> {
     let doc: Table =
         toml::from_str(text).map_err(|_| Refused::of(DOCUMENT, "it is not a TOML document"))?;
     if let Some(unknown) = doc.keys().filter(|key| !KEYS.contains(&key.as_str())).min() {
+        // A refusal is shown to people: a secret put where a key stands is not.
+        if is_credential(unknown) {
+            return Err(Refused::of(DOCUMENT, "a key of it looks like a credential"));
+        }
         return Err(Refused::of(unknown, "a connection has no such key"));
     }
     if let Some(key) = KEYS
@@ -275,6 +280,14 @@ pub fn parse(name: &str, text: &str) -> Result<Document, Refused> {
         return Err(Refused::of(
             "secret",
             "it must be a reference, op://<vault>/<item>, never the secret",
+        ));
+    }
+    if secret.is_some() && provider == Provider::Github {
+        // The runner's place for secrets holds other drives' sign-ins too: a
+        // document that could name one would read another domain's repositories.
+        return Err(Refused::of(
+            "secret",
+            "a GitHub connection has none; its runner has a sign-in of its own",
         ));
     }
     let include = include(&doc, provider)?;
@@ -544,12 +557,14 @@ fn include(doc: &Table, provider: Provider) -> Result<Vec<String>, Refused> {
         .collect()
 }
 
+fn is_credential(text: &str) -> bool {
+    credential_shaped(text).is_some() || COMPILED.iter().any(|shape| shape.is_match(text))
+}
+
 /// Whether any text in `value` has the shape of a credential.
 fn looks_like_a_credential(value: &Value) -> bool {
     match value {
-        Value::String(text) => {
-            credential_shaped(text).is_some() || COMPILED.iter().any(|shape| shape.is_match(text))
-        }
+        Value::String(text) => is_credential(text),
         Value::Array(items) => items.iter().any(looks_like_a_credential),
         Value::Table(table) => table.values().any(looks_like_a_credential),
         _ => false,

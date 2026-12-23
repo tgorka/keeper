@@ -121,13 +121,12 @@ fn bring(args: &Args, mirror: &MirrorArgs) -> Result<Value, Value> {
     answer
 }
 
-/// Why a state cannot be held, as an answer: another command on it ends, and
-/// a directory of somebody else's never becomes this one's.
+/// Why a state cannot be held, as an answer: another command on it ends, but
+/// one a listener serves, or that is somebody else's, never becomes this one's.
 pub(crate) fn busy(refusal: &crate::modes::Refusal) -> Value {
-    let code = if refusal.error == "state_not_ours" {
-        "config"
-    } else {
-        "busy"
+    let code = match refusal.error.as_str() {
+        "state_not_ours" | "served_here" => "config",
+        _ => "busy",
     };
     failure(code, &refusal.detail)
 }

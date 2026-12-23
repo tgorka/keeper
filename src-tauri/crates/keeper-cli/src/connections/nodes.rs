@@ -405,6 +405,12 @@ fn plan(
         if set == NodeFields::default() && set_properties.is_empty() {
             return Ok(Planned::Nothing);
         }
+        // The source's words are marked as such on a node made by somebody
+        // else too, and on one that was made while the source was trusted.
+        let marked = node.properties.get(INTEGRITY).and_then(Value::as_str) == Some(UNTRUSTED);
+        if set != NodeFields::default() && !document.trusted && !marked {
+            set_properties.insert(INTEGRITY.to_owned(), json!(UNTRUSTED));
+        }
         return Ok(Planned::Ops(vec![ChangeOp::UpdateNode {
             id: node.id,
             expected_revision: node.revision,

@@ -26,7 +26,7 @@
 //!
 //! Exit codes: `0` done · `1` may succeed later · `2` refused, the same call
 //! never will · `4` the end of a run waits in the queue and goes out with the
-//! next command.
+//! next `claim`.
 
 mod nodes;
 
@@ -61,6 +61,10 @@ const POLL: Duration = Duration::from_millis(20);
 const CLAIM_WAIT: Duration = Duration::from_secs(15);
 /// The most bytes read of a result or a nodes file.
 const FILE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// The failure after which the same run is tried again.
+const SOURCE_AWAY: &str = "connection.sync.source_unavailable";
+/// How long it is let rest after its first attempt; twice that after its second.
+const RETRY_PAUSE_MS: u64 = 5 * 60 * 1_000;
 /// The drive a connection's target is in, where a domain has several.
 const MAIN_DRIVE: &str = "main";
 
@@ -515,8 +519,8 @@ fn since(open: &OpenRun) -> u64 {
     }
 }
 
-/// The job id of the run after `last`: the same for everybody who sees the
-/// same last run, so one run is started however many ask. Without a last run
+/// The job id of the run after `last` on the document's runner: the same for
+/// everybody who sees the same last run, so one run is started however many ask. Without a last run
 /// it is this document's first one of the month.
 fn next_job_id(
     domain: &str,
@@ -533,7 +537,9 @@ fn next_job_id(
             json!(document)
         ),
     };
-    let digest = Sha256::digest(format!("{domain}\n{name}\n{after}").as_bytes());
+    // Another machine's run is another run, even after the same last one.
+    let runner = &document.runner;
+    let digest = Sha256::digest(format!("{domain}\n{name}\n{runner}\n{after}").as_bytes());
     let mut random = [0_u8; 16];
     random[6..].copy_from_slice(&digest[..10]);
     let at = last.and_then(|run| run.job.ended_at_ms).unwrap_or(0);
@@ -727,6 +733,8 @@ impl Domain {
     }
 
     fn claim(&self, runner: &str) -> Result<Value, Value> {
+        let now = now_ms();
+        self.flush(now)?;
         let documents = self.documents()?;
         let mine: BTreeMap<&str, &Document> = documents
             .iter()
@@ -736,8 +744,6 @@ impl Domain {
         if mine.is_empty() {
             return Ok(json!({"run": null, "next_due_ms": null}));
         }
-        let now = now_ms();
-        self.flush(now)?;
         let runs = self.runs(now)?;
         // The end of a run the server took, and whose row is not here yet: its
         // connection waits for the next call.
@@ -763,12 +769,19 @@ impl Domain {
                     && run.runner == runner
                     && !run.job.state.is_terminal()
                     && !ending.contains(&run.job.id)
+                    && rested_ms(&run.job) <= now
                     // Its own attempt of before was cut: this machine runs one
                     // at a time, so nobody is at it any more.
                     && (!run.is_held(now)
                         || run.claim.as_ref().is_some_and(|c| self.jobs.is_mine(c)))
             });
             candidates.extend(waiting.map(|run| (0, run.job.submitted_at_ms, *name, Some(run))));
+            let resting = runs
+                .iter()
+                .filter(|run| run.connection == *name && run.runner == runner)
+                .map(|run| rested_ms(&run.job))
+                .filter(|at| *at > now);
+            next = next.into_iter().chain(resting).min();
             if state.open.is_none() {
                 let written = documents.get(*name).and_then(|kept| kept.written_ms);
                 let at = contract::due_ms(document.every, &state, written);
@@ -1003,6 +1016,17 @@ fn folder_at(files: &Files, drive: &str, path: &str) -> Result<Option<String>, V
         Ok(entry) if entry.kind == Kind::Dir && !entry.is_root() => Ok(Some(entry.id)),
         Ok(_) | Err(FilesError::NotFound(_) | FilesError::PathRefused(_)) => Ok(None),
         Err(error) => Err(files_failure(&error)),
+    }
+}
+
+/// When a run the source was away for may be tried again: some minutes after
+/// each attempt, so that an outage of a moment does not use up every one.
+fn rested_ms(job: &Job) -> u64 {
+    if job.state == JobState::Queued && job.error_code.as_deref() == Some(SOURCE_AWAY) {
+        let pause = RETRY_PAUSE_MS.saturating_mul(u64::from(job.attempt));
+        job.updated_at_ms.saturating_add(pause)
+    } else {
+        0
     }
 }
 

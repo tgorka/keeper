@@ -27,7 +27,7 @@ target = "files/code"
 | `version` | `1` | refused |
 | `provider` | `github`, `google` or `omi` | refused |
 | `account` | a label of 1 to 64 characters, for people | refused |
-| `secret` | where the source's secret is kept: `op://<vault>/<item>`, never the secret | the provider's token comes from a broker |
+| `secret` | where the source's secret is kept: `op://<vault>/<item>`, never the secret; refused for `github`, whose runner has a sign-in of its own | the provider's token comes from a broker |
 | `include` | 1 to 500 lines: `<owner>/*` or `<owner>/<repository>` with an optional `@<branch>`; `file:<id>`, `folder:<id>`, `contacts` or `calendar:<id>`; `*` for `omi` | refused |
 | `branch` | GitHub alone: `default`, each repository's own main branch, or a name | `default` |
 | `direction` | `in`, or `both` for `google` | `in` |
@@ -38,7 +38,7 @@ target = "files/code"
 | `trusted` | whether agents may read the copy as the drive's own words | `false` |
 
 Any other key is refused, and so is a value that looks like a credential, wherever it stands. No two connections
-write one folder. A refusal names the key and never repeats its value.
+have one target. A refusal names the key and never repeats its value.
 
 The target is in the domain's only drive, or in the one named `main` when it has several. The folder must be there:
 a runner makes folders below it, never the target itself.
@@ -52,8 +52,8 @@ machine, a run that waits for the former one is passed over.
 
 ## The commands
 
-Each takes `--state --url --database --actor --client --token-file` before or after its verb and, with `--json`,
-prints one JSON line. The token is read from the file alone, which only its owner may read (`0600`). Give
+Each takes `--state --url --database --actor --client --token-file` before its verb and, with `--json`, prints one
+JSON line. The token is read from the file alone, which only its owner may read (`0600`). Give
 `connections` and `files` a state folder each: a command holds its folder while it runs, and a run is renewed while
 its files go up.
 
@@ -67,7 +67,11 @@ its files go up.
 | `keeper-cli connections finish --job <id> --attempt <id> --failed <code> --sentence <text>` | `{"finished": true}` |
 
 Exit codes: `0` done, `1` may succeed later, `2` refused and always will be, `4` the end of the run waits and goes
-out with the next command. A refusal's line is `{"ok": false, "code", "error"}`.
+out with the next `claim`. A refusal's line is `{"ok": false, "code", "error"}`; words that are no command are answered
+`"error": "usage"` and no `code`.
+
+While the drive's rows are still arriving, as on a runner's first call, a command answers `not_here_yet` with `1` and
+the next call goes on from there. So does `files ls --entry`: a folder half here must not look as if files were gone.
 
 - `document` holds every key, what the text leaves out filled in. `target_entry_id` is `null` when the folder is not
   there.
@@ -75,8 +79,9 @@ out with the next command. A refusal's line is `{"ok": false, "code", "error"}`.
   never ran when nobody can say since when it is due; that one is never called late.
 - A run is this machine's for 360 seconds after `claim` and after each `renew`. A run that was cut is claimed again
   under the same job: at once by the same client, by another when its time is over. It has three attempts.
-- Of the failures, `connection.sync.source_unavailable` gives the run back while it has attempts left; `.signed_out`,
-  `.document_refused`, `.target_missing` and `.drive_refused` end it.
+- Of the failures, `connection.sync.source_unavailable` gives the run back while it has attempts left, to be claimed
+  again after five minutes, then after ten; `.signed_out`, `.document_refused`, `.target_missing` and `.drive_refused`
+  end it.
 
 ## The change list
 
@@ -100,7 +105,10 @@ removed. An item may carry `over`, a content id: it then replaces or removes the
 - **What cannot stand in a drive is skipped with its reason:** a link, a name the drive does not take, one that
   differs from another only in case, one that is taken by a folder.
 - **What goes, goes first.** A folder the removals leave empty is dropped, unless somebody else made or renamed it.
-  So a folder renamed only in case, and a file where a folder stood, arrive in one list.
+  So a folder renamed only in case, and a file where a folder stood, arrive in one list. A folder that cannot be
+  dropped, because something else is in it, keeps its name and takes the files as it is.
+- **`complete` goes by folders too.** A folder somebody else made or renamed is theirs with all that is in it: what
+  the list does not name there stays, and is told as `changed_here`.
 - **At most 128 files and folders are one change,** each folder before what is in it. A list that was cut is given
   again: what stands already is `unchanged` and is not sent. Every change of one call shares one change set, and each
   can be reversed in keeper.
@@ -110,4 +118,5 @@ removed. An item may carry `over`, a content id: it then replaces or removes the
 `{"nodes": [{"path", "title", "description", "url"}]}` gives folders below the target a place on the map: each one
 collection under the nearest folder that is on it, with the source's address in `okf:resource`. A node that says this
 already is not written. A title or a description somebody else wrote stays, and a node taken off the map is not put
-back. A folder with no place there, or one the graph refuses, is told as skipped in the run's result, and the run ends.
+back. While the document does not say `trusted`, words the run writes carry the mark of outside content. A folder with
+no place there, or one the graph refuses, is told as skipped in the run's result, and the run ends.

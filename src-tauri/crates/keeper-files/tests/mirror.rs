@@ -586,26 +586,139 @@ fn what_cannot_stand_in_a_drive_is_skipped_with_its_reason() {
     assert_eq!(world.holds(), holds(&[("app/ok", b"ok")]));
 }
 
-/// A name that stands already in another case keeps its place, and so does a
-/// folder where a file would go.
+/// A file that stands already in another case keeps its place, a folder in
+/// another case is gone into, and a file somebody gave another name is theirs.
 #[test]
 fn a_name_that_stands_in_another_case_keeps_its_place() {
     let world = World::new();
     let runner = world.runner(&[&world.code]);
-    let first = [world.put("Readme.md", b"one"), world.put("docs/a", b"a")];
+    let first = [
+        world.put("Readme.md", b"one"),
+        world.put("docs/a", b"a"),
+        world.put("Notes", b"one"),
+    ];
     runner.done(&world, &world.list(&first));
+    let notes = world.entry_at("Notes");
+    world
+        .server
+        .move_entry(PERSON, &notes, &world.code, "NOTES");
     let next = [
         world.put("README.md", b"two"),
         world.put("Docs/b", b"b"),
         world.put("docs", b"a file"),
+        world.put("DOCS/c", b"another spelling"),
+        world.put("Notes", b"two"),
     ];
     let report = runner.done(&world, &world.list(&next));
-    assert_eq!((report.skipped.len(), report.added), (3, 0));
-    assert_eq!(report.skipped[2].reason, "a folder stands in its place");
-    assert_eq!(
-        world.holds(),
-        holds(&[("Readme.md", b"one"), ("docs/a", b"a")])
+    let skipped: Vec<&str> = report.skipped.iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(skipped, ["README.md", "docs", "DOCS/c"]);
+    assert_eq!(report.skipped[1].reason, "a folder stands in its place");
+    assert_eq!(kinds(&report), [("Notes", ConflictKind::ChangedHere)]);
+    let whole = holds(&[
+        ("NOTES", b"one"),
+        ("Readme.md", b"one"),
+        ("docs/a", b"a"),
+        ("docs/b", b"b"),
+    ]);
+    assert_eq!(world.holds(), whole);
+}
+
+/// A folder renamed only in case that cannot be dropped, because somebody
+/// else's file is in it: nothing is taken away, what changed still arrives in
+/// the folder that stands, and the same list again writes nothing.
+#[test]
+fn a_folder_in_another_case_that_must_stay_loses_nothing() {
+    let world = World::new();
+    let runner = world.runner(&[&world.code]);
+    let first = [
+        world.put("docs/a", b"a"),
+        world.put("docs/deep/b", b"b"),
+        world.put("docs/old", b"old"),
+    ];
+    runner.done(&world, &world.list(&first));
+    let note = world.store.seed(b"note");
+    let docs = world.entry_at("docs");
+    world.server.create_file(PERSON, &docs, "note.md", &note, 4);
+    let next = world.list(&[
+        removed("docs/a"),
+        removed("docs/deep/b"),
+        removed("docs/old"),
+        world.put("Docs/a", b"a"),
+        world.put("Docs/deep/b", b"b, changed"),
+        world.put("Docs/new", b"new"),
+    ]);
+    let report = runner.done(&world, &next);
+    let counts = (
+        report.added,
+        report.changed,
+        report.removed,
+        report.unchanged,
     );
+    assert_eq!(counts, (1, 1, 1, 1));
+    assert_eq!((&report.skipped, &report.conflicts), (&vec![], &vec![]));
+    let whole = holds(&[
+        ("docs/a", b"a"),
+        ("docs/deep/b", b"b, changed"),
+        ("docs/new", b"new"),
+        ("docs/note.md", b"note"),
+    ]);
+    assert_eq!(world.holds(), whole);
+    let events = world.server.events().len();
+    assert_eq!(runner.done(&world, &next).unchanged, 3);
+    assert_eq!(world.server.events().len(), events);
+
+    // Once the note is gone the source's own changes go on, by its spelling.
+    world
+        .server
+        .delete_entry(PERSON, &world.entry_at("docs/note.md"));
+    let last = world.list(&[
+        removed("Docs/a"),
+        removed("Docs/new"),
+        removed("Docs/deep/b"),
+    ]);
+    assert_eq!(runner.done(&world, &last).removed, 3);
+    assert_eq!((world.holds(), world.folders()), (Holds::new(), vec![]));
+}
+
+/// One path twice over a file that stands is one change, not a refused one.
+#[test]
+fn a_path_named_twice_is_brought_once() {
+    let world = World::new();
+    let runner = world.runner(&[&world.code]);
+    runner.done(&world, &world.list(&[world.put("a", b"one")]));
+    let mut twice = world.put("a", b"three");
+    twice["path"] = json!("a");
+    let list = world.list(&[world.put("a", b"two"), twice]);
+    for changed in [1, 0] {
+        let report = runner.done(&world, &list);
+        assert_eq!((report.changed, report.skipped.len()), (changed, 1));
+        assert_eq!(report.skipped[0].reason, "the list names it twice");
+    }
+    assert_eq!(world.holds(), holds(&[("a", b"two")]));
+}
+
+/// A person takes a folder out of the copy while its bytes are on their way:
+/// the folder is theirs where they put it, and the copy is made whole again.
+#[test]
+fn a_folder_taken_out_meanwhile_is_made_again() {
+    let world = World::new();
+    let runner = world.runner(&[&world.code]);
+    runner.done(&world, &world.list(&[world.put("app/a", b"one")]));
+    let (server, app) = (Arc::downgrade(&world.server), world.entry_at("app"));
+    let (files, once) = (world.files.clone(), AtomicBool::new(false));
+    world.grants_while(move || {
+        if !once.swap(true, Ordering::SeqCst) {
+            let server = server.upgrade().unwrap();
+            server.move_entry(PERSON, &app, &files, "mine");
+        }
+        true
+    });
+    let report = runner.done(&world, &world.list(&[world.put("app/a", b"two")]));
+    assert_eq!((report.added, report.changed), (1, 0));
+    assert_eq!(world.holds(), holds(&[("app/a", b"two")]));
+    let mine = world.server.entries();
+    let mine = mine.iter().find(|e| e.name == "mine").unwrap();
+    assert_eq!(mine.lifecycle, Lifecycle::Live);
 }
 
 /// A complete list takes away what it does not name, but only what this tool
@@ -653,11 +766,21 @@ fn a_complete_list_removes_only_what_the_tool_wrote_last() {
     assert_eq!(world.holds(), left);
     assert_eq!(world.folders(), ["app", "old"]);
 
+    // A folder somebody made or renamed is theirs with all that is in it.
+    let old = world.entry_at("old");
+    world.server.move_entry(PERSON, &old, &world.code, "theirs");
+    let inside = [world.put("theirs/ours", b"brought")];
+    runner.done(&world, &world.list(&inside));
+
     // Nothing listed at all: the tool's own files go, the person's stay.
     let nothing = parse(&json!({"version": 1, "complete": true, "items": []}));
     let report = runner.done(&world, &nothing);
-    assert_eq!((report.removed, report.conflicts.len()), (2, 2));
-    let left = holds(&[("app/notes.md", b"theirs"), ("old/edited", b"mine")]);
+    assert_eq!((report.removed, report.conflicts.len()), (2, 3));
+    let left = holds(&[
+        ("app/notes.md", b"theirs"),
+        ("theirs/edited", b"mine"),
+        ("theirs/ours", b"brought"),
+    ]);
     assert_eq!(world.holds(), left);
     let beside = world.server.entries();
     assert!(beside

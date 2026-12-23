@@ -13,6 +13,10 @@
 //!   item that names the content it replaces (`over`) is held to that content
 //!   instead, whoever wrote it. The revision goes with every operation, so a
 //!   change made meanwhile is met by the server and judged again here.
+//! - **A folder is one folder in any case.** Where the list spells a standing
+//!   folder in another case, a folder this caller emptied is made again under
+//!   the new name; one that something else keeps standing is gone into as it
+//!   is. So nothing of a list is taken away without the rest arriving.
 //! - **Nothing is kept here.** A run that is killed is continued by giving the
 //!   same list again: what stands already writes nothing.
 //!
@@ -54,6 +58,8 @@ const STALLS: u32 = 4;
 const RESENDS: u32 = 4;
 /// The waits before a large file's placement is asked for again.
 const PLACEMENT_WAITS_MS: [u64; 7] = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
+/// What a refused grant is told as, whatever it was refused for.
+const CREDENTIAL_REFUSED: &str = "sync.credential_refused";
 /// The store's word for an upload whose target is no longer there.
 const UNKNOWN_TARGET: &str = "files.invalid_request";
 
@@ -197,6 +203,8 @@ struct Child {
     dir: bool,
     /// `None` for what this plan makes.
     held: Option<Held>,
+    /// Whether a line of the list was placed here.
+    named: bool,
 }
 
 /// Where the bytes of a new or changed file go up for.
@@ -255,6 +263,8 @@ struct Tree<'f> {
     files: &'f Files,
     root: String,
     folders: HashMap<String, BTreeMap<String, Child>>,
+    /// How the list spells each standing folder it brings files to.
+    spelled: HashMap<String, String>,
 }
 
 impl Tree<'_> {
@@ -267,18 +277,36 @@ impl Tree<'_> {
         Ok(self.folders.entry(id.to_owned()).or_default())
     }
 
-    /// The folder holding the last of `names`, when every folder on the way
-    /// stands under exactly that name.
-    fn folder_of(&mut self, names: &[String]) -> Result<Option<String>, FilesError> {
+    /// The folder holding the last of `names`, and whether every folder on the
+    /// way stands under exactly that name or only under its fold.
+    fn way(&mut self, names: &[String]) -> Result<Option<(String, bool)>, FilesError> {
         let mut at = self.root.clone();
+        let mut exact = true;
         for name in names.split_last().map_or(&[][..], |(_, above)| above) {
             match self.of(&at)?.get(&fold(name)) {
-                Some(child) if child.dir && child.name == *name => at = child.id.clone(),
+                Some(child) if child.dir => {
+                    exact &= child.name == *name;
+                    at.clone_from(&child.id);
+                }
                 _ => return Ok(None),
             }
         }
-        Ok(Some(at))
+        Ok(Some((at, exact)))
     }
+}
+
+/// Where a path puts its file: the folds of its folders, and its own name.
+fn place<'n>(names: impl DoubleEndedIterator<Item = &'n str>) -> String {
+    let mut names = names.rev();
+    let mut place = names.next().unwrap_or_default().to_owned();
+    for folder in names {
+        place = format!("{}/{place}", fold(folder));
+    }
+    place
+}
+
+fn place_of(names: &[String]) -> String {
+    place(names.iter().map(String::as_str))
 }
 
 fn delete(entry: &Entry) -> WireOp {
@@ -363,6 +391,7 @@ impl Files {
         let mut up = HashSet::new();
         let mut unlisted_removed = 0;
         let mut stalls = 0;
+        let mut refused_before = false;
         let unlisted = loop {
             // Asked again every time: the target may have gone meanwhile.
             self.mirror_target(drive, to)?;
@@ -370,12 +399,20 @@ impl Files {
             let mut moved = false;
             let mut some = false;
             for batch in batches(steps) {
-                if matches!(
-                    self.mirror_batch(&batch, &change_set, &mut up)?,
-                    Went::Moved
-                ) {
-                    moved = true;
-                    break;
+                match self.mirror_batch(&batch, &change_set, &mut up) {
+                    Ok(Went::Through) => {}
+                    Ok(Went::Moved) => {
+                        moved = true;
+                        break;
+                    }
+                    // Somebody may have moved a folder out of the target since
+                    // it was planned: said twice of rows heard anew, it is so.
+                    Err(error) if is_outside(&error) && (some || !refused_before) => {
+                        refused_before = true;
+                        moved = true;
+                        break;
+                    }
+                    Err(error) => return Err(error),
                 }
                 some = true;
                 for step in batch {
@@ -462,6 +499,7 @@ impl Files {
                     name: entry.name.clone(),
                     dir: entry.kind == Kind::Dir,
                     held: Some(Held { entry, ours }),
+                    named: false,
                 });
         }
         Ok(children)
@@ -478,79 +516,27 @@ impl Files {
         wanted: &[Option<Wanted>],
         marks: &mut [Mark],
     ) -> Result<(Vec<Step>, Vec<MirrorConflict>), FilesError> {
-        let mut tree = Tree {
-            files: self,
-            root: to.to_owned(),
-            folders: HashMap::new(),
-        };
-        let mut steps = Vec::new();
-        let mut unlisted = Vec::new();
-        // Folders a removal may leave empty, by their names.
-        let mut emptied: BTreeSet<Vec<String>> = BTreeSet::new();
-        for (n, wanted) in wanted.iter().enumerate() {
-            let Some(Wanted {
-                names,
-                staged: None,
-            }) = wanted
-            else {
-                continue;
+        // Removals of a file that comes back in the same, standing folder.
+        let mut stay = HashSet::new();
+        loop {
+            let mut plan = Plan {
+                tree: Tree {
+                    files: self,
+                    root: to.to_owned(),
+                    folders: HashMap::new(),
+                    spelled: HashMap::new(),
+                },
+                steps: Vec::new(),
+                marks: marks.to_vec(),
+                unlisted: Vec::new(),
             };
-            emptied.extend((1..names.len()).map(|depth| names[..depth].to_vec()));
-            if matches!(marks[n], Mark::Open) {
-                let item = &list.items[n];
-                match removal(&mut tree, item, names)? {
-                    Ok(op) => steps.push(Step {
-                        settles: Some((n, Mark::Removed)),
-                        ..Step::of(op)
-                    }),
-                    Err(mark) => marks[n] = mark,
-                }
+            let stuck = plan.make(list, wanted, &stay)?;
+            if stuck.is_empty() {
+                marks.clone_from_slice(&plan.marks);
+                return Ok((plan.steps, plan.unlisted));
             }
+            stay.extend(stuck);
         }
-        if list.complete {
-            let listed = list.items.iter().map(|item| item.path.as_str()).collect();
-            sweep(
-                &mut tree,
-                to,
-                &mut Vec::new(),
-                &listed,
-                &mut steps,
-                &mut unlisted,
-                &mut emptied,
-            )?;
-        }
-        // A folder the list still fills is not dropped only to be made again.
-        let filled: HashSet<&[String]> = wanted
-            .iter()
-            .flatten()
-            .filter(|wanted| wanted.staged.is_some())
-            .flat_map(|wanted| (1..wanted.names.len()).map(|depth| &wanted.names[..depth]))
-            .collect();
-        let mut emptied: Vec<Vec<String>> = emptied
-            .into_iter()
-            .filter(|names| !filled.contains(names.as_slice()))
-            .collect();
-        emptied.sort_by_key(|names| std::cmp::Reverse(names.len()));
-        for names in emptied {
-            steps.extend(drop_empty(&mut tree, &names)?.map(Step::of));
-        }
-        for (n, wanted) in wanted.iter().enumerate() {
-            let Some(Wanted {
-                names,
-                staged: Some(staged),
-            }) = wanted
-            else {
-                continue;
-            };
-            if matches!(marks[n], Mark::Open) {
-                if let Some(mark) =
-                    arrival(&mut tree, n, &list.items[n], names, staged, &mut steps)?
-                {
-                    marks[n] = mark;
-                }
-            }
-        }
-        Ok((steps, unlisted))
     }
 
     /// Bring a batch's bytes to the store, then send its operations as one
@@ -636,6 +622,185 @@ impl Files {
     }
 }
 
+/// Whether `error` says that something lies outside what this caller may
+/// write.
+fn is_outside(error: &FilesError) -> bool {
+    match error {
+        FilesError::Refused { code, .. } => {
+            matches!(code, Code::OutsideRoots | Code::Forbidden)
+        }
+        FilesError::Replica(ReplicaError::Remote { code, .. }) => code == CREDENTIAL_REFUSED,
+        _ => false,
+    }
+}
+
+/// A list planned against the tree.
+struct Plan<'f> {
+    tree: Tree<'f>,
+    steps: Vec<Step>,
+    marks: Vec<Mark>,
+    unlisted: Vec<MirrorConflict>,
+}
+
+impl Plan<'_> {
+    /// Plan the open items; `stay` names removals that are none. The answer
+    /// names more of those: the files whose folder keeps standing, and which
+    /// the list brings to that very folder in another case.
+    fn make(
+        &mut self,
+        list: &ChangeList,
+        wanted: &[Option<Wanted>],
+        stay: &HashSet<usize>,
+    ) -> Result<Vec<usize>, FilesError> {
+        let arriving: HashMap<String, &[String]> = wanted
+            .iter()
+            .flatten()
+            .filter(|wanted| wanted.staged.is_some())
+            .map(|wanted| (place_of(&wanted.names), wanted.names.as_slice()))
+            .collect();
+        // Folders a removal may leave empty, by their names.
+        let mut emptied: BTreeSet<Vec<String>> = BTreeSet::new();
+        let mut returning = Vec::new();
+        for (n, wanted) in wanted.iter().enumerate() {
+            let Some(Wanted {
+                names,
+                staged: None,
+            }) = wanted
+            else {
+                continue;
+            };
+            if stay.contains(&n) {
+                self.marks[n] = Mark::Nothing;
+                continue;
+            }
+            emptied.extend((1..names.len()).map(|depth| names[..depth].to_vec()));
+            if !matches!(self.marks[n], Mark::Open) {
+                continue;
+            }
+            let returns = arriving.get(&place_of(names));
+            match removal(&mut self.tree, &list.items[n], names, returns.is_some())? {
+                Ok(op) => {
+                    // The folder that is spelled anew, and one name below it.
+                    let anew =
+                        returns.and_then(|to| names.iter().zip(*to).position(|(a, b)| a != b));
+                    if let Some(depth) = anew {
+                        returning.push((n, &names[..names.len().min(depth + 2)]));
+                    }
+                    self.steps.push(Step {
+                        settles: Some((n, Mark::Removed)),
+                        ..Step::of(op)
+                    });
+                }
+                Err(mark) => self.marks[n] = mark,
+            }
+        }
+        if list.complete {
+            let listed = list.items.iter().map(|item| place(item.path.split('/')));
+            let mut sweep = Sweep {
+                listed: listed.collect(),
+                at: Vec::new(),
+                emptied: &mut emptied,
+            };
+            let root = self.tree.root.clone();
+            self.sweep(&root, false, &mut sweep)?;
+        }
+        // A folder the list still fills is not dropped only to be made again.
+        let filled: HashSet<&[String]> = wanted
+            .iter()
+            .flatten()
+            .filter(|wanted| wanted.staged.is_some())
+            .flat_map(|wanted| (1..wanted.names.len()).map(|depth| &wanted.names[..depth]))
+            .collect();
+        let mut emptied: Vec<Vec<String>> = emptied
+            .into_iter()
+            .filter(|names| !filled.contains(names.as_slice()))
+            .collect();
+        emptied.sort_by_key(|names| std::cmp::Reverse(names.len()));
+        for names in emptied {
+            let dropped = drop_empty(&mut self.tree, &names)?;
+            self.steps.extend(dropped.map(Step::of));
+        }
+        let mut stuck = Vec::new();
+        for (n, folder) in returning {
+            if self.tree.way(folder)?.is_some() {
+                stuck.push(n);
+            }
+        }
+        if !stuck.is_empty() {
+            return Ok(stuck);
+        }
+        for (n, wanted) in wanted.iter().enumerate() {
+            let Some(Wanted {
+                names,
+                staged: Some(staged),
+            }) = wanted
+            else {
+                continue;
+            };
+            if matches!(self.marks[n], Mark::Open) {
+                let (tree, steps) = (&mut self.tree, &mut self.steps);
+                if let Some(mark) = arrival(tree, n, &list.items[n], names, staged, steps)? {
+                    self.marks[n] = mark;
+                }
+            }
+        }
+        Ok(stuck)
+    }
+
+    /// Below the folder `id`: every file no line names goes if this caller
+    /// wrote it last, and is a conflict otherwise. A folder somebody else made
+    /// or renamed is theirs with all that is in it.
+    fn sweep(&mut self, id: &str, theirs: bool, of: &mut Sweep<'_>) -> Result<(), FilesError> {
+        let mut below = Vec::new();
+        let mut gone = Vec::new();
+        for (key, child) in self.tree.of(id)?.iter() {
+            let Some(held) = &child.held else { continue };
+            if child.dir {
+                below.push((child.id.clone(), child.name.clone(), theirs || !held.ours));
+                continue;
+            }
+            of.at.push(child.name.clone());
+            let (here, path) = (place_of(&of.at), of.at.join("/"));
+            of.at.pop();
+            if of.listed.contains(&here) {
+                continue;
+            }
+            if theirs || !held.ours {
+                self.unlisted.push(MirrorConflict {
+                    path,
+                    entry_id: Some(held.entry.id.clone()),
+                    kind: ConflictKind::ChangedHere,
+                });
+                continue;
+            }
+            self.steps.push(Step {
+                unlisted: true,
+                ..Step::of(delete(&held.entry))
+            });
+            gone.push(key.clone());
+        }
+        for key in gone {
+            self.tree.of(id)?.remove(&key);
+        }
+        for (id, name, theirs) in below {
+            of.at.push(name);
+            of.emptied.insert(of.at.clone());
+            self.sweep(&id, theirs, of)?;
+            of.at.pop();
+        }
+        Ok(())
+    }
+}
+
+/// What a sweep goes by.
+struct Sweep<'e> {
+    /// The places the list names.
+    listed: HashSet<String>,
+    /// Where it is.
+    at: Vec<String>,
+    emptied: &'e mut BTreeSet<Vec<String>>,
+}
+
 /// Each item's names and staged bytes; an item that cannot stand in a drive is
 /// marked and `None`.
 fn wanted(
@@ -695,15 +860,21 @@ fn wanted(
     Ok(out)
 }
 
-/// The operation that removes `item`, or what it is marked with.
+/// The operation that removes `item`, or what it is marked with. `returns`:
+/// the list brings a file to the same place, so one that stands there under
+/// the other spelling is that file.
 fn removal(
     tree: &mut Tree<'_>,
     item: &ChangeItem,
     names: &[String],
+    returns: bool,
 ) -> Result<Result<WireOp, Mark>, FilesError> {
-    let Some((folder, name)) = tree.folder_of(names)?.zip(names.last()) else {
+    let Some(((folder, exact), name)) = tree.way(names)?.zip(names.last()) else {
         return Ok(Err(Mark::Nothing));
     };
+    if returns && !exact {
+        return Ok(Err(Mark::Nothing));
+    }
     let key = fold(name);
     let children = tree.of(&folder)?;
     let Some(held) = children
@@ -739,68 +910,17 @@ fn conflict(item: &ChangeItem, entry: Option<&Entry>, kind: ConflictKind) -> Mar
     })
 }
 
-/// Below the folder `id`, whose names are `at`: every file no line names goes
-/// if this caller wrote it last, and is a conflict otherwise.
-fn sweep(
-    tree: &mut Tree<'_>,
-    id: &str,
-    at: &mut Vec<String>,
-    listed: &HashSet<&str>,
-    steps: &mut Vec<Step>,
-    unlisted: &mut Vec<MirrorConflict>,
-    emptied: &mut BTreeSet<Vec<String>>,
-) -> Result<(), FilesError> {
-    let mut below = Vec::new();
-    let mut gone = Vec::new();
-    for (key, child) in tree.of(id)?.iter() {
-        if child.dir {
-            below.push((child.id.clone(), child.name.clone()));
-            continue;
-        }
-        let Some(held) = &child.held else { continue };
-        at.push(child.name.clone());
-        let path = at.join("/");
-        at.pop();
-        if listed.contains(path.as_str()) {
-            continue;
-        }
-        if let Some(kind) = stays(held, None) {
-            unlisted.push(MirrorConflict {
-                path,
-                entry_id: Some(held.entry.id.clone()),
-                kind,
-            });
-            continue;
-        }
-        steps.push(Step {
-            unlisted: true,
-            ..Step::of(delete(&held.entry))
-        });
-        gone.push(key.clone());
-    }
-    for key in gone {
-        tree.of(id)?.remove(&key);
-    }
-    for (id, name) in below {
-        at.push(name);
-        emptied.insert(at.clone());
-        sweep(tree, &id, at, listed, steps, unlisted, emptied)?;
-        at.pop();
-    }
-    Ok(())
-}
-
 /// The operation that drops the folder `names`, if nothing is left in it and
 /// it is this caller's.
 fn drop_empty(tree: &mut Tree<'_>, names: &[String]) -> Result<Option<WireOp>, FilesError> {
-    let Some((parent, name)) = tree.folder_of(names)?.zip(names.last()) else {
+    let Some(((parent, _), name)) = tree.way(names)?.zip(names.last()) else {
         return Ok(None);
     };
     let key = fold(name);
     let Some((id, op)) = tree
         .of(&parent)?
         .get(&key)
-        .filter(|child| child.dir && child.name == *name)
+        .filter(|child| child.dir)
         .and_then(|child| Some((child.id.clone(), child.held.as_ref()?)))
         .filter(|(_, held)| held.ours)
         .map(|(id, held)| (id, delete(&held.entry)))
@@ -840,29 +960,46 @@ fn arrival(
         let Some(child) = tree.of(&at)?.get(&fold(folder)) else {
             break;
         };
-        if child.name != *folder {
-            return Ok(Some(Mark::Skipped(ONLY_IN_CASE)));
-        }
         if !child.dir {
             return Ok(Some(Mark::Skipped(
                 "a file stands where its folder would be",
             )));
         }
-        at.clone_from(&child.id);
-        if child.held.is_some() {
-            standing.clone_from(&child.id);
+        let (id, name, stands) = (child.id.clone(), child.name.clone(), child.held.is_some());
+        // The first line that brings a file here says how the list spells it.
+        let spelled = if stands {
+            tree.spelled
+                .entry(id.clone())
+                .or_insert_with(|| folder.clone())
+        } else {
+            &name
+        };
+        if spelled != folder {
+            return Ok(Some(Mark::Skipped(ONLY_IN_CASE)));
+        }
+        at.clone_from(&id);
+        if stands {
+            standing = id;
         }
         missing = &above[depth + 1..];
     }
     if missing.is_empty() {
-        if let Some(child) = tree.of(&at)?.get(&fold(name)) {
-            if child.name != *name {
-                return Ok(Some(Mark::Skipped(ONLY_IN_CASE)));
-            }
+        if let Some(child) = tree.of(&at)?.get_mut(&fold(name)) {
             if child.dir {
                 return Ok(Some(Mark::Skipped("a folder stands in its place")));
             }
-            let Some(held) = &child.held else {
+            let theirs = child.held.as_ref().filter(|held| !held.ours);
+            match (child.name == *name, theirs) {
+                (true, _) => {}
+                // Somebody gave it that name.
+                (false, Some(held)) => {
+                    let kind = ConflictKind::ChangedHere;
+                    return Ok(Some(conflict(item, Some(&held.entry), kind)));
+                }
+                (false, None) => return Ok(Some(Mark::Skipped(ONLY_IN_CASE))),
+            }
+            let twice = std::mem::replace(&mut child.named, true);
+            let Some(held) = child.held.as_ref().filter(|_| !twice) else {
                 return Ok(Some(Mark::Skipped("the list names it twice")));
             };
             let entry = &held.entry;
@@ -952,6 +1089,7 @@ fn made(
         name: name.to_owned(),
         dir,
         held: None,
+        named: true,
     };
     tree.of(parent)?.insert(fold(name), child);
     Ok(())
