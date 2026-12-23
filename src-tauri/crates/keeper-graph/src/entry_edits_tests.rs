@@ -330,7 +330,7 @@ fn serve_older(replica: &SyncularReplica, sent: &Value) {
     }
 }
 
-pub(crate) fn receipt(sent: &Value, outcome: &str, reason: Value) -> RowOp {
+fn receipt(sent: &Value, outcome: &str, reason: Value) -> RowOp {
     let request_id = sent["request_id"].as_str().expect("an id");
     let scope = client_scope("ana", "dev1");
     let digest = request::digest(

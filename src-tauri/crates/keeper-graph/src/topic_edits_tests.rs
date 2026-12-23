@@ -12,11 +12,12 @@ use keeper_replica::SyncularReplica;
 use serde_json::{json, Value};
 use tempfile::{tempdir, TempDir};
 
-use super::super::entry_edits::tests::receipt;
 use super::super::{SENDING, TAKEN_BACK};
 use super::PLAIN_TAG;
 use crate::journey_tests::Recording;
 use crate::module::{DomainBinding, GraphConfig, GraphModule};
+use crate::protocol::request;
+use crate::protocol::scope::{client_scope, receipt_id};
 use crate::queue::{Binding, GraphQueue, State};
 use crate::river_tests::{id, open, target, upsert, Seed, DB, SERVER};
 
@@ -121,6 +122,21 @@ fn over(link: LinkState, seed: Seed) -> World {
     }
 }
 
+/// What the server says of `sent`, which it took.
+fn receipt(sent: &Value) -> RowOp {
+    let request_id = sent["request_id"].as_str().expect("an id");
+    let scope = client_scope("ana", "dev1");
+    let read = request::parse(sent.to_string().as_bytes()).expect("the request");
+    let digest = request::digest("graph.apply", &read).expect("a digest");
+    upsert(
+        "kg_receipts",
+        json!({"id": receipt_id("graph.apply", request_id, &scope), "client_scope": scope,
+            "descriptor": "graph.apply", "request_id": request_id, "request_digest": digest,
+            "outcome": "accepted", "reason": null, "event_id": id(77), "graph_seq": "39",
+            "detail": "{}", "recorded_at_ms": 1, "author_actor": "ana", "author_client": "dev1"}),
+    )
+}
+
 /// The server's part: the operations applied to the rows a sync brings, each
 /// node moved one revision by the change, and the receipt that says so.
 fn serve(replica: &SyncularReplica, sent: &Value) {
@@ -207,7 +223,7 @@ fn serve(replica: &SyncularReplica, sent: &Value) {
         }
     }
     rows.extend(nodes.into_values().map(|row| upsert("kg_nodes", row)));
-    rows.push(receipt(sent, "accepted", Value::Null));
+    rows.push(receipt(sent));
     replica.mutate(rows).expect("served");
 }
 

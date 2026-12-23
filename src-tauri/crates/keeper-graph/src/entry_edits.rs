@@ -818,4 +818,4 @@ fn elsewhere(graph: &Graph<'_>, folder: Option<&str>, node: &str) -> Result<bool
 
 #[cfg(test)]
 #[path = "entry_edits_tests.rs"]
-pub(super) mod tests;
+mod tests;
