@@ -2245,7 +2245,7 @@ impl AccountManager {
 
     /// Restore from server-side key backup with a recovery key (Story 3.3,
     /// FR-14). Resolves the live `Client` and delegates to [`backup::restore`];
-    /// the SDK downloads room keys automatically afterward, so 3.1's streams
+    /// the SDK downloads room keys afterward as they are needed, so 3.1's streams
     /// re-render UTD rows for free. Invalid keys surface as named errors
     /// (malformed vs incorrect). The recovery key is never logged.
     pub async fn backup_restore(
@@ -6126,6 +6126,7 @@ async fn activate(
         .homeserver_url(&row.homeserver_url)
         .sqlite_store(&sdk_dir, passphrase.as_deref())
         .handle_refresh_tokens()
+        .with_encryption_settings(backup::settings())
         .build()
         .await
         .map_err(|e| AccountError::RestoreFailed(e.to_string()))?;

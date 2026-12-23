@@ -19,12 +19,14 @@
 //!   when the sink closes.
 //! * [`enable`] — `recovery().enable().await`, returning the base58 recovery key
 //!   once. Catches `BackupExistsOnServer` and maps it to a *named* error.
-//! * [`restore`] — `recovery().recover(key).await`; the SDK downloads room keys
-//!   automatically afterward, so 3.1's streams re-render UTD rows for free.
+//! * [`restore`] — `recovery().recover(key).await`; the key of each message nobody
+//!   here can read is then downloaded as it is met ([`settings`]), so 3.1's streams
+//!   re-render UTD rows for free.
 
 use futures_util::StreamExt;
 use matrix_sdk::encryption::recovery::{RecoveryError, RecoveryState};
 use matrix_sdk::encryption::secret_storage::{DecryptionError, SecretStorageError};
+use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
 use matrix_sdk::Client;
 
 use crate::error::{BackupError, CoreError};
@@ -110,6 +112,16 @@ pub async fn run_status_producer(client: Client, sink: BackupSink, account_id: &
     tracing::info!(account_id = %account_id, "backup status stream ended");
 }
 
+/// How an account's client treats its key backup: a message nobody here can read has
+/// its key fetched from there, one by one as they are met. The SDK by itself fetches
+/// none, and all of them at once is more than a server answers for an old account.
+pub(crate) fn settings() -> EncryptionSettings {
+    EncryptionSettings {
+        backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
+        ..EncryptionSettings::default()
+    }
+}
+
 /// Enable server-side key backup + secret storage, returning the base58 recovery
 /// key *once* (Story 3.3, FR-14). This is the deliberate boundary exception: the
 /// returned key is meant for the human to save and is shown once in `mono`.
@@ -143,7 +155,7 @@ pub async fn enable(client: &Client) -> Result<String, CoreError> {
 
 /// Restore from server-side key backup with a base58 recovery key (Story 3.3,
 /// FR-14). `recovery().recover(key)` opens the secret store, imports secrets, and
-/// the SDK downloads room keys automatically afterward — so 3.1's
+/// the SDK downloads room keys afterward, as [`settings`] has it — so 3.1's
 /// encryption-status + timeline streams re-render previously-undecryptable rows
 /// with no extra code here (do NOT call `download_room_keys`).
 ///
@@ -167,15 +179,32 @@ mod tests {
 
     use serde_json::{json, Value};
 
+    use matrix_sdk::config::SyncSettings;
+
     use super::*;
-    use crate::account::tests::homeserver::{restore, ME};
+    use crate::account::tests::homeserver::{
+        message, restore as sign_in, room_state, sync, BEN, ME,
+    };
     use crate::forges::testing::{self, Reply};
 
+    /// A message of a room, sealed with a key that this device does not have.
+    fn sealed() -> Value {
+        let cipher = "AwgAEpAB1Rfp2Pi5Ph5C0TcRqL15PLXUDVBBh5EPB+KwjALg8EzkL+7yNTrIhTGIhrEp3aiQ7FU/vuwPTjhbzqTuBlWOPYSVlLheuNW/4nxPCa6u/HdczcuO4MIhVNO9Az0ne2XJkqI20nFeHmdE+ZR/pg6NiazgRzwJ79hCH1AkiU+X+oN8sYeNgQOlRByMMHtBrsd0UCVZIrxvvXzoJarQFe+LPKSAmna1AIa9uxaOWzfpDeUDi7TiDsYqR4Yfkm2xDtCL6z5mdDf9sbCoVbrcUS+U7rrwwjjaPxoI";
+        let content = json!({
+            "algorithm": "m.megolm.v1.aes-sha2", "ciphertext": cipher,
+            "session_id": "5CYslBEOY/YNiAoiWFvwlmw8AooGo/YlXC9x6KU6yuk",
+        });
+        let mut event = message(BEN, content, 10);
+        event["type"] = json!("m.room.encrypted");
+        event
+    }
+
     /// A server that keeps an account's data and one identity for it, `held` from
-    /// the start when given, and no backup yet.
+    /// the start when given, and no backup yet. Its one room holds [`sealed`].
     fn server(held: Option<Value>) -> testing::Fake {
         let data: Mutex<HashMap<String, String>> = Mutex::default();
         let identity = Mutex::new(held);
+        let backup: Mutex<Option<Value>> = Mutex::default();
         let ok = |body: Value| Reply::json(200, &body.to_string());
         testing::serve(move |seen| {
             let path = seen.path.as_str();
@@ -195,7 +224,21 @@ mod tests {
                     return ok(json!({ "versions": ["v1.11"] }));
                 }
                 ("POST", None) if path.ends_with("/room_keys/version") => {
+                    *backup.lock().expect("backup") = Some(seen.json());
                     return ok(json!({ "version": "1" }));
+                }
+                ("GET", None) if path.ends_with("/room_keys/version") => {
+                    if let Some(held) = &*backup.lock().expect("backup") {
+                        let mut said = held.clone();
+                        said["version"] = json!("1");
+                        said["count"] = json!(0);
+                        said["etag"] = json!("0");
+                        return ok(said);
+                    }
+                }
+                ("GET", None) if path.ends_with("/sync") => {
+                    let state = room_state(BEN);
+                    return ok(sync(1, "!r:h", state, vec![sealed()], false));
                 }
                 ("POST", None) if path.ends_with("/keys/upload") => {
                     return ok(json!({ "one_time_key_counts": { "signed_curve25519": 50 } }));
@@ -223,9 +266,13 @@ mod tests {
     }
 
     async fn signed_in(server: &testing::Fake) -> Client {
-        let client = Client::builder().homeserver_url(&server.base).build();
-        let client = client.await.expect("client");
-        restore(&client).await;
+        let client = Client::builder()
+            .homeserver_url(&server.base)
+            .with_encryption_settings(settings())
+            .build()
+            .await
+            .expect("client");
+        sign_in(&client).await;
         client
     }
 
@@ -245,6 +292,34 @@ mod tests {
         assert_eq!(uploaded(&server).len(), 1);
         let state = client.encryption().recovery().state();
         assert_eq!(map_recovery_state(&state), BackupStatus::Enabled);
+    }
+
+    /// The recovery key opens what was said before: the key of a message this device
+    /// cannot read is asked of the backup, though it came before the backup was open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restored_backup_is_asked_for_the_keys_of_old_messages() {
+        let server = server(None);
+        let key = enable(&signed_in(&server).await).await.expect("enabled");
+
+        let client = signed_in(&server).await;
+        client.event_cache().subscribe().expect("the event cache");
+        let settings = SyncSettings::default().timeout(std::time::Duration::ZERO);
+        client.sync_once(settings).await.expect("sync");
+        let room = client.joined_rooms().remove(0);
+        let (_cache, _handles) = room.event_cache().await.expect("the room's");
+        let asked = || {
+            let seen = server.requests();
+            seen.iter()
+                .any(|seen| seen.path.contains("/room_keys/keys/"))
+        };
+        assert!(!asked(), "no backup is open yet");
+
+        restore(&client, &key).await.expect("restored");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !asked() {
+            assert!(std::time::Instant::now() < deadline, "no key was asked for");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     /// An account that has an identity, made by another device of the person's,

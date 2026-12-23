@@ -159,6 +159,9 @@ key it shows once. An account nobody used in another client has no signing ident
 incomplete and asks for the very key it gave. So that identity is made here, with the backup and not at sign-in; an account
 that has one keeps it. A server that wants the password again for it says so in the log, and the backup is made without.
 
+*Restore* takes that key on another device. A message the device cannot read then has its key fetched from the backup when
+it is met (`settings` in `backup.rs`), one after another; the SDK by itself fetches none.
+
 ## Drafts from other programs
 
 Not built yet (Companion E05 S5). `crates/keeper-messages-api` (the contract), `crates/keeper-messages`,
