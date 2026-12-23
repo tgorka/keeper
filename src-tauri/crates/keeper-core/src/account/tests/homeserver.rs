@@ -157,6 +157,8 @@ struct Kept {
     members: HashMap<String, HashMap<String, Value>>,
     /// Every event the server ever said, by its id.
     events: HashMap<String, Value>,
+    /// Each room's state, by its type and key.
+    states: HashMap<String, HashMap<(String, String), Value>>,
     /// The bytes of each picture and upload, by its name.
     pictures: HashMap<String, String>,
     /// How many files were uploaded.
@@ -170,6 +172,10 @@ impl Kept {
     fn know(&mut self, room: &str, event: &Value) {
         if let Some(id) = event["event_id"].as_str() {
             self.events.insert(id.to_owned(), event.clone());
+        }
+        if let (Some(kind), Some(key)) = (event["type"].as_str(), event["state_key"].as_str()) {
+            let states = self.states.entry(room.to_owned()).or_default();
+            states.insert((kind.to_owned(), key.to_owned()), event.clone());
         }
         if event["type"] == "m.room.member" {
             if let Some(user) = event["state_key"].as_str() {
@@ -221,6 +227,12 @@ impl Homeserver {
             }
         }
         kept.syncs.push_back(body);
+    }
+
+    /// `event` is part of `room`'s state, and no sync ever said so: a sliding sync
+    /// brings only the kinds of state it was asked for.
+    pub(crate) fn hold_state(&self, room: &str, event: &Value) {
+        self.kept().know(room, event);
     }
 
     /// Answer the page at `from` with `reply`, once. Its events are the server's
@@ -438,6 +450,11 @@ fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
             let people = kept.members.get(&room);
             let chunk: Vec<&Value> = people.into_iter().flat_map(HashMap::values).collect();
             ok(&json!({ "chunk": chunk }))
+        }
+        ("GET", ["state"]) => {
+            let states = kept.states.get(&room);
+            let states: Vec<&Value> = states.into_iter().flat_map(HashMap::values).collect();
+            ok(&json!(states))
         }
         ("GET", ["event", id]) => kept.events.get(*id).map_or_else(not_found, ok),
         ("GET", ["relations", root, "m.thread", ..]) => {

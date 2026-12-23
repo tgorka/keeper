@@ -13,6 +13,7 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 | Recordings | the drives' recordings folder, when they are one stone | the running time, with pause and resume; else how many are saved | choose the drive, start, pause, finish; what was recorded |
 | Messages | a stone of its own | unread, or who needs an answer | chats and agent conversations; each opens where it is read |
 | Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
+| People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
 | Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pinned places, every section of Settings |
 | Notifications | a stone of its own | how many are new | what needs you or just happened, each leading to its cause |
 | Sync | a stone of its own | up to date, working, conflicts, offline | each drive; a file in two versions leads to the file |
@@ -28,6 +29,8 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 - **Marking a notice seen** is about you: what caused it stays until it is settled.
 - **Keep a search** at the head of its answer. Its flag says how many of its results are new since you last looked.
 - **An edge's name is a button.** It says what the relationship is, and offers questions about it that can be kept too.
+- **A person** is a note with `type: person`; its `handles` say where they are met. A note may be wrong, so the address it
+  leads to always stands beside the name. The same person's notes in two drives are two people. Nothing is sent from there.
 
 Pins, kept searches and seen notices are private to this device and shared by every window of keeper on it
 (`ui.journey_places`). A node's own window shows the flags of folders, files and kept searches; features have theirs in
