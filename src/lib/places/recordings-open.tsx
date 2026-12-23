@@ -4,16 +4,28 @@
  * (`node-open.tsx`). A chunk of its own, which comes with the press.
  *
  * - One that the index plays is on this disk: Rust says what there is to play and where its transcript
- *   lies, as it does for a note's block, and the transcript may be corrected here as in Recordings.
+ *   lies, as it does for a note's block, and the transcript may be corrected here as in Recordings. Where
+ *   Rust refuses that, as for a transcript it cannot read, one of a drive is opened as any other.
  * - Any other is opened by the entries of its folder in the drive: its sound may be on the server alone,
  *   or in a folder the index does not cover. The transcript is read at once, for it is small. The sound
  *   is fetched when the person says so, with its size said before, into keeper's cache on this device;
  *   what is there already is not asked about again.
  */
 import { Download, LoaderCircle } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { TranscriptPlayer } from "@/components/transcription/transcript-player";
-import { TranscriptViewer } from "@/components/transcription/transcript-viewer";
+import {
+  TranscriptViewer,
+  type TranscriptViewerHandle,
+} from "@/components/transcription/transcript-viewer";
 import { Button } from "@/components/ui/button";
 import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { isCoreError } from "@/lib/core";
@@ -38,9 +50,10 @@ import { recordingsHere, sentence } from "./recordings-here";
 export const NO_TRANSCRIPT = "No transcript yet";
 
 /** The newest transcript this keeper reads (`TRANSCRIPT_VERSION` in Rust). */
-const TRANSCRIPT_VERSION = 1;
+export const TRANSCRIPT_VERSION = 1;
 const TRANSCRIPT = "transcript.json";
-/** What the recorder calls the camera's part beside a screen's (`camera-0001.mov`). */
+/** What the recorder calls its parts: `screen-0001.mov` or `audio-0001.m4a`, and `camera-0001.mov` beside one. */
+const PART = /^(screen|audio)-/;
 const CAMERA = "camera-";
 
 const NOTHING_TO_PLAY: TranscriptMediaVm = { parts: [], hasCamera: false, hasScreen: false };
@@ -116,13 +129,19 @@ interface InDrive {
 
 type Kept = SavedRecording & Required<Pick<SavedRecording, "domain" | "inDrive">>;
 
-async function readFolder({ domain, inDrive, profileId }: Kept): Promise<InDrive> {
+async function readFolder({ domain, inDrive, profileId, elsewhere }: Kept): Promise<InDrive> {
   const { entries } = await filesReadonlyList(domain, inDrive.drive, inDrive.folder);
-  const media = entries.filter(({ id }) => inDrive.media.includes(id)).sort(byNumber);
-  const names = [TRANSCRIPT, ...media.map(({ name }) => `${name}.${TRANSCRIPT}`)];
-  /** Served from the drive's folder on this device, where it lies; else from the cache. */
+  const sounds = entries.filter(({ id }) => inDrive.media.includes(id)).sort(byNumber);
+  // Of keeper's own recording its parts alone: a file somebody put beside them is not of it.
+  const media = sounds.some(({ name }) => PART.test(name))
+    ? sounds.filter(({ name }) => PART.test(name) || name.startsWith(CAMERA))
+    : sounds;
+  /**
+   * Served from the drive's folder on this device, else from the cache. The list asked the disk (D-61);
+   * what a listing says of one file is keeper's record of it.
+   */
   const onDisk = ({ local }: ReadOnlyEntryVm) =>
-    profileId !== null && local.state.kind === "materialized";
+    profileId !== null && elsewhere === false && local.state.kind === "materialized";
   const away = await Promise.all(
     media.map(async (file) => !onDisk(file) && !(await isCached(domain, file.id))),
   );
@@ -130,7 +149,7 @@ async function readFolder({ domain, inDrive, profileId }: Kept): Promise<InDrive
   return {
     domain,
     media,
-    transcript: entries.find(({ name }) => names.includes(name)) ?? null,
+    transcript: entries.find(({ name }) => name === TRANSCRIPT) ?? null,
     missing: media.filter((_, at) => away[at]),
     srcOf: ({ relativePath }) => {
       const file = byPath.get(relativePath);
@@ -165,11 +184,14 @@ async function readTranscript(domain: string, { id }: ReadOnlyEntryVm): Promise<
   };
 }
 
-/** What there is to play, on the timeline of its transcript where it has one. */
+/** What there is to play: the parts its transcript was heard from, on its timeline, or else all of them. */
 function mediaOf({ media }: InDrive, transcript: Transcript | null): TranscriptMediaVm {
   const cameras = media.filter(({ name }) => name.startsWith(CAMERA));
   const others = media.filter((file) => !cameras.includes(file));
-  const main = others.length > 0 ? others : cameras;
+  const said = others.filter(({ name }) =>
+    transcript?.source.parts.some((part) => part.file === name),
+  );
+  const main = said.length > 0 ? said : others.length > 0 ? others : cameras;
   const ref = ({ path, kind }: ReadOnlyEntryVm): MediaRef => ({
     via: "file",
     profileId: "",
@@ -232,12 +254,21 @@ function Refused({ says, again }: { says: string; again: () => void }) {
   );
 }
 
+/** How far it was heard, and whether it plays. */
+interface Heard {
+  seconds: number;
+  playing: boolean;
+}
+
+interface PlayerProps extends Pick<Partial<InDrive>, "srcOf"> {
+  media: TranscriptMediaVm;
+  /** Kept up for whoever goes on with it. */
+  heard?: RefObject<Heard>;
+  children: ReactNode;
+}
+
 /** The player alone, and under it what is to be said of the transcript. */
-function Player({
-  media,
-  srcOf,
-  children,
-}: Pick<Partial<InDrive>, "srcOf"> & { media: TranscriptMediaVm; children: ReactNode }) {
+function Player({ media, srcOf, heard, children }: PlayerProps) {
   const [follow, setFollow] = useState(true);
   return (
     <div className="min-h-0 space-y-3 overflow-auto">
@@ -247,7 +278,12 @@ function Player({
           srcOf={srcOf}
           follow={follow}
           onFollowChange={setFollow}
-          onTime={() => {}}
+          onTime={(seconds) => {
+            if (heard) heard.current.seconds = seconds;
+          }}
+          onPlayingChange={(playing) => {
+            if (heard) heard.current.playing = playing;
+          }}
           onJump={() => {}}
         />
       )}
@@ -257,13 +293,18 @@ function Player({
 }
 
 /** One the index plays. */
-function OnThisDisk({ recording: { sessionId, profileId } }: { recording: SavedRecording }) {
+function OnThisDisk({ recording }: { recording: SavedRecording }) {
+  const { sessionId, profileId } = recording;
   const [answer, again] = useAnswer(
     () => mediaBlockResolve(null, `session = ${JSON.stringify(sessionId)}`),
     "keeper could not open this recording.",
   );
   if (answer === null) return <Says>Opening the recording.</Says>;
-  if ("refusal" in answer) return <Refused says={answer.refusal} again={again} />;
+  if ("refusal" in answer) {
+    // Its sound plays all the same, and what is wrong with the transcript is said there.
+    if (isKept(recording)) return <ByEntries recording={recording} />;
+    return <Refused says={answer.refusal} again={again} />;
+  }
   const { transcribed, transcriptPath, media } = answer.value;
   return transcribed && transcriptPath !== null ? (
     <TranscriptViewer path={transcriptPath} profileId={profileId} title={null} />
@@ -302,6 +343,8 @@ function FetchFirst({
     turn.current += 1;
     setNow({ is: "stopped" });
   };
+  /** Nothing is on its way any more after a Stop. */
+  const settle = () => setNow((last) => (last.is === "stopped" ? { is: "offered" } : last));
   const fetchAll = async () => {
     turn.current += 1;
     const mine = turn.current;
@@ -315,11 +358,15 @@ function FetchFirst({
         logFailure("places.recordings.fetch")(raw);
         const says = sentence(syncErrorMessage(raw, "keeper could not fetch it"));
         if (goesOn()) setNow({ is: "refused", says });
+        else settle();
         return;
       }
       // It is here, though somebody pressed Stop meanwhile.
       onCame(id);
-      if (!goesOn()) return;
+      if (!goesOn()) {
+        settle();
+        return;
+      }
     }
   };
 
@@ -367,8 +414,8 @@ function FetchFirst({
   );
 }
 
-const CLIP_LATER =
-  "A clip can be copied once this recording's files are in its drive's folder on this device.";
+const NO_CLIP =
+  "keeper's index on this device does not play this recording, so no clip of it can be copied here.";
 
 function OfDrive({ of }: { of: InDrive }) {
   const [came, setCame] = useState<readonly string[]>([]);
@@ -379,6 +426,12 @@ function OfDrive({ of }: { of: InDrive }) {
     "keeper could not read its transcript.",
   );
   const transcript = answer !== null && "value" in answer ? answer.value : null;
+  // The sound does not wait for the transcript, whose viewer goes on where the player alone was.
+  const heard = useRef<Heard>({ seconds: 0, playing: false });
+  const goOn = useCallback((viewer: TranscriptViewerHandle | null) => {
+    const { seconds, playing } = heard.current;
+    if (seconds > 0 || playing) viewer?.seek(seconds, playing);
+  }, []);
   const away = missing.length > 0;
   const media = useMemo(
     () => (away ? NOTHING_TO_PLAY : mediaOf(of, transcript)),
@@ -390,21 +443,22 @@ function OfDrive({ of }: { of: InDrive }) {
         <FetchFirst of={of} missing={missing} onCame={(id) => setCame((now) => [...now, id])} />
       )}
       {of.media.length === 0 && <Says>There is nothing to play in it.</Says>}
-      {answer === null ? (
-        <Says>Opening its transcript.</Says>
-      ) : transcript !== null && file !== null ? (
+      {transcript !== null && file !== null ? (
         <TranscriptViewer
+          ref={goOn}
           readOnly
           path={file.path}
           title={null}
           transcript={transcript}
           media={media}
           srcOf={of.srcOf}
-          composeClip={() => Promise.reject(new Error(CLIP_LATER))}
+          composeClip={() => Promise.reject(new Error(NO_CLIP))}
         />
       ) : (
-        <Player media={media} srcOf={of.srcOf}>
-          {"refusal" in answer ? (
+        <Player media={media} srcOf={of.srcOf} heard={heard}>
+          {answer === null ? (
+            <Says>Opening its transcript.</Says>
+          ) : "refusal" in answer ? (
             <Refused says={answer.refusal} again={again} />
           ) : (
             <Says>{NO_TRANSCRIPT}</Says>

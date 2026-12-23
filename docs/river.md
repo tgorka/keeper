@@ -84,7 +84,7 @@ settings file that decides it, and such a setting is off here, for a change woul
 
 **A recording opens over the map**, in keeper's own player beside its transcript, where a line leads to its moment; without a
 transcript it says `No transcript yet`. It opens paused. One whose sound is only on the server says how large it is and offers
-`Fetch`; its transcript can be read before that, and is corrected once the files are in the drive's folder. `Stop` asks for no
+`Fetch`; its transcript can be read before that, and is corrected where keeper's index has the recording, as in the Recordings view. `Stop` asks for no
 further file, while the one on its way still comes. What was fetched stays in keeper's cache on this device and is not asked
 about again while it is there; the row goes on saying `On the server`, for the drive's folder does not have it. Closing leads
 back to the row, in the list as it was. For another player, `Reveal` on the row shows the recording's folder.
@@ -118,7 +118,7 @@ registry, called after the module:
 | `node/open/v1` | `<module>.open` | how it opens a node; the only one that draws |
 
 Recordings has all four, the Calendar and the Inbox a view. All four hand a fill the same `NodeSlotProps`: the `module`, the `space` it stands in,
-in `at` its node in each drive that has one, in `settings` the nodes that say they configure it (`keeper:configures`), which only the fill of its
+in `at` its node in each drive that has one (none in `node/open/v1`, since what is opened may have no node), in `settings` the nodes that say they configure it (`keeper:configures`), which only the fill of its
 settings is given, and in `opened` what a person opened, which only a fill of `node/open/v1` is given. To add a module:
 
 1. Declare its fills in `keeper-app-api` (`contributions.rs`), then write the registry's snapshot with
@@ -140,7 +140,7 @@ settings is given, and in `opened` what a person opened, which only a fill of `n
    loaded, read or looked for before a person opens the settings. `recordings-settings.ts` is one.
 
 6. If it opens its own things, give their rows the target `{ to: "open", what: { module, id, title } }`: the map hands `what` back and
-   looks at none of it but the title. Write what draws it as a component that takes `opened`, finds the thing by its `id`, and fills
+   looks only at its module and its title. Write what draws it as a component that takes `opened`, finds the thing by its `id`, and fills
    the frame it stands in (`src/lib/contributions/node-open.tsx`). The frame is the same for every module: the title, `Back to river`,
    Escape, and the map under it as it was, with the focus back on the row. Where the component needs Escape itself, it calls
    `preventDefault`. Bind it in `NODE_OPENERS` there, behind `pressedFill`, not in `nodes.tsx`, and name its file in `PRESSED_PLACES`:

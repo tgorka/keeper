@@ -3499,15 +3499,17 @@ graph-modules E03 S5: `node/open/v1` is asked for by the first module, Recording
   (D-69), which is walked into like any folder. No file's row opens otherwise than before.
 - **The frame is keeper's and alike for all, the rest is the fill's.** It is a dialog over the map, which stays under it
   as it was; closing it is no step of Back and gives the focus back to the row.
-- **Both come with the press** (`pressed.ts`), before anything is drawn, and the fills are bound beside the frame, so the
-  map's opening code gains only the way to them: Escape takes the press back, and code that did not
-  come is said in a sentence.
+- **Both come with the press** (`pressed.ts`), before anything is drawn: Escape takes the press back, and code that did not
+  come is said in a sentence. The fills are bound beside the frame, so the map's opening code gains only the way to them.
 - **A recording the index plays is opened by its session**, as a note's block is (`media_block_resolve`), with the transcript
   viewer whole. **Any other is opened by the entries of its folder in the drive**, also one that is on this disk in a folder the
-  index does not cover (D-61). Its transcript is read by its entry and cannot be changed there: a correction needs the file in
-  the drive's folder. The player and the viewer got a prop for where a file is served from, and the viewer one for a transcript its host has read.
+  index does not cover (D-61), and one whose block Rust refuses, as for a transcript a newer keeper wrote: its sound plays all the
+  same. The transcript is read by its entry and cannot be changed there. The player and the viewer got a prop for where a file
+  is served from, and the viewer one for a transcript its host has read.
 - **Sound is fetched when the person says so**, a file after another into keeper's cache, with the size said first. A
-  transcript is small and is fetched as the recording opens.
+  transcript is small and is fetched as the recording opens. Sound that is here waits for neither.
+- **What plays is what Rust would play:** the parts the transcript was heard from, else the recorder's own parts, and never
+  another sound that lies in the folder. The transcript is the session's `transcript.json`, on every device alike.
 - **Whether a sound is in the cache is asked by reading it as a text**: refused as no text it is there, refused as not cached
   it is not. That needs no new command and fetches nothing.
 - **Stop is between files.** `files_readonly_get` has no way to end a transfer, so the file on its way comes to its end, and

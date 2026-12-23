@@ -2,6 +2,9 @@
  * A recording opened from the map (graph-modules E03 S5, D-77): the present player and transcript over
  * a recording on this disk, and over one that its drive has, which is fetched first.
  */
+
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { type ComponentType, Fragment, type PropsWithChildren, StrictMode } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -17,7 +20,7 @@ import SHELL_REGISTRY_SNAPSHOT from "../../../catalogue/shell-registry.json";
 import { SESSION_TRANSCRIPT_FIXTURE, TRANSCRIPT_FIXTURE } from "../../../dev/transcription-fixture";
 import type { SavedRecording } from "./recordings";
 import { forgetRecordingsHere, recordingsHere } from "./recordings-here";
-import { NO_TRANSCRIPT } from "./recordings-open";
+import { NO_TRANSCRIPT, TRANSCRIPT_VERSION } from "./recordings-open";
 
 const device = vi.hoisted(() => ({
   mediaBlockResolve: vi.fn(),
@@ -90,6 +93,8 @@ const materialized = {
 } as ReadOnlyEntryVm["local"];
 
 const served = (name: string) => readOnlyFileUrl("alpha", `entry ${name}`);
+/** The refusals of a body that is here: it is no text, or it is larger than a text may be. */
+const HERE = ["not_text", "too_large"];
 const written = (transcript: unknown) =>
   new TextEncoder().encode(JSON.stringify(transcript)).buffer;
 /** What Rust says of a body asked for as a text. */
@@ -224,6 +229,28 @@ describe("a recording on this disk (E03-REQ-16)", () => {
   });
 });
 
+describe("one of a drive whose block Rust refuses (D-77)", () => {
+  it("plays all the same, by its entries", async () => {
+    const SOUND = "audio-0000.m4a";
+    device.mediaBlockResolve.mockRejectedValue({ message: "a newer keeper wrote its transcript" });
+    folder = [file(SOUND, { local: materialized })];
+    const inDrive = { drive: "main", folder: FOLDER, media: [`entry ${SOUND}`] };
+    open(recording({ elsewhere: false, inDrive }));
+    expect((await sound(SOUND)).src).toBe(fileAssetUrl("files-alpha", `${FOLDER}/${SOUND}`));
+  });
+
+  it("reads transcripts up to the version Rust writes", () => {
+    const model = readFileSync(
+      resolve(
+        import.meta.dirname,
+        "../../../src-tauri/crates/keeper-core/src/transcription/model.rs",
+      ),
+      "utf8",
+    );
+    expect(model).toContain(`pub const TRANSCRIPT_VERSION: u32 = ${TRANSCRIPT_VERSION};`);
+  });
+});
+
 describe("one that is only on the server (E03-REQ-17)", () => {
   const SOUND = "audio-0000.m4a";
 
@@ -243,8 +270,8 @@ describe("one that is only on the server (E03-REQ-17)", () => {
     expect(screen.queryByRole("button", { name: "Fetch" })).toBeNull();
   });
 
-  it("asks no second time for what was fetched before", async () => {
-    cached.add(`entry ${SOUND}`);
+  it.each(HERE)("asks no second time for what was fetched before (%s)", async (reason) => {
+    device.filesReadonlyText.mockRejectedValue(refused(reason));
     folder = [file(SOUND)];
     open(far([`entry ${SOUND}`]));
     expect((await sound(SOUND)).src).toBe(served(SOUND));
@@ -307,6 +334,24 @@ describe("one that is only on the server (E03-REQ-17)", () => {
     expect(screen.getByText(/^Part 1 of 2/)).toBeInTheDocument();
   });
 
+  it("says no more that a file is coming once it failed after a Stop", async () => {
+    folder = [file(SOUND)];
+    let fail = (_: unknown) => {};
+    device.filesReadonlyGet.mockImplementationOnce(
+      () =>
+        new Promise<void>((_, no) => {
+          fail = no;
+        }),
+    );
+    open(far([`entry ${SOUND}`]));
+    fireEvent.click(await screen.findByRole("button", { name: "Fetch" }));
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    expect(screen.getByText(/^Stopped/)).toBeInTheDocument();
+    await act(async () => fail({ message: "keeper is offline" }));
+    expect(screen.queryByText(/^Stopped/)).toBeNull();
+    expect(screen.getByText("Its sound is on the server: 29 MB.")).toBeInTheDocument();
+  });
+
   it("fetches nothing more once it is closed", async () => {
     folder = [file("audio-0000.m4a"), file("audio-0001.m4a")];
     let came = () => {};
@@ -360,7 +405,7 @@ describe("one that is only on the server (E03-REQ-17)", () => {
 
   it("plays without a transcript that cannot be read, and says so", async () => {
     transcribed({ version: 2 });
-    folder = [file(SOUND), file(`${SOUND}.transcript.json`, { size: 40_000 })];
+    folder = [file(SOUND), file("transcript.json", { size: 40_000 })];
     cached.add(`entry ${SOUND}`);
     open(far([`entry ${SOUND}`]));
     expect(await screen.findByRole("alert")).toHaveTextContent(
@@ -368,6 +413,50 @@ describe("one that is only on the server (E03-REQ-17)", () => {
     );
     await player();
     expect(screen.queryByText(NO_TRANSCRIPT)).toBeNull();
+  });
+
+  it("does not hold back sound that is here for its transcript, and goes on where it was", async () => {
+    transcribed();
+    const bytes = await device.filesReadonlyBytes();
+    let answer = () => {};
+    device.filesReadonlyBytes.mockImplementation(
+      () =>
+        new Promise((done) => {
+          answer = () => done(bytes);
+        }),
+    );
+    const parts = ["screen-0000.mov", "screen-0001.mov"];
+    for (const name of parts) cached.add(`entry ${name}`);
+    folder = [...parts.map((name) => file(name)), file("transcript.json", { size: 40_000 })];
+    open(far(parts.map((name) => `entry ${name}`)));
+    const early = await sound(parts[0]);
+    expect(screen.getByText("Opening its transcript.")).toBeInTheDocument();
+    fireEvent.loadedMetadata(early);
+    early.currentTime = 9;
+    fireEvent.timeUpdate(early);
+    fireEvent.play(early);
+    play.mockClear();
+    await act(async () => answer());
+    await screen.findByText("Kowalsky will join us today.");
+    const late = await sound(parts[0]);
+    fireEvent.loadedMetadata(late);
+    expect(late).not.toBe(early);
+    expect(late.currentTime).toBe(9);
+    expect(play).toHaveBeenCalled();
+  });
+
+  it("plays the parts alone, not a sound somebody put beside them", async () => {
+    transcribed();
+    const parts = ["screen-0000.mov", "screen-0001.mov"];
+    const names = [...parts, "extra.m4a"];
+    folder = [...names.map((name) => file(name)), file("transcript.json", { size: 40_000 })];
+    open(far(names.map((name) => `entry ${name}`)));
+    expect(
+      await screen.findByText("Its picture and sound are on the server: 58 MB."),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Fetch" }));
+    expect(await screen.findByText(/^Part 1 of 2/)).toBeInTheDocument();
+    expect(device.filesReadonlyGet).not.toHaveBeenCalledWith("alpha", "entry extra.m4a");
   });
 
   it("plays from the drive's folder one that is here and that the index does not know", async () => {
@@ -399,6 +488,22 @@ describe("the frame every module opens in (D-77)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close viewer" }));
     fireEvent.click(screen.getByRole("button", { name: "Back to river" }));
     expect(close).toHaveBeenCalledTimes(3);
+  });
+
+  it("closes by Escape though the button that had the focus went as it was pressed", async () => {
+    folder = [file("audio-0000.m4a")];
+    device.filesReadonlyGet.mockImplementation(() => new Promise(() => {}));
+    open(far(["entry audio-0000.m4a"]));
+    const fetch = await screen.findByRole("button", { name: "Fetch" });
+    fetch.focus();
+    fireEvent.click(fetch);
+    expect(document.body).toHaveFocus();
+    // Tab goes on inside it, and Escape is its own still.
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    expect(screen.getByRole("dialog", { name: "Harbor walk" })).toHaveFocus();
+    (document.activeElement as HTMLElement).blur();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(close).toHaveBeenCalledOnce();
   });
 
   it("leaves Escape to a field of the fill that has something to take back", async () => {

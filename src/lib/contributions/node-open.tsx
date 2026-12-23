@@ -49,7 +49,23 @@ const fillOf = (module: string) => `${module}.open`;
 
 export function NodeOpen({ opened, onClose }: NodeOpenProps) {
   const dialog = useRef<HTMLDivElement>(null);
-  useEffect(() => dialog.current?.focus(), []);
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    dialog.current?.focus();
+    // A button of the fill may go as it is pressed, and the focus with it to the page: the keys are
+    // still this frame's.
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (document.activeElement !== document.body || event.defaultPrevented) return;
+      if (event.key === "Tab") dialog.current?.focus();
+      if (event.key === "Escape") {
+        event.preventDefault();
+        close.current();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
   return (
     <div className="journey-viewer-backdrop">
       <div
