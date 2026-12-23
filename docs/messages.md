@@ -59,9 +59,36 @@ Chats until then.
 
 ## Threads
 
-Not built yet (Companion E05 S3). `keeper-core/src/account/threads.rs`, `crates/keeper/src/threads_ipc.rs`,
-`src/components/chat/thread/`, `src/lib/ipc/messenger/threads.ts`. The composer takes `keepsDraft={false}` for text that
-is not the room's draft.
+A thread's messages stay in the room among the others: under the message a thread begins with the room says how many
+answered, who last and when, and each answer is marked *In a thread*. Either opens the thread beside the room — over it
+where the room is narrower than 640 px, as the whole level on a phone, where Back returns to the room. *Reply in thread*
+on a message nobody answered begins one. A bridged Slack channel's threads are Matrix threads, so this is Slack's too.
+
+- **A thread is one more view** (`Shows::Thread`), opened by `thread_subscribe {accountId, roomId, view, rootKey, channel}`
+  and closed by `timeline_unsubscribe`. `rootKey` is the key, in the room's view, of any message of the thread: the first
+  one, an answer whose first message is not loaded, or one nobody answered yet. It answers `{view, thread}`.
+- **`thread` is keeper's name for the thread** (`thread-3`), good while keeper runs. A message's `thread`, a held answer's
+  and an undone one's carry the same name, so the page can tell they are one thread; no event id reaches it. A thread opens
+  by its name as well.
+- **What is written there lands there.** The composer's one gate sends it through the thread's timeline, and the SDK adds
+  the relation. The outbox row keeps the root (`thread_root`), so Undo Send and a restart change nothing. In the room, Reply
+  on a marked message also goes to that message's thread, and keeper says so before it is sent. On a message that is not in a
+  thread, Reply is a plain reply; the Slack bridge makes a thread of that too, so no word in keeper promises otherwise.
+- **An undone answer goes back to its thread's composer.** While the thread is closed its held answer shows in the room, and
+  Undo there opens the thread.
+- **Its unsent text is not the room's draft.** It is neither saved nor mirrored: it lives as long as the thread is open, and
+  opening another thread or closing this one drops it.
+- **It loads to its first message.** The SDK streams no paging status for a thread, so the producer in `timeline.rs` says the
+  start itself; a page that is refused reads "Couldn't load older messages" with Retry.
+- **It marks nothing read** and says nobody is typing: receipts and typing are the room's. `ThreadingSupport` stays off, as it
+  would change every room's unread counts.
+
+Not there: a list of a room's threads, following one, notifications by thread, a link to one. A message that was deleted is
+not counted, and is gone from the open thread. On a phone a swipe from the edge does nothing in a thread; Back does.
+
+`keeper-core/src/account/threads.rs`, `crates/keeper/src/threads_ipc.rs`, `src/components/chat/thread/`,
+`src/lib/ipc/messenger/threads.ts`; the page keeps the open thread in its room's timeline store (`beside`). The composer
+takes `keepsDraft={false}` for text that is not the room's draft.
 
 ## Group rooms and their people
 

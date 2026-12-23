@@ -27,6 +27,16 @@ function applyOp(items: TimelineItemVm[], op: TimelineOp): TimelineItemVm[] {
   return applyDiffOp(items, op);
 }
 
+/** A thread open beside a room (D-52; Companion E05 S3). */
+export interface OpenThread {
+  /** The room's view it was opened from. */
+  view: number;
+  /** What it was opened by: the key of one of its messages in that view, or its name. */
+  key: string;
+  /** What keeper calls the thread, or `null` while the page was not told. */
+  name: string | null;
+}
+
 export interface TimelineState {
   /** The ordered timeline, exactly as Rust streamed it. */
   items: TimelineItemVm[];
@@ -35,8 +45,16 @@ export interface TimelineState {
    * act on them names (D-52), or `null` while none is open.
    */
   view: number | null;
-  /** The view was opened: its subscription answered `view`. */
-  opened: (view: number) => void;
+  /** What keeper calls the thread this view shows; `null` for a room's, and until it is open. */
+  thread: string | null;
+  /** The thread open beside this room, or `null`. */
+  beside: OpenThread | null;
+  /** The view was opened: its subscription answered `view`, and `thread` for a thread's. */
+  opened: (view: number, thread?: string) => void;
+  /** Open `thread` beside the room, or close the one that is. */
+  openBeside: (thread: OpenThread | null) => void;
+  /** The thread opened by `key` is the one keeper calls `name`. */
+  nameBeside: (key: string, name: string) => void;
   /** Apply one streamed batch (its ops in sequence). */
   applyBatch: (batch: TimelineBatch) => void;
   /** Reset to the empty state (on room change / unsubscribe). */
@@ -48,12 +66,21 @@ export function createTimelineStore(): StoreApi<TimelineState> {
   return createStore<TimelineState>()((set) => ({
     items: [],
     view: null,
-    opened: (view) => set({ view }),
+    thread: null,
+    beside: null,
+    opened: (view, thread) => set({ view, thread: thread ?? null }),
+    openBeside: (beside) => set({ beside }),
+    nameBeside: (key, name) =>
+      set(({ beside }) =>
+        beside === null || beside.key !== key || beside.name === name
+          ? {}
+          : { beside: { ...beside, name } },
+      ),
     applyBatch: (batch) =>
       set((state) => ({
         items: batch.ops.reduce(applyOp, state.items),
       })),
-    clear: () => set({ items: [], view: null }),
+    clear: () => set({ items: [], view: null, thread: null, beside: null }),
   }));
 }
 

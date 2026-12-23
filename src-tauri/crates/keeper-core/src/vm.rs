@@ -1349,6 +1349,12 @@ pub enum TimelineItemVm {
         /// the frontend renders deterministic initials micro-avatars. An own
         /// message with a non-empty `readers` additionally shows a read tick.
         readers: Vec<String>,
+        /// What this message is to a thread (D-52): the first message of one, or
+        /// an answer in one. Absent for a message no thread knows. No event id: a
+        /// thread is opened by the key of any of its messages.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        thread: Option<Box<ThreadVm>>,
     },
     /// An event that could not be decrypted yet (`MsgLikeKind::UnableToDecrypt`).
     /// Renders an explicit honest stub instead of a blank row (Story 3.1). Carries
@@ -1470,6 +1476,58 @@ pub enum TimelineOp {
         #[ts(type = "number")]
         length: u32,
     },
+}
+
+/// What a message is to a thread of its room (D-52, Companion E05 S3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum ThreadVm {
+    /// The thread begins with it.
+    Begins {
+        /// What keeper calls the thread, as [`ThreadViewVm::thread`] does.
+        name: String,
+        /// How many answers it has; a deleted one is not counted.
+        answers: u32,
+        /// The newest of them, or `null` while keeper has not read it.
+        last: Option<ThreadLastVm>,
+    },
+    /// It is an answer in a thread.
+    Answer {
+        /// What keeper calls the thread, as [`ThreadViewVm::thread`] does.
+        name: String,
+    },
+}
+
+/// Who answered last in a thread, and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ThreadLastVm {
+    /// The sender's Matrix user id.
+    pub sender: String,
+    /// The resolved sender display name, or `null` when unavailable.
+    pub sender_display_name: Option<String>,
+    /// When: ms since the Unix epoch (UTC).
+    #[ts(type = "number")]
+    pub timestamp: i64,
+}
+
+/// An open view of a thread (D-52).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ThreadViewVm {
+    /// The view: its timeline subscription id, which every act in the thread names.
+    #[ts(type = "number")]
+    pub view: u64,
+    /// What keeper calls the thread while it runs (`thread-3`), as its held
+    /// answers do ([`HeldSendVm::thread`]). It says nothing about the event.
+    pub thread: String,
 }
 
 /// A batch of timeline ops delivered over the subscription's `Channel` (AD-8).
@@ -2657,6 +2715,11 @@ pub struct HeldSendVm {
     pub filename: Option<String>,
     /// Whether it is a reply (Story 101.3, R432).
     pub reply: bool,
+    /// The thread it was written in, by the name [`ThreadViewVm::thread`] gives
+    /// it; absent for a message of the room (D-52).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub thread: Option<String>,
 }
 
 /// What Undo hands back to the composer for a held send (Stories 8.3, 101.3,
@@ -2669,6 +2732,11 @@ pub struct HeldRestoreVm {
     pub line: String,
     pub reply: Option<HeldReplyVm>,
     pub attachment: Option<HeldFileVm>,
+    /// The thread it goes back to, as [`HeldSendVm::thread`] names it; absent for
+    /// the room's composer (D-52).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub thread: Option<String>,
 }
 
 /// The message an undone reply answers (Story 101.3, R447). Its event id is
@@ -8407,6 +8475,7 @@ mod tests {
             reactions: Vec::new(),
             media: None,
             readers: Vec::new(),
+            thread: None,
         };
         let json = serde_json::to_string(&vm).expect("serialize message vm");
         assert!(
@@ -8431,6 +8500,7 @@ mod tests {
             reactions: Vec::new(),
             media: None,
             readers: Vec::new(),
+            thread: None,
         }
     }
 
@@ -8506,6 +8576,7 @@ mod tests {
             ],
             media: None,
             readers: Vec::new(),
+            thread: None,
         };
         let json = serde_json::to_string(&vm).expect("serialize message vm");
         assert!(json.contains("\"isEdited\":true"), "json was: {json}");
@@ -8565,6 +8636,7 @@ mod tests {
             reactions: Vec::new(),
             media: None,
             readers: Vec::new(),
+            thread: None,
         };
         let json = serde_json::to_string(&vm).expect("serialize");
         assert!(
@@ -8770,6 +8842,7 @@ mod tests {
                 caption: None,
             })),
             readers: Vec::new(),
+            thread: None,
         };
         let json = serde_json::to_string(&vm).expect("serialize message vm");
         assert!(json.contains("\"media\":{"), "json was: {json}");
@@ -8814,6 +8887,7 @@ mod tests {
                 "@bob:example.org".to_owned(),
                 "@carol:example.org".to_owned(),
             ],
+            thread: None,
         };
         let json = serde_json::to_string(&vm).expect("serialize message vm");
         assert!(

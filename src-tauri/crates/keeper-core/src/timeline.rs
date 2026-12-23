@@ -28,22 +28,23 @@ use std::sync::Arc;
 use futures_util::{Stream, StreamExt};
 use matrix_sdk::event_cache::PaginationStatus;
 use matrix_sdk::ruma::events::room::message::MessageType;
-use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId};
+use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId};
 use matrix_sdk::Client;
 use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
 use matrix_sdk_ui::room_list_service::RoomListService;
 use matrix_sdk_ui::timeline::{
-    EventSendState, MsgLikeKind, TimelineBuilder, TimelineDetails, TimelineFocus, TimelineItem,
-    TimelineItemContent, TimelineItemKind, TimelineReadReceiptTracking,
+    EventSendState, EventTimelineItem, MsgLikeKind, TimelineBuilder, TimelineDetails,
+    TimelineFocus, TimelineItem, TimelineItemContent, TimelineItemKind,
+    TimelineReadReceiptTracking,
 };
 use matrix_sdk_ui::Timeline;
 
-use crate::account::TimelineSink;
+use crate::account::{threads, TimelineSink};
 use crate::error::TimelineError;
 use crate::media::{self, MediaVariant};
 use crate::vm::{
     MediaKindVm, MediaVm, PaginationState, PaginationStatusBatch, ReactionGroupVm, ReplyPreviewVm,
-    SendState, TimelineBatch, TimelineItemVm, TimelineOp,
+    SendState, ThreadLastVm, ThreadVm, TimelineBatch, TimelineItemVm, TimelineOp,
 };
 
 /// A Rust-side index of `event_id → render key` (unique_id), maintained by the
@@ -345,6 +346,38 @@ fn readers_of<'a>(
         .collect()
 }
 
+/// What the message `content` is to a thread (D-52): an answer in one, or the
+/// first message of one that has answers. An answer is never also a beginning —
+/// Matrix knows no thread inside a thread. The SDK counts the answers this device
+/// knows and leaves out the deleted ones.
+fn thread_of(ev: &EventTimelineItem, account_id: &str, room_id: &str) -> Option<ThreadVm> {
+    let content = ev.content();
+    let name = |root: &EventId| threads::name_of(account_id, room_id, root.as_str());
+    if let Some(root) = content.thread_root() {
+        return Some(ThreadVm::Answer { name: name(&root) });
+    }
+    let summary = content.thread_summary()?;
+    if summary.num_replies == 0 {
+        return None;
+    }
+    let last = match summary.latest_event {
+        TimelineDetails::Ready(last) => Some(ThreadLastVm {
+            sender: last.sender.to_string(),
+            sender_display_name: match &last.sender_profile {
+                TimelineDetails::Ready(profile) => profile.display_name.clone(),
+                _ => None,
+            },
+            timestamp: i64::from(last.timestamp.0),
+        }),
+        _ => None,
+    };
+    Some(ThreadVm::Begins {
+        name: name(ev.event_id()?),
+        answers: summary.num_replies,
+        last,
+    })
+}
+
 /// Map one SDK [`TimelineItem`] to exactly one [`TimelineItemVm`], resolving a
 /// reply's quoted-original key through the producer's `event_id → unique_id`
 /// `index` and aggregating reactions against the account's own `own_user_id`.
@@ -412,6 +445,7 @@ pub fn item_to_vm(
                 reactions: reaction_groups(ev.content(), own_user_id),
                 media: media.map(Box::new),
                 readers: readers_of(ev.read_receipts().keys(), own_user_id),
+                thread: thread_of(ev, account_id, room_id).map(Box::new),
             }
         }
         // An event that cannot be decrypted yet: surface an honest stub. No
@@ -570,6 +604,8 @@ pub struct OpenTimeline {
     /// The room's send queue, watched from before the snapshot was taken so
     /// no refusal the timeline misses is missed here too.
     watch: missed::Watch,
+    /// What of the room it shows.
+    shows: Shows,
 }
 
 impl OpenTimeline {
@@ -618,7 +654,7 @@ pub enum Shows {
 }
 
 impl Shows {
-    fn focus(&self) -> TimelineFocus {
+    pub(crate) fn focus(&self) -> TimelineFocus {
         match self {
             Self::Room => TimelineFocus::Live {
                 hide_threaded_events: false,
@@ -685,6 +721,7 @@ pub async fn open_timeline(
         account_id: account_id.to_owned(),
         asks: HistoryAsks::default(),
         watch,
+        shows: shows.clone(),
     })
 }
 
@@ -701,6 +738,10 @@ pub async fn open_timeline(
 /// not asked again until the person asks through [`HistoryAsks`], which pages
 /// on until something older shows. The status rides on every batch where it
 /// changed.
+///
+/// A thread's window fills to the thread's first message, which its person came
+/// to read, and says itself that this is the start: the SDK streams no status for
+/// a thread (D-52).
 ///
 /// The `Timeline` is kept alive for the whole loop — its drop handle cancels the
 /// SDK's background timeline tasks (AD-19). The producer breaks when the channel
@@ -719,6 +760,7 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
         account_id,
         asks,
         mut watch,
+        shows,
     } = open;
 
     // The room id string is stable for the whole producer; capture it once for the
@@ -748,7 +790,7 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
     // send queue changes the drawing of can be drawn anew at its index.
     let mut mirror = initial;
     // The back-pagination status rides on the stream, its snapshot on the
-    // first batch (102.6): a focused timeline has none and reads as idle.
+    // first batch (102.6): a thread's timeline has none and reads as idle.
     // What the SDK says is the window's current state, not a lasting fact:
     // a limited sync unloads the window to its last chunk and the start is
     // no longer reached (R509), so every status replaces the last.
@@ -765,8 +807,22 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
             None,
         ),
     };
+    // A thread's start, which the SDK streams nothing of (D-52).
+    let mut thread_start = match &shows {
+        Shows::Room => None,
+        Shows::Thread(root) => Some(ThreadStart {
+            root: root.clone(),
+            paged: false,
+        }),
+    };
+    if let Some(start) = &thread_start {
+        sdk_status.hit_start = start.reached(&mirror);
+    }
     // keeper's own fill of a window that draws too little (R468).
-    let mut fill = Fill::new();
+    let mut fill = match &shows {
+        Shows::Room => Fill::new(),
+        Shows::Thread(_) => Fill::to_start(),
+    };
     let mut filling: Option<Pending<Result<bool, TimelineError>>> = None;
     let mut shown = Shown::default();
     shown.apply(&reset);
@@ -813,6 +869,9 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
                 // last chunk — is filled again from its new start (R509).
                 if ops.iter().any(|op| matches!(op, TimelineOp::Clear | TimelineOp::Reset { .. })) {
                     fill.pages = 0;
+                    if let Some(start) = &mut thread_start {
+                        start.paged = false;
+                    }
                 }
                 TimelineBatch { ops, pagination: None }
             }
@@ -821,8 +880,13 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
                 match paged {
                     // Whether it reached the start is the SDK's status to
                     // say, as it stands now: a reset since the page began
-                    // has taken that back (R509).
-                    Ok(_) => fill.settling = Some(tokio::time::Instant::now() + FILL_SETTLE),
+                    // has taken that back (R509). A thread has no status.
+                    Ok(reached) => {
+                        if let Some(start) = &mut thread_start {
+                            start.paged = reached;
+                        }
+                        fill.settling = Some(tokio::time::Instant::now() + FILL_SETTLE);
+                    }
                     // Said where the person looks (the boundary's Retry) and
                     // in the log (R381); not asked again until the person asks.
                     Err(error) => {
@@ -876,6 +940,9 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
             }
         };
         shown.apply(&batch.ops);
+        if let Some(start) = &thread_start {
+            sdk_status.hit_start = start.reached(&mirror);
+        }
         // The status the boundary shows, sent where it changed.
         let status = fill.said(sdk_status, shown.drawn(), filling.is_some());
         if status != status_sent {
@@ -1013,9 +1080,10 @@ const FILL_SETTLE: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// How long a fill page may take before it is a failure the person can
 /// retry (R381, R509), rather than a window waiting on it for good. The
-/// loopback tests hold a page past a shorter one.
+/// loopback tests hold a page past a shorter one, longer than the three
+/// seconds the SDK waits, once a thread, for a sync to say where to page from.
 const FILL_DEADLINE: std::time::Duration = if cfg!(test) {
-    std::time::Duration::from_secs(3)
+    std::time::Duration::from_secs(5)
 } else {
     std::time::Duration::from_secs(30)
 };
@@ -1042,6 +1110,14 @@ impl Fill {
             goal: FILL_DRAWN,
             failed: false,
             settling: None,
+        }
+    }
+
+    /// A fill that ends at the window's start alone: a thread's.
+    fn to_start() -> Fill {
+        Fill {
+            goal: usize::MAX,
+            ..Fill::new()
         }
     }
 
@@ -1089,6 +1165,25 @@ impl Fill {
         } else {
             sdk
         }
+    }
+}
+
+/// Where a thread begins, and whether its window is there (D-52).
+struct ThreadStart {
+    root: OwnedEventId,
+    /// keeper's last page was told that nothing is older.
+    paged: bool,
+}
+
+impl ThreadStart {
+    /// Whether `items` show the thread from its start. Its first message on top
+    /// means that nothing between it and the newest is missing: the SDK adds it
+    /// after every older answer, and unloads a thread it has a hole in. Asking on
+    /// until a page says so would cost a request for each sync that ever brought
+    /// an answer, as the SDK keeps a place to page from at each.
+    fn reached(&self, items: &Vector<Arc<TimelineItem>>) -> bool {
+        let first = items.iter().find_map(|item| item.as_event());
+        self.paged || first.and_then(|event| event.event_id()) == Some(self.root.as_ref())
     }
 }
 
@@ -1193,6 +1288,7 @@ mod tests {
             reactions: Vec::new(),
             media: None,
             readers: Vec::new(),
+            thread: None,
         }
     }
 

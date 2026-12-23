@@ -371,6 +371,9 @@ fn outbox_snapshot(data_dir: &Path, account_id: &str, room_id: &str) -> OutboxVm
                 dispatch_at_ms: r.dispatch_at_ts,
                 filename: r.attachment.as_ref().map(|file| file.filename.clone()),
                 reply: r.reply_to.is_some(),
+                thread: r
+                    .thread_root
+                    .map(|root| threads::name_of(account_id, room_id, &root)),
             }
         })
         .collect();
@@ -487,7 +490,19 @@ async fn run_outbox_scheduler(
                 changed = true;
                 continue;
             };
-            let timeline = match build_dispatch_timeline(&client, &parsed_room).await {
+            // A row of a thread goes out through that thread, never the room (D-52).
+            let thread = match row.thread_root.as_deref().map(EventId::parse).transpose() {
+                Ok(thread) => thread,
+                Err(_) => {
+                    // keeper wrote it, so this does not happen; the room is no
+                    // place for it either way. The row stays, held, to be undone.
+                    tracing::warn!(account_id = %account_id, "outbox scheduler: a held answer names no thread keeper can read; it is kept");
+                    backoff.insert(row.id.clone(), (1, now.saturating_add(60_000)));
+                    continue;
+                }
+            };
+            let built = build_dispatch_timeline(&client, &parsed_room, thread.as_ref()).await;
+            let timeline = match built {
                 Ok(timeline) => timeline,
                 Err(e) => {
                     // The room isn't resolvable yet (still syncing / offline): leave the
@@ -653,12 +668,19 @@ fn outbox_retry_delay_ms(failures: u32) -> i64 {
 /// open-conversation timeline; a transient timeline is the same off-open-subscription
 /// path `send_approval` / `mark_room_read` use, so no new dispatch path is introduced
 /// (the single-gate boundary holds). Errors if the room is not resolvable on the live
-/// `Client` (still syncing / offline) so the caller can retry on a later tick.
-async fn build_dispatch_timeline(client: &Client, room_id: &RoomId) -> Result<Timeline, CoreError> {
+/// `Client` (still syncing / offline) so the caller can retry on a later tick. With
+/// `thread`, the event at a thread's root, what it sends lands in that thread.
+async fn build_dispatch_timeline(
+    client: &Client,
+    room_id: &RoomId,
+    thread: Option<&OwnedEventId>,
+) -> Result<Timeline, CoreError> {
     let room = client
         .get_room(room_id)
         .ok_or(TimelineError::RoomNotFound)?;
+    let shows = thread.map_or(Shows::Room, |root| Shows::Thread(root.clone()));
     TimelineBuilder::new(&room)
+        .with_focus(shows.focus())
         .build()
         .await
         .map_err(|e| TimelineError::Build(e.to_string()).into())
@@ -3095,9 +3117,17 @@ impl AccountManager {
             return Ok(());
         }
         // The view it was written in, first: nothing is held for a closed one.
-        let timeline = self.view_of(account_id, &room_id, view).await?;
+        let (timeline, thread) = self.view_to_send(account_id, &room_id, view).await?;
         if self
-            .hold_text(platform, account_id, &room_id, body, kind, line)
+            .hold_text(
+                platform,
+                account_id,
+                &room_id,
+                thread.as_ref(),
+                body,
+                kind,
+                line,
+            )
             .await?
         {
             return Ok(());
@@ -3131,12 +3161,16 @@ impl AccountManager {
     /// `TransactionId`, so many holds may coexist in one room. The body is never
     /// logged. An insert failure surfaces to the caller as a send error (the held
     /// message is never silently dropped). `line` is what the person typed, kept
-    /// for Undo (R393).
+    /// for Undo (R393), and `thread` the root of the thread it was written in, kept
+    /// so it lands there after a restart too (D-52).
+    // One argument per fact of the held message and where it was written.
+    #[allow(clippy::too_many_arguments)]
     async fn hold_text(
         &self,
         platform: &Arc<dyn Platform>,
         account_id: &str,
         room_id: &RoomId,
+        thread: Option<&OwnedEventId>,
         body: &str,
         kind: MessageKind,
         line: &str,
@@ -3149,6 +3183,7 @@ impl AccountManager {
         let mut row = Self::held_row(account_id, room_id.as_str(), body, window);
         row.kind = kind;
         row.line = Some(line.to_owned());
+        row.thread_root = thread.map(ToString::to_string);
         self.hold_row(&data_dir, &row).await?;
         Ok(true)
     }
@@ -3182,6 +3217,7 @@ impl AccountManager {
             line: Some(body.to_owned()),
             reply_to: None,
             attachment: None,
+            thread_root: None,
         }
     }
 
@@ -3266,10 +3302,14 @@ impl AccountManager {
         // The line exactly as typed comes back — `/me waves` stays an action, `//etc`
         // keeps its escape, an alias stays the alias (R393).
         let restored = row.typed_line().to_owned();
-        if let Err(e) =
-            registry::set_draft(&data_dir, account_id, &row.room_id, &restored, now_ms())
-        {
-            tracing::warn!(account_id = %account_id, error = %e, "cancel: could not persist restored draft; returning body for live restore");
+        // An answer goes back to its thread's composer, whose text is not the room's
+        // draft and must not replace it (D-52).
+        if row.thread_root.is_none() {
+            if let Err(e) =
+                registry::set_draft(&data_dir, account_id, &row.room_id, &restored, now_ms())
+            {
+                tracing::warn!(account_id = %account_id, error = %e, "cancel: could not persist restored draft; returning body for live restore");
+            }
         }
         self.notify_outbox(account_id).await;
         tracing::info!(account_id = %account_id, room_id = %row.room_id, "held send cancelled; body restored as draft");
@@ -3313,6 +3353,9 @@ impl AccountManager {
                 path: file.path,
                 filename: file.filename,
             }),
+            thread: row
+                .thread_root
+                .map(|root| threads::name_of(account_id, &row.room_id, &root)),
         })
     }
 
@@ -3581,6 +3624,7 @@ impl AccountManager {
                 platform,
                 account_id,
                 &room_id,
+                None,
                 body,
                 MessageKind::Text,
                 body,
@@ -3632,7 +3676,7 @@ impl AccountManager {
         body: &str,
     ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
-        let timeline = self.view_of(account_id, &room_id, view).await?;
+        let (timeline, thread) = self.view_to_send(account_id, &room_id, view).await?;
         // The room kind's Undo-Send window holds a reply as it holds text
         // (Story 101.3, R432), naming its original by event.
         let data_dir = platform.data_dir()?;
@@ -3644,7 +3688,15 @@ impl AccountManager {
                 None => registry::HeldReply::unshown(event.as_str()),
             };
             return self
-                .hold_reply(&data_dir, account_id, &room_id, body, window, reply)
+                .hold_reply(
+                    &data_dir,
+                    account_id,
+                    &room_id,
+                    thread.as_ref(),
+                    body,
+                    window,
+                    reply,
+                )
                 .await;
         }
         send::submit_reply(&timeline, in_reply_to_key, body).await?;
@@ -3671,7 +3723,7 @@ impl AccountManager {
     ) -> Result<(), CoreError> {
         let event = OwnedEventId::try_from(event_id).map_err(|_| SendError::TargetNotFound)?;
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
-        let timeline = self.view_of(account_id, &room_id, view).await?;
+        let (timeline, thread) = self.view_to_send(account_id, &room_id, view).await?;
         let data_dir = platform.data_dir()?;
         let window = self.undo_window(&data_dir, account_id, &room_id).await?;
         if window > 0 && !body.trim().is_empty() {
@@ -3680,7 +3732,15 @@ impl AccountManager {
                 None => registry::HeldReply::unshown(event.as_str()),
             };
             return self
-                .hold_reply(&data_dir, account_id, &room_id, body, window, reply)
+                .hold_reply(
+                    &data_dir,
+                    account_id,
+                    &room_id,
+                    thread.as_ref(),
+                    body,
+                    window,
+                    reply,
+                )
                 .await;
         }
         send::submit_reply_to(&timeline, event, body).await?;
@@ -3689,18 +3749,22 @@ impl AccountManager {
     }
 
     /// Hold a reply for `window` seconds, naming the message it answers
-    /// (Story 101.3, R432, R447).
+    /// (Story 101.3, R432, R447), and the thread it was written in.
+    // One argument per fact of the held reply and where it was written.
+    #[allow(clippy::too_many_arguments)]
     async fn hold_reply(
         &self,
         data_dir: &Path,
         account_id: &str,
         room_id: &RoomId,
+        thread: Option<&OwnedEventId>,
         body: &str,
         window: u16,
         reply: registry::HeldReply,
     ) -> Result<(), CoreError> {
         let mut row = Self::held_row(account_id, room_id.as_str(), body, window);
         row.reply_to = Some(reply);
+        row.thread_root = thread.map(ToString::to_string);
         self.hold_row(data_dir, &row).await
     }
 
@@ -3967,7 +4031,7 @@ impl AccountManager {
     ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
         // The view it was attached in, first: nothing is read or held for a closed one.
-        let timeline = self.view_of(account_id, &room_id, view).await?;
+        let (timeline, thread) = self.view_to_send(account_id, &room_id, view).await?;
         let bytes = tokio::fs::read(path)
             .await
             .map_err(|e| SendError::Upload(format!("could not read the attached file: {e}")))?;
@@ -3980,7 +4044,14 @@ impl AccountManager {
         let size = bytes.len();
         if self
             .hold_attachment(
-                platform, account_id, &room_id, &bytes, &filename, &mime, caption,
+                platform,
+                account_id,
+                &room_id,
+                thread.as_ref(),
+                &bytes,
+                &filename,
+                &mime,
+                caption,
             )
             .await?
         {
@@ -4026,7 +4097,7 @@ impl AccountManager {
         caption: Option<&str>,
     ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
-        let timeline = self.view_of(account_id, &room_id, view).await?;
+        let (timeline, thread) = self.view_to_send(account_id, &room_id, view).await?;
         let mime = mime::Mime::from_str(mime_str).unwrap_or(mime::APPLICATION_OCTET_STREAM);
         let size = bytes.len();
         // Defense-in-depth: the paste filename is frontend-supplied, so reduce it to
@@ -4039,7 +4110,14 @@ impl AccountManager {
             .unwrap_or("attachment");
         if self
             .hold_attachment(
-                platform, account_id, &room_id, &bytes, safe_name, &mime, caption,
+                platform,
+                account_id,
+                &room_id,
+                thread.as_ref(),
+                &bytes,
+                safe_name,
+                &mime,
+                caption,
             )
             .await?
         {
@@ -4066,6 +4144,7 @@ impl AccountManager {
         platform: &Arc<dyn Platform>,
         account_id: &str,
         room_id: &RoomId,
+        thread: Option<&OwnedEventId>,
         bytes: &[u8],
         filename: &str,
         mime: &mime::Mime,
@@ -4080,6 +4159,7 @@ impl AccountManager {
         let mut row = Self::held_row(account_id, room_id.as_str(), caption, window);
         row.attachment =
             Some(Self::stage(&data_dir, &row.id, filename, mime.as_ref(), bytes).await?);
+        row.thread_root = thread.map(ToString::to_string);
         if let Err(error) = self.hold_row(&data_dir, &row).await {
             let _ = tokio::fs::remove_dir_all(staging_dir(&data_dir, &row.id)).await;
             return Err(error);
@@ -5346,6 +5426,25 @@ impl AccountManager {
         let timelines = handle.timelines.lock().await;
         let open = open_views::named(&timelines, view, room_id).ok_or(SendError::NoOpenTimeline)?;
         Ok(open.timeline.clone())
+    }
+
+    /// [`Self::view_of`] for something new written in `view`, with the root of the
+    /// thread it shows when it shows one: what is sent, or held, goes there (D-52).
+    async fn view_to_send(
+        &self,
+        account_id: &str,
+        room_id: &RoomId,
+        view: u64,
+    ) -> Result<(Arc<Timeline>, Option<OwnedEventId>), CoreError> {
+        let accounts = self.accounts.lock().await;
+        let handle = accounts.get(account_id).ok_or(SendError::NoOpenTimeline)?;
+        let timelines = handle.timelines.lock().await;
+        let open = open_views::named(&timelines, view, room_id).ok_or(SendError::NoOpenTimeline)?;
+        let thread = match &open.shows {
+            Shows::Room => None,
+            Shows::Thread(root) => Some(root.clone()),
+        };
+        Ok((open.timeline.clone(), thread))
     }
 
     /// The timeline of the newest view that shows the whole of `room_id`, for an
@@ -7062,6 +7161,8 @@ pub(crate) mod tests {
     pub(crate) mod homeserver;
     // D-52: an act meets the message of the view it was made in.
     mod views;
+    // Companion E05 S3: a room's threads, read and answered.
+    mod threads;
     // R516, R519: the inbox producers against a sign-out, a shutdown and a
     // newer subscription, over a loopback homeserver, in their own file.
     mod inbox_lifetime;
@@ -8263,6 +8364,7 @@ pub(crate) mod tests {
                 &platform,
                 "acctA",
                 &room_id("!room:example.org"),
+                None,
                 "held message",
                 MessageKind::Text,
                 "held message",
@@ -8372,6 +8474,7 @@ pub(crate) mod tests {
                 &platform,
                 "acctA",
                 &room_id("!room:example.org"),
+                None,
                 "undo me",
                 MessageKind::Text,
                 "undo me",
@@ -8424,6 +8527,7 @@ pub(crate) mod tests {
                 &platform,
                 "acctA",
                 &room_id(room),
+                None,
                 b"PNG bytes",
                 "photo.png",
                 &mime::IMAGE_PNG,
@@ -8512,7 +8616,7 @@ pub(crate) mod tests {
         ];
         for (line, body, kind) in typed {
             manager
-                .hold_text(&platform, "acctA", &room_id(room), body, kind, line)
+                .hold_text(&platform, "acctA", &room_id(room), None, body, kind, line)
                 .await
                 .expect("hold send");
             let rows = registry::list_outbox_rows_for_account(&data_dir, "acctA").expect("list");

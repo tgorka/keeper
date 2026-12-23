@@ -8,15 +8,17 @@
  * A media message renders a {@link MediaAttachment} above the caption (Story 3.6);
  * a text message renders its body. A reply shows the quoted original inline
  * (clickable → jump to original) and an edited message shows an "Edited" caption
- * (Story 3.4); a hover/focus action bar offers Reply and Edit (own).
+ * (Story 3.4); a hover/focus action bar offers Reply and Edit (own). Where threads
+ * open, a {@link ThreadLine} under the bubble says what the message is to one (D-52).
  */
 
 import { BUBBLE_SHAPE, OWN_BUBBLE } from "@/components/chat/bubble";
 import { EditHistoryPopover } from "@/components/chat/edit-history-popover";
 import { MediaAttachment } from "@/components/chat/media-attachment";
-import { MessageActions } from "@/components/chat/message-actions";
+import { MessageActions, REPLY_IN_THREAD } from "@/components/chat/message-actions";
 import { CURATED_EMOJI } from "@/components/chat/reaction-popover";
 import { ReadReceipts } from "@/components/chat/read-receipts";
+import { ThreadLine } from "@/components/chat/thread/thread-line";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import {
@@ -34,6 +36,12 @@ import { cn } from "@/lib/utils";
 
 /** The `message`-variant of {@link TimelineItemVm} (the only kind this renders). */
 export type MessageVm = Extract<TimelineItemVm, { kind: "message" }>;
+
+/**
+ * What Reply on an answer is called in the room: the message goes into that answer's
+ * thread, which the person must know before they write it (D-52).
+ */
+export const REPLY_IN_ITS_THREAD = "Reply to this, in its thread";
 
 interface MessageBubbleProps {
   /** The text message to render. */
@@ -83,6 +91,11 @@ interface MessageBubbleProps {
   reducedCapability?: boolean;
   /** Begin a reply to this message (Story 3.4). Mounts the action bar's Reply. */
   onReply?: (key: string) => void;
+  /**
+   * Open the thread this message begins, belongs to or would begin (D-52). Wired in a
+   * room; absent in a thread, whose messages then say nothing of it.
+   */
+  onOpenThread?: (key: string) => void;
   /**
    * Begin an edit of this message (Story 3.4). The action bar offers Edit only on
    * an own text message.
@@ -150,6 +163,7 @@ export function MessageBubble({
   offline = false,
   reducedCapability = false,
   onReply,
+  onOpenThread,
   onEdit,
   onDelete,
   onJumpTo,
@@ -168,6 +182,10 @@ export function MessageBubble({
   // (Story 3.8, FR-15). An in-flight or failed local echo (`sendState !== null`) has
   // no remote event to redact — those use Cancel/Retry (Story 3.7), not Delete.
   const canDelete = isOwn && sendState === null;
+  // A message the server does not have yet can begin no thread.
+  const onReplyInThread = sendState === null || sendState === "sent" ? onOpenThread : undefined;
+  const replyLabel =
+    onOpenThread && item.thread?.kind === "answer" ? REPLY_IN_ITS_THREAD : undefined;
 
   // Phone long-press menu (Story 13.6): mounted only on the phone tier and only
   // when the parent wired at least one action — the *identical* set the hover
@@ -175,7 +193,8 @@ export function MessageBubble({
   // handlers. Desktop keeps the hover action bar alone (no ContextMenu mounted).
   const { phone } = useShellLayout();
   const longPress = useLongPress();
-  const touchMenu = phone && Boolean(onReply || onEdit || onDelete || onToggleReaction);
+  const touchMenu =
+    phone && Boolean(onReply || onReplyInThread || onEdit || onDelete || onToggleReaction);
 
   const bubbleClass = cn(
     BUBBLE_SHAPE,
@@ -304,7 +323,12 @@ export function MessageBubble({
                 )}
                 {onReply && (
                   <ContextMenuItem className="min-h-11" onSelect={() => onReply(item.key)}>
-                    Reply
+                    {replyLabel ?? "Reply"}
+                  </ContextMenuItem>
+                )}
+                {onReplyInThread && (
+                  <ContextMenuItem className="min-h-11" onSelect={() => onReplyInThread(item.key)}>
+                    {REPLY_IN_THREAD}
                   </ContextMenuItem>
                 )}
                 {canEdit && onEdit && (
@@ -323,7 +347,7 @@ export function MessageBubble({
             bubble
           )}
           {/* Action bar: revealed on hover/focus-within of the bubble row. */}
-          {(onReply || onEdit || onDelete || onToggleReaction) && (
+          {(onReply || onReplyInThread || onEdit || onDelete || onToggleReaction) && (
             <div className="opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
               <MessageActions
                 messageKey={item.key}
@@ -331,6 +355,8 @@ export function MessageBubble({
                 canDelete={canDelete}
                 onReact={onToggleReaction}
                 onReply={onReply}
+                replyLabel={replyLabel}
+                onReplyInThread={onReplyInThread}
                 onEdit={onEdit}
                 onDelete={onDelete}
               />
@@ -344,6 +370,9 @@ export function MessageBubble({
             isOwn={isOwn}
             onToggle={onToggleReaction ? (emoji) => onToggleReaction(item.key, emoji) : undefined}
           />
+        )}
+        {item.thread !== undefined && onOpenThread && (
+          <ThreadLine thread={item.thread} onOpen={() => onOpenThread(item.key)} />
         )}
         <SendStateCaption
           state={sendState}
