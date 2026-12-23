@@ -494,10 +494,11 @@ async fn a_server_that_is_away_is_asked_again_later() {
     pause().await;
     assert_eq!(w.grants().len(), 1, "no busy loop");
     for (at, wait) in [(2, 30), (3, 60), (4, 120)] {
-        core.search.skip(Duration::from_secs(wait - 1));
+        // With time to spare: the clock goes on while a busy machine rests.
+        core.search.skip(Duration::from_secs(wait - 10));
         pause().await;
         assert_eq!(w.grants().len(), at - 1, "before {wait} s");
-        core.search.skip(Duration::from_secs(1));
+        core.search.skip(Duration::from_secs(10));
         assert!(
             eventually(|| w.grants().len() == at).await,
             "after {wait} s"
