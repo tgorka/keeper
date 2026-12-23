@@ -1,6 +1,11 @@
 //! The files that are fetched for the search index (JS/AD-2, E05-REQ-19): the
 //! list of them, and the one thread that brings them.
 //!
+//! How one is brought is the composition's ([`Drive`]): nothing here opens a
+//! network connection. A composition keeps one [`Fetching`] for as long as it
+//! lives, and one [`Fetcher`] for the indexes it has open at a time, which it
+//! closes before they stop.
+//!
 //! The index asks for a file's text again and again, and the list has it once.
 //! The thread begins with the first file and ends with the last. It goes in
 //! rounds: each file in its turn, the first asked for first. A domain whose
@@ -8,7 +13,7 @@
 //! minute, then twice as long, ten minutes at most, or until its link is live
 //! again. The file that found it goes behind the others: what fails may be that
 //! one file, and one never holds up the rest. A file that is refused leaves the
-//! list, and [`Refused`] has it.
+//! list, and it is for the [`Drive`] to remember it.
 //!
 //! Nothing waits for the thread: an end of the binding only marks the list as
 //! closed, and the thread finds it after the transfer it is in.
@@ -16,17 +21,16 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::{poll_fn, Future as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use keeper_files::local::{Probes, SpaceProbe};
 use keeper_ports::{LinkState, ReplicaState};
-use keeper_search::{Clock, Entry};
 use tokio::sync::{watch, Notify};
 
-use super::lock;
-use super::server::Refused;
+use crate::drive::lock;
+use crate::{Clock, Entry};
 
 /// The rest after a round that did not come to its end, then twice as long.
 const FIRST: Duration = Duration::from_secs(30);
@@ -35,15 +39,11 @@ const LAST: Duration = Duration::from_secs(10 * 60);
 /// Nothing is fetched for the search where less than this is free.
 const ROOM: u64 = 1_000_000_000;
 
-/// The longest rest without a look at the clock, which a test moves.
-const LOOK: Duration = if cfg!(test) {
-    Duration::from_millis(20)
-} else {
-    LAST
-};
+/// How many bytes are free on the disk a directory is on.
+pub type Space = Arc<dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync>;
 
 /// A domain whose files are fetched.
-pub(super) trait Drive: Send + Sync {
+pub trait Drive: Send + Sync {
     fn domain(&self) -> &str;
     /// Its replica's states, for the link's.
     fn states(&self) -> watch::Receiver<ReplicaState>;
@@ -55,12 +55,11 @@ pub(super) trait Drive: Send + Sync {
 
 /// What became of a file in its turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Brought {
+pub enum Brought {
     /// It leaves the list: it is here, or was refused, or is wanted no more.
     /// Whether a server said so.
     Settled { heard: bool },
     /// The context engine may be about to bring it.
-    #[cfg_attr(not(feature = "native-kce"), allow(dead_code))]
     Awaited,
     /// Its server or its store does not answer, or something else is wrong that
     /// may be over later.
@@ -70,36 +69,46 @@ pub(super) enum Brought {
 }
 
 /// What is common to the lists of every binding of this process.
-pub(super) struct Fetching {
+pub struct Fetching {
     /// One file is fetched at a time, also while a binding's last one is on
     /// its way and the next binding begins.
     turn: Mutex<()>,
-    pub(super) clock: Clock,
-    space: Mutex<SpaceProbe>,
-    pub(super) refused: Mutex<Refused>,
+    clock: Clock,
+    /// Told when a test moves the clock: who rests looks at it again.
+    moved: watch::Sender<()>,
+    space: Mutex<Space>,
     /// The threads there are.
-    #[cfg(test)]
-    pub(super) threads: std::sync::atomic::AtomicUsize,
-}
-
-impl Default for Fetching {
-    fn default() -> Self {
-        Self {
-            turn: Mutex::default(),
-            clock: Clock::default(),
-            space: Mutex::new(Probes::default().space),
-            refused: Mutex::default(),
-            #[cfg(test)]
-            threads: std::sync::atomic::AtomicUsize::default(),
-        }
-    }
+    threads: AtomicUsize,
 }
 
 impl Fetching {
-    /// From now on `free` bytes are free on every disk.
-    #[cfg(test)]
-    pub(super) fn set_free(&self, free: u64) {
+    pub fn new(space: Space) -> Self {
+        Self {
+            turn: Mutex::default(),
+            clock: Clock::default(),
+            moved: watch::Sender::new(()),
+            space: Mutex::new(space),
+            threads: AtomicUsize::new(0),
+        }
+    }
+
+    /// For tests: as if so much time had passed.
+    #[doc(hidden)]
+    pub fn skip(&self, time: Duration) {
+        self.clock.skip(time);
+        self.moved.send_replace(());
+    }
+
+    /// For tests: from now on `free` bytes are free on every disk.
+    #[doc(hidden)]
+    pub fn set_free(&self, free: u64) {
         *lock(&self.space) = Arc::new(move |_| Ok(free));
+    }
+
+    /// How many threads fetch, or wait for it: for tests.
+    #[doc(hidden)]
+    pub fn threads(&self) -> usize {
+        self.threads.load(Ordering::SeqCst)
     }
 
     /// Whether the disk `place` is on, or will be, has room.
@@ -114,8 +123,24 @@ impl Fetching {
     }
 }
 
+/// One thread that fetches, for as long as it runs.
+struct Counted(Arc<Fetching>);
+
+impl Counted {
+    fn new(common: &Arc<Fetching>) -> Self {
+        common.threads.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(common))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.threads.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The files one binding fetches.
-pub(crate) struct Fetcher {
+pub struct Fetcher {
     common: Arc<Fetching>,
     list: Mutex<List>,
     /// Told of a file and of the end.
@@ -185,7 +210,7 @@ impl Rests {
 }
 
 impl Fetcher {
-    pub(super) fn new(common: &Arc<Fetching>) -> Arc<Self> {
+    pub fn new(common: &Arc<Fetching>) -> Arc<Self> {
         Arc::new(Self {
             common: Arc::clone(common),
             list: Mutex::default(),
@@ -193,13 +218,9 @@ impl Fetcher {
         })
     }
 
-    pub(super) fn common(&self) -> &Arc<Fetching> {
-        &self.common
-    }
-
     /// `entry` of `drive` is to be brought. It is called on the index's thread
     /// and only writes it down.
-    pub(super) fn want(self: &Arc<Self>, drive: &Arc<dyn Drive>, entry: &Entry) {
+    pub fn want(self: &Arc<Self>, drive: &Arc<dyn Drive>, entry: &Entry) {
         let key = (drive.domain().to_owned(), entry.id.clone());
         let mut list = lock(&self.list);
         if list.closed {
@@ -217,11 +238,9 @@ impl Fetcher {
             return;
         }
         let fetcher = Arc::clone(self);
-        #[cfg(test)]
-        let counted = tests::Counted::new(&self.common);
+        let counted = Counted::new(&self.common);
         let thread = std::thread::Builder::new().name("keeper-search-fetch".to_owned());
         let spawned = thread.spawn(move || {
-            #[cfg(test)]
             let _counted = counted;
             fetcher.run();
         });
@@ -233,7 +252,7 @@ impl Fetcher {
     }
 
     /// No further file is fetched. The one on its way is not waited for.
-    pub(super) fn close(&self) {
+    pub fn close(&self) {
         let mut list = lock(&self.list);
         list.closed = true;
         list.line.clear();
@@ -333,6 +352,8 @@ impl Fetcher {
     /// Waits for the next round: until a domain has rested or its link is live
     /// again, the list is closed or has a new file.
     async fn rest(&self, rests: &mut Rests) {
+        // Before the first look at the clock, so no move of it is missed.
+        let mut moved = self.common.moved.subscribe();
         let mut links = self.links();
         loop {
             let next = {
@@ -356,7 +377,8 @@ impl Fetcher {
                     rests.wake(&domain, self.common.clock.now());
                     return;
                 }
-                () = tokio::time::sleep(left.min(LOOK)) => {}
+                _ = moved.changed() => {}
+                () = tokio::time::sleep(left) => {}
             }
         }
     }
@@ -426,25 +448,9 @@ mod tests {
 
     use keeper_ports::{Opener as _, Replica as _, ReplicaSpec};
     use keeper_testkit::{FakeOpener, FakeReplica};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
 
     use super::*;
-
-    /// One thread that fetches, for as long as it runs.
-    pub(super) struct Counted(Arc<Fetching>);
-
-    impl Counted {
-        pub(super) fn new(common: &Arc<Fetching>) -> Self {
-            common.threads.fetch_add(1, Ordering::SeqCst);
-            Self(Arc::clone(common))
-        }
-    }
-
-    impl Drop for Counted {
-        fn drop(&mut self) {
-            self.0.threads.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
 
     /// A domain that answers for each file as it is told to, and at first that
     /// it brought it.
@@ -519,8 +525,7 @@ mod tests {
 
     impl World {
         fn new() -> Self {
-            let common = Arc::<Fetching>::default();
-            common.set_free(ROOM);
+            let common = Arc::new(Fetching::new(Arc::new(|_| Ok(ROOM))));
             Self {
                 fetcher: Fetcher::new(&common),
                 common,
@@ -553,11 +558,11 @@ mod tests {
         }
 
         fn pass(&self, secs: u64) {
-            self.common.clock.skip(Duration::from_secs(secs));
+            self.common.skip(Duration::from_secs(secs));
         }
 
         fn threads(&self) -> usize {
-            self.common.threads.load(Ordering::SeqCst)
+            self.common.threads()
         }
     }
 

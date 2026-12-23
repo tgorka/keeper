@@ -1850,23 +1850,37 @@ mod fresh_state_standin {
     /// A state whose replica of `mine` holds the drive `tg` with one file that
     /// has no node, its bytes in the file cache, as `files get` leaves them.
     fn state_with_a_file(name: &str, text: &str) -> tempfile::TempDir {
-        use keeper_ports::{Replica as _, ReplicaSpec, RowOp};
         let dir = fresh_state_dir();
+        seed_files(dir.path(), "mine", &[(name, text)]);
+        let content = keeper_testkit::blob_id(text.as_bytes());
+        let cache = dir.path().join("mine.files/cache/sha256");
+        std::fs::create_dir_all(&cache).expect("the cache");
+        let hex = content.strip_prefix("sha256:").expect("a digest");
+        std::fs::write(cache.join(hex), text).expect("cached");
+        dir
+    }
+
+    /// Makes `state`'s replica of `domain`, which holds the drive `tg` with
+    /// `files`, each with its text and none with a node, and no byte of them.
+    /// The first has the id `file1`.
+    fn seed_files(state: &Path, domain: &str, files: &[(&str, &str)]) {
+        use keeper_ports::{Replica as _, ReplicaSpec, RowOp};
         let replica = keeper_replica::SyncularReplica::open(ReplicaSpec {
-            database: "mine".to_owned(),
-            path: dir.path().join("mine.sqlite"),
+            database: domain.to_owned(),
+            path: state.join(format!("{domain}.sqlite")),
             client_id: Some("c1".to_owned()),
             link: None,
             units: Vec::new(),
             watch_presence: None,
         })
         .expect("opens");
-        let content = keeper_testkit::blob_id(text.as_bytes());
-        let entry = |id: &str, name: &str, bytes: Option<usize>| {
+        let entry = |id: &str, name: &str, text: Option<&str>| {
+            let content = text.map(|text| keeper_testkit::blob_id(text.as_bytes()));
             let Value::Object(values) = json!({
-                "id": id, "domain": "mine", "drive_key": "mine/tg", "parent_id": "root1",
-                "name": name, "name_fold": name, "kind": if bytes.is_some() { "file" } else { "dir" },
-                "content_id": bytes.map(|_| content.clone()), "size": bytes, "media_type": null,
+                "id": id, "domain": domain, "drive_key": format!("{domain}/tg"),
+                "parent_id": "root1", "name": name, "name_fold": name,
+                "kind": if text.is_some() { "file" } else { "dir" },
+                "content_id": content, "size": text.map(str::len), "media_type": null,
                 "mtime_ms": 1, "mode": "normal", "revision": "1", "lifecycle": "live",
                 "created_event_id": "e1", "updated_event_id": "e1", "updated_seq": "1",
                 "author_actor": "a1", "author_client": "c1",
@@ -1879,19 +1893,13 @@ mod fresh_state_standin {
                 base_version: None,
             }
         };
-        replica
-            .mutate(vec![
-                entry("root1", "tg", None),
-                entry("file1", name, Some(text.len())),
-            ])
-            .expect("seeded");
+        let mut rows = vec![entry("root1", "tg", None)];
+        for (at, (name, text)) in (1..).zip(files) {
+            rows.push(entry(&format!("file{at}"), name, Some(text)));
+        }
+        replica.mutate(rows).expect("seeded");
         replica.close();
         assert!(replica.join());
-        let cache = dir.path().join("mine.files/cache/sha256");
-        std::fs::create_dir_all(&cache).expect("the cache");
-        let hex = content.strip_prefix("sha256:").expect("a digest");
-        std::fs::write(cache.join(hex), text).expect("cached");
-        dir
     }
 
     /// `keeper-cli --json graph search <words>` run in-process on `state`.
@@ -2004,5 +2012,79 @@ mod fresh_state_standin {
         assert_eq!(answer["problem"], Value::Null, "{answer}");
         assert_eq!(answer["rows"][0][0]["value"], 0, "{answer}");
         assert_eq!(std::fs::read(&index).expect("the index"), kept);
+    }
+
+    /// D-48, E05-REQ-19: `serve` has a note that is only on the server fetched for
+    /// its index, also a group's that it only lists for reading, and
+    /// `graph.search` finds it by its text. A source file stays where it is. A
+    /// verb run once fetches nothing.
+    #[tokio::test]
+    async fn serve_finds_the_notes_that_are_only_on_the_server_by_their_text() {
+        let note = "The keeper of the light rows out at dusk.";
+        let code = "fn lamp() { /* the keeper of the light */ }";
+        let standin = StandInServer::start(&[
+            ("mine", "personal", &["a1"]),
+            ("team", "group", &["a1", "a2"]),
+        ]);
+        let url = standin.url();
+        let kept = keeper_testkit::store::StandIn::start("team");
+        kept.seed(note.as_bytes());
+        kept.seed(code.as_bytes());
+        standin.keep_files("team", &kept);
+        let dir = fresh_state_dir();
+        seed_files(dir.path(), "team", &[("dusk.md", note), ("lamp.rs", code)]);
+        let asked = || {
+            let grants = kept.bodies().into_iter();
+            let grants = grants.filter(|(path, _)| path.ends_with("/files/download-grant"));
+            let entries = grants.map(|(_, body)| {
+                let body: Value = serde_json::from_slice(&body).expect("a question");
+                body["entry_id"].as_str().expect("an entry").to_owned()
+            });
+            entries.collect::<Vec<_>>()
+        };
+        let phrase = "\"rows out at dusk\"";
+        let serve = || {
+            let mut cmd = serve_against(dir.path(), &url, &["mine", "team"], &["mine"]);
+            cmd.args(["--group-domain", "team", "--writes", "refuse"]);
+            let cmd = cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+            Reaped(cmd.spawn().expect("spawn keeper-cli serve"))
+        };
+
+        let mut server = serve();
+        wait_serving(&mut server);
+        let client = Client::connect(dir.path(), "test").await.expect("connects");
+        let input = json!({"target": {"server": &url, "domain": "team"}, "text": phrase});
+        let deadline = Instant::now() + WAIT_SERVING_TIMEOUT;
+        loop {
+            // The group's directory is not waited for at the start.
+            let answer = client.call("graph.search", input.clone(), Default::default());
+            let answer = answer.await.unwrap_or_default();
+            if answer["hits"][0]["file"]["name"] == "dusk.md" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "not found: {answer}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(asked(), ["file1"], "the note alone, and once");
+        let content = keeper_testkit::blob_id(note.as_bytes());
+        let hex = content.strip_prefix("sha256:").expect("a digest");
+        let cached = dir.path().join("team.files/cache/sha256").join(hex);
+        assert_eq!(std::fs::read(&cached).expect("cached"), note.as_bytes());
+        drop(client);
+        assert_eq!(stop(&mut server).code(), Some(0));
+
+        // Its bytes are gone again: a verb run once does not bring them back.
+        std::fs::remove_file(&cached).expect("removed");
+        let out = Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
+            .args(["--json", "graph", "--state"])
+            .arg(dir.path())
+            .args(["--url", &url, "--database", "team", "--actor", "a1"])
+            .args(["--client", "c1", "search", phrase])
+            .env("KEEPER_GRAPH_TOKEN", STANDIN_TOKEN)
+            .output()
+            .expect("keeper-cli runs");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(asked(), ["file1"]);
+        assert!(!cached.exists());
     }
 }

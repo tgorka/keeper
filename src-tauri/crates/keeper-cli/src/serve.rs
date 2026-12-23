@@ -14,7 +14,8 @@
 //! domain's directory, as the app does.
 //!
 //! Beside the replica of each listed domain it keeps that domain's search
-//! index ([`crate::search`]), which `graph.search` answers from.
+//! index ([`crate::search`]), which `graph.search` answers from, and fetches
+//! the notes and plain texts that are only on the server for it.
 //!
 //! `--home <domain>` holds the organisation's domain for `app.home` alone: it
 //! is opened and its directory followed, and it is handed to nothing else.
@@ -365,9 +366,9 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
     // none where the server no longer knows this device.
     let indexes = {
         let (state, url) = (args.state.clone(), args.url.clone());
-        let sources = listed_sources.clone();
+        let (sources, token) = (listed_sources.clone(), token.clone());
         let opened = tokio::task::spawn_blocking(move || {
-            let kept = Kept::of(&state, &url, &sources);
+            let kept = Kept::of(&state, &url, &sources, token.as_deref());
             match removed {
                 true => kept.removed(),
                 false => kept.open(),
