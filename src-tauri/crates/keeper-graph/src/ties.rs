@@ -735,6 +735,11 @@ pub(crate) fn again(
                     && there.contains_key(from_id)
                     && DOCUMENT_RELATIONS.contains(&edge_type.as_str())
                 {
+                    // Of one that is archived by now nobody says what it links to:
+                    // its person looks at it.
+                    if there.get(from_id).is_some_and(|image| !is_active(image)) {
+                        return Ok(None);
+                    }
                     if !links.contains_key(&from) {
                         links.insert(from.clone(), now.links(&from)?);
                     }

@@ -969,6 +969,70 @@ fn a_tie_goes_to_a_node_its_own_change_brings_back() {
     assert!(matches!(&left[1], ChangeOp::CreateEdge { to_id, .. } if *to_id == page));
 }
 
+/// Where the node another device made was archived meanwhile, what it links to is asked of
+/// nobody: a link of the text is not guessed at, neither doubled nor dropped, and the change
+/// is left to its person.
+#[test]
+fn an_archived_node_is_not_guessed_about() {
+    struct There(Image);
+    impl Now for There {
+        fn node(&self, id: &str) -> Result<Option<Image>, GraphClientError> {
+            let lifecycle = [(PAGE, "active"), (902, "archived")]
+                .into_iter()
+                .find(|(n, _)| self::id(*n) == id);
+            Ok(lifecycle.map(|(_, lifecycle)| {
+                let mut image = self.0.clone();
+                image.insert("id".to_owned(), json!(id));
+                image.insert("lifecycle".to_owned(), json!(lifecycle));
+                image
+            }))
+        }
+        fn edge(&self, _: &str) -> Result<Option<Image>, GraphClientError> {
+            Ok(None)
+        }
+        fn holder(&self, _: &str) -> Result<Option<String>, GraphClientError> {
+            Ok(Some(id(902)))
+        }
+        fn links(&self, _: &str) -> Result<Vec<Leads>, GraphClientError> {
+            panic!("an archived node was asked what it links to")
+        }
+    }
+    let Value::Object(image) = json!({
+        "kind": "Resource", "properties": {}, "revision": "2", "lifecycle_revision": "2",
+        "merged_into_id": null,
+    }) else {
+        unreachable!()
+    };
+    let (stand, note, page) = (planning().id, id(903), id(PAGE));
+    let made = crate::annotation::resource_node(&note, DB, &id(NOTE), "After the walk");
+    let ends = || (None, Some("2".to_owned()));
+    let text = ChangeOp::CreateEdge {
+        id: id(904),
+        from_id: note.clone(),
+        to_id: page,
+        edge_type: "okf:links_to".to_owned(),
+        properties: Map::new(),
+        from_lifecycle_revision: None,
+        to_lifecycle_revision: Some("2".to_owned()),
+    };
+    let tie = relation(
+        relation_id(&stand, &note, None),
+        &stand,
+        &note,
+        None,
+        ends(),
+    );
+    let now = There(image);
+    let whole = [made.clone(), text, stand_node(&planning()), tie.clone()];
+    assert_eq!(again(&whole, &now).expect("asked"), None);
+    // Without such a link the node is brought back for the tie, as before.
+    let bare = [made, stand_node(&planning()), tie];
+    let left = again(&bare, &now)
+        .expect("asked")
+        .expect("something is left");
+    assert!(matches!(&left[0], ChangeOp::UnarchiveNode { id: woken, .. } if *woken == id(902)));
+}
+
 /// A second tie of a meeting that waits joins the first: one change makes the node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ties_made_offline_of_one_meeting_are_one_change() {
