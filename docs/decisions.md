@@ -2665,3 +2665,38 @@ companion's architecture names these decisions CO/AD-1, 2, 4 and 8.
   data lives in a directory of its own (mode 0700), so none meets what an earlier one left. It shows every option of T3's web client; what T3 does only in
   its desktop app stays there.
 - **Status / owner:** decided 2026-12-22 for the companion initiative; the owner.
+
+## D-51 — A card in a conversation is keeper's own page, and an agent passes only links
+
+An agent that talks about the person's stones can show them in the conversation. MCP Apps lets an MCP
+server give a client a page to draw, and T3 Code draws such pages; it also lets a server send any
+HTML. Story companion E04 S1 fixes how much of that keeper uses; the companion's architecture names
+the decision CO/AD-14.
+
+- **One fixed page.** `keeper-cli mcp` serves `ui://keeper/atlas/v1`, written by keeper and built into
+  the program, and no other resource. This amends the MCP door's "resources: not built", for this one
+  page. keeper's own windows still render no HTML of anyone's and no MCP App, and no agent authors
+  HTML: agent panels stay the closed A2UI catalogues.
+- **An agent passes links, keeper supplies every fact.** `show_atlas` takes `keeper://` node links and
+  nothing else. Titles, kinds, paths and counts are read from this device's replica through the MCP
+  door, so a card shows no more than the agent may read, and a link it may not read, a deleted node
+  and a malformed string all answer the same "unavailable".
+- **The card is walled.** Every tool of the door is marked for the model alone, except
+  `open_in_atlas`, which is marked for the card and opens one stone in keeper's window. The page names
+  no origin and no permission, so its frame reaches no network. The marks are the client's to keep:
+  the door cannot tell the card's call from the model's, so `open_in_atlas` may do only what is
+  harmless from either: it changes no data and says nothing back but that it opened. Nor does it
+  cost the person what they are writing: before a link moves keeper's window to another view, what
+  saves on blur saves, and an editor that would lose unsaved text keeps it for their return
+  (`src/lib/kept-drafts.ts`).
+- **No approval on a card.** Nothing there decides a proposal. What the person picks is context for the
+  agent's next turn: data, never a consent.
+- **A dated record.** The client keeps the page and the answer with the conversation; keeper does not
+  refresh them. The card says when its facts were read, and the Atlas shows what is true now.
+- **The page is plain TypeScript and CSS,** committed as built, because cargo builds `keeper-cli`
+  without bun and a client keeps a copy with every card. It is at most 64 KiB, and
+  `check:atlas-card` holds it to its source.
+- **It follows the local socket's switch,** not `companion.enabled`: the door cannot know which client
+  draws cards, and any other reads the same answer as text. No operation is added to the catalogue.
+- **Status / owner:** decided 2026-12-22 for the companion initiative; the owner. The contract is
+  story companion E04 S1; the facts, the page and the opening are its stories S2 to S4.

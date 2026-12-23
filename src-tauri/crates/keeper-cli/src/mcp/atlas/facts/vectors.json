@@ -1,0 +1,391 @@
+{
+  "about": "What show_atlas answers over the replica of tests/atlas_facts.rs (companion E04 S2): the stones for each list of links.",
+  "cards": [
+    {
+      "name": "a note",
+      "links": ["keeper://d/harbor/node/01JH0000000000000000000003"],
+      "stones": [
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000003",
+          "kind": "Resource",
+          "title": "Tide tables",
+          "path": ["Harbor", "Charts"],
+          "date": "2026-12-21"
+        }
+      ]
+    },
+    {
+      "name": "a note no collection holds stands in none",
+      "links": ["keeper://d/harbor/node/01JH0000000000000000000010"],
+      "stones": [
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000010",
+          "kind": "Resource",
+          "title": "Adrift",
+          "path": []
+        }
+      ]
+    },
+    {
+      "name": "a collection of 30: its first 8 and 22 more",
+      "links": ["keeper://d/harbor/node/01JH0000000000000000000002"],
+      "stones": [
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000002",
+          "kind": "Collection",
+          "title": "Boats",
+          "path": ["Harbor"],
+          "entries": 27,
+          "collections": 3,
+          "members": [
+            {
+              "link": "keeper://d/harbor/node/01JH0000000000000000000100",
+              "kind": "Collection",
+              "title": "Boat 01"
+            },
+            {
+              "link": "keeper://d/harbor/node/01JH0000000000000000000101",
+              "kind": "Collection",
+              "title": "Boat 02"
+            },
+            {
+              "link": "keeper://d/harbor/node/01JH0000000000000000000102",
+              "kind": "Collection",
+              "title": "Boat 03"
+            },
+            {
+              "link": "keeper://d/harbor/node/01JH0000000000000000000103",
+              "kind": "Resource",
+              "title": "Boat 04"
+            },
+            {
+              "link": "keeper://d/harbor/node/01JH0000000000000000000104",
+              "kind": "Resource",
+              "title": "Boat 05"
+            },
+            {
+              "link": "keeper://d/harbor/node/01JH0000000000000000000105",
+              "kind": "Resource",
+              "title": "Boat 06"
+            },
+            {
+              "link": "keeper://d/harbor/node/01JH0000000000000000000106",
+              "kind": "Resource",
+              "title": "Boat 07"
+            },
+            {
+              "link": "keeper://d/harbor/node/01JH0000000000000000000107",
+              "kind": "Resource",
+              "title": "Boat 08"
+            }
+          ],
+          "more": 22
+        }
+      ]
+    },
+    {
+      "name": "a member past the first eight stands in its collection all the same",
+      "links": ["keeper://d/harbor/node/01JH0000000000000000000120"],
+      "stones": [
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000120",
+          "kind": "Resource",
+          "title": "Boat 21",
+          "path": ["Harbor", "Boats"]
+        }
+      ]
+    },
+    {
+      "name": "and beside another stone",
+      "links": [
+        "keeper://d/harbor/node/01JH0000000000000000000129",
+        "keeper://d/harbor/node/01JH0000000000000000000120"
+      ],
+      "stones": [
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000129",
+          "kind": "Resource",
+          "title": "Boat 30",
+          "path": ["Harbor", "Boats"]
+        },
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000120",
+          "kind": "Resource",
+          "title": "Boat 21",
+          "path": ["Harbor", "Boats"]
+        }
+      ]
+    },
+    {
+      "name": "one link given twice is one link alone",
+      "links": [
+        "keeper://d/harbor/node/01JH0000000000000000000002",
+        "keeper://d/harbor/node/01JH0000000000000000000002"
+      ],
+      "stones": [
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000002",
+          "kind": "Collection",
+          "title": "Boats",
+          "path": ["Harbor"],
+          "entries": 27,
+          "collections": 3,
+          "members": [
+            {
+              "link": "keeper://d/harbor/node/01JH0000000000000000000100",
+              "kind": "Collection",
+              "title": "Boat 01"
+            },
+            {
+              "link": "keeper://d/harbor/node/01JH0000000000000000000101",
+              "kind": "Collection",
+              "title": "Boat 02"
+            },
+            {
+              "link": "keeper://d/harbor/node/01JH0000000000000000000102",
+              "kind": "Collection",
+              "title": "Boat 03"
+            },
+            {
+              "link": "keeper://d/harbor/node/01JH0000000000000000000103",
+              "kind": "Resource",
+              "title": "Boat 04"
+            },
+            {
+              "link": "keeper://d/harbor/node/01JH0000000000000000000104",
+              "kind": "Resource",
+              "title": "Boat 05"
+            },
+            {
+              "link": "keeper://d/harbor/node/01JH0000000000000000000105",
+              "kind": "Resource",
+              "title": "Boat 06"
+            },
+            {
+              "link": "keeper://d/harbor/node/01JH0000000000000000000106",
+              "kind": "Resource",
+              "title": "Boat 07"
+            },
+            {
+              "link": "keeper://d/harbor/node/01JH0000000000000000000107",
+              "kind": "Resource",
+              "title": "Boat 08"
+            }
+          ],
+          "more": 22
+        }
+      ]
+    },
+    {
+      "name": "the domain's root",
+      "links": ["keeper://d/harbor/node/01JH0000000000000000000001"],
+      "stones": [
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+          "kind": "Collection",
+          "title": "Harbor",
+          "path": [],
+          "entries": 0,
+          "collections": 3,
+          "members": [
+            {
+              "link": "keeper://d/harbor/node/01JH0000000000000000000002",
+              "kind": "Collection",
+              "title": "Boats"
+            },
+            {
+              "link": "keeper://d/harbor/node/01JH0000000000000000000004",
+              "kind": "Collection",
+              "title": "Charts"
+            },
+            {
+              "link": "keeper://d/harbor/node/01JH0000000000000000000005",
+              "kind": "Collection",
+              "title": "Empty shelf"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a collection with no member",
+      "links": ["keeper://d/harbor/node/01JH0000000000000000000005"],
+      "stones": [
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000005",
+          "kind": "Collection",
+          "title": "Empty shelf",
+          "path": ["Harbor"],
+          "entries": 0,
+          "collections": 0,
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "a collection beside another stone lists no member",
+      "links": [
+        "keeper://d/harbor/node/01JH0000000000000000000002",
+        "keeper://d/harbor/node/01JH0000000000000000000003"
+      ],
+      "stones": [
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000002",
+          "kind": "Collection",
+          "title": "Boats",
+          "path": ["Harbor"],
+          "entries": 27,
+          "collections": 3
+        },
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000003",
+          "kind": "Resource",
+          "title": "Tide tables",
+          "path": ["Harbor", "Charts"],
+          "date": "2026-12-21"
+        }
+      ]
+    },
+    {
+      "name": "markup stays text; line breaks, controls and direction marks are dropped, and a date of nothing else",
+      "links": ["keeper://d/harbor/node/01JH0000000000000000000006"],
+      "stones": [
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000006",
+          "kind": "Resource",
+          "title": "<b>Tide</b>selbat \"now\" & then",
+          "path": ["Harbor", "Charts"]
+        }
+      ]
+    },
+    {
+      "name": "a title of 4,000 characters",
+      "links": ["keeper://d/harbor/node/01JH0000000000000000000007"],
+      "stones": [
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000007",
+          "kind": "Resource",
+          "title": "🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊",
+          "path": ["Harbor", "Charts"]
+        }
+      ]
+    },
+    {
+      "name": "twelve links, one repeated, in the agent's order",
+      "links": [
+        "keeper://d/harbor/node/01JH0000000000000000000007",
+        "keeper://d/harbor/node/01JH0000000000000000000003",
+        "keeper://d/harbor/node/01JH0000000000000000000002",
+        "keeper://d/harbor/node/01JH0000000000000000000001",
+        "keeper://d/harbor/node/01JH0000000000000000000005",
+        "keeper://d/harbor/node/01JH0000000000000000000003",
+        "keeper://d/harbor/node/01JH0000000000000000000004",
+        "keeper://d/harbor/node/01JH0000000000000000000006",
+        "keeper://d/harbor/node/01JH0000000000000000000077",
+        "keeper://d/harbor/node/01JH0000000000000000000102",
+        "keeper://d/harbor/node/01JH0000000000000000000103",
+        "keeper://d/harbor/node/01JH0000000000000000000104"
+      ],
+      "stones": [
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000007",
+          "kind": "Resource",
+          "title": "🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊",
+          "path": ["Harbor", "Charts"]
+        },
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000003",
+          "kind": "Resource",
+          "title": "Tide tables",
+          "path": ["Harbor", "Charts"],
+          "date": "2026-12-21"
+        },
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000002",
+          "kind": "Collection",
+          "title": "Boats",
+          "path": ["Harbor"],
+          "entries": 27,
+          "collections": 3
+        },
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000001",
+          "kind": "Collection",
+          "title": "Harbor",
+          "path": [],
+          "entries": 0,
+          "collections": 3
+        },
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000005",
+          "kind": "Collection",
+          "title": "Empty shelf",
+          "path": ["Harbor"],
+          "entries": 0,
+          "collections": 0
+        },
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000004",
+          "kind": "Collection",
+          "title": "Charts",
+          "path": ["Harbor"],
+          "entries": 3,
+          "collections": 0
+        },
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000006",
+          "kind": "Resource",
+          "title": "<b>Tide</b>selbat \"now\" & then",
+          "path": ["Harbor", "Charts"]
+        },
+        {
+          "state": "unavailable",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000077"
+        },
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000102",
+          "kind": "Collection",
+          "title": "Boat 03",
+          "path": ["Harbor", "Boats"],
+          "entries": 0,
+          "collections": 0
+        },
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000103",
+          "kind": "Resource",
+          "title": "Boat 04",
+          "path": ["Harbor", "Boats"]
+        },
+        {
+          "state": "shown",
+          "link": "keeper://d/harbor/node/01JH0000000000000000000104",
+          "kind": "Resource",
+          "title": "Boat 05",
+          "path": ["Harbor", "Boats"]
+        }
+      ]
+    }
+  ]
+}

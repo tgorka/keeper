@@ -184,11 +184,21 @@ fn mode_under(lock: &DataLock) -> DaemonMode {
 }
 
 /// One `open_window` on `wire.sock`, within `within`: `Some(answer)` when
-/// `keeperd` answered, `None` when nothing did.
+/// `keeperd` answered, `None` when nothing did. Told that the window came
+/// forward just now, for another program, it asks again while there is time:
+/// the listener keeps a place for a launch, free again within a second.
 async fn open_window(data_dir: &Path, within: Duration) -> Option<Result<(), Refusal>> {
+    let until = Instant::now() + within;
     let answer = tokio::time::timeout(within, async {
         let client = Client::connect(data_dir, "keeper-launcher").await.ok()?;
-        let answer = client.open_window(launch_link()).await;
+        let answer = loop {
+            let answer = client.open_window(launch_link()).await;
+            let busy = matches!(&answer, Err(error) if error.code == Code::ResourceExhausted);
+            if !busy || Instant::now() + 2 * RETRY > until {
+                break answer;
+            }
+            tokio::time::sleep(RETRY).await;
+        };
         client.close().await;
         Some(answer)
     })
@@ -389,6 +399,62 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _held = DataLock::acquire(dir.path(), "keeperd, pid 7").unwrap();
         assert!(matches!(decide_in(dir.path()).await, Launch::NotAnswering));
+    }
+
+    /// Companion E04 S4: a launch that meets the window's limit (another
+    /// program brought it forward just now) asks again, over the same
+    /// connection, until it is let through.
+    #[tokio::test]
+    async fn a_launch_waits_its_turn_for_the_window() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _held = DataLock::acquire(dir.path(), "keeperd, pid 7").unwrap();
+        let socket = keeper_wire_api::socket_path(dir.path());
+        std::fs::create_dir(socket.parent().unwrap()).unwrap();
+        std::fs::set_permissions(
+            socket.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let keeperd = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            let mut asked = 0;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let answer = if frame["type"] == "hello" {
+                    serde_json::json!({"type": "hello", "wire": "keeper.wire.v1",
+                        "app_version": "0", "catalogue_digest": "", "max_line_bytes": 4_194_304,
+                        "max_in_flight": 64, "state": "launcher"})
+                } else {
+                    asked += 1;
+                    let mut reply =
+                        serde_json::json!({"type": "reply", "call_id": frame["call_id"]});
+                    if asked < 3 {
+                        let busy = keeper_wire_api::WireError::fixed(
+                            Code::ResourceExhausted,
+                            "window_opens",
+                        );
+                        reply["error"] = serde_json::to_value(busy).unwrap();
+                    } else {
+                        reply["output"] = serde_json::json!({"window": "focused"});
+                    }
+                    reply
+                };
+                write
+                    .write_all(format!("{answer}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            asked
+        });
+        let decided = decide_in(dir.path()).await;
+        assert!(matches!(decided, Launch::Exit(0)), "{decided:?}");
+        assert_eq!(keeperd.await.unwrap(), 3);
     }
 
     /// The app holding the lock: the app's own path, at once.

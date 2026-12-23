@@ -40,6 +40,9 @@ fn specific(code: Code, kind: &str) -> Option<&'static str> {
         (Code::ResourceExhausted, "present_rate") => {
             "too many surface changes this minute; try again shortly"
         }
+        (Code::ResourceExhausted, "window_opens") => {
+            "keeper's window was brought forward just now; try again in a moment"
+        }
         (Code::ResourceExhausted, "searches_running") => {
             "Other searches are still running. Try again in a moment."
         }

@@ -281,6 +281,10 @@ mod module_ports;
 // socket its switch-on composition serves.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod daemon_shell;
+// What an `open_window` frame does, whichever process took it (companion E04
+// S4): keeper's window forward, at the link it carries.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod wire_open;
 // Settings › Background service (story E03 S1): keeperd's systemd user
 // unit, on every desktop, `unsupported` off Linux.
 #[cfg(desktop)]
@@ -869,6 +873,36 @@ pub fn run_with(mode: Mode) {
             } else {
                 hq_ipc::init_shell();
             }
+            // Forward every incoming `keeper://` deep link: `keeper://voice/talk`
+            // starts a turn (Story 63.5, FR-422), an organisation account's
+            // `keeper://oauth/<id>/…` callback goes to the account's own
+            // registry (Epic 82), and everything else to the Matrix
+            // OAuth-callback registry, which matches it to its in-flight OIDC
+            // flow by the `state` query param (Story 2.2). An unmatched /
+            // spurious callback is ignored inside `resolve`. The registries
+            // live in the managed `AppState` and are cloned into the
+            // `'static` handler. After the agents server, which a pairing link
+            // needs; before the socket and the attach below, whose `open_window`
+            // hands this handler its link (`wire_open`).
+            let flows = app.state::<ipc::AppState>().oauth_flows.clone();
+            let account_flows = app.state::<ipc::AppState>().account_flows.clone();
+            // Only the account's sign-ins are shown in the sheet (Epic 82).
+            web_auth::install(app.handle(), account_flows.clone());
+            // A sheet closes when its sign-in ends, in either registry (R608-02).
+            web_auth::close_sheets_when_flows_end(&account_flows);
+            web_auth::close_sheets_when_flows_end(&flows);
+            // This phone's idiom and model, read here because setup runs on
+            // the UIKit main thread and `UIDevice` wants it.
+            #[cfg(target_os = "ios")]
+            account_ipc::init_device();
+            voice_reach::install_deep_link(app.handle(), move |url| {
+                if account_ipc::is_account_callback(url) {
+                    account_flows.resolve(url)
+                } else {
+                    flows.resolve(url)
+                }
+            });
+
             // keeper's local socket follows `wire.enabled` from here on
             // (story 123.3); off unless the person switched it on. Its task
             // opens the one A2UI store (A2UI/AD-12) under the data
@@ -891,34 +925,6 @@ pub fn run_with(mode: Mode) {
                 // a Core API call waiting for them answers at once.
                 wire::serves_nothing(None);
             }
-
-            // Forward every incoming `keeper://` deep link: `keeper://voice/talk`
-            // starts a turn (Story 63.5, FR-422), an organisation account's
-            // `keeper://oauth/<id>/…` callback goes to the account's own
-            // registry (Epic 82), and everything else to the Matrix
-            // OAuth-callback registry, which matches it to its in-flight OIDC
-            // flow by the `state` query param (Story 2.2). An unmatched /
-            // spurious callback is ignored inside `resolve`. The registries
-            // live in the managed `AppState` and are cloned into the
-            // `'static` handler.
-            let flows = app.state::<ipc::AppState>().oauth_flows.clone();
-            let account_flows = app.state::<ipc::AppState>().account_flows.clone();
-            // Only the account's sign-ins are shown in the sheet (Epic 82).
-            web_auth::install(app.handle(), account_flows.clone());
-            // A sheet closes when its sign-in ends, in either registry (R608-02).
-            web_auth::close_sheets_when_flows_end(&account_flows);
-            web_auth::close_sheets_when_flows_end(&flows);
-            // This phone's idiom and model, read here because setup runs on
-            // the UIKit main thread and `UIDevice` wants it.
-            #[cfg(target_os = "ios")]
-            account_ipc::init_device();
-            voice_reach::install_deep_link(app.handle(), move |url| {
-                if account_ipc::is_account_callback(url) {
-                    account_flows.resolve(url)
-                } else {
-                    flows.resolve(url)
-                }
-            });
 
             // Build + install the native menu bar from the action registry (Story
             // 9.3): standard macOS App/Edit/Window submenus plus one generated

@@ -158,7 +158,9 @@ pub struct Cancel {
 
 /// Asks keeper's background service to focus keeper's window, or start one
 /// (KD/AD-17): accepted whether the wire is on or off, answered by one
-/// `reply`. It reaches no operation; `link` is for the window to resolve.
+/// `reply`. Where the app hosts keeper itself, its own window is focused, and
+/// only while the wire is on. It reaches no operation; `link` is for the
+/// window to resolve.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OpenWindow {
     pub call_id: String,

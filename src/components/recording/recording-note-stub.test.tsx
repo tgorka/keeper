@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Mock the typed IPC client so the surface never touches Tauri.
@@ -10,11 +10,14 @@ vi.mock("@/lib/ipc/client", () => ({
 
 import {
   NOTE_STUB_BODY_TESTID,
+  NOTE_STUB_CHANGED,
   NOTE_STUB_FAULT_TESTID,
   NOTE_STUB_HINT,
   NOTE_STUB_HINT_TESTID,
   NOTE_STUB_KEPT_TESTID,
+  NOTE_STUB_SAVE_MINE,
   NOTE_STUB_SAVED,
+  NOTE_STUB_TAKE_THEIRS,
   RecordingNoteStub,
 } from "@/components/recording/recording-note-stub";
 import type { RecordingNoteStubVm } from "@/lib/ipc/client";
@@ -23,6 +26,7 @@ import {
   recordingNoteStubDismiss,
   recordingNoteStubSave,
 } from "@/lib/ipc/client";
+import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 
 const mockResolve = vi.mocked(recordingNoteStub);
 const mockSave = vi.mocked(recordingNoteStubSave);
@@ -140,6 +144,251 @@ describe("RecordingNoteStub", () => {
     expect(screen.getByTestId(NOTE_STUB_KEPT_TESTID)).toHaveTextContent(
       "Kept beside the recording as 2026-08-08-quarterly-review.md",
     );
+  });
+
+  describe("when the person is taken to another view", () => {
+    const words = `${BODY}Renewals slipped a quarter.`;
+    /** The note with `words` typed, the caret still in it. */
+    const typed = async () => {
+      const card = render(<RecordingNoteStub folder={FOLDER} />);
+      const field = await screen.findByTestId<HTMLTextAreaElement>(NOTE_STUB_BODY_TESTID);
+      await waitFor(() => expect(field).toHaveFocus());
+      fireEvent.change(field, { target: { value: words } });
+      return card;
+    };
+    const back = async (folder = FOLDER) => {
+      const card = render(<RecordingNoteStub folder={folder} />);
+      const field = await screen.findByTestId<HTMLTextAreaElement>(NOTE_STUB_BODY_TESTID);
+      return { ...card, field };
+    };
+
+    it("saves the words on the way, as a blur does", async () => {
+      leaveKeepingDrafts((await typed()).unmount);
+      expect(mockSave).toHaveBeenCalledWith(FOLDER, `${FRONT}${words}`);
+      // Saved, so the file on disk is what the person comes back to.
+      await waitFor(() => expect(mockSave.mock.settledResults).toHaveLength(1));
+      const { field } = await back();
+      expect(field.value).toBe(BODY);
+    });
+
+    it("has the same draft when they come back, where nothing could save it", async () => {
+      mockSave.mockRejectedValue({ code: "notesWriteFailed", message: "Read-only." });
+      leaveKeepingDrafts((await typed()).unmount);
+
+      // Another recording's note is its own; this one's is found though a rename moved the folder.
+      mockResolve.mockResolvedValue(stub({ sessionId: "01JDEVICE-01JOTHER" }));
+      const other = await back("/Users/alice/Movies/keeper/2026/another");
+      expect(other.field.value).toBe(BODY);
+      other.unmount();
+      mockResolve.mockResolvedValue(stub());
+      mockSave.mockResolvedValue(undefined);
+      const { field, unmount } = await back(MOVED_FOLDER);
+      expect(field.value).toBe(words);
+
+      // Unsaved still, so leaving the field saves it; then nothing is kept.
+      fireEvent.blur(field);
+      await waitFor(() =>
+        expect(mockSave).toHaveBeenLastCalledWith(MOVED_FOLDER, `${FRONT}${words}`),
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId(NOTE_STUB_HINT_TESTID)).toHaveTextContent(NOTE_STUB_SAVED),
+      );
+      unmount();
+      expect((await back()).field.value).toBe(BODY);
+    });
+
+    describe("and the note was changed elsewhere meanwhile", () => {
+      const theirs = `${BODY}Someone wrote this since.`;
+      const refused = { code: "notesWriteFailed", message: "Read-only." };
+      /** Back at the card, the draft of a failed save over a newer note. */
+      const conflicted = async () => {
+        mockSave.mockRejectedValueOnce(refused);
+        leaveKeepingDrafts((await typed()).unmount);
+        await waitFor(() => expect(mockSave).toHaveBeenCalledTimes(1));
+        mockSave.mockClear();
+        mockResolve.mockResolvedValue(stub({ contents: `${FRONT}${theirs}` }));
+        return back();
+      };
+      const said = () => screen.queryByText(NOTE_STUB_CHANGED);
+
+      it("shows the draft and says so, and no blur, key or second jump writes it", async () => {
+        const { field, unmount } = await conflicted();
+        expect(field.value).toBe(words);
+        expect(said()).toBeInTheDocument();
+        fireEvent.change(field, { target: { value: `${words} More.` } });
+        fireEvent.blur(field);
+        fireEvent.keyDown(field, { key: "Escape" });
+        leaveKeepingDrafts(unmount);
+        const again = await back();
+        expect(again.field.value).toBe(`${words} More.`);
+        expect(said()).toBeInTheDocument();
+        fireEvent.blur(again.field);
+        expect(mockSave).not.toHaveBeenCalled();
+        expect(mockDismiss).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByRole("button", { name: NOTE_STUB_TAKE_THEIRS }));
+      });
+
+      it("saves the person's text over it when they say so", async () => {
+        const { field } = await conflicted();
+        fireEvent.click(screen.getByRole("button", { name: NOTE_STUB_SAVE_MINE }));
+        await waitFor(() => expect(mockSave).toHaveBeenCalledWith(FOLDER, `${FRONT}${words}`));
+        await waitFor(() => expect(said()).toBeNull());
+        expect(field.value).toBe(words);
+        expect(mockSave).toHaveBeenCalledTimes(1);
+      });
+
+      it("takes the newer note when they say so, and keeps nothing", async () => {
+        const { field, unmount } = await conflicted();
+        fireEvent.click(screen.getByRole("button", { name: NOTE_STUB_TAKE_THEIRS }));
+        expect(field.value).toBe(theirs);
+        expect(said()).toBeNull();
+        fireEvent.blur(field);
+        leaveKeepingDrafts(unmount);
+        expect(mockSave).not.toHaveBeenCalled();
+        expect((await back()).field.value).toBe(theirs);
+      });
+    });
+
+    it.each([
+      "landed",
+      "failed",
+    ])("leaves another recording's note alone when a save of the one before %s late", async (how) => {
+      // B's own draft, kept over a note that changed since: its warning must stand.
+      const B = "/Users/alice/Movies/keeper/2026/another";
+      const other = (body: string) =>
+        stub({ sessionId: "01JDEVICE-01JOTHER", contents: `${FRONT}${body}` });
+      mockResolve.mockResolvedValue(other(BODY));
+      mockSave.mockRejectedValueOnce({ code: "notesWriteFailed", message: "Read-only." });
+      const left = await back(B);
+      fireEvent.change(left.field, { target: { value: `${BODY}Mine.` } });
+      leaveKeepingDrafts(left.unmount);
+      await waitFor(() => expect(mockSave).toHaveBeenCalledTimes(1));
+
+      const notes: Record<string, RecordingNoteStubVm> = {
+        [FOLDER]: stub(),
+        [B]: other(`${BODY}Theirs.`),
+      };
+      mockResolve.mockImplementation(async (folder) => notes[folder] ?? null);
+      const { rerender, field } = await back();
+      let settle = () => {};
+      mockSave.mockReturnValueOnce(
+        new Promise((resolve, reject) => {
+          settle = () => (how === "landed" ? resolve() : reject({ code: "x", message: "Late." }));
+        }),
+      );
+      fireEvent.change(field, { target: { value: words } });
+      fireEvent.blur(field);
+      rerender(<RecordingNoteStub folder={B} />);
+      await screen.findByText(NOTE_STUB_CHANGED);
+      mockSave.mockClear();
+      await act(async () => settle());
+
+      expect(field.value).toBe(`${BODY}Mine.`);
+      expect(screen.getByText(NOTE_STUB_CHANGED)).toBeInTheDocument();
+      expect(screen.queryByText("Late.")).toBeNull();
+      expect(screen.queryByText(NOTE_STUB_SAVED)).toBeNull();
+      fireEvent.blur(field);
+      expect(mockSave).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: NOTE_STUB_TAKE_THEIRS }));
+      expect(field.value).toBe(`${BODY}Theirs.`);
+    });
+
+    it("writes one note once at a time, also there and back again", async () => {
+      const { rerender, field } = await back();
+      let written = () => {};
+      mockSave.mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          written = resolve;
+        }),
+      );
+      fireEvent.change(field, { target: { value: words } });
+      fireEvent.blur(field);
+      mockResolve.mockResolvedValueOnce(stub({ sessionId: "01JDEVICE-01JOTHER" }));
+      rerender(<RecordingNoteStub folder="/Users/alice/Movies/keeper/2026/another" />);
+      await waitFor(() => expect(field.value).toBe(BODY));
+      rerender(<RecordingNoteStub folder={FOLDER} />);
+      await waitFor(() => expect(field.value).toBe(words));
+
+      // The older write is still on its way: a newer one could be overtaken by it.
+      const newer = `${words} And more.`;
+      fireEvent.change(field, { target: { value: newer } });
+      fireEvent.blur(field);
+      expect(mockSave).toHaveBeenCalledTimes(1);
+      await act(async () => written());
+      expect(field.value).toBe(newer);
+      fireEvent.blur(field);
+      await waitFor(() => expect(mockSave).toHaveBeenLastCalledWith(FOLDER, `${FRONT}${newer}`));
+    });
+
+    it("can save another recording's note while a save of the one before hangs", async () => {
+      const B = "/Users/alice/Movies/keeper/2026/another";
+      const { rerender, field } = await back();
+      mockSave.mockReturnValueOnce(new Promise(() => {}));
+      fireEvent.change(field, { target: { value: words } });
+      fireEvent.blur(field);
+      mockResolve.mockResolvedValue(stub({ sessionId: "01JDEVICE-01JOTHER" }));
+      rerender(<RecordingNoteStub folder={B} />);
+      await waitFor(() => expect(field.value).toBe(BODY));
+      fireEvent.change(field, { target: { value: `${BODY}Of the other.` } });
+      fireEvent.blur(field);
+      await waitFor(() =>
+        expect(mockSave).toHaveBeenLastCalledWith(B, `${FRONT}${BODY}Of the other.`),
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId(NOTE_STUB_HINT_TESTID)).toHaveTextContent(NOTE_STUB_SAVED),
+      );
+    });
+
+    describe("and the card asks for another folder's note", () => {
+      const NEXT = "/Users/alice/Movies/keeper/2026/2026-08-08 1600 standup";
+      const nextBody = "# Standup\n\n";
+      /** The card on `folder`, its note not answered yet, and leave taken of the field meanwhile. */
+      const asking = async (folder: string) => {
+        const card = await typed();
+        let land = (_: RecordingNoteStubVm) => {};
+        mockResolve.mockReturnValueOnce(
+          new Promise((resolve) => {
+            land = resolve;
+          }),
+        );
+        card.rerender(<RecordingNoteStub folder={folder} />);
+        const field = screen.getByTestId<HTMLTextAreaElement>(NOTE_STUB_BODY_TESTID);
+        fireEvent.blur(field);
+        fireEvent.keyDown(field, { key: "Escape" });
+        expect(mockSave).not.toHaveBeenCalled();
+        expect(mockDismiss).not.toHaveBeenCalled();
+        return { ...card, field, land };
+      };
+
+      it("writes nothing into the next recording's note, and has the words on return", async () => {
+        const { field, land, unmount } = await asking(NEXT);
+        land(stub({ sessionId: "01JDEVICE-01JOTHER", contents: `${FRONT}${nextBody}` }));
+        await waitFor(() => expect(field.value).toBe(nextBody));
+        fireEvent.blur(field);
+        unmount();
+        expect(mockSave).not.toHaveBeenCalled();
+        expect((await back()).field.value).toBe(words);
+      });
+
+      it("saves the words where a rename moved the recording, once that is known", async () => {
+        const { field, land } = await asking(MOVED_FOLDER);
+        await act(async () => land(stub()));
+        expect(field.value).toBe(words);
+        fireEvent.blur(field);
+        await waitFor(() =>
+          expect(mockSave).toHaveBeenCalledExactlyOnceWith(MOVED_FOLDER, `${FRONT}${words}`),
+        );
+      });
+    });
+
+    it("keeps the draft however the card goes, a blur or none", async () => {
+      (await typed()).unmount();
+      expect(mockSave).not.toHaveBeenCalled();
+      const { field } = await back();
+      expect(field.value).toBe(words);
+      fireEvent.keyDown(field, { key: "Escape" });
+      await waitFor(() => expect(mockDismiss).toHaveBeenCalled());
+    });
   });
 
   it("refuses to dismiss behind a failed save, keeping the words on screen", async () => {

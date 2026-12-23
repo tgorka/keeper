@@ -55,6 +55,10 @@ The server answers:
 
 An error carries a code (`NOT_FOUND`, `INVALID_ARGUMENT`, `REFUSED`, `UNAVAILABLE`, `CONFLICT`, `DEADLINE_EXCEEDED`, `CANCELLED`, `RESOURCE_EXHAUSTED`, `INTERNAL`) and keeper's fixed sentence for it; a module's own text is logged, never sent. The one exception is keeper's window's own pair to `keeperd` (the person, `Caller::Local`, never a door): there a module's error keeps its kind and its sentence (`not_held`, `unknown_domain`), as the embedded app answers them.
 
+**`open_window`** (`{"type":"open_window","call_id":…,"link":<optional keeper:// link>}`) asks for keeper's window, at the link when there is one. It is no operation: it is in no catalogue and `describe` does not list it. `keeperd` answers it whatever the switch says and starts a window when there is none (below). Where the app hosts keeper itself, its socket answers it with its own window, so only while the wire is on: it shows and focuses the window, hidden or not, and answers `{"window":"focused"}` and nothing more, or `UNAVAILABLE` (`window_closed`) when it has none. It follows only a link that navigates (`keeper://d/…`, `keeper://view/…`); any other is left out and the window alone is shown. `keeper-cli serve` has no window, and the frame is an unknown type there (`INVALID_ARGUMENT`, field `/type`).
+
+How often a window comes forward is bounded for the whole listener, whoever asks (*Limits*); past that the answer is `RESOURCE_EXHAUSTED` (`window_opens`, retryable) and nothing opens. Two things are not held up by a program that asks without end. A launch of keeper: one place more is kept for a process that has not opened the window in the last minute, as the kernel names it at the socket, and the launcher asks again for up to two seconds. And a start of the window: with none attached the frame is not counted, since `keeperd` starts one window at a time and lets failed starts cool down. A frame that arrives on a connection of the catalogue after the switch moved opens nothing (`switched_off`, `switched_on`), even when that connection's end is not written yet. The setting itself is asked as the frame comes, so one that was off and on again since the connection began opens nothing for it either.
+
 ### A stream's opening
 
 A stream whose first events are an opening set ends that set with one ordinary `event` whose `output` is the reserved object `{"opening_complete":{"count":n}}`, `n` being how many events came before it (KD/AD-9). `a2ui.state_watch` sends one full batch per surface the caller may see, then the boundary (first, with `count` 0, when there is none), then each change:
@@ -94,6 +98,7 @@ The webview's client is `CoreClient` (`src/lib/core/`), typed from `catalogue/sn
 | Events waiting to be written, per stream | 256, or 4 MiB |
 | A frame not wholly written after | 10 s: the connection is closed |
 | Deadline of a query / a command (also the default) | 30 s / 120 s |
+| `open_window` bringing keeper's window forward, per listener | 3 at once, then one a second |
 
 ## Two things a client meets
 
@@ -598,8 +603,9 @@ yet observe what they hand to the model.
 
 - The client sees three tools: `search_operations`, `describe_operation` and `call_operation`.
   Against a running keeper it also sees `graph_history` and `app_domains`, two aliases of one
-  operation each. The list does not grow with keeper's catalogue, and it is decided when the
-  program starts.
+  operation each, and, where that keeper offers `link.resolve` and `graph.river`, the two tools of
+  the [atlas card](#the-atlas-card). The list does not grow with keeper's catalogue, and it is
+  decided when the program starts.
 - Reads answer. A write becomes a proposal you decide in keeper's Settings list. Under `apply`
   too, the door never applies. A write with no proposal form is refused.
 - On `keeper-cli serve`, the door only reads: every write is refused with "keeper-cli serve makes
@@ -615,6 +621,45 @@ yet observe what they hand to the model.
 - Streams are not offered.
 - "Never applies" is true of this program only. An MCP client that can also run commands, as
   Claude Code can, can run `keeper-cli` and has whatever this device's setting gives.
+
+### The atlas card
+
+A client that draws MCP Apps (revision 2026-01-26) can show stones of keeper's map inside a
+conversation ([D-51](decisions.md)); any other client reads the same answer as text. The agent names
+the stones and keeper says what they are.
+
+| Tool | Who calls it (`_meta.ui.visibility`) | Input | Answer |
+|---|---|---|---|
+| `show_atlas` | the model | `{links}`: 1 to 12 `keeper://d/<domain>/node/<id>` links, each of at most 400 bytes | `{v: 1, as_of_ms, stones}`, one stone for each different node, in the order given |
+| `open_in_atlas` | the card, when the person asks | `{link}` | `{opened: true}`, or a tool error |
+
+- A stone is `{link, state: "shown", kind, title, path}`, with `date`, `entries` and `collections`
+  where it has them; a collection shown alone also has its first 8 `members` (`{link, kind, title}`)
+  and how many `more` there are. A link keeper cannot show, for any reason, is
+  `{link, state: "unavailable"}` and nothing else; its `link` is empty when the string was no node
+  link.
+- Every text is keeper's, read through the MCP door, so what is closed to that door is unavailable
+  here. A title has at most 120 characters; a path step, a kind and a date 60; an answer 7,000
+  bytes. To fit, paths, members and titles are cut, in that order; then a time is only its day, then
+  dates are left out, and at last kinds are empty. A date and a kind are never cut by the character,
+  and no stone is dropped.
+- Each of the two is answered within 10 seconds or not at all (`DEADLINE_EXCEEDED`).
+- Before `open_in_atlas` opens anything, the door reads the link (`link.resolve`) and the node itself
+  (`graph.river`), and it asks for the window on the same connection: a wire switched off in between
+  opens nothing.
+- Another argument is refused by name: there is no field for a text of the agent's.
+- The page is `ui://keeper/atlas/v1` (`text/html;profile=mcp-app`), the one resource this program
+  serves; any other address is not found. It is built into the program, holds no data, and names no
+  origin and no permission, so its frame reaches no network. It may call `open_in_atlas` and no other
+  tool, and it holds no control that decides a proposal.
+- The page's first message to its host, which says nothing of the card, goes to any origin. The answer
+  names the host's origin; everything after, every link among it, goes to that origin alone, and the
+  page hears no other. A host with no origin of its own (a sandboxed frame) cannot be addressed: the
+  card says it could not show the stones, and there is no pick and no open.
+- What the person picks reaches the agent as `{"keeper_picked": [link, …]}` with the person's next
+  message: links alone, and no approval of anything.
+- The page's source is `src/atlas-card/`. `bun run build:atlas-card` writes the committed page, and
+  `bun run check:atlas-card` fails when the two differ.
 
 ### One-source context reader (experimental)
 
@@ -728,7 +773,11 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   residual below is unchanged: `window.*` is keeperd's, never the window's to answer, so it is still `notes` alone.
 - **Launcher frame.** With daemon mode on, `wire.sock` exists while the wire is off. Any process running as you can
   send `open_window`, which only focuses keeper's window or starts the installed one — what running `keeper` does
-  anyway. It reaches no operation, and the launcher's `hello` names no catalogue digest and no module.
+  anyway. It reaches no operation, and the launcher's `hello` names no catalogue digest and no module. In daemon
+  mode `link` may be any link the desktop hands keeper, `keeper://voice/…`, pairing, setup and a sign-in's return
+  included, because the launcher brings them by this frame; a program that sends one gets what `keeper <link>` gives it.
+  With daemon mode off the app that hosts keeper answers the same frame with its own window, only while the wire is on,
+  and follows only a `d/` or `view/` link of the grammar: none talks, pairs, sets up or ends a sign-in.
 - **Shell channel.** keeper's window holds the person's authority only through the socket-pair end keeperd handed the
   process it started (an inherited descriptor, inheritable only in that child): no door of `wire.sock` yields
   `Caller::Local`, no path, pid or token on disk does, a frame on `wire.sock` never reaches the window as `local`, and

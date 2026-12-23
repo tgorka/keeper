@@ -80,6 +80,12 @@ tempfile = { workspace = true }
 # `mcp` (story 123.6, MA/AD-8): the MCP door over stdio. 123.1 named the
 # version; only `keeper-cli` links it (MA-G10, `check:app-mcp-free`).
 rmcp = { version = "~3.10", default-features = false, features = ["server", "transport-io"] }
+# The keeper:// grammar and the `link` module's id (KD/AD-8): which links the
+# atlas card takes (companion E04 S1).
+keeper-link-api = { path = "../keeper-link-api" }
+# The card reads a few links at once over the door's one connection
+# (`mcp/atlas/facts.rs`, companion E04 S2).
+futures-util = { workspace = true }
 base64 = { workspace = true }
 
 # Only the P1 measurement example `rc_spawner` (never shipped) uses these.
@@ -88,8 +94,6 @@ nix = { version = "=0.31.3", default-features = false, features = ["resource", "
 rusqlite = { workspace = true }
 sha2 = { workspace = true }
 keeper-testkit = { path = "../keeper-testkit" }
-# The keeper:// grammar's builders and the `link` module's id (KD/AD-8).
-keeper-link-api = { path = "../keeper-link-api" }
 # `mcp`'s tests (story 123.6): the official SDK's client over the child
 # process's own pipes (tapped, so every line is recorded), a JSON Schema
 # 2020-12 validator and the `o200k_base` count.
@@ -97,8 +101,6 @@ rmcp = { version = "~3.10", default-features = false, features = ["client", "tra
 jsonschema = { version = "0.33", default-features = false }
 tiktoken-rs = "0.12"
 futures-core = { workspace = true }
-# Story 123.5's test listener: a fixture stream over a real socket.
-futures-util = { workspace = true }
 # Story 123.8: the catalogue snapshot holds the app's adapter modules, read
 # from their contract crates; the thin-client tests compose the adapter over a
 # real `Hq` behind a real socket. keeper-cli itself never links it (SR-3).

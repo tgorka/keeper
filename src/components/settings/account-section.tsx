@@ -71,6 +71,7 @@ import {
   voiceWakeGet,
   voiceWakeSet,
 } from "@/lib/ipc/client";
+import { purgeDrafts } from "@/lib/kept-drafts";
 import { accountStore, useAccountStore } from "@/lib/stores/account";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { voiceStore } from "@/lib/stores/voice";
@@ -254,7 +255,10 @@ function ConfiguredAccount({ vm }: { vm: OrgAccountVm }) {
     setBusy(true);
     setError(null);
     void call()
-      .then((next) => accountStore.getState().setVm(next))
+      .then((next) => {
+        purgeDrafts();
+        accountStore.getState().setVm(next);
+      })
       .catch((raw: unknown) => {
         logFailure("account.action")(raw);
         setError(syncErrorMessage(raw, ACCOUNT_ACTION_FAILED));

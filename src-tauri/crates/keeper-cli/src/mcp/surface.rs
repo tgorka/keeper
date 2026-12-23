@@ -1,7 +1,10 @@
 //! The door's tool surface (MA/AD-8): three fixed tools, in the table's
-//! order, and at most four pinned ones, each an alias of one operation whose
-//! schemas are copied from the listener's catalogue. The surface is decided
-//! once, when the program starts, and never grows with the catalogue (B6).
+//! order, and at most four pinned ones (SR-20): two aliases of one operation
+//! each, whose schemas are copied from the listener's catalogue, and the
+//! atlas card's two ([`super::atlas`]). The surface is decided once, when the
+//! program starts, and never grows with the catalogue (B6). Every tool but
+//! the card's own `open_in_atlas` is marked for the model alone, so a page a
+//! client draws can call nothing else here (CO/AD-14).
 
 use std::sync::Arc;
 
@@ -9,6 +12,8 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{json, Value};
 
 use keeper_wire_api::OperationEntry;
+
+use super::atlas;
 
 /// `ttlMs` of `tools/list` decided against a listener: one hour (m5, m9).
 pub const TTL_LISTENER_MS: u64 = 60 * 60 * 1000;
@@ -37,7 +42,7 @@ pub(super) fn object(value: Value) -> Arc<JsonObject> {
     }
 }
 
-fn reads() -> ToolAnnotations {
+pub(super) fn reads() -> ToolAnnotations {
     ToolAnnotations::new()
         .read_only(true)
         .idempotent(true)
@@ -155,7 +160,9 @@ fn call_operation() -> Tool {
 /// The three fixed tools, in the table's order.
 #[must_use]
 pub fn fixed() -> Vec<Tool> {
-    vec![search_operations(), describe_operation(), call_operation()]
+    [search_operations(), describe_operation(), call_operation()]
+        .map(atlas::for_model)
+        .into()
 }
 
 /// The pinned tool `name` for `entry`, its schemas copied from the
@@ -164,9 +171,10 @@ pub fn fixed() -> Vec<Tool> {
 pub fn pinned(name: &'static str, entry: &OperationEntry) -> Tool {
     let schema = |s: &Option<Value>| object(s.clone().unwrap_or_else(|| json!({"type": "object"})));
     let description = format!("keeper's {}: {}.", entry.id, entry.summary);
-    Tool::new(name, description, schema(&entry.input_schema))
+    let tool = Tool::new(name, description, schema(&entry.input_schema))
         .with_raw_output_schema(schema(&entry.output_schema))
-        .with_annotations(ToolAnnotations::new().read_only(entry.effect == "read"))
+        .with_annotations(ToolAnnotations::new().read_only(entry.effect == "read"));
+    atlas::for_model(tool)
 }
 
 /// The surface the program serves for its whole run.
@@ -177,6 +185,8 @@ pub struct Surface {
     pub ttl_ms: u64,
     /// A pinned tool's name and the operation it aliases, as described.
     pinned: Vec<(&'static str, OperationEntry)>,
+    /// Whether the atlas card's tools are offered.
+    pub card: bool,
 }
 
 impl Surface {
@@ -187,23 +197,29 @@ impl Surface {
             tools: fixed(),
             ttl_ms: TTL_NO_LISTENER_MS,
             pinned: Vec::new(),
+            card: false,
         }
     }
 
-    /// The fixed three and every candidate the listener described and
-    /// reports available, in [`PINNED`]'s order.
+    /// The fixed three, every candidate the listener described and reports
+    /// available, in [`PINNED`]'s order, and the atlas card's two when `card`
+    /// (it offers all of [`atlas::NEEDS`]).
     #[must_use]
-    pub fn with_listener(described: &[(&'static str, OperationEntry)]) -> Self {
+    pub fn with_listener(described: &[(&'static str, OperationEntry)], card: bool) -> Self {
         let mut tools = fixed();
         let mut pinned = Vec::with_capacity(described.len());
         for (name, entry) in described {
             tools.push(self::pinned(name, entry));
             pinned.push((*name, entry.clone()));
         }
+        if card {
+            tools.extend(atlas::tools());
+        }
         Self {
             tools,
             ttl_ms: TTL_LISTENER_MS,
             pinned,
+            card,
         }
     }
 

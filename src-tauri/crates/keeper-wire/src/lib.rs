@@ -19,16 +19,21 @@
 //! [`Server::drain`] is its stop: streams end, calls in flight finish within
 //! their deadline, new frames are refused `stopping`.
 //!
+//! The app that hosts keeper's core itself has a window too: its listener is
+//! the same, with the catalogue from its first connection, and is stopped at a
+//! switch-off as [`Server::start`]'s is ([`follow_switch`]; companion E04 S4).
+//!
 //! Role `transport` (MA-G3): edges to keeper-runtime, keeper-runtime-api and
 //! keeper-wire-api only, and none of `tonic`, `prost`, `hyper` or `tower`.
 
 mod conn;
 mod dispatch;
+mod opens;
 mod switch;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use keeper_wire_api::place::{clear_stale, effective_uid, prepare_wire_dir, PlaceError};
@@ -69,6 +74,11 @@ pub struct Limits {
     pub query_ceiling: Duration,
     /// A command's deadline ceiling, also its default.
     pub command_ceiling: Duration,
+    /// How often in a row `open_window` brings keeper's window forward, on
+    /// the listener.
+    pub window_opens: u32,
+    /// How long after one of these another may follow.
+    pub window_every: Duration,
 }
 
 impl Default for Limits {
@@ -84,6 +94,8 @@ impl Default for Limits {
             stall: Duration::from_secs(10),
             query_ceiling: Duration::from_secs(30),
             command_ceiling: Duration::from_secs(120),
+            window_opens: 3,
+            window_every: Duration::from_secs(1),
         }
     }
 }
@@ -186,9 +198,12 @@ pub(crate) struct Shared {
     /// took another (`switched_off` / `switched_on`). Only `keeperd`'s
     /// listener ever changes it.
     pub mode: watch::Sender<Mode>,
-    /// Who answers `open_window`: `keeperd`'s launcher, or nobody (the
-    /// frame is then an unknown type, as before it existed).
+    /// Who answers `open_window`: `keeperd`'s launcher, the window of the app
+    /// that hosts the core, or nobody (the frame is then an unknown type, as
+    /// before it existed).
     pub launcher: Option<Arc<dyn Launcher>>,
+    /// How often that window came forward lately.
+    pub opens: Mutex<opens::Opens>,
     /// Set once the listener drains ([`Server::drain`]).
     pub draining: watch::Sender<bool>,
     pub calls: Arc<Counter>,
@@ -213,6 +228,7 @@ impl Shared {
             hooks,
             mode: watch::channel(mode).0,
             launcher,
+            opens: Mutex::default(),
             draining: watch::channel(false).0,
             open_streams: AtomicUsize::new(0),
             longest_line_held: AtomicUsize::new(0),
@@ -244,7 +260,7 @@ pub async fn serve_channel<R, W>(
     // sentence (`not_held`, `unknown_domain`), as embedded mode shows it.
     shared.person = true;
     let shared = Arc::new(shared);
-    conn::serve_halves(Box::new(read), Box::new(write), shared, shutdown).await;
+    conn::serve_halves(Box::new(read), Box::new(write), None, shared, shutdown).await;
 }
 
 /// Why the server did not start.
@@ -293,14 +309,20 @@ pub struct Server {
 /// unless its peer was checked (MA/AD-4).
 pub(crate) struct CheckedPeer {
     pub stream: UnixStream,
+    /// The process the kernel names, for the window's limit alone
+    /// ([`opens`]): it grants nothing.
+    pub pid: Option<i32>,
 }
 
 /// Read the peer's kernel credentials and compare its uid with `expected`.
 /// On a mismatch or a failure the stream is dropped unread and unwritten,
-/// and one WARN carries the peer's uid. The pid is logged only.
+/// and one WARN carries the peer's uid and pid.
 fn check_peer(stream: UnixStream, expected: u32) -> Option<CheckedPeer> {
     match stream.peer_cred() {
-        Ok(cred) if cred.uid() == expected => Some(CheckedPeer { stream }),
+        Ok(cred) if cred.uid() == expected => Some(CheckedPeer {
+            stream,
+            pid: cred.pid(),
+        }),
         Ok(cred) => {
             tracing::warn!(
                 peer_uid = cred.uid(),
@@ -333,7 +355,8 @@ impl Server {
     /// serving the catalogue through `initial` from its first connection
     /// when one is given (the wire is on at the start), else the launcher
     /// alone until [`Self::serve_catalogue`]; `open_window` goes to
-    /// `launcher` in either mode.
+    /// `launcher` in either mode. With `initial` it is also the listener of
+    /// the app that hosts keeper's core, whose own window is the `launcher`.
     pub fn start_daemon(
         lock: Arc<DataLock>,
         launcher: Arc<dyn Launcher>,
@@ -392,6 +415,7 @@ impl Server {
         tokio::spawn(conn::serve_halves(
             Box::new(read),
             Box::new(write),
+            None,
             shared,
             shutdown,
         ));

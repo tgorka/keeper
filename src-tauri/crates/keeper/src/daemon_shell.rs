@@ -1,7 +1,8 @@
 //! The ports the shell lends `keeper-daemon`'s composition (KD/AD-1, story
 //! E01 S1), on macOS and Linux: the agents server `setup` starts
-//! (`hq_ipc::init`), Files' opener with its transfer, and the notes vaults
-//! (`module_ports::ShellVaults`).
+//! (`hq_ipc::init`), Files' opener with its transfer, the notes vaults
+//! (`module_ports::ShellVaults`) and keeper's own window
+//! ([`crate::wire_open`]).
 
 use std::sync::Arc;
 
@@ -52,6 +53,11 @@ impl keeper_daemon::Shell for ShellPorts {
 
     fn vaults(&self) -> Arc<dyn NotesVaults> {
         Arc::new(crate::module_ports::ShellVaults)
+    }
+
+    fn window(&self) -> Option<Arc<dyn keeper_daemon::Launcher>> {
+        let app = crate::module_ports::app()?.clone();
+        Some(Arc::new(crate::wire_open::OwnWindow(app)))
     }
 }
 

@@ -37,6 +37,7 @@ import {
   hqStatusSubscribe,
   hqStatusUnsubscribe,
 } from "@/lib/ipc/client";
+import { purgeDrafts } from "@/lib/kept-drafts";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 export const AGENTS_SERVER_TITLE = "Agents server";
@@ -383,7 +384,9 @@ export function AgentsServerSection({ open }: { open: boolean }) {
           size="sm"
           className="self-start"
           disabled={busy}
-          onClick={() => run("hq.serverForget", hqServerForget, setStatus)}
+          onClick={() =>
+            run("hq.serverForget", () => hqServerForget().finally(purgeDrafts), setStatus)
+          }
         >
           {FORGET_SERVER}
         </Button>

@@ -39,6 +39,26 @@ describe("openLinkTarget", () => {
     expect(openedLinkStore.getState()).toMatchObject({ latest: target, count: 1 });
   });
 
+  it("lets the person's field save before another view takes its place, and only then", () => {
+    const field = document.createElement("textarea");
+    const at: string[] = [];
+    field.addEventListener("blur", () => at.push(primaryViewStore.getState().view));
+    document.body.append(field);
+    field.focus();
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    openLinkTarget({ kind: "view", view: "nowhere" });
+    info.mockRestore();
+    openLinkTarget({ kind: "node", server: "https://hq.example", domain: "tgdrive", node: "x" });
+    expect(at).toEqual([]);
+    openLinkTarget({ kind: "view", view: "graph" });
+    expect(at).toEqual(["inbox"]);
+    // The view it is on already: the person types on.
+    field.focus();
+    openLinkTarget({ kind: "view", view: "graph" });
+    expect(document.activeElement).toBe(field);
+    field.remove();
+  });
+
   it("only logs a view the registry does not present", () => {
     const info = vi.spyOn(console, "info").mockImplementation(() => {});
     expect(openLinkTarget({ kind: "view", view: "nowhere" })).toBe(false);

@@ -790,6 +790,72 @@ async fn an_attached_shell_runs_what_the_steps_let_through() {
     drop(headless.stop().await);
 }
 
+/// Companion E04 S4: the switch is the file's, so an off and on through one
+/// handle is seen through another, and a start after it counts on.
+#[test]
+fn an_off_and_on_through_another_handle_moves_the_switch() {
+    let dir = private_dir();
+    let lock = lock(dir.path());
+    let open = || StateStore::open(&lock).expect("opens");
+    let (one, other) = (open(), open());
+    assert_eq!(one.switch(), None);
+    one.set("wire.enabled", "1").expect("on");
+    let before = one.switch();
+    assert!(before.is_some());
+    assert_eq!(other.switch(), before);
+    one.set("wire.writes", "propose").expect("another setting");
+    assert_eq!(one.switch(), before, "only the switch moves it");
+
+    other.set("wire.enabled", "0").expect("off");
+    assert_eq!(one.switch(), None);
+    other.set("wire.enabled", "1").expect("on");
+    let after = one.switch();
+    assert!(after.is_some() && after != before, "{before:?} {after:?}");
+    other.remove("wire.enabled").expect("unset is off");
+    other.set("wire.enabled", "1").expect("on");
+    let again = open().switch();
+    assert!(again.is_some() && ![before, after].contains(&again));
+    assert_eq!(one.switch(), again);
+}
+
+/// Companion E04 S4: the person switches the wire off and on again before
+/// keeperd's follower of the setting has run, so its listener's mode never
+/// moved. The connection whose reads came before that opens nothing and ends;
+/// the next one opens. (One thread, so that the follower has no other to run on.)
+#[tokio::test]
+async fn off_and_on_before_the_follower_ran_opens_nothing_for_what_was_read_before() {
+    let (dir, headless) = start(&[("wire.enabled", "1")]);
+    let double = attach(&headless, &["notes"], now).await;
+    let opened = || {
+        let frames = double.seen();
+        let opens = frames.iter().filter(|frame| frame["type"] == "open_window");
+        opens.count()
+    };
+    let link = || Some("keeper://view/journey".to_owned());
+    let wire = client(dir.path()).await;
+    wire.open_window(link()).await.expect("opens");
+    assert_eq!(opened(), 1);
+
+    let local = headless.local();
+    for enabled in [false, true] {
+        local
+            .call("wire.settings_set", json!({ "enabled": enabled }))
+            .await
+            .expect("the person's switch");
+    }
+    let refused = wire.open_window(link()).await.expect_err("read before");
+    assert_eq!(refused.code, Code::Unavailable);
+    assert_eq!(refused.reason.as_deref(), Some("switched_on"));
+    assert_eq!(opened(), 1);
+    assert!(eventually(Duration::from_secs(5), || wire.is_closed()).await);
+
+    let since = client(dir.path()).await;
+    since.open_window(link()).await.expect("opens again");
+    assert_eq!(opened(), 2);
+    double.hang_up().await;
+    drop(headless.stop().await);
+}
+
 /// E02-REQ-08: the double hangs up with a call and a stream in flight: both
 /// end `UNAVAILABLE` `window_closed`, and the module answers `window_closed`
 /// again; the launcher answers `window_unstarted`.

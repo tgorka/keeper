@@ -171,7 +171,7 @@
         "type": "string"
       },
       "OpenWindow": {
-        "description": "Asks keeper's background service to focus keeper's window, or start one\n(KD/AD-17): accepted whether the wire is on or off, answered by one\n`reply`. It reaches no operation; `link` is for the window to resolve.",
+        "description": "Asks keeper's background service to focus keeper's window, or start one\n(KD/AD-17): accepted whether the wire is on or off, answered by one\n`reply`. Where the app hosts keeper itself, its own window is focused, and\nonly while the wire is on. It reaches no operation; `link` is for the\nwindow to resolve.",
         "properties": {
           "call_id": {
             "type": "string"

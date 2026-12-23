@@ -15,11 +15,25 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// A stream's items.
 pub type Stream = Pin<Box<dyn futures_core::Stream<Item = Reply> + Send + 'static>>;
 
-/// What answers the launcher frame on `keeperd`'s listener (KD/AD-17): it
-/// focuses keeper's window or starts one, and reaches no operation.
+/// What answers the launcher frame (KD/AD-17), on `keeperd`'s listener and on
+/// that of the app with a window of its own: it focuses keeper's window or
+/// starts one, and reaches no operation.
 pub trait Launcher: Send + Sync + 'static {
     /// `app_version` of the launcher's `hello`.
     fn app_version(&self) -> String;
+    /// Whether there is a window to bring forward now: how often that happens
+    /// is the listener's to bound. Without one the frame starts a window, which
+    /// the launcher bounds itself.
+    fn has_window(&self) -> bool {
+        true
+    }
+    /// The wire's switch as its setting says it at this moment, which the
+    /// listener's mode follows a little later: `None` while it is off, else a
+    /// number that is another once it was off in between. A launcher that has
+    /// no such setting has one that never moves.
+    fn switch(&self) -> Option<u64> {
+        Some(0)
+    }
     /// `open_window`, with the `keeper://` link the launcher was given.
     fn open_window(&self, link: Option<String>) -> BoxFuture<'static, Reply>;
 }

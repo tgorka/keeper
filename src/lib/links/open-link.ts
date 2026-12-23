@@ -17,6 +17,7 @@ import { coreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import { filesReadonlyList, filesReadonlyRoots } from "@/lib/ipc/client";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
+import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { type FilesTarget, showEntryInFiles } from "@/lib/stores/files-target";
 import { hiddenViews, homeStore } from "@/lib/stores/home";
@@ -67,7 +68,10 @@ function show(target: LinkTargetVm): boolean {
     console.info("keeper: a link opened a view this keeper does not show");
     return false;
   }
-  primaryViewStore.getState().setView(view.id as PrimaryView);
+  // Any program can open a link, so the one a person is writing in must lose nothing by it.
+  if (primaryViewStore.getState().view !== view.id) {
+    leaveKeepingDrafts(() => primaryViewStore.getState().setView(view.id as PrimaryView));
+  }
   return true;
 }
 

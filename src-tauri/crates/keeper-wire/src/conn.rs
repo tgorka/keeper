@@ -122,6 +122,21 @@ struct Conn {
     /// What this connection serves, as the listener's mode was when it
     /// began: `None` is the launcher alone (KD/AD-17).
     dispatch: Option<Arc<dyn Dispatch>>,
+    /// The listener's mode, seen as this connection began: it has changed
+    /// once the connection is to end, before anything here ended it.
+    mode: watch::Receiver<Mode>,
+    /// [`crate::Launcher::switch`] as this connection of the catalogue began.
+    switch: Option<u64>,
+    /// The peer's process, when the kernel named it.
+    peer: Option<i32>,
+}
+
+/// Why a connection ends when the listener's mode becomes `mode`.
+fn moved(mode: &Mode) -> &'static str {
+    match mode {
+        Mode::Launcher => "switched_off",
+        Mode::Catalogue(_) => "switched_on",
+    }
 }
 
 /// What the reader does after a line.
@@ -502,7 +517,7 @@ impl Conn {
 /// Serve one checked connection to its end.
 pub(crate) async fn serve(peer: CheckedPeer, shared: Arc<Shared>, shutdown: watch::Receiver<bool>) {
     let (read, write) = peer.stream.into_split();
-    serve_halves(Box::new(read), Box::new(write), shared, shutdown).await;
+    serve_halves(Box::new(read), Box::new(write), peer.pid, shared, shutdown).await;
 }
 
 /// Serve one connection's two halves to its end: every transport the
@@ -510,6 +525,7 @@ pub(crate) async fn serve(peer: CheckedPeer, shared: Arc<Shared>, shutdown: watc
 pub(crate) async fn serve_halves(
     read: ReadHalf,
     mut write: WriteHalf,
+    peer: Option<i32>,
     shared: Arc<Shared>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -536,6 +552,7 @@ pub(crate) async fn serve_halves(
                 .unwrap_or_else(|| Arc::clone(dispatch)),
         ),
     };
+    let switch = shared.launcher.as_ref().and_then(|own| own.switch());
     let mut draining = shared.draining.subscribe();
     let conn = Arc::new(Conn {
         state: Mutex::new(State::default()),
@@ -546,6 +563,9 @@ pub(crate) async fn serve_halves(
         places: Arc::new(Counter::new(shared.limits.per_connection)),
         shared,
         dispatch,
+        mode: mode.clone(),
+        switch,
+        peer,
     });
     let writer = tokio::spawn(write_loop(Arc::clone(&conn), write));
     let mut reader = Reader {
@@ -576,10 +596,7 @@ pub(crate) async fn serve_halves(
         changed = mode.changed() => {
             // A dropped sender is the listener's end: `shutdown` says it.
             if changed.is_ok() {
-                let kind = match &*mode.borrow() {
-                    Mode::Launcher => "switched_off",
-                    Mode::Catalogue(_) => "switched_on",
-                };
+                let kind = moved(&mode.borrow());
                 conn.end(Some(WireError::fixed(Code::Unavailable, kind)));
             }
         }
@@ -950,10 +967,20 @@ impl Reader {
             Some(Value::String(link)) => Some(link.clone()),
             Some(_) => return refuse("/link"),
         };
-        if self.conn.lock().draining {
+        // A connection of the catalogue opens for what it read under its
+        // switch: once that moved, the connection is over, whether or not its
+        // end has been written yet.
+        let over = if self.conn.lock().draining {
+            Some("stopping")
+        } else if self.conn.dispatch.is_some() && self.conn.mode.has_changed().unwrap_or(true) {
+            Some(moved(&self.conn.mode.borrow()))
+        } else {
+            None
+        };
+        if let Some(kind) = over {
             self.conn.refuse(&reply_frame(
                 &call_id,
-                Err(WireError::fixed(Code::Unavailable, "stopping")),
+                Err(WireError::fixed(Code::Unavailable, kind)),
             ));
             return Next::Read;
         }
@@ -964,9 +991,34 @@ impl Reader {
             ));
             return Next::Read;
         };
+        // The mode follows the setting a little later, so the setting itself is
+        // asked last, and a connection it left behind ends as the mode would
+        // end it.
+        let now = launcher.switch();
+        if self.conn.dispatch.is_some() && (now.is_none() || now != self.conn.switch) {
+            let kind = match now {
+                None => "switched_off",
+                Some(_) => "switched_on",
+            };
+            let over = WireError::fixed(Code::Unavailable, kind);
+            self.answer_now(Kind::Query, &call_id, place, over.clone());
+            return Next::Close(over);
+        }
+        if launcher.has_window() && !self.may_open() {
+            let busy = WireError::fixed(Code::ResourceExhausted, "window_opens");
+            self.answer_now(Kind::Query, &call_id, place, busy);
+            return Next::Read;
+        }
         let work = launcher.open_window(link);
         self.spawn_query(call_id, place, None, "open_window".to_owned(), work);
         Next::Read
+    }
+
+    /// Whether the window may come forward for this peer now.
+    fn may_open(&self) -> bool {
+        let shared = &self.conn.shared;
+        let mut opens = shared.opens.lock().unwrap_or_else(PoisonError::into_inner);
+        opens.take(self.conn.peer, Instant::now().into_std(), &shared.limits)
     }
 
     fn hello(&mut self, frame: &Map<String, Value>) -> Next {

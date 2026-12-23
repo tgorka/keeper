@@ -374,14 +374,7 @@ impl RelayHost for Window {
     }
 
     fn open_window(&self, link: Option<String>) -> BoxFuture<'static, Result<(), ()>> {
-        let app = self.app.clone();
-        Box::pin(async move {
-            crate::tray::show_main_window(&app);
-            if let Some(link) = link {
-                crate::voice_reach::deliver_link(&app, &link);
-            }
-            Ok(())
-        })
+        Box::pin(crate::wire_open::show(self.app.clone(), link))
     }
 }
 

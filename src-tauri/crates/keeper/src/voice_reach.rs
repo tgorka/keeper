@@ -100,16 +100,13 @@ type OauthResolver = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
 static RESOLVER: std::sync::OnceLock<OauthResolver> = std::sync::OnceLock::new();
 
 /// Hand `link` to the deep-link handler, as if the OS had opened it: the
-/// launcher frame's link, which keeper's background service passes to the
-/// window it focuses (KD/AD-17, story E02 S3). A link only navigates
-/// (INV-10). Before the handler is installed, or for a link that does not
-/// parse, nothing happens.
+/// launcher frame's link ([`crate::wire_open`], which has already brought the
+/// window forward; KD/AD-17, story E02 S3).
+/// Before the handler is installed, or for a link that does not parse,
+/// nothing happens.
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux")),
-    allow(
-        dead_code,
-        reason = "only keeper's window attached to keeperd takes one"
-    )
+    allow(dead_code, reason = "only a desktop's socket takes a launcher's link")
 )]
 pub(crate) fn deliver_link(app: &AppHandle, link: &str) {
     let Ok(url) = url::Url::parse(link) else {
@@ -117,7 +114,7 @@ pub(crate) fn deliver_link(app: &AppHandle, link: &str) {
         return;
     };
     if let Some(resolver) = RESOLVER.get() {
-        route_links(app, &[url], resolver.as_ref());
+        route_links(app, &[url], resolver.as_ref(), true);
     }
 }
 
@@ -138,10 +135,10 @@ pub fn install_deep_link(app: &AppHandle, oauth: impl Fn(&str) -> bool + Send + 
     let handle = app.clone();
     let on_event = std::sync::Arc::clone(&oauth);
     app.deep_link().on_open_url(move |event| {
-        route_links(&handle, &event.urls(), on_event.as_ref());
+        route_links(&handle, &event.urls(), on_event.as_ref(), false);
     });
     match app.deep_link().get_current() {
-        Ok(Some(urls)) => route_links(app, &urls, oauth.as_ref()),
+        Ok(Some(urls)) => route_links(app, &urls, oauth.as_ref(), false),
         Ok(None) => {}
         Err(error) => tracing::debug!(%error, "deep-link: no launch link to read"),
     }
@@ -171,7 +168,9 @@ fn route(url: &url::Url) -> Route {
     }
 }
 
-fn route_links(app: &AppHandle, urls: &[url::Url], oauth: &dyn Fn(&str) -> bool) {
+/// Send each link of `urls` where [`route`] says. `shown`: keeper's window has
+/// just come forward for them, so a link that arrives does not do it again.
+fn route_links(app: &AppHandle, urls: &[url::Url], oauth: &dyn Fn(&str) -> bool, shown: bool) {
     if open_voice_link(urls.iter().map(|url| url.as_str())) {
         tracing::debug!("deep-link: received keeper://voice URL");
         return;
@@ -193,7 +192,7 @@ fn route_links(app: &AppHandle, urls: &[url::Url], oauth: &dyn Fn(&str) -> bool)
                 // On Linux, the string the OS handed keeper, not the URL
                 // `url::Url` normalised from it (`link_ipc::link_for`).
                 match crate::link_ipc::link_for(url) {
-                    Some(link) => crate::link_ipc::link_arrived(app, &link),
+                    Some(link) => crate::link_ipc::link_arrived(app, &link, shown),
                     None => tracing::debug!(
                         code = "INVALID_ARGUMENT",
                         "deep-link: keeper link not opened"
@@ -208,7 +207,7 @@ fn route_links(app: &AppHandle, urls: &[url::Url], oauth: &dyn Fn(&str) -> bool)
                 // browser tab the identity provider left behind (a page
                 // cannot close that tab).
                 #[cfg(desktop)]
-                if handled {
+                if handled && !shown {
                     crate::tray::show_main_window(app);
                 }
             }
