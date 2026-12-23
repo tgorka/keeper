@@ -1,7 +1,8 @@
 /**
  * The drives of modules with things waiting in their inboxes (graph-modules E04, `?river=inbox`), and
- * the files half of them: `files.ls`, `files.put` and `files.move` over the nodes of
- * `dev/river-fixture.ts`, and the two edits that put an entry on the map and hold it where it lies.
+ * the files half of them: `files.ls`, `files.get`, `files.put` and `files.move` over the nodes of
+ * `dev/river-fixture.ts`, and the edits that put an entry on the map, hold it where it lies, file it and
+ * take that back.
  * An entry's id is its node's after `e-`; one no edit has placed yet is on the drive alone.
  *
  * It is a fixture: the contract is `keeper-files`' `module.rs` and `keeper-graph`'s `entry_edits.rs`.
@@ -150,6 +151,31 @@ function edit(change: GraphEditVm, domain: string): unknown {
     if (change.target != null) TARGETS.set(id, change.target);
     return { ...kept, created_node: id };
   }
+  if (change.kind === "file_entry" || change.kind === "unfile_entry") {
+    const id = change.entry_id.slice(2);
+    const node = riverNode(id);
+    const held = HELD.get(id);
+    if (node === undefined || held === undefined) return undefined;
+    growRiver.move(id, held.parent);
+    if (change.kind === "unfile_entry") {
+      const [target] = change.filed?.targets ?? [];
+      if (target !== undefined) TARGETS.set(id, target);
+      node.title = change.filed?.was.title ?? node.title;
+      node.tags = change.filed?.was.tags ?? [];
+      return { ...kept, created_node: null };
+    }
+    const target = TARGETS.get(id);
+    TARGETS.delete(id);
+    const was = { title: node.title, tags: node.tags ?? [], properties: {} };
+    // What its text says: a page of the harbour's, whatever it is.
+    const text = /\.md$/.test(held.name)
+      ? { title: `${node.title}, as told`, tags: ["harbor"] }
+      : {};
+    Object.assign(node, text);
+    const gave = { tags: [], properties: {}, ...text };
+    const filed = { was, gave, targets: target === undefined ? [] : [target], made: [], had: [] };
+    return { ...kept, created_node: null, filed };
+  }
   if (change.kind === "hold_entry") {
     const at = parentOf(change.node_id);
     if (at !== undefined) growRiver.move(change.node_id, at);
@@ -202,6 +228,8 @@ export function inboxCall(operation: string, raw: unknown): unknown {
       const entries = inside(id, domain).map((one) => entry(one, domain));
       return { folder: entry(id, domain), entries };
     }
+    case "files.get":
+      return { file: "/cache" };
     case "files.put": {
       if (input.entry != null) return { outcome: "accepted", entry_id: input.entry };
       const [folder, name] = cut(String(input.path));

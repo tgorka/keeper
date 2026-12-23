@@ -338,6 +338,8 @@ pub fn edit_gate(input: &Value, facts: &dyn Facts) -> Gate {
         // What a drive's file did is said by the person who made it do so.
         GraphEditVm::AddEntry { .. }
         | GraphEditVm::HoldEntry { .. }
+        | GraphEditVm::FileEntry { .. }
+        | GraphEditVm::UnfileEntry { .. }
         | GraphEditVm::SyncDocument { .. }
         | GraphEditVm::ArchiveTree { .. } => return Gate::Refuse("edit_of_a_file".into()),
     }

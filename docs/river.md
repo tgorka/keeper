@@ -12,7 +12,7 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 | --- | --- | --- | --- |
 | Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose one of the stone's drives, start, pause, finish; a drive that can take none is listed with the reason; the recordings of every drive, also those whose files are only on the server |
 | Calendar | the drives' module `calendar` | how many events are today | the days of every drive's calendars: a day, a week or a month, and the way from them; an event opens its page. Only where a drive has the module ([calendar.md](calendar.md)) |
-| Inbox | the drives' module `inbox`, whatever each calls it | how many wait, or are to be reviewed | what is new, in progress and to review in every drive, newest first, each with its drive and the place it is meant for; `Work on it` moves one to progress. Only where a drive has an `inbox` |
+| Inbox | the drives' module `inbox`, whatever each calls it | how many wait, or are to be reviewed | what is new, in progress and to review in every drive, newest first, each with its drive and the place it is meant for; `Work on it` moves one to progress, `File` puts it into its place, and `Undo` takes that back. Only where a drive has an `inbox` |
 | Messages | a stone of its own | unread, or who needs an answer | chats and agent conversations; each opens where it is read |
 | Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
@@ -47,8 +47,18 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   its place; the next one waits again. Made on All drives, a drive's top or the inbox itself, it waits without a place. In
   a drive without an `inbox` everything goes where it always went, and a new folder always does. Files up to 2.9 MB are
   added from the map; larger ones in Files.
+- **`File` gives an item its place.** One press on the inbox's stone moves its file into the folder it is meant for, the
+  same file with its history, and the map follows. `Another place` asks for a folder by its name, as `File` does for an
+  item without a place. Where the folder has a file of that name, keeper asks for another one and moves nothing. A filed
+  document says what it is: its title, description, tags, properties and links come from its text, and a title or tag you
+  gave it stays. In a folder that holds outside content itself, it stays marked as that and its text is not read.
+- **`Undo` takes a filing back** into the list it came from, with the place it was meant for; what you saved in the file
+  meanwhile stays. It is offered until keeper's window closes or the file is moved, renamed or deleted; after that you
+  move it like any file. If keeper stopped between the file and the map, or a file was moved in or out of the inbox by
+  hand, the stone says that the map has it somewhere else, and `Let the map follow` puts that right. A server out of
+  reach is no such case: the change waits on this device and goes by itself.
 - **An agent may read a note you began in keeper** while it waits there (D-59), and nothing you uploaded. Once another
-  program or an upload changes that note, it counts as uploaded.
+  program or an upload changes that note, it counts as uploaded. Filing and its undo change nothing of that.
 - **Pin** what stands in the river with the control at its head or `P`, a file from its menu. Five flags fit. A slot keeps
   its place when another empties; right click a flag to move it or take it down.
 - **Back and Forward** are the arrows before the path, `Alt ←` and `Alt →`, `[` and `]`, or the mouse's own buttons. They

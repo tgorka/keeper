@@ -10320,6 +10320,7 @@ const RIVER_OPERATIONS = [
   "graph.edit",
   "files.drives",
   "files.ls",
+  "files.get",
   "files.put",
   "files.move",
 ];

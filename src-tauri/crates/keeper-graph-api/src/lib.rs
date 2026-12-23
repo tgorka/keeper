@@ -49,8 +49,8 @@ pub use river_vm::{
 pub use search_vm::*;
 pub use ui_vm::{
     GraphCollectionItemVm, GraphCollectionsVm, GraphConnectionVm, GraphDomainVm, GraphDomainsVm,
-    GraphEditResultVm, GraphEditVm, GraphFileVm, GraphIntentVm, GraphNeighbourhoodVm,
-    GraphNodeAnswerVm, GraphNodeRefVm, GraphNodeVm, GraphPendingVm, GraphPropertyVm,
+    GraphEditResultVm, GraphEditVm, GraphFileVm, GraphFiledVm, GraphIntentVm, GraphNeighbourhoodVm,
+    GraphNodeAnswerVm, GraphNodeRefVm, GraphNodeVm, GraphPendingVm, GraphPropertyVm, GraphSaidVm,
     GraphStructureEdgeVm, GraphStructureNodeVm, GraphSuggestField, GraphSuggestionsVm,
     GraphSyncLineVm, GraphTagSuggestionVm, GraphTagVm, GraphTargetVm, GraphValueInput,
     GraphValueKind,

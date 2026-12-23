@@ -305,6 +305,39 @@ pub enum GraphValueInput {
     Boolean(bool),
 }
 
+/// What a node says of the file it stands for, as far as filing writes it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(export)]
+pub struct GraphSaidVm {
+    #[serde(default)]
+    #[ts(optional)]
+    pub title: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub description: Option<String>,
+    pub tags: Vec<String>,
+    /// The profile's `okf:` properties a text gives.
+    #[ts(type = "Record<string, unknown>")]
+    pub properties: serde_json::Map<String, serde_json::Value>,
+}
+
+/// What filing an item changed of its node: kept by whoever may take it back,
+/// until then, and nowhere else.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(export)]
+pub struct GraphFiledVm {
+    /// What the node said before. No title: filing made the node.
+    pub was: GraphSaidVm,
+    /// What its text gave it.
+    pub gave: GraphSaidVm,
+    /// The collections it was meant for, by node.
+    pub targets: Vec<String>,
+    /// The edges made with it, by edge: its place, and the links its text gave.
+    pub made: Vec<String>,
+    /// The links it had already, by edge.
+    pub had: Vec<String>,
+}
+
 /// One edit a person asks for. Every precondition (revisions) is read by
 /// Rust from the replica; the webview never sends one. `graph.edit` takes
 /// it as its input's `edit` (RJ/AD-3).
@@ -414,6 +447,37 @@ pub enum GraphEditVm {
     /// edge of it stays, its `keeper:target` among them.
     HoldEntry {
         node_id: String,
+    },
+    /// An item of `inbox` filed: its file was moved on its drive into the
+    /// folder `folder`, by entry; without it, to wherever it lies now. In one change its node is held there and by
+    /// no other folder, its `keeper:target` edges are archived, and it loses
+    /// the mark of outside content, unless the folder is a zone of that too.
+    /// Then its text says what it is (title, description, tags, properties,
+    /// links), but never over what a person gave the node. `named` is the name
+    /// the file had in `inbox`, where filing gave it another. The answer's
+    /// `filed` is what [`GraphEditVm::UnfileEntry`] takes back.
+    FileEntry {
+        entry_id: String,
+        #[serde(default)]
+        #[ts(optional)]
+        folder: Option<String>,
+        #[serde(default)]
+        #[ts(optional)]
+        named: Option<String>,
+    },
+    /// A filing taken back: the file was moved into the folder `folder` of
+    /// `inbox` again. Its node is held there, meant for the place it was meant
+    /// for, and outside content; what filing or a later save wrote on it from
+    /// the text goes, and what a person wrote since stays. Without `filed`
+    /// nobody knows what filing changed: all that the text says goes, and the
+    /// place it was meant for is the one it last had. It never sets
+    /// `keeper:written`.
+    UnfileEntry {
+        entry_id: String,
+        folder: String,
+        #[serde(default)]
+        #[ts(optional)]
+        filed: Option<Box<GraphFiledVm>>,
     },
     /// A document saved over `before`: what its text says of itself now
     /// (title, description, tags, properties, links), written where its node

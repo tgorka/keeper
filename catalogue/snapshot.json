@@ -11211,6 +11211,64 @@
               },
               {
                 "properties": {
+                  "entry_id": {
+                    "type": "string"
+                  },
+                  "folder": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "const": "file_entry",
+                    "type": "string"
+                  },
+                  "named": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "entry_id"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "entry_id": {
+                    "type": "string"
+                  },
+                  "filed": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/GraphFiledVm"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "folder": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "unfile_entry",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "entry_id",
+                  "folder"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
                   "before": {
                     "type": "string"
                   },
@@ -11251,6 +11309,42 @@
               }
             ]
           },
+          "GraphFiledVm": {
+            "properties": {
+              "gave": {
+                "$ref": "#/$defs/GraphSaidVm"
+              },
+              "had": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "made": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "targets": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "was": {
+                "$ref": "#/$defs/GraphSaidVm"
+              }
+            },
+            "required": [
+              "was",
+              "gave",
+              "targets",
+              "made",
+              "had"
+            ],
+            "type": "object"
+          },
           "GraphRiverPriority": {
             "enum": [
               "low",
@@ -11258,6 +11352,37 @@
               "high"
             ],
             "type": "string"
+          },
+          "GraphSaidVm": {
+            "properties": {
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "properties": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "tags": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "tags",
+              "properties"
+            ],
+            "type": "object"
           },
           "GraphStoneMode": {
             "enum": [
@@ -11413,6 +11538,8 @@
           "set_view",
           "add_entry",
           "hold_entry",
+          "file_entry",
+          "unfile_entry",
           "sync_document",
           "archive_tree"
         ],
@@ -11438,6 +11565,75 @@
       },
       "kind": "command",
       "output": {
+        "$defs": {
+          "GraphFiledVm": {
+            "properties": {
+              "gave": {
+                "$ref": "#/$defs/GraphSaidVm"
+              },
+              "had": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "made": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "targets": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "was": {
+                "$ref": "#/$defs/GraphSaidVm"
+              }
+            },
+            "required": [
+              "was",
+              "gave",
+              "targets",
+              "made",
+              "had"
+            ],
+            "type": "object"
+          },
+          "GraphSaidVm": {
+            "properties": {
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "properties": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "tags": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "tags",
+              "properties"
+            ],
+            "type": "object"
+          }
+        },
         "properties": {
           "created_node": {
             "type": [
@@ -11445,8 +11641,24 @@
               "null"
             ]
           },
+          "filed": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/GraphFiledVm"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "kept": {
             "type": "boolean"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "ok": {
             "type": "boolean"
@@ -11459,6 +11671,12 @@
           },
           "sentence": {
             "type": "string"
+          },
+          "unread": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [

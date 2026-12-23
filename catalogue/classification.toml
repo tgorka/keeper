@@ -708,3 +708,10 @@ change = "enum"
 reviewer = "graph-modules E04 S3, Opus 5.6 implementer; independent review by a second lane (R-HQ-18) recorded in the pull request"
 reason = "write: add_entry gains two optional members, target (the collection an inbox item is meant for, tied by keeper:target in the same change) and written (the text was begun in keeper's own editor; the node is marked keeper:written by D-59's rules, and only for keeper's own window), and one more kind of the person's edit, hold_entry (a moved entry's node held by the folder its path gives). Each is a drive's file's doing, which only the person asks for: a wire caller's is refused at graph.edit and at graph.propose alike. An edit or a change that names keeper:written, or would mark a node without naming it, is refused from the wire; proposal and wire_forbid unchanged"
 sha256 = "8443636d4da0402a65b2014a6cc62347ce3c998d9e9bf40ea8c3afd5babe36a3"
+
+[[classified]]
+id = "graph.edit"
+change = "enum"
+reviewer = "graph-modules E04 S4, Opus 5.6 implementer; read by one independent reviewing agent before it was committed, a second lane's review (R-HQ-18) is owed"
+reason = "write: two more kinds of the person's edit, file_entry (an inbox item whose file was moved into its place: its node held there, its keeper:target edges archived, its mark of outside content taken away where the folder is none, and what its text says of itself, never over a person's own words) and unfile_entry (that taken back). Where the file lies, what the drive calls outside content and what the text says are read from the replica and through the files module, never from the caller. Neither sets keeper:written, for anyone: a change that would is refused by the contract's rule. Each is a drive's file's doing, which only the person asks for: a wire caller's is refused at graph.edit and at graph.propose alike. The answer gains three optional members, note, unread and filed; proposal and wire_forbid unchanged"
+sha256 = "796b738d1a6214e9e359c04e3899540e009113512c1c5d840cea2774bb0e9314"

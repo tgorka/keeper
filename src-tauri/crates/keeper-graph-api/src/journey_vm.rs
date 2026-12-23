@@ -95,4 +95,18 @@ pub struct GraphEditAnswerVm {
     pub sentence: String,
     /// The node the edit created, when it made one.
     pub created_node: Option<String>,
+    /// What a person should know of an item filed or taken back though it was
+    /// kept: that the map follows later, or what could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub note: Option<String>,
+    /// The filed item's text, or the drive's list of what is outside content,
+    /// could not be read: `file_entry` asked again reads them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub unread: Option<bool>,
+    /// What filing an item changed: `unfile_entry` takes it back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub filed: Option<crate::GraphFiledVm>,
 }

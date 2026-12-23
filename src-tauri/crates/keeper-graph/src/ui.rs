@@ -30,7 +30,7 @@ use std::future::Future;
 
 use keeper_graph_api::{
     GraphCollectionItemVm, GraphCollectionsVm, GraphConnectionVm, GraphDomainVm, GraphEditResultVm,
-    GraphEditVm, GraphFileVm, GraphIntentVm, GraphNeighbourhoodVm, GraphNodeAnswerVm,
+    GraphEditVm, GraphFileVm, GraphFiledVm, GraphIntentVm, GraphNeighbourhoodVm, GraphNodeAnswerVm,
     GraphNodeRefVm, GraphNodeVm, GraphPendingVm, GraphPropertyVm, GraphRiverPriority,
     GraphStoneMode, GraphStructureEdgeVm, GraphStructureNodeVm, GraphSuggestField,
     GraphSuggestionsVm, GraphSyncLineVm, GraphTagSuggestionVm, GraphTagVm, GraphTargetVm,
@@ -55,7 +55,7 @@ use crate::queue::{Intent, State, Written};
 
 #[path = "entry_edits.rs"]
 pub(crate) mod entry_edits;
-pub(crate) use entry_edits::content_of;
+pub(crate) use entry_edits::{content_of, Item};
 pub use entry_edits::{DocumentFacts, DocumentLink, DocumentReader, UNCHANGED};
 
 /// The most nodes the structure view draws; beyond it the view says so.
@@ -279,6 +279,8 @@ pub struct Graph<'a> {
     /// ([`admits_mark`](crate::protocol::okf::admits_mark)); without them no
     /// node is marked.
     person: Option<Sender>,
+    /// What the drive holds of the item an edit files or takes back.
+    item: Option<entry_edits::Item>,
 }
 
 /// Why a read could not be made.
@@ -312,7 +314,15 @@ impl<'a> Graph<'a> {
             documents: None,
             freeing: false,
             person: None,
+            item: None,
         }
+    }
+
+    /// With what the drive holds of the item an edit files or takes back.
+    #[must_use]
+    pub(crate) fn with_item(mut self, item: Option<entry_edits::Item>) -> Self {
+        self.item = item;
+        self
     }
 
     /// With the person whose own edit this is, made at keeper's own window: a
@@ -2228,6 +2238,12 @@ pub struct Planned {
     /// The node it makes with the mark `keeper:written`, if one, and what its
     /// file holds: kept beside the change, or the mark is never sent.
     pub written: Vec<Written>,
+    /// What it changed of an item it files.
+    pub filed: Option<GraphFiledVm>,
+    /// What a person should know of it, though it is kept.
+    pub note: Option<String>,
+    /// Filing could not read all it needed of an item.
+    pub unread: bool,
 }
 
 /// A waiting edit a planned change holds as well.
@@ -2315,6 +2331,9 @@ pub fn plan(
     }
     let mut created_node = None;
     let mut written = Vec::new();
+    let mut filed = None;
+    let mut note = None;
+    let mut unread = false;
     let (ops, summary) = match edit {
         GraphEditVm::SetTitle { node_id, title } => {
             let now = current(graph, overlay, node_id)?;
@@ -2704,6 +2723,33 @@ pub fn plan(
             (added.ops, added.summary)
         }
         GraphEditVm::HoldEntry { node_id } => entry_edits::hold(graph, overlay, node_id, mint)?,
+        GraphEditVm::FileEntry {
+            entry_id,
+            folder,
+            named,
+        } => {
+            let asked = entry_edits::Filing {
+                entry: entry_id,
+                folder: folder.as_deref(),
+                named: named.as_deref(),
+            };
+            let done = entry_edits::file(graph, overlay, &asked, mint)?;
+            created_node = done.node;
+            filed = Some(done.filed);
+            note = done.note.map(str::to_owned);
+            unread = note.is_some();
+            (done.ops, done.summary)
+        }
+        GraphEditVm::UnfileEntry {
+            entry_id,
+            folder,
+            filed,
+        } => {
+            let (ops, summary, said) =
+                entry_edits::unfile(graph, overlay, (entry_id, folder), filed.as_deref(), mint)?;
+            note = (!said.is_empty()).then(|| said.join(" "));
+            (ops, summary)
+        }
         GraphEditVm::SyncDocument {
             node_id,
             before,
@@ -2821,6 +2867,9 @@ pub fn plan(
         created_node,
         replaces,
         written,
+        filed,
+        note,
+        unread,
     })
 }
 
@@ -3147,6 +3196,14 @@ fn fold(mut ops: Vec<ChangeOp>, later: Vec<ChangeOp>) -> Result<Vec<ChangeOp>, S
             }
             ChangeOp::ArchiveEdge { ref id, .. } | ChangeOp::UnarchiveEdge { ref id, .. } => {
                 let archive = matches!(op, ChangeOp::ArchiveEdge { .. });
+                // One that was never made is not made and archived: neither.
+                let making = ops
+                    .iter()
+                    .position(|o| matches!(o, ChangeOp::CreateEdge { id: made, .. } if made == id));
+                if let (true, Some(at)) = (archive, making) {
+                    ops.remove(at);
+                    continue;
+                }
                 let same = ops.iter().position(|o| {
                     matches!(o, ChangeOp::ArchiveEdge { id: e, .. }
                         | ChangeOp::UnarchiveEdge { id: e, .. } if e == id)
