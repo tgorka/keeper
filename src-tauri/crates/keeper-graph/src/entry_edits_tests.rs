@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 use tempfile::tempdir;
 
 use super::{DocumentFacts, DocumentLink, UNCHANGED};
-use crate::journey_tests::Recording;
+use crate::journey_tests::{Recording, Serve};
 use crate::module::{DomainBinding, GraphConfig, GraphModule, Sender};
 use crate::protocol::request;
 use crate::protocol::scope::{client_scope, receipt_id};
@@ -201,7 +201,7 @@ fn world(link: LinkState, serve: Option<fn(&SyncularReplica, &Value)>) -> World 
     let replica = open(dir.path());
     seeded(&replica);
     let mut recording = Recording::new(Arc::clone(&replica), link);
-    recording.serve = serve;
+    recording.serve = serve.map(|serve| Box::new(serve) as Serve);
     let recording = Arc::new(recording);
     let module = GraphModule::reading(
         GraphConfig {

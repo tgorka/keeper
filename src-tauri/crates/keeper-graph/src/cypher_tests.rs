@@ -2110,6 +2110,7 @@ async fn a_query_starts_from_what_the_real_index_finds() {
     let index = Arc::new(keeper_search::Indexes::open(vec![keeper_search::Domain {
         server: SERVER.to_owned(),
         source: w.source(),
+        default: None,
         file: w._dir.path().join("graph.search"),
         texts: Arc::new(NoTexts),
         embedder: Some(Arc::new(Model)),

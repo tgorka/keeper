@@ -164,7 +164,7 @@ impl Graph<'_> {
 
     /// The node standing for `entry`: the accepted one, else the one an edit
     /// waiting to sync creates for it (a file made in a folder made offline).
-    fn bound(&self, overlay: &Overlay, entry: &str) -> Result<Option<NodeRow>, String> {
+    pub(super) fn bound(&self, overlay: &Overlay, entry: &str) -> Result<Option<NodeRow>, String> {
         if let Some(id) = self.node_of_entry(entry).map_err(|e| e.sentence())? {
             return self.node(&id).map_err(|e| e.sentence());
         }

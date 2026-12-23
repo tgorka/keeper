@@ -1188,13 +1188,18 @@ async fn the_drives_path_locks_a_files_collection() {
 
 // ── E01-REQ-15, E01-REQ-20 ─────────────────────────────────────────────
 
+/// What a server does with a command, and what it answers a question with.
+pub(crate) type Serve = Box<dyn Fn(&SyncularReplica, &Value) + Send + Sync>;
+pub(crate) type Answers = Box<dyn Fn(&str, &Value) -> Vec<Map<String, Value>> + Send + Sync>;
+
 /// The replica a wire test runs over: the real one, with a link said to be
 /// `link`, and every server call recorded instead of made.
 pub(crate) struct Recording {
     inner: Arc<SyncularReplica>,
     pub(crate) link: Mutex<LinkState>,
-    /// What a server does with a command, for a test whose edits are answered.
-    pub(crate) serve: Option<fn(&SyncularReplica, &Value)>,
+    /// For a test whose edits and questions are answered.
+    pub(crate) serve: Option<Serve>,
+    pub(crate) answers: Option<Answers>,
     commands: Mutex<Vec<(String, Value)>>,
     queries: AtomicUsize,
 }
@@ -1205,6 +1210,7 @@ impl Recording {
             inner,
             link: Mutex::new(link),
             serve: None,
+            answers: None,
             commands: Mutex::new(Vec::new()),
             queries: AtomicUsize::new(0),
         }
@@ -1306,9 +1312,16 @@ impl Replica for Recording {
     ) -> Result<String, ReplicaError> {
         self.inner.mutate_superseding(ops, earlier)
     }
-    fn remote_query(&self, _: &str, _: Value) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+    fn remote_query(
+        &self,
+        id: &str,
+        asked: Value,
+    ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
         self.queries.fetch_add(1, Ordering::SeqCst);
-        Ok(Vec::new())
+        Ok(self
+            .answers
+            .as_ref()
+            .map_or_else(Vec::new, |answers| answers(id, &asked)))
     }
     fn remote_command(
         &self,
@@ -1316,7 +1329,7 @@ impl Replica for Recording {
         request_id: &str,
         params: Value,
     ) -> Result<CommandResult, ReplicaError> {
-        if let Some(serve) = self.serve {
+        if let Some(serve) = &self.serve {
             serve(&self.inner, &params);
         }
         self.commands
