@@ -224,10 +224,12 @@ pub struct GraphRiverStoneVm {
     pub tagged: bool,
     /// What it is, in a sentence: its level 0, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GraphNodeTextVm")]
     #[ts(optional)]
     pub sentence: Option<GraphNodeTextVm>,
     /// What is in it: the current stone's level 1, when somebody wrote one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GraphNodeTextVm")]
     #[ts(optional)]
     pub overview: Option<GraphNodeTextVm>,
     pub view: GraphStoneViewVm,
@@ -380,6 +382,7 @@ pub struct GraphViewNodeVm {
     /// The description as its stone says it: whose text it is, and whether it
     /// still holds. None on a node only an edit waiting to sync creates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GraphNodeTextVm")]
     #[ts(optional)]
     pub sentence: Option<GraphNodeTextVm>,
     /// `active` or `archived`.

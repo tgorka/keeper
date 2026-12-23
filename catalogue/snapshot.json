@@ -14677,51 +14677,16 @@
       "kind": "query",
       "output": {
         "$defs": {
-          "GraphLevelState": {
-            "oneOf": [
-              {
-                "enum": [
-                  "current"
-                ],
-                "type": "string"
-              },
-              {
-                "const": "stale",
-                "type": "string"
-              },
-              {
-                "const": "unchecked",
-                "type": "string"
-              },
-              {
-                "const": "missing",
-                "type": "string"
-              },
-              {
-                "const": "members",
-                "type": "string"
-              },
-              {
-                "const": "none",
-                "type": "string"
-              },
-              {
-                "const": "unreadable",
-                "type": "string"
-              }
-            ]
-          },
           "GraphNodeTextVm": {
             "properties": {
               "conversation": {
-                "default": false,
                 "type": "boolean"
               },
               "generated": {
                 "type": "boolean"
               },
-              "state": {
-                "$ref": "#/$defs/GraphLevelState"
+              "stale": {
+                "type": "boolean"
               },
               "text": {
                 "type": "string"
@@ -14729,8 +14694,8 @@
             },
             "required": [
               "text",
-              "state",
-              "generated"
+              "generated",
+              "conversation"
             ],
             "type": "object"
           },
@@ -14940,14 +14905,7 @@
                 "$ref": "#/$defs/GraphRiverNodeVm"
               },
               "overview": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/GraphNodeTextVm"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/GraphNodeTextVm"
               },
               "role": {
                 "$ref": "#/$defs/GraphRiverRole"
@@ -14959,14 +14917,7 @@
                 "type": "array"
               },
               "sentence": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/GraphNodeTextVm"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/GraphNodeTextVm"
               },
               "tagged": {
                 "default": false,
@@ -15928,40 +15879,6 @@
             ],
             "type": "object"
           },
-          "GraphLevelState": {
-            "oneOf": [
-              {
-                "enum": [
-                  "current"
-                ],
-                "type": "string"
-              },
-              {
-                "const": "stale",
-                "type": "string"
-              },
-              {
-                "const": "unchecked",
-                "type": "string"
-              },
-              {
-                "const": "missing",
-                "type": "string"
-              },
-              {
-                "const": "members",
-                "type": "string"
-              },
-              {
-                "const": "none",
-                "type": "string"
-              },
-              {
-                "const": "unreadable",
-                "type": "string"
-              }
-            ]
-          },
           "GraphLocatorVm": {
             "properties": {
               "entry_id": {
@@ -16009,14 +15926,13 @@
           "GraphNodeTextVm": {
             "properties": {
               "conversation": {
-                "default": false,
                 "type": "boolean"
               },
               "generated": {
                 "type": "boolean"
               },
-              "state": {
-                "$ref": "#/$defs/GraphLevelState"
+              "stale": {
+                "type": "boolean"
               },
               "text": {
                 "type": "string"
@@ -16024,8 +15940,8 @@
             },
             "required": [
               "text",
-              "state",
-              "generated"
+              "generated",
+              "conversation"
             ],
             "type": "object"
           },
@@ -16260,14 +16176,7 @@
             "type": "string"
           },
           "sentence": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/GraphNodeTextVm"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/GraphNodeTextVm"
           },
           "tags": {
             "items": {

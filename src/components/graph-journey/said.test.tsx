@@ -124,8 +124,8 @@ describe("a stone's sentence", () => {
 describe("whose a text is", () => {
   const text = (over: Partial<GraphNodeTextVm>): GraphNodeTextVm => ({
     text: "The pier.",
-    state: "current",
     generated: true,
+    stale: false,
     conversation: false,
     ...over,
   });
@@ -134,10 +134,10 @@ describe("whose a text is", () => {
     expect(markOf(text({ generated: false }))).toBeNull();
     expect(markOf(text({}))).toBe("Written by a model.");
     expect(markOf(text({ conversation: true }))).toBe("Written by a model from a conversation.");
-    expect(markOf(text({ state: "stale" }))).toBe(
+    expect(markOf(text({ stale: true }))).toBe(
       "Written by a model. Out of date: what it was made from has changed since.",
     );
-    expect(markOf(text({ state: "unchecked" }))).toBe(
+    expect(markOf(text({ stale: undefined }))).toBe(
       "Written by a model. Whether it still fits is not known here.",
     );
   });

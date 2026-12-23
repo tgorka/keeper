@@ -8,12 +8,12 @@ import type { DomainVm, GraphNodeTextVm } from "@/lib/core/gen/operations";
 import { DriveMark } from "./drive-marks";
 
 /** Whose text it is, when a model wrote it, and how it stands; `null` for a person's. */
-export function markOf({ generated, conversation, state }: GraphNodeTextVm): string | null {
+export function markOf({ generated, conversation, stale }: GraphNodeTextVm): string | null {
   if (!generated) return null;
   const by = `Written by a model${conversation ? " from a conversation" : ""}`;
-  return state === "stale"
+  return stale
     ? `${by}. Out of date: what it was made from has changed since.`
-    : state === "unchecked"
+    : stale == null
       ? `${by}. Whether it still fits is not known here.`
       : `${by}.`;
 }
@@ -24,7 +24,7 @@ export function SaidMark({ said }: { said: GraphNodeTextVm }) {
   return (
     <span className="journey-said-mark" title={mark}>
       <Sparkles aria-hidden />
-      {said.state === "stale" && <span aria-hidden>Out of date</span>}
+      {said.stale && <span aria-hidden>Out of date</span>}
       <span className="sr-only">{mark} </span>
     </span>
   );

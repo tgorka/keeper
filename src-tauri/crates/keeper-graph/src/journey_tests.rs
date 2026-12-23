@@ -881,7 +881,7 @@ async fn a_description_keeps_its_mark_while_an_edit_of_it_waits() {
     };
     let (description, sentence) = viewed().await;
     assert_eq!(description, "Near the HARBOR mouth");
-    let mark = json!({"text": "Near the HARBOR mouth", "state": "current",
+    let mark = json!({"text": "Near the HARBOR mouth", "stale": false,
                       "generated": false, "conversation": false});
     assert_eq!(sentence, mark);
     let edit = json!({"kind": "set_description", "node_id": id(PILOT),

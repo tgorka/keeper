@@ -36,7 +36,6 @@ import type {
   GraphFindInput,
   GraphFindOutput,
   GraphInspectorPropertyVm,
-  GraphLevelState,
   GraphLocatorVm,
   GraphLock,
   GraphNodeTextVm,
@@ -95,8 +94,8 @@ interface FixtureNode {
   description?: string;
   /** Its overview: the content its `okf:summary` names. */
   overview?: string;
-  /** Its texts are a model's, and how they stand. */
-  model?: { state?: GraphLevelState; conversation?: boolean };
+  /** Its texts are a model's: out of date, or not known to be with `null`. */
+  model?: { stale?: boolean | null; conversation?: boolean };
   /** The indexed file may have an extension even when its graph title does not. */
   extension?: string;
   /** Every other property, as the node's `properties` hold it. */
@@ -465,14 +464,14 @@ function sayRiver(): void {
   say("mt-journal", {
     description: "The team's log, one page a week.",
     overview: "What the team did each week, and what it decided.",
-    model: { state: "stale" },
+    model: { stale: true },
   });
   say("m-study", {
     description: "Courses and languages.",
     overview: "Notes of two courses, on tides and on knots.",
-    model: { state: "stale" },
+    model: { stale: true },
   });
-  say("mt-product", { description: "What is built and for whom.", model: { state: "stale" } });
+  say("mt-product", { description: "What is built and for whom.", model: { stale: true } });
 }
 
 /**
@@ -560,8 +559,8 @@ function said(node: FixtureNode, text: string | undefined): GraphNodeTextVm | un
   const { model } = node;
   return {
     text,
-    state: model?.state ?? "current",
     generated: model !== undefined,
+    ...(model?.stale === null ? {} : { stale: model?.stale ?? false }),
     conversation: model?.conversation ?? false,
   };
 }

@@ -105,12 +105,15 @@ pub struct GraphLevelVm {
 #[ts(export)]
 pub struct GraphNodeTextVm {
     pub text: String,
-    /// `current`, `stale` or `unchecked`.
-    pub state: GraphLevelState,
     /// A model wrote it.
     pub generated: bool,
+    /// What it was made from has changed since. Absent when that is not known
+    /// here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    #[ts(optional)]
+    pub stale: Option<bool>,
     /// A model wrote it from what people said in a conversation.
-    #[serde(default)]
     pub conversation: bool,
 }
 

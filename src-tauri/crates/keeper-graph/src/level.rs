@@ -138,11 +138,16 @@ impl Said {
 
     /// The text as the map shows it, when there is one.
     fn shown(self) -> Option<GraphNodeTextVm> {
-        let (state, generated, conversation) = (self.state, self.generated, self.conversation);
+        let stale = match self.state {
+            GraphLevelState::Current => Some(false),
+            GraphLevelState::Stale => Some(true),
+            _ => None,
+        };
+        let (generated, conversation) = (self.generated, self.conversation);
         self.text.map(|text| GraphNodeTextVm {
             text,
-            state,
             generated,
+            stale,
             conversation,
         })
     }

@@ -718,14 +718,14 @@ async fn without_a_reader_a_file_is_unreadable() {
 
 // ── What the map shows of the levels (D-72) ─────────────────────────────
 
-/// A text as the map is given it: how it stands, whether a model wrote it, and
-/// whether from a conversation.
-type Told<'a> = (&'a str, State, bool, bool);
+/// A text as the map is given it: whether it is out of date, whether a model
+/// wrote it, and whether from a conversation.
+type Told<'a> = (&'a str, Option<bool>, bool, bool);
 
 fn told(text: &Option<GraphNodeTextVm>) -> Option<Told<'_>> {
     let said = text.as_ref()?;
     let whose = (said.generated, said.conversation);
-    Some((&said.text, said.state, whose.0, whose.1))
+    Some((&said.text, said.stale, whose.0, whose.1))
 }
 
 impl World {
@@ -760,9 +760,9 @@ impl World {
 #[tokio::test]
 async fn a_frame_says_what_each_stone_is_and_what_is_in_the_opened_one() {
     let w = world();
-    let rest = ("Where ships rest.", State::Current, false, false);
-    let short = ("Harbours, in short.", State::Current, false, false);
-    let know = ("What we know.", State::Current, false, false);
+    let rest = ("Where ships rest.", Some(false), false, false);
+    let short = ("Harbours, in short.", Some(false), false, false);
+    let know = ("What we know.", Some(false), false, false);
 
     // On the bank of what holds it: its sentence alone.
     let [sentence, overview] = w.stone(WIKI, HARBOURS).await;
@@ -784,7 +784,7 @@ async fn a_frame_says_what_each_stone_is_and_what_is_in_the_opened_one() {
     assert_eq!(w.stone(BORROWED, BORROWED).await, [None, None]);
     // One a person asked for, on a folder too deep to be given one.
     let [_, overview] = w.stone(ASKED, ASKED).await;
-    let asked = ("Asked for by a person.", State::Current, false, false);
+    let asked = ("Asked for by a person.", Some(false), false, false);
     assert_eq!(told(&overview), Some(asked));
     assert_eq!(w.shelf.read.lock().expect("read").len(), 0, "none opened");
 }
@@ -808,12 +808,12 @@ async fn an_opened_module_has_its_sentence_and_no_overview() {
 async fn a_text_a_model_wrote_is_marked_on_the_stone_and_in_the_inspector() {
     let w = world();
     let cases = [
-        (file(SHORT), "3", State::Current, false),
-        (file(SHORT), "2", State::Stale, false),
-        (file(THEIRS), "3", State::Unchecked, false),
-        (file(SHORT), "3", State::Current, true),
+        (file(SHORT), "3", Some(false), false),
+        (file(SHORT), "2", Some(true), false),
+        (file(THEIRS), "3", None, false),
+        (file(SHORT), "3", Some(false), true),
     ];
-    for (entry, revision, state, conversation) in cases {
+    for (entry, revision, stale, conversation) in cases {
         let mut made = summed(BOATS, directory(&folder(BOATS)), Some((&entry, revision)));
         if conversation {
             made[SOURCE_KIND] = json!("conversation");
@@ -831,9 +831,9 @@ async fn a_text_a_model_wrote_is_marked_on_the_stone_and_in_the_inspector() {
             ])
             .expect("written");
         let [sentence, overview] = w.stone(BOATS, BOATS).await;
-        let floats = ("What floats.", state, true, conversation);
+        let floats = ("What floats.", stale, true, conversation);
         assert_eq!(told(&sentence), Some(floats));
-        let short = ("Boats, in short.", state, true, conversation);
+        let short = ("Boats, in short.", stale, true, conversation);
         assert_eq!(told(&overview), Some(short));
         let [sentence, _] = w.stone(WIKI, BOATS).await;
         assert_eq!(told(&sentence), Some(floats), "from its bank");
@@ -848,10 +848,10 @@ async fn a_text_a_model_wrote_is_marked_on_the_stone_and_in_the_inspector() {
     }
     w.replica.mutate(vec![rewritten]).expect("rewritten");
     let [_, overview] = w.stone(BOATS, BOATS).await;
-    let own = ("My own words.", State::Current, false, false);
+    let own = ("My own words.", Some(false), false, false);
     assert_eq!(told(&overview), Some(own));
     let person = w.viewed(HARBOURS).await.sentence;
-    let rest = ("Where ships rest.", State::Current, false, false);
+    let rest = ("Where ships rest.", Some(false), false, false);
     assert_eq!(told(&person), Some(rest));
     assert_eq!(w.viewed(DEEP).await.sentence, None);
 }
@@ -870,7 +870,7 @@ async fn an_archived_nodes_description_keeps_its_mark() {
     w.replica.mutate(vec![pier, text]).expect("archived");
     let viewed = w.viewed(PIER).await;
     assert_eq!(viewed.lifecycle, "archived");
-    let says = ("The pier.", State::Current, true, false);
+    let says = ("The pier.", Some(false), true, false);
     assert_eq!(told(&viewed.sentence), Some(says));
 }
 

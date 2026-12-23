@@ -1299,9 +1299,9 @@ describe("what several drives say of one stone (D-72)", () => {
     const journal = wiki.stones.find(({ node }) => node.title === "journal");
     expect(journal?.sentence?.text).toMatch(/^A page for every day/);
     const frame = await atlas.river({ ...ASK, focus: journal?.node.id ?? null });
-    expect(frame.overviews.map(({ drive, said }) => [drive.domain, said.state])).toEqual([
-      ["tgdrive", "current"],
-      ["neuradrive", "stale"],
+    expect(frame.overviews.map(({ drive, said }) => [drive.domain, said.stale])).toEqual([
+      ["tgdrive", false],
+      ["neuradrive", true],
     ]);
     // Nothing is asked of a drive for it: the stone's own parts say it.
     expect(asked.some(({ operation }) => operation === "graph.level")).toBe(false);

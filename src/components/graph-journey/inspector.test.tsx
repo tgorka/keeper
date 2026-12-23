@@ -155,7 +155,7 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     const marks = () => panel().querySelectorAll(".journey-water-prose .journey-said-mark").length;
     for (const [model, count] of [
       [undefined, 0],
-      [{ state: "stale" as const }, 1],
+      [{ stale: true }, 1],
     ] as const) {
       rig();
       growRiver.say(RIVER_IDS.harborWalk, { model });
