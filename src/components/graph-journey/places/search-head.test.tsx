@@ -33,6 +33,7 @@ function stand(asked: Partial<SearchQuestion> = {}, fresh = 3) {
     problem: null,
     error: null,
     partial: null,
+    slow: [],
     away: [],
     nowhere: false,
     gone: null,

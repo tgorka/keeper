@@ -6,6 +6,9 @@
  * new question, a tick, Retry) drops any next page still in flight. One exception, so that an answer
  * slower than its drives change still lands: with `quiet`, a tick lets a reading of the same question
  * finish, and reads again once after it.
+ *
+ * A first page may be told in part before it lands, when a drive takes long: that part stands as
+ * long as nothing else of the question does, and nothing is read after it until the page is whole.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { sentenceOf } from "./core-sentence";
@@ -17,6 +20,8 @@ export interface Page<H> {
   next: string | null;
   /** The drives that could not answer. */
   failed: readonly string[];
+  /** The drives still on their way: what the others found, told before the page itself. */
+  slow?: readonly string[];
 }
 
 export interface Results<H, P extends Page<H> = Page<H>> {
@@ -27,6 +32,8 @@ export interface Results<H, P extends Page<H> = Page<H>> {
   error: string | null;
   /** Which drives could not answer, in one sentence, beside the results of the others. */
   partial: string | null;
+  /** These are what some drives found: the rest, of these drives, comes by itself. */
+  slow: readonly string[];
   /** What these results answer: a later answer for another question is dropped. */
   key: string;
   /** The first page, whole: what else it said. */
@@ -55,6 +62,7 @@ const EMPTY = {
   next: null,
   error: null,
   partial: null,
+  slow: [],
   key: "",
   first: null,
 } as const satisfies Results<never, never>;
@@ -68,7 +76,7 @@ const empty = <H, P extends Page<H>>(): Results<H, P> => ({ ...EMPTY, hits: [] }
  * `ask` is kept by its caller: a new one is a new source, and reads the question again.
  */
 export function usePages<H, Q extends { after?: string | null }, P extends Page<H>>(
-  ask: ((question: Q) => Promise<P>) | null,
+  ask: ((question: Q, soFar?: (page: P) => void) => Promise<P>) | null,
   question: Q | null,
   options: PagesOptions<H>,
 ) {
@@ -91,8 +99,25 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
     async (input: Q, page: number, held = 0) => {
       if (ask === null) return;
       pending.current = true;
+      const { idOf } = given.current;
+      const soFar = (part: P) => {
+        if (generation.current !== page || !pending.current) return;
+        const hits = [...new Map(part.hits.map((hit) => [idOf(hit), hit])).values()];
+        setResults({
+          status: "ready",
+          hits,
+          count: part.count,
+          next: null,
+          error: null,
+          partial: null,
+          slow: part.slow ?? [],
+          key,
+          first: part,
+        });
+      };
       try {
-        const first = await ask(input);
+        // Behind what is on screen, whole, a part is no news.
+        const first = await ask(input, input.after == null && held === 0 ? soFar : undefined);
         let output = first;
         const read = [...first.hits];
         while (read.length < held && output.next !== null && generation.current === page) {
@@ -104,7 +129,6 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
         setResults((previous) => {
           if (input.after != null && (previous.key !== key || previous.next !== input.after))
             return previous;
-          const { idOf } = given.current;
           const items = input.after == null ? [] : previous.hits;
           const seen = new Set(items.map(idOf));
           const merged = [...items];
@@ -123,6 +147,7 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
               output.failed.length === 0
                 ? null
                 : `keeper could not read ${output.failed.join(", ")} here.`,
+            slow: [],
             key,
             first: input.after == null ? first : previous.first,
           };
@@ -134,7 +159,7 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
         setResults((previous) => {
           // What is on screen still answers the question: say what went wrong beside it.
           if (input.after == null && previous.key === key && previous.status === "ready")
-            return { ...previous, partial: sentence };
+            return { ...previous, partial: sentence, slow: [] };
           return {
             ...(input.after == null ? empty<H, P>() : previous),
             status: "failed",

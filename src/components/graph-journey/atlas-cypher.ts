@@ -24,8 +24,10 @@ import {
   each,
   logPart,
   notHere,
+  type SoFar,
 } from "./atlas";
 import type { CypherVocabulary } from "./cypher/contract";
+import type { SearchQuestion } from "./search-question";
 import type { AnswerCell, AnswerPage, AnswerPart, Asked, Question } from "./use-search";
 
 const logTable = logFailure("journey.answerTable");
@@ -97,30 +99,65 @@ const run = (
   });
 
 /** {@link Atlas.cypherAll}. */
-export async function cypherAll(atlas: Atlas, ask: CypherAsk): Promise<CypherAnswer> {
-  await atlas.readTop();
+export async function cypherAll(
+  atlas: Atlas,
+  ask: CypherAsk,
+  soFar?: SoFar<CypherAnswer>,
+): Promise<CypherAnswer> {
+  const tops = await atlas.topFor(ask, soFar);
   const under = await atlas.scope(ask, true);
   const scope = under ?? atlas.whole(ask);
   const failed = new Set(atlas.unsaid(scope));
   const away = new Set(scope.away);
   const narrowed = scope.places.some(({ collection }) => collection !== null);
   const drives = atlas.drives.filter((drive) => scope.places.some((one) => one.drive === drive));
+  type Said = { drive: DomainVm; output: GraphCypherOutput };
+  /** What the drives that ran the query say. */
+  const told = (ran: readonly Said[]) => ({
+    parts: ran.map(({ drive, output }) => ({
+      drive,
+      columns: output.columns,
+      rows: output.rows,
+      truncated: output.truncated,
+      elapsedMs: output.elapsed_ms,
+    })),
+    isUnder: (drive: DomainVm, node: GraphPlacedNodeVm) =>
+      !narrowed ||
+      scope.places.some(
+        (one) => one.drive === drive && node.path.some(({ id }) => id === one.collection),
+      ),
+    notes: [...new Set(ran.flatMap(({ output }) => output.note ?? []))],
+    away: [...away],
+    underGone: under === null,
+  });
+  const itRan = (one: Said | null): one is Said => one !== null && one.output.problem == null;
   const answers = await each(
     drives.map((drive) => ({ drive })),
     failed,
-    async ({ drive }) => {
+    async ({ drive }): Promise<Said | null> => {
       try {
         const limit = narrowed ? ask.limitUnder : ask.limit;
-        return { drive, output: await run(atlas, drive, { query: ask.query, limit }) };
+        const ran = run(atlas, drive, { query: ask.query, limit });
+        return { drive, output: await tops.beside(drive, ran) };
       } catch (error: unknown) {
         if (!notHere(error)) throw error;
         away.add(drive.domain);
         return null;
       }
     },
+    // What is wrong where, if anything, is said once every drive was heard.
+    soFar &&
+      ((answers, slow) =>
+        soFar({
+          ...told(answers.filter(itRan)),
+          apart: [],
+          problem: null,
+          failed: [...failed],
+          slow,
+        })),
   );
+  await tops.laid(drives);
   const said = answers.filter((one) => one !== null);
-  const ran = said.filter(({ output }) => output.problem == null);
   const problem = await mistake(
     atlas,
     ask.query,
@@ -132,29 +169,15 @@ export async function cypherAll(atlas: Atlas, ask: CypherAsk): Promise<CypherAns
     ),
   );
   return {
-    parts: ran.map(({ drive, output }) => ({
-      drive,
-      columns: output.columns,
-      rows: output.rows,
-      truncated: output.truncated,
-      elapsedMs: output.elapsed_ms,
-    })),
+    ...told(said.filter(itRan)),
     apart:
       problem !== null
         ? []
         : said.flatMap(({ drive, output }) =>
             output.problem == null ? [] : [apart(ask.query, drive, output.problem)],
           ),
-    isUnder: (drive, node) =>
-      !narrowed ||
-      scope.places.some(
-        (one) => one.drive === drive && node.path.some(({ id }) => id === one.collection),
-      ),
     problem,
-    notes: [...new Set(ran.flatMap(({ output }) => output.note ?? []))],
     failed: [...failed],
-    away: [...away],
-    underGone: under === null,
   };
 }
 
@@ -270,17 +293,37 @@ function isList(parts: readonly CypherPart[]): boolean {
  * A query's answer: a list when it is one column of nodes, else a table. Narrowed to a collection,
  * it is the rows that hold something under it: a query says for itself where it looks.
  */
-export async function askCypher(atlas: Atlas, { question, hidden }: Asked): Promise<AnswerPage> {
+export async function askCypher(
+  atlas: Atlas,
+  { question, hidden }: Asked,
+  soFar?: SoFar<AnswerPage>,
+): Promise<AnswerPage> {
   // Read beside the query, so a table is drawn as soon as there is one.
   void import("./answer-table").catch(logTable);
-  const { parts, apart, isUnder, problem, notes, failed, away, underGone } = await atlas.cypherAll({
-    query: question.text,
-    drives: question.drives,
-    hidden,
-    under: question.under,
-    limit: CYPHER_ROWS,
-    limitUnder: CYPHER_ROWS_UNDER,
-  });
+  const answer = await atlas.cypherAll(
+    {
+      query: question.text,
+      drives: question.drives,
+      hidden,
+      under: question.under,
+      limit: CYPHER_ROWS,
+      limitUnder: CYPHER_ROWS_UNDER,
+    },
+    soFar &&
+      ((found) => {
+        const page = pageOf(atlas, question, found);
+        // No rows yet is no answer: the ones on their way may have them.
+        if (page.rows !== 0) soFar(page);
+      }),
+  );
+  return pageOf(atlas, question, answer);
+}
+
+function pageOf(
+  atlas: Atlas,
+  question: SearchQuestion,
+  { parts, apart, isUnder, problem, notes, failed, away, underGone, slow }: CypherAnswer,
+): AnswerPage {
   const all = question.under === null || underGone;
   const kept = parts
     .map((part) => ({
@@ -332,6 +375,7 @@ export async function askCypher(atlas: Atlas, { question, hidden }: Asked): Prom
     apart,
     problem,
     notes,
+    slow,
   };
 }
 

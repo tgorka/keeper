@@ -21,6 +21,8 @@ Press the bar, or Alt K (⌘ K on a Mac, Ctrl K elsewhere), and type. The answer
 
 - Capitals and accents never matter: `lodz` finds `Łódź`. The last word may be half written.
 - `"two words"` finds them side by side. `-word` leaves out what has that word.
+- A drive that takes long holds up no other: the stone shows what the others found, says `Still searching
+  tgdrive.`, and lays the rest in when it comes.
 - Each result shows the passage that matched, with the matched words marked, and says why it is there:
   `name`, `words` or `meaning`.
 - **Nothing narrows the search but the chips under the bar**: which drives, only under the stone you

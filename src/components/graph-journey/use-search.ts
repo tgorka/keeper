@@ -6,6 +6,8 @@
  * The whole question is one {@link SearchQuestion}, so anything outside the bar needs {@link Search}
  * alone: what is in the bar, what the stone answers, and to ask and to end.
  *
+ * - A drive that takes long holds up no other: what the others found stands meanwhile
+ *   ({@link SearchAnswer.slow}), and what it finds is laid in when it comes.
  * - Words are asked {@link ASK_PAUSE_MS} after the last keystroke, a filter at once, a query when it
  *   is run. What stands stays until the next answer lands, so a title always belongs to its rows.
  * - A watch tick, an index still being built, and a drive that has come to this device, ask again
@@ -17,11 +19,13 @@ import { logFailure } from "@/lib/failure";
 import {
   type AskedWhere,
   type Atlas,
+  type AtlasFound,
   byQuery,
   type CypherApart,
   type CypherMistake,
   driveKey,
   type SearchHit,
+  type SoFar,
 } from "./atlas";
 import type { CypherTitle, CypherVocabulary } from "./cypher/contract";
 import {
@@ -113,6 +117,8 @@ export interface SearchAnswer {
   notes: readonly string[];
   error: string | null;
   partial: string | null;
+  /** The drives still searched: this is what the others found, and the whole answer comes. */
+  slow: readonly string[];
   /** The drives asked that are not on this device yet; they are asked when they come. */
   away: readonly string[];
   /** None of the drives asked is here, or none could run the query: nothing was searched. */
@@ -234,34 +240,44 @@ export interface AnswerPage extends Page<SearchHit> {
 }
 
 /** A query's answer: what asks it comes with the first one (`atlas-cypher.ts`). */
-const askCypher = async (atlas: Atlas, asked: Asked): Promise<AnswerPage> =>
-  (await byQuery()).askCypher(atlas, asked);
+const askCypher = async (
+  atlas: Atlas,
+  asked: Asked,
+  soFar?: SoFar<AnswerPage>,
+): Promise<AnswerPage> => (await byQuery()).askCypher(atlas, asked, soFar);
 
-async function askWords(atlas: Atlas, { question, hidden, after }: Asked): Promise<AnswerPage> {
-  const found = await atlas.searchAll({
-    text: question.text,
-    mode: question.how === "cypher" ? "best" : question.how,
-    drives: question.drives,
-    hidden,
-    under: question.under,
-    kind: question.kind,
-    priorities: question.priorities,
-    tags: question.tags,
-    properties: question.properties,
-    limit: SEARCH_PAGE,
-    after,
-  });
-  const nowhere = found.away.length > 0 && found.index === null;
-  return {
+async function askWords(
+  atlas: Atlas,
+  { question, hidden, after }: Asked,
+  soFar?: SoFar<AnswerPage>,
+): Promise<AnswerPage> {
+  const page = (found: AtlasFound): AnswerPage => ({
     ...found,
-    nowhere,
+    nowhere: found.away.length > 0 && found.index === null,
     rows: null,
     about: null,
     table: null,
     cut: null,
     apart: NONE,
     problem: null,
-  };
+  });
+  const found = await atlas.searchAll(
+    {
+      text: question.text,
+      mode: question.how === "cypher" ? "best" : question.how,
+      drives: question.drives,
+      hidden,
+      under: question.under,
+      kind: question.kind,
+      priorities: question.priorities,
+      tags: question.tags,
+      properties: question.properties,
+      limit: SEARCH_PAGE,
+      after,
+    },
+    soFar && ((some) => soFar(page(some))),
+  );
+  return page(found);
 }
 
 /** A kept search asks its question again as the bar does (`places/kept-search.ts`). */
@@ -342,9 +358,9 @@ export function useSearch(
     () =>
       atlas === null
         ? null
-        : (input: Asked) => {
+        : (input: Asked, soFar?: SoFar<AnswerPage>) => {
             askedAt.current = performance.now();
-            return (input.question.how === "cypher" ? askCypher : askWords)(atlas, input);
+            return (input.question.how === "cypher" ? askCypher : askWords)(atlas, input, soFar);
           },
     [atlas],
   );
@@ -379,6 +395,7 @@ export function useSearch(
       notes: first?.notes ?? NONE,
       error: results.error,
       partial: results.partial,
+      slow: results.slow,
       away: first?.away ?? [],
       nowhere: first?.nowhere ?? false,
       more: results.next !== null && (order === "best" || results.hits.length < SORTED_MOST),

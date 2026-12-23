@@ -363,9 +363,10 @@ const AnswerCopy = lazy<ComponentType<AnswerCopyProps>>(async () => {
   }
 });
 
-function foundLabel({ question, index }: SearchAnswer): string {
-  if (question.how === "cypher") return "Answer";
-  return index?.words === "building" ? "Found so far" : "Found";
+function foundLabel({ question, index, slow }: SearchAnswer): string {
+  const some = slow.length > 0;
+  if (question.how === "cypher") return some ? "Answer so far" : "Answer";
+  return some || index?.words === "building" ? "Found so far" : "Found";
 }
 
 function foundTotal(answer: SearchAnswer): string {
@@ -427,12 +428,13 @@ function Notes({
   order: SearchOrder;
   onRetry(): void;
 }) {
-  const { question, index, problem, partial, error, cut, apart, away, gone, notes } = answer;
+  const { question, index, problem, partial, error, cut, apart, slow, away, gone, notes } = answer;
   const said = [
     ...(gone === null
       ? []
       : [`The folder “${gone.title}” is gone, so ${wholeOf(question)} was searched instead.`]),
     ...(problem === null ? [] : [quoted(problem.message)]),
+    ...(slow.length === 0 ? [] : [`Still searching ${both(slow)}.`]),
     ...(away.length === 0 ? [] : [awaited(away)]),
     ...(index?.meaning === "absent" && question.how !== "words"
       ? ["Searching by words only: this device has no meaning model."]

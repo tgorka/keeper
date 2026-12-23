@@ -669,7 +669,9 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
             )}
           </span>
           <span className="journey-search-end" data-grow="end">
-            {waiting && <span className="journey-search-waiting">Searching…</span>}
+            {(waiting || (answer !== null && answer.slow.length > 0)) && (
+              <span className="journey-search-waiting">Searching…</span>
+            )}
             {empty && limited === null ? <kbd className="journey-kbd">{chord}</kbd> : clear}
           </span>
         </div>
