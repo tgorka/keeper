@@ -2882,6 +2882,20 @@
         "refusal": "forbidden"
       },
       {
+        "why": "a proposal the person approved, which makes a marked note",
+        "sender": "approved_proposal",
+        "before": null,
+        "after": "marked",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "a proposal the person approved, which brings an archived marked node back",
+        "sender": "approved_proposal",
+        "before": "marked_archived",
+        "after": "marked",
+        "refusal": "forbidden"
+      },
+      {
         "why": "a proposal the person approved",
         "sender": "approved_proposal",
         "before": "plain",
