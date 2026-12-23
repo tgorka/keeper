@@ -584,7 +584,17 @@
     {
       "id": "node/create/v1",
       "module": "app",
-      "fills": []
+      "fills": [
+        {
+          "id": "recordings.create",
+          "module": "app",
+          "component": "recordings.create",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        }
+      ]
     },
     {
       "id": "node/open/v1",

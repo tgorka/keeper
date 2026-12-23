@@ -4,7 +4,12 @@
  * takes its place away when the feature is not on this device.
  */
 import { createStore } from "zustand/vanilla";
-import type { Live, PlaceVm } from "@/components/graph-journey/places/contract";
+import type {
+  Live,
+  PlaceAct,
+  PlaceFace,
+  PlaceVm,
+} from "@/components/graph-journey/places/contract";
 
 /** The order the map offers them in, and the order of its first flags. */
 export const PLACE_ORDER = [
@@ -42,6 +47,26 @@ export const publishedPlaces: Live<readonly PlaceVm[]> = {
   get: () => publishedStore.getState().places,
   subscribe: (changed) => publishedStore.subscribe(changed),
 };
+
+/**
+ * What a module can make new on its node: said by its fill of `node/create/v1`, and put on the stone
+ * by its view, beside the rows (graph-modules E03 S3).
+ */
+export interface NodeCreate {
+  act: PlaceAct;
+  /** Why nothing can be made now: read on the stone, not only where the act is pointed at. */
+  why: string | null;
+  /** What it asks before it makes one; that has the stone to itself. `null` while nothing is asked. */
+  asks: Pick<PlaceFace, "lead" | "fields" | "choices" | "acts" | "cancel"> | null;
+}
+
+/** By module. */
+export const createsStore = createStore<Readonly<Record<string, NodeCreate | null>>>(() => ({}));
+
+/** Say what `module` can make new now; `null`: nothing. */
+export function giveCreate(module: string, create: NodeCreate | null): void {
+  createsStore.setState({ [module]: create });
+}
 
 /** The places on screen now, as the map says ({@link PlacesPort.showing}). */
 export const showingStore = createStore<{ ids: readonly string[] }>(() => ({ ids: [] }));
