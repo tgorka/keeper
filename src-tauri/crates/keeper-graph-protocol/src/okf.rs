@@ -517,35 +517,51 @@ impl Sender {
     }
 }
 
+/// The value of [`WRITTEN`] on a node image.
+fn marked(node: &Map<String, Value>) -> Option<&Value> {
+    node.get("properties")?.get(WRITTEN)
+}
+
 /// Whether a change that takes a node from the image `before` (none when it
 /// creates it) to `after` sets [`WRITTEN`]: it writes the mark, or it makes a
 /// mark that stands count for a file it did not count for — the node is
 /// pointed at another file, or an archived one is active again.
 #[must_use]
 pub fn sets_mark(before: Option<&Map<String, Value>>, after: &Map<String, Value>) -> bool {
-    let mark = |node: &Map<String, Value>| node.get("properties")?.get(WRITTEN).cloned();
     let active = |node: &Map<String, Value>| node.get("lifecycle") == Some(&json!("active"));
-    let Some(value) = mark(after) else {
+    let Some(value) = marked(after) else {
         return false;
     };
-    let Some(before) = before.filter(|node| mark(node).as_ref() == Some(&value)) else {
+    let Some(before) = before.filter(|node| marked(node) == Some(value)) else {
         return true;
     };
-    value != json!(false)
+    value != &json!(false)
         && (file_ref::named(before) != file_ref::named(after) || (active(after) && !active(before)))
 }
 
 /// Whether `sender` may bring a node from `before` to `after` as far as
-/// [`WRITTEN`] goes: setting it ([`sets_mark`]) is a person's own direct change
-/// alone. A server refuses any other `forbidden`. Leaving the mark as it is and
-/// taking it away are anyone's who may change the node.
+/// [`WRITTEN`] goes; a server refuses `forbidden` what this does not admit.
+///
+/// Setting it ([`sets_mark`]) is a person's own direct change alone, and `true`
+/// is set only with the node it is made with: whoever adds it to a node that
+/// stands, or points a marked node at another file, would vouch for a text that
+/// may have come from anywhere, the undoing of a mark's removal included. An
+/// archived marked node may come back for the file it had. Leaving the mark as
+/// it is and taking it away are anyone's who may change the node.
 #[must_use]
 pub fn admits_mark(
     before: Option<&Map<String, Value>>,
     after: &Map<String, Value>,
     sender: &Sender,
 ) -> bool {
-    !sets_mark(before, after) || sender.is_the_person()
+    if !sets_mark(before, after) {
+        return true;
+    }
+    let comes_back = |before: &Map<String, Value>| {
+        marked(before) == marked(after) && file_ref::named(before) == file_ref::named(after)
+    };
+    sender.is_the_person()
+        && (marked(after) == Some(&json!(false)) || before.is_none_or(comes_back))
 }
 
 // ---------------------------------------------------------------------------

@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use keeper_files_api::drive_file::{DEFAULT_UNTRUSTED, INBOX_ZONES};
-use keeper_files_api::outside::{granted_outside, judge, Facts, Verdict};
+use keeper_files_api::outside::{granted_outside, judge, outside_for_an_agent, Facts, Verdict};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -118,6 +118,32 @@ fn any_one_condition_taken_away_makes_a_file_outside_content() {
         }
     }
     assert_eq!(judge(&Facts::default()), Verdict::Outside);
+}
+
+/// E04-REQ-11: what the server's grant says of a file anywhere in a drive.
+#[test]
+fn a_file_anywhere_is_answered_as_the_vectors_say() {
+    let outside = |facts: &Value| outside_for_an_agent(&Facts::deserialize(facts).expect("facts"));
+    let cases = list(&CORPUS["outside_content"]);
+    for word in [true, false] {
+        assert!(cases.iter().any(|case| case["outside"] == word), "{word}");
+    }
+    for case in cases {
+        let facts = facts_of(case);
+        check_spelling(&facts);
+        assert_eq!(json!(outside(&facts)), case["outside"], "{}", case["why"]);
+    }
+    // In the inbox the two functions never differ.
+    for case in list(&CORPUS["cases"]) {
+        let facts = facts_of(case);
+        if facts["path"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("inbox/"))
+        {
+            assert_eq!(outside(&facts), case["answer"] == "outside", "{case}");
+        }
+    }
+    assert!(outside_for_an_agent(&Facts::default()));
 }
 
 /// E04-REQ-11: only a plain `false` clears a granted file.

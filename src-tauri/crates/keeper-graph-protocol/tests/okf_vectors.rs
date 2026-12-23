@@ -392,7 +392,8 @@ fn nodes_and_edges_are_admitted_and_refused_as_the_vectors_say() {
 }
 
 /// E04-REQ-11: the mark `keeper:written` is set by a person's own direct change
-/// alone, in a personal domain its own person's, however a change would set it.
+/// alone, in a personal domain its own person's, and only with the node it is
+/// made with, however a change would set it.
 #[test]
 fn only_a_persons_own_change_sets_the_mark() {
     let v = vectors();

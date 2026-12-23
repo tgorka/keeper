@@ -1,5 +1,5 @@
 {
-  "about": "Whose text a file in `inbox` is (syncular/README.md, Whose text in `inbox` an agent may read; D-59). `base` holds the facts of a file that is its person's own text. A case is `base` with the members of `with` put in the place of its own, whole, and the members named in `without` left out; `answer` is `own` or `outside`. `grants[]`: what a download grant answered an agent's context, and whether its reader takes the file for outside content. Hand-written, never generated; every implementation reproduces each entry (keeper's in keeper-files-api, `outside`).",
+  "about": "Whose text a file in `inbox` is (syncular/README.md, Whose text in `inbox` an agent may read; D-59). `base` holds the facts of a file that is its person's own text. A case is `base` with the members of `with` put in the place of its own, whole, and the members named in `without` left out; `answer` is `own` or `outside`. `outside_content[]`: cases of the same form, for a file anywhere in a drive, and what a download grant that names an agent's context answers. `grants[]`: what a download grant answered an agent's context, and whether its reader takes the file for outside content. Hand-written, never generated; every implementation reproduces each entry (keeper's in keeper-files-api, `outside`).",
   "zones": ["00-inbox/**", "inbox/**"],
   "base": {
     "path": "inbox/new/a.md",
@@ -438,13 +438,71 @@
       "answer": "outside"
     },
     {
-      "why": "the inbox's name in another case",
+      "why": "the inbox's name in another case, which the drive's globs would miss",
       "with": { "path": "Inbox/new/a.md" },
       "answer": "outside"
     },
     { "why": "the inbox folder itself", "with": { "path": "inbox" }, "answer": "outside" },
     { "why": "a path that is null", "with": { "path": null }, "answer": "outside" },
     { "why": "no path", "without": ["path"], "answer": "outside" }
+  ],
+  "outside_content": [
+    { "why": "the person's own text in the inbox", "outside": false },
+    { "why": "an upload in the inbox", "with": { "node": null }, "outside": true },
+    { "why": "a filed file", "with": { "path": "wiki/a.md" }, "outside": false },
+    {
+      "why": "a filed file others wrote, as today",
+      "with": {
+        "path": "wiki/a.pdf",
+        "domain": { "kind": "group", "person": null },
+        "media_type": "application/pdf",
+        "node": null,
+        "writes": [{ "origin_class": "tool", "basis": "grant", "actor_id": "runner" }]
+      },
+      "outside": false
+    },
+    {
+      "why": "another zone, though the person wrote it",
+      "with": { "path": "messages/chats/a.md" },
+      "outside": true
+    },
+    {
+      "why": "what agents write among the messages",
+      "with": { "path": "messages/agents/a.md" },
+      "outside": false
+    },
+    {
+      "why": "a folder the drive's own list names",
+      "with": { "path": "wiki/clippings/a.md", "untrusted": ["wiki/clippings/**"] },
+      "outside": true
+    },
+    {
+      "why": "the inbox in another case is the inbox",
+      "with": { "path": "Inbox/new/a.md" },
+      "outside": true
+    },
+    {
+      "why": "two folders of a zone in another case",
+      "with": { "path": "Messages/Chats/a.md" },
+      "outside": true
+    },
+    {
+      "why": "a folder whose name only begins like a zone's",
+      "with": { "path": "inboxes/a.md" },
+      "outside": false
+    },
+    {
+      "why": "every path, as a reader has it whose drive file cannot be read",
+      "with": { "path": "wiki/a.md", "untrusted": ["**"] },
+      "outside": true
+    },
+    {
+      "why": "a drive's list that is null",
+      "with": { "path": "wiki/a.md", "untrusted": null },
+      "outside": true
+    },
+    { "why": "a path not read up to the drive's root", "with": { "path": null }, "outside": true },
+    { "why": "no path", "without": ["path"], "outside": true }
   ],
   "grants": [
     {

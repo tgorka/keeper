@@ -329,7 +329,7 @@
       "of": "property",
       "on": "node",
       "kinds": ["Resource"],
-      "meaning": "On a Resource, true when its file's text was written in keeper's own editor at the person's hand; set by a person's own device only, never by an agent, a tool or an approved proposal."
+      "meaning": "On a Resource, true when its file's text was written in keeper's own editor at the person's hand; set by a person's own device only, with the node of a note it makes, never by an agent, a tool or an approved proposal."
     }
   ],
   "modelText": {

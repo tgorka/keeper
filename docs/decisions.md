@@ -2950,18 +2950,22 @@ function both repositories are held to (`keeper-files-api::outside`). No reader 
   direct. Whatever fails or cannot be read makes the file outside content. A proposal the person approved is
   the proposer's text, and one foreign save counts for good, also when it was taken back.
 - **The mark tells a written note from an upload**, which the manifest records alike. Only a person's own direct
-  change sets it, in a personal domain its own person's. Pointing a marked node at another file or bringing an
-  archived one back counts as setting it: else an agent could lay the mark on what somebody uploaded.
-- **The mark is not tied to a version.** So a device takes it away before it gives a marked file bytes its
-  editor did not write. A program that writes into the person's own folder still acts as that person, as in
-  every other folder.
+  change sets it, in a personal domain its own person's, and only with the node of a note newly made. Nobody
+  adds it later, puts it back by undoing its removal, or points a marked node at another file, the person
+  included: else an agent, a program or a slip could lay it on what somebody uploaded.
+- **The mark is not tied to a version.** So a device takes it away before it puts bytes its editor did not
+  write into a marked file, and no build sets a mark, nor does a domain get profile version 4, before every
+  keeper of its person does so. A program that writes into the person's own synced folder still acts as that
+  person, as in every other folder.
 - **A drive's own glob wins, and a zone is never taken away.** `_drive.toml` files keeper wrote name the zones
   themselves; those two globs count as the zone and not as the drive's own word.
 - **Seven zones.** To `00-inbox`, `70-comms` and `recordings` come the names of a reshaped drive: `inbox`,
   `messages/chats`, `messages/contacts` and `messages/archive`. A device's own listing goes on marking by the
   path alone, so there everything in `inbox` is marked.
 - **What is told of the rest:** an id, a kind and the words `outside content`; not even a title a person gave.
-  A download grant for an agent says `outside_content`, and only a plain `false` clears a file.
+  A folder below `inbox` says no more, since an upload names its folders. A download grant for an agent says
+  `outside_content`, and only a plain `false` clears a file. There `Inbox/` is the inbox too, which the
+  globs, read literally, would miss.
 - **Refused:** a person's own notes in a group's inbox, until a group has a reason; judging a file by its last
   save alone, since what stood in it before may still stand in it.
 - **What it amends.** D-34, for the inbox alone. Messages and recordings stay outside content by their folder.

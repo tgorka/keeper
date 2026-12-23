@@ -2400,6 +2400,13 @@
         "domain_kind": "group",
         "domain_person": null
       },
+      "ben_in_the_general": {
+        "origin_class": "human",
+        "basis": "direct",
+        "actor_id": "ben",
+        "domain_kind": "general",
+        "domain_person": null
+      },
       "nobody_named": {
         "origin_class": "human",
         "basis": "direct",
@@ -2539,14 +2546,62 @@
         "after": "marked"
       },
       {
-        "why": "a person marks a node that stands",
+        "why": "the person marks a node that stands",
         "sender": "ana",
         "before": "plain",
+        "after": "marked",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "the person undoes the taking away of a mark, after other bytes came",
+        "sender": "ana",
+        "before": "plain",
+        "after": "marked",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "the person turns a false mark",
+        "sender": "ana",
+        "before": "marked_false",
+        "after": "marked",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "the person points a marked node at another file",
+        "sender": "ana",
+        "before": "marked",
+        "after": "marked_other_file",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "the person points a marked node of no file at one",
+        "sender": "ana",
+        "before": "marked_no_file",
+        "after": "marked",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "the person brings an archived marked node back for another file",
+        "sender": "ana",
+        "before": "marked_archived",
+        "after": "marked_other_file",
+        "refusal": "forbidden"
+      },
+      {
+        "why": "the person writes the mark as false",
+        "sender": "ana",
+        "before": "plain",
+        "after": "marked_false"
+      },
+      {
+        "why": "a member of a group makes a marked note there",
+        "sender": "ben_in_a_group",
+        "before": null,
         "after": "marked"
       },
       {
-        "why": "a member of a group marks their note there",
-        "sender": "ben_in_a_group",
+        "why": "a person makes a marked note in the general domain",
+        "sender": "ben_in_the_general",
         "before": null,
         "after": "marked"
       },

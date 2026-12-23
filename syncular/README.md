@@ -33,7 +33,7 @@ keeper ships no server URL).
 | `files.media-types.json` | the closed extension-to-media-type table (*The drive*, decision 9) both sides read, with `default` (`application/octet-stream`) and `extensions`; hand-written, never generated |
 | `files-facts.json` | the extractors' data file (*What a file says about itself*, story 122.6): per extractor and version its media types by signature, budget family and closed keys with type and bound, the marker, and the bounds (sniff bytes, budgets, time, concurrency, rows a call, text and facts sizes); hand-written, never generated; a version is never edited, only added |
 | `files-facts.vectors.json` | the facts contract's shared vectors: selections, overlays, facts accepted and refused, cut text values, untrusted paths, listing order and `files.record_facts` cases with every refusal code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
-| `outside-content.vectors.json` | whose text a file in `inbox` is (*Whose text in `inbox` an agent may read*): the facts of a file that is its person's own text (`base`), what each case changes of them and its answer, `own` or `outside`, and how a download grant's `outside_content` is read (`grants[]`); hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
+| `outside-content.vectors.json` | whose text a file in `inbox` is (*Whose text in `inbox` an agent may read*): the facts of a file that is its person's own text (`base`), what each case changes of them and its answer, `own` or `outside` (`cases[]`), what a download grant answers an agent for a file anywhere in a drive (`outside_content[]`) and how that answer is read (`grants[]`); hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
 | `files-facts.test-overlay.json` | a test-only overlay of `files-facts.json` adding the fixture extractor `test_text` (122.6-AC13); loaded by tests on both sides, never by a release build |
 | `settings.vectors.json` | the settings contract's shared vectors (*Settings*): record ids and keys, who may write a record, a device record and shared configuration, adoption, the `settings_owner` scope, credential-shaped values, the domain-name check and the blob rule, each accepted or refused with a stable code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-settings-api`) |
 | `connections.vectors.json` | the shared vectors of a drive's connections (*Settings*, *Jobs*): documents read or refused by the key at fault, a write beside the documents a drive has, the shapes of a credential, `keep_days` and outside content by a file's path, and when a run is due and late; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-settings-api`, keeper-hq's server tests read the same file) |
@@ -1510,16 +1510,30 @@ member of a personal domain are refused `forbidden`. A change sets the mark when
 carries the property and the image before did not, or carried another value; and also when a mark that
 stands `true` comes to count for a file it did not count for, because the node's `$locator` names another
 file or the archived node is active again. Otherwise an agent could lay the mark on what somebody
-uploaded without ever writing it. Leaving the mark as it is and taking it away are anyone's who may
-change the node. `keeper-graph-protocol::okf::admits_mark` is the rule and `marks.changes[]` pins it; the
-server enforces it before profile version 4 is applied to any domain. Three things more hold for a device:
+uploaded without ever writing it.
 
-- It sets the mark with the node of a note its editor makes, and on no file that was there before. In
-  another person's personal domain it leaves the mark out.
-- Before it gives a marked file bytes its editor did not write, such as an upload put over it, it takes the
-  mark away, and waits until that is accepted.
-- What a file's text says never sets the mark: a frontmatter key of that name is an unknown key, held under
+`true` comes only with the node it is made with. Adding it to a node that stands, turning a `false` one and
+pointing a marked node at another file are refused `forbidden` to everyone, the person included, and so is
+the reversal that would put a mark back: nobody can tell what bytes came meanwhile. An archived marked node
+may come back for the file it had, by the person's own change. Leaving the mark as it is and taking it away
+are anyone's who may change the node. `keeper-graph-protocol::okf::admits_mark` is the rule and
+`marks.changes[]` pins it. What the server cannot see, a device keeps to:
+
+- It gives the mark to a note newly begun in its editor, with the node it makes for it, and to nothing else:
+  not to a conflict copy, a file made anew after it was deleted, a duplicate, a restored version, or a note
+  begun from other text. In another person's personal domain it leaves the mark out.
+- Before it puts bytes its editor did not write into a file whose node carries the mark, archived or not, it
+  takes the mark away, and it waits until that is accepted: an upload put over a note, another file's version.
+  What a program wrote into the person's synced folder is no such case (*Whose text in `inbox` an agent may
+  read*, known limits).
+- A program that asks keeper for a change never sets the mark: keeper refuses one that would set it
+  (`okf::sets_mark`), whether or not it names the mark.
+- What a file's text says never sets it: a frontmatter key of that name is an unknown key, held under
   `okf:extra`.
+
+A build sets no mark before it keeps to all four. The server enforces its part before profile version 4 is
+applied to any domain, and a domain gets that version only when every keeper its person uses keeps to them:
+an older one would put an upload over a marked note and leave the mark.
 
 **Vectors, reserved.** Table name `kg_vectors`, key `(subject_type, subject_id, model, chunk)` and
 per-graph scope variable `kg_vectors` are reserved. Its rows will be derived and disposable, never
@@ -2188,37 +2202,49 @@ condition that fails, so a reader that cannot read one leaves it out and never g
 
 | fact | what it is |
 | --- | --- |
-| `path` | where the file lies in its drive now |
+| `path` | where the file lies in its drive now; null unless it was read up to the drive's root |
 | `untrusted` | the drive's own list of globs, with or without the zones: `[]` when its `_drive.toml` adds none or the drive has none, null when that file cannot be read or parsed |
 | `domain` | `{kind, person}` from the accounts map, `person` the actor id of the one a personal domain belongs to |
 | `media_type` | the entry's |
 | `node` | `{lifecycle, written}` of the node `kg_file_refs` names for the entry, `written` its `keeper:written`; null when there is none. The row goes on naming an archived node, whose mark counts for nothing |
-| `writes` | `{origin_class, basis, actor_id}` of the event of each `create` and `replace` of the entry in `files_event_ops`, from its first on, an import's, a decided proposal's and a reversal's among them; null when any cannot be read. A `move`, `delete` or `restore` gives no bytes |
+| `writes` | `{origin_class, basis, actor_id}` of the event of each `create` and `replace` of the entry in `files_event_ops`, from its first on, an import's, a decided proposal's and a reversal's among them; null when any cannot be read, or the first is no `create`. A `move`, `delete` or `restore` gives no bytes |
 
 - **Another glob wins.** Where any other glob of the drive matches the path too, the file is outside
   content. A glob that is exactly one of the two inbox zones is the zone, not a drive's addition: keeper
   wrote it into `_drive.toml` itself. Any other spelling of it (`inbox/`) is the drive's own word.
-- **It is asked of a file in `inbox` alone.** Elsewhere the globs decide, and to such a path the function
+- **It is asked of a file in `inbox` alone.** Elsewhere the folder decides, and to such a path the function
   answers `outside`: it vouches for nothing it was not made to judge. Filing ends it: a filed file is
-  judged by the folder it then lies in. A connection's folder keeps its own rule (*Settings*).
+  judged by the folder it then lies in. A file under the `target` of a connection that is not trusted stays
+  outside content whatever is said here (*Settings*).
 - **Only that person's words are vouched for.** `own` means text of the domain's own person, whoever's agent
   asks. A group's drive has no person of its own, so there everything in `inbox` is outside content.
-- **The answer is for now.** The facts are read together with the bytes or the row they speak for. One
-  save by somebody else makes the file outside content for good, so a reader that keeps a copy asks again.
+- **The answer is for now.** The facts are read together with the bytes or the row they speak for. A save by
+  somebody else, a mark taken away, a move and a change of `_drive.toml` or of the domain each change it, so a
+  reader that keeps a copy asks again.
 - It speaks of the file's text. A node's title, description and tags are taken as those of a note elsewhere.
 
-*Known limit.* A program that writes into the person's own folder on their computer acts as that person, as
-in every other folder.
+**A file anywhere in a drive.** For an agent's download grant one question covers every folder:
+`outside::outside_for_an_agent` asks `judge` for a file in a zone or under a glob of the drive, and calls no
+other file outside content. A path or a list that could not be read is outside content here too. The names of
+a zone's folders are compared by their fold, as the drive compares names: `Inbox/` is the inbox, though the
+globs, read literally, pass over it, and `judge` vouches for nothing there. `outside_content[]` pins it.
+
+*Known limits.* A program that writes into the person's own folder on their computer acts as that person, as
+in every other folder. And what a person pastes into a note of their own is theirs, as if they had typed it.
 
 **What is withheld.** A walk row (`graph.outline`, `graph.neighbours`) of an outside file in `inbox` says three
 things of its node: `id`, `kind` and the title `outside content`, whoever gave the node its title. Every other
 member is there, as the strict row wants it, and says nothing: `description` null, `cut` false, `tags`
 empty, `more` false, `okf:importance` null, `drive` and `path` null, no `generated`, and beside them the
 `entry`'s id, its `lifecycle` and `withheld` `outside content` (`walks.rows[]`,
-`outline_resource_outside_content_title_withheld`). An edge that starts at such a file carries no
-`okf:predicate`, because that is the file's own wording. A reader that gives an agent whole files, as an
-agent's context does, leaves the file and its node out, as if neither existed. The person's own text is
-answered by every reader like a note elsewhere.
+`outline_resource_outside_content_title_withheld`; in the other zones a title the graph vouches for stays, as
+in `outline_resource_outside_content_trusted_title`). A folder below `inbox` is nobody's text either, since
+an upload brings its folders with their names: its row has the title `outside content` and no description
+and no tags too (`outline_collection_in_inbox_title_withheld`), but for `new`, `progress` and `review` directly
+in it. An edge that starts at such a file carries no `okf:predicate`, because that is the file's own wording.
+A reader that gives an agent whole files, as an agent's context does, leaves the file and its node out, as if
+neither existed. The person's own text an agent gets at all three doors, the walk, its context and a download,
+like a note elsewhere.
 
 ### What a file says about itself
 
@@ -2332,15 +2358,16 @@ to `sync.credential_refused`; `5xx` is retryable):
 - `GET /files/plans/<planId>/parts` → `{parts:[{number, size}]}`
 - `POST /files/plans/<planId>/complete` `{}` → `{status:"placed"|"verifying"}` (hash mismatch:
   `409` `files.hash_mismatch`)
-- `POST /files/download-grant` `{contentId}` → `{url, expiresAtMs}`; an ask that names an agent's context
-  is answered `{url, expiresAtMs, outside_content}`
+- `POST /files/download-grant` `{contentId}` → `{url, expiresAtMs}`; an agent asks for a file by its entry and
+  names its context, `{entry_id, content_id?, context_id}` → `{url, expiresAtMs, outside_content}`
 
-`outside_content` (D-59) is a boolean: whether the file the grant was asked for is outside content for an
-agent. For a file in `inbox` it is the answer of *Whose text in `inbox` an agent may read*, elsewhere what
-the drive's globs say of its path, and for the bytes of a proposal `true`. A retained version of a file has
-the file's own answer. Only `false` says that a text is not outside content: a reader takes an answer without
-the member, as an older server gives it, or with any other value for `true` (`grants[]` in
-`outside-content.vectors.json`, `keeper-files-api::outside::granted_outside`).
+`outside_content` (D-59) is a boolean: whether that entry is outside content for an agent (*Whose text in
+`inbox` an agent may read*, *A file anywhere in a drive*), a connection's folder counted in. The entry decides
+and not the content id, which two files may share; a retained version has its file's answer, and the bytes of
+a proposal are always `true`. Only `false` says that a text is not outside content: a reader takes for `true`
+an answer without the member, as an older server gives it, an answer with any other value (`grants[]` in
+`outside-content.vectors.json`, `keeper-files-api::outside::granted_outside`), and bytes it holds already and
+asked no grant for.
 
 Two rules of this wire the client enforces:
 

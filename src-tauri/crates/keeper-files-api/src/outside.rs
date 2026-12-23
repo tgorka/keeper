@@ -14,14 +14,15 @@
 //! not know is a condition that does not hold. A caller that cannot read a
 //! fact leaves it out, and never guesses it. The function reads and writes
 //! nothing; `syncular/outside-content.vectors.json` pins its answers, and
-//! keeper-hq's server reproduces them.
+//! keeper-hq's server reproduces them. [`outside_for_an_agent`] is the same for
+//! a file anywhere in a drive, as a download grant answers it.
 
 use keeper_accounts_api::DomainKind;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::drive_file::{is_untrusted, untrusted_globs, INBOX_ZONES};
+use crate::drive_file::{in_a_zone, is_untrusted, untrusted_globs, INBOX_ZONES};
 use crate::rows::OriginClass;
 
 /// The media types of a note, exactly as the manifest writes them.
@@ -48,7 +49,8 @@ pub enum Verdict {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(from = "Map<String, Value>")]
 pub struct Facts {
-    /// The file's path in its drive, now.
+    /// The file's path in its drive, now; `None` unless it was read up to the
+    /// drive's root.
     pub path: Option<String>,
     /// The globs of the drive's own `[integrity]`, with or without the zones
     /// every drive has: empty when it adds none, `None` when its `_drive.toml`
@@ -60,7 +62,8 @@ pub struct Facts {
     /// The node that names the file, `None` when none does.
     pub node: Option<Node>,
     /// Every accepted `create` and `replace` of the file since it exists,
-    /// whichever command brought it; `None` when any of them cannot be read.
+    /// whichever command brought it; `None` when any of them, the first
+    /// `create` among them, cannot be read.
     pub writes: Option<Vec<Write>>,
 }
 
@@ -185,6 +188,20 @@ fn outside_by_inbox_alone(path: &str, own: &[String]) -> bool {
         .filter(|glob| !zones.contains(glob))
         .collect();
     is_untrusted(&zones, path) && !is_untrusted(&others, path)
+}
+
+/// Whether a file anywhere in a drive is outside content for an agent: what a
+/// download grant that names an agent's context answers as [`GRANT_MEMBER`].
+/// In a zone or under a glob of the drive it is [`judge`]'s word, elsewhere
+/// none is needed. A path or a list that could not be read is outside content.
+/// What a connection says of its folder is not known here
+/// (`keeper-settings-api`, `connections::untrusted`).
+#[must_use]
+pub fn outside_for_an_agent(facts: &Facts) -> bool {
+    let (Some(path), Some(own)) = (&facts.path, &facts.untrusted) else {
+        return true;
+    };
+    (in_a_zone(path) || is_untrusted(own, path)) && judge(facts) == Verdict::Outside
 }
 
 /// Whether the file a download grant answers for is outside content, for a

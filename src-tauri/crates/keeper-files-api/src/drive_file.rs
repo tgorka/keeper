@@ -8,6 +8,8 @@
 //! ordinary area (`comms`) while every entry under it is outside content
 //! (story 117.1, Ambiguity 9).
 
+use crate::names::fold;
+
 /// The grammar this build reads.
 pub const GRAMMAR_VERSION: i64 = 1;
 
@@ -235,6 +237,21 @@ pub fn is_untrusted(globs: &[String], rel: &str) -> bool {
             rel.rsplit('/').next().unwrap_or(rel)
         };
         wildcard(pattern.as_bytes(), subject.as_bytes())
+    })
+}
+
+/// Whether the drive-relative path `rel` lies in one of the zones every drive
+/// has ([`DEFAULT_UNTRUSTED`]), its folders' names compared as the drive
+/// compares names, by their fold: `Inbox/` is `inbox/`. A glob is read
+/// literally ([`is_untrusted`]) and would pass over it.
+#[must_use]
+pub fn in_a_zone(rel: &str) -> bool {
+    DEFAULT_UNTRUSTED.iter().any(|zone| {
+        let mut names = rel.split('/');
+        zone.split('/').all(|part| match names.next() {
+            Some(name) => part == "**" || fold(name) == fold(part),
+            None => false,
+        })
     })
 }
 

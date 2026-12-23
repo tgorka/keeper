@@ -50127,6 +50127,32 @@
         }
       },
       {
+        "name": "outline_collection_in_inbox_title_withheld",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E090",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "i"
+          },
+          "node": {
+            "id": "01J9999988888777776666N090",
+            "kind": "Collection",
+            "title": "outside content",
+            "description": null,
+            "cut": false,
+            "tags": [],
+            "more": false,
+            "okf:importance": null,
+            "has_members": true,
+            "entry": "01J9999988888777776666F090",
+            "lifecycle": "live"
+          },
+          "repeat": false
+        }
+      },
+      {
         "name": "outline_collection_no_entry",
         "row": {
           "depth": 1,
