@@ -87,6 +87,8 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
   "viewers/text-viewer": "the plain text renderer",
   "viewers/use-text-file": "the one read-and-save loop for a text file",
   "viewers/view-mode": "the read/edit mode every viewer shares",
+  "viewers/with-versions":
+    "a file beside the one list of its versions (D-81): the map, the Files view and a drive's note show the same",
 };
 
 /** One crossing edge: where it is written, and the module it reaches. */
@@ -243,7 +245,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(36);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(37);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

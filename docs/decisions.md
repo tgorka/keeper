@@ -3663,7 +3663,7 @@ map, in the Files view and a note of a drive show one list, `src/components/view
   the next round, as from any device, and a restore does not wait for it.
 - **A restore takes the mark of a person's own text away** (D-59, D-64). An old version may be anybody's bytes, an upload of
   that very person among them, and no event says which. So a note in `inbox` that was restored is outside content to agents
-  until its person writes in it anew in a file of its own. An open point for the owner, if it should be softer.
+  from then on, and nothing gives the mark back (D-74). An open point for the owner, if it should be softer.
 - **An older version opens in the viewer the file has now**, read only. The readers of this device's cache name it by its
   content id, and the server is asked for the grant of just that content each time, so the history is not read for every
   range of a video. Nothing here can say whose content an id is, so without the server an older one is not served, while
