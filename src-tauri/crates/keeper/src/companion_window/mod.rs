@@ -6,6 +6,9 @@
 //! - [`Windows::open`] shows the [`WindowPlaceVm`] it is handed: in the
 //!   window when there is one (taken there and brought forward), else in a new
 //!   one. There is one at most, and one that ended is started again only here.
+//!   Only the window's own word that it came forward is that it did: a place
+//!   asked for while it ends waits until it is over and has a new one, or it is
+//!   said that there is none.
 //! - [`Windows::disconnected`] ends it, waits until it is over and then
 //!   removes what it kept ([`data`]). What could not be removed is said. No
 //!   later window uses it either way: each connection's web data is its own.
@@ -26,7 +29,7 @@ mod process;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use keeper_companion_api::WindowPlaceVm;
 use keeper_core::platform::Platform as _;
@@ -145,7 +148,24 @@ struct Open {
     pairing: Arc<Mutex<Pairing>>,
     /// Where its page stands.
     at: watch::Receiver<Stands>,
+    word: watch::Receiver<Word>,
 }
+
+/// The window's last word of itself; said again, it is a new one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Word {
+    Nothing,
+    /// It came forward.
+    Came,
+    /// The person closed it.
+    Closed,
+}
+
+/// How long after it came forward a window may still say that it was closed before:
+/// the system tells it of a close by another way than keeper tells it to come, and on a
+/// busy machine the later of the two may arrive first. No person closes a window so
+/// soon after they saw it come.
+const CROSSES: Duration = Duration::from_millis(400);
 
 /// The companion window: one at most.
 #[derive(Default)]
@@ -200,12 +220,12 @@ impl Windows {
         let State { open, anew } = &mut *state;
         if let Some(now) = open {
             let same = !*anew && now.origin.origin() == place.origin.origin();
-            if same && now.show(&place) {
+            if same && now.show(&place, self.waits.ready).await {
                 tracing::debug!("companion: the open window came forward");
                 return Ok(true);
             }
-            // It ended, is another connection's, or stays on another origin
-            // (the server moved).
+            // It ended or is about to, hangs, is another connection's, or stays
+            // on another origin (the server moved).
             if !now.process.stop().await {
                 tracing::warn!("companion: the earlier window did not end");
                 return Err(window_failed());
@@ -279,7 +299,7 @@ impl Windows {
                 window_failed()
             })?;
         let pairing = Arc::new(Mutex::new(Pairing::new(place.origin.clone(), place.url)));
-        let at = said.stands.clone();
+        let (at, word) = (said.stands.clone(), said.word.clone());
         let window = Window {
             host: host.clone(),
             to: process.teller(),
@@ -291,6 +311,7 @@ impl Windows {
             origin: place.origin,
             pairing,
             at,
+            word,
         };
         Ok((open, there))
     }
@@ -384,8 +405,12 @@ async fn blocking<T: Send + 'static>(
 
 impl Open {
     /// Take the window to `place` and bring it forward; `false` when it is
-    /// over.
-    fn show(&self, place: &Place) -> bool {
+    /// over or closed, or is before it did that, and when it does not do it
+    /// `within`.
+    async fn show(&mut self, place: &Place, within: Duration) -> bool {
+        if *self.word.borrow_and_update() == Word::Closed {
+            return false;
+        }
         // Opened as it is, unless it waits to be signed in.
         if !place.is_home() || self.at.borrow().is_pair() {
             pairing::lock(&self.pairing).want(place.url.clone());
@@ -394,7 +419,21 @@ impl Open {
                 return false;
             }
         }
-        self.process.tell(ToWindow::Raise {})
+        if !self.process.tell(ToWindow::Raise {}) {
+            return false;
+        }
+        let mut over = self.process.over();
+        let spoke = tokio::select! {
+            // An error is that it can say nothing more.
+            spoke = self.word.changed() => spoke.is_ok(),
+            _ = over.wait_for(|over| *over) => false,
+            () = tokio::time::sleep(within) => {
+                tracing::warn!("companion: the window does not come forward");
+                false
+            }
+        };
+        let closed = self.word.wait_for(|word| *word == Word::Closed);
+        spoke && tokio::time::timeout(CROSSES, closed).await.is_err()
     }
 }
 
@@ -422,9 +461,10 @@ impl<H: Host> pairing::Page for Window<H> {
     }
 }
 
-/// What the window said and is still to be done: the last word of where it
-/// stands and how, and a few addresses. However much it says, no more is kept.
+/// What the window said and is still to be done: the last word of itself, of where
+/// it stands and how, and a few addresses. However much it says, no more is kept.
 struct Said {
+    word: watch::Receiver<Word>,
     stands: watch::Receiver<Stands>,
     geometry: watch::Receiver<Option<Geometry>>,
     browse: mpsc::Receiver<Url>,
@@ -437,6 +477,7 @@ fn listener() -> (
     Said,
 ) {
     let (ready, there) = oneshot::channel();
+    let (speaks, word) = watch::channel(Word::Nothing);
     let (stood, stands) = watch::channel(Stands::default());
     let (stands_so, geometry) = watch::channel(None);
     let (open, browse) = mpsc::channel(BROWSE_MOST);
@@ -446,6 +487,9 @@ fn listener() -> (
             if let Some(ready) = ready.take() {
                 let _ = ready.send(());
             }
+        }
+        FromWindow::Raised {} => {
+            speaks.send_replace(Word::Came);
         }
         FromWindow::At { path } => stood.send_modify(|at| at.at(path, Instant::now())),
         FromWindow::External { url } => match Url::parse(&url) {
@@ -459,9 +503,13 @@ fn listener() -> (
         FromWindow::Geometry(geometry) => {
             stands_so.send_replace(Some(geometry));
         }
-        FromWindow::Closed {} => tracing::debug!("companion: the person closed the window"),
+        FromWindow::Closed {} => {
+            tracing::debug!("companion: the person closed the window");
+            speaks.send_replace(Word::Closed);
+        }
     };
     let said = Said {
+        word,
         stands,
         geometry,
         browse,
@@ -482,6 +530,7 @@ fn follow<H: Host>(
         mut stands,
         mut geometry,
         mut browse,
+        ..
     } = said;
     let host = window.host.clone();
     tokio::spawn(async move {

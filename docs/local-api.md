@@ -389,10 +389,14 @@ again as `keeper --companion-window` (`crates/keeper/src/companion_process/`), w
 keeper's or Tauri's exists: it opens no data directory, store, log or lock, its web view has no message handler, and
 there is no Tauri in it, so its page has nothing of keeper's to call. keeper's window process starts it, keeps one at
 most and starts it again only when asked to open it. They speak over its standard input and output, one JSON object a
-line, in two closed lists (`messages.rs`): to it `go` (an address), `raise`, `theme` and `close`; from it `ready`, `at`
-(a path, never the query or the fragment), `external` (an http(s) address), `geometry` and `closed`. It ends when its
-input does, and keeper ends it when it says anything else or more than keeper reads. No address is ever in its
-arguments or its environment, and no `KEEPER_` variable reaches it.
+line, in two closed lists (`messages.rs`): to it `go` (an address), `raise`, `theme` and `close`; from it `ready`,
+`raised`, `at` (a path, never the query or the fragment), `external` (an http(s) address), `geometry` and `closed`. It
+ends when its input does, and keeper ends it when it says anything else or more than keeper reads. No address is ever in
+its arguments or its environment, and no `KEEPER_` variable reaches it. `companion_open` answers that the window is open
+only once it said so itself, `ready` for a new one and `raised` for one that was there and does not say `closed` right
+after it. One that was closed or ends instead, or does not come forward within 20 seconds, is waited for and ended, and the
+place opens in a new window; if it is not known to be over eight seconds later, the answer is `window_failed` and no other
+starts beside it.
 
 - **Where it goes.** The page stays on the server's origin (`about:` and same-origin `blob:` too). A web address
   elsewhere opens in the system's browser: at once when the person clicked a link to it or the page opened a window for

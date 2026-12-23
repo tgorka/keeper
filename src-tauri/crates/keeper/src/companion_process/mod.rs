@@ -450,6 +450,7 @@ impl App {
                     window.set_minimized(false);
                     window.set_visible(true);
                     window.set_focus();
+                    self.out.say(&FromWindow::Raised {});
                 }
             }
             ToWindow::Theme { look } => {
