@@ -305,6 +305,9 @@ const within = (least: number, value: number, most: number) =>
 export const rowLines = (rows: readonly PlaceRow[], width: number): 1 | 2 =>
   rows.some((row) => (row.detail?.length ?? 0) > shortDetail(width)) ? 2 : 1;
 
+/** On a stone narrower than this a row has no room for a word of what can be done with it. */
+const NARROW = 260;
+
 /** A row's height, in whole pixels, on a stone `width` wide. */
 export const rowHeight = (lines: 1 | 2, width: number) =>
   lines === 2 ? within(46, width * 0.105, 64) : within(38, width * 0.068, 46);
@@ -388,6 +391,7 @@ export function PlaceRows({
     <div
       className={cn("journey-face-list place-rows", fades(view))}
       data-lines={lines}
+      data-narrow={width < NARROW ? "" : undefined}
       style={{ flexBasis: whole, minHeight: Math.min(whole, 2 * ideal + INSETS) }}
     >
       <VirtualList

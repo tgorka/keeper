@@ -863,6 +863,128 @@ async fn what_is_tied_offline_is_there_at_once() {
     assert_eq!(kinds, ["other", "recording"]);
 }
 
+const FERRY: &str = "01JENTRY00000000000FERRY00";
+const FERRY_NODE: &str = "01JNDE0000000000000FERRY00";
+const DRIVE_NODE: &str = "01JNDE000000000000TGDRV000";
+const INBOX_NODE: &str = "01JNDE0000000000000BXX0000";
+
+/// A note that waited in the inbox of a drive of OKF 0.3, tied to a meeting, its file moved
+/// into its place (D-74): the drive's own words are read by the version it declares and
+/// with the names its domain has (D-67), through the files module and the real reader, and
+/// the meeting keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_filed_note_of_okf_0_3_says_what_it_says_and_stays_with_its_meeting() {
+    let text = "---\ntitle: Ferry times\ntype: note\ntags: sea, harbor\nstale_after: 2027-01-01\n\
+                resource: https://example.com/ferries\nsuperseded_by: minutes.md\n---\n\
+                See [the minutes](minutes.md) and [once more](./minutes.md).\n";
+    let work = agenda("primary", &json!([at_ten("plan")]));
+    let rows = [
+        entry("box", "root1", "inbox", None),
+        entry("minutes-page", "dir1", "minutes.md", Some("said")),
+        entry(FERRY, "dir1", "ferry.md", Some(text)),
+    ];
+    let w = World::with_rows(&[("work", &work)], &rows, |db| {
+        pulled(db, &json!({"files_domain": DB}));
+        pulled(db, &json!({"files_drive": DRIVE}));
+        let names = json!({"okf:profile_version": 5, "okf:profile_nodes": {
+            "okf:superseded_by": MINUTES, "okf:stale_after": MINUTES, "okf:resource": MINUTES,
+        }});
+        let named = "UPDATE kg_nodes SET properties = ?1 WHERE id = 'n1'";
+        db.execute(named, [names.to_string()]).expect("the names");
+        let waits = json!({"okf:integrity": "untrusted"});
+        for (id, kind, title, held) in [
+            (
+                CALENDAR,
+                "Collection",
+                "calendar",
+                json!({"keeper:module": "calendar"}),
+            ),
+            (
+                DRIVE_NODE,
+                "Collection",
+                "tg",
+                json!({"okf:drive_okf_version": "0.3"}),
+            ),
+            (INBOX_NODE, "Collection", "inbox", json!({})),
+            (WIKI, "Collection", "notes", json!({})),
+            (MINUTES, "Resource", "Minutes", json!({})),
+            (FERRY_NODE, "Resource", "outside content", waits),
+        ] {
+            insert(db, "kg_nodes", &node(id, kind, title, &held));
+        }
+        for (entry, node, kind) in [
+            ("root1", DRIVE_NODE, "Collection"),
+            ("box", INBOX_NODE, "Collection"),
+            ("dir1", WIKI, "Collection"),
+            ("minutes-page", MINUTES, "Resource"),
+            (FERRY, FERRY_NODE, "Resource"),
+        ] {
+            insert(
+                db,
+                "kg_file_refs",
+                &json!({
+                    "entry_id": entry, "graph": DB, "node_id": node, "node_kind": kind,
+                }),
+            );
+        }
+        insert(
+            db,
+            "kg_edges",
+            &json!({
+                "graph": DB, "id": "01JEDGE0000000000000BXX000", "from_id": INBOX_NODE,
+                "to_id": FERRY_NODE, "type": "contains", "properties": "{}", "lifecycle": "active",
+                "revision": "1", "created_event_id": "e", "updated_event_id": "e",
+                "author_actor": "server", "author_client": "server",
+            }),
+        );
+    })
+    .await;
+    w.server.seed(text.as_bytes());
+    let core = w.core();
+    // While the server is there the month and the note's words are brought.
+    let event = || w.ask(&core, "calendar.event", json!({"event": plan()}));
+    assert!(event().await.is_ok());
+    let path = json!({"drive": "tg", "path": "notes/ferry.md"});
+    w.ask(&core, "files.get", path).await.expect("its words");
+    w.opener.last().set_link(LinkState::Offline);
+    let replica = Arc::clone(&w.hq.sources()[0].replica);
+    assert!(eventually(|| replica.state().link == LinkState::Offline).await);
+
+    let tie = json!({"event": plan(), "node": FERRY_NODE});
+    let tied = w.ask(&core, "calendar.tie", tie).await.expect("an answer");
+    assert_eq!(tied["ok"], json!(true), "{tied}");
+    let filing = json!({"edit": {"kind": "file_entry", "entry_id": FERRY, "folder": "dir1"}});
+    let filed = w.ask(&core, "graph.edit", filing).await.expect("an answer");
+    assert_eq!(
+        (&filed["kept"], &filed["unread"]),
+        (&json!(true), &Value::Null),
+        "{filed}"
+    );
+    let gave = &filed["filed"]["gave"];
+    assert_eq!(gave["title"], "Ferry times");
+    // From 0.3 on a bare text is one tag; a drive of 0.2 has two here.
+    assert_eq!(gave["tags"], json!(["sea,-harbor"]));
+    assert_eq!(
+        gave["properties"],
+        json!({"okf:type": "note", "okf:stale_after": "2027-01-01",
+               "okf:resource": "https://example.com/ferries"})
+    );
+    // Its place, one link to the minutes, and that they replace it.
+    let made = filed["filed"]["made"].as_array().expect("edges");
+    assert_eq!(made.len(), 3, "{filed}");
+
+    let of = event().await.expect("the event");
+    let [tied] = &of["tied"].as_array().expect("what is tied")[..] else {
+        panic!("one thing: {of}");
+    };
+    assert_eq!(tied["node"], FERRY_NODE, "{tied}");
+    assert_eq!(
+        w.kept(&core).await,
+        2,
+        "the tie and the filing, each by itself"
+    );
+}
+
 /// E10-REQ-16 inside one domain: what lies in another drive of it than the calendars do is
 /// not tied, by whoever asks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

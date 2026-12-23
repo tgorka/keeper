@@ -11973,8 +11973,7 @@
                   "kind",
                   "node_id",
                   "title"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -11995,8 +11994,7 @@
                 "required": [
                   "kind",
                   "node_id"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12019,8 +12017,7 @@
                   "node_id",
                   "key",
                   "value"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12039,8 +12036,7 @@
                   "kind",
                   "node_id",
                   "key"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12059,8 +12055,7 @@
                   "kind",
                   "node_id",
                   "tag"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12079,8 +12074,7 @@
                   "kind",
                   "node_id",
                   "tag"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12107,8 +12101,7 @@
                   "relation",
                   "outgoing",
                   "target"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12123,8 +12116,7 @@
                 "required": [
                   "kind",
                   "edge_id"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12139,8 +12131,7 @@
                 "required": [
                   "kind",
                   "edge_id"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12159,8 +12150,7 @@
                   "kind",
                   "title",
                   "node_kind"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12175,8 +12165,7 @@
                 "required": [
                   "kind",
                   "node_id"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12191,8 +12180,7 @@
                 "required": [
                   "kind",
                   "node_id"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12211,8 +12199,7 @@
                   "kind",
                   "entry_id",
                   "title"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12231,8 +12218,7 @@
                   "kind",
                   "node_id",
                   "priority"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12269,8 +12255,7 @@
                 "required": [
                   "kind",
                   "node_id"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12303,8 +12288,7 @@
                 "required": [
                   "kind",
                   "entry_id"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12319,8 +12303,54 @@
                 "required": [
                   "kind",
                   "node_id"
-                ],
-                "type": "object"
+                ]
+              },
+              {
+                "properties": {
+                  "entry_id": {
+                    "type": "string"
+                  },
+                  "folder": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "const": "file_entry",
+                    "type": "string"
+                  },
+                  "named": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "entry_id"
+                ]
+              },
+              {
+                "properties": {
+                  "entry_id": {
+                    "type": "string"
+                  },
+                  "filed": {},
+                  "folder": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "unfile_entry",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "entry_id",
+                  "folder"
+                ]
               },
               {
                 "properties": {
@@ -12343,8 +12373,7 @@
                   "node_id",
                   "before",
                   "text"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12359,8 +12388,7 @@
                 "required": [
                   "kind",
                   "node_id"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12397,8 +12425,7 @@
                   "kind",
                   "parent",
                   "title"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12421,10 +12448,10 @@
                   "node_id",
                   "from",
                   "to"
-                ],
-                "type": "object"
+                ]
               }
-            ]
+            ],
+            "type": "object"
           },
           "GraphRiverPriority": {
             "enum": [
@@ -12457,8 +12484,7 @@
                 "required": [
                   "kind",
                   "id"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12477,10 +12503,10 @@
                   "kind",
                   "title",
                   "node_kind"
-                ],
-                "type": "object"
+                ]
               }
-            ]
+            ],
+            "type": "object"
           },
           "GraphValueInput": {
             "oneOf": [
@@ -12497,8 +12523,7 @@
                 "required": [
                   "kind",
                   "value"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12513,8 +12538,7 @@
                 "required": [
                   "kind",
                   "value"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "properties": {
@@ -12529,10 +12553,10 @@
                 "required": [
                   "kind",
                   "value"
-                ],
-                "type": "object"
+                ]
               }
-            ]
+            ],
+            "type": "object"
           },
           "Target": {
             "additionalProperties": false,
@@ -12552,11 +12576,11 @@
           }
         },
         "additionalProperties": false,
-        "description": "`graph.edit` (RJ/AD-3): one edit a person asks for, planned over the\ndomain's replica; kept in this device's queue, or proposed from a door\nthat writes only proposals.",
+        "description": "One edit, kept in this device's queue, or proposed from a door that\nwrites only proposals.",
         "properties": {
           "edit": {
             "$ref": "#/$defs/GraphEditVm",
-            "description": "The edit, as JSON on the command line (`--edit`); decoded strictly\n([`GraphEditVm::strict`]).",
+            "description": "The edit, as JSON on the command line (`--edit`).",
             "x-cli-flag": "edit"
           },
           "target": {
@@ -12588,6 +12612,8 @@
           "set_view",
           "add_entry",
           "hold_entry",
+          "file_entry",
+          "unfile_entry",
           "sync_document",
           "archive_tree",
           "add_topic",
@@ -12622,8 +12648,15 @@
               "null"
             ]
           },
+          "filed": {},
           "kept": {
             "type": "boolean"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "ok": {
             "type": "boolean"
@@ -12636,6 +12669,12 @@
           },
           "sentence": {
             "type": "string"
+          },
+          "unread": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [

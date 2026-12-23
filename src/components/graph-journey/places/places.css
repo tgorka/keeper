@@ -1624,6 +1624,41 @@
   padding: 0.2em 0.65em;
 }
 
+/* Three acts in words would leave nothing of the title they act on: all but the first are their icons,
+   and their names are their labels still. On a stone as narrow as a phone's the first is too. */
+.place-row-acts-over:has(> button:nth-of-type(3)) {
+  & > .place-stone-act-iconed:not(:first-of-type) {
+    width: 30px;
+    padding: 0;
+  }
+  & > .place-stone-act-iconed:not(:first-of-type) .place-stone-act-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+  }
+}
+
+.place-rows[data-narrow] {
+  /* They take the room of the time beside them. */
+  & .place-row:is(:hover, :focus-within):has(.place-row-acts) .place-row-end {
+    display: none;
+  }
+  & .place-row-acts-over {
+    padding-inline: 8px 2px;
+  }
+  & .place-row-acts-over > .place-stone-act-iconed.place-stone-act-iconed {
+    width: 28px;
+    padding: 0;
+  }
+  & .place-row-acts-over > .place-stone-act-iconed .place-stone-act-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+  }
+}
+
 @media (hover: none), (pointer: coarse) {
   .place-row-acts {
     display: flex;
@@ -1650,7 +1685,7 @@
     min-height: 40px;
   }
   /* Always there, so it takes no more of the title than its icon; its name is its label still. */
-  .place-row-acts .place-stone-act-iconed {
+  .place-row-acts .place-row-acts-over > .place-stone-act-iconed {
     width: 40px;
     padding: 0;
   }

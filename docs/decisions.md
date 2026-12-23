@@ -3491,6 +3491,61 @@ starts the job. What a person sees of it is in [transcription.md](transcription.
 - **Not here:** the phone, Linux and Windows, which have no engine, and Ogg Opus, which the engine cannot read.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
 
+## D-74 — Filing moves the file, then the map follows what the drive says, and the mark is no part of it
+
+An item in `inbox` gets its place by one press and can be put back (graph-modules E04 S4). A move of a file and a
+change of the graph are two steps on two servers' tables, so what holds between them had to be decided, and what the
+two marks of an item become: `okf:integrity`, which says that it is outside content, and `keeper:written`, which says
+that it is its person's own text (D-59, D-64).
+
+- **The file goes first, and the map is told only that it did.** `graph.edit`'s `file_entry` names the entry and the
+  folder it was moved into. Where that is, what the folder holds and what the text says is read from the drive's own
+  rows and bytes, never from the caller. It waits until this device knows of the move; a change planned on where the
+  file lay would do nothing and call that right.
+- **One change:** its node is held by the folder it lies in, with the order key a move or the import gives, and every
+  `keeper:target` edge is archived, whichever place was picked.
+- **Filing has no word in `keeper:written`.** It neither sets the mark nor takes it away. The mark speaks of bytes, and a
+  move changes none; what changes them takes it away first, in every folder (D-64). Taking it away here could not be
+  undone, since `okf::admits_mark` lets nobody put it back, and a note taken back into the inbox would be lost to its
+  person's agents. So an undo leaves the mark as it finds it: there if it was never taken away, gone if other bytes came
+  meanwhile. The module refuses a filing or an undo whose change would set it by the contract's rule, also to keeper's own window.
+- **The mark of outside content follows the folder.** It goes, and the text is read, only in a folder that is no zone:
+  none of the zones every drive has, by the names' fold; none the drive's own `_drive.toml` lists, looked for where the
+  import does, at the top or in a folder directly below; and none whose node the map itself marks, as an untrusted
+  connection's folder is. Where the drive's list cannot be read, or there are two, the item stays marked, the person is
+  told, and `Read it again` asks once more.
+- **A person's words stay.** The title gives way only where it is the import's `outside content` or the file's name,
+  its name before filing included. A description or property stays where the node has one; the text's tags come beside
+  the person's.
+- **An undo is another change, not a reversal.** The answer of `file_entry` carries what it changed; keeper's window
+  keeps that until it closes and hands it to `unfile_entry`, which takes up the archived edges again and removes what
+  the node still holds of the text, from filing or a save since. What a person wrote in between stays, which a reversal
+  of the event could not do. The file's bytes are touched by neither. Where the record is lost, all goes that the text
+  says too, a word a person had given alike among it: in the inbox the text has no say. A node that still carries the
+  mark never took a word of the text, so nothing is taken from it.
+- **What was never sent leaves nothing to send** (D-71). An undo of a filing that still waits only withdraws it, with what
+  else waited for the item left as it was; so does a filing that joins an undo that still waits. What such a change would
+  say of the node that the server's row says already is left out first, or there would always be something left.
+- **The text is read by its drive's OKF version** and with the names its domain has (D-67), and undone by the same. A link
+  that is there is not made twice.
+- **A tie of the calendar is no part of it** (D-69). It is the event's relation to the item, not one the text gives, so
+  neither act touches it, and a filing is an edit while a tie never is.
+- **Stopped between the steps, each half is found and offered.** keeper compares the lists of the drive with those of
+  the map. After filing's move the item lies in its place and its node is still marked and says nothing: it is trusted
+  no more than before. After an undo's move it lies in `inbox` while its node still stands in the place, unmarked and with
+  the words of the text. Whoever goes by the path (D-59: the walk, the context, a download) takes it for outside
+  content all the same, and `keeper:written` is as it was; keeper's own search and map go by neither, before filing or
+  after. `Let the map follow` finishes either half. It is a press, since keeper changes no map unasked.
+- **Not accepted is not lost.** Out of reach, the change waits in the queue, and a stone that finds it refused later
+  offers it again. While the server is there, what else waits is sent first and by itself: joined with a filing, an
+  earlier word of the person would be refused with it. Where another edit was first, the filing alone is planned again
+  over that one, in four tries at most. What the server refuses for good is said.
+- **Known limits.** A filed folder's own node is cleared; of what lies in it the import clears only the marks it set
+  itself. An item keeper never saw filed, and one whose window closed, has no `Undo`.
+- **Refused:** the graph first and the file after it, since a move the drive refuses would have to be taken back;
+  finishing a cut filing unasked; filing across drives (INV-1).
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative, story E04 S4.
+
 ## D-76 — Old versions may go after a time, and only the owner starts it
 
 The drive's contract kept every version for ever (116.1, decision 4). Owner, 2026-12-23: old versions of large media
