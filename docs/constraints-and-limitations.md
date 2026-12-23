@@ -91,9 +91,9 @@ risk sections.
 
 ## RustSec waivers and maintenance follow-ups
 
-Reviewed **2026-10-25**. `src-tauri/deny.toml` lists individual, dated waivers;
-these are accepted limitations, not patched vulnerabilities. Run `cargo deny check`
-from `src-tauri/` after changing the dependency graph. New advisory IDs still fail.
+Reviewed **2026-10-25**, and the ends set **2026-12-23**. `src-tauri/deny.toml` lists individual, dated waivers;
+these are accepted limitations, not patched vulnerabilities. Run `bun run check:advisories`
+after changing the dependency graph. New advisory IDs still fail.
 
 - **RSA / RUSTSEC-2023-0071:** `keeper-core -> openidconnect 4.0.1 -> rsa 0.9.10`.
   No patched upstream release exists. Production verifies ID-token signatures using
@@ -106,12 +106,9 @@ from `src-tauri/` after changing the dependency graph. New advisory IDs still fa
   `keeper -> tauri-plugin-updater 2.10.1 -> zip 4.6.1`, a `cfg(target_os = "windows")`
   dependency; fixes require 9.0.0.
   **RUSTSEC-2026-0545 and -0548 are cleared for `keeper-core` and every crate that links
-  it, keeper-hq included — not for keeper's own lockfile.** RUSTSEC-2026-0545 is fixed in
-  `zip >= 9.0.0` and -0548 in `zip >= 9.0.5`; the same Windows-only updater still pulls
-  `zip 4.6.1`, so `cargo deny check advisories` from `src-tauri/` reports both IDs. They
-  are deliberately not waived, and CI runs only `cargo deny check licenses bans sources`
-  (`.github/workflows/ci.yml`), so no gate fails on them either. They remain until the
-  updater is bumped to a release requiring `zip ^9`. The exposure meanwhile:
+  it, keeper-hq included.** They are fixed in `zip >= 9.0.0` and `>= 9.0.5`; the same
+  Windows-only updater still pulls `zip 4.6.1`, so they are waived with the others
+  (2026-12-23, to be confirmed). The exposure meanwhile:
   RUSTSEC-2026-0545 is in the WinZip AES reader behind zip's `aes-crypto` feature, and the
   updater declares its `zip 4` with `default-features = false` and enables no features, so
   that reader is not compiled in; RUSTSEC-2026-0548 is in `ZipStreamReader`, and the updater
@@ -129,8 +126,8 @@ from `src-tauri/` after changing the dependency graph. New advisory IDs still fa
   With `createUpdaterArtifacts: true` (not `"v1Compatible"`) Windows updates are bare
   installers rather than ZIPs, so that path does not run today.
   Follow-up: upgrade `tauri-plugin-updater` to a release on `zip >=9` (2.14.1 requires
-  `zip ^9` on Windows), then remove all three waivers; the same bump clears
-  RUSTSEC-2026-0545 and -0548 from keeper's lockfile.
+  `zip ^9` on Windows; with today's tauri 2.12.0 is the newest that resolves, and that is
+  still on `zip 4`), then remove all six waivers.
   What zip 9 changes for documents, all of it a named refusal rather than a panic:
   - It looks for the end-of-central-directory record only in an archive's last 64 KiB, so
     a DOCX, PPTX or XLSX with more than 64 KiB of data after that record is now
@@ -160,16 +157,15 @@ from `src-tauri/` after changing the dependency graph. New advisory IDs still fa
   so the whole graph (keeper-core, syncular-client, the graph worker) still
   shares one version (`bun run check:one-sqlite`).
 
-- **zip / RUSTSEC-2026-0545 and 0548** (waived 2026-12-23, to be confirmed): `tauri-plugin-updater -> zip ^4`
-  again. The updater opens minisign-verified archives without a password, by `ZipArchive`. Follow-up as above.
 - **curve25519-dalek / RUSTSEC-2026-0620** (waived 2026-12-23, to be confirmed): 4.1.3 through
   `openidconnect -> ed25519-dalek 2`. The fault is in the AVX-512 backend, which 4.x builds on nightly Rust alone.
   Matrix's own is on the mended 5.1. Follow-up: an openidconnect on 5.1.
 
-`bun run check:advisories` holds the lock file against the advisories of the day. It needs the network, so it is no part
-of a commit's or a push's hooks: it belongs in a job that runs every day and whenever `src-tauri/Cargo.lock` changes,
-since a new advisory names code that did not change. The licence firewall in CI
-(`cargo deny check licenses bans sources`) reads no advisory.
+`bun run check:advisories` holds the lock file against the advisories of the day
+(`.github/workflows/advisories.yml`: every day, and when `src-tauri/Cargo.lock` or the
+waivers change). It needs the network, so it is no part of a commit's or a push's hooks.
+Every waiver has a reason and an end (`EXPIRES`): past that day the check fails until
+somebody looked again.
 
 No unmaintained crate is replaced in this lane. Each follow-up upgrades or replaces
 the dependency that owns it, rather than substituting an incompatible transitive crate:
@@ -178,11 +174,6 @@ the dependency that owns it, rather than substituting an incompatible transitive
 | --- | --- | --- | --- |
 | RUSTSEC-2026-0543 | `chrono` | eight of keeper's own crates | Move to `jiff` or `time`, a story of its own. |
 | RUSTSEC-2024-0370 | `proc-macro-error` | `glib-macros`, `gtk3-macros`, through Tauri's Linux GTK3 stack | Upgrade Tauri/GTK when their macros replace this dependency. |
-| RUSTSEC-2025-0081 | `unic-char-property` | `unic-ucd-ident -> urlpattern -> tauri-utils` | Upgrade `urlpattern` through Tauri when its Unicode implementation is replaced. |
-| RUSTSEC-2025-0075 | `unic-char-range` | `unic-char-property` / `unic-ucd-ident -> urlpattern -> tauri-utils` | Upgrade `urlpattern` through Tauri when its Unicode implementation is replaced. |
-| RUSTSEC-2025-0080 | `unic-common` | `unic-ucd-version -> unic-ucd-ident -> urlpattern -> tauri-utils` | Upgrade `urlpattern` through Tauri when its Unicode implementation is replaced. |
-| RUSTSEC-2025-0100 | `unic-ucd-ident` | `urlpattern -> tauri-utils` | Upgrade `urlpattern` through Tauri when its Unicode implementation is replaced. |
-| RUSTSEC-2025-0098 | `unic-ucd-version` | `unic-ucd-ident -> urlpattern -> tauri-utils` | Upgrade `urlpattern` through Tauri when its Unicode implementation is replaced. |
 | RUSTSEC-2026-0371 | `zbus_names` | `zbus` / `zbus_macros`, through `notify-rust` and `tauri-plugin-opener` | Upgrade those parents to their zbus 6 integration (names moved into zbus). |
 | RUSTSEC-2026-0370 | `zvariant` | `zbus` / `zbus_macros` / `zbus_names`, through `notify-rust` and `tauri-plugin-opener` | Upgrade those parents to their zbus 6 integration (wire format moved into zbus). |
 | RUSTSEC-2026-0372 | `zvariant_derive` | `zvariant`, through the same zbus 5 parents | Upgrade those parents to their zbus 6 integration (derives moved into zbus). |

@@ -10,7 +10,22 @@
 # them: six that named matrix-sdk stayed unseen that way in December 2026.
 set -euo pipefail
 
-manifest="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/src-tauri/Cargo.toml"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/src-tauri"
+manifest="$root/Cargo.toml"
+
+# No waiver lasts for ever.
+today="$(date -u +%F)" bad=0
+while IFS= read -r waiver; do
+  id="$(grep -oE 'RUSTSEC-[0-9]+-[0-9]+' <<<"$waiver" | head -1)"
+  ends="$(grep -oE 'EXPIRES [0-9]{4}-[0-9]{2}-[0-9]{2}' <<<"$waiver" | cut -d' ' -f2 || true)"
+  if [ -z "$ends" ]; then
+    echo "$id is waived without an end (EXPIRES yyyy-mm-dd)" >&2; bad=1
+  elif [[ "$today" > "$ends" ]]; then
+    echo "$id was waived until $ends" >&2; bad=1
+  fi
+done < <(grep -E '^ *\{ id = "RUSTSEC' "$root/deny.toml")
+[ "$bad" -eq 0 ] || exit 1
+
 check=(cargo deny --manifest-path "$manifest" check --hide-inclusion-graph advisories)
 
 if command -v cargo-deny >/dev/null; then

@@ -1,0 +1,36 @@
+name: Security advisories
+
+# A new advisory names code that did not change, so this runs every day too, and not only
+# with the lock file. What is waived, why and until when stands in src-tauri/deny.toml.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  push:
+    branches: [main]
+    paths:
+      - src-tauri/Cargo.lock
+      - src-tauri/deny.toml
+      - scripts/check-advisories.sh
+      - .github/workflows/advisories.yml
+  pull_request:
+    paths:
+      - src-tauri/Cargo.lock
+      - src-tauri/deny.toml
+      - scripts/check-advisories.sh
+      - .github/workflows/advisories.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: Security advisories (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: bash scripts/check-advisories.sh
