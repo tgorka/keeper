@@ -34,7 +34,7 @@ const READ_DELAY_MS = 150;
 
 export const PEOPLE_FAILED = "keeper couldn't read who is in this room.";
 export const UNSETTLED =
-  "Nothing can be changed here yet: keeper could not find out whether a bridge made this room.";
+  "Nothing can be changed here yet: keeper does not know whether a bridge made this room.";
 export const TOPIC_FAILED =
   "The topic was not changed: the server refused it or could not be reached.";
 export const bridgedSentence = (network: string) =>

@@ -7,6 +7,7 @@ import type { RoomPersonVm } from "@/lib/ipc/gen/RoomPersonVm";
 import { timelineStore } from "@/lib/stores/timeline";
 import { COPY_FAILED } from "./person-row";
 import { bridgedSentence, RoomPeople, shownSentence, TOPIC_FAILED, UNSETTLED } from "./room-people";
+import { whoOf } from "./who";
 
 const rust = vi.hoisted(() => ({
   roomPeople: vi.fn(),
@@ -229,6 +230,8 @@ describe("the open room's people", () => {
     const blank = person("@mal:h", " \u2003 ");
     await open({ ...ROOM, people: [ANA, lying, blank] });
     const [, eve, mal] = screen.getAllByRole("listitem");
+    // Another alphabet's letter is spelled by its number.
+    expect(whoOf({ name: "Ben", userId: "@b\u0435n:h" })).toBe("Ben, @b\\u{435}n:h");
     expect(eve?.textContent).not.toMatch(/[\u202e\u200b]/);
     expect(within(eve as HTMLElement).getByText(/^Ben\ufffd/).tagName).toBe("BDI");
     const address = within(eve as HTMLElement).getByText("@eve:h");

@@ -6,27 +6,26 @@
 //! may refuse the whole room for one bad address, and then nobody knows which.
 //! What the server refuses is said in its own words, for the person it is about.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
-use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use matrix_sdk::config::RequestConfig;
 use matrix_sdk::room::RoomMemberRole;
 use matrix_sdk::ruma::api::client::membership::invite_user::v3 as invite_user;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{Request, RoomPreset};
-use matrix_sdk::ruma::api::client::state::get_state_events;
 use matrix_sdk::ruma::api::error::ErrorBody;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::power_levels::RoomPowerLevels;
 use matrix_sdk::ruma::events::{InitialStateEvent, StateEventType};
 use matrix_sdk::ruma::matrix_uri::MatrixId;
-use matrix_sdk::ruma::{MatrixUri, OwnedRoomId, OwnedUserId, RoomId, UserId};
+use matrix_sdk::ruma::{MatrixUri, OwnedUserId, RoomId, UserId};
 use matrix_sdk::{Client, HttpError, Room, RoomMemberships, RoomState};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ts_rs::TS;
 
+use super::bridged::{bridged, mark_made, stand_in, Bridge, Bridged};
 use super::AccountManager;
 use crate::bridge;
 use crate::bridges::{self, data};
@@ -161,103 +160,48 @@ fn handle_of(user: &UserId) -> String {
     user.matrix_uri(false).to_string()
 }
 
-/// The network's name a bridge's accounts begin with, and the network: `slack`
-/// of the bot `slackbot` and of the stand-in `slack_t1-u2`, `sh-slack` of a
-/// self-hosted bridge's. `None` for a name no known bridge gives.
-fn bridge_name(localpart: &str) -> Option<(&str, &'static str)> {
-    let name = match localpart.strip_suffix("bot") {
-        Some(name) => name,
-        None => localpart.split_once('_')?.0,
-    };
-    let hosted = name
-        .strip_prefix(data::SELF_HOSTED_BOT_PREFIX)
-        .unwrap_or(name);
-    let network = data::bot_network(&format!("{name}bot"))
-        .map(|(network, _)| network)
-        .or_else(|| data::canonical_network_id(hosted))?;
-    Some((name, network))
-}
-
-/// The network whose bridge made `user` up, as `client`'s rooms tell it: a name
-/// a bridge gives **and** that bridge on the same server, seen in a room it made,
-/// or by its bot in one of the person's rooms. A name alone is somebody's name.
+/// The network whose bridge made `user` up: the one rule of their names
+/// ([`stand_in`]) **and** that bridge there, by a room it says it made or by a bot
+/// of its in one of the person's rooms. A name alone is somebody's name.
 async fn stand_in_of(client: &Client, user: &UserId) -> Option<&'static str> {
-    let (name, network) = bridge_name(user.localpart())?;
-    let bot = UserId::parse(format!("@{name}bot:{}", user.server_name())).ok()?;
+    let me = client.user_id()?;
+    let made_up = stand_in(user, me)?;
+    let prefix = if made_up.self_hosted {
+        data::SELF_HOSTED_BOT_PREFIX
+    } else {
+        ""
+    };
+    let bots: Vec<OwnedUserId> = data::known_bots()
+        .ok()?
+        .bots
+        .iter()
+        .filter(|known| known.network_id == made_up.network)
+        .flat_map(|known| &known.localparts)
+        .filter_map(|bot| UserId::parse(format!("@{prefix}{bot}:{}", me.server_name())).ok())
+        .collect();
     for room in client.joined_rooms() {
-        let here = match bridge::room_bridge_info(&room).await {
-            Some((_, Some(of_room))) => of_room == bot,
-            // A bridge that names no bot is the account's own server's.
-            Some((protocol, None)) => {
-                data::canonical_network_id(&protocol) == Some(network)
-                    && client.user_id().map(UserId::server_name) == Some(user.server_name())
+        if let Bridged::By(bridge) = bridged(&room, me).await {
+            if bridge.network == made_up.network && bridge.own == Some(made_up.self_hosted) {
+                return Some(made_up.network);
             }
-            None => false,
-        };
+        }
         let targets = room.direct_targets();
-        if here
-            || targets.iter().any(|with| with.as_user_id() == Some(&*bot))
-            || matches!(room.get_member_no_sync(&bot).await, Ok(Some(_)))
-        {
-            return Some(network);
+        for bot in &bots {
+            if targets.iter().any(|with| with.as_user_id() == Some(bot))
+                || matches!(room.get_member_no_sync(bot).await, Ok(Some(_)))
+            {
+                return Some(made_up.network);
+            }
         }
     }
     None
 }
 
-/// Whose room it is: the three answers, and not knowing is never "nobody's".
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Bridged {
-    /// The network whose bridge made it.
-    By(String),
-    /// Known to be a room of Matrix's own.
-    No,
-    /// Neither this device nor the server has said yet.
-    Unknown,
-}
-
-type Bridges = HashMap<(OwnedUserId, OwnedRoomId), Bridged>;
-/// What the server said, by account and room, so it is asked once a run. A
-/// failure is not kept: whoever asks next asks again.
-static BRIDGES: LazyLock<Mutex<Bridges>> = LazyLock::new(Mutex::default);
-
-/// Whose room `room` is. With `ask`, the server is asked where this device does
-/// not know: the sync brings it no bridge's state.
-async fn bridged(room: &Room, ask: bool) -> Bridged {
-    if let Some(network) = bridge::room_bridge_network(room).await {
-        return Bridged::By(network);
-    }
-    let key = (room.own_user_id().to_owned(), room.room_id().to_owned());
-    let said = {
-        let said = BRIDGES.lock().unwrap_or_else(PoisonError::into_inner);
-        said.get(&key).cloned()
-    };
-    match said {
-        Some(said) => return said,
-        None if !ask => return Bridged::Unknown,
-        None => {}
-    }
-    let request = get_state_events::v3::Request::new(room.room_id().to_owned());
-    let client = room.client();
-    let asked = async {
-        let config = RequestConfig::short_retry();
-        Ok(client.send(request).with_request_config(config).await?)
-    };
-    let Ok(state) = within(ACT, asked).await else {
-        return Bridged::Unknown;
-    };
-    let network = state.room_state.iter().find_map(|event| {
-        let kind = event.get_field::<String>("type").ok()??;
-        if !["m.bridge", "uk.half-shot.bridge"].contains(&kind.as_str()) {
-            return None;
-        }
-        let content = event.get_field::<serde_json::Value>("content").ok()??;
-        bridge::parse_bridge_network_name(&content)
-    });
-    let answer = network.map_or(Bridged::No, Bridged::By);
-    let mut said = BRIDGES.lock().unwrap_or_else(PoisonError::into_inner);
-    said.insert(key, answer.clone());
-    answer
+/// What the network of a room `bridge` made is called: in the bridge's own words,
+/// else in keeper's catalogue.
+async fn called(room: &Room, bridge: &Bridge) -> String {
+    let own = bridge::room_bridge_network(room).await;
+    own.unwrap_or_else(|| network_name(&bridge.network))
 }
 
 /// The name of the network `id` in the catalogue.
@@ -442,6 +386,8 @@ impl AccountManager {
                 format!("The group was not made. {reason}")
             })
         })?;
+        // Known at once, so whoever was refused can be invited again before a sync.
+        mark_made(&room).await;
         tracing::info!(account_id = %account_id, room_id = %room.room_id(), "group room made");
         Ok(RoomCreatedVm {
             account_id: account_id.to_owned(),
@@ -472,9 +418,9 @@ impl AccountManager {
             .await
             .map_err(|error| CoreError::Internal(error.to_string()))?;
         let levels = room.power_levels_or_default().await;
-        let bridged = bridged(&room, ask).await;
         let me = room.own_user_id();
-        let changes = bridged == Bridged::No && room.state() == RoomState::Joined;
+        let whose = bridged(&room, me).await;
+        let changes = whose == Bridged::No && room.state() == RoomState::Joined;
 
         let count = |many: usize| u32::try_from(many).unwrap_or(u32::MAX);
         let complete = room.are_members_synced();
@@ -519,9 +465,9 @@ impl AccountManager {
             total,
             found,
             complete,
-            settled: bridged != Bridged::Unknown,
-            network: match bridged {
-                Bridged::By(network) => Some(network),
+            settled: whose != Bridged::NotKnown,
+            network: match &whose {
+                Bridged::By(bridge) => Some(called(&room, bridge).await),
                 _ => None,
             },
             name: room.name(),
@@ -657,13 +603,14 @@ impl AccountManager {
 /// its network, and the bridge brings the change. What is not known is not
 /// changed.
 async fn changeable(room: &Room) -> Result<(), RoomActError> {
-    match bridged(room, true).await {
+    match bridged(room, room.own_user_id()).await {
         Bridged::No => Ok(()),
-        Bridged::By(network) => Err(RoomActError::NotAsked(format!(
-            "This room is {network}'s: its people, its name and its topic are changed there."
+        Bridged::By(bridge) => Err(RoomActError::NotAsked(format!(
+            "This room is {}'s: its people, its name and its topic are changed there.",
+            called(room, &bridge).await
         ))),
-        Bridged::Unknown => Err(RoomActError::Refused(
-            "Nothing was changed: keeper could not find out whether a bridge made this room. Try again."
+        Bridged::NotKnown => Err(RoomActError::Refused(
+            "Nothing was changed: keeper does not know yet whether a bridge made this room. Try again in a moment."
                 .to_owned(),
         )),
     }
@@ -673,9 +620,8 @@ async fn changeable(room: &Room) -> Result<(), RoomActError> {
 mod tests {
     use super::*;
     use crate::account::tests::homeserver::{
-        bridge_state, member, room_state, state, sync, Homeserver, Person, BEN, ME,
+        bridge_state, bring, member, room_state, state, sync, Homeserver, Person, BEN, ME,
     };
-    use crate::forges::testing::{self, Reply};
     use serde_json::{json, Value};
 
     const ACCOUNT: &str = "acct";
@@ -697,7 +643,7 @@ mod tests {
         state("m.room.power_levels", "", BEN, json!({ "users": users }), 5)
     }
 
-    fn called(user: &str, name: &str, membership: &str, n: u64) -> Value {
+    fn named(user: &str, name: &str, membership: &str, n: u64) -> Value {
         let mut event = member(
             user,
             if membership == "invite" { BEN } else { user },
@@ -737,22 +683,6 @@ mod tests {
             "@cy",
         ] {
             assert_eq!(person_at(address), None, "{address}");
-        }
-    }
-
-    #[test]
-    fn a_bridge_names_its_bot_and_its_stand_ins_alike() {
-        for (localpart, name, network) in [
-            ("slackbot", "slack", "slack"),
-            ("slack_t1-u2", "slack", "slack"),
-            ("slackgo_t1-u2", "slackgo", "slack"),
-            ("sh-discord_42", "sh-discord", "discord"),
-            ("googlechat_7", "googlechat", "google"),
-        ] {
-            assert_eq!(bridge_name(localpart), Some((name, network)), "{localpart}");
-        }
-        for localpart in ["ana", "robot", "ana_b", "slack", "slacker_joe"] {
-            assert_eq!(bridge_name(localpart), None, "{localpart}");
         }
     }
 
@@ -832,15 +762,25 @@ mod tests {
         assert!(server.asked("/createRoom").is_empty());
         assert!(server.asked("/invite").is_empty());
 
+        // Under another name the network goes by, too.
+        let refused = make(&person, "Trip", &["@slackgo_t1-u2:h"]).await;
+        assert!(refused.expect_err("refused").contains("the Slack bridge"));
+
         // The bridge's bot in a room says it too, where no bridge's state came.
-        let member_only = vec![called("@discordbot:h", "Bridge", "join", 6)];
+        let member_only = vec![named("@discordbot:h", "Bridge", "join", 6)];
         let (_other, elsewhere, _client) = with_room(member_only).await;
-        let refused = make(&elsewhere, "Trip", &["@discord_42:h"]).await;
-        assert!(refused.expect_err("refused").contains("the Discord bridge"));
+        for name in ["@discord_42:h", "@discordgo_42:h"] {
+            let refused = make(&elsewhere, "Trip", &[name]).await;
+            assert!(refused.expect_err(name).contains("the Discord bridge"));
+        }
 
         // A name alone is somebody's: that bridge is not on their server, and
         // no Discord bridge is on this one.
-        let people = ["@slack_fan:other.example", "@discord_fan:h"];
+        let people = [
+            "@slack_fan:other.example",
+            "@discord_fan:h",
+            "@matrix_fan:h",
+        ];
         let made = make(&person, "Fans", &people).await.expect("made");
         assert_eq!(made.refused, []);
     }
@@ -915,8 +855,8 @@ mod tests {
             levels(json!({ ME: 100, BEN: 100, "@dee:h": 50 })),
             state("m.room.name", "", BEN, json!({ "name": "Team" }), 6),
             state("m.room.topic", "", BEN, json!({ "topic": "Plans" }), 7),
-            called("@dee:h", "Dee", "join", 8),
-            called(CY, "Cy", "invite", 9),
+            named("@dee:h", "Dee", "join", 8),
+            named(CY, "Cy", "invite", 9),
             member("@gone:h", "@gone:h", "leave", 10),
         ])
         .await;
@@ -958,7 +898,7 @@ mod tests {
                 json!({ "users": { BEN: 100 }, "invite": 50 }),
                 5,
             ),
-            called(CY, "Cy", "join", 6),
+            named(CY, "Cy", "join", 6),
         ])
         .await;
         let read = people(&person, None).await;
@@ -984,7 +924,7 @@ mod tests {
         let (server, person, _client) = with_room(vec![
             levels(json!({ ME: 100 })),
             bridge_state("slack", "Slack", 6),
-            called("@slack_t1-u2:h", "Dee", "join", 7),
+            named("@slack_t1-u2:h", "Dee", "join", 7),
         ])
         .await;
         let read = people(&person, None).await;
@@ -1013,7 +953,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_large_room_answers_the_first_two_hundred_and_the_number() {
         let more = (0..498).map(|n| {
-            called(
+            named(
                 &format!("@p{n}:h"),
                 &format!("Person {n:03}"),
                 "join",
@@ -1029,14 +969,20 @@ mod tests {
     }
 
     /// Not knowing whose room it is changes nothing and says so: an admin is
-    /// offered nothing, each act is refused, and once it is known all is offered.
+    /// offered nothing and each act is refused. Once a sync told it, all is
+    /// offered. No server is asked whose room it is.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_room_nobody_can_say_the_bridge_of_is_not_changed() {
-        let (server, person, _client) = with_room(vec![levels(json!({ ME: 100 }))]).await;
+        let server = Homeserver::new();
+        // As an account synced before keeper asked for it: the state that would
+        // tell is not there.
+        let (creation, mut held): (Vec<Value>, Vec<Value>) = room_state(BEN)
+            .into_iter()
+            .partition(|event| event["type"] == "m.room.create");
+        held.push(levels(json!({ ME: 100 })));
+        let first = sync(1, ROOM, held, Vec::new(), false);
+        let (person, client) = Person::with_rooms(&server, ACCOUNT, first).await;
         let manager = &person.manager;
-        server.refuse("/rooms/!team:h/state", 500, "M_UNKNOWN", "down");
-        server.refuse("/rooms/%21team%3Ah/state", 500, "M_UNKNOWN", "down");
-        server.refuse("/rooms/!team%3Ah/state", 500, "M_UNKNOWN", "down");
         let read = people(&person, None).await;
         assert!(!read.settled && read.network.is_none());
         assert!(!read.can_invite && !read.can_rename && !read.can_set_topic);
@@ -1053,24 +999,15 @@ mod tests {
         assert!(server.said().is_empty());
         assert!(server.asked("/invite").is_empty() && server.asked("/kick").is_empty());
 
-        for part in [
-            "/rooms/!team:h/state",
-            "/rooms/%21team%3Ah/state",
-            "/rooms/!team%3Ah/state",
-        ] {
-            server.allow(part);
-        }
+        bring(&server, &client, sync(2, ROOM, creation, Vec::new(), false)).await;
         let read = people(&person, None).await;
-        assert!(read.settled && read.can_rename);
-        let asked = server.asked("/state").len();
+        assert!(read.settled && read.can_rename && read.can_invite);
         manager
             .rename_room(ACCOUNT, ROOM, "Crew")
             .await
             .expect("renamed");
-        people(&person, Some("b")).await;
-        let whole = server.asked("/state");
-        let whole = whole.iter().filter(|seen| seen.path.ends_with("/state"));
-        assert!(whole.count() <= asked, "it is not asked again for each act");
+        let whole = server.requests();
+        assert!(whole.iter().all(|seen| !seen.path.ends_with("/state")));
     }
 
     /// Every act on a bridge's room is refused before it is sent, though the
@@ -1100,7 +1037,7 @@ mod tests {
     /// wrong address before it asks, and says the server's reason.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_invitation_is_checked_and_its_refusal_said() {
-        let bot = called("@slackbot:h", "Bridge", "join", 6);
+        let bot = named("@slackbot:h", "Bridge", "join", 6);
         let (server, person, _client) = with_room(vec![bot]).await;
         let invite = |address: &'static str| person.manager.room_invite(ACCOUNT, ROOM, address);
         for (address, says) in [
@@ -1177,7 +1114,7 @@ mod tests {
         server.queue_sync(sync(
             2,
             ROOM,
-            vec![called(CY, "Cy", "join", 9)],
+            vec![named(CY, "Cy", "join", 9)],
             Vec::new(),
             false,
         ));
@@ -1193,11 +1130,8 @@ mod tests {
     /// either is said, and the list stays as the server has it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_removal_and_a_new_name_are_the_servers_to_refuse() {
-        let (server, person, _client) = with_room(vec![
-            levels(json!({ ME: 100 })),
-            called(CY, "Cy", "join", 6),
-        ])
-        .await;
+        let (server, person, _client) =
+            with_room(vec![levels(json!({ ME: 100 })), named(CY, "Cy", "join", 6)]).await;
         let manager = &person.manager;
         server.refuse("/kick", 403, "M_FORBIDDEN", "Not today");
         server.refuse("/state/m.room.name", 403, "M_FORBIDDEN", "Not today");
@@ -1225,7 +1159,7 @@ mod tests {
             Some(json!({ "user_id": CY }))
         );
         // The server says they left; no sync brought it to the device yet.
-        let left = vec![called(CY, "Cy", "leave", 7)];
+        let left = vec![named(CY, "Cy", "leave", 7)];
         server.queue_sync(sync(2, ROOM, left, Vec::new(), false));
         let left = people(&person, None).await;
         assert!(left.people.iter().all(|who| who.user_id != CY), "{left:?}");
@@ -1238,63 +1172,6 @@ mod tests {
             named.last().map(|seen| seen.json()),
             Some(json!({ "name": "Crew" }))
         );
-    }
-
-    /// E05-REQ-10: the sync brings no bridge's state to this device, so the
-    /// server is asked, once.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_bridge_only_the_server_knows_of_is_asked_for() {
-        const PORTAL: &str = "!portal:h";
-        let mut held = room_state(BEN);
-        held.push(levels(json!({ ME: 100 })));
-        let first = sync(1, PORTAL, held, Vec::new(), false).to_string();
-        let whole = json!([bridge_state("slack", "Slack", 6)]).to_string();
-        let server = testing::serve(move |seen| match seen.path.as_str() {
-            path if path.ends_with("/sync") => Reply::json(200, &first),
-            path if path.ends_with("/versions") => Reply::json(200, r#"{"versions":["v1.11"]}"#),
-            path if path.ends_with("/state") => Reply::json(200, &whole),
-            path if path.ends_with("/members") => Reply::json(200, r#"{"chunk":[]}"#),
-            _ => Reply::json(404, r#"{"errcode":"M_UNRECOGNIZED","error":"no"}"#),
-        });
-        let person = Person::new();
-        person.sign_in_at(ACCOUNT, &server.base, 1);
-        person.warm(ACCOUNT, &server.base).await;
-        let sink = Box::new(|_| true);
-        let platform = person.platform();
-        let outbox = person
-            .manager
-            .subscribe_outbox(&platform, ACCOUNT, PORTAL, sink);
-        outbox.await.expect("live");
-        person.live(ACCOUNT).await;
-
-        let manager = &person.manager;
-        let asked = |part: &str| {
-            let seen = server.requests();
-            seen.iter().filter(|seen| seen.path.ends_with(part)).count()
-        };
-        let device = manager
-            .room_people(ACCOUNT, PORTAL, None, false)
-            .await
-            .expect("read");
-        assert_eq!(
-            (device.network, device.can_rename, asked("/state")),
-            (None, false, 0)
-        );
-        for ask in [true, true, false] {
-            let read = manager
-                .room_people(ACCOUNT, PORTAL, None, ask)
-                .await
-                .expect("read");
-            assert_eq!(read.network.as_deref(), Some("Slack"));
-            assert!(!read.can_invite && !read.can_rename && !read.can_set_topic);
-        }
-        assert_eq!(asked("/state"), 1);
-        let renamed = manager.rename_room(ACCOUNT, PORTAL, "Mine").await;
-        assert!(renamed
-            .expect_err("refused")
-            .to_string()
-            .starts_with("This room is Slack's"));
-        assert_eq!((asked("/state"), asked("/m.room.name/")), (1, 0));
     }
 
     /// An act does not wait for a server that never gets to it.

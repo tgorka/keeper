@@ -180,6 +180,17 @@ pub(crate) fn mark_told(client: &Client) -> EventHandlerHandle {
     )
 }
 
+/// Mark `room`, which the person has just made here, before a sync tells of it: no
+/// bridge made it.
+pub(crate) async fn mark_made(room: &Room) {
+    let client = room.client();
+    let mark = mark(room.room_id());
+    let marked = client.state_store().set_custom_value(&mark, vec![1]);
+    if marked.await.is_err() {
+        tracing::warn!("a room made here could not be marked as no bridge's");
+    }
+}
+
 #[cfg(test)]
 #[path = "tests/bridged.rs"]
 mod tests;
