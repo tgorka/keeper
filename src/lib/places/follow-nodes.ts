@@ -10,7 +10,10 @@ import { type CoreWatch, coreClient } from "@/lib/core";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { AGAIN_MS, CHANGED_WAIT_MS } from "./drive-folders";
-import { type ModuleNodes, NO_NODES, type NodeAt } from "./module-nodes";
+import { type ModuleNodes, NO_NODES, type NodeAt, type SettingsNode } from "./module-nodes";
+
+/** The relation from a settings node to the node of the module it belongs to. */
+const CONFIGURES = "keeper:configures";
 
 interface Drive extends DomainVm {
   /** By module, as the drive answered last. */
@@ -49,6 +52,26 @@ async function nodesIn(
     }),
   );
   return nodes;
+}
+
+/** The nodes that say they configure one of `at`, each read in its own drive. */
+export async function settingsNodes(at: readonly NodeAt[]): Promise<SettingsNode[]> {
+  const found = await Promise.all(
+    at.map(async ({ domain, server, node }) => {
+      const target = { server, domain };
+      // A drive that cannot be read has no settings node to offer; the settings stand without one.
+      const seen = await coreClient()
+        .call("graph.view_node", { target, node })
+        .catch((raw: unknown) => {
+          logFailure("places.modules.settings")(raw);
+          return null;
+        });
+      return (seen?.incoming ?? [])
+        .filter(({ relation }) => relation === CONFIGURES)
+        .map(({ source }) => ({ domain, server, node: source.id, title: source.title }));
+    }),
+  );
+  return found.flat();
 }
 
 /** Says the nodes of `modules` whenever they are others, until what it answers is called. */

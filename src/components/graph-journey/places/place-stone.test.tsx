@@ -5,7 +5,7 @@
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DomainVm } from "@/lib/core/gen/operations";
@@ -13,7 +13,15 @@ import { RIVER_DRIVES } from "../../../../dev/river-fixture";
 import { placesFixture } from "../../../../dev/river-places-fixture";
 import type { Rect } from "../layout";
 import { MAX_MOUNTED } from "../virtual-list";
-import type { PlaceAct, PlaceFace, PlaceLink, PlaceRow, PlaceTarget, PlaceVm } from "./contract";
+import type {
+  PlaceAct,
+  PlaceFace,
+  PlaceLink,
+  PlaceRow,
+  PlaceSetting,
+  PlaceTarget,
+  PlaceVm,
+} from "./contract";
 import {
   bankEdges,
   clockFace,
@@ -701,6 +709,221 @@ describe("a question taken back", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(cancel).toHaveBeenCalledTimes(2);
     expect(heard).not.toHaveBeenCalled();
+  });
+});
+
+describe("settings where they stand (graph-modules E03 S4)", () => {
+  const answers = () => vi.fn(async (_: unknown): Promise<string | null> => null);
+  const settings = (does = answers(), off: string | null = null): PlaceSetting[] => [
+    {
+      id: "days",
+      label: "Old versions",
+      value: "90 days",
+      control: {
+        kind: "choice",
+        value: "90",
+        options: [
+          { id: "30", label: "30 days" },
+          { id: "90", label: "90 days" },
+        ],
+        choose: does,
+      },
+      layer: "keeper's own",
+      off,
+    },
+    {
+      id: "length",
+      label: "Length of a part",
+      value: "30 minutes",
+      control: { kind: "number", value: 30, unit: "minutes", min: 1, max: 600, put: does },
+      layer: "this device",
+      off,
+    },
+    {
+      id: "sound",
+      label: "Computer sound",
+      value: "On",
+      control: { kind: "switch", on: true, turn: does },
+      layer: "this device",
+      off,
+    },
+    {
+      id: "folder",
+      label: "Folder in beta",
+      value: "recordings",
+      drive: { domain: "beta" },
+      control: null,
+      layer: "this device",
+      off: "It is chosen elsewhere.",
+    },
+  ];
+  const face = (rows: PlaceSetting[], cancel = vi.fn()): Partial<PlaceFace> => ({
+    settings: rows,
+    rows: [],
+    acts: [],
+    empty: "",
+    cancel,
+    done: true,
+  });
+  /** The drives here are the test's own: any it names is listed. */
+  const listed = ({ domain }: { domain: string }) => ({ domain, server: "https://hq.example" });
+  const input = () => screen.getByRole("textbox", { name: "Length of a part minutes" });
+
+  it("names every control, says whose its value is, and has no violation", async () => {
+    for (const off of [null, "It is set there."]) {
+      stone(place("recordings", face(settings(answers(), off))), { driveOf: listed });
+      const why = off === null ? "" : ` ${off}`;
+      expect(screen.getByRole("radiogroup", { name: "Old versions" })).toHaveAccessibleDescription(
+        `keeper's own${why}`,
+      );
+      // How far it may go is heard where it can be changed.
+      expect(input()).toHaveAccessibleDescription(
+        off === null ? "this device 1 to 600 minutes" : `this device${why}`,
+      );
+      expect(screen.getByRole("switch", { name: "Computer sound" })).toHaveAccessibleDescription(
+        `this device${why}`,
+      );
+      expect(screen.getByText("Folder in beta").closest("li")).toHaveTextContent(
+        "recordingsthis device It is chosen elsewhere.",
+      );
+      expect(await violations(screen.getByRole("list", { name: "Stones" }))).toEqual([]);
+      cleanup();
+    }
+  });
+
+  it("has every control in the keys' way, also one that is off", () => {
+    for (const off of [null, "It is set there."]) {
+      stone(place("recordings", face(settings(answers(), off))));
+      const reached = [...document.querySelectorAll<HTMLElement>(".place-setting *")].filter(
+        (el) => el.matches("button, input") && el.tabIndex === 0 && !el.hasAttribute("disabled"),
+      );
+      expect(reached.map((el) => el.closest<HTMLElement>("li")?.dataset.setting)).toEqual([
+        "days",
+        "length",
+        "sound",
+      ]);
+      cleanup();
+    }
+  });
+
+  it("changes each as it is chosen, turned or left, and nothing that is off", async () => {
+    const does = answers();
+    stone(place("recordings", face(settings(does))));
+    fireEvent.click(screen.getByRole("radio", { name: "30 days" }));
+    fireEvent.click(screen.getByRole("switch"));
+    fireEvent.change(input(), { target: { value: "20" } });
+    expect(does.mock.calls).toEqual([["30"], [false]]);
+    fireEvent.keyDown(input(), { key: "Enter" });
+    expect(does).toHaveBeenLastCalledWith(20);
+    await act(async () => {});
+    cleanup();
+
+    const never = answers();
+    stone(place("recordings", face(settings(never, "It is set there."))));
+    fireEvent.click(screen.getByRole("radio", { name: "30 days" }));
+    fireEvent.click(screen.getByRole("switch"));
+    expect(input()).toHaveAttribute("readonly");
+    expect(never).not.toHaveBeenCalled();
+  });
+
+  it("keeps a number within its bounds, and takes nothing that is none", async () => {
+    const does = answers();
+    const { onKeyDown } = stone(place("recordings", face(settings(does))));
+    for (const [typed, put] of [
+      ["9000", 600],
+      ["0", 1],
+      ["19.6", 20],
+    ] as const) {
+      fireEvent.change(input(), { target: { value: typed } });
+      fireEvent.blur(input());
+      expect(does).toHaveBeenLastCalledWith(put);
+      await act(async () => {});
+    }
+    for (const typed of ["", "  ", "20 min", "30"]) {
+      fireEvent.change(input(), { target: { value: typed } });
+      fireEvent.blur(input());
+      expect(input()).toHaveValue("30");
+    }
+    expect(does).toHaveBeenCalledTimes(3);
+    // A digit and an arrow are the field's, not the map's.
+    fireEvent.keyDown(input(), { key: "ArrowUp" });
+    expect(onKeyDown).not.toHaveBeenCalled();
+  });
+
+  it("says on its row what a change was refused for, also one that broke", async () => {
+    const does = vi
+      .fn<(_: unknown) => Promise<string | null>>()
+      .mockResolvedValueOnce("The disk is full.")
+      .mockRejectedValueOnce(new Error("gone"))
+      .mockResolvedValue(null);
+    stone(place("recordings", face(settings(does))));
+    const sound = screen.getByRole("switch");
+    const its = within(sound.closest("li") as HTMLElement);
+    fireEvent.click(sound);
+    expect(await its.findByRole("alert")).toHaveTextContent("The disk is full.");
+    fireEvent.click(sound);
+    await waitFor(() => expect(its.getByRole("alert")).not.toHaveTextContent("The disk is full."));
+    fireEvent.click(sound);
+    await waitFor(() => expect(its.queryByRole("alert")).toBeNull());
+  });
+
+  it("takes one change of a switch and of a choice at a time", async () => {
+    let answer = (_: string | null) => {};
+    const does = vi.fn(
+      (_: unknown) =>
+        new Promise<string | null>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    stone(place("recordings", face(settings(does))));
+    const sound = screen.getByRole("switch");
+    fireEvent.click(sound);
+    expect(sound).toHaveAttribute("aria-busy", "true");
+    fireEvent.click(sound);
+    expect(does).toHaveBeenCalledTimes(1);
+    await act(async () => answer("The disk is full."));
+    expect(sound).not.toHaveAttribute("aria-busy");
+    expect(screen.getByRole("alert")).toHaveTextContent("The disk is full.");
+    fireEvent.click(sound);
+    expect(does).toHaveBeenCalledTimes(2);
+
+    for (let press = 0; press < 2; press += 1) {
+      fireEvent.click(screen.getByRole("radio", { name: "30 days" }));
+    }
+    expect(does).toHaveBeenCalledTimes(3);
+  });
+
+  it("says in the strip what could not be read, also where nothing else is left", () => {
+    for (const rows of [settings(), []]) {
+      const shown = place("recordings", { ...face(rows), note: "Something was not read." });
+      render(<PlaceStrip place={shown} pin={null} driveOf={listed} onTarget={() => {}} />);
+      expect(screen.getByText("Something was not read.")).toHaveAttribute("role", "status");
+      cleanup();
+    }
+  });
+
+  it("stands in the strip too, with what it leads to, and is closed by Done", async () => {
+    const cancel = vi.fn();
+    const onTarget = vi.fn();
+    const target = { to: "node", link: "keeper://d/beta/node/set" } as const;
+    const links: PlaceLink[] = [
+      {
+        id: "set",
+        verb: "Configures",
+        title: "How recordings are kept",
+        icon: "gear",
+        drive: { domain: "beta" },
+        target,
+      },
+    ];
+    const shown = place("recordings", { ...face(settings(), cancel), links });
+    render(<PlaceStrip place={shown} pin={null} driveOf={listed} onTarget={onTarget} />);
+    fireEvent.click(screen.getByRole("button", { name: /^Configures: How recordings are kept/ }));
+    expect(onTarget).toHaveBeenCalledWith(target);
+    expect(await violations(screen.getByRole("group", { name: shown.title }))).toEqual([]);
+    expect(screen.getByRole("switch", { name: "Computer sound" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -146,6 +146,13 @@ describe("capture sources are seeded from the stored answer", () => {
 });
 
 describe("persistCaptureSources", () => {
+  it("tells a surface that says a refusal itself, in place of the notice", async () => {
+    recordingCaptureSourcesSet.mockRejectedValueOnce(new Error("no"));
+    const failed = vi.fn();
+    await persistCaptureSources({ systemAudio: false }, failed);
+    expect(failed).toHaveBeenCalledTimes(1);
+  });
+
   it("writes only the switch that moved", async () => {
     // The other two answers may not have been read yet this launch; sending
     // them would persist the shipped defaults over what this device chose.

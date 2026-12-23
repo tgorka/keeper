@@ -10,10 +10,12 @@
  * with those nodes; any other is added to {@link PLACE_FEEDS}. The map is not touched.
  */
 import { type ComponentType, useEffect, useMemo, useState } from "react";
+import { useStore } from "zustand";
 import { Slot } from "@/components/layout/slot";
 import {
   moduleOf,
   NODE_CREATE_SLOT,
+  NODE_SETTINGS_SLOT,
   NODE_SLOTS,
   NODE_VIEW_SLOT,
   type NodeSlotProps,
@@ -24,7 +26,8 @@ import { presentFills, useShellRegistry } from "@/lib/stores/shell-registry";
 import { keptPlaces } from "./kept";
 import { ACTIVITY_SIGN, COMPANION_SIGN, laterFeed, PEOPLE_SIGN } from "./later";
 import { MessagesPlace } from "./messages";
-import { useModuleNodes } from "./module-nodes";
+import { useModuleNodes, useSettingsNodes } from "./module-nodes";
+import { areOpen, offerSettings, settingsStore } from "./module-settings";
 import { NotificationsPlace } from "./notifications";
 import { SettingsPlace } from "./settings";
 import { SyncPlace } from "./sync";
@@ -70,34 +73,62 @@ export const PLACE_FEEDS: readonly (readonly [string, ComponentType])[] = [
   ["windows", WindowsPlace],
 ];
 
-const NONE: NodeSlotProps["at"] = [];
+const NONE: readonly never[] = [];
 
 /** What stands on a module's nodes as data. */
 const MOUNTED = [NODE_VIEW_SLOT, NODE_CREATE_SLOT];
 
+/** What `module` has in one slot of a node. */
+function Fill({ slot, ...props }: { slot: string } & Omit<NodeSlotProps, "space">) {
+  return (
+    <Slot<NodeSlotProps>
+      id={slot}
+      fills={NODE_SLOTS[slot]}
+      only={({ id }) => moduleOf(id) === props.module}
+      props={{ ...props, space: "stone" }}
+    />
+  );
+}
+
+type Of = Pick<NodeSlotProps, "module" | "at">;
+
+/** A module's settings, from the press that opens them until they are closed. */
+function ModuleSettings(props: Of) {
+  const open = useStore(settingsStore, (s) => areOpen(s[props.module]));
+  return open ? <OpenSettings {...props} /> : null;
+}
+
+function OpenSettings(props: Of) {
+  return <Fill slot={NODE_SETTINGS_SLOT} settings={useSettingsNodes(props.at)} {...props} />;
+}
+
 /**
  * What each module says on its nodes: a view for each module a present fill is called after, and
- * beside it what the module can make new there, which the view puts on the stone.
+ * beside it what the module can make new there and its settings, which the view puts on the stone.
  */
 export function ModuleViews() {
   const registry = useShellRegistry((s) => s.registry);
   const capabilities = useCapabilitiesStore((s) => s);
-  const modules = useMemo(() => {
-    const views = presentFills(registry, capabilities, NODE_VIEW_SLOT);
-    return [...new Set(views.map(({ id }) => moduleOf(id)))];
-  }, [registry, capabilities]);
-  const nodes = useModuleNodes(modules);
-  return modules.flatMap((module) =>
-    MOUNTED.map((slot) => (
-      <Slot<NodeSlotProps>
-        key={`${module} ${slot}`}
-        id={slot}
-        fills={NODE_SLOTS[slot]}
-        only={({ id }) => moduleOf(id) === module}
-        props={{ module, space: "stone", settings: NONE, at: nodes.get(module) ?? NONE }}
-      />
-    )),
+  const [modules, withSettings] = useMemo(
+    () =>
+      [NODE_VIEW_SLOT, NODE_SETTINGS_SLOT].map((slot) => [
+        ...new Set(presentFills(registry, capabilities, slot).map(({ id }) => moduleOf(id))),
+      ]),
+    [registry, capabilities],
   );
+  useEffect(() => offerSettings(withSettings), [withSettings]);
+  // The map was closed, and what was open on it with it.
+  useEffect(() => () => offerSettings([]), []);
+  const nodes = useModuleNodes(modules);
+  return modules.flatMap((module) => {
+    const at = nodes.get(module) ?? NONE;
+    return [
+      ...MOUNTED.map((slot) => (
+        <Fill key={`${module} ${slot}`} slot={slot} module={module} settings={NONE} at={at} />
+      )),
+      <ModuleSettings key={`${module} settings`} module={module} at={at} />,
+    ];
+  });
 }
 
 export default function PlaceFeeds() {

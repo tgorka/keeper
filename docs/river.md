@@ -10,7 +10,7 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 
 | Place | Lives on | On its flag | On its stone |
 | --- | --- | --- | --- |
-| Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose one of the stone's drives, start, pause, finish; a drive that can take none is listed with the reason; the recordings of every drive, also those whose files are only on the server |
+| Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose one of the stone's drives, start, pause, finish; a drive that can take none is listed with the reason; the recordings of every drive, also those whose files are only on the server; its settings, each with whose value it is |
 | Calendar | the drives' module `calendar` | how many events are today | the days of every drive's calendars: a day, a week or a month, and the way from them; an event opens its page. Only where a drive has the module ([calendar.md](calendar.md)) |
 | Inbox | the drives' module `inbox`, whatever each calls it | how many wait, or are to be reviewed | what is new, in progress and to review in every drive, newest first, each with its drive and the place it is meant for; `Work on it` moves one to progress. Only where a drive has an `inbox` |
 | Messages | a stone of its own | unread, or who needs an answer | chats and agent conversations; each opens where it is read |
@@ -65,6 +65,11 @@ Pins, kept searches and seen notices are private to this device and shared by ev
 (`ui.journey_places`). A node's own window shows the flags of folders, files and kept searches; features have theirs in
 keeper's main window. The web page has no flags; Back, Forward and relationships work there.
 
+**Settings** on the Recordings stone are those of recordings: how long and how large a part is, the computer's sound in a
+recording of the screen, the transcript, and each drive's folder, which is chosen in Files. A change shows at once, here and in
+Settings, and counts from the next recording. Beside each stands whose value it is: `this device`, `keeper's own`, or the settings file
+that decides it; such a setting is off here, for a change would not count. What nothing on this device follows is not shown.
+
 A recording can be paused on Linux. On a Mac it cannot be yet.
 
 ## For whoever adds a feature to it
@@ -90,12 +95,12 @@ registry, called after the module:
 | --- | --- | --- |
 | `node/view/v1` | `<module>.view` | what the module says on its stone, its flag and its strip; as data, like every feature |
 | `node/create/v1` | `<module>.create` | its new action, and what that asks first; as data, which its view puts on the stone |
-| `node/settings/v1` | `<module>.settings` | its settings |
+| `node/settings/v1` | `<module>.settings` | its settings, each with whose value it is; as data, which its view puts on the stone |
 | `node/open/v1` | `<module>.open` | how it opens a node; the only one that draws |
 
-Views and new actions are mounted today: Recordings has both, the Calendar and the Inbox a view; the other two are declared, and nothing asks for
-their fills yet. All four hand a fill the same `NodeSlotProps`: the `module`, the `space` it stands in, the nodes that hold its `settings`, and
-in `at` its node in each drive that has one. To add a module:
+Views, new actions and settings are mounted today: Recordings has all three, the Calendar and the Inbox a view; `node/open/v1` is declared, and nothing
+asks for its fills yet. All four hand a fill the same `NodeSlotProps`: the `module`, the `space` it stands in, in `at` its node in each drive that
+has one, and in `settings` the nodes that say they configure it (`keeper:configures`), which only the fill of its settings is given. To add a module:
 
 1. Declare its fills in `keeper-app-api` (`contributions.rs`), then write the registry's snapshot with
    `KEEPER_WRITE_CATALOGUE=1 cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-cli the_registry_snapshot_is_the_composition`.
@@ -108,6 +113,12 @@ in `at` its node in each drive that has one. To add a module:
 4. If it makes something new, write that as a second component that renders nothing and calls `giveCreate("<module>", …)`
    (`published.ts`) with the act, why it is off, and what it asks first. The view reads it from `createsStore` and puts it
    on its stone. Bind it behind `laterCreate` (`later.tsx`) and name its file in `AFTER_MAP`. `recordings-create.ts` is one.
+5. If it has settings, write them as a third component that renders nothing and calls `giveSettings("<module>", …)`
+   (`module-settings.ts`) with rows of `PlaceSetting`: what each is, what changes it (a choice, a number, a switch, or nothing), whose
+   value it is and why it cannot be changed here. The words for whose come from `setting-layer.ts`. Write through the store that
+   keeper's own Settings use, so both show one value, and answer a refusal as a sentence. The view offers `useSettingsHere("<module>")`
+   on its stone. Bind it behind `laterSettings` (`later.tsx`) and name its file in the check's `PRESSED_PLACES`: nothing of it is
+   loaded, read or looked for before a person opens the settings. `recordings-settings.ts` is one.
 
 keeper asks each drive's graph for the nodes when the map is opened, without holding it up, and again when that graph moves.
 A graph with several nodes of one module gives the first in the map's order. A module no fill is called after is a plain list that keeps its
