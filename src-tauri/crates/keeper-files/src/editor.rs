@@ -15,6 +15,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use keeper_files_api::refusal::Code;
 use keeper_folder::volume::MARKER_DIR;
 use keeper_ports::written::MarkStays;
 use serde_json::json;
@@ -50,11 +51,7 @@ impl Files {
     /// [`FilesError::Marked`]: the mark stays, so the bytes do not go.
     pub(crate) fn unmark(&self, entry_id: &str) -> Result<Unmarked, FilesError> {
         let Some(marks) = &self.marks else {
-            return if self.marked_entries()?.contains(entry_id) {
-                Err(FilesError::Marked(NOBODY.to_owned()))
-            } else {
-                Ok(Unmarked::Done)
-            };
+            return self.seen_unmarked(entry_id);
         };
         match marks.take_away(entry_id) {
             Ok(()) => Ok(Unmarked::Done),
@@ -63,8 +60,58 @@ impl Files {
         }
     }
 
+    /// Whether file `entry_id` may take other bytes where nobody can take its
+    /// mark away: only while no node calls it its person's own writing. A
+    /// domain that declares the mark is asked itself, as this device's rows
+    /// may be behind.
+    fn seen_unmarked(&self, entry_id: &str) -> Result<Unmarked, FilesError> {
+        let marked = || Err(FilesError::Marked(NOBODY.to_owned()));
+        if self.marked_entries()?.contains(entry_id) {
+            return marked();
+        }
+        if !self.declares_the_mark()? {
+            return Ok(Unmarked::Done);
+        }
+        let of = json!({"version": 1, "entry_id": entry_id});
+        let found = match self.read("files.resource_of", of) {
+            Ok(found) => found,
+            // Whoever may not see the graph is not the domain's own person.
+            Err(FilesError::Refused {
+                code: Code::Forbidden,
+                ..
+            }) => return Ok(Unmarked::Done),
+            Err(_) => return Ok(Unmarked::Waiting),
+        };
+        let Some(node) = found.get("node_id").filter(|id| id.is_string()) else {
+            return Ok(Unmarked::Done);
+        };
+        let of = json!({"version": 1, "id": node, "include_archived": true});
+        let Ok(image) = self.read("graph.get_node", of) else {
+            return Ok(Unmarked::Waiting);
+        };
+        match image.get("properties").and_then(|held| held.get(WRITTEN)) {
+            None | Some(serde_json::Value::Bool(false)) => Ok(Unmarked::Done),
+            Some(_) => marked(),
+        }
+    }
+
+    /// Whether this device holds the domain's definition of the mark.
+    fn declares_the_mark(&self) -> Result<bool, FilesError> {
+        let found = self.source.replica.query(
+            "SELECT 1 AS one FROM kg_nodes WHERE graph = ?1 AND kind = 'Vocabulary' \
+             AND json_valid(properties) \
+             AND json_extract(properties, '$.\"$definition\".defines') = ?2 LIMIT 1",
+            &[json!(self.at().domain), json!(WRITTEN)],
+        );
+        match found {
+            Ok(rows) => Ok(!rows.is_empty()),
+            Err(error) if crate::graph::absent_table(&error) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// The files a node this device holds calls its person's own writing.
-    pub(crate) fn marked_entries(&self) -> Result<HashSet<String>, FilesError> {
+    fn marked_entries(&self) -> Result<HashSet<String>, FilesError> {
         let found = self.source.replica.query(
             &format!(
                 "SELECT json_extract(properties, '$.\"$locator\".locator') AS names \

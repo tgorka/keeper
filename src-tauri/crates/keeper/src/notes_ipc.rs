@@ -3163,8 +3163,8 @@ pub async fn notes_widget_move(
         widget::WIDGET_STATUS_KEY,
         FieldValue::Str(status.clone()),
     );
-    notes_vault::write_note(&vault, &moved.path, &order::set_order_in(&updated, placed))
-        .map_err(notes_error)
+    let updated = order::set_order_in(&updated, placed);
+    notes_vault::write_edited(&vault, &moved.path, &source, &updated).map_err(notes_error)
 }
 
 /// Every template in the vault (FR-100).

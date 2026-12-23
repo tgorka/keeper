@@ -2813,7 +2813,8 @@ impl Files {
     /// (`parent_id`, fold), and the entries their replaces name with base.
     fn waiting_places(&self) -> Result<Waiting, FilesError> {
         let mut waiting = Waiting::default();
-        for pending in self.queue.load()? {
+        // One the server has is no base for the next change, nor waits here.
+        for pending in self.queue.load()?.iter().filter(|put| !put.landed) {
             match &pending.op {
                 PendingOp::Create {
                     parent_id, name, ..

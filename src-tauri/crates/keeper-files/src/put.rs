@@ -56,8 +56,9 @@ pub enum PutOutcome {
     /// Sent, and its receipt has not reached the replica yet; it stays in
     /// the queue and the next flush asks again under the same request id.
     Sent,
-    /// A conflict copy or a re-created file the server refused: it stays
-    /// in the queue and goes again with the next flush.
+    /// A conflict copy or a re-created file the server refused, or a put into
+    /// a note whose mark could not be taken away: it stays in the queue and
+    /// goes again with the next flush.
     Refused { reason: String },
     /// Its source file is gone or no longer holds the bytes it was queued
     /// with, or its place is now in the drive's `temp`: it was taken out of
@@ -102,6 +103,9 @@ pub struct PutReport {
     pub parts_sent: u32,
     /// Parts the store already held (a continued upload).
     pub parts_skipped: u32,
+    /// It waits for its file's mark to go ([`crate::editor`]), not for the
+    /// server: whatever waits behind it need not.
+    pub held: bool,
 }
 
 pub(crate) fn mtime_ms(file: &Path) -> Option<i64> {
@@ -191,6 +195,7 @@ impl Files {
             bytes_sent: 0,
             parts_sent: 0,
             parts_skipped: 0,
+            held: false,
         };
         // Bytes from elsewhere that never went up may be what these were made
         // from: this put takes their place in the queue, and their word.
@@ -264,6 +269,7 @@ impl Files {
             recreates: false,
             refused: None,
             written,
+            landed: false,
         };
         // A put to the same place that never reached the store (its upload
         // cut, or made offline) was never sent: this put replaces it rather
@@ -285,7 +291,7 @@ impl Files {
         let here = self.here_of(&pending.drive, &pending.op);
         let record =
             crate::local::pending_row(&pending.request_id, &pending.op, &pending.content_id);
-        let mut report = self.commit(pending)?;
+        let mut report = self.commit(pending, may_go)?;
         report.bytes_sent += sent.0;
         report.parts_sent += sent.1;
         report.parts_skipped += sent.2;
@@ -296,8 +302,8 @@ impl Files {
     /// Commit every waiting put, oldest first; what became of each. Stops
     /// at the first that cannot reach the server (the rest wait behind it,
     /// in order). A queued put whose source disappeared or changed, or whose
-    /// place is in `temp` now, is dropped, and a refused conflict copy stays
-    /// queued; neither stops the flush.
+    /// place is in `temp` now, is dropped, and a refused conflict copy and a
+    /// put that waits for its file's mark stay queued; none stops the flush.
     pub fn flush(&self) -> Result<Vec<PutReport>, FilesError> {
         self.guard_left()?;
         let _queue_guard = self
@@ -307,9 +313,9 @@ impl Files {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut reports = Vec::new();
         for pending in self.queue.load()? {
-            let report = self.commit(pending)?;
+            let report = self.commit(pending, false)?;
             self.record_accepted(&report)?;
-            let unreached = report.outcome == PutOutcome::Queued;
+            let unreached = report.outcome == PutOutcome::Queued && !report.held;
             reports.push(report);
             if unreached {
                 break;
@@ -427,8 +433,9 @@ impl Files {
     }
 
     /// Upload what `pending` still owes the store, send its command and
-    /// read its receipt; settle the queue by the answer.
-    fn commit(&self, mut pending: Pending) -> Result<PutReport, FilesError> {
+    /// read its receipt; settle the queue by the answer. `unmarked`: its
+    /// file's mark was seen to be off just now.
+    fn commit(&self, mut pending: Pending, unmarked: bool) -> Result<PutReport, FilesError> {
         let mut report = PutReport {
             request_id: pending.request_id.clone(),
             entry_id: pending.entry_id().to_owned(),
@@ -438,7 +445,12 @@ impl Files {
             bytes_sent: 0,
             parts_sent: 0,
             parts_skipped: 0,
+            held: false,
         };
+        if pending.landed {
+            return self.settle_landed(&pending, report);
+        }
+        let mut unmarked = unmarked;
         for _ in 0..COPY_ATTEMPTS {
             // A replace whose entry was deleted elsewhere before its bytes
             // went up has nothing to upload against (the server refuses the
@@ -484,16 +496,17 @@ impl Files {
                 }
             }
             let handoff = self.queue.handoff(&pending.request_id);
-            match self.unmark_for(&pending) {
-                Ok(Unmarked::Done) => {}
-                Ok(Unmarked::Waiting) => return Ok(report),
-                // As a put the server refuses: the file keeps what it has.
-                Err(refused @ FilesError::Marked(_)) => {
-                    self.queue.settle(&pending.request_id, None)?;
-                    crate::queue::Queue::release_handoff(&handoff)?;
-                    return Err(refused);
+            if !std::mem::take(&mut unmarked) {
+                match self.unmark_for(&pending) {
+                    Ok(Unmarked::Done) => {}
+                    Ok(Unmarked::Waiting) => {
+                        report.held = true;
+                        return Ok(report);
+                    }
+                    // The file keeps what it has, and the person their bytes.
+                    Err(FilesError::Marked(why)) => return self.keep_refused(pending, report, why),
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
             }
             if matches!(pending.body, Some(PendingBody::Source(_)))
                 && !self.recover_staged(&mut pending)?
@@ -587,8 +600,10 @@ impl Files {
                     Outcome::Accepted => {
                         // Another device may have made a marked node of it
                         // since it was asked. Until that is seen to, the put
-                        // stays: the next flush gets the same receipt.
-                        if self.unmark_for(&pending)? == Unmarked::Waiting {
+                        // stays, and is sent no more.
+                        if !matches!(self.unmark_for(&pending), Ok(Unmarked::Done)) {
+                            pending.landed = true;
+                            self.queue.settle(&pending.request_id, Some(&pending))?;
                             report.outcome = PutOutcome::Sent;
                             return Ok(report);
                         }
@@ -641,6 +656,23 @@ impl Files {
             "{COPY_ATTEMPTS} conflict copies of {} were refused",
             report.entry_id
         )))
+    }
+
+    /// A put whose bytes the server took while a mark may have stood over
+    /// them: let go of once it is off.
+    fn settle_landed(
+        &self,
+        pending: &Pending,
+        mut report: PutReport,
+    ) -> Result<PutReport, FilesError> {
+        report.outcome = match self.unmark_for(pending) {
+            Ok(Unmarked::Done) => {
+                self.queue.settle(&pending.request_id, None)?;
+                PutOutcome::Accepted
+            }
+            Ok(Unmarked::Waiting) | Err(_) => PutOutcome::Sent,
+        };
+        Ok(report)
     }
 
     /// [`Files::unmark`] for a put of new bytes into a file, unless keeper's
@@ -725,6 +757,7 @@ impl Files {
             recreates,
             refused: None,
             written: pending.written,
+            landed: false,
         })
     }
 

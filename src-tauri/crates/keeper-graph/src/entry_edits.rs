@@ -34,6 +34,7 @@ use super::{
 };
 use crate::annotation::resource_node;
 use crate::protocol::change::ChangeOp;
+use crate::protocol::generated::revision_text;
 use crate::protocol::okf::{admits_mark, later_key, title as okf_title, Member, TARGET, WRITTEN};
 use crate::protocol::{file_ref, is_ulid, locator};
 use crate::queue::Written;
@@ -92,6 +93,7 @@ struct Entry {
     live: bool,
     /// What the drive holds of a file: `sha256:<hex>`.
     content: Option<String>,
+    revision: Option<String>,
 }
 
 /// What a caller asks of [`add`].
@@ -120,7 +122,7 @@ impl Graph<'_> {
     fn entry(&self, id: &str) -> Result<Option<Entry>, String> {
         Ok(self
             .query(
-                "SELECT id, parent_id, name, kind, lifecycle, content_id FROM files_entries \
+                "SELECT id, parent_id, name, kind, lifecycle, content_id, revision FROM files_entries \
                  WHERE domain = ?1 AND id = ?2",
                 &[json!(self.domain), json!(id)],
             )
@@ -134,6 +136,7 @@ impl Graph<'_> {
                     dir: text(row, "kind")? == "dir",
                     live: text(row, "lifecycle")? == "live",
                     content: text(row, "content_id"),
+                    revision: row.get("revision").and_then(revision_text),
                     id,
                 })
             }))
@@ -462,7 +465,8 @@ pub(crate) fn content_of(text: &str) -> String {
 /// Put the mark `keeper:written` on `node`, just made for file `entry`, where
 /// every rule of D-59 allows it: the person at keeper's own window made it,
 /// in a domain where the mark is theirs to set; the domain declares the name;
-/// the file is a text; and the drive holds the very bytes the editor wrote.
+/// the file is a text; and its first and only bytes are the very ones the
+/// editor wrote, so that no undo ever brings others back under the mark.
 /// Whatever is not so, or not known, leaves the mark out.
 fn marked(graph: &Graph<'_>, entry: &Entry, text: &str, node: &mut ChangeOp) -> Option<Written> {
     let sender = graph.person.as_ref()?;
@@ -480,6 +484,7 @@ fn marked(graph: &Graph<'_>, entry: &Entry, text: &str, node: &mut ChangeOp) -> 
     if entry.dir
         || !matches!(media, "text/markdown" | "text/plain")
         || entry.content.as_deref() != Some(content.as_str())
+        || entry.revision.as_deref() != Some("1")
         || !graph.declares(WRITTEN)
     {
         return None;
@@ -498,12 +503,12 @@ fn marked(graph: &Graph<'_>, entry: &Entry, text: &str, node: &mut ChangeOp) -> 
     })
 }
 
-/// The `keeper:target` edge from the node `from`, made in this change, to the
-/// collection `target`.
+/// The `keeper:target` edge from the node `from`, made in this change unless
+/// `lifecycle` names its revision, to the collection `target`.
 fn meant_for(
     graph: &Graph<'_>,
     overlay: &Overlay,
-    from: &str,
+    (from, lifecycle): (&str, Option<String>),
     target: &str,
     mint: &mut dyn FnMut() -> String,
 ) -> Result<ChangeOp, String> {
@@ -522,7 +527,7 @@ fn meant_for(
         to_id: target.to_owned(),
         edge_type: TARGET.to_owned(),
         properties: Map::new(),
-        from_lifecycle_revision: None,
+        from_lifecycle_revision: lifecycle,
         to_lifecycle_revision: Some(place.lifecycle_revision),
     })
 }
@@ -558,7 +563,28 @@ pub(super) fn add(
     let summary = format!("Add {}", quoted(&entry.name));
     if let Some(node) = graph.bound(overlay, asked.entry)? {
         if node.active() {
-            return Err(UNCHANGED.to_owned());
+            // The import was first. Its node stays as it is, unmarked, and is
+            // told where the item is meant to go.
+            let Some(target) = asked.target else {
+                return Err(UNCHANGED.to_owned());
+            };
+            let same = |edge: &EdgeRow| {
+                edge.from == node.id && edge.to == target && edge.relation == TARGET
+            };
+            let held = graph
+                .edge_between(&node.id, target, TARGET)
+                .map_err(|e| e.sentence())?;
+            if held || overlay.created_edges().iter().any(same) {
+                return Err(UNCHANGED.to_owned());
+            }
+            let now = current(graph, overlay, &node.id)?;
+            let from = (node.id.as_str(), Some(now.lifecycle_revision));
+            return Ok(Added {
+                node: None,
+                ops: vec![meant_for(graph, overlay, from, target, mint)?],
+                summary,
+                written: None,
+            });
         }
         // Its file came back: the node, its tags and its edges with it.
         let now = current(graph, overlay, &node.id)?;
@@ -618,7 +644,7 @@ pub(super) fn add(
     ops.push(node);
     ops.push(holds(graph, holder, entry, &path, (&node_id, None), mint)?);
     if let Some(target) = asked.target {
-        ops.push(meant_for(graph, overlay, &node_id, target, mint)?);
+        ops.push(meant_for(graph, overlay, (&node_id, None), target, mint)?);
     }
     if let Some(facts) = &facts {
         for tag in &facts.tags {

@@ -556,6 +556,7 @@ mod tests {
             recreates: false,
             refused: refused.map(str::to_owned),
             written: false,
+            landed: false,
         }
     }
 
@@ -733,6 +734,7 @@ mod tests {
             bytes_sent: 0,
             parts_sent: 0,
             parts_skipped: 0,
+            held: false,
         };
         let t = tally(&[
             report(PutOutcome::Accepted),

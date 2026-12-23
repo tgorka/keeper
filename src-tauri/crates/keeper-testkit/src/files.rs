@@ -1259,6 +1259,19 @@ impl FilesReplica {
         .expect("insert files_entry_sources");
     }
 
+    /// Hold `domain`'s definition of `name`, as a domain of a profile that has
+    /// it does.
+    pub fn hold_name(&self, domain: &str, name: &str) {
+        let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+        let properties = serde_json::json!({"$definition": {"defines": name, "status": "active"}});
+        db.execute(
+            "INSERT OR REPLACE INTO kg_nodes (id, graph, kind, title, lifecycle, properties) \
+             VALUES (?1, ?2, 'Vocabulary', ?1, 'active', ?3)",
+            rusqlite::params![name, domain, properties.to_string()],
+        )
+        .expect("insert a definition");
+    }
+
     /// Hold a node of `domain` that calls the text of entry `entry_id` its
     /// person's own writing (`keeper:written`, D-59), as its pull brings one.
     pub fn hold_mark(&self, domain: &str, entry_id: &str) {

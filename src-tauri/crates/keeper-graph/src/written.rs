@@ -23,15 +23,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use keeper_ports::written::{MarkStays, WrittenMarks};
-use keeper_ports::{LinkState, Source};
+use keeper_ports::{ErrorClass, LinkState, Source};
 use serde_json::{json, Map, Value};
 
-use crate::client::GraphClient;
+use crate::client::{GraphClient, GraphClientError};
 use crate::lifecycle::Lifecycle;
 use crate::outcome::GraphOutcome;
 use crate::protocol::change::{self, Change, ChangeOp, NodeFields};
 use crate::protocol::file_ref;
 use crate::protocol::okf::{sets_mark, Sender, WRITTEN};
+use crate::protocol::scope::GRAPH_VARIABLE;
 use crate::protocol::tag::normalise;
 use crate::queue::{Binding, GraphQueue, State, Written};
 use crate::ui::{queue_file, Graph};
@@ -71,6 +72,22 @@ fn is_marked(properties: &Map<String, Value>) -> bool {
 }
 
 type Image = Map<String, Value>;
+
+/// Whether the server said no to this person, and will say it again. Any other
+/// failure, a server that stumbles among them, is asked again.
+fn is_refusal(error: &GraphClientError) -> bool {
+    matches!(error, GraphClientError::Replica(error)
+        if matches!(error.class(), ErrorClass::Forbidden | ErrorClass::Revoked))
+}
+
+fn stays(error: &GraphClientError) -> MarkStays {
+    if is_refusal(error) {
+        MarkStays::Refused(REFUSED.to_owned())
+    } else {
+        tracing::info!(%error, "graph: a mark is not seen to yet");
+        MarkStays::Waiting
+    }
+}
 
 /// The image of node `id` as this device's replica holds it, as far as the
 /// mark's rule reads one.
@@ -363,11 +380,7 @@ fn marked_image(image: &Image) -> bool {
 /// Take the mark off node `id` on the server, whatever its lifecycle.
 fn unmark(client: &GraphClient, id: &str) -> Result<(), MarkStays> {
     for _ in 0..ATTEMPTS {
-        let node = match client.get_node(id, true) {
-            Ok(node) => node,
-            Err(error) if error.is_unreached() => return Err(MarkStays::Waiting),
-            Err(_) => return Err(MarkStays::Refused(REFUSED.to_owned())),
-        };
+        let node = client.get_node(id, true).map_err(|error| stays(&error))?;
         let Some(image) = node.map(|node| node.image).filter(marked_image) else {
             return Ok(());
         };
@@ -387,13 +400,7 @@ fn unmark(client: &GraphClient, id: &str) -> Result<(), MarkStays> {
                 None,
             )
             .map_err(|refusal| MarkStays::Refused(refusal.to_string()))?;
-        let applied = client.apply(&change).map_err(|error| {
-            if error.is_unreached() {
-                MarkStays::Waiting
-            } else {
-                MarkStays::Refused(REFUSED.to_owned())
-            }
-        })?;
+        let applied = client.apply(&change).map_err(|error| stays(&error))?;
         match applied.outcome {
             Ok(GraphOutcome::Accepted { .. }) => return Ok(()),
             // It moved meanwhile: read it again.
@@ -464,17 +471,17 @@ impl NodeMarks {
         Ok(sending)
     }
 
-    /// The nodes this device knows to name `entry`, archived and merged ones
-    /// too.
+    /// The marked nodes this device knows to name `entry`, archived and merged
+    /// ones too: the server names one of an entry's nodes at most.
     fn naming(&self, entry: &str) -> BTreeSet<String> {
         let names = file_ref::text(&self.source.database, entry);
         self.source
             .replica
             .query(
                 "SELECT id FROM kg_nodes WHERE graph = ?1 AND kind = 'Resource' \
-                 AND json_valid(properties) \
+                 AND instr(properties, ?3) > 0 AND json_valid(properties) \
                  AND json_extract(properties, '$.\"$locator\".locator') = ?2",
-                &[json!(self.source.database), json!(names)],
+                &[json!(self.source.database), json!(names), json!(WRITTEN)],
             )
             .unwrap_or_default()
             .iter()
@@ -502,13 +509,26 @@ fn turn(
 
 impl WrittenMarks for NodeMarks {
     fn take_away(&self, entry_id: &str) -> Result<(), MarkStays> {
-        let queue = self.queue()?;
-        if let Some(queue) = &queue {
+        // Only a graph the server granted whole can say that it declares no
+        // such name; then none of its nodes carries the mark, sent or not. Its
+        // rows come in the same round as a put's receipt, so what changed
+        // before the bytes landed is here at the second look.
+        let graph = Graph::new(self.source.replica.as_ref(), &self.source.database);
+        let whole = self
+            .source
+            .replica
+            .granted("kg_nodes", GRAPH_VARIABLE)
+            .is_ok_and(|granted| granted.contains(&self.source.database));
+        if whole && !graph.declares(WRITTEN) {
+            return Ok(());
+        }
+        let linked = self.source.replica.state().link == LinkState::Connected;
+        if let Some(queue) = &self.queue()? {
             let mut sending = {
                 let _keeping = turn(&crate::module::KEEPING)?;
                 self.strike_waiting(queue, entry_id)?
             };
-            if sending {
+            if sending && linked && queue.gate().is_ok() {
                 // Whatever is on its way arrives first, then loses its mark.
                 let _sending = turn(&crate::module::SENDING)?;
                 crate::module::pass(queue, &self.source);
@@ -518,13 +538,7 @@ impl WrittenMarks for NodeMarks {
                 return Err(MarkStays::Waiting);
             }
         }
-        let graph = Graph::new(self.source.replica.as_ref(), &self.source.database);
-        let known = graph.ready();
-        if known && !graph.declares(WRITTEN) {
-            // No node of this domain can carry the mark.
-            return Ok(());
-        }
-        if self.source.replica.state().link != LinkState::Connected {
+        if !linked {
             return Err(MarkStays::Waiting);
         }
         let client = GraphClient::new(self.source.clone());
@@ -535,11 +549,10 @@ impl WrittenMarks for NodeMarks {
                     .filter_map(|row| row.get("node_id").and_then(Value::as_str))
                     .map(str::to_owned),
             ),
-            Err(error) if error.is_unreached() => return Err(MarkStays::Waiting),
             // Somebody this domain's graph is not shown to: nobody takes
             // their save for the words of the domain's own person.
-            Err(_) if !known => return Ok(()),
-            Err(_) => return Err(MarkStays::Refused(REFUSED.to_owned())),
+            Err(error) if is_refusal(&error) && !whole && nodes.is_empty() => return Ok(()),
+            Err(error) => return Err(stays(&error)),
         }
         nodes.iter().try_for_each(|node| unmark(&client, node))
     }

@@ -554,8 +554,10 @@ async function putNew(
   bytes: Uint8Array,
 ): Promise<{ made: CreatedItem; outcome: string }> {
   const listed = await client.call("files.ls", { target, entry: folder.entryId });
-  const folded = name.toLowerCase();
-  const collision = readListedEntries(listed).find((e) => e.name.toLowerCase() === folded);
+  // As the drive compares names: one written in another Unicode form is the same.
+  const fold = (one: string) => one.normalize("NFC").toLowerCase();
+  const folded = fold(name);
+  const collision = readListedEntries(listed).find((e) => fold(e.name) === folded);
   if (collision !== undefined) {
     throw new Error(
       waits
@@ -612,7 +614,7 @@ export async function createDriveFile(
       ...(to.meantFor === null ? {} : { target: to.meantFor }),
       ...(begun ? { written: true } : {}),
     });
-    return { ...made, ...placed };
+    return { ...made, ...placedFor(placed, to.meantFor) };
   }
 
   // Pure graph collection fallback (no backing drive directory).
@@ -634,6 +636,12 @@ export async function createDriveFile(
     nodeId: createdNode,
     path: null,
   };
+}
+
+/** `placed`, saying too that the place it was made on is not kept where the map did not take it. */
+function placedFor<P extends { notice?: string }>(placed: P, meantFor: string | null): P {
+  if (meantFor === null || placed.notice === undefined) return placed;
+  return { ...placed, notice: `${placed.notice} In the inbox it stands without its place then.` };
 }
 
 /** The files added, and those that were not, each with why. */
@@ -664,11 +672,12 @@ export async function addDriveFiles(
       const bytes = new Uint8Array(await file.arrayBuffer());
       const { made } = await putNew(client, target, to, name, bytes);
       const meant = to.meantFor === null ? {} : { target: to.meantFor };
-      added.items.push(
-        made.proposed
-          ? made
-          : { ...made, ...(await placeOnMap(client, target, made.entryId, undefined, meant)) },
-      );
+      if (made.proposed) {
+        added.items.push(made);
+        continue;
+      }
+      const placed = await placeOnMap(client, target, made.entryId, undefined, meant);
+      added.items.push({ ...made, ...placedFor(placed, to.meantFor) });
     } catch (error: unknown) {
       logDriveAction(error);
       const why = actionErrorSentence(error, "keeper could not add this file.");

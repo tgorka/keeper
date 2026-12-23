@@ -3005,15 +3005,19 @@ tied to the place it was made on by `keeper:target`; `Put it there now` skips th
 
 - **Only the map's own `New file` sets it**, in `graph.edit`'s `add_entry`, and Rust decides: the caller is
   keeper's window, the domain is the person's own (by the kept accounts view and its directory) or shared, it
-  declares the name, the file is Markdown or plain text, and the drive holds the very bytes the editor wrote. Any
-  doubt leaves the mark out. The command line, the socket and every other window of a program set none, named or not:
-  `graph.apply`, `graph.enqueue`, `graph.propose` and `graph.edit` refuse, also an edit that only brings an
-  archived marked node back.
+  declares the name, the file is Markdown or plain text, and its first and only bytes are the ones the editor
+  wrote, so that undoing a later save never brings others back under the mark. Any doubt leaves the mark out. For the
+  command line and the socket `graph.apply`, `graph.enqueue`, `graph.propose` and `graph.edit` refuse it, named or
+  not, also an edit that only brings an archived marked node back. A reversal is the server's to judge (D-59).
 - **A put says whether keeper's editor wrote its bytes**, and one that does not say so, an older keeper's in the
   queue too, takes the mark away first (`keeper_ports::written`). It asks the server, not this device's rows,
   which may be behind. Until the mark is gone nothing is uploaded; the put waits in the queue and asks again at
   each attempt, so the order holds when keeper stops in between. When the bytes are there it asks once more, for a
-  node another device made meanwhile.
+  node another device made meanwhile, and the put is not let go of before that is answered. A server's own error is
+  no answer, and a refusal keeps the person's bytes in the queue. Rows that say no such name is declared are believed
+  only of a graph that is here whole.
+- **An approved proposal takes no mark.** Its bytes are the proposer's by its event, and one such save makes the file
+  outside content for good, whatever the mark says.
 - **A queued mark carries the content it was made over** (`graph_written` in the graph's queue file, version 4).
   It is struck before the send when the file holds something else, the edit waits while that cannot be said, and
   the file is looked at again when the node has arrived, by the next run of keeper if this one ended.

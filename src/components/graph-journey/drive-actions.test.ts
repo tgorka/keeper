@@ -678,6 +678,28 @@ describe("something new in a drive with an inbox", () => {
     expect(refused[1].why).toMatch(/too large/);
   });
 
+  it("says that the place is lost where the map did not take the item", async () => {
+    const drive = shapedDrive();
+    const call = drive.client.call;
+    drive.client.call = vi.fn(async (op: string, input: unknown) =>
+      op === "graph.edit"
+        ? { ok: false, kept: false, sentence: "Not here yet." }
+        : call(op as never, input as never),
+    ) as unknown as CoreClient["call"];
+    const made = await createDriveFile(drive.client, DOMAIN, "notes", "Idea");
+    expect(made.notice).toMatch(/Not here yet\. In the inbox it stands without its place then\.$/);
+    const now = await createDriveFile(drive.client, DOMAIN, "notes", "Idea", { now: true });
+    expect(now.notice).not.toMatch(/inbox/);
+  });
+
+  it("never writes over a name that is the same in another Unicode form", async () => {
+    const drive = shapedDrive({ taken: "Cafe\u0301.md" });
+    await expect(createDriveFile(drive.client, DOMAIN, "notes", "Caf\u00e9")).rejects.toThrow(
+      /already waits/,
+    );
+    expect(drive.puts()).toEqual([]);
+  });
+
   it("puts it there now, with no target, when that is chosen", async () => {
     const drive = shapedDrive();
     await createDriveFile(drive.client, DOMAIN, "notes", "Idea", { now: true });

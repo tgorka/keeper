@@ -17,6 +17,8 @@ export type InboxList = (typeof INBOX_LISTS)[number];
 const MODULE = "keeper:module=inbox";
 const TARGET = "keeper:target";
 const DIRECTORY = "okf:directory";
+/** The most rows one query answers. */
+const MOST_TARGETS = 1_000;
 
 /** One folder of a drive, as the drive lists it. */
 export interface InboxFolder {
@@ -148,6 +150,7 @@ async function targets(client: CoreClient, at: DomainVm) {
   const answer = await client.call("graph.cypher", {
     target: { server: at.server, domain: at.domain },
     query: `MATCH (item)-[:\`${TARGET}\`]->(place) RETURN item, place`,
+    limit: MOST_TARGETS,
   });
   const by = new Map<string, { nodeId: string; title: string }>();
   for (const [item, place] of answer.rows) {

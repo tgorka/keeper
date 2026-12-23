@@ -33,6 +33,10 @@ enum Line {
     CutAfter,
     /// Every command is refused.
     Refuses,
+    /// The server answers every question with an error of its own.
+    Stumbles,
+    /// The graph is not shown to this person.
+    Hidden,
 }
 
 type Image = Map<String, Value>;
@@ -124,6 +128,18 @@ impl Hq {
         params: &Value,
     ) -> Result<Vec<Image>, ReplicaError> {
         let held = self.0.lock().expect("held");
+        let error = |code: &str| {
+            Err(ReplicaError::Remote {
+                code: code.into(),
+                message: operation.to_owned(),
+                retryable: false,
+            })
+        };
+        match held.line {
+            Line::Stumbles => return error("http_502"),
+            Line::Hidden => return error("forbidden"),
+            _ => {}
+        }
         Ok(match operation {
             "graph.get_node" => {
                 let node = held.nodes.get(params["id"].as_str().expect("an id"));
@@ -265,6 +281,7 @@ fn again(w: World, hq: &Arc<Hq>, link: LinkState) -> World {
     let World { dir, replica, .. } = w;
     let mut recording = Recording::new(Arc::clone(&replica), link);
     recording.hq = Some(Arc::clone(hq));
+    recording.graphs = vec![DB.to_owned()];
     recording.directories = vec![DB.to_owned()];
     composed(dir, replica, recording, kinds("personal"))
 }
@@ -373,6 +390,45 @@ async fn a_mark_that_may_stand_is_never_said_to_be_gone() {
         matches!(first, Ok(()) | Err(MarkStays::Waiting)),
         "{first:?}"
     );
+    assert_eq!(take_away(&w).await, Ok(()));
+    assert!(hq.marked().is_empty());
+}
+
+/// A server that stumbles has not refused: the bytes wait, and are not lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_servers_own_error_is_asked_again() {
+    let hq = Hq::new();
+    let w = linked(&hq, LinkState::Connected);
+    hq.made_elsewhere(900, "active");
+    hq.line(Line::Stumbles);
+    assert_eq!(take_away(&w).await, Err(MarkStays::Waiting));
+    hq.line(Line::Holds);
+    assert_eq!(take_away(&w).await, Ok(()));
+    assert!(hq.marked().is_empty());
+}
+
+/// Rows of the graph that are here in part prove nothing: without the grant
+/// of the whole, a missing definition is asked about. Only somebody the graph
+/// is not shown to goes on without an answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_graph_that_is_not_here_whole_is_asked_about() {
+    let hq = Hq::new();
+    let mut w = window("personal", &["ana"]);
+    let gone = |n: u32| RowOp::Delete {
+        table: "kg_nodes".into(),
+        row_id: id(n),
+        base_version: None,
+    };
+    w.replica.mutate(vec![gone(32)]).expect("not pulled yet");
+    let mut recording = Recording::new(Arc::clone(&w.replica), LinkState::Connected);
+    recording.hq = Some(Arc::clone(&hq));
+    w.recording = Arc::new(recording);
+    hq.made_elsewhere(900, "active");
+    hq.line(Line::Stumbles);
+    assert_eq!(take_away(&w).await, Err(MarkStays::Waiting));
+    hq.line(Line::Hidden);
+    assert_eq!(take_away(&w).await, Ok(()));
+    hq.line(Line::Holds);
     assert_eq!(take_away(&w).await, Ok(()));
     assert!(hq.marked().is_empty());
 }

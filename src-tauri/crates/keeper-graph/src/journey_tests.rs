@@ -1199,6 +1199,8 @@ pub(crate) struct Recording {
     pub(crate) hq: Option<Arc<crate::written::tests::Hq>>,
     /// The directories granted beside the replica's own.
     pub(crate) directories: Vec<String>,
+    /// The graphs granted and pulled beside the replica's own.
+    pub(crate) graphs: Vec<String>,
     commands: Mutex<Vec<(String, Value)>>,
     queries: AtomicUsize,
 }
@@ -1211,6 +1213,7 @@ impl Recording {
             serve: None,
             hq: None,
             directories: Vec::new(),
+            graphs: Vec::new(),
             commands: Mutex::new(Vec::new()),
             queries: AtomicUsize::new(0),
         }
@@ -1297,6 +1300,9 @@ impl Replica for Recording {
         let mut granted = self.inner.granted(table, variable)?;
         if table == "actors" {
             granted.extend(self.directories.clone());
+        }
+        if table == "kg_nodes" {
+            granted.extend(self.graphs.clone());
         }
         Ok(granted)
     }

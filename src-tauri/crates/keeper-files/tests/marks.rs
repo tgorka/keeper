@@ -431,3 +431,113 @@ fn without_the_graph_a_marked_note_is_not_replaced() {
     dev.replica.hold_mark(DOMAIN, "another");
     assert_eq!(world.holds(), cid(THEIRS));
 }
+
+/// Such a device asks the server where the domain declares the mark: its rows
+/// may be behind. No answer is none.
+#[test]
+fn without_the_graph_nobodys_answer_is_no_leave() {
+    let world = Arc::new(world());
+    let dev = device(&world, &[]);
+    let files = files(&world, &dev.replica, dev.state.path(), &dev.now, None);
+    dev.replica.hold_name(DOMAIN, "keeper:written");
+    let before = world.store.store_bytes_received();
+    let file = dev.source(THEIRS);
+    let put = files.put(&file, &note(), &mut |_| {}).expect("a put");
+    assert_eq!((put.outcome, put.held), (PutOutcome::Queued, true));
+    assert_eq!(world.store.store_bytes_received(), before);
+    assert_eq!(world.holds(), cid(MINE));
+}
+
+/// Refused only when it was asked again: the person's bytes stay in the queue,
+/// and go when the mark does. They are never let go of for it.
+#[test]
+fn a_waiting_put_that_is_refused_keeps_the_persons_bytes() {
+    let world = Arc::new(world());
+    let dev = device(&world, &[At::Live]);
+    dev.graph.stays(Some(MarkStays::Waiting));
+    dev.save(THEIRS);
+    dev.write_back();
+    dev.graph
+        .stays(Some(MarkStays::Refused("not now".to_owned())));
+    for _ in 0..3 {
+        dev.files.flush().expect("a flush");
+        dev.write_back();
+    }
+    assert_eq!(world.holds(), cid(MINE));
+    let waiting = dev.files.pending().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].refused.as_deref(), Some("not now"));
+    dev.graph.stays(None);
+    dev.files.flush().expect("a flush");
+    assert_eq!(world.holds(), cid(THEIRS));
+    assert!(!dev.graph.marked());
+}
+
+/// The bytes are there and the mark is refused afterwards: the put is not
+/// forgotten, sends nothing again, and takes the mark as soon as it can.
+#[test]
+fn a_mark_refused_after_the_bytes_landed_is_not_forgotten() {
+    struct Late(Arc<Graph>);
+    impl WrittenMarks for Late {
+        fn take_away(&self, entry: &str) -> Result<(), MarkStays> {
+            if self.0.world.holds() == cid(THEIRS) {
+                self.0.stays(Some(MarkStays::Refused("not now".to_owned())));
+            }
+            self.0.take_away(entry)
+        }
+    }
+    let world = Arc::new(world());
+    let dev = device(&world, &[]);
+    let files = files(&world, &dev.replica, dev.state.path(), &dev.now, None)
+        .with_marks(Arc::new(Late(Arc::clone(&dev.graph))));
+    let file = dev.source(THEIRS);
+    let put = files.put(&file, &note(), &mut |_| {}).expect("a put");
+    assert_eq!(put.outcome, PutOutcome::Sent);
+    dev.graph.marks.lock().unwrap().insert(At::Elsewhere);
+    let commands = world.server.commands();
+    files.flush().expect("a flush");
+    let waiting = files.pending().unwrap();
+    assert!(waiting.len() == 1 && waiting[0].landed);
+    dev.graph.stays(None);
+    let dev = dev.again(&world);
+    dev.files.flush().expect("a flush");
+    assert!(!dev.graph.marked() && dev.files.pending().unwrap().is_empty());
+    assert_eq!(world.server.commands(), commands, "sent once");
+}
+
+/// A put that waits for its file's mark holds nothing else up.
+#[test]
+fn a_put_that_waits_for_a_mark_lets_the_others_go() {
+    struct OneStays(String);
+    impl WrittenMarks for OneStays {
+        fn take_away(&self, entry: &str) -> Result<(), MarkStays> {
+            if entry == self.0 {
+                Err(MarkStays::Waiting)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let world = Arc::new(world());
+    let root = world.server.entry(&world.note).unwrap().parent_id;
+    let size = u64::try_from(MINE.len()).unwrap();
+    let cid_mine = world.store.seed(MINE);
+    let other = world
+        .server
+        .create_file("ana", &root, "Other.md", &cid_mine, size);
+    let dev = device(&world, &[]);
+    let files = files(&world, &dev.replica, dev.state.path(), &dev.now, None)
+        .with_marks(Arc::new(OneStays(world.note.clone())));
+    let file = dev.source(THEIRS);
+    assert!(files.put(&file, &note(), &mut |_| {}).unwrap().held);
+    dev.replica.set_online(false);
+    let second = Target::Entry(other.clone());
+    let put = files.put(&file, &second, &mut |_| {}).expect("a put");
+    assert_eq!((put.outcome, put.held), (PutOutcome::Queued, false));
+    dev.replica.set_online(true);
+    let reports = files.flush().expect("a flush");
+    assert_eq!(reports.len(), 2);
+    let entry = world.server.entry(&other).unwrap();
+    assert_eq!(entry.content_id, Some(cid(THEIRS)));
+    assert_eq!(world.holds(), cid(MINE));
+}

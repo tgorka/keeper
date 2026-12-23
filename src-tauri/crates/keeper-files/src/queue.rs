@@ -89,7 +89,7 @@ pub struct Pending {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recreates: bool,
     /// What the server last answered when it refused this conflict copy or
-    /// re-created file (119.3). It stays in the queue and is sent again by
+    /// re-created file (119.3), or why its file's mark was not taken away. It stays in the queue and is sent again by
     /// every flush: the person's bytes are never settled away, and the
     /// card names the path while it waits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,6 +99,11 @@ pub struct Pending {
     /// own writing off its file before it sends anything.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub written: bool,
+    /// The server took these bytes, and the mark that they are the person's
+    /// own may stand over them: nothing is sent any more, and the put is let
+    /// go of only once that mark is off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub landed: bool,
 }
 
 impl Pending {

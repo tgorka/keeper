@@ -740,6 +740,14 @@ async fn nothing_but_a_note_begun_here_is_marked() {
         .expect("replaced");
     unmarked(w, begun(ITEM)).await;
 
+    // An upload was there first, and the editor's bytes went over it: undone,
+    // it would stand under the mark.
+    let w = window("personal", &["ana"]);
+    w.replica
+        .mutate(vec![holds_item(BEGUN, 2)])
+        .expect("replaced");
+    unmarked(w, begun(ITEM)).await;
+
     let w = window("personal", &["ana"]);
     let gone = RowOp::Delete {
         table: "kg_nodes".into(),
@@ -766,12 +774,24 @@ async fn nothing_but_a_note_begun_here_is_marked() {
     ));
     ops.push(reference(ITEM - E, "Resource"));
     w.replica.mutate(ops).expect("imported");
+    // It is told its place all the same, once, and nothing else.
     let answer = w.edit(begun(ITEM)).await;
-    assert!(
-        answer.ok && !answer.kept && answer.sentence == UNCHANGED,
-        "{answer:?}"
+    assert!(answer.kept, "{answer:?}");
+    let all = w.waiting().await;
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(
+        (&all[0]["type"], &all[0]["from_id"], &all[0]["to_id"]),
+        (
+            &json!("keeper:target"),
+            &json!(id(ITEM - E)),
+            &json!(id(NOTES))
+        )
     );
-    assert!(w.waiting().await.is_empty());
+    let again = w.edit(begun(ITEM)).await;
+    assert!(
+        again.ok && !again.kept && again.sentence == UNCHANGED,
+        "{again:?}"
+    );
 
     // A group's member may mark a note there: no reader takes it for more.
     let w = window("group", &["ana", "ben"]);
