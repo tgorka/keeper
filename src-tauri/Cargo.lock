@@ -4327,6 +4327,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-calendar"
+version = "0.14.4"
+dependencies = [
+ "chrono",
+ "keeper-calendar-api",
+ "keeper-runtime-api",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "keeper-calendar-api"
+version = "0.14.4"
+dependencies = [
+ "keeper-runtime-api",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "keeper-cli"
 version = "0.14.4"
 dependencies = [
@@ -4341,6 +4362,7 @@ dependencies = [
  "keeper-accounts",
  "keeper-accounts-api",
  "keeper-app-api",
+ "keeper-calendar-api",
  "keeper-companion-api",
  "keeper-core",
  "keeper-core-adapter",
@@ -4537,6 +4559,8 @@ dependencies = [
  "keeper-accounts",
  "keeper-accounts-api",
  "keeper-app-api",
+ "keeper-calendar",
+ "keeper-calendar-api",
  "keeper-companion",
  "keeper-companion-api",
  "keeper-core",
@@ -4560,6 +4584,7 @@ dependencies = [
  "keeper-search",
  "keeper-sessions-api",
  "keeper-settings",
+ "keeper-settings-api",
  "keeper-t3",
  "keeper-testkit",
  "keeper-wire",

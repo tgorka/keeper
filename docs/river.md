@@ -11,6 +11,7 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 | Place | Lives on | On its flag | On its stone |
 | --- | --- | --- | --- |
 | Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose the drive, start, pause, finish; what was recorded |
+| Calendar | the drives' module `calendar` | how many events are today | the days of every drive's calendars: a day, a week or a month, and the way from them; an event opens its page. Only where a drive has the module ([calendar.md](calendar.md)) |
 | Messages | a stone of its own | unread, or who needs an answer | chats and agent conversations; each opens where it is read |
 | Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
@@ -70,7 +71,7 @@ registry, called after the module:
 | `node/settings/v1` | `<module>.settings` | its settings |
 | `node/open/v1` | `<module>.open` | how it opens a node; the only one that draws |
 
-Views are mounted today, Recordings is the first; the other three are declared, and nothing asks for their fills yet. All
+Views are mounted today, of Recordings and the Calendar; the other three are declared, and nothing asks for their fills yet. All
 four hand a fill the same `NodeSlotProps`: the `module`, the `space` it stands in, the nodes that hold its `settings`, and
 in `at` its node in each drive that has one. To add a module:
 

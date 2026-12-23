@@ -121,6 +121,8 @@ keeper-companion-api = { path = "../keeper-companion-api" }
 # The messages module's catalogue (D-53) for the snapshot: composed where the
 # companion's is, never by keeper-cli.
 keeper-messages-api = { path = "../keeper-messages-api" }
+# The calendar module's catalogue (D-62), as the messages module's.
+keeper-calendar-api = { path = "../keeper-calendar-api" }
 # E02 (A2UI/AD-12): the process tests list the real a2ui module over one real
 # store behind a real socket, as the shell does. Dev-only: keeper-cli's
 # normal tree holds no A2UI crate (`bun run check:cli-a2ui-free`).

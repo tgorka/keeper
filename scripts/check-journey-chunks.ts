@@ -97,6 +97,7 @@ export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string 
 export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
   { name: "Companion", module: /\/src\/lib\/places\/companion\.tsx$/ },
   { name: "People", module: /\/src\/lib\/places\/people\.tsx$/ },
+  { name: "Calendar", module: /\/src\/lib\/places\/calendar\.tsx$/ },
   { name: "Modules' nodes", module: /\/src\/lib\/places\/follow-nodes\.ts$/ },
 ];
 

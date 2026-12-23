@@ -6,7 +6,7 @@
 //! the shell's `setup`, switch on or off; so does keeper's window attached
 //! to `keeperd`) binds the one list — the `graph` module, worker-free, over
 //! `Hq::sources()` with the person as caller, and the `accounts`, `jobs`,
-//! `files`, `notes` (and, with an `Hq`, `sessions`, `agents`, `hq`) modules
+//! `files`, `notes`, `calendar` (and, with an `Hq`, `sessions`, `agents`, `hq`) modules
 //! over the same domains — and binds it again whenever the paired server,
 //! the `Hq` or its domains change ([`DomainsKey`]). Each binding is the live
 //! runtime for the shell and the socket. [`Core::follow_switch`] only starts
@@ -223,6 +223,7 @@ pub(crate) struct Domains {
     jobs: Vec<keeper_jobs::module::JobsBinding>,
     files: keeper_files::module::FilesModule,
     notes: keeper_core_adapter::notes::NotesModule,
+    calendar: keeper_calendar::module::CalendarModule,
     hq: Option<(Arc<Hq>, String)>,
 }
 
@@ -257,6 +258,8 @@ impl Domains {
             // the ticked vaults, and the listed domains' agent sessions over
             // the `Hq` the Agents window reads.
             Arc::new(self.notes),
+            // The agenda files of each domain's drive, by day (D-62).
+            Arc::new(self.calendar),
         ];
         if let Some((hq, server)) = self.hq {
             modules.push(Arc::new(
@@ -428,6 +431,7 @@ fn bind(
             move || reached_vaults(slot, &relayed, host_vaults.as_ref())
         }),
     );
+    let calendar = crate::calendar::module(shell, hq.as_ref(), &server, &sources);
     let (info, graph) = graph_searching(&server, state, sources, Some(search), Some(files.texts()));
     // Story 123.7: the accounts module reads the view keeper-core keeps under
     // the data directory for this device's agents server.
@@ -447,6 +451,7 @@ fn bind(
         jobs,
         files,
         notes,
+        calendar,
         hq: hq.map(|hq| (hq, server)),
     };
     (info, domains, host)

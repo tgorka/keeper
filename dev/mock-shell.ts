@@ -53,7 +53,7 @@ import {
   TRIAGE_TITLE,
 } from "@/components/a2ui/fixtures";
 import { CATALOGUE_DIGEST, type CoreFrame } from "@/lib/core";
-import type { Cypher } from "@/lib/core/gen/operations";
+import type { CalendarDaysInput, Cypher } from "@/lib/core/gen/operations";
 import type {
   AccountDeviceVm,
   AccountOffersVm,
@@ -186,6 +186,7 @@ import SHELL_REGISTRY_SNAPSHOT from "../catalogue/shell-registry.json";
 // docs rather than holding a third copy.
 import ANDROID_DOC from "../docs/android.md?raw";
 import IOS_DOC from "../docs/ios.md?raw";
+import { calendarDays } from "./calendar-fixture";
 import { companionFake } from "./companion-fixture";
 import photoFixture from "./fixtures/agent-photo.png";
 import photoThumbnail from "./fixtures/agent-photo-thumbnail.png";
@@ -10293,7 +10294,7 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  * `graph.view_node`, `graph.find`, `graph.edit` and the `graph.watch` stream. An edit kept in the
  * queue is accepted 1.5 s later with a watch tick, as the server's answer would land.
  * `?river=drives` holds its three drives, one map of them; `?river=modules` two drives of modules
- * that each name in their own way; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
+ * that each name in their own way, with an agenda each (`dev/calendar-fixture.ts`); `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
  * this device does; `?door=web` answers every edit as a proposal (E02-REQ-31).
  *
  * The search bar's `graph.search` answers over it too (`dev/river-search-fixture.ts`):
@@ -10407,6 +10408,9 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     }
     if (operation.startsWith("companion.")) {
       return companionCall(operation, payload.input);
+    }
+    if (operation === "calendar.days") {
+      return calendarDays(payload.input as CalendarDaysInput) ?? Promise.reject(unknownOperation());
     }
     if (operation.startsWith("messages.")) {
       return messagesCall(operation, payload.input) ?? Promise.reject(unknownOperation());

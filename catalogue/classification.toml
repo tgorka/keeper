@@ -694,3 +694,10 @@ change = "enum"
 reviewer = "river file actions, Opus 5.6 implementer; independent review by a second lane (R-HQ-18) recorded in the pull request"
 reason = "write: three more kinds of the person's edit, what a drive's file did said to the graph: add_entry (a new entry's node, the collections above it that are missing, and what a document's own text gives), sync_document (a saved document's title, description, tags, properties and links, only where the node still holds what the file said before) and archive_tree (a deleted folder's node with what only it holds). The manifest is read from the replica, never from the caller; an entry in an outside-content zone gives nothing but its place. Only the person asks for them: a wire caller's is refused at graph.edit and at graph.propose alike; proposal and wire_forbid unchanged"
 sha256 = "234a6b35b78d348af081e2a649d8ee0f44064ffb6893404f37ec07d197b13f6d"
+
+[[classified]]
+id = "calendar.days"
+change = "added"
+reviewer = "graph-modules E10 S1, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "read: the events of one named domain's agenda files by day (D-62), at most 62 days, 64 calendars and 4 MiB a file; a month only on the server is fetched into the file cache as files.get does, under the same download grant; whether a cancelled event is tied and whether its connection is late are read from that domain's rows alone; no node, job or file is written; titles and places are one line of other people's text, addresses https alone, and the people invited are left out; scope Domain, so an unlisted domain answers the bytes of an unknown one; proposal \"none\", wire_forbid []"
+sha256 = "02260825b9717f259f6bbd72324dfb46a0d6c7e4658859107f9975dad558de4c"
