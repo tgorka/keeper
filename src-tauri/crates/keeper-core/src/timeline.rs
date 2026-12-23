@@ -865,6 +865,7 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
             Shows::Room => None,
             Shows::Thread(root) => Some(threads::name_of(&account_id, &room_id_str, root.as_str())),
         },
+        given_back: Vec::new(),
     };
     if !sink(first) {
         tracing::info!(room_id = %room_id, "timeline channel closed before first batch");

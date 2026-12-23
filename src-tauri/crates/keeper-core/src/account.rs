@@ -81,6 +81,7 @@ use crate::vm::{
     TypistVm,
 };
 
+mod in_hand;
 mod inbox_owners;
 pub(crate) mod lifetime;
 // Whether a bridge made a room, and who is a stand-in: one answer for all of it.
@@ -449,12 +450,12 @@ async fn run_outbox_scheduler(
     // would only add contention).
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     sweep_staged(&data_dir);
-    // Ids handed to the SDK send queue whose `outbox` row delete has not yet succeeded.
-    // A row here is already durable in the SDK queue, so it must be re-*deleted*, never
-    // re-*dispatched* — otherwise a transient delete failure (e.g. `SQLITE_BUSY` under
-    // WAL contention) would re-send the same body every tick. This in-memory set bounds
-    // duplicates to a genuine crash/abort (which clears it), preserving at-least-once.
-    let mut awaiting_delete: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // A row handed to the SDK send queue whose delete has not yet succeeded is
+    // remembered as sent ([`in_hand::sent`]): it is already durable in the SDK queue, so
+    // it must be re-*deleted*, never re-*dispatched* — otherwise a transient delete
+    // failure (e.g. `SQLITE_BUSY` under WAL contention) would re-send the same body
+    // every tick — and Undo must not give it back. In memory, so duplicates are bounded
+    // to a genuine crash, preserving at-least-once.
     // A row whose dispatch failed waits before it is tried again, doubling from
     // one tick to a minute: a refusal that does not go away (a room the account
     // has left) was retried every tick, four warnings a second for as long as
@@ -482,9 +483,9 @@ async fn run_outbox_scheduler(
             if backoff.get(&row.id).is_some_and(|(_, next)| now < *next) {
                 continue;
             }
-            if awaiting_delete.contains(&row.id) {
+            if in_hand::was_sent(&row.id) {
                 if registry::delete_outbox(&data_dir, &row.id).is_ok() {
-                    awaiting_delete.remove(&row.id);
+                    in_hand::gone(&row.id);
                     if let Some(file) = &row.attachment {
                         unstage(&file.path);
                     }
@@ -503,6 +504,11 @@ async fn run_outbox_scheduler(
             // A row of a thread, or a reply to a message of one, goes to that thread,
             // never to the room in its place (D-52). While keeper cannot tell, the row
             // stays held, to be undone.
+            // Of an original that is gone nobody is asked again, on this run or the next:
+            // the answer stays the same, and the row waits for the person's Undo.
+            if row.stuck == Some(HeldStuck::AnsweredGone) {
+                continue;
+            }
             let place = goes_to(&client, &parsed_room, &row).await;
             let stuck = match &place {
                 Ok(_) => None,
@@ -538,6 +544,17 @@ async fn run_outbox_scheduler(
                     continue;
                 }
             };
+            // All of that took time, in which the person may have taken the message back:
+            // from here on the row is this loop's alone, if it is still there.
+            let _in_hand = in_hand::take(&row.id).await;
+            match registry::held_row(&data_dir, &row.id) {
+                Ok(Some(_)) => {}
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(account_id = %account_id, error = %e, "outbox scheduler: could not read a row again; retrying next tick");
+                    continue;
+                }
+            }
             // Dispatch-then-delete: hand to the SDK send queue (which persists it),
             // then remove the row. A dispatch error is best-effort — leave the row to
             // retry next tick rather than deleting an undispatched message.
@@ -548,7 +565,7 @@ async fn run_outbox_scheduler(
                     if let Err(e) = registry::delete_outbox(&data_dir, &row.id) {
                         // Handed off but not yet deleted: remember it so the next tick
                         // retries the delete instead of re-dispatching a duplicate.
-                        awaiting_delete.insert(row.id.clone());
+                        in_hand::sent(&row.id);
                         tracing::warn!(account_id = %account_id, error = %e, "outbox scheduler: dispatched but could not delete row; will retry delete");
                     } else if let Some(file) = &row.attachment {
                         // Only once the row is gone: a row that outlives a crash
@@ -573,6 +590,10 @@ async fn run_outbox_scheduler(
         }
     }
 }
+
+/// How long Undo waits for a message that is just being sent, before it says that it
+/// could not take it back.
+const UNDO_WAITS: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The event as `stored`, which keeper wrote.
 fn stored_event(stored: &str) -> Result<OwnedEventId, SendError> {
@@ -717,10 +738,16 @@ async fn shown_reply(
     })
 }
 
-/// Where a held attachment's copy is staged (Story 101.3): one folder per
-/// held row under the data directory.
-fn staging_dir(data_dir: &Path, id: &str) -> PathBuf {
-    data_dir.join("outbox-files").join(id)
+/// The folders held attachments' copies are staged in (Story 101.3), under the data
+/// directory: for the room, and for what needs a thread ([`registry::OutboxRow::needs_thread`]).
+/// A keeper from before threads clears the first of what its own outbox does not name.
+const STAGED_IN: [&str; 2] = ["outbox-files", "thread-files"];
+
+/// Where a held attachment's copy is staged: one folder per held row.
+fn staging_dir(data_dir: &Path, row: &registry::OutboxRow) -> PathBuf {
+    let [room, thread] = STAGED_IN;
+    let within = if row.needs_thread() { thread } else { room };
+    data_dir.join(within).join(&row.id)
 }
 
 /// Remove a staged copy and its row's folder once it is sent. Best-effort: a
@@ -736,10 +763,9 @@ fn unstage(path: &str) {
 /// Remove staged copies no held row names any more and that are older than a
 /// day — an undone attachment's copy stays while the tray may still send it.
 fn sweep_staged(data_dir: &Path) {
-    let root = data_dir.join("outbox-files");
-    let Ok(entries) = std::fs::read_dir(&root) else {
-        return;
-    };
+    if let Err(error) = registry::forget_strange_threads(data_dir) {
+        tracing::warn!(%error, "outbox: what is held for accounts that went could not be cleared");
+    }
     let held: std::collections::HashSet<String> = match registry::list_outbox_rows(data_dir) {
         Ok(rows) => rows.into_iter().map(|row| row.id).collect(),
         Err(error) => {
@@ -748,6 +774,8 @@ fn sweep_staged(data_dir: &Path) {
         }
     };
     let day = std::time::Duration::from_secs(24 * 60 * 60);
+    let folders = STAGED_IN.map(|folder| std::fs::read_dir(data_dir.join(folder)));
+    let entries = folders.into_iter().flatten().flatten();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let old = entry
@@ -760,6 +788,24 @@ fn sweep_staged(data_dir: &Path) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+}
+
+/// Everything held for `account_id`, which is signed out: its rows, for the room, for
+/// threads and taken back, and the files staged for them. No words and no file of an
+/// account stay on this device once it is gone from it.
+pub fn forget_held(data_dir: &Path, account_id: &str) -> Result<(), CoreError> {
+    for id in registry::delete_held_of(data_dir, account_id)? {
+        for folder in STAGED_IN {
+            let staged = data_dir.join(folder).join(&id);
+            match std::fs::remove_dir_all(&staged) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    tracing::warn!(account_id = %account_id, %error, "outbox: a staged copy of a signed-out account could not be removed");
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// How long the outbox waits after a held send's `failures`-th failed dispatch:
@@ -927,6 +973,8 @@ pub struct AccountManager {
     /// The replies Undo gave back: what a reply may name though its view does
     /// not show it (D-52).
     restored_replies: restored_replies::RestoredReplies,
+    /// What was taken back in threads and the page has, by its row (D-52).
+    taken_back: threads::TakenBack,
 }
 
 /// The room list's sliding sync connection, at most 16 characters. What a server
@@ -1027,6 +1075,7 @@ impl AccountManager {
             lifetimes: AccountLifetimes::default(),
             inbox_owners: InboxOwners::default(),
             restored_replies: restored_replies::RestoredReplies::default(),
+            taken_back: threads::TakenBack::default(),
         }
     }
 
@@ -3310,10 +3359,12 @@ impl AccountManager {
             )
             .await?
         {
+            self.sent_in_thread(platform, account_id, &room_id, thread.as_ref(), true);
             return Ok(());
         }
         let thread = thread.as_ref();
         send::submit(&timeline, body, kind, thread, SendTrigger::ComposerSend).await?;
+        self.sent_in_thread(platform, account_id, &room_id, thread, true);
         tracing::info!(account_id = %account_id, room_id = %room_id, "message dispatched");
         Ok(())
     }
@@ -3403,16 +3454,16 @@ impl AccountManager {
         }
     }
 
-    /// Stage `bytes` as the held attachment `filename` of the held row `id`
+    /// Stage `bytes` as the held attachment `filename` of `row`
     /// (Story 101.3): the copy the scheduler sends and Undo hands back.
     async fn stage(
         data_dir: &Path,
-        id: &str,
+        row: &registry::OutboxRow,
         filename: &str,
         mime: &str,
         bytes: &[u8],
     ) -> Result<registry::HeldAttachment, CoreError> {
-        let dir = staging_dir(data_dir, id);
+        let dir = staging_dir(data_dir, row);
         tokio::fs::create_dir_all(&dir)
             .await
             .map_err(|e| SendError::Upload(format!("could not hold the attached file: {e}")))?;
@@ -3462,11 +3513,14 @@ impl AccountManager {
         id: &str,
     ) -> Result<crate::vm::HeldRestoreVm, CoreError> {
         let data_dir = platform.data_dir()?;
+        // The scheduler may be sending it: then it is gone once this has it.
+        let _in_hand = tokio::time::timeout(UNDO_WAITS, in_hand::take(id))
+            .await
+            .map_err(|_| SendError::Dispatch("the message is just being sent".to_owned()))?;
         // Find the row so we can restore its body; a missing row is an idempotent
         // no-op (the scheduler may have just dispatched it).
-        let row = registry::list_outbox_rows_for_account(&data_dir, account_id)?
-            .into_iter()
-            .find(|r| r.id == id);
+        let row = registry::held_row(&data_dir, id)?;
+        let row = row.filter(|row| row.account_id == account_id && !in_hand::was_sent(id));
         let Some(row) = row else {
             return Ok(crate::vm::HeldRestoreVm::default());
         };
@@ -3486,7 +3540,14 @@ impl AccountManager {
         // composer restores it. Deleting before the draft write means a crash in the
         // gap loses the row but the text is the user's own most recent intent to
         // re-type — never a silently sent message.
-        registry::delete_outbox(&data_dir, id)?;
+        // What was written in a thread is no draft of the room's (D-52): it stays in its
+        // own row, taken back, until something is sent from that thread.
+        if row.thread_root.is_some() {
+            registry::take_back(&data_dir, id)?;
+            self.taken_back.has(id);
+        } else {
+            registry::delete_outbox(&data_dir, id)?;
+        }
         // Persist the body as the room Draft best-effort: even if this write fails the
         // body is still returned below so the composer restores it live — the held text
         // is never lost to a draft-write error after the row is already gone.
@@ -3504,23 +3565,48 @@ impl AccountManager {
         }
         self.notify_outbox(account_id).await;
         tracing::info!(account_id = %account_id, room_id = %row.room_id, "held send cancelled; body restored as draft");
-        // A held reply comes back replying (Story 101.3, R432, R447): to its
-        // event, whether or not the view the Undo was pressed in still shows the
-        // original — with that item's key and what it says when it does, else
-        // with the sender and body kept when the reply was held. That it came back
-        // is remembered: the page then names the event, and Rust knows why it may.
+        Ok(self.given_back(row, pressed_in.as_deref()).await)
+    }
+
+    /// What the page gets of `row`, which the person took back, with what it answers as
+    /// `timeline` shows it.
+    ///
+    /// A held reply comes back replying (Story 101.3, R432, R447): to its event, whether
+    /// or not the view the Undo was pressed in still shows the original — with that
+    /// item's key and what it says when it does, else with the sender and body kept when
+    /// the reply was held. That it came back is remembered: the page then names the
+    /// event, and Rust knows why it may.
+    async fn given_back(
+        &self,
+        row: registry::OutboxRow,
+        timeline: Option<&Timeline>,
+    ) -> crate::vm::HeldRestoreVm {
+        let line = row.typed_line().to_owned();
+        let thread = row.thread_root.as_deref();
         let reply = match row.reply_to {
             Some(held) => {
-                self.restored_replies.keep(
-                    account_id,
-                    &row.room_id,
-                    row.thread_root.as_deref(),
-                    held.clone(),
-                );
-                let event = OwnedEventId::try_from(held.event_id.as_str()).ok();
-                let shown = match (pressed_in, event) {
-                    (Some(timeline), Some(event)) => shown_reply(&timeline, &event).await,
+                self.restored_replies
+                    .keep(&row.account_id, &row.room_id, thread, held.clone());
+                let event = stored_event(&held.event_id).ok();
+                let shown = match (timeline, &event) {
+                    (Some(timeline), Some(event)) => shown_reply(timeline, event).await,
                     _ => None,
+                };
+                // Where it stood when it was answered, else where it does now, as far as
+                // that is known here.
+                let within = match (&held.within, &shown, timeline, &event) {
+                    (registry::ReplyWithin::Unknown, Some((_, quote)), _, _)
+                        if quote.within != registry::ReplyWithin::Unknown =>
+                    {
+                        quote.within.clone()
+                    }
+                    (registry::ReplyWithin::Unknown, _, Some(timeline), Some(event)) => {
+                        match send::said_thread(timeline.room(), event).await.flatten() {
+                            Some(root) => registry::ReplyWithin::Thread(root.to_string()),
+                            None => registry::ReplyWithin::Unknown,
+                        }
+                    }
+                    _ => held.within.clone(),
                 };
                 let (key, quote) = match shown {
                     Some((key, quote)) => (Some(key), quote),
@@ -3532,12 +3618,14 @@ impl AccountManager {
                     sender: quote.sender,
                     sender_display_name: quote.sender_display_name,
                     body: quote.body,
+                    into_thread: thread.is_none()
+                        && matches!(within, registry::ReplyWithin::Thread(_)),
                 })
             }
             None => None,
         };
-        Ok(crate::vm::HeldRestoreVm {
-            line: restored,
+        crate::vm::HeldRestoreVm {
+            line,
             reply,
             attachment: row.attachment.map(|file| crate::vm::HeldFileVm {
                 path: file.path,
@@ -3545,8 +3633,8 @@ impl AccountManager {
             }),
             thread: row
                 .thread_root
-                .map(|root| threads::name_of(account_id, &row.room_id, &root)),
-        })
+                .map(|root| threads::name_of(&row.account_id, &row.room_id, &root)),
+        }
     }
 
     /// Subscribe to the held sends for one open Chat (Story 8.3). Emits an initial
@@ -3883,11 +3971,13 @@ impl AccountManager {
         let window = self.undo_window(&data_dir, account_id, &room_id).await?;
         if let (true, Some(reply)) = (window > 0, answered.reply) {
             let thread = thread.as_ref();
-            return self
-                .hold_reply(&data_dir, account_id, &room_id, thread, body, window, reply)
-                .await;
+            self.hold_reply(&data_dir, account_id, &room_id, thread, body, window, reply)
+                .await?;
+            self.sent_in_thread(platform, account_id, &room_id, thread, true);
+            return Ok(());
         }
         send::submit_reply(&timeline, in_reply_to_key, body, place.as_ref()).await?;
+        self.sent_in_thread(platform, account_id, &room_id, thread.as_ref(), true);
         tracing::info!(account_id = %account_id, room_id = %room_id, "reply dispatched");
         Ok(())
     }
@@ -3947,6 +4037,9 @@ impl AccountManager {
             answered,
             sent.is_ok(),
         );
+        if sent.is_ok() {
+            self.sent_in_thread(platform, account_id, &room_id, thread.as_ref(), true);
+        }
         sent
     }
 
@@ -4456,6 +4549,7 @@ impl AccountManager {
         let answered = self
             .answered(account_id, room_id, thread, &timeline, answers)
             .await?;
+        let words = file.caption.is_some();
         let left = self
             .hold_or_send_file(
                 platform,
@@ -4467,6 +4561,9 @@ impl AccountManager {
             )
             .await;
         self.settle(account_id, room_id, thread, answered, left.is_ok());
+        if left.is_ok() {
+            self.sent_in_thread(platform, account_id, room_id, thread, words);
+        }
         left
     }
 
@@ -4533,12 +4630,13 @@ impl AccountManager {
         }
         let caption = caption.map(str::trim).unwrap_or_default();
         let mut row = Self::held_row(account_id, room_id.as_str(), caption, window);
-        row.attachment =
-            Some(Self::stage(&data_dir, &row.id, filename, mime.as_ref(), bytes).await?);
+        // Where it goes first: that is where its copy is staged.
         row.thread_root = thread.map(ToString::to_string);
         row.reply_to = reply.cloned();
+        let staged = Self::stage(&data_dir, &row, filename, mime.as_ref(), bytes).await?;
+        row.attachment = Some(staged);
         if let Err(error) = self.hold_row(&data_dir, &row).await {
-            let _ = tokio::fs::remove_dir_all(staging_dir(&data_dir, &row.id)).await;
+            let _ = tokio::fs::remove_dir_all(staging_dir(&data_dir, &row)).await;
             return Err(error);
         }
         Ok(true)
@@ -5978,6 +6076,15 @@ impl AccountManager {
         // it is still signed in and may start again.
         let _closing = self.lifetimes.close(account_id);
         self.teardown(account_id).await;
+        // Before the account's own row goes: that one takes the held rows along, and with
+        // them the names of their files.
+        let forgotten = platform.data_dir();
+        if let Err(error) = forgotten
+            .map_err(CoreError::from)
+            .and_then(|dir| forget_held(&dir, account_id))
+        {
+            tracing::warn!(account_id = %account_id, %error, "sign-out: what was held could not be cleared");
+        }
         crate::auth::sign_out_cleanup(platform.as_ref(), account_id)?;
         Ok(())
     }
@@ -8938,6 +9045,7 @@ pub(crate) mod tests {
                 sender: "@tola:example.org".to_owned(),
                 sender_display_name: Some("Tola".to_owned()),
                 body: "Which trip first?".to_owned(),
+                into_thread: false,
             }),
             "the restored draft still names the message it answers"
         );

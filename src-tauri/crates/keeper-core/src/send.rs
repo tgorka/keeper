@@ -286,7 +286,7 @@ async fn newest_in_thread(timeline: &Timeline, root: &OwnedEventId) -> OwnedEven
 
 /// The thread the room's copy of `event` says it is in: `None` when the room has no
 /// copy, `Some(None)` when that one says no thread, as a deleted one does.
-async fn said_thread(room: &Room, event: &EventId) -> Option<Option<OwnedEventId>> {
+pub(crate) async fn said_thread(room: &Room, event: &EventId) -> Option<Option<OwnedEventId>> {
     let (cache, _handles) = room.event_cache().await.ok()?;
     let copy = cache.find_event(event).await.ok()??;
     let said = copy.raw().deserialize().ok();

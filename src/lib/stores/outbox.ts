@@ -192,6 +192,7 @@ function putBackRest(restored: HeldRestoreVm, stores: RestoreStores): void {
       eventId: reply.eventId,
       sender: reply.senderDisplayName ?? (reply.sender || REPLY_UNSHOWN_SENDER),
       bodyPreview: replyPreviewOf(reply.body),
+      intoThread: reply.intoThread,
     });
   }
   if (restored.attachment !== null) {
@@ -249,10 +250,7 @@ export async function undoHeldSend(
   }
   const thread = restored.thread ?? null;
   const place = roomKey(accountId, roomId);
-  giveBack(accountId, roomId, thread, stores, {
-    line: restored.line,
-    rest: (shown) => putBackRest(restored, shown),
-  });
+  giveBackRestored(accountId, roomId, [restored], stores);
   const { view, openBeside } = stores.timeline.getState();
   if (thread !== null && !stores.inThread && view !== null && showing.get(stores) === place) {
     // Its name is said once it is open: until then its held answers stay in the room.
@@ -261,8 +259,30 @@ export async function undoHeldSend(
 }
 
 /**
+ * Give `restored` back, each to the place it was written in: what an Undo answered, or what
+ * keeper kept of a thread since before it last quit (D-52).
+ */
+export function giveBackRestored(
+  accountId: string,
+  roomId: string,
+  restored: readonly HeldRestoreVm[],
+  stores: RestoreStores,
+): void {
+  for (const back of restored) {
+    giveBack(accountId, roomId, back.thread ?? null, stores, {
+      line: back.line,
+      rest: (shown) => putBackRest(back, shown),
+    });
+  }
+}
+
+/** Whether the person edits a sent message there: the field and what it answers are the edit's. */
+const editing = (stores: RestoreStores) => stores.composer.getState().pending?.mode === "edit";
+
+/**
  * Put `given` back into `stores` while they show the place, else on the next conversation that
- * does.
+ * does. During an edit it waits as well ({@link useHeldRestores}): the edit would swallow the
+ * text, and a reply given back would end the edit.
  */
 function giveBack(
   accountId: string,
@@ -275,7 +295,7 @@ function giveBack(
     return;
   }
   const key = placeKey(accountId, roomId, thread);
-  if (showing.get(stores) === key) {
+  if (showing.get(stores) === key && !editing(stores)) {
     putBack(accountId, roomId, [given], stores);
     return;
   }
@@ -331,7 +351,8 @@ export function keepUnsent(
  * receives the Undo restores held for that room — those that resolve while it shows
  * it, and those that resolved while no conversation did. Call it after the effect
  * that clears the conversation's composer and tray on a room switch, so what it
- * puts back is not cleared away. A thread's conversation receives what was written in
+ * puts back is not cleared away. What comes during an edit is put back when the edit
+ * ends, beside the text the edit had set aside. A thread's conversation receives what was written in
  * that thread, once it knows which one it is.
  */
 export function useHeldRestores(
@@ -349,7 +370,7 @@ export function useHeldRestores(
     showing.set(stores, key);
     const drain = () => {
       const restores = waiting.get(key);
-      if (restores === undefined) {
+      if (restores === undefined || editing(stores) || showing.get(stores) !== key) {
         return;
       }
       waiting.delete(key);
@@ -357,7 +378,15 @@ export function useHeldRestores(
     };
     drain();
     drains.add(drain);
+    const edited = stores.composer.subscribe((now, before) => {
+      if (before.pending?.mode === "edit" && now.pending?.mode !== "edit") {
+        // After the composer put the text from before the edit back in the field: a sent
+        // edit ends here first, and the field follows once the send is through.
+        setTimeout(drain, 0);
+      }
+    });
     return () => {
+      edited();
       drains.delete(drain);
       if (showing.get(stores) === key) {
         showing.delete(stores);

@@ -1541,6 +1541,11 @@ pub struct TimelineBatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub thread: Option<String>,
+    /// What the person took back in this thread and did not send, kept since before
+    /// keeper last quit: with `thread`, once, and only where there is any (D-52).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<HeldRestoreVm>>")]
+    pub given_back: Vec<HeldRestoreVm>,
 }
 
 /// One member currently typing in the open room (Story 3.9, typing, AD-14,
@@ -2767,6 +2772,12 @@ pub struct HeldReplyVm {
     pub sender_display_name: Option<String>,
     /// Its plain-text body as the timeline showed it, empty when it did not.
     pub body: String,
+    /// Whether a reply made in the room goes to a thread all the same, where the
+    /// original stands: absent when it does not, or keeper cannot say (D-52). The
+    /// original need not be loaded for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub into_thread: bool,
 }
 
 /// A held attachment's file as Undo puts it back in the tray (Story 101.3).
@@ -8731,6 +8742,7 @@ mod tests {
             ],
             pagination: None,
             thread: None,
+            given_back: Vec::new(),
         };
         let json = serde_json::to_string(&batch).expect("serialize batch");
         assert!(json.contains("\"ops\":"), "json was: {json}");

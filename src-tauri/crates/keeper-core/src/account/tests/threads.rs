@@ -247,7 +247,9 @@ async fn a_file_answers_the_message_the_person_answers() {
         .expect("undone");
     assert_eq!(undone.thread, None);
     assert!(undone.attachment.is_some());
-    let event = undone.reply.expect("still an answer").event_id;
+    let reply = undone.reply.expect("still an answer");
+    assert!(reply.into_thread, "it says where the reply goes");
+    let event = reply.event_id;
     registry::set_undo_send_window(data_dir, 0).expect("no window");
     // Two files answer it, and the last of the send uses up what Undo gave back.
     for more in [true, false] {
@@ -377,6 +379,301 @@ async fn a_reply_from_before_finds_where_an_original_nobody_loaded_stands() {
         answers(sent, "$m5:h", Some(BEN));
     }
     assert_eq!(manager.restored_replies.len(), 0);
+}
+
+/// What a keeper from before threads reads of the held sends, with its own query, and
+/// clears of the staged files: what its outbox does not name.
+fn the_version_before(data_dir: &std::path::Path) -> (Vec<String>, Vec<String>) {
+    let conn = rusqlite::Connection::open(data_dir.join("keeper.db")).expect("keeper.db");
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, line, \
+             reply_to, attachment FROM outbox ORDER BY held_at_ts ASC",
+        )
+        .expect("its query");
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(3)?)))
+        .expect("its rows")
+        .collect::<Result<_, _>>()
+        .expect("its rows");
+    let (ids, bodies): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+    if let Ok(staged) = std::fs::read_dir(data_dir.join("outbox-files")) {
+        for folder in staged.flatten() {
+            if !ids.contains(&folder.file_name().to_string_lossy().into_owned()) {
+                std::fs::remove_dir_all(folder.path()).expect("cleared");
+            }
+        }
+    }
+    (ids, bodies)
+}
+
+/// The person after keeper quit and started again, on the same data.
+async fn restarted(person: Person) -> (Person, Client) {
+    person.manager.shutdown_all().await;
+    let Person { platform, manager } = person;
+    drop(manager);
+    let manager = AccountManager::new(platform.as_ref(), &platform.data_dir);
+    let person = Person { platform, manager };
+    let client = go_live(&person).await;
+    (person, client)
+}
+
+/// The owner goes back to the version before and comes forward again. That version sees
+/// only what is the room's, and sends and clears nothing of a thread: words, a file, and
+/// a file that answers a message of the thread from the room. All of it goes on into the
+/// thread afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_thread_holds_waits_out_a_step_back_to_the_version_before() {
+    let (server, person, _client) = a_whole_thread().await;
+    let data_dir = person.platform.data_dir.clone();
+    registry::set_undo_send_window(&data_dir, 4).expect("window");
+    let room = person.open(ACCOUNT, ROOM, Shows::Room).await;
+    let key = room.key("one").await;
+    let plain = room.key("by the way").await;
+    let (thread, _) = open_thread(&person, room.id, &key).await;
+    say(&person, thread.id, "for the thread").await;
+    attach(&person, thread.id, None).await.expect("held");
+    attach(&person, room.id, Some(Answers::Key(&key)))
+        .await
+        .expect("held");
+    say(&person, room.id, "for the room").await;
+    attach(&person, room.id, Some(Answers::Key(&plain)))
+        .await
+        .expect("held");
+    person.manager.shutdown_all().await;
+
+    let (ids, bodies) = the_version_before(&data_dir);
+    assert_eq!(bodies, ["for the room", "read this"], "the room's alone");
+    // It sends its two and deletes them, as it does.
+    for id in &ids {
+        let conn = rusqlite::Connection::open(data_dir.join("keeper.db")).expect("keeper.db");
+        conn.execute("DELETE FROM outbox WHERE id = ?1", [id])
+            .expect("deleted");
+    }
+    the_version_before(&data_dir);
+
+    let (_person, _client) = restarted(person).await;
+    let sent = messages_sent(&server, 3).await;
+    for said in &sent {
+        lands_in(said, ROOT);
+    }
+    let files = sent.iter().filter(|said| said["msgtype"] == "m.file");
+    assert_eq!(files.count(), 2);
+    assert!(sent.iter().any(|said| said["body"] == "for the thread"));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(messages_sent(&server, 3).await.len(), 3, "each once");
+}
+
+/// Words, a reply and a file taken back in a thread and not sent are there again after
+/// keeper quit: once, with the first view of the thread. What is sent from the thread
+/// then uses them up; nothing of it was sent by itself, or became the room's draft.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_taken_back_in_a_thread_outlives_keeper() {
+    let (server, person, _client) = a_whole_thread().await;
+    let data_dir = person.platform.data_dir.clone();
+    registry::set_undo_send_window(&data_dir, 60).expect("window");
+    let room = person.open(ACCOUNT, ROOM, Shows::Room).await;
+    let key = room.key("one").await;
+    let (thread, _) = open_thread(&person, room.id, &key).await;
+    let answered = thread.key("one").await;
+    say(&person, thread.id, "words").await;
+    let platform = person.platform();
+    person
+        .manager
+        .send_reply(&platform, ACCOUNT, ROOM, thread.id, &answered, "a reply")
+        .await
+        .expect("held");
+    attach(&person, thread.id, None).await.expect("held");
+    let rows = registry::list_outbox_rows_for_account(&data_dir, ACCOUNT).expect("the outbox");
+    for row in &rows {
+        person
+            .manager
+            .cancel_held_send(&platform, ACCOUNT, ROOM, Some(thread.id), &row.id)
+            .await
+            .expect("taken back");
+    }
+    let held = || registry::list_outbox_rows_for_account(&data_dir, ACCOUNT).expect("the outbox");
+    assert!(held().is_empty(), "not held any more");
+    assert_eq!(
+        registry::get_draft(&data_dir, ACCOUNT, ROOM).expect("read"),
+        None
+    );
+    // The page has it while it runs: opened again, the thread does not say it twice.
+    let first = |view: &View| {
+        view.drawn.batches.lock().expect("batches")[0]
+            .given_back
+            .clone()
+    };
+    let (again, _) = open_thread(&person, room.id, &key).await;
+    assert!(first(&again).is_empty());
+
+    let (person, _client) = restarted(person).await;
+    let room = person.open(ACCOUNT, ROOM, Shows::Room).await;
+    let key = room.key("one").await;
+    let (thread, name) = open_thread(&person, room.id, &key).await;
+    let back = first(&thread);
+    let lines: Vec<&str> = back.iter().map(|back| back.line.as_str()).collect();
+    assert_eq!(lines, ["words", "a reply", "read this"]);
+    assert!(back
+        .iter()
+        .all(|back| back.thread.as_deref() == Some(&name)));
+    let file = back[2].attachment.as_ref().expect("the file");
+    assert_eq!(std::fs::read(&file.path).expect("its copy"), b"a note");
+    let (again, _) = open_thread(&person, room.id, &key).await;
+    assert!(first(&again).is_empty(), "once");
+
+    // The reply can be sent as one, and all that was taken back is used up by it.
+    let event = &back[1].reply.as_ref().expect("still a reply").event_id;
+    registry::set_undo_send_window(&data_dir, 0).expect("no window");
+    person
+        .manager
+        .send_reply_to_event(&person.platform(), ACCOUNT, ROOM, thread.id, event, "sent")
+        .await
+        .expect("sent");
+    let sent = messages_sent(&server, 1).await;
+    lands_in(&sent[0], ROOT);
+    answers(&sent[0], "$m11:h", Some(BEN));
+    assert!(
+        registry::list_outbox_rows(&data_dir)
+            .expect("all")
+            .is_empty(),
+        "used up"
+    );
+}
+
+/// Undo while the scheduler already has the message and waits to learn where it goes:
+/// the person has it back, and nothing leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_taken_back_while_it_is_on_its_way_does_not_leave() {
+    let (server, person, _client) = a_whole_thread().await;
+    let data_dir = person.platform.data_dir.clone();
+    let old = in_thread(text("long ago"), ROOT);
+    server.serve_page("never asked for", page(vec![message(BEN, old, 5)], None));
+    server.stall("/event/", true);
+    let mut row = AccountManager::held_row(ACCOUNT, ROOM, "not that", 0);
+    row.reply_to = Some(registry::HeldReply::unshown("$m5:h"));
+    registry::insert_held(&data_dir, &row).expect("held");
+    server.until_asked("/event/", 1).await;
+    let platform = person.platform();
+    let undone = person
+        .manager
+        .cancel_held_send(&platform, ACCOUNT, ROOM, None, &row.id)
+        .await
+        .expect("undone");
+    assert_eq!(undone.line, "not that");
+    server.stall("/event/", false);
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert!(server.said().is_empty(), "nothing left");
+}
+
+/// The same for any held send, and the other way round: who has the row acts, and the
+/// other finds it gone. Undo gives nothing back of a message that went.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_send_is_in_one_hand_at_a_time() {
+    let (server, person, _client) = a_whole_thread().await;
+    let data_dir = person.platform.data_dir.clone();
+    let (first, second) = (
+        AccountManager::held_row(ACCOUNT, ROOM, "taken back", 0),
+        AccountManager::held_row(ACCOUNT, ROOM, "went", 60),
+    );
+    let hand = crate::account::in_hand::take(&first.id).await;
+    registry::insert_held(&data_dir, &first).expect("held");
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    registry::delete_outbox(&data_dir, &first.id).expect("taken back");
+    drop(hand);
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert!(server.said().is_empty(), "nothing left");
+
+    let hand = crate::account::in_hand::take(&second.id).await;
+    registry::insert_held(&data_dir, &second).expect("held");
+    let platform = person.platform();
+    let undo = person
+        .manager
+        .cancel_held_send(&platform, ACCOUNT, ROOM, None, &second.id);
+    let mut undo = std::pin::pin!(undo);
+    let early = tokio::time::timeout(Duration::from_millis(400), undo.as_mut()).await;
+    assert!(early.is_err(), "Undo waits for who has it");
+    registry::delete_outbox(&data_dir, &second.id).expect("sent");
+    drop(hand);
+    assert_eq!(undo.await.expect("answered").line, "", "it went");
+}
+
+/// Of an original that is gone the server is asked once, not again on this run nor on
+/// the next; of one it failed to give, again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_original_that_is_gone_is_asked_for_once() {
+    let (server, person, _client) = a_whole_thread().await;
+    let data_dir = person.platform.data_dir.clone();
+    let asked = |event: &str| {
+        let asked = server.asked("/event/").into_iter();
+        asked
+            .filter(|seen| super::homeserver::decoded(&seen.path).ends_with(event))
+            .count()
+    };
+    let hold = |event: &str| {
+        let mut row = AccountManager::held_row(ACCOUNT, ROOM, "waits", 0);
+        row.reply_to = Some(registry::HeldReply::unshown(event));
+        registry::insert_held(&data_dir, &row).expect("held");
+    };
+    // Unknown to the server; and one it knows and cannot give for now.
+    hold("$nowhere:h");
+    server.refuse("later", 500, "M_UNKNOWN", "not now");
+    hold("$later:h");
+    let stuck = || {
+        let rows = registry::list_outbox_rows_for_account(&data_dir, ACCOUNT);
+        let rows = rows.expect("the outbox").into_iter();
+        rows.map(|row| row.stuck).collect::<Vec<_>>()
+    };
+    let both = [
+        Some(HeldStuck::AnsweredGone),
+        Some(HeldStuck::AnsweredUnread),
+    ];
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while stuck() != both || asked("$later:h") < 3 {
+        assert!(std::time::Instant::now() < deadline, "{:?}", stuck());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(asked("$nowhere:h"), 1);
+
+    let (_person, _client) = restarted(person).await;
+    let before = asked("$later:h");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while asked("$later:h") == before {
+        assert!(std::time::Instant::now() < deadline, "asked again");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(asked("$nowhere:h"), 1, "nor after a restart");
+    assert!(server.said().is_empty());
+}
+
+/// An account signs out: what it held for the room and for threads, and took back
+/// there, goes with its files; another account's stays.
+#[test]
+fn nothing_held_outlives_its_account() {
+    let person = Person::new();
+    let data_dir = &person.platform.data_dir;
+    let mut kept = Vec::new();
+    for account in [ACCOUNT, "other"] {
+        for (thread, taken) in [(None, false), (Some(ROOT), false), (Some(ROOT), true)] {
+            let mut row = AccountManager::held_row(account, ROOM, "words", 60);
+            row.thread_root = thread.map(str::to_owned);
+            let staged = crate::account::staging_dir(data_dir, &row);
+            std::fs::create_dir_all(&staged).expect("a folder");
+            std::fs::write(staged.join("note.txt"), "a note").expect("a file");
+            registry::insert_held(data_dir, &row).expect("held");
+            if taken {
+                registry::take_back(data_dir, &row.id).expect("taken back");
+            }
+            kept.push((account, staged));
+        }
+    }
+    crate::account::forget_held(data_dir, ACCOUNT).expect("forgotten");
+    for (account, staged) in kept {
+        assert_eq!(staged.exists(), account == "other", "{staged:?}");
+    }
+    let rows = registry::list_outbox_rows(data_dir).expect("all");
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row.account_id == "other"));
 }
 
 /// Counted, Marked, Opened, Read quietly.

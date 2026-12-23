@@ -76,13 +76,17 @@ impl Seen {
     }
 }
 
-/// An op that draws anew each of `items` that shows one of `events`.
-pub(super) fn drawn_anew(
-    items: &Vector<Arc<TimelineItem>>,
+/// An op that draws anew each of `items` that shows one of `events`. Without any, as
+/// after nearly every change of a timeline, nothing is looked through.
+pub(super) fn drawn_anew<'i>(
+    items: impl IntoIterator<Item = &'i Arc<TimelineItem>>,
     events: &[OwnedEventId],
     draw: impl Fn(&Arc<TimelineItem>) -> TimelineItemVm,
 ) -> Vec<TimelineOp> {
-    let touched = items.iter().enumerate().filter(|(_, item)| {
+    if events.is_empty() {
+        return Vec::new();
+    }
+    let touched = items.into_iter().enumerate().filter(|(_, item)| {
         let event = item.as_event().and_then(|event| event.event_id());
         event.is_some_and(|event| events.iter().any(|one| one == event))
     });
@@ -328,5 +332,21 @@ impl Uncounted {
             *thread = None;
         }
         vm
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A change that deletes nothing, which is nearly every one, does not look through
+    /// the loaded history.
+    #[test]
+    fn nothing_to_draw_anew_looks_at_no_item() {
+        let history = std::iter::from_fn(|| -> Option<&'static Arc<TimelineItem>> {
+            panic!("the history was looked through")
+        });
+        let ops = drawn_anew(history, &[], |_| unreachable!("nothing is drawn"));
+        assert!(ops.is_empty());
     }
 }

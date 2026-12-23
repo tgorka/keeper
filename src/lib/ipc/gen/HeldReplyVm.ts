@@ -19,4 +19,10 @@ sender: string, senderDisplayName: string | null,
 /**
  * Its plain-text body as the timeline showed it, empty when it did not.
  */
-body: string, };
+body: string, 
+/**
+ * Whether a reply made in the room goes to a thread all the same, where the
+ * original stands: absent when it does not, or keeper cannot say (D-52). The
+ * original need not be loaded for it.
+ */
+intoThread?: boolean, };

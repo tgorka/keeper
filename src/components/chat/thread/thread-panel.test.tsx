@@ -4,7 +4,13 @@
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HeldSendVm, OutboxVm, TimelineBatch, TimelineItemVm } from "@/lib/ipc/client";
+import type {
+  HeldRestoreVm,
+  HeldSendVm,
+  OutboxVm,
+  TimelineBatch,
+  TimelineItemVm,
+} from "@/lib/ipc/client";
 import type { ThreadVm } from "@/lib/ipc/gen/ThreadVm";
 
 const calls = vi.hoisted(() => ({
@@ -322,6 +328,128 @@ describe("an open thread", () => {
     fireEvent.click(within(level).getByRole("button", { name: "Back to the chat" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(screen.getByText("by the way")).toBeVisible();
+  });
+});
+
+describe("what Undo gives back during an edit", () => {
+  const back = (over: Partial<HeldRestoreVm> = {}): HeldRestoreVm => ({
+    line: "held",
+    reply: null,
+    attachment: null,
+    thread: NAME,
+    ...over,
+  });
+  const field = (panel: HTMLElement) => within(panel).getByRole("textbox");
+  /** The thread open, `before` typed, its own message being edited, and "held" taken back. */
+  async function takenBackInAnEdit(before: string, over: Partial<HeldRestoreVm> = {}) {
+    calls.cancelHeldSend.mockResolvedValue(back(over));
+    const panel = await openThread();
+    act(() => outbox({ rows: [held("b", "held", NAME)] }));
+    fireEvent.change(field(panel), { target: { value: before } });
+    const row = within(panel).getByText("two").closest("[data-msg-key]") as HTMLElement;
+    fireEvent.click(within(row).getByRole("button", { name: "Edit" }));
+    await waitFor(() => expect(field(panel)).toHaveValue("two"));
+    fireEvent.click(within(panel).getByTestId("undo-send-button"));
+    await waitFor(() => expect(calls.cancelHeldSend).toHaveBeenCalledTimes(1));
+    await act(async () => {});
+    expect(within(panel).getByText("Editing your message")).toBeVisible();
+    expect(field(panel)).toHaveValue("two");
+    return panel;
+  }
+
+  it("comes when the edit is cancelled, with what was typed before it", async () => {
+    open();
+    const panel = await takenBackInAnEdit("typed before");
+    fireEvent.keyDown(field(panel), { key: "Escape" });
+    await waitFor(() => expect(field(panel)).toHaveValue("held\n\ntyped before"));
+  });
+
+  it("comes when the edit is sent, and nothing of the edit with it", async () => {
+    open();
+    const panel = await takenBackInAnEdit("");
+    fireEvent.change(field(panel), { target: { value: "two, mended" } });
+    fireEvent.keyDown(field(panel), { key: "Enter" });
+    await waitFor(() => expect(calls.editMessage).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(field(panel)).toHaveValue("held"));
+  });
+
+  it("does not end the edit with its reply: that comes after it", async () => {
+    open();
+    const reply = {
+      eventId: "$one:h",
+      key: "v42-1",
+      sender: "@ben:example.org",
+      senderDisplayName: "Ben",
+      body: "one",
+    };
+    const panel = await takenBackInAnEdit("", { reply });
+    fireEvent.keyDown(field(panel), { key: "Escape" });
+    expect(await within(panel).findByText("Replying to Ben")).toBeVisible();
+    await waitFor(() => expect(field(panel)).toHaveValue("held"));
+  });
+
+  it("is there when the thread is opened again, had it closed during the edit", async () => {
+    open();
+    await takenBackInAnEdit("typed before");
+    fireEvent.click(screen.getByRole("button", { name: "Close the thread" }));
+    const again = await openThread();
+    await waitFor(() => {
+      const { value } = field(again) as HTMLTextAreaElement;
+      expect(value.split("\n").filter(Boolean)).toEqual(["held", "typed before"]);
+    });
+  });
+
+  it("comes with the first view of its thread, kept since before keeper quit", async () => {
+    calls.subscribeThread.mockImplementation(
+      (_a: string, _r: string, _v: number, _k: string, hear: (batch: TimelineBatch) => void) => {
+        const attachment = { path: "/data/thread-files/b/a.png", filename: "a.png" };
+        hear({
+          ops: [{ op: "reset", items: IN_THE_THREAD }],
+          thread: NAME,
+          givenBack: [back(), back({ line: "", attachment })],
+        });
+        return Promise.resolve(THREAD_VIEW);
+      },
+    );
+    open();
+    const panel = await openThread();
+    await waitFor(() => expect(field(panel)).toHaveValue("held"));
+    expect(within(panel).getByText("a.png")).toBeVisible();
+    expect(calls.saveDraft).not.toHaveBeenCalled();
+  });
+});
+
+describe("where an undone reply goes", () => {
+  it.each([
+    [true, 1],
+    [undefined, 0],
+  ])("is said though its original is not loaded: %s", async (intoThread, said) => {
+    calls.cancelHeldSend.mockResolvedValue({
+      line: "yes",
+      reply: {
+        eventId: "$gone:h",
+        key: null,
+        sender: "",
+        senderDisplayName: null,
+        body: "",
+        ...(intoThread === undefined ? {} : { intoThread }),
+      },
+      attachment: null,
+    });
+    open();
+    await screen.findByText("one");
+    act(() => outbox({ rows: [held("b", "yes")] }));
+    fireEvent.click(screen.getByTestId("undo-send-button"));
+    expect(await screen.findByText(/^Replying to/)).toBeVisible();
+    expect(screen.queryAllByText(REPLY_GOES_TO_THREAD)).toHaveLength(said);
+  });
+
+  it("stays said when the message leaves the timeline", async () => {
+    const stores = open();
+    const row = (await screen.findByText("one")).closest("[data-msg-key]") as HTMLElement;
+    fireEvent.click(within(row).getByRole("button", { name: REPLY_IN_ITS_THREAD }));
+    act(() => stores.timeline.getState().applyBatch({ ops: [{ op: "remove", index: 1 }] }));
+    expect(screen.getByText(REPLY_GOES_TO_THREAD)).toBeVisible();
   });
 });
 
