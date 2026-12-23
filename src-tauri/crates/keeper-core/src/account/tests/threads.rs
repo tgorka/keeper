@@ -12,7 +12,7 @@ use super::homeserver::{
     bring, in_thread, message, page, room_state, sync, text, Drawn, Homeserver, Person, View, BEN,
     ME,
 };
-use crate::account::AccountManager;
+use crate::account::{AccountManager, Answers};
 use crate::error::{CoreError, SendError};
 use crate::forges::testing::Seen;
 use crate::registry;
@@ -158,6 +158,159 @@ fn lands_in(sent: &Value, root: &str) {
     assert_eq!(sent["m.relates_to"]["event_id"], root, "{sent}");
 }
 
+/// `sent` is in its thread and answers no message of it: its reply is there for clients
+/// that know no threads, and it mentions nobody.
+#[track_caller]
+fn falls_back(sent: &Value) {
+    let relation = &sent["m.relates_to"];
+    assert_eq!(relation["is_falling_back"], true, "{sent}");
+    assert!(relation["m.in_reply_to"]["event_id"].is_string(), "{sent}");
+    assert_eq!(sent.get("m.mentions"), None, "{sent}");
+}
+
+/// `sent` answers `event`, whose author it mentions, unless that is the person.
+#[track_caller]
+fn answers(sent: &Value, event: &str, author: Option<&str>) {
+    let relation = &sent["m.relates_to"];
+    assert_eq!(relation["m.in_reply_to"]["event_id"], event, "{sent}");
+    assert_ne!(relation["is_falling_back"], true, "{sent}");
+    let mentioned = author.map(|author| json!({ "user_ids": [author] }));
+    assert_eq!(sent.get("m.mentions"), mentioned.as_ref(), "{sent}");
+}
+
+/// A file from bytes, sent in `view` as an answer to `to`.
+async fn attach(person: &Person, view: u64, to: Option<Answers<'_>>) -> Result<(), CoreError> {
+    let bytes = b"a note".to_vec();
+    person
+        .manager
+        .send_attachment_bytes(
+            &person.platform(),
+            ACCOUNT,
+            ROOM,
+            view,
+            bytes,
+            "note.txt",
+            "text/plain",
+            Some("read this"),
+            to,
+        )
+        .await
+}
+
+/// A file that answers a message in the room goes where a reply to it would: into the
+/// message's thread, or to the room as a reply; at once and held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_answers_the_message_the_person_answers() {
+    let (server, person, _client) = a_thread().await;
+    let room = person.open(ACCOUNT, ROOM, Shows::Room).await;
+    let in_a_thread = room.key("one").await;
+    let own = room.key("two").await;
+    let plain = room.key("by the way").await;
+    let mut count = 0;
+    for window in [0, 1] {
+        registry::set_undo_send_window(&person.platform.data_dir, window).expect("window");
+        for (key, event, author) in [
+            (&in_a_thread, "$m11:h", Some(BEN)),
+            (&own, "$m13:h", None),
+            (&plain, "$m12:h", Some(BEN)),
+        ] {
+            attach(&person, room.id, Some(Answers::Key(key)))
+                .await
+                .expect("attached");
+            count += 1;
+            let sent = &messages_sent(&server, count).await[count - 1];
+            assert_eq!(sent["msgtype"], "m.file");
+            answers(sent, event, author);
+            if key == &plain {
+                assert_eq!(sent["m.relates_to"].get("rel_type"), None, "{sent}");
+            } else {
+                lands_in(sent, ROOT);
+            }
+        }
+    }
+
+    // Held for a message of a thread, and undone: the file comes back answering it, and
+    // is the room's, where it was attached. Sent again by its event, it still answers.
+    registry::set_undo_send_window(&person.platform.data_dir, 30).expect("window");
+    attach(&person, room.id, Some(Answers::Key(&in_a_thread)))
+        .await
+        .expect("held");
+    let data_dir = &person.platform.data_dir;
+    let rows = registry::list_outbox_rows_for_account(data_dir, ACCOUNT).expect("the outbox");
+    let platform = person.platform();
+    let undone = person
+        .manager
+        .cancel_held_send(&platform, ACCOUNT, ROOM, Some(room.id), &rows[0].id)
+        .await
+        .expect("undone");
+    assert_eq!(undone.thread, None);
+    assert!(undone.attachment.is_some());
+    let event = undone.reply.expect("still an answer").event_id;
+    registry::set_undo_send_window(data_dir, 0).expect("no window");
+    for _ in 0..2 {
+        attach(&person, room.id, Some(Answers::Event(&event)))
+            .await
+            .expect("attached");
+        count += 1;
+        let sent = &messages_sent(&server, count).await[count - 1];
+        lands_in(sent, ROOT);
+        answers(sent, "$m11:h", Some(BEN));
+    }
+
+    // A message the view does not show, and none given back: nothing is sent.
+    let nowhere = attach(&person, room.id, Some(Answers::Event("$nowhere:h"))).await;
+    assert!(matches!(
+        nowhere,
+        Err(CoreError::Send(SendError::TargetNotFound))
+    ));
+}
+
+/// A reply made in the room to an answer waits out Undo Send, and the answer is deleted
+/// meanwhile: words and file still go to the thread they were promised to. One whose
+/// original nobody can place goes nowhere, and stays held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_reply_goes_to_its_thread_though_its_original_is_deleted() {
+    let (server, person, client) = a_whole_thread().await;
+    let data_dir = person.platform.data_dir.clone();
+    registry::set_undo_send_window(&data_dir, 2).expect("window");
+    let room = person.open(ACCOUNT, ROOM, Shows::Room).await;
+    let key = room.key("three").await;
+    person
+        .manager
+        .send_reply(&person.platform(), ACCOUNT, ROOM, room.id, &key, "yes")
+        .await
+        .expect("held");
+    attach(&person, room.id, Some(Answers::Key(&key)))
+        .await
+        .expect("held");
+    // A row of a build that did not keep where its original stood.
+    let mut old = AccountManager::held_row(ACCOUNT, ROOM, "from before", 0);
+    old.reply_to = Some(registry::HeldReply::unshown("$m14:h"));
+    delete(&server, &client, 2, "$m14:h").await;
+    registry::insert_held(&data_dir, &old).expect("held");
+    let held = registry::list_outbox_rows_for_account(&data_dir, ACCOUNT).expect("the outbox");
+    assert!(
+        held.iter().all(|row| row.thread_root.is_none()),
+        "the room's"
+    );
+
+    for sent in &messages_sent(&server, 2).await {
+        lands_in(sent, ROOT);
+        falls_back(sent);
+    }
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(messages_sent(&server, 2).await.len(), 2, "not to the room");
+    let held = registry::list_outbox_rows_for_account(&data_dir, ACCOUNT).expect("the outbox");
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].body, "from before");
+
+    // One like it whose original is still there finds its place.
+    old.id = "another".to_owned();
+    old.reply_to = Some(registry::HeldReply::unshown("$m11:h"));
+    registry::insert_held(&data_dir, &old).expect("held");
+    lands_in(&messages_sent(&server, 3).await[2], ROOT);
+}
+
 /// Counted, Marked, Opened, Read quietly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_room_counts_a_thread_and_marks_its_answers_and_the_thread_reads_in_order() {
@@ -248,12 +401,14 @@ async fn what_is_sent_from_a_thread_lands_in_it() {
             "note.txt",
             "text/plain",
             Some("read this"),
+            None,
         )
         .await
         .expect("attached");
     let sent = messages_sent(&server, 3).await;
     assert_eq!(sent[2]["msgtype"], "m.file");
     lands_in(&sent[2], ROOT);
+    falls_back(&sent[2]);
 }
 
 /// The newest answer is deleted while its thread is open: it says no thread any
@@ -277,7 +432,15 @@ async fn what_is_sent_after_a_deleted_answer_lands_in_the_open_thread() {
     std::fs::write(&file, "a note").expect("a file");
     person
         .manager
-        .send_attachment_path(&person.platform(), ACCOUNT, ROOM, thread.id, &file, None)
+        .send_attachment_path(
+            &person.platform(),
+            ACCOUNT,
+            ROOM,
+            thread.id,
+            &file,
+            None,
+            None,
+        )
         .await
         .expect("attached");
     lands_in(&messages_sent(&server, 1).await[0], ROOT);
@@ -345,7 +508,8 @@ async fn a_deletion_in_one_of_two_threads_is_seen_and_sends_nothing_astray() {
             .until("one answer counted", |_| {
                 matches!(
                     thread_of(&room, &question),
-                    Some(ThreadVm::Begins { answers: 1, .. })
+                    Some(ThreadVm::Begins { answers: 1, last: Some(last), .. })
+                        if last.sender == BEN && last.timestamp == 2_001 + i64::try_from(*root).expect("small")
                 )
             })
             .await;
@@ -364,6 +528,7 @@ async fn a_deletion_in_one_of_two_threads_is_seen_and_sends_nothing_astray() {
                 "note.txt",
                 "text/plain",
                 None,
+                None,
             )
             .await
             .expect("attached");
@@ -373,9 +538,18 @@ async fn a_deletion_in_one_of_two_threads_is_seen_and_sends_nothing_astray() {
             .await
             .expect("replied");
         count += 3;
-        for said in &messages_sent(&server, count).await[count - 3..] {
+        let sent = &messages_sent(&server, count).await[count - 3..];
+        for said in sent {
             lands_in(said, &of(*root));
         }
+        // The words and the file answer nobody: for clients without threads they come
+        // after the newest message left, and say that is all it means.
+        let before = json!(of(root + 1));
+        for said in &sent[..2] {
+            falls_back(said);
+        }
+        assert_eq!(sent[0]["m.relates_to"]["m.in_reply_to"]["event_id"], before);
+        answers(&sent[2], &of(root + 1), Some(BEN));
     }
 
     // A held answer finds its thread too, and one opened now shows no deleted one.
@@ -475,6 +649,7 @@ async fn a_held_answer_finds_its_thread_after_a_restart() {
             b"a note".to_vec(),
             "note.txt",
             "text/plain",
+            None,
             None,
         )
         .await

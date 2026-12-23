@@ -17,10 +17,10 @@ use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
 use matrix_sdk::ruma::{EventId, OwnedEventId};
 use matrix_sdk::Room;
 use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
-use matrix_sdk_ui::timeline::{TimelineDetails, TimelineEventItemId, TimelineItem};
+use matrix_sdk_ui::timeline::TimelineItem;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::vm::{ThreadVm, TimelineItemVm, TimelineOp};
+use crate::vm::{ThreadLastVm, ThreadVm, TimelineItemVm, TimelineOp};
 
 /// What a view draws of deletions beside what the SDK says.
 pub(super) struct Seen {
@@ -217,7 +217,15 @@ pub(super) fn values<T: Clone>(diff: &VectorDiff<T>) -> impl Iterator<Item = &T>
 /// The answers a room's view saw deleted and the SDK still counts, by the root of
 /// their thread.
 #[derive(Default)]
-struct Uncounted(HashMap<OwnedEventId, (u32, HashSet<OwnedEventId>)>);
+struct Uncounted(HashMap<OwnedEventId, Lost>);
+
+/// What a thread lost since the SDK counted `at` answers.
+struct Lost {
+    at: u32,
+    gone: HashSet<OwnedEventId>,
+    /// The newest answer left that the view shows; `None` when it shows none.
+    last: Option<ThreadLastVm>,
+}
 
 /// How many answers the SDK counts under `item`, when a thread begins with it.
 fn counted(item: &TimelineItem) -> Option<u32> {
@@ -232,6 +240,23 @@ fn begins<'i>(
         let event = item.as_event().and_then(|event| event.event_id());
         event == Some(root)
     })
+}
+
+/// The newest answer in the thread at `root` that `items` show, without `gone`.
+fn newest_left(
+    items: &Vector<Arc<TimelineItem>>,
+    root: &EventId,
+    gone: &HashSet<OwnedEventId>,
+) -> Option<ThreadLastVm> {
+    let shown = items.iter().rev().filter_map(|item| item.as_event());
+    let mut answers = shown.filter(|shown| {
+        let of = shown.content().thread_root();
+        let deleted = shown.event_id().is_some_and(|event| gone.contains(event));
+        of.as_deref() == Some(root) && !deleted && !shown.content().is_redacted()
+    });
+    let left = answers.next()?;
+    let (sender, profile) = (left.sender(), left.sender_profile());
+    Some(super::last_answer(sender, profile, left.timestamp()))
 }
 
 impl Uncounted {
@@ -249,17 +274,32 @@ impl Uncounted {
                 let root = old.content().thread_root()?;
                 let now = counted(begins(items, &root)?)?;
                 let entry = self.0.entry(root.clone());
-                let (at, gone) = entry.or_insert_with(|| (now, HashSet::new()));
-                if *at != now {
-                    (*at, *gone) = (now, HashSet::new());
+                let lost = entry.or_insert_with(|| Lost {
+                    at: now,
+                    gone: HashSet::new(),
+                    last: None,
+                });
+                if lost.at != now {
+                    lost.at = now;
+                    lost.gone.clear();
                 }
-                gone.insert(event.to_owned());
+                lost.gone.insert(event.to_owned());
+                lost.last = newest_left(items, &root, &lost.gone);
                 Some(root)
             }
-            // A deletion taken back.
+            // A deletion taken back. `items` do not hold the message as it is again.
             (true, false) => {
                 let root = new.content().thread_root()?;
-                self.0.get_mut(&root)?.1.remove(event).then_some(root)
+                let lost = self.0.get_mut(&root)?;
+                if !lost.gone.remove(event) {
+                    return None;
+                }
+                let back = super::last_answer(new.sender(), new.sender_profile(), new.timestamp());
+                let left = newest_left(items, &root, &lost.gone);
+                lost.last = left
+                    .filter(|left| left.timestamp > back.timestamp)
+                    .or(Some(back));
+                Some(root)
             }
             _ => None,
         }
@@ -276,16 +316,13 @@ impl Uncounted {
         };
         let event = item.as_event();
         let known = event.and_then(|event| self.0.get(event.event_id()?));
-        let Some((at, gone)) = known.filter(|(at, _)| Some(*at) == counted(item)) else {
+        let Some(lost) = known.filter(|lost| Some(lost.at) == counted(item)) else {
             return vm;
         };
-        *answers = at.saturating_sub(u32::try_from(gone.len()).unwrap_or(u32::MAX));
-        let summary = event.and_then(|event| event.content().thread_summary());
-        let newest = summary.map(|summary| summary.latest_event);
-        if let Some(TimelineDetails::Ready(newest)) = newest {
-            if matches!(&newest.identifier, TimelineEventItemId::EventId(id) if gone.contains(id)) {
-                *last = None;
-            }
+        let gone = u32::try_from(lost.gone.len()).unwrap_or(u32::MAX);
+        *answers = lost.at.saturating_sub(gone);
+        if gone > 0 {
+            last.clone_from(&lost.last);
         }
         if *answers == 0 {
             *thread = None;

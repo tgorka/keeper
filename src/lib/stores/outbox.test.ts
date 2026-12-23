@@ -10,7 +10,10 @@ import type { HeldRestoreVm, HeldSendVm } from "@/lib/ipc/client";
 import { cancelHeldSend } from "@/lib/ipc/client";
 import { attachmentsStore } from "@/lib/stores/attachments";
 import { composerStore } from "@/lib/stores/composer";
+import { createConversationStores } from "@/lib/stores/conversation-stores";
 import {
+  giveBackFiles,
+  keepUnsent,
   outboxStore,
   REPLY_UNSHOWN_SENDER,
   undoHeldSend,
@@ -247,5 +250,49 @@ describe("undoHeldSend (shared undo effect, Story 8.4)", () => {
     expect(composerStore.getState().restoreBody).toBeNull();
     expect(said).toHaveBeenCalledExactlyOnceWith("no open timeline for this room");
     said.mockRestore();
+  });
+});
+
+describe("what waits when an account is signed out (D-52)", () => {
+  const file = { id: "f", kind: "path" as const, path: "/files/f", filename: "f" };
+  const thread = () => createConversationStores({ inThread: true });
+
+  /** What a thread of `account` gets back when it opens. */
+  function reopened(account: string) {
+    const stores = thread();
+    act(() => stores.timeline.getState().applyBatch({ ops: [], thread: "thread-0" }));
+    const { unmount } = renderHook(() => useHeldRestores(account, "!r1", stores));
+    unmount();
+    const { restoreBody } = stores.composer.getState();
+    return [restoreBody, stores.attachments.getState().pending.length];
+  }
+
+  it("goes with it, the other accounts' stays, and nothing late is taken in", async () => {
+    outboxStore.getState().clear();
+    for (const account of ["acctA", "acctB"]) {
+      keepUnsent(account, "!r1", "thread-0", "unsent", [file]);
+      outboxStore.getState().applySnapshot(account, "!r1", [held("id1", "!r1", 100)]);
+    }
+    let answer: (undone: ReturnType<typeof restored>) => void = () => {};
+    mockCancel.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const undoing = undoHeldSend("acctA", "!r1", "id1", thread());
+
+    outboxStore.getState().clearAccount("acctA");
+    expect([...outboxStore.getState().rooms.keys()]).toEqual(["acctB !r1"]);
+    // The conversation closing after it, a send that fails, an Undo answered late.
+    keepUnsent("acctA", "!r1", "thread-0", "unsent", [file]);
+    giveBackFiles("acctA", "!r1", "thread-0", [file], thread());
+    outboxStore.getState().applySnapshot("acctA", "!r1", [held("id1", "!r1", 100)]);
+    expect(outboxStore.getState().rooms.has("acctA !r1")).toBe(false);
+    answer(restored({ line: "undone", thread: "thread-0" }));
+    await undoing;
+    expect(reopened("acctA")).toEqual([null, 0]);
+    expect(reopened("acctB")).toEqual(["unsent", 1]);
+    outboxStore.getState().clear();
   });
 });

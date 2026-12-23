@@ -493,14 +493,16 @@ async fn run_outbox_scheduler(
                 changed = true;
                 continue;
             };
-            // A row of a thread goes out through that thread, never the room (D-52).
-            let thread = match row.thread_root.as_deref().map(EventId::parse).transpose() {
+            // A row of a thread, or a reply to a message of one, goes to that thread,
+            // never to the room in its place (D-52). While keeper cannot tell, the row
+            // stays held, to be undone.
+            let thread = match goes_to(&client, &parsed_room, &row).await {
                 Ok(thread) => thread,
-                Err(_) => {
-                    // keeper wrote it, so this does not happen; the room is no
-                    // place for it either way. The row stays, held, to be undone.
-                    tracing::warn!(account_id = %account_id, "outbox scheduler: a held answer names no thread keeper can read; it is kept");
-                    backoff.insert(row.id.clone(), (1, now.saturating_add(60_000)));
+                Err(e) => {
+                    let failures = backoff.get(&row.id).map_or(1, |(n, _)| n.saturating_add(1));
+                    let wait_ms = outbox_retry_delay_ms(failures);
+                    backoff.insert(row.id.clone(), (failures, now.saturating_add(wait_ms)));
+                    tracing::warn!(account_id = %account_id, error = %e, failures, "outbox scheduler: where a held message goes is not known; it is kept");
                     continue;
                 }
             };
@@ -550,27 +552,80 @@ async fn run_outbox_scheduler(
     }
 }
 
+/// The event as `stored`, which keeper wrote.
+fn stored_event(stored: &str) -> Result<OwnedEventId, SendError> {
+    OwnedEventId::try_from(stored).map_err(|_| SendError::TargetNotFound)
+}
+
+/// Where a reply goes that was made where `thread` says — a thread's view, or the
+/// room's (`None`): to that thread, or, from the room, to the thread of what it
+/// answers. A message keeper did not see in either is answered nowhere.
+fn reply_place(
+    thread: Option<&OwnedEventId>,
+    reply: &registry::HeldReply,
+) -> Result<Option<OwnedEventId>, SendError> {
+    match (thread, &reply.within) {
+        (Some(root), _) => Ok(Some(root.clone())),
+        (None, registry::ReplyWithin::Thread(root)) => stored_event(root).map(Some),
+        (None, registry::ReplyWithin::Room) => Ok(None),
+        (None, registry::ReplyWithin::Unknown) => Err(SendError::TargetNotFound),
+    }
+}
+
+/// The root of the thread `row` goes to, `None` for the room ([`reply_place`]). Only
+/// for a reply held before keeper kept where its original stands is that one asked.
+async fn goes_to(
+    client: &Client,
+    room_id: &RoomId,
+    row: &registry::OutboxRow,
+) -> Result<Option<OwnedEventId>, CoreError> {
+    let thread = row.thread_root.as_deref().map(stored_event).transpose()?;
+    let Some(reply) = &row.reply_to else {
+        return Ok(thread);
+    };
+    if thread.is_none() && reply.within == registry::ReplyWithin::Unknown {
+        let room = client
+            .get_room(room_id)
+            .ok_or(TimelineError::RoomNotFound)?;
+        let event = stored_event(&reply.event_id)?;
+        return Ok(send::reply_goes_to(&room, &event).await?);
+    }
+    Ok(reply_place(thread.as_ref(), reply)?)
+}
+
 /// Dispatch one elapsed held row by its shape (Stories 8.3, 101.3, R432): an
 /// attachment through [`send::submit_attachment`] from its staged copy with
-/// the body as its caption, a reply through [`send::submit_reply_to`] to the
+/// the body as its caption and the message it answers, a reply through [`send::submit_reply_to`] to the
 /// event it names, anything else through [`send::dispatch`] as its kind.
 async fn dispatch_held(
     timeline: &Timeline,
     row: &registry::OutboxRow,
     thread: Option<&OwnedEventId>,
 ) -> Result<(), CoreError> {
+    let answers = row.reply_to.as_ref();
+    let answers = answers
+        .map(|reply| stored_event(&reply.event_id))
+        .transpose()?;
     if let Some(file) = &row.attachment {
         let bytes = tokio::fs::read(&file.path)
             .await
             .map_err(|e| SendError::Upload(format!("could not read the held file: {e}")))?;
         let mime = mime::Mime::from_str(&file.mime).unwrap_or(mime::APPLICATION_OCTET_STREAM);
         let caption = (!row.body.trim().is_empty()).then_some(row.body.as_str());
-        send::submit_attachment(timeline, bytes, &file.filename, mime, caption, thread).await?;
+        let answers = answers.as_ref();
+        send::submit_attachment(
+            timeline,
+            bytes,
+            &file.filename,
+            mime,
+            caption,
+            thread,
+            answers,
+        )
+        .await?;
         return Ok(());
     }
-    if let Some(reply) = &row.reply_to {
-        let event = OwnedEventId::try_from(reply.event_id.as_str())
-            .map_err(|_| SendError::TargetNotFound)?;
+    if let Some(event) = answers {
         send::submit_reply_to(timeline, event, &row.body, thread).await?;
         return Ok(());
     }
@@ -598,6 +653,11 @@ async fn shown_reply(
             }
             _ => None,
         };
+        let within = match shown.content().thread_root() {
+            _ if shown.content().is_redacted() => registry::ReplyWithin::Unknown,
+            Some(root) => registry::ReplyWithin::Thread(root.to_string()),
+            None => registry::ReplyWithin::Room,
+        };
         let body = shown
             .content()
             .as_message()
@@ -610,6 +670,7 @@ async fn shown_reply(
                 sender: shown.sender().to_string(),
                 sender_display_name,
                 body: body.chars().take(HELD_REPLY_BODY_CHARS).collect(),
+                within,
             },
         ))
     })
@@ -713,6 +774,37 @@ struct BridgeHealthHandle {
     subscription_id: u64,
     aggregator: HealthAggregator,
     monitors: HashMap<String, HealthMonitor>,
+}
+
+/// The message something new answers, as the page names it (D-52): by its key in the
+/// view it is written in, or, for a reply an Undo gave back, by its event.
+#[derive(Debug, Clone, Copy)]
+pub enum Answers<'a> {
+    Key(&'a str),
+    Event(&'a str),
+}
+
+/// What [`Answers`] came to.
+#[derive(Default)]
+struct Answered {
+    reply: Option<registry::HeldReply>,
+    /// The one an Undo gave back, taken for this send.
+    restored: Option<registry::HeldReply>,
+}
+
+impl Answered {
+    /// Where what answers it goes, written where `thread` says ([`reply_place`]).
+    fn place(&self, thread: Option<&OwnedEventId>) -> Result<Option<OwnedEventId>, SendError> {
+        match &self.reply {
+            Some(reply) => reply_place(thread, reply),
+            None => Ok(thread.cloned()),
+        }
+    }
+
+    fn event(&self) -> Result<Option<OwnedEventId>, SendError> {
+        let reply = self.reply.as_ref();
+        reply.map(|reply| stored_event(&reply.event_id)).transpose()
+    }
 }
 
 /// Multi-account supervisor (AD-3, AD-19, AD-20). Owns the live per-account
@@ -3705,29 +3797,25 @@ impl AccountManager {
     ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
         let (timeline, thread) = self.view_to_send(account_id, &room_id, view).await?;
+        if body.trim().is_empty() {
+            return Ok(());
+        }
+        let answers = Some(Answers::Key(in_reply_to_key));
+        let answered = self
+            .answered(account_id, &room_id, thread.as_ref(), &timeline, answers)
+            .await?;
+        let place = answered.place(thread.as_ref())?;
         // The room kind's Undo-Send window holds a reply as it holds text
         // (Story 101.3, R432), naming its original by event.
         let data_dir = platform.data_dir()?;
         let window = self.undo_window(&data_dir, account_id, &room_id).await?;
-        if window > 0 && !body.trim().is_empty() {
-            let event = send::reply_target(&timeline, in_reply_to_key).await?;
-            let reply = match shown_reply(&timeline, &event).await {
-                Some((_, reply)) => reply,
-                None => registry::HeldReply::unshown(event.as_str()),
-            };
+        if let (true, Some(reply)) = (window > 0, answered.reply) {
+            let thread = thread.as_ref();
             return self
-                .hold_reply(
-                    &data_dir,
-                    account_id,
-                    &room_id,
-                    thread.as_ref(),
-                    body,
-                    window,
-                    reply,
-                )
+                .hold_reply(&data_dir, account_id, &room_id, thread, body, window, reply)
                 .await;
         }
-        send::submit_reply(&timeline, in_reply_to_key, body, thread.as_ref()).await?;
+        send::submit_reply(&timeline, in_reply_to_key, body, place.as_ref()).await?;
         tracing::info!(account_id = %account_id, room_id = %room_id, "reply dispatched");
         Ok(())
     }
@@ -3754,20 +3842,18 @@ impl AccountManager {
         event_id: &str,
         body: &str,
     ) -> Result<(), CoreError> {
-        let event = OwnedEventId::try_from(event_id).map_err(|_| SendError::TargetNotFound)?;
+        let event = stored_event(event_id)?;
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
         let (timeline, thread) = self.view_to_send(account_id, &room_id, view).await?;
         if body.trim().is_empty() {
             return Ok(());
         }
-        let shown = shown_reply(&timeline, &event).await.map(|(_, reply)| reply);
         let place = thread.as_ref().map(|root| root.as_str());
-        let restored = self
-            .restored_replies
-            .take(account_id, &room_id, place, &event);
-        let reply = shown
-            .or_else(|| restored.clone())
-            .ok_or(SendError::TargetNotFound)?;
+        let answers = Some(Answers::Event(event_id));
+        let Answered { reply, restored } = self
+            .answered(account_id, &room_id, thread.as_ref(), &timeline, answers)
+            .await?;
+        let reply = reply.ok_or(SendError::TargetNotFound)?;
         let answered = self
             .answer(
                 platform,
@@ -3788,6 +3874,41 @@ impl AccountManager {
         answered
     }
 
+    /// What the page answers, as `timeline` shows it or as an Undo gave it back in this
+    /// place; that one is taken, for the send that uses it. Nothing for no `answers`.
+    async fn answered(
+        &self,
+        account_id: &str,
+        room_id: &RoomId,
+        thread: Option<&OwnedEventId>,
+        timeline: &Timeline,
+        answers: Option<Answers<'_>>,
+    ) -> Result<Answered, CoreError> {
+        let (event, restored) = match answers {
+            None => return Ok(Answered::default()),
+            Some(Answers::Key(key)) => (send::reply_target(timeline, key).await?, None),
+            Some(Answers::Event(event)) => {
+                let event = stored_event(event)?;
+                let place = thread.map(|root| root.as_str());
+                let restored = &self.restored_replies;
+                let restored = restored.take(account_id, room_id, place, &event);
+                (event, restored)
+            }
+        };
+        let shown = shown_reply(timeline, &event).await.map(|(_, reply)| reply);
+        let mut reply = shown
+            .or_else(|| restored.clone())
+            .ok_or(SendError::TargetNotFound)?;
+        // Deleted since it was held: where it stood is what was kept then.
+        if let (registry::ReplyWithin::Unknown, Some(kept)) = (&reply.within, &restored) {
+            reply.within = kept.within.clone();
+        }
+        Ok(Answered {
+            reply: Some(reply),
+            restored,
+        })
+    }
+
     /// Hold the reply to `event`, which `reply` quotes, or send it through
     /// `timeline` where nothing is held.
     // One argument per fact of the reply and where it goes, as `send_text`.
@@ -3803,6 +3924,7 @@ impl AccountManager {
         reply: registry::HeldReply,
         body: &str,
     ) -> Result<(), CoreError> {
+        let place = reply_place(thread, &reply)?;
         let data_dir = platform.data_dir()?;
         let window = self.undo_window(&data_dir, account_id, room_id).await?;
         if window > 0 {
@@ -3810,7 +3932,7 @@ impl AccountManager {
                 .hold_reply(&data_dir, account_id, room_id, thread, body, window, reply)
                 .await;
         }
-        send::submit_reply_to(timeline, event, body, thread).await?;
+        send::submit_reply_to(timeline, event, body, place.as_ref()).await?;
         tracing::info!(account_id = %account_id, room_id = %room_id, "reply dispatched");
         Ok(())
     }
@@ -4087,6 +4209,8 @@ impl AccountManager {
     /// Errors: an unparsable/unknown room id → [`SendError::RoomNotFound`]; no open
     /// timeline → [`SendError::NoOpenTimeline`]; a file that can't be read →
     /// [`SendError::Upload`]; an SDK enqueue failure → [`SendError::Upload`].
+    // One argument per fact of the file and where it goes, as `send::submit_attachment`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_attachment_path(
         &self,
         platform: &Arc<dyn Platform>,
@@ -4095,10 +4219,16 @@ impl AccountManager {
         view: u64,
         path: &Path,
         caption: Option<&str>,
+        answers: Option<Answers<'_>>,
     ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
-        // The view it was attached in, first: nothing is read or held for a closed one.
+        // The view it was attached in, and what it answers there, first: nothing is
+        // read or held for a closed one.
         let (timeline, thread) = self.view_to_send(account_id, &room_id, view).await?;
+        let answered = self
+            .file_answers(account_id, &room_id, thread.as_ref(), &timeline, answers)
+            .await?;
+        let place = answered.place(thread.as_ref())?;
         let bytes = tokio::fs::read(path)
             .await
             .map_err(|e| SendError::Upload(format!("could not read the attached file: {e}")))?;
@@ -4119,13 +4249,23 @@ impl AccountManager {
                 &filename,
                 &mime,
                 caption,
+                answered.reply.as_ref(),
             )
             .await?
         {
             return Ok(());
         }
-        let thread = thread.as_ref();
-        send::submit_attachment(&timeline, bytes, &filename, mime.clone(), caption, thread).await?;
+        let event = answered.event()?;
+        send::submit_attachment(
+            &timeline,
+            bytes,
+            &filename,
+            mime.clone(),
+            caption,
+            place.as_ref(),
+            event.as_ref(),
+        )
+        .await?;
         tracing::info!(
             account_id = %account_id,
             room_id = %room_id,
@@ -4163,9 +4303,14 @@ impl AccountManager {
         filename: &str,
         mime_str: &str,
         caption: Option<&str>,
+        answers: Option<Answers<'_>>,
     ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
         let (timeline, thread) = self.view_to_send(account_id, &room_id, view).await?;
+        let answered = self
+            .file_answers(account_id, &room_id, thread.as_ref(), &timeline, answers)
+            .await?;
+        let place = answered.place(thread.as_ref())?;
         let mime = mime::Mime::from_str(mime_str).unwrap_or(mime::APPLICATION_OCTET_STREAM);
         let size = bytes.len();
         // Defense-in-depth: the paste filename is frontend-supplied, so reduce it to
@@ -4186,13 +4331,23 @@ impl AccountManager {
                 safe_name,
                 &mime,
                 caption,
+                answered.reply.as_ref(),
             )
             .await?
         {
             return Ok(());
         }
-        let thread = thread.as_ref();
-        send::submit_attachment(&timeline, bytes, safe_name, mime.clone(), caption, thread).await?;
+        let event = answered.event()?;
+        send::submit_attachment(
+            &timeline,
+            bytes,
+            safe_name,
+            mime.clone(),
+            caption,
+            place.as_ref(),
+            event.as_ref(),
+        )
+        .await?;
         tracing::info!(
             account_id = %account_id,
             room_id = %room_id,
@@ -4201,6 +4356,27 @@ impl AccountManager {
             "attachment dispatched from pasted bytes"
         );
         Ok(())
+    }
+
+    /// [`Self::answered`] for a file. More may go with it — another file, the words —
+    /// and answer the same message, so one that Undo gave back is not used up.
+    async fn file_answers(
+        &self,
+        account_id: &str,
+        room_id: &RoomId,
+        thread: Option<&OwnedEventId>,
+        timeline: &Timeline,
+        answers: Option<Answers<'_>>,
+    ) -> Result<Answered, CoreError> {
+        let answered = self
+            .answered(account_id, room_id, thread, timeline, answers)
+            .await?;
+        if let Some(restored) = &answered.restored {
+            let place = thread.map(|root| root.as_str());
+            self.restored_replies
+                .keep(account_id, room_id.as_str(), place, restored.clone());
+        }
+        Ok(answered)
     }
 
     /// Hold an attachment for the room kind's Undo-Send window (Story 101.3,
@@ -4218,6 +4394,7 @@ impl AccountManager {
         filename: &str,
         mime: &mime::Mime,
         caption: Option<&str>,
+        reply: Option<&registry::HeldReply>,
     ) -> Result<bool, CoreError> {
         let data_dir = platform.data_dir()?;
         let window = self.undo_window(&data_dir, account_id, room_id).await?;
@@ -4229,6 +4406,7 @@ impl AccountManager {
         row.attachment =
             Some(Self::stage(&data_dir, &row.id, filename, mime.as_ref(), bytes).await?);
         row.thread_root = thread.map(ToString::to_string);
+        row.reply_to = reply.cloned();
         if let Err(error) = self.hold_row(&data_dir, &row).await {
             let _ = tokio::fs::remove_dir_all(staging_dir(&data_dir, &row.id)).await;
             return Err(error);
@@ -8566,6 +8744,7 @@ pub(crate) mod tests {
                 "photo.png",
                 &mime::IMAGE_PNG,
                 Some("the view"),
+                None,
             )
             .await
             .expect("held, not dispatched");
@@ -8608,6 +8787,7 @@ pub(crate) mod tests {
             sender: "@tola:example.org".to_owned(),
             sender_display_name: Some("Tola".to_owned()),
             body: "Which trip first?".to_owned(),
+            within: registry::ReplyWithin::Room,
         });
         registry::insert_held(&data_dir, &row).expect("hold the reply");
 

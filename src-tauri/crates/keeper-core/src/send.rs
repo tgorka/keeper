@@ -70,6 +70,7 @@
 //! nor a token ever reaches `tracing` — logs carry the opaque room id only, via
 //! the caller. This module itself logs nothing secret.
 
+use matrix_sdk::attachment::AttachmentConfig;
 use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk::ruma::events::relation::Thread;
 use matrix_sdk::ruma::events::room::encrypted::Relation as SaidRelation;
@@ -77,11 +78,11 @@ use matrix_sdk::ruma::events::room::message::{
     Relation, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
     TextMessageEventContent,
 };
-use matrix_sdk::ruma::events::{AnyMessageLikeEventContent, AnySyncTimelineEvent};
+use matrix_sdk::ruma::events::{AnyMessageLikeEventContent, AnySyncTimelineEvent, Mentions};
 use matrix_sdk::ruma::{EventId, OwnedEventId};
 use matrix_sdk::send_queue::SendHandle;
 use matrix_sdk::{Room, RoomState};
-use matrix_sdk_ui::timeline::{AttachmentConfig, AttachmentSource, Timeline};
+use matrix_sdk_ui::timeline::{EventTimelineItem, Timeline};
 use mime::Mime;
 
 use crate::error::SendError;
@@ -205,14 +206,26 @@ pub(crate) async fn dispatch(
     kind: MessageKind,
     thread: Option<&OwnedEventId>,
 ) -> Result<SendHandle, SendError> {
-    join_if_invited(timeline.room()).await?;
-    let mut message = match kind {
+    let message = match kind {
         MessageKind::Text => RoomMessageEventContent::text_plain(text),
         MessageKind::Emote => RoomMessageEventContent::emote_plain(text),
     };
+    enqueue(timeline, message, thread, None).await
+}
+
+/// Put `message` on the send queue, for the room or in `thread`, there as an answer
+/// to `answers` when it names one. keeper writes the thread itself ([`in_thread`]).
+async fn enqueue(
+    timeline: &Timeline,
+    mut message: RoomMessageEventContent,
+    thread: Option<&OwnedEventId>,
+    answers: Option<&OwnedEventId>,
+) -> Result<SendHandle, SendError> {
+    join_if_invited(timeline.room()).await?;
     if let Some(root) = thread {
-        let after = newest_in_thread(timeline, root).await.event;
-        message.relates_to = Some(Relation::Thread(Thread::plain(root.clone(), after)));
+        let (relation, mentions) = in_thread(timeline, root, answers).await;
+        message.relates_to = Some(Relation::Thread(relation));
+        message.mentions = mentions;
     }
     let content = AnyMessageLikeEventContent::RoomMessage(message);
     // SOLE-SEND-GATE: the one and only `Timeline::send` call site (FR-41 guard).
@@ -222,60 +235,110 @@ pub(crate) async fn dispatch(
         .map_err(|e| SendError::Dispatch(e.to_string()))
 }
 
-/// The message a new one in a thread comes after.
-struct Newest {
-    event: OwnedEventId,
-    /// Whether the SDK, asked to, would pick the same one.
-    as_the_sdk: bool,
-}
-
-/// The newest message of the thread at `root` that `timeline` shows and that still
-/// says so; the root when there is none.
+/// How something new says that it is in the thread at `root`: as an answer to
+/// `answers`, mentioning whoever wrote that, or, with none or one the thread no longer
+/// holds, after the newest message of the thread. The latter is only for clients that
+/// know no threads, says so (`is_falling_back`), and mentions nobody.
 ///
-/// The SDK picks the newest one its timeline shows, and reads which thread it is in
-/// from the room's copy of it. A deleted message says none, and the SDK then makes
-/// that message the root of a thread of its own. An open thread can still show it:
-/// with two threads in memory the SDK gives a deletion to whichever it finds first
-/// (matrix-sdk 0.19, `event_cache/caches/aggregator.rs`). So keeper, which knows the
-/// root, never leaves the thread to that copy.
-async fn newest_in_thread(timeline: &Timeline, root: &OwnedEventId) -> Newest {
-    let items = timeline.items().await;
-    let shown = items.iter().rev().filter_map(|item| {
-        let event = item.as_event()?.event_id()?;
-        Some(event.to_owned())
-    });
-    for (at, event) in shown.enumerate() {
-        if says_thread(timeline.room(), &event, root).await {
-            let as_the_sdk = at == 0;
-            return Newest { event, as_the_sdk };
+/// The SDK, left to it, reads the thread from the room's copy of a message, and a
+/// deleted one says none: the SDK then makes that message the root of a thread of its
+/// own. An open thread can still show it, as with two threads in memory the SDK gives
+/// a deletion to whichever it finds first (matrix-sdk 0.19,
+/// `event_cache/caches/aggregator.rs`). keeper knows the root and writes it.
+async fn in_thread(
+    timeline: &Timeline,
+    root: &OwnedEventId,
+    answers: Option<&OwnedEventId>,
+) -> (Thread, Option<Mentions>) {
+    let room = timeline.room();
+    if let Some(answered) = answers {
+        if answered == root || said_thread(room, answered).await != Some(None) {
+            let relation = Thread::reply(root.clone(), answered.clone());
+            return (relation, mentions(timeline, answered).await);
         }
     }
-    Newest {
-        event: root.clone(),
-        as_the_sdk: items.iter().all(|item| {
-            let event = item.as_event().and_then(|event| event.event_id());
-            event.is_none()
-        }),
+    let newest = newest_in_thread(timeline, root).await;
+    (Thread::plain(root.clone(), newest), None)
+}
+
+/// The newest message `timeline` shows that is in the thread at `root` as the room has
+/// it now; the root when there is none.
+async fn newest_in_thread(timeline: &Timeline, root: &OwnedEventId) -> OwnedEventId {
+    for item in timeline.items().await.iter().rev() {
+        let Some(shown) = item.as_event() else {
+            continue;
+        };
+        let Some(event) = shown.event_id() else {
+            continue;
+        };
+        // One the room has no copy of yet, just sent, is as the view shows it.
+        let of = match said_thread(timeline.room(), event).await {
+            Some(of) => of,
+            None => shown.content().thread_root(),
+        };
+        if event == root || of.as_ref() == Some(root) {
+            return event.to_owned();
+        }
+    }
+    root.clone()
+}
+
+/// The thread the room's copy of `event` says it is in: `None` when the room has no
+/// copy, `Some(None)` when that one says no thread, as a deleted one does.
+async fn said_thread(room: &Room, event: &EventId) -> Option<Option<OwnedEventId>> {
+    let (cache, _handles) = room.event_cache().await.ok()?;
+    let copy = cache.find_event(event).await.ok()??;
+    let said = copy.raw().deserialize().ok();
+    Some(said.and_then(|said| thread_in(&said)))
+}
+
+fn thread_in(event: &AnySyncTimelineEvent) -> Option<OwnedEventId> {
+    let AnySyncTimelineEvent::MessageLike(message) = event else {
+        return None;
+    };
+    match message.original_content()?.relation()? {
+        SaidRelation::Thread(thread) => Some(thread.event_id),
+        _ => None,
     }
 }
 
-/// Whether `event` begins the thread at `root` or says it is in it, as the room has
-/// it now. One the room has no copy of yet, just sent, is as its view shows it.
-async fn says_thread(room: &Room, event: &EventId, root: &EventId) -> bool {
-    if event == root {
-        return true;
+/// Where a reply to `event` goes, for one held before keeper kept that: `None` for the
+/// room. The server is asked for a message the room has no copy of. A message that is
+/// deleted, or cannot be had, says nothing, and then nothing is sent.
+pub(crate) async fn reply_goes_to(
+    room: &Room,
+    event: &EventId,
+) -> Result<Option<OwnedEventId>, SendError> {
+    let found = room.load_or_fetch_event(event, None).await;
+    let found = found.map_err(|e| SendError::Dispatch(e.to_string()))?;
+    let said = found.raw().deserialize();
+    match said.map_err(|_| SendError::TargetNotFound)? {
+        AnySyncTimelineEvent::MessageLike(message) if message.is_redacted() => {
+            Err(SendError::TargetNotFound)
+        }
+        said => Ok(thread_in(&said)),
     }
-    let Ok((cache, _handles)) = room.event_cache().await else {
-        return true;
-    };
-    let Ok(Some(copy)) = cache.find_event(event).await else {
-        return true;
-    };
-    let Ok(AnySyncTimelineEvent::MessageLike(message)) = copy.raw().deserialize() else {
-        return false;
-    };
-    let relation = message.original_content().and_then(|said| said.relation());
-    matches!(relation, Some(SaidRelation::Thread(thread)) if thread.event_id == root)
+}
+
+/// Whoever wrote `event`, mentioned: a reply mentions them, and nobody themselves.
+async fn mentions(timeline: &Timeline, event: &EventId) -> Option<Mentions> {
+    let items = timeline.items().await;
+    let shown = items
+        .iter()
+        .filter_map(|item| item.as_event())
+        .find(|shown| shown.event_id() == Some(event))
+        .map(|shown: &EventTimelineItem| shown.sender().to_owned());
+    let sender = match shown {
+        Some(sender) => Some(sender),
+        None => match timeline.room().event_cache().await {
+            Ok((cache, _handles)) => {
+                let copy = cache.find_event(event).await.ok().flatten();
+                copy.and_then(|copy| copy.raw().get_field("sender").ok().flatten())
+            }
+            Err(_) => None,
+        },
+    }?;
+    (sender != timeline.room().own_user_id()).then(|| Mentions::with_user_ids([sender]))
 }
 
 /// A person's send into a room they are only invited to is their acceptance of
@@ -329,8 +392,9 @@ pub async fn submit_reply(
 /// names its original by event, since a render key lives only as long as one
 /// timeline (Story 101.3, R432). Holds the sole `Timeline::send_reply` call.
 ///
-/// In a thread, a reply to a message deleted meanwhile goes to the thread as a
-/// message of its own: the SDK would begin another thread with it ([`says_thread`]).
+/// With `thread` it goes there, in keeper's own words ([`in_thread`]): a reply to a
+/// message deleted meanwhile is then a message of the thread. Without, `event_id` is in
+/// no thread, which the caller made sure of ([`crate::registry::ReplyWithin`]).
 pub async fn submit_reply_to(
     timeline: &Timeline,
     event_id: OwnedEventId,
@@ -340,11 +404,10 @@ pub async fn submit_reply_to(
     if text.trim().is_empty() {
         return Ok(());
     }
-    if let Some(root) = thread {
-        if !says_thread(timeline.room(), &event_id, root).await {
-            let kind = MessageKind::Text;
-            return dispatch(timeline, text, kind, thread).await.map(drop);
-        }
+    if thread.is_some() {
+        let message = RoomMessageEventContent::text_plain(text);
+        let sent = enqueue(timeline, message, thread, Some(&event_id)).await;
+        return sent.map(drop);
     }
     join_if_invited(timeline.room()).await?;
     let content = RoomMessageEventContentWithoutRelation::text_plain(text);
@@ -562,10 +625,11 @@ async fn queued_redaction(
 
 /// The sole media-dispatch gate (FR-41, AD-13, Story 3.7, FR-13): enqueue an
 /// attachment (`bytes` + `filename` + `mime`) on `timeline`'s send queue as an
-/// `m.room.message` media event, optionally carrying `caption` as its caption.
+/// `m.room.message` media event, optionally carrying `caption` as its caption, in
+/// `thread` when it was written for one, and as an answer to `answers` when it is one.
 ///
-/// This is the only place in the crate that calls `Timeline::send_attachment(..)`.
-/// `.use_send_queue()` makes the whole text send-plumbing apply to media: the SDK
+/// This is the only place in the crate that calls the room queue's
+/// `send_attachment(..)`, which is where `Timeline::send_attachment` ends too: the SDK
 /// produces a local-echo timeline item (which the 3.6 receive path renders), drives
 /// the upload in its background send-queue task, encrypts automatically in E2EE
 /// rooms, emits send-state transitions over the room's existing
@@ -573,6 +637,13 @@ async fn queued_redaction(
 /// (`abort`) operate on the echo — so keeper synthesizes nothing. MVP sends with a
 /// minimal `AttachmentConfig` (no client-generated thumbnail / `info`); receivers
 /// fall back to the full asset per 3.6. Bytes never touch `tracing`.
+///
+/// The relation is written before the file is taken in and goes along as it is
+/// (`extra_content`, which the SDK merges into the event and leaves readable when it
+/// encrypts): the SDK reads a relation only after it cached the media, by when a
+/// deletion may have changed what it reads.
+// One argument per fact of the file and where it goes.
+#[allow(clippy::too_many_arguments)]
 pub async fn submit_attachment(
     timeline: &Timeline,
     bytes: Vec<u8>,
@@ -580,37 +651,43 @@ pub async fn submit_attachment(
     mime: Mime,
     caption: Option<&str>,
     thread: Option<&OwnedEventId>,
+    answers: Option<&OwnedEventId>,
 ) -> Result<(), SendError> {
-    // The SDK takes no thread for a file, only a message to answer. It is given one
-    // where its own pick would name another thread: elsewhere the file then reads as
-    // an answer to that message, still in the thread.
-    let in_reply_to = match thread {
-        Some(root) => {
-            let newest = newest_in_thread(timeline, root).await;
-            (!newest.as_the_sdk).then_some(newest.event)
+    let (relation, mentions) = match (thread, answers) {
+        (Some(root), _) => {
+            let (relation, mentions) = in_thread(timeline, root, answers).await;
+            let after = relation.in_reply_to.map(|to| to.event_id);
+            let relation = serde_json::json!({
+                "rel_type": "m.thread",
+                "event_id": relation.event_id,
+                "m.in_reply_to": { "event_id": after },
+                "is_falling_back": relation.is_falling_back,
+            });
+            (Some(relation), mentions)
         }
-        None => None,
+        (None, Some(event)) => {
+            let relation = serde_json::json!({ "m.in_reply_to": { "event_id": event } });
+            (Some(relation), mentions(timeline, event).await)
+        }
+        (None, None) => (None, None),
     };
-    let source = AttachmentSource::Data {
-        bytes,
-        filename: filename.to_owned(),
-    };
-    // The timeline's `AttachmentConfig` exposes public fields (no builder); MVP
-    // sends with only an optional caption — no client-generated thumbnail / `info`.
+    // MVP sends with only an optional caption — no client-generated thumbnail / `info`.
     let config = AttachmentConfig {
         caption: caption
             .map(str::trim)
             .filter(|c| !c.is_empty())
             .map(TextMessageEventContent::plain),
-        in_reply_to,
+        mentions,
+        extra_content: relation
+            .map(|relation| serde_json::Map::from_iter([("m.relates_to".to_owned(), relation)])),
         ..AttachmentConfig::default()
     };
     join_if_invited(timeline.room()).await?;
-    // SOLE-ATTACHMENT-GATE: the one and only `Timeline::send_attachment` call site
-    // (FR-41 guard). `.use_send_queue()` routes it through the text send plumbing.
+    // SOLE-ATTACHMENT-GATE: the one and only `send_attachment` call site (FR-41 guard).
     timeline
-        .send_attachment(source, mime, config)
-        .use_send_queue()
+        .room()
+        .send_queue()
+        .send_attachment(filename, mime, bytes, config)
         .await
         .map_err(|e| SendError::Upload(e.to_string()))?;
     Ok(())

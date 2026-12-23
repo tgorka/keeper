@@ -17,7 +17,7 @@ const calls = vi.hoisted(() => ({
   editMessage: vi.fn(() => Promise.resolve()),
   sendText: vi.fn(() => Promise.resolve()),
   sendReply: vi.fn(() => Promise.resolve()),
-  sendAttachmentPath: vi.fn(() => Promise.resolve()),
+  sendAttachmentPath: vi.fn((..._args: unknown[]) => Promise.resolve()),
   markRoomRead: vi.fn(() => Promise.resolve()),
   saveDraft: vi.fn(() => Promise.resolve()),
   loadDraft: vi.fn(() => Promise.resolve(null)),
@@ -325,7 +325,153 @@ describe("an open thread", () => {
   });
 });
 
+describe("a file under a reply in the room", () => {
+  const file = (name: string) => ({
+    id: name,
+    kind: "path" as const,
+    path: `/files/${name}`,
+    filename: name,
+  });
+  async function replying(stores: ConversationStores) {
+    const row = (await screen.findByText("one")).closest("[data-msg-key]") as HTMLElement;
+    fireEvent.click(within(row).getByRole("button", { name: REPLY_IN_ITS_THREAD }));
+    expect(screen.getByText(REPLY_GOES_TO_THREAD)).toBeVisible();
+    return stores.composer.getState().pending;
+  }
+  const send = () => fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+
+  it("answers the message the banner names, and the reply is made then", async () => {
+    const stores = open();
+    await replying(stores);
+    act(() => stores.attachments.getState().addMany([file("a.png")]));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "read this" } });
+    send();
+    await waitFor(() => expect(stores.composer.getState().pending).toBeNull());
+    expect(calls.sendAttachmentPath.mock.calls).toEqual([
+      [ACCOUNT, ROOM, ROOM_VIEW, "/files/a.png", "read this", { key: "v41-1" }],
+    ]);
+    expect(calls.sendText).not.toHaveBeenCalled();
+    expect(calls.sendReply).not.toHaveBeenCalled();
+  });
+
+  it("answers it with every file and with the words after them", async () => {
+    const stores = open();
+    await replying(stores);
+    act(() => stores.attachments.getState().addMany([file("a.png"), file("b.png")]));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "both" } });
+    // The words are refused once: they are still a reply when the person sends again.
+    calls.sendReply.mockImplementationOnce(() => Promise.reject(new Error("no")));
+    send();
+    await waitFor(() => expect(calls.sendReply).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByRole("textbox")).toHaveValue("both"));
+    expect(calls.sendAttachmentPath.mock.calls.map((call) => call[5])).toEqual([
+      { key: "v41-1" },
+      { key: "v41-1" },
+    ]);
+    expect(stores.composer.getState().pending).toMatchObject({ targetKey: "v41-1" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled());
+    send();
+    await waitFor(() => expect(calls.sendReply).toHaveBeenCalledTimes(2));
+    expect(calls.sendReply).toHaveBeenLastCalledWith(ACCOUNT, ROOM, ROOM_VIEW, "v41-1", "both");
+    await waitFor(() => expect(stores.composer.getState().pending).toBeNull());
+  });
+
+  it("names by its event a message an Undo gave back", async () => {
+    const stores = open();
+    await screen.findByText("one");
+    act(() => {
+      stores.composer.getState().startReply({
+        targetKey: "event:$gone:h",
+        eventId: "$gone:h",
+        sender: "Ben",
+        bodyPreview: "",
+      });
+      stores.attachments.getState().addMany([file("a.png")]);
+    });
+    send();
+    await waitFor(() =>
+      expect(calls.sendAttachmentPath).toHaveBeenCalledWith(
+        ACCOUNT,
+        ROOM,
+        ROOM_VIEW,
+        "/files/a.png",
+        undefined,
+        { eventId: "$gone:h" },
+      ),
+    );
+  });
+});
+
+describe("a room under its thread", () => {
+  const { ResizeObserver: real } = globalThis;
+  afterEach(() => {
+    globalThis.ResizeObserver = real;
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it.each(["on a phone", "in a narrow window"])("marks nothing read, %s", async (where) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    calls.phone = where === "on a phone";
+    if (!calls.phone) {
+      globalThis.ResizeObserver = class {
+        constructor(private readonly told: ResizeObserverCallback) {}
+        observe() {
+          this.told([], this as unknown as ResizeObserver);
+        }
+        unobserve() {}
+        disconnect() {}
+      };
+      const rect = { width: 500, height: 500 } as DOMRect;
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(rect);
+    }
+    const stores = open();
+    await waitFor(() => expect(calls.markRoomRead).toHaveBeenCalled());
+    await act(async () => vi.advanceTimersByTime(2_000));
+    const seen = calls.markRoomRead.mock.calls.length;
+    const arrives = (key: string) =>
+      act(() =>
+        stores.timeline.getState().applyBatch({
+          ops: [{ op: "pushBack", item: said(key, `new ${key}`) }],
+        }),
+      );
+    // One comes just before the thread lies over the room, one while it does.
+    arrives("v41-8");
+    fireEvent.click(screen.getByRole("button", { name: /^2 replies/ }));
+    await screen.findByRole("button", {
+      name: calls.phone ? "Back to the chat" : "Close the thread",
+    });
+    arrives("v41-9");
+    await act(async () => vi.advanceTimersByTime(3_000));
+    expect(calls.markRoomRead).toHaveBeenCalledTimes(seen);
+
+    act(() => stores.timeline.getState().openBeside(null));
+    await waitFor(() => expect(calls.markRoomRead.mock.calls.length).toBeGreaterThan(seen));
+    expect(calls.markRoomRead).toHaveBeenLastCalledWith(ACCOUNT, ROOM, ROOM_VIEW);
+  });
+});
+
 describe("a thread's edges", () => {
+  it("keeps a name's direction marks from the facts beside it", async () => {
+    const name = "\u202eneB";
+    const [root, ...others] = IN_THE_ROOM;
+    const last = { sender: "@ben:example.org", senderDisplayName: name, timestamp: 1_000 };
+    const thread: ThreadVm = { kind: "begins", name: NAME, answers: 2, last };
+    calls.subscribeTimeline.mockImplementation(
+      (_a: string, _r: string, onBatch: (batch: TimelineBatch) => void) => {
+        const items = [{ ...root, thread } as TimelineItemVm, ...others];
+        onBatch({ ops: [{ op: "reset", items }] });
+        return Promise.resolve(ROOM_VIEW);
+      },
+    );
+    open();
+    const line = await screen.findByRole("button", { name: /^2 replies/ });
+    const isolated = line.querySelector("bdi");
+    expect(isolated?.textContent).toBe(name);
+    // Nothing of the name stands outside, and the time is not inside.
+    expect(line.textContent?.replace(name, "")).toMatch(/^2 replies · last from {1,2}· \S/);
+  });
+
   it("shows its first message as the room has it now: edits and reactions", async () => {
     const stores = open();
     const panel = await openThread();

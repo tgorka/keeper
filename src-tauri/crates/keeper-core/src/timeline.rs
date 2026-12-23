@@ -28,12 +28,14 @@ use std::sync::Arc;
 use futures_util::{Stream, StreamExt};
 use matrix_sdk::event_cache::PaginationStatus;
 use matrix_sdk::ruma::events::room::message::MessageType;
-use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId};
+use matrix_sdk::ruma::{
+    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
+};
 use matrix_sdk::Client;
 use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
 use matrix_sdk_ui::room_list_service::RoomListService;
 use matrix_sdk_ui::timeline::{
-    EventSendState, EventTimelineItem, MsgLikeKind, TimelineBuilder, TimelineDetails,
+    EventSendState, EventTimelineItem, MsgLikeKind, Profile, TimelineBuilder, TimelineDetails,
     TimelineFocus, TimelineItem, TimelineItemContent, TimelineItemKind,
     TimelineReadReceiptTracking,
 };
@@ -361,14 +363,11 @@ fn thread_of(ev: &EventTimelineItem, account_id: &str, room_id: &str) -> Option<
         return None;
     }
     let last = match summary.latest_event {
-        TimelineDetails::Ready(last) => Some(ThreadLastVm {
-            sender: last.sender.to_string(),
-            sender_display_name: match &last.sender_profile {
-                TimelineDetails::Ready(profile) => profile.display_name.clone(),
-                _ => None,
-            },
-            timestamp: i64::from(last.timestamp.0),
-        }),
+        TimelineDetails::Ready(last) => Some(last_answer(
+            &last.sender,
+            &last.sender_profile,
+            last.timestamp,
+        )),
         _ => None,
     };
     Some(ThreadVm::Begins {
@@ -376,6 +375,22 @@ fn thread_of(ev: &EventTimelineItem, account_id: &str, room_id: &str) -> Option<
         answers: summary.num_replies,
         last,
     })
+}
+
+/// Who answered last in a thread, and when, as the page is told.
+fn last_answer(
+    sender: &UserId,
+    profile: &TimelineDetails<Profile>,
+    timestamp: MilliSecondsSinceUnixEpoch,
+) -> ThreadLastVm {
+    ThreadLastVm {
+        sender: sender.to_string(),
+        sender_display_name: match profile {
+            TimelineDetails::Ready(profile) => profile.display_name.clone(),
+            _ => None,
+        },
+        timestamp: i64::from(timestamp.0),
+    }
 }
 
 /// Map one SDK [`TimelineItem`] to exactly one [`TimelineItemVm`], resolving a
