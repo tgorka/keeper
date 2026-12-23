@@ -287,11 +287,7 @@ impl<'a> Visit<'a> {
         let missed = format!("{n}: said while Ana's keeper was closed");
         let ben_sees = self.ben.open(&self.room);
         self.ben.say(&ben_sees, &missed);
-        ben_sees.settles(&missed);
-        self.report.say(
-            "  ..  KNOWN, not mended: closed before this message has its place here, keeper can \
-             miss it for good; so the run waits for that",
-        );
+        ben_sees.shows(&missed);
         // As the composer does a second after the last key.
         let typed = format!("{n}: typed by Ben, and not sent");
         let kept = self.ben.manager();

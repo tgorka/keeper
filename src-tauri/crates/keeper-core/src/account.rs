@@ -7724,6 +7724,8 @@ pub(crate) mod tests {
     mod pacing;
     // Companion E05: stopping an account's sync comes back, whatever the SDK does.
     mod stopping;
+    // Companion E05: what came has its place here, however keeper ends.
+    mod in_place;
     // D-53: what a program drafted goes as it was approved, word for word.
     mod drafted;
     // R516, R519: the inbox producers against a sign-out, a shutdown and a

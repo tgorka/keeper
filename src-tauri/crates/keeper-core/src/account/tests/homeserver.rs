@@ -165,8 +165,11 @@ struct Kept {
     /// Every event the server ever said, by its id.
     events: HashMap<String, Value>,
     /// What the room list's sliding syncs are answered with, in turn; `None`
-    /// while the server has no sliding sync.
-    slides: Option<VecDeque<Value>>,
+    /// while the server has no sliding sync. Each stays: who asks from a position gets
+    /// what came after it, again and again, and who names none begins anew.
+    slides: Option<Vec<Value>>,
+    /// How many of them were given out.
+    slid: usize,
     /// The room list's sliding syncs bring nothing while they are held.
     slides_held: bool,
     /// The bytes of each picture and upload, by its name.
@@ -287,9 +290,14 @@ impl Homeserver {
             }
         }
         let slides = &mut kept.slides;
-        slides.get_or_insert_default().push_back(json!({
+        slides.get_or_insert_default().push(json!({
             "lists": { "all_rooms": { "count": count } }, "rooms": rooms,
         }));
+    }
+
+    /// How many of what [`Homeserver::slide`] was given were given out.
+    pub(crate) fn slid(&self) -> usize {
+        self.kept().slid
     }
 
     /// `event` is so in `room`, and no sync says it: only who asks hears of it.
@@ -482,6 +490,8 @@ fn slid(kept: &Mutex<Kept>, seen: &Seen) -> Reply {
     let said = seen.json();
     let connection = said["conn_id"].as_str().unwrap_or_default();
     let room_list = connection.starts_with("room-list");
+    let from = seen.query.get("pos").and_then(|pos| pos.strip_prefix('p'));
+    let from: usize = from.and_then(|pos| pos.parse().ok()).unwrap_or(0);
     let next = {
         let mut kept = kept.lock().expect("homeserver");
         let refused = kept.refused.iter().find(|(part, ..)| part == connection);
@@ -489,21 +499,22 @@ fn slid(kept: &Mutex<Kept>, seen: &Seen) -> Reply {
             return Reply::json(*status, said);
         }
         let held = kept.slides_held;
-        let Some(slides) = kept.slides.as_mut() else {
+        let Some(slides) = kept.slides.as_ref() else {
             return Reply::json(404, r#"{"errcode":"M_UNRECOGNIZED","error":"no"}"#);
         };
-        if room_list && !held {
-            slides.pop_front()
-        } else {
-            None
+        let next = slides.get(from).filter(|_| room_list && !held).cloned();
+        if next.is_some() {
+            kept.slid = kept.slid.max(from + 1);
         }
+        next
     };
+    let to = from + usize::from(next.is_some());
     let mut body = next.unwrap_or_else(|| {
         // Nothing new: a server lets the request wait.
         std::thread::sleep(Duration::from_millis(100));
         json!({})
     });
-    body["pos"] = json!("p");
+    body["pos"] = json!(format!("p{to}"));
     ok(&body)
 }
 
