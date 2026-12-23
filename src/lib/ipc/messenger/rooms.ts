@@ -1,7 +1,7 @@
 /**
  * A group room and its people (D-52; Companion E05 S4). Inviting somebody is `roomInvite`, and the
- * topic `roomSetTopic`, as `/invite` and `/topic` use them. Each rejects with the `IpcError` envelope
- * (`code: "unsupported"`) and its sentence while group rooms are not built.
+ * topic `roomSetTopic`, as `/invite` and `/topic` use them. Each rejects with the `IpcError` envelope,
+ * whose message is the sentence to show: what cannot be asked for, or what the server refused and why.
  */
 import { invoke } from "@/lib/ipc/client";
 import type { RoomCreatedVm } from "@/lib/ipc/gen/RoomCreatedVm";
@@ -19,13 +19,21 @@ export async function roomCreate(
   return await invoke<RoomCreatedVm>("room_create", { accountId, name, people });
 }
 
-/** Who is in a room, those whose name holds `named` when it is given, and what may be changed. */
+/**
+ * Who is in a room, those whose name holds `named` when it is given, and what may be changed. It
+ * reads this device; with `ask`, the server too, for whoever this device does not know.
+ */
 export async function roomPeople(
   accountId: string,
   roomId: string,
-  named?: string,
+  { named, ask = false }: { named?: string; ask?: boolean } = {},
 ): Promise<RoomPeopleVm> {
-  return await invoke<RoomPeopleVm>("room_people", { accountId, roomId, named: named ?? null });
+  return await invoke<RoomPeopleVm>("room_people", {
+    accountId,
+    roomId,
+    named: named ?? null,
+    ask,
+  });
 }
 
 /** Remove somebody from a room: ask the person first. */

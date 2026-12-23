@@ -14,7 +14,20 @@ people: Array<RoomPersonVm>,
  */
 total: number, 
 /**
+ * How many the search found, of whom `people` are the first; without a
+ * search, how many this device knows.
+ */
+found: number, 
+/**
+ * Whether this device knows everybody in the room.
+ */
+complete: boolean, 
+/**
  * The network whose bridge made the room: its people are seen here and
  * changed there. `null` for a room of Matrix's own.
  */
-network: string | null, canInvite: boolean, canRename: boolean, };
+network: string | null, 
+/**
+ * The name and the topic the room was given, for whoever changes them.
+ */
+name: string | null, topic: string | null, canInvite: boolean, canRename: boolean, };

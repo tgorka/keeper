@@ -2,13 +2,65 @@
 //! account, its people seen, invited, removed, and the room renamed, as far as
 //! the room lets this account. No operation of the catalogue does any of it.
 //!
-//! Not built yet: the group rooms' story (Companion E05 S4) builds it here.
+//! The room is made without its invitations and they follow one by one: a server
+//! may refuse the whole room for one bad address, and then nobody knows which.
+//! What the server refuses is said in its own words, for the person it is about.
 
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use matrix_sdk::config::RequestConfig;
+use matrix_sdk::room::RoomMemberRole;
+use matrix_sdk::ruma::api::client::membership::invite_user::v3 as invite_user;
+use matrix_sdk::ruma::api::client::room::create_room::v3::{Request, RoomPreset};
+use matrix_sdk::ruma::api::client::state::get_state_events;
+use matrix_sdk::ruma::api::error::ErrorBody;
+use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
+use matrix_sdk::ruma::events::room::power_levels::RoomPowerLevels;
+use matrix_sdk::ruma::events::{InitialStateEvent, StateEventType};
+use matrix_sdk::ruma::matrix_uri::MatrixId;
+use matrix_sdk::ruma::{MatrixUri, OwnedRoomId, OwnedUserId, RoomId, UserId};
+use matrix_sdk::{Client, HttpError, Room, RoomMemberships, RoomState};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use ts_rs::TS;
 
 use super::AccountManager;
-use crate::error::CoreError;
+use crate::bridge;
+use crate::bridges::{self, data};
+use crate::error::{CoreError, TimelineError};
+
+/// How many people one answer carries.
+const SHOWN: usize = 200;
+
+/// The longest of a server's words keeper repeats, in characters.
+const MAX_SAID: usize = 200;
+
+/// How long one act waits for the server. The SDK by itself asks again for a
+/// quarter of an hour while a server answers 5xx, with the person waiting.
+const ACT: Duration = Duration::from_secs(20);
+
+/// How long the making of a room waits.
+const MAKING: Duration = Duration::from_secs(45);
+
+/// How long all the invitations to a new room wait together.
+const INVITING: Duration = Duration::from_secs(90);
+
+/// Why an act on a room or its people did not happen.
+#[derive(Debug, Error)]
+pub enum RoomActError {
+    /// It cannot be asked for as given, or the room does not let this account:
+    /// the sentence that says why. Nothing was sent.
+    #[error("{0}")]
+    NotAsked(String),
+    /// The server refused it or could not be reached: the sentence that says so.
+    #[error("{0}")]
+    Refused(String),
+    #[error(transparent)]
+    Core(#[from] CoreError),
+}
 
 /// A room just made, and who could not be invited to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -69,56 +121,948 @@ pub struct RoomPeopleVm {
     /// How many are in the room or invited to it, all told.
     #[ts(type = "number")]
     pub total: u32,
+    /// How many the search found, of whom `people` are the first; without a
+    /// search, how many this device knows.
+    #[ts(type = "number")]
+    pub found: u32,
+    /// Whether this device knows everybody in the room.
+    pub complete: bool,
     /// The network whose bridge made the room: its people are seen here and
     /// changed there. `null` for a room of Matrix's own.
     pub network: Option<String>,
+    /// The name and the topic the room was given, for whoever changes them.
+    pub name: Option<String>,
+    pub topic: Option<String>,
     pub can_invite: bool,
     pub can_rename: bool,
 }
 
-const UNBUILT: CoreError = CoreError::NotBuilt(
-    "Group rooms and their people are not available in this version of keeper.",
-);
+/// The person `address` names: a Matrix id, or `matrix:u/…` as keeper copies it.
+fn person_at(address: &str) -> Option<OwnedUserId> {
+    let address = address.trim();
+    if let Ok(user) = UserId::parse(address) {
+        return Some(user);
+    }
+    match MatrixUri::parse(address).ok()?.id() {
+        MatrixId::User(user) => Some(user.clone()),
+        _ => None,
+    }
+}
+
+/// `user`'s address as a note's `handles` writes it.
+fn handle_of(user: &UserId) -> String {
+    user.matrix_uri(false).to_string()
+}
+
+/// The network's name a bridge's accounts begin with, and the network: `slack`
+/// of the bot `slackbot` and of the stand-in `slack_t1-u2`, `sh-slack` of a
+/// self-hosted bridge's. `None` for a name no known bridge gives.
+fn bridge_name(localpart: &str) -> Option<(&str, &'static str)> {
+    let name = match localpart.strip_suffix("bot") {
+        Some(name) => name,
+        None => localpart.split_once('_')?.0,
+    };
+    let hosted = name
+        .strip_prefix(data::SELF_HOSTED_BOT_PREFIX)
+        .unwrap_or(name);
+    let network = data::bot_network(&format!("{name}bot"))
+        .map(|(network, _)| network)
+        .or_else(|| data::canonical_network_id(hosted))?;
+    Some((name, network))
+}
+
+/// The network whose bridge made `user` up, as `client`'s rooms tell it: a name
+/// a bridge gives **and** that bridge on the same server, seen in a room it made,
+/// or by its bot in one of the person's rooms. A name alone is somebody's name.
+async fn stand_in_of(client: &Client, user: &UserId) -> Option<&'static str> {
+    let (name, network) = bridge_name(user.localpart())?;
+    let bot = UserId::parse(format!("@{name}bot:{}", user.server_name())).ok()?;
+    for room in client.joined_rooms() {
+        let here = match bridge::room_bridge_info(&room).await {
+            Some((_, Some(of_room))) => of_room == bot,
+            // A bridge that names no bot is the account's own server's.
+            Some((protocol, None)) => {
+                data::canonical_network_id(&protocol) == Some(network)
+                    && client.user_id().map(UserId::server_name) == Some(user.server_name())
+            }
+            None => false,
+        };
+        let targets = room.direct_targets();
+        if here
+            || targets.iter().any(|with| with.as_user_id() == Some(&*bot))
+            || matches!(room.get_member_no_sync(&bot).await, Ok(Some(_)))
+        {
+            return Some(network);
+        }
+    }
+    None
+}
+
+/// What the server said of a room's bridge, by account and room: the sync brings
+/// this device no bridge's state, so it is asked for once a run.
+struct Said {
+    network: Option<String>,
+    /// The server answered; else it is asked again.
+    sure: bool,
+}
+
+type Bridges = HashMap<(OwnedUserId, OwnedRoomId), Said>;
+static BRIDGES: LazyLock<Mutex<Bridges>> = LazyLock::new(Mutex::default);
+
+fn key(room: &Room) -> (OwnedUserId, OwnedRoomId) {
+    (room.own_user_id().to_owned(), room.room_id().to_owned())
+}
+
+/// The network `room` is bridged to, and whether that is known, from what this
+/// device holds and what the server said before.
+async fn network_held(room: &Room) -> (Option<String>, bool) {
+    if let Some(network) = bridge::room_bridge_network(room).await {
+        return (Some(network), true);
+    }
+    let said = BRIDGES.lock().unwrap_or_else(PoisonError::into_inner);
+    said.get(&key(room))
+        .map_or((None, false), |said| (said.network.clone(), said.sure))
+}
+
+/// Whether the server was asked of `room`'s bridge, answered or not.
+fn asked_before(room: &Room) -> bool {
+    let said = BRIDGES.lock().unwrap_or_else(PoisonError::into_inner);
+    said.contains_key(&key(room))
+}
+
+/// The network `room` is bridged to, the server asked. One that does not answer
+/// leaves what is held.
+async fn network_asked(room: &Room) -> Option<String> {
+    let (held, _) = network_held(room).await;
+    let request = get_state_events::v3::Request::new(room.room_id().to_owned());
+    let client = room.client();
+    let asked = client
+        .send(request)
+        .with_request_config(RequestConfig::short_retry());
+    let (network, sure) = match tokio::time::timeout(ACT, asked).await {
+        Ok(Ok(state)) => {
+            let network = state.room_state.iter().find_map(|event| {
+                let kind = event.get_field::<String>("type").ok()??;
+                if !["m.bridge", "uk.half-shot.bridge"].contains(&kind.as_str()) {
+                    return None;
+                }
+                let content = event.get_field::<serde_json::Value>("content").ok()??;
+                bridge::parse_bridge_network_name(&content)
+            });
+            (network.or(held), true)
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(room_id = %room.room_id(), error = %error, "a room's bridge was not read from the server");
+            (held, false)
+        }
+        Err(_) => (held, false),
+    };
+    let mut said = BRIDGES.lock().unwrap_or_else(PoisonError::into_inner);
+    let answer = Said {
+        network: network.clone(),
+        sure,
+    };
+    said.insert(key(room), answer);
+    network
+}
+
+/// The name of the network `id` in the catalogue.
+fn network_name(id: &str) -> String {
+    let catalogue = bridges::catalog().unwrap_or_default();
+    let known = catalogue.into_iter().find(|known| known.network_id == id);
+    known.map_or_else(|| id.to_owned(), |known| known.name)
+}
+
+/// A server's words, fit to stand in a sentence: one line, bounded, no end stop.
+fn words(message: &str) -> String {
+    let line = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut said: String = line.chars().take(MAX_SAID).collect();
+    if line.chars().count() > MAX_SAID {
+        said.push('…');
+    }
+    said.trim_end_matches('.').to_owned()
+}
+
+const LATE: &str = "The server did not do it in time.";
+
+/// Why the server did not do what was asked.
+fn why(error: &matrix_sdk::Error) -> String {
+    let matrix_sdk::Error::Http(http) = error else {
+        return "keeper could not ask the server.".to_owned();
+    };
+    let Some(refusal) = error.as_client_api_error() else {
+        return match &**http {
+            HttpError::Reqwest(_) => "The server did not answer.".to_owned(),
+            _ => "The server gave no answer keeper can read.".to_owned(),
+        };
+    };
+    let said = match &refusal.body {
+        ErrorBody::Standard(body) => words(&body.message),
+        _ => String::new(),
+    };
+    if said.is_empty() {
+        format!("The server refused it ({}).", refusal.status_code)
+    } else {
+        format!("The server refused it: {said}.")
+    }
+}
+
+/// What `asked` answers, or why the server did not do it within `limit`.
+async fn within<T>(
+    limit: Duration,
+    asked: impl Future<Output = Result<T, matrix_sdk::Error>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(limit, asked).await {
+        Ok(answer) => answer.map_err(|error| {
+            tracing::warn!(error = %error, "an act on a room was not done");
+            why(&error)
+        }),
+        Err(_) => {
+            tracing::warn!("an act on a room was not done in time");
+            Err(LATE.to_owned())
+        }
+    }
+}
+
+/// Invite each of `people` to `room`, one by one: whom the server would not
+/// invite, and why. One that is slow or refused stops nobody after them.
+async fn invite_each(room: &Room, people: &[OwnedUserId]) -> Vec<InvitationRefusedVm> {
+    let client = room.client();
+    let until = Instant::now() + INVITING;
+    let mut refused = Vec::new();
+    for user in people {
+        let left = until.saturating_duration_since(Instant::now());
+        let answer = if left.is_zero() {
+            Err("keeper did not ask: the invitations before it took too long.".to_owned())
+        } else {
+            // `Room::invite_user_by_id` with a bound on asking again.
+            let whom = invite_user::InvitationRecipient::UserId(invite_user::InviteUserId::new(
+                user.clone(),
+            ));
+            let request = invite_user::Request::new(room.room_id().to_owned(), whom);
+            within(left.min(ACT), async {
+                let config = RequestConfig::short_retry();
+                client.send(request).with_request_config(config).await?;
+                Ok(())
+            })
+            .await
+        };
+        if let Err(reason) = answer {
+            let user_id = user.to_string();
+            refused.push(InvitationRefusedVm { user_id, reason });
+        }
+    }
+    room.mark_members_missing();
+    refused
+}
+
+fn role(levels: &RoomPowerLevels, user: &UserId) -> RoomRoleVm {
+    match RoomMemberRole::suggested_role_for_power_level(levels.for_user(user)) {
+        RoomMemberRole::Creator | RoomMemberRole::Administrator => RoomRoleVm::Admin,
+        RoomMemberRole::Moderator => RoomRoleVm::Moderator,
+        RoomMemberRole::User => RoomRoleVm::Member,
+    }
+}
+
+fn rank(role: RoomRoleVm) -> u8 {
+    match role {
+        RoomRoleVm::Admin => 0,
+        RoomRoleVm::Moderator => 1,
+        RoomRoleVm::Member => 2,
+    }
+}
 
 impl AccountManager {
     /// Make a private, encrypted room named `name` on `account_id` and invite
-    /// `people` (Matrix ids) to it.
+    /// `people` (Matrix ids) to it. Every address is read before anything is
+    /// sent: one that names nobody, or a bridge's stand-in, makes no room.
     pub async fn create_room(
         &self,
-        _account_id: &str,
-        _name: &str,
-        _people: &[String],
-    ) -> Result<RoomCreatedVm, CoreError> {
-        Err(UNBUILT)
+        account_id: &str,
+        name: &str,
+        people: &[String],
+    ) -> Result<RoomCreatedVm, RoomActError> {
+        let not_asked = |sentence: String| Err(RoomActError::NotAsked(sentence));
+        let name = name.trim();
+        if name.is_empty() {
+            return not_asked("Give the group a name.".to_owned());
+        }
+        let live = {
+            let accounts = self.accounts.lock().await;
+            accounts.get(account_id).map(|held| held.client.clone())
+        };
+        let Some(client) = live else {
+            return not_asked("That account is not connected yet. Try again in a moment.".into());
+        };
+        let mut named = HashSet::new();
+        let mut invited = Vec::new();
+        for address in people.iter().filter(|address| !address.trim().is_empty()) {
+            let Some(user) = person_at(address) else {
+                return not_asked(format!(
+                    "\u{201c}{}\u{201d} is not a Matrix id like @name:server. No group was made.",
+                    address.trim()
+                ));
+            };
+            if client.user_id() == Some(&*user) {
+                return not_asked(format!(
+                    "{user} is the account the group is made on, and is in it already. No group was made."
+                ));
+            }
+            if named.insert(user.clone()) {
+                invited.push(user);
+            }
+        }
+        if invited.is_empty() {
+            return not_asked("Name at least one person to invite.".to_owned());
+        }
+        for user in &invited {
+            if let Some(network) = stand_in_of(&client, user).await {
+                let network = network_name(network);
+                return not_asked(format!(
+                    "{user} is not a Matrix account: the {network} bridge made it to stand in for somebody. A group with people of {network} begins in {network}. No group was made."
+                ));
+            }
+        }
+
+        let mut request = Request::new();
+        request.name = Some(name.to_owned());
+        request.preset = Some(RoomPreset::PrivateChat);
+        request.initial_state = vec![InitialStateEvent::with_empty_state_key(
+            RoomEncryptionEventContent::with_recommended_defaults(),
+        )
+        .to_raw_any()];
+        let making = within(MAKING, client.create_room(request)).await;
+        let room = making.map_err(|reason| {
+            RoomActError::Refused(if reason == LATE {
+                "The server did not say in time whether it made the group. Look for it in Chats before you try again.".to_owned()
+            } else {
+                format!("The group was not made. {reason}")
+            })
+        })?;
+        tracing::info!(account_id = %account_id, room_id = %room.room_id(), "group room made");
+        Ok(RoomCreatedVm {
+            account_id: account_id.to_owned(),
+            room_id: room.room_id().to_string(),
+            refused: invite_each(&room, &invited).await,
+        })
     }
 
     /// Who is in the room; those whose name holds `named`, when one is given.
+    ///
+    /// Without `ask` it reads what this device holds. With it, the server is
+    /// asked for whoever this device does not know yet; one that does not answer
+    /// leaves what the device holds.
     pub async fn room_people(
         &self,
-        _account_id: &str,
-        _room_id: &str,
-        _named: Option<&str>,
-    ) -> Result<RoomPeopleVm, CoreError> {
-        Err(UNBUILT)
+        account_id: &str,
+        room_id: &str,
+        named: Option<&str>,
+        ask: bool,
+    ) -> Result<RoomPeopleVm, RoomActError> {
+        let room = self.people_room(account_id, room_id).await?;
+        if ask {
+            // It says itself why it failed, and `complete` below that it did.
+            let _ = within(ACT, room.sync_members()).await;
+        }
+        let held = room
+            .members_no_sync(RoomMemberships::ACTIVE)
+            .await
+            .map_err(|error| CoreError::Internal(error.to_string()))?;
+        let levels = room.power_levels_or_default().await;
+        let network = match network_held(&room).await {
+            (network, sure) if sure || !ask => network,
+            _ => network_asked(&room).await,
+        };
+        let me = room.own_user_id();
+        // Nothing is offered before the server was asked whose room it is.
+        let changes = asked_before(&room) && network.is_none() && room.state() == RoomState::Joined;
+
+        let count = |many: usize| u32::try_from(many).unwrap_or(u32::MAX);
+        let complete = room.are_members_synced();
+        let total = if complete {
+            count(held.len())
+        } else {
+            let said = u32::try_from(room.active_members_count()).unwrap_or(u32::MAX);
+            said.max(count(held.len()))
+        };
+        let named = named.map(|named| named.trim().to_lowercase());
+        let mut people: Vec<RoomPersonVm> = held
+            .iter()
+            .filter(|member| {
+                let name = member.name().to_lowercase();
+                named.as_ref().is_none_or(|named| name.contains(named))
+            })
+            .map(|member| {
+                let user = member.user_id();
+                RoomPersonVm {
+                    user_id: user.to_string(),
+                    name: member.name().to_owned(),
+                    handle: handle_of(user),
+                    role: role(&levels, user),
+                    invited: RoomMemberships::INVITE.matches(member.membership()),
+                    own: user == me,
+                    removable: changes && user != me && levels.user_can_kick_user(me, user),
+                }
+            })
+            .collect();
+        people.sort_by_cached_key(|person| {
+            (
+                person.invited,
+                rank(person.role),
+                person.name.to_lowercase(),
+                person.user_id.clone(),
+            )
+        });
+        let found = count(people.len());
+        people.truncate(SHOWN);
+        Ok(RoomPeopleVm {
+            people,
+            total,
+            found,
+            complete,
+            network,
+            name: room.name(),
+            topic: room.topic(),
+            can_invite: changes && levels.user_can_invite(me),
+            can_rename: changes && levels.user_can_send_state(me, StateEventType::RoomName),
+        })
     }
 
-    /// Remove `user_id` from the room.
+    /// Remove `user_id` from the room, or take their invitation back.
     pub async fn remove_person(
         &self,
-        _account_id: &str,
-        _room_id: &str,
-        _user_id: &str,
-    ) -> Result<(), CoreError> {
-        Err(UNBUILT)
+        account_id: &str,
+        room_id: &str,
+        user_id: &str,
+    ) -> Result<(), RoomActError> {
+        let room = self.people_room(account_id, room_id).await?;
+        let user = UserId::parse(user_id).map_err(|_| {
+            RoomActError::NotAsked(format!(
+                "\u{201c}{user_id}\u{201d} is not a Matrix id like @name:server."
+            ))
+        })?;
+        changeable(&room).await?;
+        let levels = room.power_levels_or_default().await;
+        if !levels.user_can_kick_user(room.own_user_id(), &user) {
+            return Err(RoomActError::NotAsked(format!(
+                "This room does not let you remove {user}."
+            )));
+        }
+        within(ACT, room.kick_user(&user, None))
+            .await
+            .map_err(|reason| RoomActError::Refused(format!("{user} was not removed. {reason}")))?;
+        // The next read asks the server, as it does after an invitation: the
+        // sync that says they left may be a while.
+        room.mark_members_missing();
+        tracing::info!(account_id = %account_id, room_id = %room.room_id(), "somebody was removed from the room");
+        Ok(())
     }
 
     /// Change the room's name, for everyone in it.
     pub async fn rename_room(
         &self,
-        _account_id: &str,
-        _room_id: &str,
-        _name: &str,
-    ) -> Result<(), CoreError> {
-        Err(UNBUILT)
+        account_id: &str,
+        room_id: &str,
+        name: &str,
+    ) -> Result<(), RoomActError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(RoomActError::NotAsked("Give the room a name.".to_owned()));
+        }
+        let room = self.people_room(account_id, room_id).await?;
+        changeable(&room).await?;
+        let levels = room.power_levels_or_default().await;
+        if !levels.user_can_send_state(room.own_user_id(), StateEventType::RoomName) {
+            return Err(RoomActError::NotAsked(
+                "This room does not let you change its name.".to_owned(),
+            ));
+        }
+        within(ACT, room.set_name(name.to_owned()))
+            .await
+            .map_err(|reason| {
+                RoomActError::Refused(format!("The name was not changed. {reason}"))
+            })?;
+        tracing::info!(account_id = %account_id, room_id = %room.room_id(), "room renamed");
+        Ok(())
+    }
+
+    /// `room_id` as `account_id` holds it.
+    async fn people_room(&self, account_id: &str, room_id: &str) -> Result<Room, CoreError> {
+        let room_id = RoomId::parse(room_id).map_err(|_| TimelineError::RoomNotFound)?;
+        self.room_for(account_id, &room_id).await
+    }
+}
+
+/// Whether anything about `room` is changed here: a bridge's room is changed in
+/// its network, and the bridge brings the change.
+async fn changeable(room: &Room) -> Result<(), RoomActError> {
+    match network_asked(room).await {
+        Some(network) => Err(RoomActError::NotAsked(format!(
+            "This room is {network}'s: its people and its name are changed there."
+        ))),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account::tests::homeserver::{
+        bridge_state, member, room_state, state, sync, Homeserver, Person, BEN, ME,
+    };
+    use crate::forges::testing::{self, Reply};
+    use serde_json::{json, Value};
+
+    const ACCOUNT: &str = "acct";
+    const ROOM: &str = "!team:h";
+    const CY: &str = "@cy:other.example";
+
+    /// The person live at a server that holds `ROOM` with `more` of its state.
+    async fn with_room(more: Vec<Value>) -> (Homeserver, Person, Client) {
+        let server = Homeserver::new();
+        let mut held = room_state(BEN);
+        held.extend(more);
+        let first = sync(1, ROOM, held, Vec::new(), false);
+        let (person, client) = Person::with_rooms(&server, ACCOUNT, first).await;
+        (server, person, client)
+    }
+
+    /// Power levels in which `users` stand above the rest.
+    fn levels(users: Value) -> Value {
+        state("m.room.power_levels", "", BEN, json!({ "users": users }), 5)
+    }
+
+    fn called(user: &str, name: &str, membership: &str, n: u64) -> Value {
+        let mut event = member(
+            user,
+            if membership == "invite" { BEN } else { user },
+            membership,
+            n,
+        );
+        event["content"]["displayname"] = json!(name);
+        // `/members` names the room of each event, and the SDK skips one that does not.
+        event["room_id"] = json!(ROOM);
+        event
+    }
+
+    async fn make(person: &Person, name: &str, people: &[&str]) -> Result<RoomCreatedVm, String> {
+        let people: Vec<String> = people.iter().map(|&who| who.to_owned()).collect();
+        let made = person.manager.create_room(ACCOUNT, name, &people).await;
+        made.map_err(|error| error.to_string())
+    }
+
+    async fn people(person: &Person, named: Option<&str>) -> RoomPeopleVm {
+        let read = person.manager.room_people(ACCOUNT, ROOM, named, true).await;
+        read.expect("the room's people")
+    }
+
+    #[test]
+    fn an_address_is_a_person_by_a_matrix_id_or_its_uri() {
+        let cy = UserId::parse(CY).expect("a user id");
+        for address in [CY, " @cy:other.example ", "matrix:u/cy:other.example"] {
+            assert_eq!(person_at(address).as_ref(), Some(&cy), "{address}");
+        }
+        assert_eq!(handle_of(&cy), "matrix:u/cy:other.example");
+        for address in [
+            "",
+            "cy",
+            "cy@other.example",
+            "matrix:roomid/a:h",
+            "!a:h",
+            "@cy",
+        ] {
+            assert_eq!(person_at(address), None, "{address}");
+        }
+    }
+
+    #[test]
+    fn a_bridge_names_its_bot_and_its_stand_ins_alike() {
+        for (localpart, name, network) in [
+            ("slackbot", "slack", "slack"),
+            ("slack_t1-u2", "slack", "slack"),
+            ("slackgo_t1-u2", "slackgo", "slack"),
+            ("sh-discord_42", "sh-discord", "discord"),
+            ("googlechat_7", "googlechat", "google"),
+        ] {
+            assert_eq!(bridge_name(localpart), Some((name, network)), "{localpart}");
+        }
+        for localpart in ["ana", "robot", "ana_b", "slack", "slacker_joe"] {
+            assert_eq!(bridge_name(localpart), None, "{localpart}");
+        }
+    }
+
+    #[test]
+    fn a_servers_words_stay_in_their_sentence() {
+        assert_eq!(words(" no\n such  user. "), "no such user");
+        assert_eq!(words(&"a".repeat(500)).chars().count(), MAX_SAID + 1);
+    }
+
+    /// E05-REQ-09: private and encrypted in the request, made without its
+    /// invitations, which follow one by one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_group_is_private_and_encrypted_and_its_people_are_invited() {
+        let (server, person, client) = with_room(Vec::new()).await;
+        let made = make(&person, " Trip ", &[BEN, "matrix:u/cy:other.example", BEN]).await;
+        let made = made.expect("made");
+        assert_eq!((made.account_id.as_str(), made.refused.len()), (ACCOUNT, 0));
+        assert!(Person::holds(&client, &made.room_id), "it can be opened");
+
+        let asked = server.asked("/createRoom");
+        assert_eq!(asked.len(), 1);
+        assert_eq!(
+            asked[0].json(),
+            json!({
+                "name": "Trip",
+                "preset": "private_chat",
+                "initial_state": [{
+                    "type": "m.room.encryption",
+                    "state_key": "",
+                    "content": {
+                        "algorithm": "m.megolm.v1.aes-sha2",
+                        "rotation_period_ms": 604_800_000,
+                        "rotation_period_msgs": 100,
+                    },
+                }],
+            })
+        );
+        let invited: Vec<Value> = server
+            .asked("/invite")
+            .iter()
+            .map(|seen| seen.json())
+            .collect();
+        assert_eq!(
+            invited,
+            [json!({ "user_id": BEN }), json!({ "user_id": CY })]
+        );
+    }
+
+    /// E05-REQ-09: what cannot be asked for is said, and nothing is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_group_that_cannot_be_is_refused_before_any_request() {
+        let bridged = vec![bridge_state("slack", "Slack", 6)];
+        let (server, person, _client) = with_room(bridged).await;
+        for (name, invited, says) in [
+            ("  ", vec![CY], "Give the group a name."),
+            ("Trip", vec![" "], "Name at least one person to invite."),
+            (
+                "Trip",
+                vec![CY, "dan@other.example"],
+                "“dan@other.example” is not a Matrix id",
+            ),
+            (
+                "Trip",
+                vec![CY, ME],
+                "@ana:h is the account the group is made on",
+            ),
+            (
+                "Trip",
+                vec![CY, "@slack_t1-u2:h"],
+                "@slack_t1-u2:h is not a Matrix account: the Slack bridge",
+            ),
+            ("Trip", vec!["@slackbot:h"], "begins in Slack"),
+        ] {
+            let refused = make(&person, name, &invited).await.expect_err(says);
+            assert!(refused.contains(says), "{refused}");
+        }
+        assert!(server.asked("/createRoom").is_empty());
+        assert!(server.asked("/invite").is_empty());
+
+        // The bridge's bot in a room says it too, where no bridge's state came.
+        let member_only = vec![called("@discordbot:h", "Bridge", "join", 6)];
+        let (_other, elsewhere, _client) = with_room(member_only).await;
+        let refused = make(&elsewhere, "Trip", &["@discord_42:h"]).await;
+        assert!(refused.expect_err("refused").contains("the Discord bridge"));
+
+        // A name alone is somebody's: that bridge is not on their server, and
+        // no Discord bridge is on this one.
+        let people = ["@slack_fan:other.example", "@discord_fan:h"];
+        let made = make(&person, "Fans", &people).await.expect("made");
+        assert_eq!(made.refused, []);
+    }
+
+    /// E05-REQ-09: refused invitations leave the room, and each is named.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_invitation_is_named_and_the_room_stands() {
+        let (server, person, client) = with_room(Vec::new()).await;
+        server.refuse("/invite", 403, "M_FORBIDDEN", "No invitations today.");
+        let made = make(&person, "Trip", &[BEN, CY]).await.expect("made");
+        assert!(Person::holds(&client, &made.room_id));
+        let reason = "The server refused it: No invitations today.".to_owned();
+        let named = [BEN, CY].map(|who| InvitationRefusedVm {
+            user_id: who.to_owned(),
+            reason: reason.clone(),
+        });
+        assert_eq!(made.refused, named);
+        assert_eq!(server.asked("/createRoom").len(), 1);
+        assert_eq!(server.asked("/invite").len(), 2, "each was asked for");
+    }
+
+    /// E05-REQ-09: the server makes no room, and it says why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_group_the_server_refuses_is_said_in_its_words() {
+        let (server, person, _client) = with_room(Vec::new()).await;
+        server.refuse("/createRoom", 403, "M_FORBIDDEN", "Room creation is off.");
+        let refused = make(&person, "Trip", &[BEN]).await.expect_err("refused");
+        assert_eq!(
+            refused,
+            "The group was not made. The server refused it: Room creation is off."
+        );
+        assert!(server.asked("/invite").is_empty());
+    }
+
+    /// E05-REQ-10, E05-REQ-08: who is there, in what role, and what an admin may do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_admin_sees_everybody_and_may_change_the_room() {
+        let (_server, person, _client) = with_room(vec![
+            levels(json!({ ME: 100, BEN: 100, "@dee:h": 50 })),
+            state("m.room.name", "", BEN, json!({ "name": "Team" }), 6),
+            state("m.room.topic", "", BEN, json!({ "topic": "Plans" }), 7),
+            called("@dee:h", "Dee", "join", 8),
+            called(CY, "Cy", "invite", 9),
+            member("@gone:h", "@gone:h", "leave", 10),
+        ])
+        .await;
+        let read = people(&person, None).await;
+        let rows: Vec<_> = read
+            .people
+            .iter()
+            .map(|who| (&*who.name, who.role, who.invited, who.own, who.removable))
+            .collect();
+        use RoomRoleVm::{Admin, Member, Moderator};
+        assert_eq!(
+            rows,
+            [
+                ("ana", Admin, false, true, false),
+                // Nobody removes an equal.
+                ("ben", Admin, false, false, false),
+                ("Dee", Moderator, false, false, true),
+                ("Cy", Member, true, false, true),
+            ]
+        );
+        assert_eq!(read.people[3].handle, "matrix:u/cy:other.example");
+        assert_eq!((read.total, read.network), (4, None));
+        assert_eq!(
+            (read.name.as_deref(), read.topic.as_deref()),
+            (Some("Team"), Some("Plans"))
+        );
+        assert!(read.can_invite && read.can_rename);
+    }
+
+    /// E05-REQ-10: a member is offered what the room lets them, and an act past
+    /// that is refused before it is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_changes_nothing_the_room_does_not_let_them() {
+        let (server, person, _client) = with_room(vec![
+            state(
+                "m.room.power_levels",
+                "",
+                BEN,
+                json!({ "users": { BEN: 100 }, "invite": 50 }),
+                5,
+            ),
+            called(CY, "Cy", "join", 6),
+        ])
+        .await;
+        let read = people(&person, None).await;
+        assert!(!read.can_invite && !read.can_rename);
+        assert!(read.people.iter().all(|who| !who.removable));
+        let removed = person.manager.remove_person(ACCOUNT, ROOM, CY).await;
+        assert_eq!(
+            removed.expect_err("refused").to_string(),
+            "This room does not let you remove @cy:other.example."
+        );
+        let renamed = person.manager.rename_room(ACCOUNT, ROOM, "Mine").await;
+        assert_eq!(
+            renamed.expect_err("refused").to_string(),
+            "This room does not let you change its name."
+        );
+        assert!(server.said().is_empty() && server.asked("/kick").is_empty());
+    }
+
+    /// E05-REQ-10: a bridge's room shows its people and offers no change, even
+    /// to an admin.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bridged_room_shows_its_people_and_offers_no_change() {
+        let (server, person, _client) = with_room(vec![
+            levels(json!({ ME: 100 })),
+            bridge_state("slack", "Slack", 6),
+            called("@slack_t1-u2:h", "Dee", "join", 7),
+        ])
+        .await;
+        let read = people(&person, None).await;
+        assert_eq!(read.network.as_deref(), Some("Slack"));
+        assert_eq!(read.people.len(), 3);
+        assert!(!read.can_invite && !read.can_rename);
+        assert!(read.people.iter().all(|who| !who.removable));
+        let removed = person
+            .manager
+            .remove_person(ACCOUNT, ROOM, "@slack_t1-u2:h")
+            .await;
+        assert_eq!(
+            removed.expect_err("refused").to_string(),
+            "This room is Slack's: its people and its name are changed there."
+        );
+        assert!(person
+            .manager
+            .rename_room(ACCOUNT, ROOM, "x")
+            .await
+            .is_err());
+        assert!(server.said().is_empty() && server.asked("/kick").is_empty());
+    }
+
+    /// E05-REQ-10: of a room of 500, the first 200 and the number; a search
+    /// finds whoever is past them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_large_room_answers_the_first_two_hundred_and_the_number() {
+        let more = (0..498).map(|n| {
+            called(
+                &format!("@p{n}:h"),
+                &format!("Person {n:03}"),
+                "join",
+                10 + n,
+            )
+        });
+        let (_server, person, _client) = with_room(more.collect()).await;
+        let read = people(&person, None).await;
+        assert_eq!((read.people.len(), read.found, read.total), (200, 500, 500));
+        assert!(read.complete);
+        let read = people(&person, Some(" PERSON 49 ")).await;
+        assert_eq!((read.people.len(), read.total), (8, 500));
+    }
+
+    /// E05-REQ-10: what the device holds is read without a request, and the
+    /// server is asked once for the rest.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_device_is_read_first_and_the_server_once_after() {
+        let (server, person, _client) = with_room(Vec::new()).await;
+        // Somebody the sync did not carry, as a server that loads members lazily.
+        server.queue_sync(sync(
+            2,
+            ROOM,
+            vec![called(CY, "Cy", "join", 9)],
+            Vec::new(),
+            false,
+        ));
+        let device = person.manager.room_people(ACCOUNT, ROOM, None, false).await;
+        assert_eq!(device.expect("read").people.len(), 2);
+        assert!(server.asked("/members").is_empty());
+        assert_eq!(people(&person, None).await.people.len(), 3);
+        assert_eq!(people(&person, None).await.people.len(), 3);
+        assert_eq!(server.asked("/members").len(), 1);
+    }
+
+    /// E05-REQ-10: a removal and a new name reach the server; a refusal of
+    /// either is said, and the list stays as the server has it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_and_a_new_name_are_the_servers_to_refuse() {
+        let (server, person, _client) = with_room(vec![
+            levels(json!({ ME: 100 })),
+            called(CY, "Cy", "join", 6),
+        ])
+        .await;
+        let manager = &person.manager;
+        server.refuse("/kick", 403, "M_FORBIDDEN", "Not today");
+        server.refuse("/state/m.room.name", 403, "M_FORBIDDEN", "Not today");
+        let removed = manager.remove_person(ACCOUNT, ROOM, CY).await;
+        assert_eq!(
+            removed.expect_err("refused").to_string(),
+            "@cy:other.example was not removed. The server refused it: Not today."
+        );
+        let renamed = manager.rename_room(ACCOUNT, ROOM, "Crew").await;
+        assert_eq!(
+            renamed.expect_err("refused").to_string(),
+            "The name was not changed. The server refused it: Not today."
+        );
+        assert_eq!(people(&person, None).await.people.len(), 3);
+
+        server.allow("/kick");
+        server.allow("/state/m.room.name");
+        manager
+            .remove_person(ACCOUNT, ROOM, CY)
+            .await
+            .expect("removed");
+        let kicked = server.asked("/kick");
+        assert_eq!(
+            kicked.last().map(|seen| seen.json()),
+            Some(json!({ "user_id": CY }))
+        );
+        // The server says they left; no sync brought it to the device yet.
+        let left = vec![called(CY, "Cy", "leave", 7)];
+        server.queue_sync(sync(2, ROOM, left, Vec::new(), false));
+        let left = people(&person, None).await;
+        assert!(left.people.iter().all(|who| who.user_id != CY), "{left:?}");
+        manager
+            .rename_room(ACCOUNT, ROOM, " Crew ")
+            .await
+            .expect("renamed");
+        let named = server.asked("/state/m.room.name");
+        assert_eq!(
+            named.last().map(|seen| seen.json()),
+            Some(json!({ "name": "Crew" }))
+        );
+    }
+
+    /// E05-REQ-10: the sync brings no bridge's state to this device, so the
+    /// server is asked: once for the list, and again before an act.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bridge_only_the_server_knows_of_is_asked_for() {
+        const PORTAL: &str = "!portal:h";
+        let mut held = room_state(BEN);
+        held.push(levels(json!({ ME: 100 })));
+        let first = sync(1, PORTAL, held, Vec::new(), false).to_string();
+        let whole = json!([bridge_state("slack", "Slack", 6)]).to_string();
+        let server = testing::serve(move |seen| match seen.path.as_str() {
+            path if path.ends_with("/sync") => Reply::json(200, &first),
+            path if path.ends_with("/versions") => Reply::json(200, r#"{"versions":["v1.11"]}"#),
+            path if path.ends_with("/state") => Reply::json(200, &whole),
+            path if path.ends_with("/members") => Reply::json(200, r#"{"chunk":[]}"#),
+            _ => Reply::json(404, r#"{"errcode":"M_UNRECOGNIZED","error":"no"}"#),
+        });
+        let person = Person::new();
+        person.sign_in_at(ACCOUNT, &server.base, 1);
+        person.warm(ACCOUNT, &server.base).await;
+        let sink = Box::new(|_| true);
+        let platform = person.platform();
+        let outbox = person
+            .manager
+            .subscribe_outbox(&platform, ACCOUNT, PORTAL, sink);
+        outbox.await.expect("live");
+        person.live(ACCOUNT).await;
+
+        let manager = &person.manager;
+        let asked = |part: &str| {
+            let seen = server.requests();
+            seen.iter().filter(|seen| seen.path.ends_with(part)).count()
+        };
+        let device = manager
+            .room_people(ACCOUNT, PORTAL, None, false)
+            .await
+            .expect("read");
+        assert_eq!(
+            (device.network, device.can_rename, asked("/state")),
+            (None, false, 0)
+        );
+        for ask in [true, true, false] {
+            let read = manager
+                .room_people(ACCOUNT, PORTAL, None, ask)
+                .await
+                .expect("read");
+            assert_eq!(read.network.as_deref(), Some("Slack"));
+            assert!(!read.can_invite && !read.can_rename);
+        }
+        assert_eq!(asked("/state"), 1);
+        let renamed = manager.rename_room(ACCOUNT, PORTAL, "Mine").await;
+        assert!(renamed
+            .expect_err("refused")
+            .to_string()
+            .starts_with("This room is Slack's"));
+        assert_eq!((asked("/state"), asked("/m.room.name/")), (2, 0));
+    }
+
+    /// An act does not wait for a server that never gets to it.
+    #[tokio::test(start_paused = true)]
+    async fn an_act_ends_in_time() {
+        let never = std::future::pending::<Result<(), matrix_sdk::Error>>();
+        assert_eq!(within(ACT, never).await, Err(LATE.to_owned()));
     }
 }

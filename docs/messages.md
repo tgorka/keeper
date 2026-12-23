@@ -65,8 +65,29 @@ is not the room's draft.
 
 ## Group rooms and their people
 
-Not built yet (Companion E05 S4). `keeper-core/src/account/rooms.rs`, `crates/keeper/src/rooms_ipc.rs`,
-`src/components/chat/room-people/`, `src/lib/ipc/messenger/rooms.ts`.
+`keeper-core/src/account/rooms.rs` decides, `crates/keeper/src/rooms_ipc.rs` and `src/lib/ipc/messenger/rooms.ts`
+call it, `src/components/chat/room-people/` draws it. All of it is the person's own act; the catalogue has no
+operation for any of it.
+
+- **A group** is a second mode of the New chat dialog. `room_create` reads every address first: no name, an address
+  that is no Matrix id, or a bridge's stand-in makes no room and sends nothing. The room is asked for as
+  `private_chat` with `m.room.encryption` in its first state and **without** its people. They are invited one by one
+  after, so one refusal is one person's: `refused` names them, each with the server's words, and the dialog offers to
+  try those again. The room stands and is open already.
+- **A stand-in** is told by two things together: its name begins as a known bridge's do (`slack_…`, `sh-discord_…`),
+  and that bridge is on the same server, seen in a room it made or by its bot in one of the person's rooms. A name
+  alone is somebody's name.
+- **Each act waits for the server a bounded time** (20 seconds, 45 for making a room, 90 for all its invitations): the
+  SDK by itself asks a failing server again for a quarter of an hour.
+- **The details of a room** show its name, its topic and its people: `room_people` answers the first 200 (admins,
+  moderators, members, then the invited), how many there are, and what this account may do by the room's power
+  levels. Only that is offered. It is no subscription: the page asks this device first and, with `ask`, the server
+  once after, and again when the timeline shows an item that is no message.
+- **A bridge's room** shows the same people and offers no change; the acts are refused in Rust too, naming the
+  network where they are done. The sync asks for no bridge's state, so `rooms.rs` asks the server for it: once a run
+  for the list, and before each act. Until it was asked, nothing is offered.
+- An address is copied as a note's `handles` writes it (`matrix:u/ana:example.org`), and `room_create` reads that form
+  as well as the bare id.
 
 ## Drafts from other programs
 
