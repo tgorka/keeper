@@ -32,6 +32,12 @@ const KNOWN: Record<string, readonly [HandleKindVm, string, readonly HandleRoomV
     [room("!slack:example.org", "berths", { network: "Slack" })],
   ],
   "mailto:ada@example.org": ["mail", "ada@example.org", []],
+  // Its first letter is of another alphabet: it is not Ada's address, and looks as if it were.
+  "matrix:u/\u0430da:example.org": [
+    "matrix",
+    "@\u0430da:example.org",
+    [room("!like:example.org", "Ada", { direct: true })],
+  ],
   // A note about one person with the address of another: the address is what is shown.
   "matrix:u/bo:example.org": [
     "matrix",
@@ -40,11 +46,17 @@ const KNOWN: Record<string, readonly [HandleKindVm, string, readonly HandleRoomV
   ],
 };
 
+/** How many rooms this device cannot tell of, by handle: not read, and only of a like name. */
+const UNSURE: Record<string, readonly [number, number]> = {
+  "matrix:u/\u0430da:example.org": [2, 1],
+};
+
 /** `people_rooms` for `handles`. */
 export function peopleRoomsFake(handles: readonly string[]): HandleRoomsVm[] {
   return handles.map((handle) => {
     const [kind, address, rooms] = KNOWN[handle] ?? ["unknown", handle, []];
-    return { handle, kind, address, rooms: [...rooms], unread: 0, unproven: 0 };
+    const [unread, unproven] = UNSURE[handle] ?? [0, 0];
+    return { handle, kind, address, rooms: [...rooms], unread, unproven };
   });
 }
 
