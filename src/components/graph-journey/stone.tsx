@@ -1,11 +1,12 @@
 /**
  * A stone of the river map (EXPERIENCE.md › Component patterns; RJ/AD-10): a cut-out boulder under
- * a DOM label on a scrim — header (kind icon, title, count), then the body its display mode asks
- * for: the counts line (*title*), a few names (*names*) or ordered rows (*records*). A leaf is a
- * row, never a stone (INV-13). Everything written on it comes from the frame (INV-12).
+ * a DOM label on a scrim — header (kind icon, title, count), its sentence when it has one (D-72),
+ * then the body its display mode asks for: the counts line (*title*), a few names (*names*) or
+ * ordered rows (*records*). On a bank the sentence stands in place of the counts and the names. A leaf
+ * is a row, never a stone (INV-13). Everything written on it comes from the frame (INV-12).
  */
 import { ArrowLeft, ArrowUpRight, Database, FileText, FolderOpen, MapPin } from "lucide-react";
-import { type CSSProperties, type MouseEvent, useContext } from "react";
+import { type CSSProperties, type MouseEvent, useContext, useId } from "react";
 import type {
   GraphRiverNodeVm,
   GraphRiverStoneVm,
@@ -14,7 +15,8 @@ import type {
 import { cn } from "@/lib/utils";
 import { artSources } from "./art";
 import { DriveLookContext, NodeDrives } from "./drive-marks";
-import { countsLine, itemCount, itemsLine, type Rect, shortDate } from "./layout";
+import { countsLine, itemCount, itemsLine, type Rect, sentenceLines, shortDate } from "./layout";
+import { Said } from "./said";
 
 export type StonePlace = "river" | "parent" | "right" | "source";
 
@@ -242,9 +244,18 @@ function KindIcon({ root }: { root: boolean }) {
 
 export function Stone(props: StoneProps) {
   const { stone, place, x, y, scale, cutout, floor, scrim, root } = props;
-  const mode = stone.view.mode;
+  const { mode } = stone.view;
   const current = stone.role === "current";
   const parent = place === "parent";
+  // The current stone says what it holds unless it lists records (riverlight 01, 03). A source
+  // stone shows only its source rows, each a row an incoming link leaves (riverlight 05).
+  const body = stone.role === "source" ? "records" : current && mode !== "records" ? "title" : mode;
+  const rowed = body === "records" && stone.rows.length > 0;
+  const said = useId();
+  const lines =
+    stone.sentence == null || props.note !== undefined
+      ? 0
+      : sentenceLines(props.bounds, scale, parent || current ? 2 : rowed ? 1 : 0);
   const { atlas } = useContext(DriveLookContext);
   const marked = !current && (atlas?.several ?? false) && atlas?.isRoot(stone.node.id) === false;
   const eyebrow =
@@ -294,6 +305,7 @@ export function Stone(props: StoneProps) {
             data-stone-button={stone.node.id}
             aria-current={current || props.here ? "location" : undefined}
             aria-label={props.eyebrow === undefined ? undefined : `${eyebrow} ${stone.node.title}`}
+            aria-describedby={lines > 0 ? said : undefined}
             onClick={(event) => {
               event.stopPropagation();
               props.onActivate(stone, place);
@@ -320,18 +332,16 @@ export function Stone(props: StoneProps) {
             )}
           </button>
         </h3>
+        {stone.sentence != null && lines > 0 && (
+          <Said id={said} said={stone.sentence} lines={lines} hover />
+        )}
         {parent || props.note !== undefined ? (
           <p className="journey-counts">{props.note ?? itemsLine(stone)}</p>
-        ) : (
+        ) : lines > 0 && !rowed && !current ? null : (
           <StoneBody
             compact={place === "right" || stone.role === "source"}
             stone={stone}
-            // The current stone says what it holds unless it lists records (riverlight 01, 03). A
-            // source stone shows only its source rows, each a row an incoming link leaves
-            // (riverlight 05).
-            mode={
-              stone.role === "source" ? "records" : current && mode !== "records" ? "title" : mode
-            }
+            mode={body}
             selectedRow={props.selectedRow}
             onSelectRow={props.onSelectRow}
             onOpenRow={props.onOpenRow}

@@ -1,0 +1,62 @@
+/* An opened stone's overview, unfolded (`stone-overview.tsx`). Folded it is `river.css`'s. */
+
+.journey-overview[data-open] {
+  display: flex;
+  flex: 0 1 auto;
+  min-height: 0;
+  /* The list below keeps rows enough to be one. */
+  max-height: 52%;
+}
+
+.journey-overview-whole {
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  /* Its last lines fade where more follows, and the end of the text stands clear of that. */
+  padding-bottom: 14px;
+  mask-image: linear-gradient(0deg, transparent, black 14px);
+  pointer-events: auto;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--face-mist) 65%, transparent) transparent;
+}
+
+.journey-overview-whole:focus-visible {
+  outline: 2px solid var(--river-lantern);
+  outline-offset: 1px;
+}
+
+.journey-overview-whole > div + div {
+  margin-top: 0.8em;
+}
+
+.journey-overview-drive {
+  display: flex;
+  align-items: center;
+  gap: 0.4em;
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.journey-overview-more {
+  position: absolute;
+  right: 0;
+  bottom: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  color: var(--face-mist);
+}
+
+.journey-overview-more:hover {
+  background: color-mix(in srgb, var(--river-pill) 80%, transparent);
+  color: var(--river-lantern);
+}
+
+.journey-overview-more[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}

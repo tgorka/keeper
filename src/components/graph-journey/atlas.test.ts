@@ -1294,6 +1294,7 @@ describe("one drive", () => {
     const own = riverFrame(asked[0].input);
     expect(frame).toEqual({
       ...own,
+      overviews: [],
       revisions: { [driveKey(RIVER_DOMAIN)]: own.revision },
       failed: [],
     });

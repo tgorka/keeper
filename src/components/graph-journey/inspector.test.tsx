@@ -5,7 +5,7 @@
  * elsewhere, a stone's View, Show incoming on the map, markup as text (INV-12), the breadcrumb in
  * every state (INV-14) and axe while editing over a search (E02-REQ-44).
  */
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
 import { afterEach, describe, expect, it } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
@@ -15,7 +15,7 @@ import type {
   GraphViewNodeOutput,
   ViewNode,
 } from "@/lib/core/gen/operations";
-import { editNode, RIVER_DOMAIN, RIVER_IDS, viewNode } from "../../../dev/river-fixture";
+import { editNode, growRiver, RIVER_DOMAIN, RIVER_IDS, viewNode } from "../../../dev/river-fixture";
 import {
   type RiverTransport,
   type RiverTransportOptions,
@@ -149,6 +149,20 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
         expect.objectContaining({ collection: RIVER_IDS.y2026, limit: 100 }),
       ),
     );
+  });
+
+  it("marks a description a model wrote, folded and whole, and none a person wrote (D-72)", async () => {
+    rig();
+    await inspectHarborWalk();
+    const description = () => within(panel()).getByRole("region", { name: "Description" });
+    expect(description()).toHaveTextContent("Fog over the pier");
+    expect(description().querySelector(".journey-said-mark")).toBeNull();
+    cleanup();
+
+    rig();
+    growRiver.say(RIVER_IDS.harborWalk, { model: { state: "stale" } });
+    await inspectHarborWalk();
+    expect(description()).toHaveTextContent(/Written by a model\. Out of date.*Fog over the pier/);
   });
 
   it("inspects the focus collection from the current stone, or I with no row, with its View", async () => {

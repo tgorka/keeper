@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "0dbc5cca58ae1a485928e71d24b830f690dda4b68c401ec7e2664973b47fcf41";
+export const CATALOGUE_DIGEST = "e5db4896bfe55646854a435a8c5253d1b9252136c4cb39e989cd7da5b879b2d3";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -2018,6 +2018,13 @@ export type GraphLocatorVm = {
 
 export type GraphLock = "source" | "derived" | "server" | "none";
 
+export type GraphNodeTextVm = {
+  conversation?: boolean;
+  generated: boolean;
+  state: GraphLevelState;
+  text: string;
+};
+
 export type GraphPendingOutput = {
   entries?: Array<Record<string, unknown>>;
   ok: boolean;
@@ -2320,8 +2327,10 @@ export type GraphRiverStoneVm = {
   hidden_edges: number;
   hidden_nodes: number;
   node: GraphRiverNodeVm;
+  overview?: GraphNodeTextVm | null;
   role: GraphRiverRole;
   rows: Array<GraphRiverRowVm>;
+  sentence?: GraphNodeTextVm | null;
   tagged?: boolean;
   unfolded: boolean;
   view: GraphStoneViewVm;
@@ -2481,6 +2490,7 @@ export type GraphViewNodeOutput = {
   queue_sentence?: string | null;
   read_only_reason?: string | null;
   revision: string;
+  sentence?: GraphNodeTextVm | null;
   tags: Array<string>;
   view?: GraphStoneViewVm | null;
 };

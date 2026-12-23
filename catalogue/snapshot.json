@@ -14677,6 +14677,63 @@
       "kind": "query",
       "output": {
         "$defs": {
+          "GraphLevelState": {
+            "oneOf": [
+              {
+                "enum": [
+                  "current"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "stale",
+                "type": "string"
+              },
+              {
+                "const": "unchecked",
+                "type": "string"
+              },
+              {
+                "const": "missing",
+                "type": "string"
+              },
+              {
+                "const": "members",
+                "type": "string"
+              },
+              {
+                "const": "none",
+                "type": "string"
+              },
+              {
+                "const": "unreadable",
+                "type": "string"
+              }
+            ]
+          },
+          "GraphNodeTextVm": {
+            "properties": {
+              "conversation": {
+                "default": false,
+                "type": "boolean"
+              },
+              "generated": {
+                "type": "boolean"
+              },
+              "state": {
+                "$ref": "#/$defs/GraphLevelState"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "text",
+              "state",
+              "generated"
+            ],
+            "type": "object"
+          },
           "GraphRiverBankVm": {
             "properties": {
               "below_priority": {
@@ -14882,6 +14939,16 @@
               "node": {
                 "$ref": "#/$defs/GraphRiverNodeVm"
               },
+              "overview": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/GraphNodeTextVm"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "role": {
                 "$ref": "#/$defs/GraphRiverRole"
               },
@@ -14890,6 +14957,16 @@
                   "$ref": "#/$defs/GraphRiverRowVm"
                 },
                 "type": "array"
+              },
+              "sentence": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/GraphNodeTextVm"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "tagged": {
                 "default": false,
@@ -15851,6 +15928,40 @@
             ],
             "type": "object"
           },
+          "GraphLevelState": {
+            "oneOf": [
+              {
+                "enum": [
+                  "current"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "stale",
+                "type": "string"
+              },
+              {
+                "const": "unchecked",
+                "type": "string"
+              },
+              {
+                "const": "missing",
+                "type": "string"
+              },
+              {
+                "const": "members",
+                "type": "string"
+              },
+              {
+                "const": "none",
+                "type": "string"
+              },
+              {
+                "const": "unreadable",
+                "type": "string"
+              }
+            ]
+          },
           "GraphLocatorVm": {
             "properties": {
               "entry_id": {
@@ -15894,6 +16005,29 @@
               "none"
             ],
             "type": "string"
+          },
+          "GraphNodeTextVm": {
+            "properties": {
+              "conversation": {
+                "default": false,
+                "type": "boolean"
+              },
+              "generated": {
+                "type": "boolean"
+              },
+              "state": {
+                "$ref": "#/$defs/GraphLevelState"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "text",
+              "state",
+              "generated"
+            ],
+            "type": "object"
           },
           "GraphRiverLinkVm": {
             "properties": {
@@ -16124,6 +16258,16 @@
           },
           "revision": {
             "type": "string"
+          },
+          "sentence": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/GraphNodeTextVm"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "tags": {
             "items": {

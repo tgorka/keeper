@@ -6,7 +6,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use keeper_graph_api::{EntryText, EntryTexts, GraphLevelState, GraphLevelVm};
+use keeper_graph_api::{
+    EntryText, EntryTexts, GraphLevelState, GraphLevelVm, GraphNodeTextVm, GraphRiverFrameVm,
+    GraphViewNodeVm,
+};
 use keeper_ports::{Replica, RowOp, Source};
 use keeper_replica::SyncularReplica;
 use keeper_runtime::LocalDispatcher;
@@ -17,6 +20,7 @@ use tempfile::{tempdir, TempDir};
 use crate::module::{DomainBinding, GraphConfig, GraphModule};
 use crate::protocol::file_ref;
 use crate::protocol::generated::{GENERATOR, GENERATOR_NAME, SOURCE_NAME, SUMMARY};
+use crate::protocol::okf::SOURCE_KIND;
 use crate::river_tests::{edge, id, open, target, unknown, upsert, DB, SERVER};
 
 const OTHER: &str = "quayside";
@@ -710,4 +714,144 @@ async fn without_a_reader_a_file_is_unreadable() {
         let input = json!({"node": id(node), "level": 1});
         assert_eq!(ask(&d, input).await.expect("an answer").state, state);
     }
+}
+
+// ── What the map shows of the levels (D-72) ─────────────────────────────
+
+/// A text as the map is given it: how it stands, whether a model wrote it, and
+/// whether from a conversation.
+type Told<'a> = (&'a str, State, bool, bool);
+
+fn told(text: &Option<GraphNodeTextVm>) -> Option<Told<'_>> {
+    let said = text.as_ref()?;
+    let whose = (said.generated, said.conversation);
+    Some((&said.text, said.state, whose.0, whose.1))
+}
+
+impl World {
+    async fn frame(&self, focus: u32) -> GraphRiverFrameVm {
+        let input = json!({"target": target(), "focus": id(focus)});
+        let answer = self.d.call("graph.river", input).await.expect("a frame");
+        let text = answer.to_string();
+        // Another domain's texts, and the summary of a node that is not its.
+        for secret in ["Secret", OTHER] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        serde_json::from_value(answer).expect("a frame's shape")
+    }
+
+    /// The sentence and the overview on `node`'s stone, seen from `focus`.
+    async fn stone(&self, focus: u32, node: u32) -> [Option<GraphNodeTextVm>; 2] {
+        let mut stones = self.frame(focus).await.stones;
+        stones.retain(|stone| stone.node.id == id(node));
+        let stone = stones.pop().expect("a stone");
+        [stone.sentence, stone.overview]
+    }
+
+    async fn viewed(&self, node: u32) -> GraphViewNodeVm {
+        let input = json!({"target": target(), "node": id(node)});
+        let answer = self.d.call("graph.view_node", input).await.expect("a node");
+        serde_json::from_value(answer).expect("a node's shape")
+    }
+}
+
+/// E02-REQ-12: every stone of a frame has its sentence, the current one its
+/// overview too; what has no text has none, and no file is opened for them.
+#[tokio::test]
+async fn a_frame_says_what_each_stone_is_and_what_is_in_the_opened_one() {
+    let w = world();
+    let rest = ("Where ships rest.", State::Current, false, false);
+    let short = ("Harbours, in short.", State::Current, false, false);
+    let know = ("What we know.", State::Current, false, false);
+
+    // On the bank of what holds it: its sentence alone.
+    let [sentence, overview] = w.stone(WIKI, HARBOURS).await;
+    assert_eq!((told(&sentence), told(&overview)), (Some(rest), None));
+    // Opened: its overview too. What holds it still says what it is.
+    let [sentence, overview] = w.stone(HARBOURS, HARBOURS).await;
+    assert_eq!(
+        (told(&sentence), told(&overview)),
+        (Some(rest), Some(short))
+    );
+    let [sentence, overview] = w.stone(HARBOURS, WIKI).await;
+    assert_eq!((told(&sentence), told(&overview)), (Some(know), None));
+
+    // A blank description is none, and an overview nobody wrote is not said.
+    for focus in [WIKI, BOATS] {
+        assert_eq!(w.stone(focus, BOATS).await, [None, None]);
+    }
+    // Its reference names another folder's summary: that is none of its own.
+    assert_eq!(w.stone(BORROWED, BORROWED).await, [None, None]);
+    // One a person asked for, on a folder too deep to be given one.
+    let [_, overview] = w.stone(ASKED, ASKED).await;
+    let asked = ("Asked for by a person.", State::Current, false, false);
+    assert_eq!(told(&overview), Some(asked));
+    assert_eq!(w.shelf.read.lock().expect("read").len(), 0, "none opened");
+}
+
+/// AD-4: a module is told by its members, whose sentences stand on its bank,
+/// whatever is stored on it.
+#[tokio::test]
+async fn an_opened_module_has_its_sentence_and_no_overview() {
+    let w = world();
+    for (module, says) in [(ROOT, Some("All there is.")), (WIKI, Some("What we know."))] {
+        let [sentence, overview] = w.stone(module, module).await;
+        assert_eq!(sentence.map(|said| said.text).as_deref(), says);
+        assert_eq!(overview, None, "{module}");
+    }
+    assert_eq!(w.stone(MARKED, MARKED).await, [None, None]);
+}
+
+/// INV-3: a text a model wrote says so, with how it stands, and with a
+/// conversation it was made from; a person's text next to them says nothing.
+#[tokio::test]
+async fn a_text_a_model_wrote_is_marked_on_the_stone_and_in_the_inspector() {
+    let w = world();
+    let cases = [
+        (file(SHORT), "3", State::Current, false),
+        (file(SHORT), "2", State::Stale, false),
+        (file(THEIRS), "3", State::Unchecked, false),
+        (file(SHORT), "3", State::Current, true),
+    ];
+    for (entry, revision, state, conversation) in cases {
+        let mut made = summed(BOATS, directory(&folder(BOATS)), Some((&entry, revision)));
+        if conversation {
+            made[SOURCE_KIND] = json!("conversation");
+        }
+        w.replica
+            .mutate(vec![
+                node(DB, BOATS, "Collection", Some("What floats."), made),
+                content(
+                    DB,
+                    summary(BOATS),
+                    BOATS,
+                    "Boats, in short.",
+                    Some(GENERATOR),
+                ),
+            ])
+            .expect("written");
+        let [sentence, overview] = w.stone(BOATS, BOATS).await;
+        let floats = ("What floats.", state, true, conversation);
+        assert_eq!(told(&sentence), Some(floats));
+        let short = ("Boats, in short.", state, true, conversation);
+        assert_eq!(told(&overview), Some(short));
+        let [sentence, _] = w.stone(WIKI, BOATS).await;
+        assert_eq!(told(&sentence), Some(floats), "from its bank");
+        let viewed = w.viewed(BOATS).await;
+        assert_eq!(told(&viewed.sentence), Some(floats));
+        assert_eq!(viewed.description.as_deref(), Some("What floats."));
+    }
+    // Rewritten by a person: the content moved on, and the mark says nothing.
+    let mut rewritten = content(DB, summary(BOATS), BOATS, "My own words.", Some(GENERATOR));
+    if let RowOp::Upsert { values, .. } = &mut rewritten {
+        values.insert("revision".into(), json!("2"));
+    }
+    w.replica.mutate(vec![rewritten]).expect("rewritten");
+    let [_, overview] = w.stone(BOATS, BOATS).await;
+    let own = ("My own words.", State::Current, false, false);
+    assert_eq!(told(&overview), Some(own));
+    let person = w.viewed(HARBOURS).await.sentence;
+    let rest = ("Where ships rest.", State::Current, false, false);
+    assert_eq!(told(&person), Some(rest));
+    assert_eq!(w.viewed(DEEP).await.sentence, None);
 }

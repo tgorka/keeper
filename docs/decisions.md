@@ -3158,3 +3158,29 @@ graph-modules E03 S3: the start of a recording left the Recordings feed for a fi
 - **Refused:** a drive of the device that is not on the stone, offered "because it could"; the start in the view with
   only its data moved, which would keep every later module's action in the map's opening code.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-72 — A stone says what it is, and an opened one what is in it
+
+The map shows level 0 and level 1 of the graph (graph-modules, story 2.4 of `epic-graph-levels`); a file's own content,
+level 2, is what the viewer always showed.
+
+- **The frame says it.** `graph.river` gives every stone its `sentence` (level 0) and the current stone its `overview`
+  (level 1), read as `graph.level` reads them. So a text is there with its stone and never comes after it. A level
+  nobody wrote is absent: the map leaves no place for it, and does not say that it is missing.
+- **On a stone** the sentence stands where the names or the count of what it holds stood. A stone set to list records keeps its row,
+  and the parent its count. It has two lines, or one where the rock is low, and is cut at a word; the whole is there on
+  hover and for a screen reader. A result of the search and a place show what they showed.
+- **On the opened stone** the overview stands under the name, three lines of it, and unfolds in place when something is
+  cut. A stone without an overview says its sentence there. A module has none, whatever is stored on it: the sentences
+  on its bank are its overview (AD-4). While the stone is filtered, its results have that room.
+- **What a model wrote is marked** before the text, where no cut takes the mark away, and one that is out of date says so
+  in words. The mark tells in full whether it still fits and whether it was made from a conversation. The Inspector marks
+  the description the same way, but not one that a waiting edit of this device wrote. `generated::read_node` alone
+  decides, as everywhere.
+- **In several drives** a stone says the sentence of the first drive that has one, as its title is the first drive's. The
+  opened stone unfolds to every drive's overview, each under its drive's name. `All drives` is no node and says nothing.
+- **Written as it is.** An overview is plain text on the map: no Markdown is drawn, and no link in it is one.
+- **Refused:** asking `graph.level` for each stone, which would bring the texts after the stones; a line that says a text
+  is missing; and a second line on the rows of an opened stone, whose files say more by their names and dates.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner asked for a minimal
+  interface, story 2.4 decided the rest.

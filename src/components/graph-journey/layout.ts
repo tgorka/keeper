@@ -122,6 +122,25 @@ export function stoneRect(
   };
 }
 
+/** The most lines a stone gives its sentence. */
+const SENTENCE_LINES = 2;
+
+/**
+ * How many lines of its sentence a stone of `box` has room for, beside its name and `more` lines, with
+ * its type as `river.css` sizes it by the map's width; `scale` is the share of that width its slot has.
+ * Where the sentence stands alone under the name it always has the one line the names had.
+ */
+export function sentenceLines(box: Rect | undefined, scale: number, more: number): number {
+  if (box === undefined) return SENTENCE_LINES;
+  const map = (box.width * 100) / scale;
+  const sized = (least: number, share: number, most: number) =>
+    Math.max(least, Math.min(most, map * share)) * 1.3;
+  const name = map <= 1020 ? sized(13, 0.019, 18) : sized(13, 0.0145, 28);
+  // The rock bears words on about four fifths of its height.
+  const free = (box.height * 0.8 - name) / sized(11, 0.0095, 18) - 0.5 - more;
+  return Math.max(more === 0 ? 1 : 0, Math.min(SENTENCE_LINES, Math.floor(free)));
+}
+
 /** Where a stone sits in Journey, and as what. */
 export interface PlacedStone {
   stone: GraphRiverStoneVm;

@@ -869,6 +869,28 @@ async fn unknown_is_unknown_for_find_and_watch() {
 
 // ── E01-REQ-14 ─────────────────────────────────────────────────────────
 
+/// D-72: a description a waiting edit of this device wrote is shown without the
+/// mark of the text it replaces, which the rows still hold.
+#[tokio::test(flavor = "current_thread")]
+async fn a_description_waiting_to_sync_is_not_said_to_be_the_rows_text() {
+    let w = world();
+    let described =
+        |text: &str| json!({"kind": "set_description", "node_id": id(PILOT), "description": text});
+    let viewed = || async {
+        let input = json!({"target": target(), "node": id(PILOT)});
+        let node = w.d.call("graph.view_node", input).await.expect("a node");
+        (
+            node["description"].clone(),
+            node["sentence"]["text"].clone(),
+        )
+    };
+    let (before, said) = viewed().await;
+    assert_eq!(before, said);
+    assert!(before.is_string(), "{before}");
+    assert!(w.edit(described("My own words.")).await.kept);
+    assert_eq!(viewed().await, (json!("My own words."), Value::Null));
+}
+
 /// E01-REQ-14: a person's edit is planned and kept in the queue (the
 /// replica unchanged, `graph.pending` listing it); a plan refused answers
 /// `ok: false` with its sentence.

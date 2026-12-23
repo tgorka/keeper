@@ -36,8 +36,10 @@ import type {
   GraphFindInput,
   GraphFindOutput,
   GraphInspectorPropertyVm,
+  GraphLevelState,
   GraphLocatorVm,
   GraphLock,
+  GraphNodeTextVm,
   GraphRiverBankVm,
   GraphRiverEdgeVm,
   GraphRiverInput,
@@ -91,6 +93,10 @@ interface FixtureNode {
   members: string[];
   tags: string[];
   description?: string;
+  /** Its overview: the content its `okf:summary` names. */
+  overview?: string;
+  /** Its texts are a model's, and how they stand. */
+  model?: { state?: GraphLevelState; conversation?: boolean };
   /** The indexed file may have an extension even when its graph title does not. */
   extension?: string;
   /** Every other property, as the node's `properties` hold it. */
@@ -147,6 +153,11 @@ export const growRiver = {
   folder: add,
   file,
   link: (from: string, to: string) => LINKS.push({ id: `l-${from}-${to}`, from, to }),
+  /** What node `id` says of itself, and how its stone is seen. */
+  say: (
+    id: string,
+    texts: Partial<Pick<FixtureNode, "description" | "overview" | "model" | "view">>,
+  ) => Object.assign(NODES.get(id) ?? {}, texts),
 };
 
 const HIGH = 20;
@@ -401,7 +412,11 @@ export function shapeRiver(numbered = true): void {
   module("m-calendar", "calendar", mine, "calendar", 10);
   module("m-inbox", "inbox", mine, "inbox", 0);
   add("m-journal", "journal", MODULE_IDS.wiki);
+  file("m-journal", "mf-storm", "The storm", "2026-12-15", { extension: "md" });
+  file("m-journal", "mf-jetty", "Repairs of the jetty", "2026-12-09", { extension: "md" });
+  file("m-journal", "mf-calm", "A calm week", "2026-12-02", { extension: "md" });
   add("m-study", "study", MODULE_IDS.wiki);
+  file("m-study", "mf-tides", "Tides", "2026-11-20", { extension: "md" });
   file(MODULE_IDS.wiki, "mf-harbor", "Harbor notes", "2026-12-18");
   module(MODULE_IDS.recordings, "recordings", MODULE_IDS.media, "recordings", 10);
   file(MODULE_IDS.recordings, "mf-walk", "Harbor walk", "2026-12-17");
@@ -422,6 +437,42 @@ export function shapeRiver(numbered = true): void {
   add(HOME_IDS.folder, "makidrive (dysk)", HOME_IDS.root);
   module(HOME_IDS.settings, "settings", HOME_IDS.folder, "settings", 80);
   if (!numbered) for (const node of NODES.values()) node.priority = undefined;
+  sayRiver();
+}
+
+/** What stones and opened stones say of themselves: a person's texts, a model's, and one of each state. */
+function sayRiver(): void {
+  const { say } = growRiver;
+  say("m-inbox", { description: "What came in and waits for its place." });
+  say("m-calendar", { description: "The days ahead." });
+  say("m-tasks", {
+    description:
+      "Everything that waits for somebody: what I do myself, what I handed to an agent, and what others promised to send back before the end of the month.",
+    model: {},
+  });
+  say(MODULE_IDS.wiki, { description: "What I know and want to find again." });
+  say(MODULE_IDS.teamWiki, { description: "How the team works." });
+  say(MODULE_IDS.recordings, {
+    description: "Talks on the walk, about the pier and its repairs.",
+    model: { conversation: true },
+  });
+  say("m-journal", {
+    description: "A page for every day by the sea, with the weather and the boats.",
+    overview:
+      "The journal has a page for most days since the spring. Each begins with the weather and the tide, then tells what was seen from the pier, who called and what was decided.\n\nRead the pages of the winter for the repairs of the jetty: they name the people, the dates and what each part cost. The pages of the summer are mostly walks.\n\nPhotos and recordings of a day stand in media and are linked from its page. What became a plan was moved to tasks.",
+    model: {},
+  });
+  say("mt-journal", {
+    description: "The team's log, one page a week.",
+    overview: "What the team did each week, and what it decided.",
+    model: { state: "stale" },
+  });
+  say("m-study", {
+    description: "Courses and languages.",
+    overview: "Notes of two courses, on tides and on knots.",
+    model: { state: "stale" },
+  });
+  say("mt-product", { description: "What is built and for whom.", model: { state: "stale" } });
 }
 
 /**
@@ -500,6 +551,18 @@ function nodeVm(node: FixtureNode): GraphRiverNodeVm {
     module: node.module ?? null,
     tag: node.topic ?? null,
     date: node.date ?? null,
+  };
+}
+
+/** `text`, one of `node`'s, as `level.rs` says it. */
+function said(node: FixtureNode, text: string | undefined): GraphNodeTextVm | undefined {
+  if (text === undefined || text.trim() === "") return undefined;
+  const { model } = node;
+  return {
+    text,
+    state: model?.state ?? "current",
+    generated: model !== undefined,
+    conversation: model?.conversation ?? false,
   };
 }
 
@@ -712,6 +775,10 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
       role,
       bank,
       tagged: bank !== null && PARENT.get(node.id) !== bank,
+      sentence: said(node, node.description),
+      // A module is told by its members, whatever is stored on it.
+      overview:
+        role === "current" && node.module === undefined ? said(node, node.overview) : undefined,
       view: {
         ...stored,
         mode,
@@ -1049,6 +1116,7 @@ export function viewNode(input: ViewNode): GraphViewNodeOutput {
     revision: String(revision),
     node: nodeVm(node),
     description: node.description ?? null,
+    sentence: said(node, node.description),
     lifecycle: "active",
     node_revision: `r${revision}`,
     parent: parent === undefined ? null : nodeVm(parent),

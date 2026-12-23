@@ -13,7 +13,8 @@
  *   words are typed here, in the stone's own field: the bar at the top is another search
  *   (epic-journey-search, E05-REQ-03).
  *
- * What a topic holds stands under the names of the modules it lies in (`topic-list.tsx`).
+ * Under its name stands what is in it (D-72): its overview, else its sentence; without either,
+ * nothing. What a topic holds stands under the names of the modules it lies in (`topic-list.tsx`).
  *
  * On a map of several drives each row is marked with its drive, and the root, a stone of several
  * drives and an open filter list every drive, to take off the map or put back.
@@ -35,12 +36,13 @@ import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/g
 import { JOURNEY_FINDER_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
 import { cn } from "@/lib/utils";
 import { AgentSlot } from "./agent-slot";
-import { ALL_DRIVES, type Atlas } from "./atlas";
+import { ALL_DRIVES, type Atlas, type Overview } from "./atlas";
 import { DriveToggles, NodeDrives } from "./drive-marks";
 import { MAX_TEXT } from "./find-rules";
 import { Filters, Highlighted } from "./finder";
 import { type Rect, shortDate } from "./layout";
-import { TOPIC_LIST, usePressed } from "./pressed";
+import { STONE_OVERVIEW, TOPIC_LIST, usePressed } from "./pressed";
+import { Said } from "./said";
 import { LocationFlag } from "./stone";
 import { Boulder, FaceList, FaceRow, fileType, type Pitch } from "./stone-face";
 import type { TopicListProps } from "./topic-list";
@@ -60,6 +62,8 @@ const SEARCH_SORT_OPTIONS = [
 /** Rows of the stone's own list, and of what its filter finds (a result says where it is). */
 const ENTRY_PITCH: Pitch = { share: 0.077, least: 34, most: 49 };
 const MATCH_PITCH: Pitch = { share: 0.096, least: 44, most: 58 };
+/** On a stone lower than this an overview has two lines, not three. */
+const LOW_STONE = 360;
 const PAGER = { next: "Next files", first: "Back to first file" };
 
 const idOf = (hit: FinderHit) => hit.node.id;
@@ -81,6 +85,7 @@ export const NO_TOPS: KeptTops = { entries: { key: "", top: 0 }, matches: { key:
 export interface RiverStoneFaceProps {
   atlas: Atlas | null;
   stone: GraphRiverStoneVm;
+  overviews: readonly Overview[];
   bounds: Rect;
   measure(): void;
   cutout: string;
@@ -118,6 +123,7 @@ export interface RiverStoneFaceProps {
 export function RiverStoneFace({
   atlas,
   stone,
+  overviews,
   bounds,
   measure,
   cutout,
@@ -163,7 +169,14 @@ export function RiverStoneFace({
   const [refusal, setRefusal] = useState<string | null>(null);
   const TopicList = usePressed(TOPIC_LIST, topic && refusal === null, { refuse: setRefusal });
   const coming = topic && TopicList === null && refusal === null;
-  const ungrouped = topic ? refusal : null;
+  // While the stone is filtered its room is the results'.
+  const [overview] = showFilterBar ? [] : overviews;
+  /** Why what unfolds it is not here. */
+  const [folded, setFolded] = useState<string | null>(null);
+  const Unfolding = usePressed(STONE_OVERVIEW, overview !== undefined && folded === null, {
+    refuse: setFolded,
+  });
+  const lost = (topic ? refusal : null) ?? folded;
   const lacking = results.status === "failed" || results.partial !== null;
   const List: (props: TopicListProps) => ReactNode =
     topic && TopicList !== null ? TopicList : FaceList;
@@ -187,6 +200,14 @@ export function RiverStoneFace({
       : finder.scope === "subtree"
         ? `Under ${stone.node.title}`
         : `In ${stone.node.title}`;
+
+  const lead = overview !== undefined && (
+    <Said
+      said={overview.said}
+      lines={bounds.height < LOW_STONE ? 2 : 3}
+      drive={shared ? overview.drive : undefined}
+    />
+  );
 
   const cycleScope = () => {
     const order: SearchScope[] = ["collection", "subtree", "drive"];
@@ -322,6 +343,20 @@ export function RiverStoneFace({
           )}
         </div>
 
+        {lead === false ? (
+          !showFilterBar &&
+          stone.sentence != null && (
+            <div className="journey-overview">
+              <Said said={stone.sentence} lines={2} hover />
+            </div>
+          )
+        ) : Unfolding === null ? (
+          <div className="journey-overview">{lead}</div>
+        ) : (
+          <Unfolding overviews={overviews} shared={shared}>
+            {lead}
+          </Unfolding>
+        )}
         {strip}
         {showFilterBar && (
           <div className="journey-face-filter" data-testid="journey-map-filter">
@@ -356,14 +391,15 @@ export function RiverStoneFace({
             )}
           </div>
         )}
-        {(lacking || ungrouped !== null) && (
+        {(lacking || lost !== null) && (
           <div className="journey-face-notice" role="alert">
-            <span>{results.error ?? results.partial ?? ungrouped}</span>
+            <span>{results.error ?? results.partial ?? lost}</span>
             <button
               type="button"
               className="journey-face-clear"
               onClick={() => {
                 setRefusal(null);
+                setFolded(null);
                 if (lacking) finder.retry();
               }}
             >

@@ -94,7 +94,14 @@ import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
 import { LIGHT_LABEL, type Light } from "./ambience.ts";
 import { Lanterns, LightOverlay, RiverRipples, WaterLayer } from "./ambience.tsx";
 import { artSources, preloadArt } from "./art";
-import { ALL_DRIVES, type Atlas, driveKey, type Place, type SearchHit } from "./atlas";
+import {
+  ALL_DRIVES,
+  type Atlas,
+  type AtlasFrame,
+  driveKey,
+  type Place,
+  type SearchHit,
+} from "./atlas";
 import { Breadcrumb, pathLabel } from "./breadcrumb";
 import {
   menuPoint,
@@ -257,7 +264,7 @@ function Absent({
 }
 
 interface MapProps {
-  frame: GraphRiverOutput;
+  frame: AtlasFrame;
   selectedRow: string | null;
   onActivate(id: string, place: StonePlace): void;
   onSelectRow(id: string, stone: string, node?: GraphRiverNodeVm): void;
@@ -778,7 +785,7 @@ function JourneyMap(
     finder.searching ||
     filterOpen ||
     (currentRiverStone !== undefined &&
-      currentRiverStone.entries + currentRiverStone.collections > 0);
+      currentRiverStone.entries + currentRiverStone.collections + frame.overviews.length > 0);
 
   // Only this map knows the filtered, scrolled bank and the entries on the expanded face.
   const { onSelectionRows } = props;
@@ -1040,6 +1047,7 @@ function JourneyMap(
                 key={stone.node.id}
                 atlas={atlas}
                 stone={stone}
+                overviews={frame.overviews}
                 bounds={bounds.get(stone.node.id) ?? { left: 0, top: 0, width: 0, height: 0 }}
                 measure={measure}
                 cutout={landscape.recordsCutout}
