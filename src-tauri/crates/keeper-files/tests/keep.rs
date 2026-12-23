@@ -1328,7 +1328,10 @@ fn a_file_no_longer_selected_stays_in_temp() {
         .server
         .create_file("owner", &temp, "here.bin", &cid, 500);
     world.file("small.bin", &pattern(500, 22));
-    let server = device(&world, "srv", "srv.1", Role::Reviewer);
+    let mut server = device(&world, "srv", "srv.1", Role::Reviewer);
+    // The real probe cannot see every process on a shared machine, and a file
+    // that may be open is never removed.
+    server.files = server.files.with_probes(open_probe(OpenFileState::Closed));
     let folder = TempDir::new().expect("folder");
     let rule = small_rule(folder.path());
     server.files.keep(&rule).expect("first pass");

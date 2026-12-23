@@ -74,7 +74,7 @@ use crate::local::store::FolderId;
 use crate::local::{Row, Seen, Unbound, DOMAIN_WIDE};
 use crate::queue::PendingOp;
 use crate::tree::Folders;
-use crate::{Files, FilesError, PutOutcome, Target};
+use crate::{Dropped, Files, FilesError, PutOutcome, Target};
 
 /// Tier 2's quiescence window when nothing shortens it: `keeper-sync`'s
 /// profile default (`DEFAULT_SETTLE_MS`), unchanged.
@@ -3641,7 +3641,9 @@ impl Files {
                     .push(WriteBackProblemVm::new(&rel, WriteBackProblem::Failed));
                 false
             }
-            PutOutcome::Dropped(_) => {
+            // Its folder became `temp` meanwhile: it stays here, and is no problem.
+            PutOutcome::Dropped(Dropped::StaysHere) => return Ok(false),
+            PutOutcome::Dropped(Dropped::SourceGone | Dropped::SourceChanged) => {
                 report.problems.push(WriteBackProblemVm::new(
                     &rel,
                     WriteBackProblem::ChangedWhileUploading,
