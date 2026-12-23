@@ -276,7 +276,8 @@ it is met (`settings` in `backup.rs`), one after another; the SDK by itself fetc
 Every database keeper writes words into overwrites what is deleted from it (`overwrites_what_it_deletes` in `registry.rs`):
 `keeper.db`, `archive.db` and `wire/state.db`. Deleting an account's archive also merges its search index and empties its
 log, for the index alone only notes that an entry is gone. That takes 1.3 s of 120,000 messages and 12 s of a million; no
-other deletion does it. The SDK's own store is deleted whole at a sign-out.
+other deletion does it. The SDK's own store is deleted whole at a sign-out. A sync that will not stop does not hold that up: it is given up after
+five seconds and its account's files are closed under it (`account/stopping.rs`, with the SDK's fault behind it).
 
 ## Drafts from other programs
 
@@ -439,7 +440,7 @@ the timings (`report.json`) stay in `src-tauri/target/messages-e2e/`. It is no p
 | 3 | A thread by the events the server holds: an answer, a reply to one from the room, a file under a reply, an edit, a deletion of the newest answer. Each carries `m.thread` with its root and the fallback a bridge reads, and nothing goes to the room |
 | 4 | Undo Send; a held reply over keeper's sudden end; held replies whose original was deleted meanwhile |
 | 5 | A new name, a topic and a removal seen by the others; an act without the right to it refused with no request; the next message sealed with a key the removed one never had |
-| 6 | A bridge's room, made up by its bot's own state: *not known yet* while only invited, then the network, by a sync and no other request; every act on it refused; a thread of it as a bridge reads one. A person's note opened again and again asks the server nothing. A room synced before keeper asked for bridges, known once a sync came |
+| 6 | A bridge's room, made up by its bot's own state: *not known yet* while only invited, then the network, by a sync and no other request; every act on it refused; a thread of it as a bridge reads one. A person's note opened again and again asks the server nothing. A room synced before keeper asked for bridges, known once a sync came; and keeper closed ten times while a sync keeps starting anew |
 | 7 | No receipt in the whole run before one is asked for: not for an open room, not for its thread. Then one, of the newest message, and a private one in Incognito. That only a window in front asks is the page's part, and its tests' |
 | 8 | A draft by `keeper-cli` over the real `keeperd`: refused while the socket is off or writes are refused; kept over a restart of keeperd, read by no program, and nothing at the server until the person sends it. Then it goes word for word as they read it, held for Undo like any message; a discarded one never goes |
 | 9 | After signing out: no secret, no store, no draft, no held message, not even as bytes `keeper.db` forgot. A late Undo or Send writes nothing back. Signed in again, the recovery key opens all that was said |

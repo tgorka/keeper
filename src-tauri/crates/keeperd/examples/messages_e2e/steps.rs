@@ -1344,7 +1344,26 @@ impl<'a> Run<'a> {
             .collect();
         self.report
             .holds("nobody was asked for its state", state.is_empty(), state);
+        // Another program's sync left a token of its own in his store, which Synapse
+        // refuses: his encryption's sync ends and begins anew all the time. A stop that
+        // meets a beginning was lost for good once, so he closes keeper again and again.
+        let mut slowest = Duration::ZERO;
+        for n in 0..10 {
+            let begun = Instant::now();
+            eli.quit();
+            slowest = slowest.max(begun.elapsed());
+            eli.open_keeper();
+            eli.follow();
+            std::thread::sleep(Duration::from_millis(100 + 13 * n));
+        }
         eli.quit();
+        self.report
+            .took("the slowest of ten times keeper was closed", slowest);
+        self.report.holds(
+            "none waited for a sync that did not stop",
+            slowest < Duration::from_secs(5),
+            slowest,
+        );
         self.ana.until_online();
         self.ben.until_online();
     }
