@@ -469,15 +469,13 @@ pub struct Watch {
     pub target: Target,
 }
 
-/// `graph.edit` (RJ/AD-3): one edit a person asks for, planned over the
-/// domain's replica; kept in this device's queue, or proposed from a door
-/// that writes only proposals.
+/// One edit, kept in this device's queue, or proposed from a door that
+/// writes only proposals.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Edit {
     pub target: Target,
-    /// The edit, as JSON on the command line (`--edit`); decoded strictly
-    /// ([`GraphEditVm::strict`]).
+    /// The edit, as JSON on the command line (`--edit`).
     #[serde(deserialize_with = "strict_edit")]
     #[schemars(extend("x-cli-flag" = "edit"))]
     pub edit: GraphEditVm,

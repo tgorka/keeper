@@ -1,6 +1,6 @@
 {
   "profile": "okf",
-  "version": 4,
+  "version": 5,
   "names": {
     "accepted": [
       "okf:x",
@@ -486,6 +486,29 @@
     "accepted": [true, false],
     "refused": ["yes", "true", "", 1, 0, null, [true], { "by": "ana" }]
   },
+  "resource": {
+    "accepted": [
+      "https://example.com/reports?team=sales&t=orders",
+      "https://example.com/a%20page#part",
+      "s3://bucket/orders",
+      "/data/orders.csv",
+      "../data/orders.csv",
+      "orders"
+    ],
+    "refused": [
+      "https://ana:hunter2@example.com/orders",
+      "https://example.com/orders?token=abc",
+      "http://example.com/orders",
+      "mailto:ana@example.com",
+      "a page.md",
+      "źródło.md",
+      "",
+      5,
+      true,
+      null,
+      ["/data/orders.csv"]
+    ]
+  },
   "tag": {
     "accepted": ["product", "product/benchmarks", "two-words"],
     "refused": [
@@ -823,6 +846,39 @@
       "properties": { "okf:importance": 100, "okf:status": "Draft" }
     },
     {
+      "why": "what a page describes",
+      "kind": "Resource",
+      "properties": { "okf:resource": "https://example.com/orders" }
+    },
+    {
+      "why": "the source a connection's folder follows",
+      "kind": "Collection",
+      "properties": { "okf:resource": "https://example.com/ada/app" }
+    },
+    {
+      "why": "what a page describes, with a credential in it",
+      "kind": "Resource",
+      "properties": { "okf:resource": "https://ana:hunter2@example.com/orders" },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "what a page describes, in a scheme the grammar does not have",
+      "kind": "Resource",
+      "properties": { "okf:resource": "http://example.com/orders" },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "what a page describes, not a text",
+      "kind": "Resource",
+      "properties": { "okf:resource": { "url": "https://example.com/orders" } },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a stale_after that is no date is kept as written",
+      "kind": "Resource",
+      "properties": { "okf:stale_after": "soon" }
+    },
+    {
       "why": "an okf: value the check does not judge",
       "kind": "Resource",
       "properties": { "okf:importance": 101 }
@@ -1077,6 +1133,12 @@
       "relation": "okf:about",
       "from": "Resource",
       "to": "Concept"
+    },
+    {
+      "why": "the page that replaces another",
+      "relation": "okf:superseded_by",
+      "from": "Resource",
+      "to": "Resource"
     },
     {
       "why": "an okf: relation between kinds its definition does not name",
@@ -2816,5 +2878,52 @@
       "keeper:source_kind"
     ],
     "definitions": "840bebb777b6109cf2f304c7c5e8b959a2102b3cac43284bbdf270b37749b2b5"
+  },
+  "version4": {
+    "names": [
+      "okf:about",
+      "okf:related_to",
+      "okf:links_to",
+      "okf:type",
+      "okf:importance",
+      "okf:directory",
+      "okf:integrity",
+      "okf:status",
+      "okf:generated_at",
+      "okf:generated_by",
+      "okf:verified",
+      "okf:extra",
+      "okf:bundle",
+      "okf:entry",
+      "okf:index",
+      "okf:log",
+      "okf:listed",
+      "okf:drive_okf_version",
+      "okf:no_index",
+      "okf:profile_version",
+      "okf:profile_nodes",
+      "okf:summary",
+      "okf:generated_title",
+      "okf:plan",
+      "okf:model",
+      "okf:prompt",
+      "okf:generator",
+      "okf:source_content_id",
+      "okf:predicate",
+      "okf:source_id",
+      "okf:source_title",
+      "okf:source_author",
+      "keeper:module",
+      "keeper:priority",
+      "keeper:target",
+      "keeper:configures",
+      "keeper:status",
+      "keeper:tag",
+      "keeper:versions",
+      "keeper:variant_of",
+      "keeper:source_kind",
+      "keeper:written"
+    ],
+    "definitions": "b8f7188bf87a3eaf80933102583f5e80194e24164e7d407f4fb5a123b8cc3318"
   }
 }

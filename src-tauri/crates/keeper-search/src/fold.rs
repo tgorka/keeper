@@ -4,6 +4,9 @@
 //! A word is a run of letters and digits, in lower case, without its
 //! diacritics; the letters Unicode does not decompose (`ł`, `ø`, `đ`, `æ`,
 //! `ß`) are folded by hand, so `lodz` is `Łódź`.
+//!
+//! In source code a name is several words written as one, and each of them
+//! begins with a capital: those are told too ([`each_part`]), beside the name.
 
 use std::ops::Range;
 use std::sync::LazyLock;
@@ -218,6 +221,154 @@ pub fn folded(text: &str) -> String {
     out
 }
 
+/// What stands between two names in [`folded_parts`]: a word of its own to
+/// FTS5, so the words of two names never stand side by side.
+const APART: &str = " \u{e000} ";
+
+/// The words the names of `text` are made of, folded: what source code is found
+/// by beside the names themselves.
+pub fn folded_parts(text: &str) -> String {
+    let mut out = String::new();
+    each_name_of(text, &[true; 256], |words, place| {
+        if words.len() < 2 {
+            return;
+        }
+        let mut between = APART;
+        each_part(text.get(place).unwrap_or_default(), |_, word| {
+            if !out.is_empty() {
+                out.push_str(between);
+            }
+            between = " ";
+            out.push_str(word);
+        });
+    });
+    out
+}
+
+/// Calls `each` with the names of `text`, its words as [`each_word`] tells them,
+/// of which a word begins with a byte of `begins`, and with some others: which
+/// words of the text those of it are, and where it stands. How many words there
+/// are in all.
+///
+/// Source code is read a megabyte at a time for a question, and nearly no name
+/// in it has a word of the question's.
+pub fn each_name_of(
+    text: &str,
+    begins: &[bool],
+    mut each: impl FnMut(Range<usize>, Range<usize>),
+) -> usize {
+    let bytes = text.as_bytes();
+    let latin = LATIN.as_slice();
+    let wants = |byte: u8| {
+        let begins = begins.get(usize::from(byte.to_ascii_lowercase()));
+        begins.is_some_and(|wanted| *wanted)
+    };
+    let (mut count, mut at) = (0, 0);
+    while let Some(first) = bytes.get(at) {
+        let start = at;
+        let mut ascii = first.is_ascii();
+        if ascii {
+            at += 1;
+            if !first.is_ascii_alphanumeric() {
+                continue;
+            }
+        } else {
+            let (letter, length) = past_ascii(text, at, latin);
+            at += length;
+            if matches!(letter, Letter::No | Letter::Mark) {
+                continue;
+            }
+        }
+        let (mut words, mut wanted, mut capital) = (1, wants(*first), first.is_ascii_uppercase());
+        while let Some(byte) = bytes.get(at) {
+            if byte.is_ascii_alphanumeric() {
+                let before = std::mem::replace(&mut capital, byte.is_ascii_uppercase());
+                if capital && (!before || small_after(bytes, at)) {
+                    words += 1;
+                    wanted |= wants(*byte);
+                }
+                at += 1;
+                continue;
+            }
+            if byte.is_ascii() {
+                break;
+            }
+            let (letter, length) = past_ascii(text, at, latin);
+            if letter == Letter::No {
+                break;
+            }
+            ascii = false;
+            at += length;
+        }
+        if !ascii {
+            // Its capitals are not told by their bytes.
+            words = 0;
+            each_part(text.get(start..at).unwrap_or_default(), |_, _| words += 1);
+            (words, wanted) = (words.max(1), true);
+        }
+        if wanted {
+            each(count..count + words, start..at);
+        }
+        count += words;
+    }
+    count
+}
+
+/// Whether a small letter follows the capital at `at` and is not alone, as
+/// [`plural`] has it.
+fn small_after(bytes: &[u8], at: usize) -> bool {
+    let small = |at| bytes.get(at).is_some_and(u8::is_ascii_lowercase);
+    small(at + 1) && (bytes.get(at + 1) != Some(&b's') || small(at + 2))
+}
+
+/// Calls `each` with the words the name `name` is made of, one after another:
+/// where each stands in it, and itself folded. With none where it is one word.
+///
+/// A word begins with a capital after a small letter or a digit, and with the
+/// last capital of several: `HTTPServer` is `http` and `server`. An `s` alone
+/// after them is theirs: `userIDs` is `user` and `ids`.
+pub fn each_part(name: &str, mut each: impl FnMut(Range<usize>, &str)) {
+    let capital = |b: u8| b.is_ascii_uppercase() || !b.is_ascii();
+    if !name.bytes().skip(1).any(capital) {
+        return;
+    }
+    let letters = name.char_indices();
+    let letters = letters.filter(|(_, c)| !is_combining_mark(*c) && !silent(*c));
+    let mut letters = letters.peekable();
+    let mut word = String::new();
+    let mut tell = |place: Range<usize>| {
+        let part = &name[place.clone()];
+        word.clear();
+        match part.is_ascii() {
+            true => word.extend(part.chars().take(LONGEST).map(|c| c.to_ascii_lowercase())),
+            false => word.push_str(&folded(part)),
+        }
+        each(place, &word);
+    };
+    let (mut start, mut before) = (0, None::<char>);
+    while let Some((at, letter)) = letters.next() {
+        let next = letters.peek().map_or("", |(next, _)| &name[*next..]);
+        let begins = before.is_some_and(|before| {
+            letter.is_uppercase()
+                && (!before.is_uppercase() || next.starts_with(char::is_lowercase) && !plural(next))
+        });
+        if begins {
+            tell(start..at);
+            start = at;
+        }
+        before = Some(letter);
+    }
+    if start > 0 {
+        tell(start..name.len());
+    }
+}
+
+/// Whether what follows a capital is an `s` with no word of its own.
+fn plural(rest: &str) -> bool {
+    let mut letters = rest.chars();
+    letters.next() == Some('s') && !letters.next().is_some_and(char::is_lowercase)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,5 +410,68 @@ mod tests {
             found.push((place, word.len()));
         });
         assert_eq!(found, [(0..10_000, LONGEST)]);
+    }
+
+    #[test]
+    fn a_name_is_cut_where_a_capital_begins_a_word() {
+        let parts = |name: &str| {
+            let mut parts = Vec::new();
+            each_part(name, |place, word| {
+                parts.push(format!("{}:{word}", &name[place]));
+            });
+            parts.join(" ")
+        };
+        for (name, cut) in [
+            ("parseDate", "parse:parse Date:date"),
+            ("ParseDate", "Parse:parse Date:date"),
+            ("HTTPServer2Go", "HTTP:http Server2:server2 Go:go"),
+            ("sha256Sum", "sha256:sha256 Sum:sum"),
+            ("userIDs", "user:user IDs:ids"),
+            ("imageURLsOf", "image:image URLs:urls Of:of"),
+            ("pobierzŁódź", "pobierz:pobierz Łódź:lodz"),
+            ("aO\u{301}k", "a:a O\u{301}k:ok"),
+            ("parsedate", ""),
+            ("Parsedate", ""),
+            ("PARSE", ""),
+            ("łódź", ""),
+            ("", ""),
+        ] {
+            assert_eq!(parts(name), cut, "{name}");
+        }
+    }
+
+    /// The quick look at source code counts the words as those who read them do.
+    #[test]
+    fn a_quick_look_tells_the_same_names() {
+        let text = "let userIDs = HTTPServer.parseDate(sha256Sum, theÉtat) — ŁódźDom; IDs_x IDsOf \
+                    ab\u{ad}C É \u{301} aBC x IDst pobierzŁ";
+        let mut told = Vec::new();
+        let count = each_name_of(text, &[true; 256], |words, place| told.push((words, place)));
+        let (mut names, mut next) = (Vec::new(), 0);
+        each_word(text, |place, _| {
+            let mut words = 0;
+            each_part(&text[place.clone()], |_, _| words += 1);
+            let first = next;
+            next += words.max(1);
+            names.push((first..next, place));
+        });
+        assert_eq!(told, names);
+        assert_eq!(count, next);
+
+        let mut begins = [false; 256];
+        begins[usize::from(b'd')] = true;
+        let mut told = Vec::new();
+        let text = "a parseDate; dog DOG nod";
+        each_name_of(text, &begins, |_, place| told.push(&text[place]));
+        assert_eq!(told, ["parseDate", "dog", "DOG"]);
+    }
+
+    #[test]
+    fn the_words_of_two_names_never_stand_side_by_side() {
+        assert_eq!(
+            folded_parts("let parseDate = get_theText(a);"),
+            "parse date \u{e000} the text"
+        );
+        assert_eq!(folded_parts("let parse_date = 1;"), "");
     }
 }

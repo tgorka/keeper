@@ -103,6 +103,12 @@ fn open_held(hq: &Hq, domain: &str) -> Option<Files> {
     Files::new(&server, source, None, &Layout::under(&state_dir)).ok()
 }
 
+/// `domain` to be read from its rows alone. Before the server was reached they are on
+/// this disk all the same (keeperd's `read_here`).
+pub(crate) fn read_here(service: &Hq, domain: &str) -> Result<Files, String> {
+    open(service, domain, false).or_else(|error| open_held(service, domain).ok_or(error))
+}
+
 /// `domain` as `keeper-hq-file://` reads it (119.6): the replica as it is
 /// and the cache, no subscription, with the transfer, so each request asks
 /// the entry's download grant (no byte read) before its cached body is
@@ -259,8 +265,7 @@ pub async fn recordings_in_drives() -> Result<Relayed<Vec<RecordingsInDriveVm>>,
             .map(|entry| entry.name.clone())
             .collect();
         Relayed::Here(recordings::in_domains(&domains, |domain| {
-            // Before the server was reached the rows are on this disk all the same.
-            open(&hq, domain, false).or_else(|error| open_held(&hq, domain).ok_or(error))
+            read_here(&hq, domain)
         }))
     })
     .await

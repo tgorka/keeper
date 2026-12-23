@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use keeper_files_api::recording::{OutsideRecording, DOCUMENT, MANIFEST};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -20,8 +21,8 @@ use crate::recording::{
 };
 
 /// A session transcript's file names inside the session folder.
-pub const SESSION_TRANSCRIPT_JSON: &str = "transcript.json";
-pub const SESSION_TRANSCRIPT_MD: &str = "transcript.md";
+pub const SESSION_TRANSCRIPT_JSON: &str = keeper_files_api::recording::TRANSCRIPT_JSON;
+pub const SESSION_TRANSCRIPT_MD: &str = keeper_files_api::recording::TRANSCRIPT_MD;
 
 /// The suffixes a non-session transcript takes after the media's full name:
 /// `meeting.mp4` and `meeting.m4a` in one folder keep two transcripts.
@@ -54,6 +55,9 @@ pub struct TranscriptionPlan {
     pub out_md: PathBuf,
     pub parts: Vec<PlanPart>,
     pub source: SourceKind,
+    /// When it was heard, for a recording another program made (D-66): what its
+    /// transcript is dated by. `None`: the day it is transcribed.
+    pub recorded_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -107,6 +111,9 @@ pub fn plan_for_session(
 ) -> Result<TranscriptionPlan, PlanRefusal> {
     if manifest.status == ManifestStatus::Recording {
         return Err(PlanRefusal::StillRecording);
+    }
+    if let Some(outside) = manifest.outside() {
+        return plan_for_outside(folder, &outside.recording);
     }
     let devices = manifest.devices;
     if !devices.system_audio && !devices.microphone {
@@ -165,6 +172,32 @@ pub fn plan_for_session(
         out_md,
         parts,
         source: SourceKind::Recording,
+        recorded_at: None,
+    })
+}
+
+/// A recording another program made (D-66): its one audio file, heard as a file is,
+/// since no recorder of keeper's says which track is whose. The transcript lies in the
+/// recording's own folder, under the names a session's has.
+fn plan_for_outside(
+    folder: &Path,
+    recording: &OutsideRecording,
+) -> Result<TranscriptionPlan, PlanRefusal> {
+    let audio = folder.join(&recording.audio);
+    // The file itself and never a link: what a link names is not in this folder.
+    if !std::fs::symlink_metadata(&audio).is_ok_and(|file| file.is_file()) {
+        return Err(PlanRefusal::MediaMissing {
+            file: recording.audio.clone(),
+        });
+    }
+    let of_file = plan_for_file(&audio)?;
+    let (out_json, out_md) = transcript_paths_for(folder, true);
+    Ok(TranscriptionPlan {
+        out_json,
+        out_md,
+        source: SourceKind::Recording,
+        recorded_at: Some(recording.recorded_at.clone()),
+        ..of_file
     })
 }
 
@@ -193,6 +226,7 @@ pub fn plan_for_file(path: &Path) -> Result<TranscriptionPlan, PlanRefusal> {
             devices: None,
         }],
         source: SourceKind::File,
+        recorded_at: None,
     })
 }
 
@@ -270,19 +304,23 @@ pub fn existing_transcript(path: &Path) -> Option<PathBuf> {
 
 /// The session folder or media file a transcription job rewrites the
 /// transcript at `json` from — the inverse of [`transcript_paths_for`] —
-/// when it is still there: a session folder still holding its manifest, a
-/// media file beside its transcript.
+/// when it is still there: a session folder still holding its manifest, or another
+/// program's document, a media file beside its transcript.
 pub fn transcript_source(json: &Path) -> Option<PathBuf> {
     let name = json.file_name()?.to_str()?;
     let parent = json.parent()?;
     if name == SESSION_TRANSCRIPT_JSON {
-        return parent
-            .join("manifest.json")
-            .is_file()
-            .then(|| parent.to_owned());
+        return is_session_folder(parent).then(|| parent.to_owned());
     }
     let media = parent.join(name.strip_suffix(FILE_TRANSCRIPT_JSON_SUFFIX)?);
     media.is_file().then_some(media)
+}
+
+/// Whether `folder` holds a recording: keeper's own, or another program's (D-66).
+pub fn is_session_folder(folder: &Path) -> bool {
+    [MANIFEST, DOCUMENT]
+        .iter()
+        .any(|name| folder.join(name).is_file())
 }
 
 /// A recording session folder's transcription facts: whether it can be
@@ -487,6 +525,47 @@ mod tests {
             existing_transcript(&file),
             Some(folder.join("Weekly sync.MP4.transcript.json"))
         );
+        std::fs::remove_dir_all(&folder).expect("cleanup");
+    }
+
+    /// INV-1, INV-2: one heard elsewhere has its transcript in its own folder, dated by
+    /// when it was heard, and is offered like any other once its audio is here.
+    #[test]
+    fn a_recording_from_elsewhere_is_heard_whole_and_dated_by_when_it_was_heard() {
+        let folder = scratch();
+        let document = serde_json::json!({
+            "schema": "keeper.recording.v1", "source": "omi", "source_id": "one",
+            "revision": 1, "audio": "audio.mp3",
+            "recorded_at": "2026-10-20T14:03:07.480+02:00",
+            "ended_at": "2026-10-20T14:41:55.120+02:00",
+            "duration_ms": 2_327_640, "time_quality": "good",
+        });
+        std::fs::write(folder.join(DOCUMENT), document.to_string()).expect("document");
+        let session = SessionManifest::load(&folder).expect("a session");
+        assert_eq!(
+            plan_for_session(&folder, &session),
+            Err(PlanRefusal::MediaMissing {
+                file: "audio.mp3".to_owned()
+            })
+        );
+        assert_eq!(session_facts(&folder), (false, None));
+
+        std::fs::write(folder.join("audio.mp3"), b"sound").expect("audio");
+        let plan = plan_for_session(&folder, &session).expect("a plan");
+        assert_eq!(plan.out_json, folder.join("transcript.json"));
+        assert_eq!(plan.out_md, folder.join("transcript.md"));
+        assert_eq!(plan.source, SourceKind::Recording);
+        assert_eq!(
+            plan.recorded_at.as_deref(),
+            Some("2026-10-20T14:03:07.480+02:00")
+        );
+        assert_eq!(plan.parts.len(), 1);
+        assert_eq!(
+            plan.parts[0].resolve(&infos(2)),
+            [(TrackSelect::MixAll, TrackOrigin::Mixed)]
+        );
+        assert_eq!(session_facts(&folder), (true, None));
+        assert_eq!(transcript_source(&plan.out_json), Some(folder.clone()));
         std::fs::remove_dir_all(&folder).expect("cleanup");
     }
 

@@ -76,6 +76,7 @@ use crate::runtime::{Runtime, VerifiedWorker};
 use crate::source::{revocation_with, GraphSource, Revocation, ScopeState};
 #[cfg(feature = "human-reads")]
 use crate::supervisor::Cancellation;
+use crate::ui::ties::Tie;
 use crate::written::{self, DomainKinds};
 
 /// What every domain of this module shares: where its state persists and
@@ -210,10 +211,18 @@ impl Sender {
     /// send what waits while the domain's link is connected: an edit made
     /// offline, or kept by an earlier run of keeper, goes once it can.
     pub async fn run(self) {
-        while let Some(inner) = self.inner.upgrade() {
-            GraphFacade { inner }.send_waiting().await;
+        while self.round().await {
             tokio::time::sleep(SEND_EVERY).await;
         }
+    }
+
+    /// One look at the queues; `false` once the composition is gone.
+    pub(crate) async fn round(&self) -> bool {
+        match self.inner.upgrade() {
+            Some(inner) => GraphFacade { inner }.send_waiting().await,
+            None => return false,
+        }
+        true
     }
 }
 
@@ -498,8 +507,19 @@ fn of_a_file(edit: &api::GraphEditVm) -> bool {
     )
 }
 
-/// The entry an edit files or takes back.
-fn filing(edit: &api::GraphEditVm) -> Option<&str> {
+/// What is planned and kept as one edit is.
+#[derive(Clone)]
+pub(crate) enum Asked {
+    Edit(api::GraphEditVm),
+    /// The calendar's (D-69).
+    Tie(Tie),
+}
+
+/// The entry an edit files or takes back; a tie does neither.
+fn filing(asked: &Asked) -> Option<&str> {
+    let Asked::Edit(edit) = asked else {
+        return None;
+    };
     match edit {
         api::GraphEditVm::FileEntry { entry_id, .. }
         | api::GraphEditVm::UnfileEntry { entry_id, .. } => Some(entry_id),
@@ -1501,7 +1521,8 @@ impl GraphFacade {
         let whole = matches!(input.edit, api::GraphEditVm::ArchiveTree { .. });
         // The drive took it a moment ago; its rows may still be on their way.
         let (_, source) = self.bound(&input.target)?;
-        if filing(&input.edit).is_some() {
+        let asked = Asked::Edit(input.edit.clone());
+        if filing(&asked).is_some() {
             self.send_first(&input.target, &source).await;
         }
         let arrived = |source: &Source| {
@@ -1539,13 +1560,14 @@ impl GraphFacade {
         let mut freed = false;
         // What the drive holds of an item being filed, read before anything is
         // kept: it may come from the server, and no edit waits for that.
-        let item = match filing(&input.edit) {
+        let item = match filing(&asked) {
             None => None,
             Some(entry) => Some(self.item(&input.target, &source, entry).await?),
         };
         let mut attempts = 0;
         loop {
-            let answer = match self.edit_once(local, &input, false, item.clone()).await? {
+            let once = self.edit_once(local, &input.target, &asked, false, item.clone());
+            let answer = match once.await? {
                 Edited::Kept { last: false, .. } if whole => continue,
                 Edited::Kept {
                     mut answer,
@@ -1575,7 +1597,7 @@ impl GraphFacade {
                 } => {
                     if whole && by_server && !freed {
                         freed = true;
-                        if self.free_folders(local, &input).await? {
+                        if self.free_folders(local, &input.target, &asked).await? {
                             continue;
                         }
                     }
@@ -1659,10 +1681,15 @@ impl GraphFacade {
 
     /// Let the collections of an `archive_tree` go of the folders the drive no
     /// longer has: whether any did, all of them accepted.
-    async fn free_folders(&self, local: bool, input: &api::Edit) -> Result<bool, OpError> {
+    async fn free_folders(
+        &self,
+        local: bool,
+        target: &api::Target,
+        asked: &Asked,
+    ) -> Result<bool, OpError> {
         let mut any = false;
         loop {
-            match self.edit_once(local, input, true, None).await? {
+            match self.edit_once(local, target, asked, true, None).await? {
                 Edited::Kept { answer, .. } if !answer.kept => return Ok(any),
                 Edited::Kept { settled: true, .. } => any = true,
                 _ => return Ok(false),
@@ -1673,15 +1700,16 @@ impl GraphFacade {
     async fn edit_once(
         &self,
         local: bool,
-        input: &api::Edit,
+        target: &api::Target,
+        asked: &Asked,
         freeing: bool,
         item: Option<crate::ui::Item>,
     ) -> Result<Edited, OpError> {
-        let (binding, source) = self.bound(&input.target)?;
+        let (binding, source) = self.bound(target)?;
         let keeping = KEEPING.lock().await;
         let state = self.inner.config.state.clone();
         let server = binding.server.clone();
-        let edit = input.edit.clone();
+        let edit = asked.clone();
         let refused = |sentence: &str| {
             Ok(Edited::Refused {
                 sentence: sentence.to_owned(),
@@ -1696,7 +1724,7 @@ impl GraphFacade {
         let window = self.inner.editor.get().filter(|_| local).cloned();
         let editing = window.is_some();
         if editing {
-            self.saved_again(input);
+            self.saved_again(target, asked);
         }
         let (planned, link) = tokio::task::spawn_blocking(move || {
             let person = window
@@ -1708,10 +1736,11 @@ impl GraphFacade {
                 .freeing(freeing);
             let overlay = crate::river::overlay(&graph, &planning, &state, &server);
             let mut mint = || ulid::Ulid::new().to_string();
-            (
-                crate::ui::plan(&graph, &overlay, &edit, &|_| None, &mut mint),
-                planning.replica.state().link,
-            )
+            let planned = match &edit {
+                Asked::Edit(edit) => crate::ui::plan(&graph, &overlay, edit, &|_| None, &mut mint),
+                Asked::Tie(tie) => crate::ui::plan_tie(&graph, &overlay, tie, &mut mint),
+            };
+            (planned, planning.replica.state().link)
         })
         .await
         .map_err(|e| OpError::new(ErrorCode::Unavailable, "storage_unavailable", e.to_string()))?;
@@ -1745,8 +1774,8 @@ impl GraphFacade {
         }
         // Filing and its undo have no word in the mark, whoever asks: only a note
         // begun here, still on its way with it, may be in their change.
-        if filing(&input.edit).is_some() {
-            let Opened { lifecycle, .. } = match self.open(&input.target) {
+        if filing(asked).is_some() {
+            let Opened { lifecycle, .. } = match self.open(target) {
                 Ok(opened) => opened,
                 Err(error) => return Err(reply(error).err().unwrap_or_else(unknown_domain)),
             };
@@ -1758,12 +1787,27 @@ impl GraphFacade {
         if link == LinkState::Refused {
             return refused(crate::ui::REFUSED_DEVICE);
         }
-        let kept = self.keep(&input.target, &source, &planned).await;
+        let kept = self.keep(target, &source, &planned).await;
         drop(keeping);
         if let Err(OpError { reason, .. }) = &kept {
             if reason == "moved" {
                 return refused(crate::ui::SENDING);
             }
+        }
+        if planned.takes_back && kept.is_ok() {
+            let answer = EditAnswer {
+                ok: true,
+                sentence: crate::ui::TAKEN_BACK.to_owned(),
+                note: planned.note,
+                unread: planned.unread.then_some(true),
+                filed: planned.filed,
+                ..refused_edit(String::new())
+            };
+            return Ok(Edited::Kept {
+                answer: Box::new(answer),
+                last: true,
+                settled: false,
+            });
         }
         let vm = crate::ui::kept(&kept, &planned);
         let mut answer = EditAnswer {
@@ -1779,7 +1823,7 @@ impl GraphFacade {
         let mut settled = false;
         if let (true, Some(request_id)) = (answer.kept, &answer.request_id) {
             match self
-                .settle(&input.target, &source, request_id, &planned.moves)
+                .settle(target, &source, request_id, &planned.moves)
                 .await
             {
                 Some((State::Accepted | State::Proposed, sentence)) => {
@@ -1789,7 +1833,7 @@ impl GraphFacade {
                 Some((state, sentence)) => {
                     // An edit it had joined is gone with it: never without a word.
                     let alone = planned.replaces.is_empty();
-                    let sentence = if alone || filing(&input.edit).is_none() {
+                    let sentence = if alone || filing(asked).is_none() {
                         sentence
                     } else {
                         format!("{sentence} {WENT_WITH_IT}")
@@ -1803,8 +1847,8 @@ impl GraphFacade {
                 None => {}
             }
         }
-        let last = match &input.edit {
-            api::GraphEditVm::ArchiveTree { node_id } => planned
+        let last = match asked {
+            Asked::Edit(api::GraphEditVm::ArchiveTree { node_id }) => planned
                 .change
                 .ops()
                 .iter()
@@ -1821,23 +1865,130 @@ impl GraphFacade {
         })
     }
 
+    /// Tie two things (D-69), kept and sent as [`GraphFacade::edit`] keeps an edit, and
+    /// whether it was the server that refused: then the same asked again is refused
+    /// again. What is tied already is no refusal.
+    ///
+    /// # Errors
+    /// The domain is not bound here, or its queue cannot be used.
+    pub async fn tie(
+        &self,
+        _: &Decide,
+        target: &api::Target,
+        tie: Tie,
+    ) -> Result<(EditAnswer, bool), OpError> {
+        self.tied(target, tie).await
+    }
+
+    pub(crate) async fn tied(
+        &self,
+        target: &api::Target,
+        tie: Tie,
+    ) -> Result<(EditAnswer, bool), OpError> {
+        let tied = Asked::Tie(tie);
+        let once = self.edit_once(true, target, &tied, false, None);
+        Ok(match once.await? {
+            Edited::Kept { answer, .. } => (*answer, false),
+            Edited::Refused {
+                sentence,
+                by_server,
+                ..
+            } => (refused_edit(sentence), by_server),
+        })
+    }
+
+    /// Take the relation `edge` away.
+    ///
+    /// # Errors
+    /// As [`GraphFacade::tie`].
+    pub async fn untie(
+        &self,
+        _: &Decide,
+        target: &api::Target,
+        edge: String,
+    ) -> Result<EditAnswer, OpError> {
+        let edit = api::GraphEditVm::ArchiveConnection { edge_id: edge };
+        self.decided(target, Asked::Edit(edit)).await
+    }
+
+    /// Place the file `entry` a person had made on the map, with what `text` says of it.
+    ///
+    /// # Errors
+    /// As [`GraphFacade::tie`].
+    pub async fn place(
+        &self,
+        _: &Decide,
+        target: &api::Target,
+        entry: &str,
+        text: String,
+    ) -> Result<EditAnswer, OpError> {
+        let (_, source) = self.bound(target)?;
+        let started = Instant::now();
+        // The drive took it a moment ago; its rows may still be on their way.
+        while source.replica.state().link == LinkState::Connected
+            && !crate::ui::Graph::new(source.replica.as_ref(), &source.database).has_entry(entry)
+            && started.elapsed() < ROWS_WITHIN
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Its text is a template's and no person's words yet: it takes no mark (D-59).
+        let edit = api::GraphEditVm::AddEntry {
+            entry_id: entry.to_owned(),
+            text: Some(text),
+            target: None,
+            written: None,
+        };
+        self.decided(target, Asked::Edit(edit)).await
+    }
+
+    pub(crate) async fn decided(
+        &self,
+        target: &api::Target,
+        asked: Asked,
+    ) -> Result<EditAnswer, OpError> {
+        let once = self.edit_once(true, target, &asked, false, None);
+        Ok(match once.await? {
+            Edited::Kept { answer, .. } => *answer,
+            Edited::Refused { sentence, .. } => refused_edit(sentence),
+        })
+    }
+
+    /// `read` over `target`'s rows on this device and its waiting edits.
+    ///
+    /// # Errors
+    /// The domain is not bound here, or why its rows or its queue could not be read.
+    pub fn over<T>(
+        &self,
+        target: &api::Target,
+        read: impl FnOnce(&crate::ui::Graph<'_>, &crate::ui::Overlay) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let (binding, source) = self.bound(target).map_err(|error| error.detail)?;
+        let graph = crate::ui::Graph::new(source.replica.as_ref(), &source.database);
+        let state = &self.inner.config.state;
+        let overlay = crate::river::overlay(&graph, &source, state, &binding.server);
+        if let Some(sentence) = &overlay.unreadable {
+            return Err(sentence.clone());
+        }
+        read(&graph, &overlay)
+    }
+
     /// Keeper's editor saved a document whose marked node may still be on its
     /// way: what it wrote last is what the file is held to
     /// ([`written`](crate::written)).
-    fn saved_again(&self, input: &api::Edit) {
-        let api::GraphEditVm::SyncDocument {
+    fn saved_again(&self, target: &api::Target, asked: &Asked) {
+        let Asked::Edit(api::GraphEditVm::SyncDocument {
             node_id,
             before,
             text,
-        } = &input.edit
+        }) = asked
         else {
             return;
         };
-        if !crate::ui::queue_file(&self.inner.config.state, &input.target.domain).exists() {
+        if !crate::ui::queue_file(&self.inner.config.state, &target.domain).exists() {
             return;
         }
         let (from, to) = (crate::ui::content_of(before), crate::ui::content_of(text));
-        if let Ok(Opened { lifecycle, .. }) = self.open(&input.target) {
+        if let Ok(Opened { lifecycle, .. }) = self.open(target) {
             let _ = lifecycle.with_queue(|q| q.written_again(node_id, &from, &to));
         }
     }
@@ -1845,6 +1996,7 @@ impl GraphFacade {
     /// Keep `planned` in `target`'s queue in one step with the withdrawal
     /// of the edits it replaces: `graph.enqueue`'s answer, or why not (a
     /// replaced edit the send driver took meanwhile is reason `moved`).
+    /// One that takes them back only withdraws them.
     async fn keep(
         &self,
         target: &api::Target,
@@ -1868,7 +2020,16 @@ impl GraphFacade {
             .map(|joined| joined.request_id.as_str())
             .collect();
         let written = planned.written.as_slice();
-        match lifecycle.with_queue(|q| q.enqueue_written(&prepared, &replaces, written, now_ms())) {
+        match lifecycle.with_queue(|q| {
+            if planned.takes_back {
+                // A marked node among them was never sent: the next look at what was written finds no
+                // such node and forgets it.
+                q.withdraw(&replaces, now_ms())
+            } else {
+                q.enqueue_written(&prepared, &replaces, written, now_ms())
+            }
+        }) {
+            Ok(()) if planned.takes_back => Ok(json!({"ok": true})),
             Ok(()) => Ok(
                 json!({"ok": true, "request_id": prepared.request().request_id,
                                 "state": State::Queued.as_str()}),
@@ -2778,6 +2939,53 @@ async fn unfence(args: &Args, source: &Source, lifecycle: &Lifecycle) -> Result<
     Ok(fresh)
 }
 
+/// How often one pass over a queue looks at it again for the ties it kept anew.
+const TIED_AGAIN: usize = 3;
+
+/// [`Lifecycle::settle`], but a tie (D-69) another device was quicker with is no
+/// edit to make again: what is left of it over what the server has then is kept
+/// under an id of its own, in `kept`, before its conflict is let go of. A stop
+/// between the two leaves both, and the second finds nothing left to do.
+fn settled(
+    lifecycle: &Lifecycle,
+    client: &GraphClient,
+    prepared: &Prepared,
+    from: State,
+    outcome: &GraphOutcome,
+    kept: &mut bool,
+) -> Result<State, String> {
+    let id = &prepared.request().request_id;
+    let settle = || {
+        lifecycle
+            .settle(id, from, outcome, now_ms())
+            .map_err(|error| error.to_string())
+    };
+    let person = prepared.request().context_id.is_none();
+    if !person || !matches!(outcome, GraphOutcome::Conflict { .. }) {
+        return settle();
+    }
+    let Ok(change) = change::parse(&prepared.request().payload, normalise) else {
+        return settle();
+    };
+    let left = crate::ui::ties::again(change.ops(), client).map_err(|error| error.to_string())?;
+    let Some(left) = left else {
+        return settle();
+    };
+    if !left.is_empty() {
+        let anew = client
+            .change(left, None)
+            .and_then(|change| client.mint(&change))
+            .map_err(|refusal| refusal.to_string())?;
+        lifecycle
+            .with_queue(|q| q.enqueue(&anew, now_ms()))
+            .map_err(|error| error.to_string())?;
+        *kept = true;
+    }
+    let state = settle()?;
+    let _ = lifecycle.with_queue(|q| q.acknowledge(id));
+    Ok(state)
+}
+
 /// Resolve or send one restored entry: its receipt first, the
 /// identical request under its own id only when the one policy says
 /// nothing is known of it ([`resume_sends`]: never after
@@ -2789,6 +2997,7 @@ fn resume_one(
     client: &GraphClient,
     prepared: &Prepared,
     state: State,
+    kept: &mut bool,
 ) -> Value {
     let id = prepared.request().request_id.clone();
     if state == State::AwaitingApproval {
@@ -2800,9 +3009,9 @@ fn resume_one(
         Err(error) => return entry(&id, state, None, Some(&error.to_string())),
     };
     let from = state;
-    let state = match lifecycle.settle(&id, from, &looked, now_ms()) {
+    let state = match settled(lifecycle, client, prepared, from, &looked, kept) {
         Ok(state) => state,
-        Err(error) => return entry(&id, from, None, Some(&error.to_string())),
+        Err(error) => return entry(&id, from, None, Some(&error)),
     };
     let cause = looked.pending_cause();
     let agent = prepared.request().context_id.is_some();
@@ -2833,9 +3042,16 @@ fn resume_one(
         Ok(outcome) => outcome,
         Err(error) => return entry(&id, State::Submitting, None, Some(&error.to_string())),
     };
-    match lifecycle.settle(&id, State::Submitting, &outcome, now_ms()) {
+    match settled(
+        lifecycle,
+        client,
+        prepared,
+        State::Submitting,
+        &outcome,
+        kept,
+    ) {
         Ok(state) => entry(&id, state, outcome.pending_cause(), None),
-        Err(error) => entry(&id, State::Submitting, None, Some(&error.to_string())),
+        Err(error) => entry(&id, State::Submitting, None, Some(&error)),
     }
 }
 
@@ -2862,44 +3078,70 @@ async fn send_all(lifecycle: &Arc<Lifecycle>, source: &Source) -> Reply {
 
 /// One pass over the domain's queue, for whoever holds [`SENDING`]: a mark
 /// whose file holds something else now is struck before it is sent, and what
-/// arrived is looked at once more ([`written`](crate::written)).
+/// arrived is looked at once more ([`written`](crate::written)). What is left of
+/// a tie is kept on the way ([`settled`]) and goes with the same pass, looked at
+/// as anything else is before it is sent.
 pub(crate) fn pass(lifecycle: &Lifecycle, source: &Source) -> Value {
     let client = GraphClient::new(source.clone());
-    let hold = if client.online().is_ok() {
-        written::before(lifecycle, &client, source)
-    } else {
-        BTreeSet::new()
-    };
-    let answer = resume(lifecycle, &client, &hold);
+    let mut entries: Vec<Value> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut failed = None;
+    for _ in 0..TIED_AGAIN {
+        let hold = if client.online().is_ok() {
+            written::before(lifecycle, &client, source)
+        } else {
+            BTreeSet::new()
+        };
+        match resume(lifecycle, &client, &hold, &mut seen, &mut entries) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => {
+                failed = Some(lifecycle_error(&error));
+                break;
+            }
+        }
+    }
     if client.online().is_ok() {
         written::after(lifecycle, &client, source);
     }
-    answer
+    failed.unwrap_or_else(|| json!({"ok": true, "entries": entries}))
 }
 
-/// Resolve or send every open entry but those in `hold`.
-fn resume(lifecycle: &Lifecycle, client: &GraphClient, hold: &BTreeSet<String>) -> Value {
-    let restored = match lifecycle.with_queue(|q| q.restore(client, now_ms())) {
-        Ok(restored) => restored,
-        Err(error) => return lifecycle_error(&error),
-    };
-    let entries: Vec<Value> = restored
-        .into_iter()
-        .map(|restored| match restored {
+/// Resolve or send every open entry but those in `hold` and those `seen` in this
+/// pass: what became of each goes into `entries`. Whether something was kept anew.
+fn resume(
+    lifecycle: &Lifecycle,
+    client: &GraphClient,
+    hold: &BTreeSet<String>,
+    seen: &mut BTreeSet<String>,
+    entries: &mut Vec<Value>,
+) -> Result<bool, LifecycleError> {
+    let mut kept = false;
+    for restored in lifecycle.with_queue(|q| q.restore(client, now_ms()))? {
+        let id = match &restored {
+            Restored::Ready { prepared, .. } => &prepared.request().request_id,
+            Restored::Suspended { request_id } | Restored::Corrupt { request_id } => request_id,
+        };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        entries.push(match restored {
             Restored::Ready { prepared, state }
                 if hold.contains(&prepared.request().request_id) =>
             {
                 entry(&prepared.request().request_id, state, None, None)
             }
-            Restored::Ready { prepared, state } => resume_one(lifecycle, client, &prepared, state),
+            Restored::Ready { prepared, state } => {
+                resume_one(lifecycle, client, &prepared, state, &mut kept)
+            }
             Restored::Suspended { request_id } => entry(&request_id, State::Suspended, None, None),
             Restored::Corrupt { request_id } => json!({
                 "request_id": request_id, "state": "corrupt",
                 "error": "the stored request does not match its digest",
             }),
-        })
-        .collect();
-    json!({"ok": true, "entries": entries})
+        });
+    }
+    Ok(kept)
 }
 /// Wait until the replica's link has made its first round and `ready`
 /// holds, at most `limit`.
@@ -3031,7 +3273,7 @@ pub(crate) mod tests {
                     .expect("unresolved");
             }
             let lifecycle = Lifecycle::open(queue).expect("lifecycle");
-            let result = resume_one(&lifecycle, &client, &prepared, from);
+            let result = resume_one(&lifecycle, &client, &prepared, from, &mut false);
             let sends = port.0.load(Ordering::SeqCst);
             drop(lifecycle);
             std::fs::remove_dir_all(&dir).expect("cleanup");

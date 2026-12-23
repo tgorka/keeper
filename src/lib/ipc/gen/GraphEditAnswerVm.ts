@@ -8,8 +8,9 @@ import type { GraphFiledVm } from "./GraphFiledVm";
  */
 export type GraphEditAnswerVm = { 
 /**
- * `true` when the edit was kept, or the graph already is as it asks
- * (then `kept` is `false` and `sentence` says so).
+ * `true` when the edit was kept, or the graph already is as it asks: it
+ * was so, or the edit took back one never sent (then `kept` is `false` and
+ * `sentence` says so).
  */
 ok: boolean, kept: boolean, 
 /**

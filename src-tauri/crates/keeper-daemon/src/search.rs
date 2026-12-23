@@ -12,8 +12,9 @@
 //!   ([`HeldTexts`]): the context engine's snapshot, under its lease and
 //!   without the vectors it brought, then the drive's folder, then the file
 //!   cache. A note or a plain text that is in none of them is fetched into the
-//!   cache ([`keeper_search::fetch`]), quietly and as any file is; nothing else
-//!   is.
+//!   cache ([`keeper_search::fetch`]), quietly and as any file is, and source
+//!   code after those (D-68); nothing else is. No phone links this module, so
+//!   none fetches either for it.
 //! - Every vector comes from the process's one embedding model, where this build
 //!   has it and the person installed it.
 
@@ -322,6 +323,23 @@ impl Search {
         self.fetching.threads() > 0
     }
 
+    /// The texts of the first domain, as a binding would have them.
+    #[cfg(test)]
+    pub(crate) fn texts_of(
+        &self,
+        data_dir: &Path,
+        server: &str,
+        hq: &Arc<Hq>,
+        shell: &Arc<dyn Shell>,
+    ) -> Arc<dyn Texts> {
+        let bringing = Bringing {
+            fetcher: Fetcher::new(&self.fetching),
+            refusals: Arc::clone(&self.refusals),
+        };
+        let mut wanted = domains(data_dir, server, hq, shell, &bringing);
+        wanted.domains.remove(0).texts
+    }
+
     /// Whether an index is open now.
     #[cfg(test)]
     pub(crate) fn is_open(&self) -> bool {
@@ -393,7 +411,7 @@ pub(crate) fn domains(
 }
 
 /// A domain's texts, as this device holds them, and what is done about the notes
-/// it does not hold.
+/// and the source code it does not hold.
 struct HeldTexts {
     #[cfg(feature = "native-kce")]
     snapshot: Option<Arc<keeper_core::hq::kce::Snapshot>>,
@@ -493,9 +511,9 @@ impl Texts for HeldTexts {
             }
         }
         if let Some(bytes) = self.bytes(entry) {
-            return Read::of(bytes);
+            return entry.read(bytes);
         }
-        if entry.is_note() {
+        if entry.is_note() || entry.is_code() {
             self.fetcher.want(&self.server, entry);
         }
         Read::NotHere
@@ -531,6 +549,23 @@ impl Texts for HeldTexts {
             news.lent = moved.files;
         }
         news.map_or(Poll::Pending, Poll::Ready)
+    }
+
+    fn let_go(&self, entries: &[String]) {
+        self.fetcher.let_go(&self.domain, entries);
+    }
+
+    fn tidy(&self, goes_on: &dyn Fn() -> bool) {
+        let domain = &self.domain;
+        match self.with_files(|files| Some(files.tidy(goes_on))) {
+            None | Some(Ok(0)) => {}
+            Some(Ok(gone)) => {
+                tracing::debug!(%domain, gone, "search: old versions of fetched notes went");
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%domain, %error, "search: old versions of fetched notes are still here");
+            }
+        }
     }
 }
 

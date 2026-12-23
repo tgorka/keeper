@@ -6,13 +6,17 @@
 
 use super::super::OUTSIDE_TITLE;
 use super::*;
-use crate::protocol::okf::{admits_mark, Sender as Person};
-use crate::river_tests::node;
+use crate::protocol::okf::{admits_mark, Sender as Person, STALE_AFTER};
+use crate::river_tests::{edge, node};
+use crate::ui::ties::{relation_id, Stand, Tie, To};
+use crate::ui::TAKEN_BACK;
 
 const SAYS: &str = "title: Ferry times\ndescription: When they go\ntype: note\nstatus: draft\n\
                     integrity: trusted\ntag: sea\nextra: mood=calm\nlink: 10-notes/plan.md\n";
 const AGENTS: u32 = E + 299;
 const RULES: u32 = E + 300;
+const CALENDAR: u32 = 800;
+const MEETING: u32 = 801;
 
 /// The item that waits, as an upload's node stands: outside content, and nothing
 /// of itself said.
@@ -67,6 +71,7 @@ fn edges(w: &World) -> Vec<String> {
         at if at == id(NEW_ITEMS) => "new".to_owned(),
         at if at == id(PLAN) => "plan".to_owned(),
         at if at == id(MOVED) => "moved".to_owned(),
+        at if at == id(MEETING) => "meeting".to_owned(),
         at => at.to_owned(),
     };
     rows.iter()
@@ -420,7 +425,7 @@ async fn window_plan(w: &World, folder: u32) -> Vec<Value> {
 }
 
 /// Filed among outside content and taken back before that was sent, the change
-/// comes to nothing, and is still one the graph takes.
+/// comes to nothing: it is withdrawn and none is sent, which is no refusal.
 #[tokio::test(flavor = "current_thread")]
 async fn a_change_that_comes_to_nothing_is_taken_all_the_same() {
     let w = window("personal", &["ana"]);
@@ -431,14 +436,13 @@ async fn a_change_that_comes_to_nothing_is_taken_all_the_same() {
     );
     let answer = w.edit(filing(E + NOTES)).await;
     put(&w, vec![lies(E + NEW_ITEMS, "Waits.md")]);
+    assert_eq!(answer.unread, Some(true), "its mark stayed");
     let back = w.edit(undoing(&answer.filed.expect("filed"))).await;
-    assert!(back.kept, "{back:?}");
-    let all = w.waiting().await;
-    assert_eq!(all.len(), 1, "{all:?}");
     assert_eq!(
-        all[0]["set_properties"],
-        json!({"okf:integrity": "untrusted"})
+        (back.ok, back.kept, back.sentence.as_str()),
+        (true, false, TAKEN_BACK)
     );
+    assert!(w.waiting().await.is_empty());
 }
 
 // ── half done ──────────────────────────────────────────────────────────
@@ -623,25 +627,223 @@ async fn undone_after_a_save_it_is_back_with_its_target() {
     );
 }
 
-/// Undone before the filing was sent: one change waits for both, and nothing of
-/// the way there and back is left in it.
+/// Undone before the filing was sent: nothing of the way there and back is left,
+/// so nothing is sent (D-71). What else waited for the item stays, and goes.
 #[tokio::test(flavor = "current_thread")]
 async fn a_filing_not_sent_yet_is_undone_in_its_own_change() {
     let w = window("personal", &["ana"]);
-    moved(&w, OUTSIDE_TITLE, json!({}), SAYS);
+    moved(&w, OUTSIDE_TITLE, json!({"okf:status": "mine"}), SAYS);
     let answer = w.edit(filing(E + NOTES)).await;
     put(&w, vec![lies(E + NEW_ITEMS, "Waits.md")]);
+    let filed = answer.filed.expect("filed");
+    let back = w.edit(undoing(&filed)).await;
+    assert_eq!(
+        (back.ok, back.kept, back.sentence.as_str()),
+        (true, false, TAKEN_BACK)
+    );
+    assert_eq!((back.note, back.request_id), (None, None), "no map follows");
+    assert!(w.waiting().await.is_empty());
+    let again = w.edit(undoing(&filed)).await;
+    assert_eq!(again.sentence, UNCHANGED, "there is nothing to take back");
+
+    // A word the person gave it before it was filed is no part of the filing.
+    let w = window("personal", &["ana"]);
+    moved(&w, OUTSIDE_TITLE, json!({}), SAYS);
+    let theirs = json!({"kind": "add_tag", "node_id": id(WAITS), "tag": "mine"});
+    assert!(w.edit(theirs).await.kept);
+    let answer = w.edit(filing(E + NOTES)).await;
+    assert!(answer.kept, "{answer:?}");
+    put(&w, vec![lies(E + NEW_ITEMS, "Waits.md")]);
     let back = w.edit(undoing(&answer.filed.expect("filed"))).await;
-    assert!(back.kept, "{back:?}");
+    assert!(back.ok && back.kept, "{back:?}");
     let all = w.waiting().await;
-    let [update] = &all[..] else {
+    let [tag] = &all[..] else {
         panic!("{all:?}");
     };
-    assert_eq!(update["set"]["title"], OUTSIDE_TITLE);
     assert_eq!(
-        update["set_properties"],
-        json!({"okf:integrity": "untrusted"})
+        (&tag["op"], &tag["tag"]),
+        (&json!("add_tag"), &json!("mine"))
     );
+}
+
+/// Filed, taken back offline and filed again: the undo never went, so the map is
+/// right as it is. The item is held in one folder and meant for none, also where
+/// something else is left to send.
+#[tokio::test(flavor = "current_thread")]
+async fn a_filing_joins_an_undo_never_sent() {
+    let offline = |text: &'static str| async move {
+        let w = connected();
+        moved(&w, OUTSIDE_TITLE, json!({}), text);
+        let first = w.edit(filing(E + NOTES)).await;
+        assert!(first.ok, "{first:?}");
+        *w.recording.link.lock().expect("lock") = LinkState::Offline;
+        put(&w, vec![lies(E + NEW_ITEMS, "Waits.md")]);
+        let undo = undoing(&first.filed.expect("filed"));
+        assert!(w.edit(undo.clone()).await.kept);
+        assert_eq!(w.edit(undo).await.sentence, UNCHANGED, "a second press");
+        put(&w, vec![lies(E + NOTES, "Waits.md")]);
+        let again = w.edit(filing(E + NOTES)).await;
+        (w, again)
+    };
+    let (w, again) = offline("title: Ferry times\ntype: note\ntag: sea\n").await;
+    assert_eq!(
+        (again.ok, again.kept, again.sentence.as_str()),
+        (true, false, TAKEN_BACK),
+        "{again:?}"
+    );
+    assert!(w.waiting().await.is_empty());
+    assert_eq!(edges(&w), ["contains notes item"]);
+    // And it can be taken back once more, with all it says of itself.
+    put(&w, vec![lies(E + NEW_ITEMS, "Waits.md")]);
+    let filed = again.filed.expect("what taking it back needs");
+    assert_eq!(filed.targets, [id(NOTES)]);
+    assert!(w.edit(undoing(&filed)).await.kept);
+    assert!(!ops(&w.waiting().await, "unarchive_edge").is_empty());
+
+    let (w, again) = offline(SAYS).await;
+    assert!(again.kept, "its link is made anew: {again:?}");
+    *w.recording.link.lock().expect("lock") = LinkState::Connected;
+    w.sender().round().await;
+    assert_eq!(edges(&w), ["contains notes item", "okf:links_to item plan"]);
+    assert_eq!(held(&w).get("okf:integrity"), None);
+}
+
+// ── what else is said of the item ──────────────────────────────────────
+
+/// A calendar, and the meeting of `rule` or a person tied to the item (D-69).
+async fn tied(w: &World, rule: Option<&str>) -> String {
+    let calendar = json!({"keeper:module": "calendar"});
+    put(w, vec![node(CALENDAR, "Collection", "calendar", calendar)]);
+    let tie = Tie {
+        stand: Stand {
+            id: id(MEETING),
+            title: "Planning".to_owned(),
+            url: "https://calendar.example/event?eid=planning".to_owned(),
+            date: "2026-12-23T10:00:00+01:00".to_owned(),
+            module: "calendar".to_owned(),
+        },
+        to: To::Entry(id(E + WAITS)),
+        rule: rule.map(str::to_owned),
+    };
+    let at = keeper_graph_api::Target {
+        server: SERVER.to_owned(),
+        domain: DB.to_owned(),
+    };
+    let facade = w.facade.upgrade().expect("composed");
+    let (answer, _) = facade.tied(&at, tie).await.expect("an answer");
+    assert!(answer.kept, "{answer:?}");
+    relation_id(&id(MEETING), &id(WAITS), rule)
+}
+
+/// A note tied to a meeting stays tied to it, filed and taken back: the tie is
+/// the meeting's word, and no part of where the item lies or what its text says.
+#[tokio::test(flavor = "current_thread")]
+async fn a_filed_note_stays_tied_to_its_meeting() {
+    for rule in [None, Some("by time")] {
+        let w = connected();
+        moved(&w, OUTSIDE_TITLE, json!({}), SAYS);
+        let tie = tied(&w, rule).await;
+        let answer = w.edit(filing(E + NOTES)).await;
+        assert!(answer.ok && answer.note.is_none(), "{answer:?}");
+        let there = [
+            "contains notes item",
+            "okf:links_to item plan",
+            "okf:links_to meeting item",
+        ];
+        assert_eq!(edges(&w), there);
+        let filed = answer.filed.expect("filed");
+        assert!(![&filed.made, &filed.had]
+            .iter()
+            .any(|own| own.contains(&tie)));
+        put(&w, vec![lies(E + NEW_ITEMS, "Waits.md")]);
+        // Also where nobody knows any more what filing changed.
+        let mut undo = undoing(&filed);
+        if rule.is_some() {
+            undo.as_object_mut().expect("an edit").remove("filed");
+        }
+        assert!(w.edit(undo).await.ok);
+        let back = [
+            "contains new item",
+            "keeper:target item notes",
+            "okf:links_to meeting item",
+        ];
+        assert_eq!(edges(&w), back);
+        assert_eq!(w.row("kg_edges", &tie)["revision"], "1", "never touched");
+    }
+
+    // Offline each waits by itself, and the tie goes though the filing comes to nothing.
+    let w = window("personal", &["ana"]);
+    moved(&w, OUTSIDE_TITLE, json!({}), SAYS);
+    let tie = tied(&w, None).await;
+    let answer = w.edit(filing(E + NOTES)).await;
+    assert!(answer.kept, "{answer:?}");
+    put(&w, vec![lies(E + NEW_ITEMS, "Waits.md")]);
+    let back = w.edit(undoing(&answer.filed.expect("filed"))).await;
+    assert_eq!(back.sentence, TAKEN_BACK);
+    let all = w.waiting().await;
+    let made: Vec<&Value> = ops(&all, "create_edge")
+        .iter()
+        .map(|op| &op["id"])
+        .collect();
+    assert_eq!((made.len(), made[1]), (2, &json!(tie)), "{all:?}");
+}
+
+/// The text of a filed note is read by the version its drive declares and with
+/// the names its domain has (D-67). A link that is there is not made twice, nor
+/// is one that two paths of the text lead to; undone, what the text gave goes.
+#[tokio::test(flavor = "current_thread")]
+async fn a_note_filed_in_a_drive_of_okf_0_3_is_read_by_its_rules() {
+    let text = "title: Ferry times\nread: by\nstale_after: 2027-01-01\n\
+                link: 10-notes/plan.md\nlink: 10-notes/moved.md\n\
+                replaced: 10-notes/plan.md|plan.md\nreplaced: gone.md|10-notes/plan.md\n";
+    let w = connected();
+    let mut drive = folder(DRIVE);
+    drive["okf:drive_okf_version"] = json!("0.3");
+    let there = 100_900;
+    put(
+        &w,
+        vec![
+            node(DRIVE, "Collection", "main", drive),
+            edge(there, "okf:links_to", WAITS, PLAN, json!({})),
+        ],
+    );
+    moved(&w, OUTSIDE_TITLE, json!({}), text);
+    let answer = w.edit(filing(E + NOTES)).await;
+    assert!(answer.ok && answer.note.is_none(), "{answer:?}");
+    assert_eq!(
+        (&held(&w)["okf:verified"], &held(&w)[STALE_AFTER]),
+        (&json!("0.3"), &json!("2027-01-01"))
+    );
+    assert_eq!(
+        edges(&w),
+        [
+            "contains notes item",
+            "okf:links_to item plan",
+            "okf:links_to item moved",
+            "okf:superseded_by item plan",
+        ]
+    );
+    let filed = answer.filed.expect("filed");
+    assert_eq!(filed.gave.properties[STALE_AFTER], "2027-01-01");
+    assert_eq!(filed.had, [id(there)]);
+    for known in [true, false] {
+        put(&w, vec![lies(E + NEW_ITEMS, "Waits.md")]);
+        let mut undo = undoing(&filed);
+        if !known {
+            undo.as_object_mut().expect("an edit").remove("filed");
+        }
+        let back = w.edit(undo).await;
+        assert!(back.ok, "{back:?}");
+        let left = held(&w);
+        let keys: Vec<&String> = left.as_object().expect("an object").keys().collect();
+        assert_eq!(keys, ["$locator", "okf:integrity"]);
+        let mut stays = vec!["contains new item", "keeper:target item notes"];
+        // Without the record a link the text names as well is taken for the text's.
+        stays.extend(known.then_some("okf:links_to item plan"));
+        assert_eq!(edges(&w), stays);
+        put(&w, vec![lies(E + NOTES, "Waits.md")]);
+        assert!(w.edit(filing(E + NOTES)).await.ok);
+    }
 }
 
 /// A filing cut in its undo: the file is back and the map does not know it. What

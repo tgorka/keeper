@@ -2234,46 +2234,52 @@ an owner's included — change who is in a domain.
   with story 114.2's contract rung, is the contract and its vectors; enforcement is keeper-hq's
   server side of story 114.2. Owner is the architect.
 
-## D-39 — keeper builds three upstream crates from vendored copies until their fixes are released
+## D-39 — keeper builds two upstream crates from vendored copies until their fixes are released
 
 Story 115.6 moves keeper to Syncular 0.97.0, the newest release, which the owner asked for even at
 the cost of switching Matrix off for a while. It did not come to that: two upstream crates needed
-one small change each, and keeper builds both from copies under `tools/`, wired through
-`[patch.crates-io]` in `src-tauri/Cargo.toml`, as it already does for `tools/tao`.
+one small change each, and keeper built both from copies under `tools/`, wired through
+`[patch.crates-io]` in `src-tauri/Cargo.toml`, as it already does for `tools/tao`. One of them is
+retired since, and another came.
 
-- **`tools/matrix-sdk-sqlite`** — matrix-sdk-sqlite 0.19.1 with its `rusqlite` requirement moved
-  from 0.40.2 to 0.41, and no source change. Every syncular-client from 0.58 needs rusqlite 0.41;
-  matrix-sdk 0.19.1, the newest release, needs 0.40. Both pull a `libsqlite3-sys` that declares
-  `links = "sqlite3"`, so the two cannot be resolved into one build, not even with matrix-sdk made
-  optional. The copy compiles unchanged on 0.41, so Matrix stays on: sign-in, chats, verification,
-  the bridges and push are unchanged, and so is the on-disk Matrix store. It also takes keeper off
-  `libsqlite3-sys` 0.38, retiring the RUSTSEC-2026-0459 waiver.
-  **Removal:** when a matrix-sdk release whose `matrix-sdk-sqlite` requires rusqlite 0.41 exists.
+- **`tools/matrix-sdk-sqlite`** — **retired 2026-12-23**, with matrix-sdk 0.20.1. It was
+  matrix-sdk-sqlite 0.19.1 with its `rusqlite` requirement moved from 0.40.2 to 0.41, and no source
+  change: every syncular-client from 0.58 needs rusqlite 0.41, both pull a `libsqlite3-sys` that
+  declares `links = "sqlite3"`, and two of those cannot be in one build. matrix-sdk-sqlite 0.20.1 asks
+  for 0.41 itself. **0.21.0 asks for 0.43**, so the next step of matrix-sdk waits for a
+  syncular-client on that version, or needs a copy again.
 - **`tools/syncular-client`** — syncular-client 0.97.0 with one type annotation in `scope_filter`'s
   closure (`Ok::<_, ()>(…)`). Without it the crate does not compile in keeper's dependency graph:
   rustls under reqwest 0.13 brings `aws-lc-rs`, whose `From<()>` implementations make the closure's
   error type ambiguous (E0282/E0283). Nothing else in the copy differs from the published crate.
   **Removal:** when a Syncular release carries the annotation, or otherwise compiles in keeper's
   graph.
-- **`tools/matrix-sdk-ui`** (added 2026-12-23, companion E05 S6) — matrix-sdk-ui 0.19.1 whose room
+- **`tools/matrix-sdk-ui`** (added 2026-12-23, companion E05 S6) — matrix-sdk-ui 0.20.1 whose room
   list also asks for every room's `m.bridge` and `uk.half-shot.bridge` state. A sliding sync brings
   only the state it was asked for, and upstream's list is a constant. Without it no live account
   knows which network a room is of; asking for one room's state when a person is looked up would
   tell the server who is. Accounts begin a new room list connection once, so that rooms they had
   before are brought with it.
-  **Beware of a bump:** the patch is for 0.19.1. When the workspace asks for a version it does not
+  **Beware of a bump:** the patch is for 0.20.1. When the workspace asks for a version it does not
   satisfy, Cargo builds the published crate and says only, in a warning, that the patch was not used;
   everything compiles and no room's bridge is known any more. The test
   `account::bridged::tests::a_room_from_before_is_not_known_until_the_sync_told_it` (keeper-core)
   reads what the room list asks a server for, and fails then.
   **Removal:** when a matrix-sdk-ui release lets the required state of the room list be added to.
-- **Rule for all three:** each directory's `VENDORED.md` names the published version, the sha256 of the
+- **Rule for both:** each directory's `VENDORED.md` names the published version, the sha256 of the
   `.crate` it came from and the exact diff; no other edit is made inside them. A copy is retired by
   deleting its directory and its `[patch.crates-io]` line and running `cargo update -p <crate>`.
 - **Gate:** `bun run check:one-sqlite` — the build holds exactly one `libsqlite3-sys` (0.39.x); and
   `cargo tree -i rusqlite --edges normal,build` shows one `rusqlite` (0.41.x).
-- **Revisit triggers:** any of the three upstream releases above; a second change needed inside any
+- **Revisit triggers:** either of the two upstream releases above; a second change needed inside any
   of the copies, which would make it a fork rather than a pinned patch.
+- **matrix-sdk 0.20.1, 2026-12-23** (companion E05): six advisories of 2026-12-17 name every version
+  before it, RUSTSEC-2026-0699 to 0704. 0.21.0 mends the same six and was left for its rusqlite, above.
+  The keys' store keeps its format; the rooms' store gains a table; the local cache of messages is
+  emptied once and fetched again. **Going back works:** keeper on 0.19.1 opens the same data
+  afterwards, signed in, with its keys, rooms, held sends and drafts and every message; what it lacks is
+  the count of answers under a message that begins a thread, for threads the newer one had read. 0.20.1
+  opens it again after that. `scripts/messages-e2e.sh --older` runs the two in turns.
 - **Status / owner:** the first two decided within the owner's choice of the newest Syncular release
   (story 115.6), 2026-11-19; owner is the architect. `tools/matrix-sdk-ui` accepted 2026-12-23, for
   this copy: the coordinating architect of the companion initiative. The reason is privacy, the
@@ -2614,6 +2620,8 @@ this queries - it should be easy to use …)".
   nixi". `serve` keeps an index, so the rule above is its rule as well, with the token it was started
   with; a verb run once keeps none and fetches nothing. The list of what is fetched is `keeper-search`'s
   (`fetch`) and what a failure means `keeper-files`' (`quiet`), for both.
+- **Amended 2026-12-23 by D-68: a computer fetches source code too**, after the notes and one file at a time.
+  `keeper-cli serve` and a phone do not.
 - **Status / owner:** decided and built 2026-12-22; the owner.
 
 ## D-49 — What keeper does has a place on the River, and a pin is a flag
@@ -3230,6 +3238,225 @@ graph-modules E13 S1: a recording made outside keeper stands among keeper's own.
 - **keeper writes only a title into the document.** Participants, a note and tags are refused rather than lost, as the
   format has no place for them.
 - **Not here:** transcribing it on arrival (E13 S2). Until then such a recording is not offered for transcription.
+
+## D-67 — A page is read by the OKF version its drive declares, and 0.3 is the newest
+
+OKF 0.3 was released on 2026-11-18. keeper had two readers for 0.2, one for the import and the map
+(`keeper-ported::okf`) and one for notes (`keeper-core::notes::okf`). graph-modules E06 S1 brings both to 0.3; the
+rules are in `syncular/README.md` (*What a page says*) and `syncular/okf-format.vectors.json` holds both readers.
+
+- **The drive says which rules hold, not the page.** `okf_version` in `.okf/config.yaml`, else in the `index.md` at
+  its root. The format knows only the index; the config comes first because the index is written from it, and no
+  program of keeper writes one. A drive that declares none is read as one of 0.2, so its paths, tags and words mean
+  what they meant until it declares 0.3. A version nobody can place is read by the newest rules.
+- **What moves on every drive** is what the format never let mean anything else: an empty `status:` is no status, no
+  longer the word `None`; one source written without its list is a source; and a path field of a drive before 0.3 that
+  names no file beside its page may name one from the root.
+- **One text of rules, two ways to the bytes.** What a word, a date, a check or a path means is one function for both.
+  The notes' reader keeps its own scan, which reads a block YAML refuses; before 0.3 the scan's answer comes first, as
+  ever, and from 0.3 on YAML's.
+- **A check holds until the text changes.** What a model is told of a note (`okf_facts`) counts and names only who
+  checked the present text: not before `generated.at`, and at a time the check names. This is so for 0.2 too, as the
+  format asks, since trust can only go down. The panel that promotes a note still lists everybody who ever checked it.
+- **A name is used only where the domain has it.** `okf:superseded_by`, `okf:stale_after` and `okf:resource` are profile
+  version 5. The map reads the names from the domain's root; without them these keys stay where they were.
+- **`okf:resource` takes only what a `$locator` admits**, and the server is to refuse the rest. An address with a
+  password in it, or in a scheme the grammar lacks (`http`), stays in `okf:extra`, where it was.
+- **Kept beside the format:** a bare text among the `sources` is read as its entry's `resource`. And `user:` stays a
+  person in a drive before 0.3 and where the version is not known, as in what a model is told; from 0.3 on only
+  `human:` is one.
+
+- **Not here:** transcribing it on arrival (E13 S2, D-73).
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-68 — Source code is found by its words, in a table of its own and up to 1 GB a computer
+
+D-48 left source code out "for now", and AD-15 of the graph's modules asks for it by its words. Story 11.6 of
+`epic-connection-github` (keeper-hq's planning tree) built it, for repositories that a connection (D-56) brings into a
+drive: some 77 of them, 640 MB together.
+
+- **What source code is** one table in `kind.rs` says, by extension or whole name, and the settings of a project (TOML,
+  YAML, JSON) stand in it: a project is asked for what it depends on as often as for a function. An `.env` does not, as
+  it holds passwords. At most 1 MiB, and UTF-8.
+- **What a tool wrote is found by its name:** lock files, minified files by their name or their long lines, and source
+  files in a folder called `vendor`. Notes in such a folder are read as before, since a person may call one so.
+- **Words are cut at a capital too,** as they already are at an underscore: beside `parsedate` stand `parse` and `date`.
+  The query is not cut: `parseDate` finds what is called so, not all that has both words. Notes are not cut so.
+- **No vectors.** Nothing of it is given to the model, whatever `drive/search.toml` says. The Markdown of a project is
+  notes, and is embedded unless the drive's list says otherwise.
+- **Notes are found as if there were none of it.** A hundred times the words of the notes would change how those are
+  ranked: `bm25()` hangs on how often a word is in all the rest, a file with every word of a question leaves out what
+  lacks one, and an answer has a thousand places. So the words of source code are in a table of their own, no file of it
+  leaves out a note, and what is found by its text alone has the places the notes leave and stands after them at one
+  score. The passages are seven times as long as a note's, and beginnings are kept of no word: a common word is in fewer
+  rows, and the index is a fifth smaller. So a beginning counts from four letters on, and other forms of a word (D-48's
+  `best`) are not looked for in code.
+- **A computer fetches it, after the notes.** The process that keeps the index asks for source files where it asks for
+  notes, and they have their turn when no note waits; none is asked for before the drive's list has come, which may
+  leave it out. That 1 GB of the disk is free is asked before every file, since a round may bring as much. A phone does
+  not link the index. `keeper-cli serve` keeps one and fetches notes alone.
+- **At most 1 GB a computer,** counted as the files' own bytes over all its drives. Of a drive with more than there is
+  room for, the files changed last are held, and the rest is found by name and not fetched. A drive that has room keeps
+  it until it needs less. One drive's index tells another's only how many bytes it holds (INV-1).
+- **The switch is the drive's list** (D-60): `files/code` under `[words] exclude`. The story had a device setting of its
+  own before D-60 was built; there is no second one. So it holds for the drive on every device, not for one computer,
+  and for all that is in the folder, the notes of a project too. What waited to be fetched is let go. The index's file
+  gives the disk back what it does not need any more, once that is 64 MB and a third of it; less is written over by what
+  comes next. The fetched files stay in the file cache, whose ceiling is as it was.
+- **An index made before is brought up,** not made anew: source code is read once more, and of the notes nothing.
+- **Measured** on an invented tree of that size: [search.md](search.md#source-code).
+- **Status / owner:** decided and built 2026-12-23; the owner decided words without vectors and the 1 GB, story 11.6 the
+  rest.
+
+## D-69 — An event has a node once something is tied to it, and a tie is one change every device makes alike
+
+AD-13 of graph-modules, 2026-12-23: a day leads to its journal page and an event to what came of it, and events are no
+nodes of the graph. E10 S3 fixes what a tie is and who makes one: [calendar.md](calendar.md).
+
+- **One operation of the graph for it.** `keeper-graph` plans a tie as it plans an edit (`ui::ties`): the event's node when it
+  has none, the recording's when it has none, and the relation, in one change over what waits. `calendar.tie` is the way to it;
+  nothing was added to `graph.edit`, and no name to the profile: the relation is `okf:links_to`, the start stands where the
+  map reads a node's date (`okf:extra.date`), and a relation the rule by time made says so in `okf:predicate`.
+- **Ids are derived, and a conflict is planned again.** The server refuses a node that is there, so the slower of two devices
+  gets a conflict. For an ordinary edit its person makes it again; a tie holds nothing to decide again, so what is left of it
+  is planned over what the server has then and sent under a new id, before the conflict is let go of. A change that also edits
+  something that was changed elsewhere stays a conflict.
+- **The relation says that a tie was taken away.** An archived relation of the rule is in the graph of every device, so the
+  rule finds it, also on a device that was never asked or that forgot. A person's tie is another relation between the same
+  two, so they may tie them again; where there is one, or was, the rule makes none. What a device remembers of its
+  recordings (`<replica>.recordings.json`: when each was made, and that the rule was asked) only spares it to ask again.
+- **The rule is a pure function** of one drive's recordings and events (`keeper_calendar::ties::fit`), and asking it is an
+  operation of its own, `calendar.tie_by_time`. The app's window asks as it opens and every five minutes. No feed of the map
+  does, since E03-REQ-07 lets what is drawn, read or refreshed write no graph event, nor does the window ask because the
+  recordings were read anew, which the map may have asked for. The feeds read `calendar.meetings`, which offers what is not
+  tied yet, and read it again when something was. The rule waits while an agenda could not be read: the one event it knows
+  of may not be the only one. The manifest, or another program's `recording.json` (D-66), is read for the times, which the
+  rows do not say (D-61): one small file for each recording, once.
+- **What D-66 says of a recording holds for its ties.** Its document is read by the same rule, and which of two folders
+  counts is asked of the drive's list and not decided again. A time nobody vouches for is offered. The two folders share
+  what was said of them, so a tie by time moves to the folder that counts, and is never made again where it was taken away.
+- **What is left of a tie goes the way of every edit** (D-64). It is kept in the same queue and looked at like the rest before
+  it is sent, in the same pass, because it may hold a marked note that was begun with it. An event's node that a waiting edit
+  would make goes with its last tie, so an edit taken back leaves none (D-71). The page of a day is written from a template,
+  so it takes no mark.
+- **Only a person changes something.** What ties, takes away and writes has the effect `decide`, so no program reaches it;
+  `calendar.event`, `calendar.meetings` and `calendar.page` are reads.
+- **An event stands on the calendar's own stone**, in the place of its days, and a day with its journal among its rows. Both are
+  data in `src/lib/places` (D-57, D-62), so there is no `src/components/calendar`. For the way from a recording a row may lead
+  to a feature's own stone and say first what it should show.
+- **The journal's page is found by what it says, not by where it lies**, and written where *Today's journal* writes, so that
+  both lead to one page. It is written through the drive's files, not into a vault's folder, so a drive that is only on the
+  server has a journal too; offline it is not written. Of two devices the first one's page is the page: the other's is never
+  put over it, and is removed again when the server kept it beside it, since it says no more than the template.
+- **Refused:** a tie for each time an event is opened; an id minted for each device and nodes merged later; the rule asked
+  by whatever lists the recordings, which would make showing them a change of the graph; the rule asked by the server, which
+  reads no agenda; matching events by their title; offering what lies in another drive of the domain.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-70 — A module's settings are rows of data on its stone, each with whose value it is
+
+graph-modules E03 S4: the settings of recordings stand on the Recordings stone, and the next module's on its own.
+
+- **The fill of `node/settings/v1` says rows, and the map draws them:** a name, the value, what changes it (a choice, a
+  number, a switch, or nothing), whose value it is, and why it cannot be changed here. The view puts one act, `Settings`, on
+  the stone; opened, they have the stone to themselves until `Done`.
+- **Everything comes with that press:** the fill's code, the values, the list of settings files and the nodes that lead to
+  the module by `keeper:configures`. It is read again each time they are opened, so no value stands with an old layer; only
+  the sound is what this launch goes by, as in the Recording view. The map's opening code gains the act alone.
+- **A change writes a setting and never the graph**, through the store that keeper's own Settings write with. So both show
+  one value, and what keeper refuses leaves the old one, with the reason on its row.
+- **Whose value it is, is said in words.** A key among the overrides of `config_layers` is its file's, in the file's own
+  sentence, and its control is off: a change would be kept and not count. Settings only marks such a control, because there a
+  value may be set for the day the file lets go. Any other value is `keeper's own`, or the person's: `all your devices` while they
+  are signed in to an account, which carries these four settings to every device (the owner's word, 2026-12-23), else `this
+  device`. A drive's folder is this device's alone.
+- **A switch takes one change at a time, and the numbers are written one after the other**, since their store writes them
+  together. A refusal that comes once the settings are closed is said as a notice.
+- **"Set here" means another value than keeper starts with.** The window is not told whether a key is stored, so one set by
+  hand to keeper's own value reads `keeper's own`. Where the list of files could not be read, the layer is `not known`.
+- **A layer is words** (`setting-layer.ts`), so a drive's shared document can be one without a new tier.
+- **A drive's folder is shown and not changed here:** it is one of the drive's roles, which Files sets together.
+- **What nothing here follows is not shown:** the sound of a screen recording where the screen cannot be recorded, the
+  transcript where nothing transcribes, the parts where nothing records. What the search leaves out has its own way from a stone's menu (D-60) and gets no
+  second one.
+- **Refused:** the settings' nodes looked for with the module's, which is a read of every drive at each opening of the map
+  for what few open; and the values kept as properties of the settings node, which would be graph events.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-71 — A person makes a topic and moves a page by its tag, each as one change with one way back
+
+Owner, 2026-12-23: the wiki's topics are tags a collection defines (D-58), and one topic is one stone (D-63). Story 8.3 of
+`epic-graph-topics` (keeper-hq's planning tree) gives the person the two acts on them. Both are kinds of `graph.edit`, kept
+in the domain's own queue like every edit, so both work offline.
+
+- **`add_topic` makes one collection and the one edge that holds it**, in the collection with `keeper:module` `wiki` or in a
+  topic of one level. Its tag is typed, or its parent's with the name below it, and always exactly one level below its
+  parent's. Refused: a third level, with the sentence that this is a plain tag; a tag a topic of the domain has already, by
+  that topic's name, one that still waits to be sent included; any other place.
+- **`move_topic` replaces one tag by one.** `from` goes; where the page has only a tag below it, that one goes; where it
+  has several below it, keeper asks for the one. `to` must be a topic's tag, or lie below one. So a page leaves the topic it
+  is moved from and no other, and the same edit the other way round brings back exactly the tag it had, also one no topic
+  defines (`study/languages/polish`).
+- **No file, folder or edge changes with it.** A page that lies in a topic's own folder stays on that stone, and the act says
+  so; one that is there by its folder alone has no tag to move, and the act is off with that reason. What a document says of
+  its own tags stays as it is and may still name the old one: the map goes by the graph, and the act says it once.
+- **The way back is one press on the line above the map**: the reverse `move_topic`, or `archive_node` of the new topic. An
+  edit that undoes one never sent leaves nothing to send. The queue then withdraws that one and keeps no new change
+  (`Planned::takes_back`); whatever else waited in the same change stays. The answer is `ok` without `kept`, as for an edit
+  the graph says already. So `archive_node` of a node that only waits here takes it back too, where it used to be refused; not
+  while something made inside it waits as well, which would be left in no collection.
+- **Both need profile version 3.** Rust refuses them below it, and the menu shows them off with the version the drive has.
+- **A menu asks what it needs to know when it is opened.** Whether a row is a page of a topic, and what profile its drive has,
+  is in no frame of the map. So the two acts come into an open menu a moment later (`kind: "later"`), last of all and into
+  room kept for them, for nothing already there to move under the pointer. An entry that is off says why under its name, and
+  keys reach it. A drive that cannot be read is named with that reason, and the others keep the act.
+- **What waits is not hidden from the next act.** `graph.view_node` says which of a node's tags an edit still waiting takes
+  away (`tags_removing`), so a page moved offline is in its new topic for the next menu, though the map draws only what the
+  server took. While a move is being sent, another of the same page is refused with that reason. The dialog offers a topic
+  made offline only once it was sent; Rust would take it.
+- **Ten topics of one level are advice**, said when an eleventh is made, and never a refusal.
+- **Refused:** a third operation for undo, or the server's `graph.reverse`, which works only online and is no window's to
+  call; dropping every tag a page has below the topic it leaves, which one edit could not bring back; and the topics' tags in
+  every answer of `graph.river`, for a menu few people open.
+- **Status / owner:** decided and built 2026-12-23; the owner decided the topics, story 8.3 the rest.
+
+## D-73 — What another program recorded is transcribed by itself, on one Mac of the person's
+
+graph-modules E13 S2: a recording from elsewhere (D-66) is transcribed once it is in the drive, on the owner's own
+Mac with the engine it has (D-29). The rule is `keeper_core::transcription::arrivals`; the shell reads, fetches and
+starts the job. What a person sees of it is in [transcription.md](transcription.md), *Recordings that arrive*.
+
+- **Which Mac is a word in each device's own record of the drive's roles**, `roles:drive:files:<server>/<domain>/<drive>`
+  in the person's settings: `{"transcribes", "at_ms"}`. Only the device writes its own, all of the person's devices read
+  all of them, and the newest counts. A *no* is written too, not a record removed: else turning one Mac off would
+  hand the drive back to the one that had it before. A word is always newer than those before it, whichever clock is
+  ahead. The server needs no change.
+- **Only the drives of the person's own domain.** No record exists that two people's devices both read and each may
+  write, so two people could both turn it on for a drive they share, and each transcript would be a conflict of the
+  other. Refused: letting them, and trusting the transcript's own arrival to stop the second.
+- **The sync that brings a device's other roles into line leaves this word.** It removes what is not gathered from
+  the device, and this is not.
+- **What is due is asked of the drive's rows and not of the index:** the rows know of a transcript made on another
+  device and of audio that is still on the server.
+- **A recording with a transcript is never due again,** also in a new revision: what a person may have corrected is
+  not written over unasked. A source that raises a revision before there is a transcript has the newest heard; one that
+  writes another audio while it is heard has that try thrown away.
+- **Two failures, and a person.** What keeper did not outlive is a failure, what gave way is none, and neither is a
+  server that is away. It is counted on this Mac in a file beside its other data: no setting, and nobody else's.
+- **Who removes the transcript of a recording its source took back:** the Mac that wrote it, which kept what it wrote
+  (`sha256` of each file). It goes when the rows and the disk show nothing else in the folder and both files have those
+  very bytes. The source cannot tell keeper's text from a person's correction of it, and another device cannot either.
+  Refused: a mark in the transcript that says who wrote it, which would outlive the correction.
+- **Its speakers are named from its own domain's voices only** (INV-1), and a person who names one in the transcript
+  teaches only those. For keeper's own recordings and for a file a person picks, the first drive that keeps voices still
+  serves where their own has none, as before.
+- **Before it writes, a job asks once more who transcribes for the drive.** Another Mac chosen meanwhile has begun the
+  same recording by then, and one transcript would be the conflict of the other.
+- **Any job a person starts goes first,** and a recording a person removes is let go of. A step of the engine cannot be
+  cut short, so this happens at the end of one.
+- **It can be transcribed by hand now** wherever a session can: Recordings, Files, a note's block. Heard by hand or by
+  itself, it is one file, its tracks mixed, and dated by `recorded_at`.
+- **Not here:** the phone, Linux and Windows, which have no engine, and Ogg Opus, which the engine cannot read.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
 
 ## D-74 — Filing moves the file, then the map follows what the drive says, and the mark is no part of it
@@ -3264,6 +3491,13 @@ that it is its person's own text (D-59, D-64).
   of the event could not do. The file's bytes are touched by neither. Where the record is lost, all goes that the text
   says too, a word a person had given alike among it: in the inbox the text has no say. A node that still carries the
   mark never took a word of the text, so nothing is taken from it.
+- **What was never sent leaves nothing to send** (D-71). An undo of a filing that still waits only withdraws it, with what
+  else waited for the item left as it was; so does a filing that joins an undo that still waits. What such a change would
+  say of the node that the server's row says already is left out first, or there would always be something left.
+- **The text is read by its drive's OKF version** and with the names its domain has (D-67), and undone by the same. A link
+  that is there is not made twice.
+- **A tie of the calendar is no part of it** (D-69). It is the event's relation to the item, not one the text gives, so
+  neither act touches it, and a filing is an edit while a tie never is.
 - **Stopped between the steps, each half is found and offered.** keeper compares the lists of the drive with those of
   the map. After filing's move the item lies in its place and its node is still marked and says nothing: it is trusted
   no more than before. After an undo's move it lies in `inbox` while its node still stands in the place, unmarked and with

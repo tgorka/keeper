@@ -11,4 +11,9 @@ export type OutboxVm = {
 /**
  * The held sends for the subscribed Chat, oldest-first.
  */
-rows: Array<HeldSendVm>, };
+rows: Array<HeldSendVm>, 
+/**
+ * Whether the account sends nothing at all for now, not even what left this list
+ * already: keeper cannot make sure that it goes out encrypted, and tries again.
+ */
+silent?: boolean, };

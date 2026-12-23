@@ -1,11 +1,12 @@
-//! The calendar module's contract (D-62): the agenda files of a drive
-//! ([`agenda`]) and the one operation that puts their events on days.
+//! The calendar module's contract (D-62, D-69): the agenda files of a drive
+//! ([`agenda`]), the operation that puts their events on days, and those that lead
+//! from a day to its journal page and from an event to what is tied to it.
 //!
-//! # One drive, only read
+//! # One drive
 //!
-//! [`DAYS`] answers for the one domain its input names and changes nothing: an
-//! event is no node of the graph, and looking at one makes none. A window that
-//! shows the days of several drives asks each and joins the answers itself.
+//! Every operation answers for the one domain its input names. A window that shows
+//! the days of several drives asks each and joins the answers itself. Looking
+//! changes nothing: an event is no node of the graph until something is tied to it.
 //!
 //! # The window computes no date
 //!
@@ -18,6 +19,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub mod agenda;
+mod ties;
+
+pub use ties::*;
 
 /// The module's id, and the `keeper:module` its nodes say.
 pub const MODULE: &str = "calendar";
@@ -208,8 +212,7 @@ fn days_answer() -> schemars::Schema {
     schemars::schema_for!(CalendarDaysVm)
 }
 
-/// The `calendar` module's catalogue.
-pub static OPERATIONS: &[OperationSpec] = &[OperationSpec {
+const DAYS_SPEC: OperationSpec = OperationSpec {
     id: DAYS,
     kind: Kind::Query,
     effect: Effect::Read,
@@ -231,21 +234,35 @@ pub static OPERATIONS: &[OperationSpec] = &[OperationSpec {
     wire_refuse: None,
     wire_gate: None,
     vectors: &[],
-}];
+};
+
+/// The `calendar` module's catalogue.
+pub static OPERATIONS: &[OperationSpec] = &[
+    DAYS_SPEC,
+    EVENT_SPEC,
+    PAGE_SPEC,
+    MEETINGS_SPEC,
+    TIE_BY_TIME_SPEC,
+    TIE_SPEC,
+    UNTIE_SPEC,
+    WRITE_DAY_SPEC,
+];
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A read of one domain, named by the input: no field takes a second one.
+    /// Each names one domain, and no field takes a second one.
     #[test]
-    fn the_operation_reads_one_domain() {
-        let [days] = OPERATIONS else {
-            panic!("one operation");
-        };
-        assert_eq!((days.id, days.module()), (DAYS, MODULE));
-        assert_eq!((days.kind, days.effect), (Kind::Query, Effect::Read));
-        assert_eq!(days.scope, Scope::Domain("/target"));
+    fn every_operation_is_of_one_domain() {
+        for spec in OPERATIONS {
+            assert_eq!(spec.module(), MODULE);
+            assert_eq!(spec.scope, Scope::Domain("/target"), "{}", spec.id);
+            let schema = (spec.input)().to_value();
+            assert_eq!(schema["additionalProperties"], false, "{}", spec.id);
+            let named = schema["properties"].as_object().expect("its fields");
+            assert!(named.contains_key("target") && !named.contains_key("targets"));
+        }
         let two = serde_json::json!({
             "target": {"server": "s", "domain": "a"},
             "targets": [{"server": "s", "domain": "b"}],
@@ -253,5 +270,19 @@ mod tests {
         assert!(serde_json::from_value::<CalendarDaysInput>(two).is_err());
         let several = serde_json::json!({"target": [{"server": "s", "domain": "a"}]});
         assert!(serde_json::from_value::<CalendarDaysInput>(several).is_err());
+    }
+
+    /// INV-5: what only looks is a read, and what changes something no program reaches.
+    #[test]
+    fn looking_is_a_read_and_the_rest_is_a_persons() {
+        for spec in OPERATIONS {
+            let looks = [DAYS, EVENT, PAGE, MEETINGS].contains(&spec.id);
+            let as_said = if looks {
+                (Kind::Query, Effect::Read)
+            } else {
+                (Kind::Command, Effect::Decide)
+            };
+            assert_eq!((spec.kind, spec.effect), as_said, "{}", spec.id);
+        }
     }
 }

@@ -86,8 +86,9 @@ pub struct GraphWatchEventVm {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(export)]
 pub struct GraphEditAnswerVm {
-    /// `true` when the edit was kept, or the graph already is as it asks
-    /// (then `kept` is `false` and `sentence` says so).
+    /// `true` when the edit was kept, or the graph already is as it asks: it
+    /// was so, or the edit took back one never sent (then `kept` is `false` and
+    /// `sentence` says so).
     pub ok: bool,
     pub kept: bool,
     /// The queue entry that holds it, when kept.

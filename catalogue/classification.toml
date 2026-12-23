@@ -703,15 +703,36 @@ reason = "read: the events of one named domain's agenda files by day (D-62), at 
 sha256 = "02260825b9717f259f6bbd72324dfb46a0d6c7e4658859107f9975dad558de4c"
 
 [[classified]]
-id = "graph.edit"
-change = "enum"
-reviewer = "graph-modules E04 S3, Opus 5.6 implementer; independent review by a second lane (R-HQ-18) recorded in the pull request"
-reason = "write: add_entry gains two optional members, target (the collection an inbox item is meant for, tied by keeper:target in the same change) and written (the text was begun in keeper's own editor; the node is marked keeper:written by D-59's rules, and only for keeper's own window), and one more kind of the person's edit, hold_entry (a moved entry's node held by the folder its path gives). Each is a drive's file's doing, which only the person asks for: a wire caller's is refused at graph.edit and at graph.propose alike. An edit or a change that names keeper:written, or would mark a node without naming it, is refused from the wire; proposal and wire_forbid unchanged"
-sha256 = "8443636d4da0402a65b2014a6cc62347ce3c998d9e9bf40ea8c3afd5babe36a3"
+id = "calendar.event"
+change = "added"
+reviewer = "graph-modules E10 S3, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "read: one event of one named domain's agenda files (D-69) with the nodes of that domain's graph tied to it (id, title, kind), and the recordings of its time this device knows, by the entry of their folder and their title; ties are read from the domain's own rows and this device's waiting edits, recordings from a file of this device; no node, relation, job or file is written, and nothing is fetched but the agenda files of the event's month, and of the month beside it near its edge, of at most 64 calendars; titles are one line of other people's text; scope Domain, so an unlisted domain answers the bytes of an unknown one; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "calendar.meetings"
+change = "added"
+reviewer = "graph-modules E10 S3, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "read: the newest 50 recordings of one named domain's drive this device knows (D-69), by the entry of their folder and its path, each with the event of that drive's agendas it is tied to (title, time, node, relation) or the events its time fits; ties are read from the domain's own rows and this device's waiting edits, recordings from a file of this device; a recording whose folder is gone or that says it is longer than two days is left out of the fitting; no node, relation, job or file is written, the rule by time is not asked, and nothing is fetched but the agenda files of the months around those recordings, of at most 64 calendars; titles are one line of other people's text; scope Domain, so an unlisted domain answers the bytes of an unknown one; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "calendar.page"
+change = "added"
+reviewer = "graph-modules E10 S3, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "read: the note of one named domain's drive that is the journal page of one day (D-69): its title, its node and its path, or the sentence of why none can be made; read from that domain's rows and, for a page not sent yet, whether a file stands at its path in the drive's folder; the page's text is not read and nothing is written; scope Domain; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "graph.edit"
 change = "enum"
-reviewer = "graph-modules E04 S4, Opus 5.6 implementer; read by one independent reviewing agent before it was committed, a second lane's review (R-HQ-18) is owed"
-reason = "write: two more kinds of the person's edit, file_entry (an inbox item whose file was moved into its place: its node held there, its keeper:target edges archived, its mark of outside content taken away where the folder is none, and what its text says of itself, never over a person's own words) and unfile_entry (that taken back). Where the file lies, what the drive calls outside content and what the text says are read from the replica and through the files module, never from the caller. Neither sets keeper:written, for anyone: a change that would is refused by the contract's rule. Each is a drive's file's doing, which only the person asks for: a wire caller's is refused at graph.edit and at graph.propose alike. The answer gains three optional members, note, unread and filed; proposal and wire_forbid unchanged"
-sha256 = "796b738d1a6214e9e359c04e3899540e009113512c1c5d840cea2774bb0e9314"
+reviewer = "graph-modules E04 S3, 8.3 and E04 S4, each by its own Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "write: three additions by three stories. First (4.3): add_entry gains two optional members, target (the collection an inbox item is meant for, tied by keeper:target in the same change) and written (the text was begun in keeper's own editor; the node is marked keeper:written by D-59's rules, and only for keeper's own window), and one more kind of the person's edit, hold_entry (a moved entry's node held by the folder its path gives). Second (8.3): two more kinds of a person's edit, both of the graph alone (D-71): add_topic makes one collection with a tag, held by the wiki or a topic of one level, and move_topic replaces one tag of one node; neither names, reads or changes a file, an entry or another edge. Refused below profile version 3, past two levels, for a tag a topic of the domain has and for one no topic has. A wire caller's goes the way of every other edit. Third (4.4): two more kinds, file_entry (an inbox item whose file was moved into its place: its node held there, its keeper:target edges archived, its mark of outside content taken away where the folder is none, and what its text says of itself by the OKF version its drive declares, never over a person's own words) and unfile_entry (that taken back) (D-74). Where the file lies, what the drive calls outside content and what the text says are read from the replica and through the files module, never from the caller. Neither sets keeper:written, for anyone: a change that would is refused by the contract's rule. The answer gains three optional members, note, unread and filed. What the first and the third add is a drive's file's doing, which only the person asks for: a wire caller's is refused at graph.edit and at graph.propose alike. An edit or a change that names keeper:written, or would mark a node without naming it, is refused from the wire. Proposal and wire_forbid unchanged"
+sha256 = "06dc838d59558d9694a915324c2d193b2bf725a9a15e3cdc9625eb4981f45874"
+
+[[classified]]
+id = "graph.edit"
+change = "vectors"
+reviewer = "graph-modules 8.3, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "vectors: cases added, none changed. add_topic is gated by the collection it goes into and move_topic by the node it moves, as add_tag and connect are, so a Guidance, a Vocabulary or an unknown node is only proposed; both go to graph.propose as they are, and a member neither has is refused"
+sha256 = "64846496f1596981307d9e19489b3e32b4666516bfe3ad69599b904156642010"

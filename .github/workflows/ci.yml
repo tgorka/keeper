@@ -334,10 +334,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
-      # Licensing/supply-chain firewall only (Story 11.1). Advisory/vulnerability
-      # gating is intentionally out of scope here: the crate graph carries pre-existing
-      # `unmaintained` RUSTSEC advisories for Linux-only gtk-rs GTK3 bindings, which are
-      # irrelevant to this macOS-first app and would make the required check perma-red.
+      # Licensing/supply-chain firewall only (Story 11.1). The security advisories are
+      # advisories.yml's: they change without a commit, so it runs every day as well.
       - run: cargo deny check licenses bans sources
         working-directory: src-tauri
       - run: bun install --frozen-lockfile

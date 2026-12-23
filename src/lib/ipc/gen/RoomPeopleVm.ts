@@ -44,4 +44,9 @@ canRename: boolean,
  * Whether it may change the topic (`m.room.topic`): a room may allow the one
  * and not the other.
  */
-canSetTopic: boolean, };
+canSetTopic: boolean, 
+/**
+ * Whether the room is encrypted, which decides what somebody invited now can read of
+ * what was written before; absent while this device does not know.
+ */
+encrypted?: boolean, };

@@ -1,6 +1,6 @@
 //! What a hit shows of a text (E05-REQ-06): the title with its words marked,
-//! and the part of a passage where most of the question stands, about 240
-//! characters on word boundaries.
+//! and the part of a passage where most of the question stands: about 240
+//! characters on word boundaries, and of source code its lines.
 
 use std::ops::Range;
 
@@ -28,11 +28,36 @@ pub fn whole(text: &str, marks: &[Mark]) -> Vec<GraphSearchPartVm> {
 /// The beginning of `text`.
 pub fn opening(text: &str) -> Vec<GraphSearchPartVm> {
     let start = text.len() - text.trim_start().len();
-    parts(text, start..end_near(text, start, start), &[])
+    parts(text, start..end_near(text, start, start), &[], true)
 }
 
 /// The part of `text` where the most of the question stands together.
 pub fn around(text: &str, marks: &[Mark], question: &Question) -> Vec<GraphSearchPartVm> {
+    match together(text, marks, question) {
+        Some(window) => parts(text, about(text, window), marks, true),
+        None => opening(text),
+    }
+}
+
+/// The same of source code: the line where it stands, or the lines, whole and
+/// with nothing around them, unless they are longer than an excerpt.
+pub fn lines(text: &str, marks: &[Mark], question: &Question) -> Vec<GraphSearchPartVm> {
+    let Some(window) = together(text, marks, question) else {
+        return opening(text);
+    };
+    let start = text[..window.start].rfind('\n').map_or(0, |at| at + 1);
+    let end = text[window.end..].find('\n');
+    let end = end.map_or(text.len(), |at| window.end + at);
+    let shown = match text[start..end].trim().chars().count() <= LENGTH {
+        true => start..end,
+        false => about(text, window),
+    };
+    parts(text, shown, marks, false)
+}
+
+/// From the first to the last of the marks that have the most of the question
+/// near one another.
+fn together(text: &str, marks: &[Mark], question: &Question) -> Option<Range<usize>> {
     // The characters before each mark, to measure windows by.
     let mut counted = (0, 0);
     let mut before = Vec::with_capacity(marks.len());
@@ -63,9 +88,11 @@ pub fn around(text: &str, marks: &[Mark], question: &Question) -> Vec<GraphSearc
             best = Some((weight, span, marks[from].start..marks[to].end));
         }
     }
-    let Some((_, _, window)) = best else {
-        return opening(text);
-    };
+    best.map(|(_, _, window)| window)
+}
+
+/// An excerpt of `text` that has `window` in it.
+fn about(text: &str, window: Range<usize>) -> Range<usize> {
     let held = text[window.clone()].chars().count();
     let lead = LENGTH.saturating_sub(held) / 3;
     let mut start = back(text, window.start, lead);
@@ -73,8 +100,7 @@ pub fn around(text: &str, marks: &[Mark], question: &Question) -> Vec<GraphSearc
     let after = text[start..].chars().take(LENGTH).count();
     start = back(text, start, LENGTH - after);
     start = start_near(text, start, window.start);
-    let end = end_near(text, start, window.end);
-    parts(text, start..end, marks)
+    start..end_near(text, start, window.end)
 }
 
 /// `count` characters before `at`.
@@ -151,8 +177,14 @@ fn apart(range: Range<usize>, marks: &[Mark]) -> Vec<(Range<usize>, bool)> {
 }
 
 /// `text` in `range` as it is shown: its white space one space, the marks of
-/// a heading left out, and what matched apart from what did not.
-fn parts(text: &str, range: Range<usize>, marks: &[Mark]) -> Vec<GraphSearchPartVm> {
+/// a heading left out where it has `headings`, and what matched apart from what
+/// did not.
+fn parts(
+    text: &str,
+    range: Range<usize>,
+    marks: &[Mark],
+    headings: bool,
+) -> Vec<GraphSearchPartVm> {
     let pieces = apart(range, marks);
     let mut parts: Vec<GraphSearchPartVm> = Vec::with_capacity(pieces.len());
     let mut line_start = true;
@@ -162,7 +194,11 @@ fn parts(text: &str, range: Range<usize>, marks: &[Mark]) -> Vec<GraphSearchPart
         for word in piece.split_inclusive(char::is_whitespace) {
             let bare = word.trim_end();
             // `## Title`, never `#include` or `#tag`.
-            let heading = line_start && !hit && bare.len() <= 6 && bare.bytes().all(|b| b == b'#');
+            let heading = headings
+                && line_start
+                && !hit
+                && bare.len() <= 6
+                && bare.bytes().all(|b| b == b'#');
             if !heading {
                 shown.push_str(bare);
             }
@@ -263,6 +299,30 @@ mod tests {
         let at = flat.find(&bare).expect("a part of the text");
         assert!(at == 0 || flat[..at].ends_with(' '));
         assert!(flat[at + bare.len()..].starts_with(' '));
+    }
+
+    #[test]
+    fn source_code_shows_the_line_a_word_stands_in() {
+        let read = |text: &str, asked: &str| {
+            let question = Question::of(asked);
+            let mut words = Words::default();
+            words.read_code(text, &question);
+            line(&lines(text, &question.marks(&words), &question))
+        };
+        let text = "fn main() {\n    # the next line\n    let day = parseDate(\"now\");\n\
+                    \n    print(day);\n}\n";
+        assert_eq!(read(text, "\"date\""), "let day = parse[Date](\"now\");");
+        assert_eq!(read(text, "parse_date"), "let day = [parseDate](\"now\");");
+        assert_eq!(
+            read(text, "\"next\" \"now\""),
+            "# the [next] line let day = parseDate(\"[now]\");"
+        );
+        assert_eq!(read(text, "main"), "fn [main]() {");
+        // One line for a whole program is shown like any other text.
+        let long = format!("{}needle {}", "a(b); ".repeat(200), "c(d); ".repeat(200));
+        let shown = read(&long, "needle");
+        assert!(shown.contains("; [needle] c(d);"), "{shown}");
+        assert!(shown.chars().count() <= LENGTH + 2, "{shown}");
     }
 
     /// A table of numbers has hundreds of marks, of which a few are shown.

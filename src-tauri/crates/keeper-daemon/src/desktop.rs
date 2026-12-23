@@ -73,8 +73,8 @@ pub trait Shell: Send + Sync + 'static {
     /// subscription, linked or not: what the search index reads texts from.
     fn open_files_here(&self, hq: &Hq, domain: &str) -> Result<Files, String>;
     /// `domain` with its transfer and no subscription, for a linked one alone:
-    /// what brings the notes and plain texts the search index lacks into the
-    /// file cache.
+    /// what brings the notes, plain texts and source code the search index lacks
+    /// into the file cache.
     fn open_files_to_fetch(&self, hq: &Hq, domain: &str) -> Result<Files, String>;
     /// The notes vaults this process holds (AD-56: vault IO is the
     /// shell's).
@@ -452,9 +452,16 @@ fn bind(
             move || reached_vaults(slot, &relayed, host_vaults.as_ref())
         }),
     );
-    let calendar = crate::calendar::module(shell, hq.as_ref(), &server, &sources);
-    let (info, graph) = graph_searching(&server, state, sources, Some(search), Some(files.texts()));
+    let (info, graph) = graph_searching(
+        &server,
+        state,
+        sources.clone(),
+        Some(search),
+        Some(files.texts()),
+    );
     let graph = graph.editing(domain_kinds(data_dir));
+    // Its ties are the graph module's changes (D-69).
+    let calendar = crate::calendar::module(shell, hq.as_ref(), &server, &sources, &graph.facade());
     // Story 123.7: the accounts module reads the view keeper-core keeps under
     // the data directory for this device's agents server.
     let accounts = keeper_accounts::module::AccountsConfig {

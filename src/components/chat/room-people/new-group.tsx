@@ -105,7 +105,8 @@ export function NewGroup({
         />
         <p id={`${id}-hint`} className="text-muted-foreground text-xs">
           Matrix IDs, one on each line. The room is private and end-to-end encrypted: only people
-          who are invited can join and read it.
+          who are invited can join and read it. What you write and don't send stays on this
+          computer.
         </p>
       </div>
       {error !== null && (

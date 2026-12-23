@@ -19,6 +19,7 @@ import { useHomeSubscription } from "@/hooks/use-home";
 import { useHqPairOffer } from "@/hooks/use-hq-pair-offer";
 import { useKeeperLink } from "@/hooks/use-keeper-link";
 import { useLaunchIntoAgents } from "@/hooks/use-launch-into-agents";
+import { useMeetingsByTime } from "@/hooks/use-meetings-by-time";
 import { useNavStatePersistence } from "@/hooks/use-nav-state-persistence";
 import { useNotesOpenNote } from "@/hooks/use-notes-open-note";
 import { useNotifyNavigate } from "@/hooks/use-notify-navigate";
@@ -106,6 +107,8 @@ function App() {
   // A removed recording leaves every open note's buffer, whichever view the
   // note is in: Rust never edits an open note's body.
   useRecordingRemoved();
+  // A recording made during a meeting is tied to it, whatever is on screen (D-69).
+  useMeetingsByTime();
   // Drive the single Rust lifecycle entry from the webview `visibilitychange`
   // event on the reduced-capability (iOS) tier only (Epic 14-1): background
   // pauses each live sync loop gracefully, foreground routes through the same

@@ -30,6 +30,7 @@ import {
 } from "@/test/river-map-rig";
 import { RIVER_DRIVES, RIVER_IDS } from "../../../../dev/river-fixture";
 import { docFixture, placesFixture } from "../../../../dev/river-places-fixture";
+import { growSearch } from "../../../../dev/river-search-fixture";
 import RiverView from "../river-view";
 import type { PlaceRow, PlaceVm } from "./contract";
 
@@ -208,6 +209,42 @@ describe("an answer on its way, and one that went", () => {
     await slow.open();
     await type("ferry");
     expect(back()).toHaveAttribute("title", "Back to Notes");
+  });
+
+  it.each([
+    ["is where one was", false],
+    ["leaves one who went on to another row there", true],
+  ])("gone back to while a drive is slow, %s once all is there", async (_, wentOn) => {
+    const slow = gate(
+      (op, input) =>
+        op === "graph.search" && (input.target as { domain: string }).domain === "neuradrive",
+    );
+    slow.rig();
+    growSearch();
+    await opened();
+    await type("what did we agree about the harbor berth");
+    const rows = () => [...(answer() as HTMLElement).querySelectorAll<HTMLElement>("[data-row]")];
+    const focused = () => (document.activeElement as HTMLElement).dataset.row;
+    const theirs = rows().find(({ dataset }) => dataset.row?.startsWith("tf-")) as HTMLElement;
+    const id = theirs.dataset.row;
+    fireEvent.click(theirs);
+    goTo("Messages");
+    await heading("Messages");
+    slow.shut();
+    fireEvent.click(back());
+    await waitFor(() => expect(answer()).toHaveTextContent("Still searching neuradrive."));
+    expect(rows().some(({ dataset }) => dataset.row === id)).toBe(false);
+    if (wentOn) {
+      rows()[0].focus();
+      fireEvent.keyDown(rows()[0], { key: "ArrowDown" });
+      await settle();
+    }
+    const at = focused();
+    await slow.open();
+    await settle(200);
+    expect(answer()).not.toHaveTextContent("Still searching");
+    if (wentOn) expect([focused(), focused() === id]).toEqual([at, false]);
+    else expect(focused()).toBe(id);
   });
 
   it("leaves no step to where one is when Escape ends it", async () => {

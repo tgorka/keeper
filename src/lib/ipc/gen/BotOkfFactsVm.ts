@@ -29,7 +29,7 @@ generatedBy: string | null,
  */
 generatedActor: string | null, 
 /**
- * The most recent reviewer, where there is one.
+ * Who reviewed the text as it now is, where somebody did.
  */
 verifiedBy: string | null, 
 /**
@@ -37,7 +37,7 @@ verifiedBy: string | null,
  */
 verifiedActor: string | null, 
 /**
- * Whether any review was by a person.
+ * Whether a person reviewed the text as it now is.
  */
 humanReviewed: boolean, 
 /**

@@ -25,7 +25,7 @@ use crate::encoder::{Embedded, Passage};
 use crate::later::{Later, Waiting};
 use crate::left;
 use crate::store::{self, Trouble};
-use crate::write::{self, Due, Halves, Looked, Places};
+use crate::write::{self, Due, Halves, Looked, Places, Sweep};
 use crate::{Lease, News};
 
 /// The least time between two passes. A pass that took long is followed by
@@ -38,6 +38,10 @@ const WHOLE: Duration = Duration::from_secs(60 * 60);
 
 /// When it is asked again what became of a change of what the drive leaves out.
 const RULES: Duration = Duration::from_secs(2);
+
+/// And when what it leaves out is not known: a domain whose documents came may
+/// have none that is a list, and then no row says so.
+const UNKNOWN: Duration = Duration::from_secs(10);
 
 /// When a text that was not here is asked for again once its row changed, whose
 /// bytes come some time later, or once it was told to have come; twice as late
@@ -82,6 +86,13 @@ const SWEEP_REST: Duration = Duration::from_secs(60 * 60);
 /// How long the vectors of passages that are gone are kept. A file edited or
 /// moved is whole again well before.
 const FORGET: Duration = Duration::from_secs(10 * 60);
+
+/// How often the texts let go of what they brought here and need no more. Not at
+/// a start, when the replica may still be filled.
+#[cfg(not(test))]
+const TIDY: Duration = Duration::from_secs(15 * 60);
+#[cfg(test)]
+const TIDY: Duration = Duration::from_millis(200);
 
 /// When a text that took too long is tried again, all others read; then twice
 /// as late.
@@ -195,15 +206,21 @@ struct Writer<'a> {
     states: watch::Receiver<ReplicaState>,
     /// The general domain's, while it is open.
     defaults: Option<watch::Receiver<ReplicaState>>,
+    /// Told when a drive needs less of the room for source code, and whether it
+    /// was while this one slept.
+    freed: watch::Receiver<()>,
+    roomier: bool,
     /// The replica's rows as the last pass found them, and the general domain's.
     seen: Option<Rows>,
     /// How they stood then, and when everything is compared all the same.
     looked: Option<Looked>,
     whole_at: Instant,
-    /// What the drive left out then, and where its folders were.
-    rules: Option<SearchDoc>,
+    /// What the drive left out then and whether that was known, and where its
+    /// folders were.
+    rules: Option<(SearchDoc, bool)>,
     places: Option<Places>,
-    /// That is known: until then nothing is given to the encoder.
+    /// That is known: until then nothing is given to the encoder, and no source
+    /// code is asked for.
     ruled: bool,
     /// When it is asked for again though no row moved.
     rules_at: Option<Instant>,
@@ -232,14 +249,17 @@ struct Writer<'a> {
     failed_passages: Later,
     /// Vectors may be left of passages that are gone.
     forget_at: Option<Instant>,
+    tidy_at: Instant,
     /// The log may hold what was deleted.
     log: Later,
     /// The word index may: when it is swept, and whether that has begun.
     sweep_at: Option<Instant>,
-    sweeping: bool,
+    sweeping: Option<Sweep>,
     swept_at: Option<Instant>,
     /// More went since it began.
     sweep_again: bool,
+    /// The disk is given back what the file does not need any more.
+    shrinking: bool,
     failed: Later,
     failures: u32,
 }
@@ -267,6 +287,8 @@ impl<'a> Writer<'a> {
             settled: false,
             states: drive.source.replica.watch(),
             defaults: drive.default.as_ref().map(|replica| replica.watch()),
+            freed: drive.room.freed(),
+            roomier: false,
             seen: None,
             looked: None,
             whole_at: Instant::now(),
@@ -288,11 +310,13 @@ impl<'a> Writer<'a> {
             refused: Later::new(REFUSED_FIRST, REFUSED_LAST),
             failed_passages: Later::new(FAILED_PASSAGE_FIRST, FAILED_PASSAGE_LAST),
             forget_at: Some(Instant::now() + FORGET),
+            tidy_at: Instant::now() + TIDY,
             log: Later::new(Duration::from_secs(1), Duration::from_secs(60)),
             sweep_at: None,
-            sweeping: false,
+            sweeping: None,
             swept_at: None,
             sweep_again: false,
+            shrinking: false,
             failed: Later::new(FAILED_FIRST, FAILED_LAST),
             failures: 0,
         };
@@ -330,6 +354,7 @@ impl<'a> Writer<'a> {
             };
             let states = &mut self.states;
             let defaults = &mut self.defaults;
+            let (freed, roomier) = (&mut self.freed, &mut self.roomier);
             let news = &mut self.news;
             let woken = runtime.block_on(async {
                 let rest = async {
@@ -350,6 +375,10 @@ impl<'a> Writer<'a> {
                         if !open {
                             *defaults = None;
                         }
+                        true
+                    }
+                    Ok(()) = freed.changed() => {
+                        *roomier = true;
                         true
                     }
                     () = self.drive.mail.wake.notified() => true,
@@ -469,10 +498,11 @@ impl<'a> Writer<'a> {
             if drive.encoder.is_some() {
                 self.failed_passages.again();
             }
-            if store::get(db, write::SWEEP)?.is_some() {
+            if write::to_sweep(db)? {
                 self.log.at = Some(Instant::now());
                 self.sweep_at = Some(Instant::now() + SWEEP);
             }
+            self.shrinking = store::is_loose(db)?;
             self.settled = true;
         }
         if let Some(news) = &self.news {
@@ -520,10 +550,16 @@ impl<'a> Writer<'a> {
         let began = Instant::now();
         let changed = self.seen != Some(now) || self.rules_at.is_some_and(|at| at <= began);
         if changed && began >= self.pass_at {
-            let told = left::rules(drive, db, self.rules.as_ref())?;
+            // What was only taken for want of better is no answer to go on with.
+            let last = self.rules.as_ref().filter(|(_, known)| *known);
+            let told = left::rules(drive, db, last.map(|(rules, _)| rules))?;
             self.ruled = told.known;
-            self.rules_at = told.again.then(|| began + RULES);
-            let rules = told.rules;
+            self.rules_at = match (told.again, told.known) {
+                (true, _) => Some(began + RULES),
+                (false, false) => Some(began + UNKNOWN),
+                (false, true) => None,
+            };
+            let rules = (told.rules, told.known);
             let ruled = self.rules.as_ref() != Some(&rules);
             if !ruled && self.seen.is_some_and(|seen| seen.own == now.own) {
                 // A row of the general domain that says nothing of the search.
@@ -547,13 +583,14 @@ impl<'a> Writer<'a> {
                 // that fails has written some of them all the same.
                 self.line.clear();
                 let before = self.places.take().filter(|_| !ruled);
-                let (moved, places) = write::pass(drive, db, halves, &rules, before, &stopping)?;
+                let by = (&rules.0, rules.1);
+                let (moved, places) = write::pass(drive, db, halves, by, before, &stopping)?;
                 self.places = Some(places);
                 if moved.any {
                     self.forget_at.get_or_insert(began + FORGET);
                 }
                 // Also what went with a pass that did not come to its end.
-                let left = self.sweep_at.is_none() && store::get(db, write::SWEEP)?.is_some();
+                let left = self.sweep_at.is_none() && write::to_sweep(db)?;
                 if moved.gone || left {
                     self.gone();
                 }
@@ -563,6 +600,23 @@ impl<'a> Writer<'a> {
             self.rules = Some(rules);
             self.pass_at = Instant::now() + PASS_REST.max(began.elapsed() * 4);
             return Ok(Turn::Again);
+        }
+        if self.roomier || self.freed.has_changed().unwrap_or_default() {
+            // Before the first pass nothing is known of what there is.
+            let moved = match self.places.is_some() {
+                true => Some(write::room(drive, db, self.ruled, &stopping)?),
+                false => None,
+            };
+            self.freed.mark_unchanged();
+            self.roomier = false;
+            if let Some(moved) = moved {
+                if moved.any {
+                    if moved.gone {
+                        self.gone();
+                    }
+                    return Ok(Turn::Again);
+                }
+            }
         }
         if self.log.come() {
             match store::empty_log(db)? {
@@ -587,6 +641,7 @@ impl<'a> Writer<'a> {
             return Ok(Turn::Again);
         }
         let took = write::texts(drive, db, &stopping)?;
+        self.roomier |= took.roomier;
         if took.asked > 0 {
             self.line.clear();
             for thing in took.missing {
@@ -642,14 +697,31 @@ impl<'a> Writer<'a> {
                 false => Some(Instant::now() + FORGET),
             };
         }
+        if self.tidy_at <= Instant::now() {
+            drive.texts.tidy(&|| stopping().is_ok());
+            self.tidy_at = Instant::now() + TIDY;
+        }
         if self.sweep_at.is_some_and(|at| at <= Instant::now()) {
-            self.sweeping = !write::sweep(db, !self.sweeping, self.sweep_again)?;
-            if !self.sweeping {
+            let mut sweep = match self.sweeping.take() {
+                Some(sweep) => sweep,
+                None => Sweep::new(db)?,
+            };
+            if !sweep.go_on(db, self.sweep_again)? {
+                self.sweeping = Some(sweep);
+            } else {
+                self.shrinking = store::is_loose(db)?;
                 let now = Instant::now();
                 let again = std::mem::take(&mut self.sweep_again);
                 self.sweep_at = again.then(|| now + SWEEP_REST);
                 self.swept_at = Some(now);
                 self.log.at = Some(now);
+            }
+            return Ok(Turn::Again);
+        }
+        if self.shrinking {
+            self.shrinking = !store::shrink(db)?;
+            if !self.shrinking {
+                self.log.at = Some(Instant::now());
             }
             return Ok(Turn::Again);
         }
@@ -662,6 +734,7 @@ impl<'a> Writer<'a> {
             self.refused.at.filter(|_| self.refused.ahead()),
             self.failed_passages.at.filter(|_| self.room()),
             self.forget_at,
+            Some(self.tidy_at),
             self.log.at,
             self.sweep_at,
             lent.then_some(self.lease_at),
@@ -679,10 +752,9 @@ impl<'a> Writer<'a> {
         let stopping = || work.stopping();
         let things = write::lent(db)?;
         write::unlend(drive, db, &things, &stopping)?;
-        let mut done = write::sweep(db, true, false)?;
-        while !done {
+        let mut sweep = Sweep::new(db)?;
+        while !sweep.go_on(db, false)? {
             stopping()?;
-            done = write::sweep(db, false, false)?;
         }
         store::empty_log(db)?;
         Ok(())
@@ -697,7 +769,7 @@ impl<'a> Writer<'a> {
         self.forget_at.get_or_insert(now + FORGET);
         self.log.never();
         self.log.at = Some(now);
-        self.sweep_again = self.sweeping;
+        self.sweep_again = self.sweeping.is_some();
         let soonest = self.swept_at.map_or(now, |at| at + SWEEP_REST);
         self.sweep_at.get_or_insert(soonest.max(now + SWEEP));
     }

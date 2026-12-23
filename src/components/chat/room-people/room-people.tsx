@@ -217,6 +217,7 @@ function OpenRoom({ accountId, roomId }: RoomPeopleProps) {
           <Invite
             accountId={accountId}
             roomId={roomId}
+            encrypted={room.encrypted}
             onInvited={(user) => {
               setDone(chatInvited(user));
               readAgain();
@@ -275,11 +276,18 @@ function OpenRoom({ accountId, roomId }: RoomPeopleProps) {
   );
 }
 
+/** What somebody invited now can read of what was written before, by whether the room is encrypted. */
+const READS_BEFORE = {
+  encrypted: "They can read what is written after you invite them, and nothing from before.",
+  open: "They can also read what was written before, unless the room hides it.",
+};
+
 function Invite({
   accountId,
   roomId,
+  encrypted,
   onInvited,
-}: RoomPeopleProps & { onInvited: (user: string) => void }) {
+}: RoomPeopleProps & { encrypted?: boolean; onInvited: (user: string) => void }) {
   const id = useId();
   const [address, setAddress] = useState("");
   const [inviting, setInviting] = useState(false);
@@ -327,7 +335,11 @@ function Invite({
           spellCheck={false}
           readOnly={inviting}
           aria-invalid={error !== null}
-          aria-describedby={error === null ? undefined : `${id}-error`}
+          aria-describedby={
+            [encrypted !== undefined && `${id}-before`, error !== null && `${id}-error`]
+              .filter(Boolean)
+              .join(" ") || undefined
+          }
           onChange={(event) => {
             setAddress(event.target.value);
             setError(null);
@@ -337,6 +349,11 @@ function Invite({
           {inviting ? "Inviting…" : "Invite"}
         </Button>
       </div>
+      {encrypted !== undefined && (
+        <p id={`${id}-before`} className="text-muted-foreground text-xs">
+          {encrypted ? READS_BEFORE.encrypted : READS_BEFORE.open}
+        </p>
+      )}
       {error !== null && (
         <p id={`${id}-error`} role="alert" className="break-words text-destructive text-xs">
           {error}

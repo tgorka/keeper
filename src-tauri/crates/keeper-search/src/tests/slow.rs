@@ -25,7 +25,7 @@ fn read_all(indexes: &Indexes, db: &mut Connection) -> usize {
         files: true,
         graph: true,
     };
-    write::pass(drive, db, both, &SearchDoc::default(), None, GO_ON).expect("a pass");
+    write::pass(drive, db, both, (&SearchDoc::default(), true), None, GO_ON).expect("a pass");
     let mut asked = 0;
     loop {
         let took = write::texts(drive, db, GO_ON).expect("texts");

@@ -4,10 +4,11 @@
 //! it reads and embeds with is what this device holds, as in keeperd
 //! (`keeper-daemon`'s `search`, which this binary does not link); and as there,
 //! `serve` has a note or a plain text that is only on the server fetched into
-//! the file cache ([`keeper_search::fetch`]), and nothing else. A verb run
-//! once has nothing fetched. The index goes with
-//! what it was made of: when the domain is left (`files`), and when the server
-//! still does not know this device after ten minutes ([`Kept::removed`]).
+//! the file cache ([`keeper_search::fetch`]), and nothing else: source code is
+//! fetched where a person's own keeper keeps the index (D-68). A verb run once
+//! has nothing fetched. The index goes with what it was made of: when the domain
+//! is left (`files`), and when the server still does not know this device after
+//! ten minutes ([`Kept::removed`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -438,7 +439,7 @@ impl Texts for HeldTexts {
             }
         }
         if let Some(bytes) = self.bytes(entry) {
-            return Read::of(bytes);
+            return entry.read(bytes);
         }
         if let Some(fetched) = self.fetched.as_ref().filter(|_| entry.is_note()) {
             fetched.fetcher.want(&fetched.server, entry);
@@ -478,6 +479,25 @@ impl Texts for HeldTexts {
             news.lent = moved.files;
         }
         news.map_or(Poll::Pending, Poll::Ready)
+    }
+
+    fn let_go(&self, entries: &[String]) {
+        if let Some(fetched) = &self.fetched {
+            fetched.fetcher.let_go(&self.source.database, entries);
+        }
+    }
+
+    fn tidy(&self, goes_on: &dyn Fn() -> bool) {
+        let domain = &self.source.database;
+        match self.with_files(|files| files.tidy(goes_on)) {
+            None | Some(Ok(0)) => {}
+            Some(Ok(gone)) => {
+                tracing::debug!(%domain, gone, "search: old versions of fetched notes went");
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%domain, %error, "search: old versions of fetched notes are still here");
+            }
+        }
     }
 }
 

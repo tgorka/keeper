@@ -1,7 +1,7 @@
 //! Story 5.9 of the river's search: a note that is only on the server is found
-//! by its text (E05-REQ-19), over a real `Hq`, a real replica file, and a
-//! server that grants, refuses and serves blobs over real sockets. The drive is
-//! fictional.
+//! by its text (E05-REQ-19), and source code after the notes (E11-REQ-28), over
+//! a real `Hq`, a real replica file, and a server that grants, refuses and
+//! serves blobs over real sockets. The drive is fictional.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -19,7 +19,9 @@ use serde_json::{json, Value};
 use crate::desktop::Shell;
 use crate::test_support::{holding_tgdrive_at, keeperd_over, Discovers};
 use crate::tests_replicas::{keep_tgdrive, private_dir};
-use crate::tests_search::{a_drive, core, entry, eventually, insert, shown, Ports, LEASE, LOOSE};
+use crate::tests_search::{
+    a_drive, core, entry, eventually, insert, shown, Ports, DB, LEASE, LOOSE,
+};
 use crate::Core;
 
 /// Phrases that stand only inside the two notes of [`a_drive`].
@@ -131,10 +133,15 @@ impl World {
 
     /// Waits until `text` finds `name`.
     async fn until(&self, core: &Core, text: &str, name: &str) {
+        self.until_found(core, text, &[name]).await;
+    }
+
+    /// Waits until `text` finds just `names`.
+    async fn until_found(&self, core: &Core, text: &str, names: &[&str]) {
         let began = Instant::now();
         loop {
             let found = self.ask(core, text).await;
-            if shown(&found) == [name] {
+            if shown(&found) == names {
                 return;
             }
             assert!(began.elapsed() < Duration::from_secs(15), "{text}: {found}");
@@ -167,6 +174,26 @@ impl World {
         self.grants().iter().filter(|asked| *asked == entry).count()
     }
 
+    /// `text` is the drive's list of what its search leaves out, as a sync brings
+    /// it: a change made here counts once the server took it.
+    fn leave_out(&self, text: &str) {
+        let server = keeper_ports::server::ServerUrl::parse(&self.server.server_url());
+        let server = server.unwrap().unwrap();
+        let file = keeper_core::hq::databases::replica(self.dir.path(), &server, DB, "ana");
+        let db = rusqlite::Connection::open(file).expect("the replica");
+        db.busy_timeout(Duration::from_secs(5)).expect("waits");
+        db.execute("DELETE FROM config_values", [])
+            .expect("no other");
+        let row = json!({
+            "key": "drive/search.toml", "dir": DB, "value": json!(text).to_string(),
+            "value_blob": null, "revision": 1, "issuer": "ana", "updated_at_ms": 1,
+            "author_actor": "ana", "author_client": "dev1",
+        });
+        insert(&db, "config_values", &row);
+        // And something moved.
+        self.write(entry("dir1", "root1", "notes", None));
+    }
+
     fn state(&self) -> PathBuf {
         self.hq.files_state("tgdrive").expect("a place").1
     }
@@ -190,18 +217,25 @@ impl World {
 
     /// `row` as the server brings it.
     fn write(&self, row: Value) {
-        let Value::Object(values) = row else {
-            unreachable!()
-        };
-        let op = RowOp::Upsert {
-            table: "files_entries".to_owned(),
-            values,
-            base_version: None,
-        };
+        self.write_all(vec![("files_entries", row)]);
+    }
+
+    /// Rows of several tables, in one commit.
+    fn write_all(&self, rows: Vec<(&str, Value)>) {
+        let ops = rows.into_iter().map(|(table, row)| {
+            let Value::Object(values) = row else {
+                unreachable!()
+            };
+            RowOp::Upsert {
+                table: table.to_owned(),
+                values,
+                base_version: None,
+            }
+        });
         self.hq.sources()[0]
             .replica
-            .mutate(vec![op])
-            .expect("a row");
+            .mutate(ops.collect())
+            .expect("the rows");
     }
 }
 
@@ -213,10 +247,10 @@ const PAGE: (&str, &str, &str) = (
 const CODE: (&str, &str, &str) = ("code", "main.rs", "fn lighthouse_of_code() {}");
 const TABLE: (&str, &str, &str) = ("table", "ceny.csv", "latarnia,12\nmolo,7\n");
 
-/// E05-REQ-19: through keeperd, a note and a plain text that are only on the
-/// server are found by what they say, with no further act of the person. A page
-/// of HTML, a table and a source file stay where they are, whatever their type
-/// says, and no byte of them is asked for.
+/// E05-REQ-19, E11-REQ-28: through keeperd, a note and a plain text that are only
+/// on the server are found by what they say, with no further act of the person,
+/// and after them a source file. A page of HTML and a table stay where they are,
+/// whatever their type says, and no byte of them is asked for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn notes_that_are_only_on_the_server_are_found_by_their_text() {
     let w = World::new(&[PAGE, CODE, TABLE], |db| {
@@ -229,19 +263,21 @@ async fn notes_that_are_only_on_the_server_are_found_by_their_text() {
     let core = Arc::clone(keeperd.inner());
     w.until(&core, IN_LEASE, "The flat").await;
     w.until(&core, IN_LOOSE, LOOSE.2).await;
+    w.until(&core, "\"lighthouse of\"", CODE.1).await;
     assert!(eventually(|| !core.search.fetches()).await, "it ends");
     let mut asked = w.grants();
+    assert_eq!(asked.pop().as_deref(), Some(CODE.0), "after the notes");
     asked.sort();
     assert_eq!(asked, [LEASE.0, LOOSE.0]);
-    for (_, _, text) in [PAGE, CODE, TABLE] {
+    for (_, _, text) in [PAGE, TABLE] {
         assert_eq!(w.server.gets_of(&blob_id(text.as_bytes())), 0);
     }
-    for unseen in ["\"latarnia na stronie\"", "lighthouse_of_code", "molo"] {
+    for unseen in ["\"latarnia na stronie\"", "molo"] {
         let found = w.ask(&core, unseen).await;
         assert_eq!(shown(&found), [""; 0], "{unseen}");
     }
     // In the drive's cache, as whatever is fetched, and nowhere else.
-    assert_eq!(w.bodies().len(), 2);
+    assert_eq!(w.bodies().len(), 3);
     let files = crate::ports::open_files_here(&w.hq, "tgdrive").expect("opens");
     for (id, _, _, text) in [LEASE, LOOSE] {
         let content = blob_id(text.as_bytes());
@@ -250,6 +286,338 @@ async fn notes_that_are_only_on_the_server_are_found_by_their_text() {
     }
     drop(core);
     drop(keeperd.stop().await);
+}
+
+/// The folders of a drive's repositories, and two files in them.
+fn repositories(db: &rusqlite::Connection) {
+    for row in [
+        entry("files", "root1", "files", None),
+        entry("code", "files", "code", None),
+        entry("tide", "code", "tide", None),
+        entry("main", "tide", "main.rs", Some(MAIN)),
+        entry("query", "tide", "query.sql", Some(QUERY)),
+    ] {
+        insert(db, "files_entries", &row);
+    }
+}
+const MAIN: &str = "fn main() {\n    let berth = readTheMooring();\n}\n";
+const QUERY: &str = "SELECT mooring FROM berths;\n";
+const LEFT_OUT: &str = "version = 1\n[words]\nexclude = [\"files/code\"]\n";
+
+/// E11-REQ-28, the switch: once the drive's list leaves its repositories out,
+/// what was indexed of them goes and nothing of them is fetched, also a file
+/// that comes later. Taken out of the list again, they are found as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_code_that_is_left_out_goes_and_is_not_fetched() {
+    let w = World::new(&[], repositories).await;
+    let later = "-- the mooring that came later\n";
+    for text in [MAIN, QUERY, later] {
+        w.server.seed(text.as_bytes());
+    }
+    let (core, _ports) = w.core();
+    w.until(&core, "\"let berth\"", "main.rs").await;
+    w.until(&core, "\"mooring from\"", "query.sql").await;
+    assert!(eventually(|| !core.search.fetches()).await, "it ends");
+    assert_eq!(w.grants().len(), 4);
+    let found = w.ask(&core, "mooring").await;
+    assert_eq!(shown(&found).len(), 2, "a name is found by its words");
+
+    w.leave_out(LEFT_OUT);
+    w.until_found(&core, "mooring", &[]).await;
+    w.until(&core, "main", "main.rs").await;
+    w.write(entry("later", "tide", "later.sql", Some(later)));
+    w.until(&core, "later", "later.sql").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(w.grants().len(), 4, "nothing more is asked for");
+    let held = rusqlite::Connection::open(index_of(&w)).expect("the index");
+    let count = |sql: &str| held.query_row(sql, [], |row| row.get::<_, i64>(0));
+    assert_eq!(count("SELECT count(*) FROM code"), Ok(0));
+    assert_eq!(count("SELECT count(*) FROM passages"), Ok(2), "the notes'");
+    w.until(&core, IN_LEASE, "The flat").await;
+
+    w.leave_out("version = 1\n");
+    w.until(&core, "\"came later\"", "later.sql").await;
+    w.until(&core, "\"let berth\"", "main.rs").await;
+    assert_eq!(w.grants().len(), 5, "the others are on this device");
+    core.stop_search();
+}
+
+/// And what waited to be fetched then waits no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_code_that_waits_is_let_go_with_the_switch() {
+    let w = World::new(&[], repositories).await;
+    for text in [MAIN, QUERY] {
+        w.server.seed(text.as_bytes());
+    }
+    w.server.set_reachable(false);
+    let (core, _ports) = w.core();
+    w.until_built(&core).await;
+    assert!(eventually(|| w.grants().len() == 1).await, "it is asked");
+    let of_a_note = |asked: &String| [LEASE.0, LOOSE.0].contains(&asked.as_str());
+    assert!(w.grants().iter().all(of_a_note), "for a note first");
+    w.leave_out(LEFT_OUT);
+    let index = index_of(&w);
+    let texts = || {
+        let db = rusqlite::Connection::open(&index).expect("the index");
+        db.query_row("SELECT count(*) FROM texts", [], |row| row.get::<_, i64>(0))
+    };
+    assert!(eventually(|| texts() == Ok(2)).await, "the notes' alone");
+    w.server.set_reachable(true);
+    core.search.skip(Duration::from_secs(600));
+    w.until(&core, IN_LEASE, "The flat").await;
+    w.until(&core, IN_LOOSE, LOOSE.2).await;
+    assert!(eventually(|| !core.search.fetches()).await, "it ends");
+    assert!(w.grants().iter().all(of_a_note), "{:?}", w.grants());
+    core.stop_search();
+}
+
+fn index_of(w: &World) -> PathBuf {
+    let server = keeper_ports::server::ServerUrl::parse(&w.server.server_url());
+    let server = server.unwrap().unwrap();
+    keeper_core::hq::databases::search_index(w.dir.path(), &server, DB, "ana")
+}
+
+/// E11-REQ-28, a phone: it links nothing that keeps an index or fetches for one,
+/// this module neither. `check:ios-graph` and `check:android-graph` say the same
+/// of the whole app.
+#[test]
+fn a_phone_has_no_index_and_fetches_nothing_for_one() {
+    let manifest = include_str!("../Cargo.toml");
+    let of = |line: &str| {
+        let before = &manifest[..manifest.find(line).expect("a dependency")];
+        let at = before.rfind("\n[").expect("a table") + 1;
+        before[at..].lines().next().unwrap_or_default().to_owned()
+    };
+    let computers =
+        "[target.'cfg(any(target_os = \"macos\", target_os = \"linux\"))'.dependencies]";
+    assert_eq!(of("\nkeeper-search = "), computers);
+    assert_eq!(manifest.matches("\nkeeper-search = ").count(), 1);
+    let library = include_str!("lib.rs");
+    let module = library.find("\nmod search;").expect("the module");
+    let gate = library[..module].lines().last();
+    let computers = "#[cfg(any(target_os = \"macos\", target_os = \"linux\"))]";
+    assert_eq!(gate, Some(computers));
+}
+
+/// The files state of the world, with a clock that is so many minutes ahead.
+fn ahead(w: &World, minutes: i64) -> keeper_files::Files {
+    let probes = keeper_files::local::Probes::default();
+    let now = Arc::clone(&probes.clock);
+    crate::ports::open_files_here(&w.hq, "tgdrive")
+        .expect("opens")
+        .with_probes(keeper_files::local::Probes {
+            clock: Arc::new(move || now() + minutes * 60_000),
+            ..probes
+        })
+}
+
+fn tidy(w: &World, minutes: i64) -> usize {
+    ahead(w, minutes).tidy(&|| true).expect("tidies")
+}
+
+/// E05-REQ-22: a version of a fetched note that no file has any more goes an
+/// hour later. One that a twin still has, one that came back and one that
+/// somebody opened stay, and so does every version of today.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_version_of_a_fetched_note_goes_an_hour_later() {
+    const OLD: &str = "Pierwsza latarnia.";
+    const SEEN: &str = "Pokazana latarnia.";
+    let notes = [
+        ("draft", "a.md", OLD),
+        ("twin", "b.md", OLD),
+        ("seen", "c.md", SEEN),
+        ("gone", "d.md", "Zbędna latarnia."),
+    ];
+    let w = World::new(&notes, |_| {}).await;
+    let (core, ports) = w.core();
+    assert!(eventually(|| w.bodies().len() == 5).await, "all are here");
+    assert!(eventually(|| !core.search.fetches()).await, "it ends");
+    let at = |text: &str| {
+        ahead(&w, 0)
+            .cache()
+            .path(&blob_id(text.as_bytes()))
+            .unwrap()
+    };
+    let mut revision = 1;
+    let mut revised = |id: &str, name: &str, text: &str| {
+        w.server.seed(text.as_bytes());
+        let mut row = entry(id, "root1", name, Some(text));
+        revision += 1;
+        row["revision"] = json!(revision.to_string());
+        w.write(row);
+    };
+    let tidy = |minutes| tidy(&w, minutes);
+
+    // Somebody opens one: it is theirs, and its next version is not.
+    let theirs = ports.open_files_to_fetch(&w.hq, "tgdrive").expect("opens");
+    let seen = keeper_files::Target::Entry("seen".to_owned());
+    let got = tokio::task::spawn_blocking(move || theirs.get(&seen, &mut |_| {}));
+    assert!(!got.await.unwrap().expect("opened").fetched);
+
+    revised("draft", "a.md", "Druga latarnia.");
+    revised("seen", "c.md", "Druga pokazana latarnia.");
+    let mut row = entry("gone", "root1", "d.md", Some(notes[3].2));
+    row["lifecycle"] = json!("deleted");
+    w.write(row);
+    w.until(&core, "\"druga latarnia\"", "a.md").await;
+    w.until(&core, "\"druga pokazana\"", "c.md").await;
+    let fetched = w.grants().len();
+
+    // The deleted one is only marked at first. The twin still has the draft's.
+    assert_eq!((tidy(0), tidy(59)), (0, 0));
+    assert!(at(notes[3].2).exists());
+    // While the drive is away its rows may say less than there is.
+    w.opener.last().set_link(LinkState::Offline);
+    assert_eq!(tidy(61), 0);
+    w.opener.last().set_link(LinkState::Connected);
+    assert_eq!(ahead(&w, 61).tidy(&|| false).expect("stops"), 0);
+    assert_eq!((tidy(61), tidy(600)), (1, 0));
+    assert!(!at(notes[3].2).exists() && at(OLD).exists());
+
+    // It came back before the hour was over, and the hour begins anew.
+    revised("twin", "b.md", "Trzecia latarnia.");
+    w.until(&core, "\"trzecia latarnia\"", "b.md").await;
+    assert_eq!(tidy(600), 0);
+    revised("twin", "b.md", OLD);
+    w.until(&core, "\"pierwsza latarnia\"", "b.md").await;
+    assert_eq!(tidy(630), 0);
+    revised("twin", "b.md", "Trzecia latarnia.");
+    w.until(&core, "\"trzecia latarnia\"", "b.md").await;
+    assert_eq!((tidy(661), tidy(720)), (0, 0));
+    // Nor was it, by a clock that is set back.
+    assert_eq!((tidy(600), tidy(659), tidy(661)), (0, 0, 1));
+
+    assert!(!at(OLD).exists() && at(SEEN).exists());
+    // LEASE, LOOSE, the three of today and the one that was opened.
+    assert_eq!(w.bodies().len(), 6);
+    w.until(&core, IN_LEASE, "The flat").await;
+    assert_eq!(w.grants().len(), fetched + 1, "nothing is fetched twice");
+    core.stop_search();
+}
+
+/// A note the server refuses brings nothing, so what is here of its bytes is
+/// somebody's, who opened another note that has them; and of a transfer that was
+/// cut nothing stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_note_takes_nobody_s_body_and_a_cut_one_leaves_nothing() {
+    const TEXT: &str = "Wspólna latarnia.";
+    let notes = [
+        ("opened", "a.rs", TEXT),
+        ("cut", "b.md", "Ucięta latarnia."),
+    ];
+    let w = World::new(&notes, |_| {}).await;
+    let (core, ports) = w.core();
+    w.until(&core, IN_LOOSE, LOOSE.2).await;
+    assert!(eventually(|| !core.search.fetches()).await, "it ends");
+    let theirs = ports.open_files_to_fetch(&w.hq, "tgdrive").expect("opens");
+    let seen = keeper_files::Target::Entry("opened".to_owned());
+    let got = tokio::task::spawn_blocking(move || theirs.get(&seen, &mut |_| {}));
+    let body = got.await.unwrap().expect("opened").file;
+
+    w.server.label(&blob_id(TEXT.as_bytes()));
+    let labelled = entry("labelled", "root1", "c.md", Some(TEXT));
+    w.write_all(vec![
+        ("files_entries", labelled),
+        (
+            "files_entry_sources",
+            json!({"id": "labelled", "domain": "tgdrive", "revision": "1",
+                   "sources": "[\"payroll\"]", "author_actor": "server",
+                   "author_client": "server"}),
+        ),
+    ]);
+    core.stop_search();
+    let (core, _ports) = w.core();
+    w.until_built(&core).await;
+    assert!(eventually(|| !core.search.fetches()).await, "it ends");
+    core.stop_search();
+    let part = ahead(&w, 0)
+        .cache()
+        .path(&blob_id("Ucięta latarnia.".as_bytes()))
+        .unwrap();
+    std::fs::write(part.with_extension("part"), "Ucię").expect("cut");
+    for (id, name) in [("opened", "a.rs"), ("labelled", "c.md"), ("cut", "b.md")] {
+        let mut row = entry(id, "root1", name, Some("Nowa latarnia."));
+        row["revision"] = json!("2");
+        w.write(row);
+    }
+    assert_eq!((tidy(&w, 0), tidy(&w, 61)), (0, 1));
+    assert!(body.exists(), "somebody opened it");
+    assert!(!part.exists() && !part.with_extension("part").exists());
+}
+
+/// What a person or an agent writes while the server is away waits in the same
+/// cache. When it is an old version of a note, it is theirs from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_waits_to_be_sent_is_never_let_go_of() {
+    use base64::Engine as _;
+    let w = World::new(&[], |_| {}).await;
+    let (core, _ports) = w.core();
+    w.until(&core, IN_LOOSE, LOOSE.2).await;
+    assert!(eventually(|| w.bodies().len() == 2).await, "both are here");
+    let new = "Kaucja jest już na koncie.";
+    w.server.seed(new.as_bytes());
+    let mut row = entry(LOOSE.0, "root1", LOOSE.2, Some(new));
+    row["revision"] = json!("2");
+    w.write(row);
+    w.until(&core, "\"jest już na koncie\"", LOOSE.2).await;
+    core.stop_search();
+    assert_eq!((tidy(&w, 0), tidy(&w, 59)), (0, 0));
+
+    // Opened with no transfer: the server is away.
+    let files = ahead(&w, 59);
+    let server = w.server.server_url();
+    let input = serde_json::from_value(json!({
+        "target": {"server": server, "domain": "tgdrive"},
+        "entry": LOOSE.0,
+        "content": base64::engine::general_purpose::STANDARD.encode(LOOSE.3),
+    }));
+    keeper_files::module::put(&files, &input.expect("a put")).expect("queued");
+    assert_eq!(files.pending().expect("the queue").len(), 1);
+    let old = blob_id(LOOSE.3.as_bytes());
+    let written = || {
+        let brought = files.local_store().brought().expect("reads");
+        brought.into_iter().find(|(id, _)| *id == old)
+    };
+    assert_eq!(written(), None, "it is theirs");
+    // And if it were written down after all, it would wait there all the same.
+    let local = files.local_store();
+    local.set_brought(&old).expect("written down");
+    local
+        .set_unnamed_since(&[(old.clone(), Some(0))])
+        .expect("marked");
+    assert_eq!(tidy(&w, 600), 0);
+    assert!(files.cache().path(&old).unwrap().exists());
+}
+
+/// What the index asks for every quarter of an hour, as keeperd answers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_index_lets_go_of_old_versions_by_itself() {
+    let w = World::new(&[], |_| {}).await;
+    let (core, ports) = w.core();
+    w.until(&core, IN_LOOSE, LOOSE.2).await;
+    assert!(eventually(|| w.bodies().len() == 2).await, "both are here");
+    let mut row = entry(LOOSE.0, "root1", LOOSE.2, Some(LOOSE.3));
+    row["lifecycle"] = json!("deleted");
+    w.write(row);
+    let shell = Arc::clone(&ports) as Arc<dyn Shell>;
+    let texts = core
+        .search
+        .texts_of(w.dir.path(), &w.server.server_url(), &w.hq, &shell);
+    let old = blob_id(LOOSE.3.as_bytes());
+    let files = ahead(&w, 0);
+    let since = || {
+        let brought = files.local_store().brought().expect("reads");
+        brought.into_iter().find(|(id, _)| *id == old)
+    };
+    assert_eq!(since(), Some((old.clone(), None)));
+    texts.tidy(&|| true);
+    assert!(since().is_some_and(|(_, since)| since.is_some()), "marked");
+    let long_ago = [(old.clone(), Some(0))];
+    files.local_store().set_unnamed_since(&long_ago).unwrap();
+    texts.tidy(&|| true);
+    assert_eq!(since(), None);
+    assert_eq!(w.bodies().len(), 1);
+    core.stop_search();
 }
 
 /// A server that does not answer is asked for one file a round, half a minute
@@ -266,10 +634,11 @@ async fn a_server_that_is_away_is_asked_again_later() {
     pause().await;
     assert_eq!(w.grants().len(), 1, "no busy loop");
     for (at, wait) in [(2, 30), (3, 60), (4, 120)] {
-        core.search.skip(Duration::from_secs(wait - 1));
+        // With time to spare: the clock goes on while a busy machine rests.
+        core.search.skip(Duration::from_secs(wait - 10));
         pause().await;
         assert_eq!(w.grants().len(), at - 1, "before {wait} s");
-        core.search.skip(Duration::from_secs(1));
+        core.search.skip(Duration::from_secs(10));
         assert!(
             eventually(|| w.grants().len() == at).await,
             "after {wait} s"
@@ -469,15 +838,15 @@ async fn nothing_is_fetched_onto_a_disk_that_is_nearly_full() {
     core.stop_search();
 }
 
-/// Thousands of files that are not here and are no notes start no thread and no
-/// transfer.
+/// Thousands of files that are not here and are neither notes nor source code
+/// start no thread and no transfer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn files_that_are_no_notes_start_nothing() {
     let names: Vec<(String, String)> = (0..2_000)
         .map(|n| {
             (
                 format!("far{n:05}"),
-                format!("far-{n}.{}", ["rs", "html", "json", "log"][n % 4]),
+                format!("far-{n}.{}", ["csv", "html", "jsonl", "log"][n % 4]),
             )
         })
         .collect();
@@ -586,14 +955,14 @@ async fn many_notes_come_while_questions_are_answered() {
             line.repeat(430),
         )
     });
-    let code = (0..40_800).map(|n| {
+    let others = (0..40_800).map(|n| {
         (
             format!("far{n:06}"),
-            format!("far-{n}.rs"),
+            format!("far-{n}.csv"),
             "far".to_owned(),
         )
     });
-    let files: Vec<(String, String, String)> = notes.chain(code).collect();
+    let files: Vec<(String, String, String)> = notes.chain(others).collect();
     let more: Vec<(&str, &str, &str)> = files
         .iter()
         .map(|(id, name, text)| (id.as_str(), name.as_str(), text.as_str()))

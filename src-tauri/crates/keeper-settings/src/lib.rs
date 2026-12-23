@@ -36,6 +36,8 @@
 //!   existing `sync.db` id read-only before minting a new ULID.
 //! - [`retire`]: the device side of git sync's retirement notice and
 //!   acknowledgement.
+//! - [`transcriber`]: which one of the person's devices transcribes what arrives in a
+//!   drive, said in each device's own record of that drive's roles.
 //!
 //! An implementation (DF/AD-2/3): it depends on the settings contract, the
 //! ports and the path leaf only. What only the shell can see — the device's
@@ -62,6 +64,7 @@ pub mod restore;
 pub mod retire;
 pub mod seed;
 pub mod stack;
+pub mod transcriber;
 
 pub use records::Settings;
 

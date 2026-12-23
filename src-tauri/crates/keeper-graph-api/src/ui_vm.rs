@@ -495,6 +495,33 @@ pub enum GraphEditVm {
     ArchiveTree {
         node_id: String,
     },
+    /// A topic made (graph-modules 8.3, D-71): its collection, held by
+    /// `parent`, the wiki or a topic of one level.
+    AddTopic {
+        parent: String,
+        title: String,
+        /// One sentence on what it is about.
+        #[serde(default)]
+        #[ts(optional)]
+        description: Option<String>,
+        /// The tag it defines, all of it, one level below its parent's;
+        /// without one, the parent's tag and the title.
+        #[serde(default)]
+        #[ts(optional)]
+        tag: Option<String>,
+        /// 0 to 99, lower first.
+        #[serde(default)]
+        #[ts(optional)]
+        priority: Option<u8>,
+    },
+    /// A page moved from one topic to another by its tags alone: `from`, or
+    /// the one tag below it that the page has, goes and `to` comes. No file,
+    /// folder or edge of it changes.
+    MoveTopic {
+        node_id: String,
+        from: String,
+        to: String,
+    },
 }
 
 impl GraphEditVm {

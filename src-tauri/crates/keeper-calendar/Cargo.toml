@@ -19,7 +19,13 @@ keeper-calendar-api = { path = "../keeper-calendar-api" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
 chrono = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
+ulid = { workspace = true }
 
 [dev-dependencies]
+# Its operations are called through the real dispatcher, which alone gives them a
+# person's hand.
+keeper-runtime = { path = "../keeper-runtime" }
+keeper-app-api = { path = "../keeper-app-api" }
 serde_json = { workspace = true }

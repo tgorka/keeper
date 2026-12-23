@@ -556,6 +556,7 @@ describe("what stands on the search stone", () => {
     problem: null,
     error: null,
     partial: null,
+    slow: [],
     away: [],
     nowhere: false,
     more: false,
@@ -587,6 +588,7 @@ describe("what stands on the search stone", () => {
     expect(left({ index: building })).toBeNull();
     expect(left({ nowhere: true, away: ["tgdrive"] })).toBeNull();
     expect(left({ partial: "keeper could not read tgdrive here." })).toBeNull();
+    expect(left({ slow: ["tgdrive"] })).toBeNull();
     expect(left({ gone: { id: "n-plans", title: "Harbor plans" } })).toBeUndefined();
   });
 });

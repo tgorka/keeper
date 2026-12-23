@@ -49,6 +49,7 @@ import { syncErrorMessage } from "@/lib/stores/sync";
 import { type DriveFolder, findRecordingsFolders, useDriveFolders } from "./drive-folders";
 import { type DriveHere, driveName } from "./drive-name";
 import { type NodeAt, stonesOf } from "./module-nodes";
+import { type SettingsHere, useSettingsHere } from "./module-settings";
 import { createsStore, drawnStore, type NodeCreate, publishPlace } from "./published";
 import { forgetRecordingsHere, readRecordingSetup, recordingsHere } from "./recordings-here";
 import type { Following } from "./recordings-saved";
@@ -80,6 +81,10 @@ export interface SavedRecording extends RecordingHitVm {
   domain?: string;
   /** Its drive has it, and its files are not on this device. */
   elsewhere?: boolean;
+  /** Its folder's entry in that drive, where the drive has it. */
+  entry?: string;
+  /** Its meeting, or those it could be of, as rows under its own (D-69). */
+  under?: PlaceRow[];
 }
 
 export interface SavedRecordings {
@@ -128,6 +133,8 @@ export interface RecordingsState {
   saved: SavedRecordings | "failed" | null;
   /** What can be started here, and what that asks; `null` while no fill says it. */
   create: NodeCreate | null;
+  /** The settings of recordings, which an act opens here; none while no fill has them. */
+  settings?: SettingsHere | null;
   /** keeper has its Recordings view on this device: the whole archive, with its search. */
   archive: boolean;
   canReveal: boolean;
@@ -335,7 +342,9 @@ function rowsOf(state: RecordingsState): { rows: PlaceRow[]; total: number } {
   const own = hits.find(
     (hit) => isSession(hit, status) && (hit.absolutePath !== "" || hit.domain === into),
   );
-  const others = hits.filter((hit) => hit !== own).map((hit) => savedRow(state, hit));
+  const others = hits
+    .filter((hit) => hit !== own)
+    .flatMap((hit) => [savedRow(state, hit), ...(hit.under ?? [])]);
   if (status.outputPath === null) return { rows: others, total };
   if (isLiveRecording(status)) {
     return { rows: others, total: own === undefined ? total : total - 1 };
@@ -350,7 +359,7 @@ function rowsOf(state: RecordingsState): { rows: PlaceRow[]; total: number } {
       row.detail = `Just saved · ${row.detail}`;
       row.fresh = true;
     }
-    return { rows: [row, ...others], total };
+    return { rows: [row, ...(own.under ?? []), ...others], total };
   }
   if (failed) return { rows: others, total };
   // Saved a moment ago: the archive does not hold it yet, the disk does.
@@ -373,6 +382,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
   const unread = saved === "failed" ? undefined : saved?.unread;
   const failed = status.state === "failed";
   const { rows, total } = rowsOf(state);
+  const listed = rows.filter(({ inset }) => !inset).length;
   // Nothing to record with, and nothing recorded: Recordings is not on this device.
   if (!live && !failed && total === 0) {
     if (setup === null || saved === null) return null;
@@ -437,11 +447,17 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
     };
   }
 
+  // So have the settings, until they are closed.
+  if (state.settings?.face) {
+    return { ...place, reading: resting, face: state.settings.face, ties: [] };
+  }
+
   const acts: PlaceAct[] = create === null ? [] : [create.act];
   if (failed) acts.push({ id: "dismiss", label: "Dismiss", icon: "check", run: state.do.dismiss });
   if (state.archive && total > 0) {
     acts.push({ id: "all", label: "Open Recordings", icon: "arrow", run: state.do.openAll });
   }
+  if (state.settings) acts.push(state.settings.act);
   const kept = failed && (status.segmentsClosed > 0 || status.onDiskBytes > 0);
   const why = failed
     ? [
@@ -463,9 +479,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
       empty,
       links,
       note:
-        total > rows.length && rows.length > 0
-          ? `The ${rows.length} newest of ${total.toLocaleString()}.`
-          : null,
+        total > listed && listed > 0 ? `The ${listed} newest of ${total.toLocaleString()}.` : null,
     },
     ties: [],
   };
@@ -748,9 +762,12 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
 
   // One runs, whoever started it: the choices for another are closed.
   const create = useStore(createsStore, (s) => s[ID] ?? null);
+  const settings = useSettingsHere(ID);
   useEffect(() => {
-    if (live) create?.asks?.cancel?.();
-  }, [live, create]);
+    if (!live) return;
+    create?.asks?.cancel?.();
+    settings?.face?.cancel?.();
+  }, [live, create, settings]);
 
   const { folders, drives } = useDriveFolders(findRecordingsFolders);
   useEffect(() => recordingsHere.setState({ folders, drives }), [folders, drives]);
@@ -844,6 +861,7 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
         setup,
         saved,
         create,
+        settings,
         archive,
         canReveal,
         nowMs: Date.now(),
@@ -863,6 +881,7 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
       setup,
       saved,
       create,
+      settings,
       archive,
       canReveal,
       act,
