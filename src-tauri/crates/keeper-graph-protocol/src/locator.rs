@@ -7,7 +7,8 @@
 //! `internal` text such as `keeper:drive/notes` stays unresolved.
 //!
 //! ```text
-//! {"kind": "internal"|"git"|"s3"|"relational"|"https"|"ssh_fs"|"local_fs",
+//! {"kind": "internal"|"git"|"s3"|"relational"|"https"|"ssh_fs"|"local_fs"
+//!          |"program",
 //!  "management": "managed"|"external",
 //!  "locator": <string>, "selector": <string>|null, "version": <string>|null,
 //!  "format": <string>|null,
@@ -42,6 +43,20 @@
 //!   `host:/srv/notes`, `keeper:drive/notes`, `public.notes`) of unreserved
 //!   characters, `/`, `:`, `+` and `,`, with no `//`.
 //!
+//! The `locator` of the kind [`PROGRAM`] (graph-modules E07 S3, D-79) has a
+//! grammar of its own and none of these three ([`check_address`]): the
+//! address of a place in a program, `obsidian://open?vault=a`. It is
+//! `<scheme>:` and 1 to [`MAX_PROGRAM_BYTES`] bytes of printable ASCII
+//! without a space, `"`, `'`, `\` or `@`. The scheme is 2 to 32 characters of
+//! `a-z`, `0-9`, `+`, `-` and `.`, a letter first, and none of
+//! [`REFUSED_SCHEMES`]; only lowercase is admitted and no escape, so no other
+//! spelling of a refused scheme is either. A parameter's key follows the rule
+//! above for a query's: every one of the query and the fragment, and before
+//! them every piece between `/`, `&` and `;` that holds a `=`. The fragment
+//! holds no `#`, and what stands before the query, decoded once, has no `:`
+//! with an `@` after it between two `/`. Such an envelope is `external` and
+//! has no `credential_ref`; its `selector` goes by [`check_text`].
+//!
 //! Whitespace and non-ASCII are refused in URLs and references (a path with
 //! a space is refused, not guessed at). Anywhere in the envelope, an object
 //! key named like a credential ([`credential_named`]) other than the
@@ -57,8 +72,10 @@ use crate::Refusal;
 
 /// The reserved property member that holds a Resource's envelope.
 pub const MEMBER: &str = "$locator";
+/// The kind of a place in a program (module docs).
+pub const PROGRAM: &str = "program";
 /// The envelope kinds.
-pub const KINDS: [&str; 7] = [
+pub const KINDS: [&str; 8] = [
     "internal",
     "git",
     "s3",
@@ -66,6 +83,7 @@ pub const KINDS: [&str; 7] = [
     "https",
     "ssh_fs",
     "local_fs",
+    PROGRAM,
 ];
 /// Who manages the resource.
 pub const MANAGEMENT: [&str; 2] = ["managed", "external"];
@@ -102,6 +120,48 @@ pub const URL_SCHEMES: [&str; 8] = [
     "postgresql",
     "file",
 ];
+/// The schemes no `program` text may have: those that run or show what their
+/// text says, those of the web, of keeper and of the system, and those of
+/// the other kinds ([`URL_SCHEMES`], and `files` and `keeper` of an
+/// `internal` text). The list stands in the vectors
+/// (`program_refused_schemes`); a test holds this copy to it.
+pub const REFUSED_SCHEMES: [&str; 35] = [
+    "javascript",
+    "data",
+    "vbscript",
+    "blob",
+    "about",
+    "view-source",
+    "file",
+    "filesystem",
+    "http",
+    "https",
+    "ws",
+    "wss",
+    "ftp",
+    "keeper",
+    "tauri",
+    "ipc",
+    "asset",
+    "chrome",
+    "resource",
+    "shell",
+    "cmd",
+    "powershell",
+    "ms-settings",
+    "ms-msdt",
+    "search-ms",
+    "x-apple.systempreferences",
+    "tel",
+    "sms",
+    "git",
+    "ssh",
+    "sftp",
+    "s3",
+    "postgres",
+    "postgresql",
+    "files",
+];
 /// The libpq keywords a keyword-form DSN may hold (exact, as libpq compares
 /// them). Every other key, a password-carrying one included, is refused.
 pub const DSN_KEYS: [&str; 8] = [
@@ -133,6 +193,8 @@ pub const CREDENTIAL_KEYS: [&str; 13] = [
 ];
 /// The most bytes `locator` or `selector` may have.
 pub const MAX_LOCATOR_BYTES: usize = 4096;
+/// The most bytes a `program` text may have after its scheme's `:`.
+pub const MAX_PROGRAM_BYTES: usize = 2048;
 /// The most bytes `version`, `format`, a capability or `credential_ref`
 /// may have.
 pub const MAX_FIELD_BYTES: usize = 256;
@@ -234,7 +296,7 @@ fn escaped(s: &str, allowed: fn(u8) -> bool) -> bool {
     true
 }
 
-/// Percent-decode `s` once (its escapes already checked by [`escaped`]).
+/// Percent-decode `s` once. A `%` that starts no escape stays as it is.
 fn decoded(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -285,21 +347,35 @@ fn authority(text: &str) -> bool {
     !host.is_empty() && (text.starts_with('[') || host.bytes().all(unreserved)) && port_ok
 }
 
+/// One parameter, `key` or `key=value`: its key, decoded once, is of
+/// unreserved characters only and, ASCII-folded, names no credential.
+fn parameter(pair: &str) -> bool {
+    let key = decoded(pair.split('=').next().unwrap_or_default());
+    if !key.iter().all(|b| unreserved(*b)) {
+        return false;
+    }
+    let key = String::from_utf8_lossy(&key).to_ascii_lowercase();
+    !CREDENTIAL_PARAMETERS.contains(&key.as_str())
+        && !DSN_PASSWORD_KEYS.contains(&key.as_str())
+        && !credential_named(&key)
+}
+
 /// A query's or fragment's parameters: RFC 3986 characters without `@`,
-/// and every key, decoded once, of unreserved characters only and,
-/// ASCII-folded, naming no credential.
+/// and every one a [`parameter`].
 fn parameters(text: &str) -> bool {
-    escaped(text, query_byte)
-        && text.split(['&', ';']).all(|pair| {
-            let key = decoded(pair.split('=').next().unwrap_or_default());
-            if !key.iter().all(|b| unreserved(*b)) {
-                return false;
-            }
-            let key = String::from_utf8_lossy(&key).to_ascii_lowercase();
-            !CREDENTIAL_PARAMETERS.contains(&key.as_str())
-                && !DSN_PASSWORD_KEYS.contains(&key.as_str())
-                && !credential_named(&key)
-        })
+    escaped(text, query_byte) && text.split(['&', ';']).all(parameter)
+}
+
+/// What stands before the query, the query and the fragment.
+fn parts(rest: &str) -> (&str, Option<&str>, Option<&str>) {
+    let (rest, fragment) = match rest.split_once('#') {
+        Some((rest, fragment)) => (rest, Some(fragment)),
+        None => (rest, None),
+    };
+    match rest.split_once('?') {
+        Some((rest, query)) => (rest, Some(query), fragment),
+        None => (rest, None, fragment),
+    }
 }
 
 /// The URL grammar (module docs).
@@ -310,14 +386,7 @@ fn url(text: &str) -> bool {
     let Some(scheme) = URL_SCHEMES.iter().find(|s| s.eq_ignore_ascii_case(scheme)) else {
         return false;
     };
-    let (rest, fragment) = match rest.split_once('#') {
-        Some((rest, fragment)) => (rest, Some(fragment)),
-        None => (rest, None),
-    };
-    let (rest, query) = match rest.split_once('?') {
-        Some((rest, query)) => (rest, Some(query)),
-        None => (rest, None),
-    };
+    let (rest, query, fragment) = parts(rest);
     let (host, path) = rest.find('/').map_or((rest, ""), |at| rest.split_at(at));
     let host_ok = if host.is_empty() {
         *scheme == "file"
@@ -406,6 +475,69 @@ fn reference(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(reference_byte) && !text.contains("//")
 }
 
+/// The scheme of a `program` text (module docs).
+fn program_scheme(scheme: &str) -> bool {
+    (2..=32).contains(&scheme.len())
+        && scheme.starts_with(|c: char| c.is_ascii_lowercase())
+        && scheme
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'+' | b'-' | b'.'))
+        && !REFUSED_SCHEMES.contains(&scheme)
+}
+
+/// The grammar of a `program` text (module docs).
+fn program(text: &str) -> bool {
+    let Some((scheme, rest)) = text.split_once(':') else {
+        return false;
+    };
+    let admitted = |b: u8| b.is_ascii_graphic() && !matches!(b, b'"' | b'\'' | b'\\' | b'@');
+    if !program_scheme(scheme)
+        || !(1..=MAX_PROGRAM_BYTES).contains(&rest.len())
+        || !rest.bytes().all(admitted)
+    {
+        return false;
+    }
+    let (path, query, fragment) = parts(rest);
+    !holds_password(path)
+        && !fragment.is_some_and(|fragment| fragment.contains('#'))
+        && path
+            .split(['/', '&', ';'])
+            .filter(|piece| piece.contains('='))
+            .chain(
+                [query, fragment]
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|part| part.split(['&', ';'])),
+            )
+            .all(parameter)
+}
+
+/// Whether a piece of `path`, decoded once and split at `/`, is `name:word@`
+/// and what follows: an `@` is only ever here as an escape, and a password
+/// must not come in by writing it as one.
+fn holds_password(path: &str) -> bool {
+    decoded(path).split(|b| *b == b'/').any(|piece| {
+        piece
+            .iter()
+            .rposition(|b| *b == b'@')
+            .is_some_and(|at| piece[..at].contains(&b':'))
+    })
+}
+
+/// Admit the `locator` text of an envelope of `kind`: the address of a
+/// place in a program for [`PROGRAM`] (module docs), and for every other
+/// kind what [`check_text`] admits.
+pub fn check_address(kind: &str, text: &str) -> Result<(), Refusal> {
+    if kind != PROGRAM {
+        return check_text(text);
+    }
+    if program(text) {
+        Ok(())
+    } else {
+        Err(Refusal::InvalidChange)
+    }
+}
+
 /// Admit a locator string only if it matches one of the module's three
 /// grammars: a URL when it holds `://` or starts with `//`, else a libpq
 /// keyword DSN when it holds `=`, else a plain reference. Anything else,
@@ -454,11 +586,14 @@ pub fn check(value: &Value) -> Result<(), Refusal> {
     {
         return Err(Refusal::InvalidChange);
     }
-    let kind = fields.get("kind").and_then(Value::as_str);
-    let management = fields.get("management").and_then(Value::as_str);
-    if !kind.is_some_and(|k| KINDS.contains(&k))
-        || !management.is_some_and(|m| MANAGEMENT.contains(&m))
-    {
+    let word = |key: &str| fields.get(key).and_then(Value::as_str);
+    let (Some(kind), Some(management)) = (word("kind"), word("management")) else {
+        return Err(Refusal::InvalidChange);
+    };
+    if !KINDS.contains(&kind) || !MANAGEMENT.contains(&management) {
+        return Err(Refusal::InvalidChange);
+    }
+    if kind == PROGRAM && (management != "external" || fields.contains_key("credential_ref")) {
         return Err(Refusal::InvalidChange);
     }
     let locator = match fields.get("locator") {
@@ -468,7 +603,7 @@ pub fn check(value: &Value) -> Result<(), Refusal> {
     nullable(fields, "selector", MAX_LOCATOR_BYTES)?;
     nullable(fields, "version", MAX_FIELD_BYTES)?;
     nullable(fields, "format", MAX_FIELD_BYTES)?;
-    check_text(locator)?;
+    check_address(kind, locator)?;
     if let Some(Value::String(selector)) = fields.get("selector") {
         check_text(selector)?;
     }

@@ -26,7 +26,7 @@ keeper ships no server URL).
 | `okf-profile.json` | the `okf` profile every domain's graph starts with (story 117.1), versioned by `version`: KG1's reserved kinds and relations it starts from, every `okf:` and `keeper:` name with its `of`, where it sits, the kinds that carry it (`kinds`, a `keeper:` property bound to some) and a one-line meaning, the name grammar (`<namespace>:<name>`, each part `[a-z][a-z0-9_]*`, at most 64 bytes; `order_key` exempt), the order key's alphabet, bound, between and number rules, `okf:importance`'s range (0–100), the values of `keeper:priority`, `keeper:module`, `keeper:status`, `keeper:tag`, `keeper:written` (*Modules and priorities*) and `keeper:source_kind` (*Generated text*), the text `okf:resource` takes (*What a page says*), the bounds of `keeper:versions`, and the names reserved for text a model writes with the rules it obeys; the profile tool applies it as `Vocabulary` nodes and records `okf:profile_version` and `okf:profile_nodes` on the domain's root `Collection`; hand-written, never generated |
 | `okf-profile.vectors.json` | the profile's vectors: names accepted and refused, importance values, priority, module, status, tag, source kind, written, versions and resource values, nodes and edges admitted or refused with `invalid_change` by the rules of the `keeper:` names and of `okf:resource` (`nodes[]`, `edges[]`), describe proposals admitted or refused by what they were made from (`describes[]`, *Generated text*), who may set `keeper:written` (`marks.changes[]`, *Modules and priorities*) and who may take a version's name away (`versionNames.changes[]`), the names of versions 2, 3 and 4 in order with the digest of their definitions (`version2`, `version3`, `version4`: the SHA-256 of the canonical list of their `$definition`s, `schema.version` 2, 3 or 4), `okf:extra` values a node's properties admit (`extra.admitted`, a stone's `keeper.view` among them), keys between two neighbours, insertions that re-key only the neighbours, names turned into order keys at seed time and later, and folder and document titles; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol`) |
 | `okf-format.vectors.json` | how a drive's Markdown page is read (*What a page says*): pages of OKF 0.1, 0.2 and 0.3 with what each says by the version its drive declares (`pages[]`), where a path leads (`paths[]`), which version a drive declares (`versions[]`) and which texts are a time (`instants[]`); hand-written, never generated, and reproduced by every reader (keeper's in `keeper-ported`, which the import uses, and `pages[]` in `keeper-core`, which reads notes) |
-| `knowledge-graph.vectors.json` | the knowledge graph's shared vectors (*The knowledge graph*): its fixed vocabulary, canonical values and their digests, typed references, tag canonicalisation, query symbols, client scopes, request digests and event-operation digests, each accepted or refused with a stable code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol` and keeper-core tests) |
+| `knowledge-graph.vectors.json` | the knowledge graph's shared vectors (*The knowledge graph*): its fixed vocabulary, canonical values and their digests, typed references, tag canonicalisation, query symbols, client scopes, request digests and event-operation digests, each accepted or refused with a stable code, and the schemes no address of a place in a program may have (`program_refused_schemes[]`); hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol` and keeper-core tests) |
 | `accounts.vectors.json` | the accounts contract's shared vectors (*Domains and the map*): `GET /databases` entries, the operator's admin requests and answers, and the refusal codes with their statuses; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-accounts-api`) |
 | `object-layout.vectors.json` | the file object-store contract's shared vectors (*Objects in parts*): file and staging prefixes, content and staging keys, refused content ids, encoded user metadata, and part-size limits; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-ports`) |
 | `graph-capacity.vectors.json` | the knowledge graph's domain-capacity vectors (*Domain capacity*): event frames with their line lengths and SHA-256 digests, and histories with each step's cumulative creates, review creates, removals and export bytes and the worker's and the consumer's entity counts; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol` and `keeper-graph` tests, the latter through the real exporter and worker) |
@@ -226,6 +226,17 @@ serves earlier schemas beside 19 with the four tables omitted, grants `a2ui_owne
 a schema-19 keeper writes a row, and refuses every write of the four tables until it enforces
 *A2UI*'s checks (keeper-hq's validator, E04 story 2).
 
+### Release prerequisite of the kind `program`
+
+The kind `program` of `$locator` (graph-modules E07 S3, D-79) changes no schema: no migration, no
+column and no query. A keeper build before this contract takes an event whose node carries it for
+corrupt: the copy of that domain's graph its queries read stays as it was and gets old, a device with
+no copy yet never gets one, and it refuses that node and every walk page that holds it. So no such
+node is written in a domain until every installed client of that domain carries this contract. The
+server refuses the kind (`invalid_change`) in every domain whose switch is not on, the switch is off
+by default, and it says in the domain's entry of `GET /databases` where it is on
+(`program_locators`, *Domains and the map*).
+
 ## Settings
 
 A person's settings are rows of their personal domain (D-26, D-27; story 121.1), and a domain's
@@ -410,8 +421,10 @@ widzi z domeny, do której nie należy: nic" — not its name, not that it exist
   `kind`, `display_name`, and, when they exist, `replaced_repository` (the git repository the
   domain replaced, told only to its members), `graph_root` (the id of the domain's root
   `Collection`, the node carrying `okf:profile_version`), `files_writes` (`shadow` | `open`, the
-  domain's file-write record) and `delegated_keys` (the home documents delegated to the person whose
-  device asks, never another member's; absent for none). A client ignores an entry field it does not
+  domain's file-write record), `delegated_keys` (the home documents delegated to the person whose
+  device asks, never another member's; absent for none) and `program_locators` (`true` where the
+  domain takes a `$locator` of the kind `program`, *Reserved members*, else absent; a client reads
+  any other value as absent and keeps the entry). A client ignores an entry field it does not
   know, and skips an entry whose `kind` or `files_writes` is a value it does not know, reading the others: a kind
   added later hides that one domain from an older client, never the whole body. `kind` and
   `display_name` are required, so a body from a server older than story 114.2 does not parse; a
@@ -990,7 +1003,7 @@ reserved: no property may use them (`vocabulary.assertion_fields` in the vectors
 `text` is the canonical form keeper's tag policy gives (`tags` in the vectors). In the query
 profile `KG-Cypher/1` a reserved name is its own symbol, and a custom kind, relationship type or
 property is `K_`, `R_` or `P_` followed by the lowercase hex of its UTF-8 bytes; a `$`-prefixed
-name never is.
+name never is. The kinds of a `$locator` are a closed set as well (*Reserved members*).
 
 **Reserved members** (story 111.1). A node's `properties` may hold, at the top level only, three
 members each with its own closed shape (`node_properties[]` and `locators[]` in the vectors);
@@ -1007,10 +1020,11 @@ an edge's never does, and no member is a query symbol:
   `verified_at`/`verified_by` are set exactly when `verified`. A written one is always
   `unverified`: only `verify_assertion` verifies (*Changes*). From projection version 2 the six
   fields are structural keys of a node binding (null when absent).
-- `$locator` — a `Resource` only: `{kind: internal|git|s3|relational|https|ssh_fs|local_fs,
+- `$locator` — a `Resource` only: `{kind: internal|git|s3|relational|https|ssh_fs|local_fs|program,
   management: managed|external, locator, selector, version, format, capabilities?,
   credential_ref?, extensions?}`. `locator`, `selector` and `credential_ref` are admitted only
-  when they match an allowlist grammar; everything else is refused before anything is stored.
+  when they match an allowlist grammar (the `locator` of a `program` has its own, below);
+  everything else is refused before anything is stored.
   A **URL** (the text holds `://` or starts with `//`) is printable ASCII, its scheme one of
   `https`, `git`, `ssh`, `sftp`, `s3`, `postgres`, `postgresql`, `file` (any case), its
   authority exactly `host[:port]` (no `@` at all, no `%`; a host of unreserved characters or a
@@ -1030,6 +1044,25 @@ an edge's never does, and no member is a query symbol:
   yields no credential in either, and each pinned bypass vector does. `credential_ref` is an
   opaque handle that grants nothing, `capabilities` are observations, and no resolver is
   implemented. An envelope is read through `graph.get_node`, never queried.
+
+  The kind **`program`** (graph-modules E07 S3, D-79) is the address of a place in a program on the
+  reader's device, a note of another notes program or a line in an editor:
+  `obsidian://open?vault=a&file=b`, `vscode://file/srv/a.rs:10`, `zotero:select/items/1`. Its
+  `management` is `external` and it has no `credential_ref`. Its `locator` is `<scheme>:` and 1 to
+  2,048 bytes of printable ASCII without a space, `"`, `'`, `\` or `@`; what an address has of
+  those is written as an escape (`%20`, `%22`, `%27`, `%5C`, `%40`). The scheme is 2 to 32 characters
+  of `a-z`, `0-9`, `+`, `-` and `.` and begins with a letter. It is lowercase and holds no escape, so a
+  scheme has one spelling, and it is none of `program_refused_schemes` in the vectors: those that
+  run or show their own text, those of the web, of keeper and of the system, and those of the other
+  kinds, `files` and `keeper` of an `internal` text among them. The rule on the keys of a query
+  holds for the whole text: for every `&`/`;` part of the query and of the fragment, and before them
+  for every part between `/`, `&` and `;` that holds a `=` itself, not as `%3D`. The fragment holds no
+  `#`. What stands before the query is also decoded once and split at `/`, and no part of it has a
+  `:` with an `@` after it, so a password cannot come in as an escape (`ab://me:pw%40h/`); a `%40`
+  without that is a character like any other. A `%` that starts no escape stands for itself. The
+  other seven kinds, the `selector` of every kind and `okf:resource` keep the three grammars above
+  and their closed list of schemes. A domain takes the kind only where the server says so (*Release
+  prerequisite of the kind `program`*), and nothing but a person ever opens such an address.
 
 **Tables.** Ids are ULIDs; revisions and graph sequences are decimal strings the server assigns.
 

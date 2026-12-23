@@ -1,5 +1,5 @@
 {
-  "about": "Keeper's knowledge-graph contract vectors (syncular/README.md, The knowledge graph). Every implementation must reproduce each entry. Expansion: an entry with fill {text,count} replaces the one \"{FILL}\" in its json text (or in a string of its ops) with text repeated count times; an entry with repeat n uses n copies of its single op, with ordinals 0..n-1. changes[]: a graph.apply payload (json text) the change rules accept, or refuse with a code. algebra[]: an accepted pre-change state (images), a payload and the ids the server mints in order; the event's operations, delta_digest and the receipt's affected list, or the conflict detail, or a refusal. contents[]: stable content's revision rule at the type level: a content image, an update, and its one update operation with delta_digest, or the conflict detail, or a refusal. An entry with fills {NAME: {text,count}} replaces every \"{NAME}\" inside any of its strings with text repeated count times. queries[]: a KG-Cypher/1 source with its parameters (json text) and optional profile (default KG-Cypher/1); fill replaces the one \"{FILL}\" in its source, else in its parameters. Admitted entries give the engine text, the normalised parameters (when listed), the aliases and the limit; refused ones the code. prefix_chains[]: the chained prefix digest of events [graph_seq, delta_digest] from prefix_genesis. manifests[]: a generation manifest a worker reads, or the code it refuses with. worker: the engine, projection version, Linux worker allocator tunables and prefix genesis every consumer and worker share. An algebra entry state may hold contents (content images; absent is none) and a stamp {time_ms, actor_id}: the acceptance a verify_assertion is stamped with (absent: time 1, actor \"vector-actor\"). node_properties[]: a node kind and its properties (json text), admitted with its reserved members or refused with a code. locators[]: a $locator envelope (json text) as a Resource holds it, admitted or refused. assertion_currency[]: a graph now (nodes, edges, contents) and a node; whether its verification is current, read with no write. reviews[]: an acknowledgement (review id, target event and digest, reviewer) and its one-operation event; a review image valid or not; an acknowledge payload admitted or refused. proposals[]: a graph.propose payload in a graph, refused or its revision, proposal digest and proposed detail; a graph.decide payload refused or its approval_basis (proposer agent-1/runtime-1/context) and a rejection's detail. inverses[]: a graph now (images plus written: {id: graph position last written}; referrers are the rows whose properties or body hold a typed reference), a retained event and the reverser actor; the event refused by the inverse planner, or its plan, expected list and the verdict of apply_inverse with the ids minted in order (ops, delta_digest, affected; a conflict; or a refusal), and the preview's outcome/reason/detail. An entry without event judges its forged plan directly. reversals[]: a graph.reverse payload refused, or its verdict against a graph and event. outcomes[]: a receipt outcome of a descriptor and the stable code a native client reports for it (null: none). approval_bases: modes is the accounts contract's grant_modes; accepted[] are event approval_basis forms that parse and serialise back exactly, refused[] do not parse; events[] are graph.history headers with a {basis: grant} form that a client which keeps approval_basis as JSON reads unchanged, origin_class agent for a tool's event as for an agent instance's. Every events[] entry names a listed agent grant (accounts vectors' map_views) by grant_id and grant_revision, holding content for a graph.apply and reverse_own for a graph.reverse: an entry with root is an agent instance's, whose rootModes gives that root the event's mode; one without root is a tool's, whose grant has no rootModes and whose mode is apply (story 114.6). file_refs[]: multi-step graph.apply and reversal scenarios ({id, about, state, steps}) pinning the one-node rule and kg_file_refs rows after each accepted step, or the conflict/refusal leaving state unchanged. file_ref_admissions[]: server admission cases ({id, domain, entries, node, refusal?}) checking entry existence, domain match, Collection-to-dir binding and unbound root Collections. proposal_inbox{}: schema 16's reviewer inbox rows and the graph.proposals list read (its own about).",
+  "about": "Keeper's knowledge-graph contract vectors (syncular/README.md, The knowledge graph). Every implementation must reproduce each entry. Expansion: an entry with fill {text,count} replaces the one \"{FILL}\" in its json text (or in a string of its ops) with text repeated count times; an entry with repeat n uses n copies of its single op, with ordinals 0..n-1. changes[]: a graph.apply payload (json text) the change rules accept, or refuse with a code. algebra[]: an accepted pre-change state (images), a payload and the ids the server mints in order; the event's operations, delta_digest and the receipt's affected list, or the conflict detail, or a refusal. contents[]: stable content's revision rule at the type level: a content image, an update, and its one update operation with delta_digest, or the conflict detail, or a refusal. An entry with fills {NAME: {text,count}} replaces every \"{NAME}\" inside any of its strings with text repeated count times. queries[]: a KG-Cypher/1 source with its parameters (json text) and optional profile (default KG-Cypher/1); fill replaces the one \"{FILL}\" in its source, else in its parameters. Admitted entries give the engine text, the normalised parameters (when listed), the aliases and the limit; refused ones the code. prefix_chains[]: the chained prefix digest of events [graph_seq, delta_digest] from prefix_genesis. manifests[]: a generation manifest a worker reads, or the code it refuses with. worker: the engine, projection version, Linux worker allocator tunables and prefix genesis every consumer and worker share. An algebra entry state may hold contents (content images; absent is none) and a stamp {time_ms, actor_id}: the acceptance a verify_assertion is stamped with (absent: time 1, actor \"vector-actor\"). node_properties[]: a node kind and its properties (json text), admitted with its reserved members or refused with a code. locators[]: a $locator envelope (json text) as a Resource holds it, admitted or refused; one of the kind program is admitted as in a domain that takes the kind. program_refused_schemes[]: the schemes no text of the kind program may have, in any spelling; every implementation reads them here or holds its copy to them, and each has a locators[] entry. assertion_currency[]: a graph now (nodes, edges, contents) and a node; whether its verification is current, read with no write. reviews[]: an acknowledgement (review id, target event and digest, reviewer) and its one-operation event; a review image valid or not; an acknowledge payload admitted or refused. proposals[]: a graph.propose payload in a graph, refused or its revision, proposal digest and proposed detail; a graph.decide payload refused or its approval_basis (proposer agent-1/runtime-1/context) and a rejection's detail. inverses[]: a graph now (images plus written: {id: graph position last written}; referrers are the rows whose properties or body hold a typed reference), a retained event and the reverser actor; the event refused by the inverse planner, or its plan, expected list and the verdict of apply_inverse with the ids minted in order (ops, delta_digest, affected; a conflict; or a refusal), and the preview's outcome/reason/detail. An entry without event judges its forged plan directly. reversals[]: a graph.reverse payload refused, or its verdict against a graph and event. outcomes[]: a receipt outcome of a descriptor and the stable code a native client reports for it (null: none). approval_bases: modes is the accounts contract's grant_modes; accepted[] are event approval_basis forms that parse and serialise back exactly, refused[] do not parse; events[] are graph.history headers with a {basis: grant} form that a client which keeps approval_basis as JSON reads unchanged, origin_class agent for a tool's event as for an agent instance's. Every events[] entry names a listed agent grant (accounts vectors' map_views) by grant_id and grant_revision, holding content for a graph.apply and reverse_own for a graph.reverse: an entry with root is an agent instance's, whose rootModes gives that root the event's mode; one without root is a tool's, whose grant has no rootModes and whose mode is apply (story 114.6). file_refs[]: multi-step graph.apply and reversal scenarios ({id, about, state, steps}) pinning the one-node rule and kg_file_refs rows after each accepted step, or the conflict/refusal leaving state unchanged. file_ref_admissions[]: server admission cases ({id, domain, entries, node, refusal?}) checking entry existence, domain match, Collection-to-dir binding and unbound root Collections. proposal_inbox{}: schema 16's reviewer inbox rows and the graph.proposals list read (its own about).",
   "contract_version": 1,
   "schema_version": 8,
   "profile": "KG-Cypher/1",
@@ -26491,7 +26491,633 @@
       "id": "internal-path-space",
       "json": "{\"kind\":\"internal\",\"management\":\"managed\",\"locator\":\"keeper:drive/My Notes/a.md\",\"selector\":null,\"version\":null,\"format\":null}",
       "refusal": "invalid_change"
+    },
+    {
+      "id": "program-obsidian",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://open?vault=a&file=b\",\"selector\":null,\"version\":null,\"format\":null}"
+    },
+    {
+      "id": "program-vscode",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"vscode://file/srv/a.rs:10\",\"selector\":null,\"version\":null,\"format\":null}"
+    },
+    {
+      "id": "program-zotero",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"zotero:select/items/1\",\"selector\":null,\"version\":null,\"format\":null}"
+    },
+    {
+      "id": "program-scheme-two",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab:c\",\"selector\":null,\"version\":null,\"format\":null}"
+    },
+    {
+      "id": "program-scheme-thirty-two",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:c\",\"selector\":null,\"version\":null,\"format\":null}"
+    },
+    {
+      "id": "program-scheme-signs",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"a1+b-c.d:e\",\"selector\":null,\"version\":null,\"format\":null}"
+    },
+    {
+      "id": "program-text-2048",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab:{FILL}\",\"selector\":null,\"version\":null,\"format\":null}",
+      "fill": {
+        "text": "c",
+        "count": 2048
+      }
+    },
+    {
+      "id": "program-empty-authority",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"things:///show?id=today#part\",\"selector\":null,\"version\":null,\"format\":null}"
+    },
+    {
+      "id": "program-escapes",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://open?file=My%20Note%20%22b%22%20%40home\",\"selector\":null,\"version\":null,\"format\":null}"
+    },
+    {
+      "id": "program-printable",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://c/[d]{e}|f?g=<h>^`#i\",\"selector\":null,\"version\":null,\"format\":null}"
+    },
+    {
+      "id": "program-path-equals",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab:c=d;e=f/g==\",\"selector\":null,\"version\":null,\"format\":null}"
+    },
+    {
+      "id": "program-word-token-in-path",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"vscode://file/srv/token/password.md\",\"selector\":null,\"version\":null,\"format\":null}"
+    },
+    {
+      "id": "program-no-scheme",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"open/vault/a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-scheme-only",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian:\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-scheme-one",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"a://b\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-scheme-thirty-three",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:c\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-scheme-digit-first",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"1password://open\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-scheme-capitals",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"Obsidian://open\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-scheme-underscore",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"a_b://open\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-text-2049",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab:{FILL}\",\"selector\":null,\"version\":null,\"format\":null}",
+      "fill": {
+        "text": "c",
+        "count": 2049
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-space",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://open?vault=a b\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-quote",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://open?vault=\\\"a\\\"\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-apostrophe",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://open?vault='a'\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-backslash",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://open\\\\a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-control",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://open\\u0007\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-newline",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://open\\n\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-delete",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://open\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-non-ascii",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://open?file=ó\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-query-token",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://a?token=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-query-token-encoded",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://a?%74oken=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-query-token-second",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://a?b=1&access_token=2\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-query-token-upper",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://a?TOKEN=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-query-key-not-plain",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://a?b?token=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-fragment-token",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://a#token=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-fragment-after-query-token",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://a?b=1#token=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-opaque-token",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab:token=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-path-token",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://c/d;api_key=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-userinfo",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://me:pw@h/\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-userinfo-user-only",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://me@h/\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-opaque-userinfo",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab:me:pw@h\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-path-userinfo",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://c/https://me:pw@h/\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-query-at",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://c?d=https://me:pw@h/\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-credential-ref",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://open?vault=a\",\"selector\":null,\"version\":null,\"format\":null,\"credential_ref\":\"op:vault/item\"}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-credential-ref-null",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://open?vault=a\",\"selector\":null,\"version\":null,\"format\":null,\"credential_ref\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-extension-credential-key",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"obsidian://open?vault=a\",\"selector\":null,\"version\":null,\"format\":null,\"extensions\":{\"api_key\":\"synthetic\"}}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-managed",
+      "json": "{\"kind\":\"program\",\"management\":\"managed\",\"locator\":\"obsidian://open?vault=a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-javascript",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"javascript:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-data",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"data:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-vbscript",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"vbscript:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-blob",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"blob:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-about",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"about:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-view-source",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"view-source:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-file",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"file:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-filesystem",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"filesystem:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-http",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"http:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-https",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"https:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-ws",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ws:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-wss",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"wss:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-ftp",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ftp:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-keeper",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"keeper:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-tauri",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"tauri:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-ipc",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ipc:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-asset",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"asset:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-chrome",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"chrome:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-resource",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"resource:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-shell",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"shell:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-cmd",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"cmd:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-powershell",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"powershell:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-ms-settings",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ms-settings:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-ms-msdt",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ms-msdt:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-search-ms",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"search-ms:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-x-apple.systempreferences",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"x-apple.systempreferences:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-tel",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"tel:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-sms",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"sms:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-git",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"git:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-ssh",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ssh:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-sftp",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"sftp:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-s3",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"s3:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-postgres",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"postgres:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-postgresql",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"postgresql:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-files",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"files:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-https-page",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"https://example.com/a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-file-path",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"file:///srv/a.md\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-mixed-case",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"JaVaScRiPt:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-encoded",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"java%73cript:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-after-tab",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"\\tjavascript:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-tab-inside",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"java\\tscript:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-after-space",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\" javascript:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-file-entry",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"files:tg/01JF0000000000000000000001\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "https-kind-program-text",
+      "json": "{\"kind\":\"https\",\"management\":\"external\",\"locator\":\"obsidian://open?vault=a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "local-kind-program-text",
+      "json": "{\"kind\":\"local_fs\",\"management\":\"external\",\"locator\":\"vscode://file/srv/a.rs:10\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "kind-capitals",
+      "json": "{\"kind\":\"Program\",\"management\":\"external\",\"locator\":\"obsidian://open?vault=a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-query-key-encoded",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://c?%64=1\",\"selector\":null,\"version\":null,\"format\":null}"
+    },
+    {
+      "id": "program-query-key-slash",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://c?d/e=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-query-key-encoded-twice",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://c?%2574oken=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-query-sig",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://c?sig=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-query-token-after-semicolon",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://c?d=1;token=2\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-fragment-question-mark",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://c#d?e=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-path-token-after-slash",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab:c=d/token=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-path-token-after-ampersand",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab:c=d&token=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-path-token-after-semicolon",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab:c=d;token=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-path-token-encoded",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab:%74oken=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-userinfo-encoded-at",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://me:pw%40h/\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-userinfo-encoded-whole",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://me%3Apw%40h/\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-opaque-userinfo-encoded-at",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab:me:pw%40h\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-path-userinfo-encoded",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://c/https%3A%2F%2Fme%3Apw%40h%2F\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-mail-id",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://%3Cc%40example.com%3E\",\"selector\":null,\"version\":null,\"format\":null}"
+    },
+    {
+      "id": "program-path-at-after-page",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://c/https%3A%2F%2Fexample.com%2F%40d\",\"selector\":null,\"version\":null,\"format\":null}"
+    },
+    {
+      "id": "program-fragment-second",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://c#d=1#e=2\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-query-sig-upper",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://c?SIG=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-path-sig",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab:sig=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-path-key-colon",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab:c:d=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-path-key-space",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab:c%20d=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-path-equals-encoded",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://c/d%20%3D%20e\",\"selector\":null,\"version\":null,\"format\":null}"
+    },
+    {
+      "id": "program-percent-alone",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://c/d%?e=%\",\"selector\":null,\"version\":null,\"format\":null}"
+    },
+    {
+      "id": "program-selector-reference",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://c\",\"selector\":\"docs/a.md\",\"version\":null,\"format\":null}"
+    },
+    {
+      "id": "program-selector-program-text",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://c\",\"selector\":\"obsidian://open\",\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-path-key-encoded",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab:%64=1\",\"selector\":null,\"version\":null,\"format\":null}"
+    },
+    {
+      "id": "program-path-sig-upper",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab:SIG=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-query-api-key",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ab://c?my_api_key=1\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
     }
+  ],
+  "program_refused_schemes": [
+    "javascript",
+    "data",
+    "vbscript",
+    "blob",
+    "about",
+    "view-source",
+    "file",
+    "filesystem",
+    "http",
+    "https",
+    "ws",
+    "wss",
+    "ftp",
+    "keeper",
+    "tauri",
+    "ipc",
+    "asset",
+    "chrome",
+    "resource",
+    "shell",
+    "cmd",
+    "powershell",
+    "ms-settings",
+    "ms-msdt",
+    "search-ms",
+    "x-apple.systempreferences",
+    "tel",
+    "sms",
+    "git",
+    "ssh",
+    "sftp",
+    "s3",
+    "postgres",
+    "postgresql",
+    "files"
   ],
   "assertion_currency": [
     {
@@ -50495,6 +51121,33 @@
           },
           "repeat": false
         }
+      },
+      {
+        "name": "outline_resource_program_locator",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E060",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "a"
+          },
+          "node": {
+            "id": "01J9999988888777776666N060",
+            "kind": "Resource",
+            "title": "Reading list",
+            "description": null,
+            "cut": false,
+            "tags": [],
+            "more": false,
+            "okf:importance": null,
+            "locator": {
+              "kind": "program",
+              "locator": "obsidian://open?vault=a&file=b"
+            }
+          },
+          "repeat": false
+        }
       }
     ],
     "invalid_rows": [
@@ -51860,6 +52513,87 @@
             "more": false,
             "okf:importance": null,
             "generated": null
+          },
+          "repeat": false
+        }
+      },
+      {
+        "name": "resource_program_locator_refused_scheme",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E061",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "a"
+          },
+          "node": {
+            "id": "01J9999988888777776666N061",
+            "kind": "Resource",
+            "title": "Bad scheme",
+            "description": null,
+            "cut": false,
+            "tags": [],
+            "more": false,
+            "okf:importance": null,
+            "locator": {
+              "kind": "program",
+              "locator": "javascript:a"
+            }
+          },
+          "repeat": false
+        }
+      },
+      {
+        "name": "resource_program_locator_token",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E062",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "a"
+          },
+          "node": {
+            "id": "01J9999988888777776666N062",
+            "kind": "Resource",
+            "title": "Bad address",
+            "description": null,
+            "cut": false,
+            "tags": [],
+            "more": false,
+            "okf:importance": null,
+            "locator": {
+              "kind": "program",
+              "locator": "obsidian://a?token=1"
+            }
+          },
+          "repeat": false
+        }
+      },
+      {
+        "name": "resource_program_locator_as_https",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E063",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "a"
+          },
+          "node": {
+            "id": "01J9999988888777776666N063",
+            "kind": "Resource",
+            "title": "Bad kind",
+            "description": null,
+            "cut": false,
+            "tags": [],
+            "more": false,
+            "okf:importance": null,
+            "locator": {
+              "kind": "https",
+              "locator": "obsidian://open?vault=a&file=b"
+            }
           },
           "repeat": false
         }

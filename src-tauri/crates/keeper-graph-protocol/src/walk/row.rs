@@ -421,7 +421,7 @@ fn validate_external_locator(locator: &Locator) -> Result<(), Refusal> {
     if locator.kind == "internal" || !crate::locator::KINDS.contains(&locator.kind.as_str()) {
         return Err(Refusal::InvalidChange);
     }
-    crate::locator::check_text(&locator.locator)
+    crate::locator::check_address(&locator.kind, &locator.locator)
 }
 
 fn validate_resource_entry(node: &WalkNode) -> Result<(), Refusal> {

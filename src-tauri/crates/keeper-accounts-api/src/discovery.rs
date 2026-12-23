@@ -11,7 +11,7 @@
 //! 114.2 does not parse; that pairing is not supported.
 
 use serde::de::value::Error as ValueError;
-use serde::de::IntoDeserializer;
+use serde::de::{IgnoredAny, IntoDeserializer};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{DomainKind, FilesWrites};
@@ -64,6 +64,15 @@ pub struct DomainEntry {
     /// Absent for none, and from a server that does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_keys: Option<Vec<String>>,
+    /// Whether the domain's graph takes a `$locator` of the kind `program`
+    /// (graph-modules E07 S3, D-79). Only `true` admits it: an entry without
+    /// the member, or with another value in it, is read and does not.
+    #[serde(
+        default,
+        deserialize_with = "only_true",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub program_locators: bool,
 }
 
 /// A `databases[]` entry as the server sends it, before an entry with a
@@ -84,6 +93,8 @@ struct WireEntry {
     store: Option<String>,
     #[serde(default)]
     delegated_keys: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "only_true")]
+    program_locators: bool,
 }
 
 impl WireEntry {
@@ -106,6 +117,7 @@ impl WireEntry {
             files_writes,
             store: self.store,
             delegated_keys: self.delegated_keys,
+            program_locators: self.program_locators,
         })
     }
 }
@@ -122,6 +134,20 @@ impl<'de, T: for<'a> Deserialize<'a>> Deserialize<'de> for Lenient<T> {
         let known: Result<T, ValueError> = T::deserialize(word.into_deserializer());
         Ok(known.map_or(Self::Unknown, Self::Known))
     }
+}
+
+/// `true` as itself, and every other value as `false`.
+fn only_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Said {
+        Word(bool),
+        Other(IgnoredAny),
+    }
+    Ok(match Said::deserialize(deserializer)? {
+        Said::Word(word) => word,
+        Said::Other(_) => false,
+    })
 }
 
 fn known_entries<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<DomainEntry>, D::Error> {

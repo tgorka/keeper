@@ -3720,3 +3720,50 @@ levels computed when they are read, since live readings are no graph events.
 - **Refused:** a text kept for some seconds, which would be a store with an age; levels made by the window, which an agent
   does not reach; and the features and the channel among the settings, which `app.home` answers for the device as a whole.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner of the levels is AD-4.
+
+## D-79 — A node may hold the address of a place in a program, and an older keeper stops at one
+
+graph-modules E07 S3: `obsidian://open?vault=a` names a note in another program as `https://…` names a page, and the
+grammar of `$locator` refused it, because its list of schemes is closed. An eighth kind, `program`, opens that list and
+nothing else: `syncular/README.md`, *Reserved members*, and `locators[]` of the vectors. No view, no act and no setting
+came with it, so a person can neither write nor open such an address yet. A program that hands `graph.apply` a node
+with one is no longer refused by keeper itself but by the server, which knows no such kind before story 7.4.
+
+- **A kind with a grammar of its own.** The other seven kinds, a `selector` and `okf:resource` go by the three grammars
+  there were, with the same eight schemes. So an address of a program is admitted only where the envelope says it is one.
+- **A list of what is refused, because programs cannot be listed.** It stands once, in the vectors
+  (`program_refused_schemes`); keeper's copy is held to it by a test, and each scheme has a vector. A scheme is lowercase
+  and holds no escape, so it has one spelling, and nothing has to be folded or decoded before it is compared.
+- **`files` is on the list too.** The story's list had `keeper` and not `files`, but `files:<domain>/<id>` is the text of
+  an `internal` locator and names a file of a domain. Under `program` it would have been a second way to name one, past
+  the rule that a node names no other domain (INV-1).
+- **No secret, wherever it stands.** The rule on the keys of a query holds for the whole text, because a program may read
+  `app:token=1` as another reads `app://a?token=1`. An `@` is refused everywhere: `sip:name:word@host` has a password and
+  no `//`. An apostrophe is refused with the quotation mark. All of them can be written as escapes, and story 7.5 has to
+  write them so when a person pastes an address that has one. So that this lets no password in, what stands before the
+  query is looked at decoded as well: `sip:name:word%40host` is refused, and a mail's id with a `%40` is not. What stands
+  in a value is not looked at, as in a URL.
+- **The server says where the kind is taken**, `program_locators` in a domain's entry of `GET /databases`. Only `true`
+  counts. Any other value is read as nothing and the domain stays listed: a wrong word there must not hide a drive.
+- **What the last released keeper does with such an event**, tried on 2026-12-23 with `keeper-graph-protocol` of 0.14.3
+  and the same event once as `https` and once as `program`:
+
+  | what it reads | `https` | `program` |
+  | --- | --- | --- |
+  | the event's digest and count (`Event::check`) | taken | taken |
+  | the event for the copy its queries read (`EventFrame::check`) | taken | refused, `invalid_change` |
+  | the node (`graph.get_node`) | taken | refused, `unsupported_version` |
+  | a page of the history | taken | taken |
+  | a walk row with the node | taken | refused, `invalid_change`, and its page with it |
+
+  By that release's code the second line is `prefix.corrupt`. The copy made last stays and is old from then on: a query
+  that takes an old state is answered from it while the person's rights in the domain are the same, and every other is
+  refused. A device that has no copy yet never gets one, and each try reads the history again from its start. Nothing is
+  lost: a keeper with this contract reads the same rows. But no change on the server takes the event out of the history
+  again, not even one that archives the node.
+- **So the kind waits for the devices.** No such node is written in a domain before every client of it carries this
+  contract; the server has a switch for each domain (story 7.4), and it is off.
+- **Refused:** a list of the programs that are admitted, which would need a release of keeper and of the server for each
+  new one; folding the case of a scheme, which would make the text that was checked another than the one
+  that is opened; and skipping an entry whose `program_locators` is no `true` or `false`, as one of an unknown `kind` is.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.

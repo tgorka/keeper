@@ -149,6 +149,7 @@ mod tests {
                 files_writes: None,
                 store: None,
                 delegated_keys: None,
+                program_locators: false,
             })
             .collect();
         let mut view = DomainsVm::default();
