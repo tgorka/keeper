@@ -479,7 +479,7 @@ impl Reader<'_> {
 
     /// The active collections holding each of `children`, as
     /// `(child, collection)`, each child's by the collection's title, id.
-    fn parents(&self, children: &[String]) -> Result<Vec<(String, Item)>, ReadError> {
+    pub(crate) fn parents(&self, children: &[String]) -> Result<Vec<(String, Item)>, ReadError> {
         let mut out = Vec::new();
         for chunk in children.chunks(CHUNK) {
             let sql = format!(
@@ -607,6 +607,20 @@ impl Reader<'_> {
         ];
         params.extend(path.map(Value::String));
         Ok(self.items(&self.query(&sql, &params)?))
+    }
+
+    /// A page of `owner`'s active members of every kind and priority, in the
+    /// drive's own order, and how many there are.
+    pub(crate) fn listed(
+        &self,
+        owner: &str,
+        count: usize,
+        offset: usize,
+    ) -> Result<(Vec<Item>, u32), ReadError> {
+        let page = self.members(owner, Which::Any, &Sort::Order, ALL, count, offset)?;
+        let counts = self.counts(&[owner.to_owned()], ALL)?;
+        let all = counts.get(owner).copied().unwrap_or_default();
+        Ok((page, all.collections.saturating_add(all.entries)))
     }
 
     /// Whether `member` is an active member of `owner`.
@@ -901,7 +915,7 @@ pub fn frame(source: &Source, input: &River) -> Result<GraphRiverFrameVm, RiverE
 }
 
 /// The root, or why there is none.
-fn root_of(reader: &Reader<'_>, root: Option<Item>) -> Result<Item, RiverError> {
+pub(crate) fn root_of(reader: &Reader<'_>, root: Option<Item>) -> Result<Item, RiverError> {
     match root {
         Some(root) => Ok(root),
         None if !reader.graph.ready() => Err(RiverError::NotHere),
@@ -910,7 +924,7 @@ fn root_of(reader: &Reader<'_>, root: Option<Item>) -> Result<Item, RiverError> 
 }
 
 /// A named node, or [`RiverError::Unknown`] (a graph not here holds none).
-fn named(reader: &Reader<'_>, id: &str) -> Result<Item, RiverError> {
+pub(crate) fn named(reader: &Reader<'_>, id: &str) -> Result<Item, RiverError> {
     match reader.node(id) {
         Ok(Some(item)) => Ok(item),
         Ok(None) | Err(ReadError::NotHere) => Err(RiverError::Unknown),

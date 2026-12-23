@@ -169,7 +169,7 @@ fn the_propose_schema_accepts_what_the_parser_accepts() {
 /// four decide operations of class decide.
 #[test]
 fn every_operation_is_well_formed() {
-    assert_eq!(OPERATIONS.len(), 32);
+    assert_eq!(OPERATIONS.len(), 33);
     for spec in OPERATIONS {
         assert!(spec.id.starts_with("graph."), "{}", spec.id);
         let input = (spec.input)();
@@ -278,10 +278,18 @@ fn the_journey_operations_are_classed() {
     assert_eq!((search.kind, search.effect), (Kind::Query, Effect::Read));
     assert_eq!(search.proposal, ProposalForm::None);
     assert_eq!(search.page.map(|p| p.next), Some("/next"));
+    let level = op("graph.level");
+    assert_eq!((level.kind, level.effect), (Kind::Query, Effect::Read));
+    assert_eq!(level.proposal, ProposalForm::None);
+    let page = level.page.expect("graph.level pages");
+    assert_eq!(
+        (page.cursor, page.limit, page.next),
+        ("/after", "/limit", "/next")
+    );
     let watch = op("graph.watch");
     assert_eq!((watch.kind, watch.effect), (Kind::Stream, Effect::Read));
     assert_eq!(watch.proposal, ProposalForm::None);
-    for spec in [find, search, watch] {
+    for spec in [find, search, level, watch] {
         assert!(
             spec.wire_gate.is_none() && spec.to_proposal.is_none(),
             "{}",

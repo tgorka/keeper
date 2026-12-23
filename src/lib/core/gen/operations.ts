@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "d1ce08b3238ffb4610ace2429e53b12aa9f7b23fd975fbe8a89d9186027e817a";
+export const CATALOGUE_DIGEST = "b821ff3215627dde6cbd2279e54ffee918435ca4245990d88ee77d8dce11d1d3";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -1722,6 +1722,68 @@ export type GraphInspectorPropertyVm = {
   reason?: string | null;
   value: unknown;
 };
+
+/**
+ * `graph.level`: one node at the level its caller names, with its members
+ * beside it, from this device's rows as they are now.
+ */
+export type GraphLevelInput = {
+  /**
+   * The page cursor the previous page answered (`next`).
+   */
+  after?: string | null;
+  /**
+   * The most characters of text of a page: 1 to 32000.
+   */
+  chars?: number;
+  /**
+   * 0: one sentence, what it is. 1: an overview, what is in it. 2: the
+   * thing itself, a file's text or the notes written on it.
+   */
+  level: number;
+  /**
+   * The most members of a page: 0 (none) to 50.
+   */
+  limit?: number;
+  /**
+   * The node; the domain's root when absent.
+   */
+  node?: string | null;
+  target: GraphEditTarget;
+};
+
+export type GraphLevelMemberVm = {
+  generated: boolean;
+  id: string;
+  kind: string;
+  state: GraphLevelState;
+  text?: string | null;
+  title: string;
+};
+
+export type GraphLevelNodeVm = {
+  id: string;
+  kind: string;
+  link: string;
+  title: string;
+};
+
+export type GraphLevelOutput = {
+  count: number;
+  domain: string;
+  generated: boolean;
+  level: number;
+  members: Array<GraphLevelMemberVm>;
+  next?: string | null;
+  node: GraphLevelNodeVm;
+  note?: string | null;
+  ok: boolean;
+  revision: string;
+  state: GraphLevelState;
+  text?: string | null;
+};
+
+export type GraphLevelState = "current" | "stale" | "unchecked" | "missing" | "members" | "none" | "unreadable";
 
 export type GraphLocatorVm = {
   entry_id?: string | null;
@@ -4753,6 +4815,12 @@ export interface CoreOperations {
     effect: "read";
     input: Inspect;
     output: GraphInspectOutput;
+  };
+  "graph.level": {
+    kind: "query";
+    effect: "read";
+    input: GraphLevelInput;
+    output: GraphLevelOutput;
   };
   "graph.neighbours": {
     kind: "query";
