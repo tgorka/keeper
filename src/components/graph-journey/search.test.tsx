@@ -49,7 +49,7 @@ import {
   riverTransport,
 } from "../../../dev/river-transport";
 import { withRangeRects } from "../../test/layout";
-import { Atlas, driveKey } from "./atlas";
+import { Atlas, type AtlasFound, driveKey, type SoFar, TOGETHER_MS } from "./atlas";
 import { RIVER_MENU, SEARCH_ANSWER } from "./pressed";
 import { RECENT_KEY } from "./recent-searches";
 import RiverView, { resetFollowedLinksForTest } from "./river-view";
@@ -1395,6 +1395,354 @@ describe("answers land in order", () => {
     expect(list().scrollTop).toBe(300);
     expect(row("f-harbor-review")).toHaveAttribute("aria-current", "true");
     expect(screen.queryByText("Searching…")).toBeNull();
+  });
+});
+
+describe("a drive that takes long holds up no other (E05-REQ-23)", () => {
+  /** A rig whose drive `of` answers `operations` when it is let go, or fails them. */
+  function slowRig(
+    of: string,
+    operations: readonly string[] = ["graph.search"],
+    answer?: RiverTransportOptions["answer"],
+  ) {
+    const t = rig({ answer });
+    const call = t.call.bind(t);
+    const waiting: { go: () => void; fail: () => void }[] = [];
+    const held = { on: true };
+    t.call = async (operation, input) => {
+      const target = (input as { target?: { domain: string } }).target?.domain;
+      const checks = operation === "graph.cypher" && !isRun(operation, input);
+      if (held.on && target === of && operations.includes(operation) && !checks) {
+        await new Promise<void>((go, fail) =>
+          waiting.push({ go, fail: () => fail(new Error("the disk is away")) }),
+        );
+      }
+      return call(operation, input);
+    };
+    const letGo = (how: "go" | "fail" = "go") =>
+      act(async () => {
+        held.on = false;
+        for (const one of waiting.splice(0)) one[how]();
+      });
+    return { t, held, waiting, letGo };
+  }
+  const STILL = "Still searching neuradrive.";
+  const found = () => within(stone() as HTMLElement);
+  const ids = () =>
+    [...(stone() as HTMLElement).querySelectorAll<HTMLElement>("[data-row]")].map(
+      (el) => el.dataset.row,
+    );
+
+  it("shows what the others found, and lays in the rest when it comes", async () => {
+    const { t, letGo } = slowRig(NEURA.domain);
+    await opened();
+    await answered();
+    expect(found().getByText(STILL)).toBeInTheDocument();
+    expect(found().getByText("Found so far")).toBeInTheDocument();
+    expect(found().getByText("24 in 2 drives")).toBeInTheDocument();
+    expect(screen.getByText("Searching…")).toBeInTheDocument();
+    expect(screen.getByText("24 found so far in 2 drives")).toHaveAttribute("aria-live", "polite");
+    expect(found().queryByRole("alert")).toBeNull();
+    const some = ids();
+    expect(some.length).toBeGreaterThan(0);
+    // The person goes on in it meanwhile, and stays there.
+    fireEvent.click(row("f-harbor-review"));
+    const list = screen.getByTestId("journey-map-leaf-list");
+
+    await letGo();
+    await waitFor(() => expect(found().getByText("28 in 3 drives")).toBeInTheDocument());
+    expect(found().queryByText(STILL)).toBeNull();
+    expect(found().getByText("Found")).toBeInTheDocument();
+    expect(screen.queryByText("Searching…")).toBeNull();
+    expect(screen.getByTestId("journey-map-leaf-list")).toBe(list);
+    expect(row("f-harbor-review")).toHaveAttribute("aria-current", "true");
+    // In the one order of all, and each drive was asked once.
+    const whole = ids();
+    expect(whole.filter((id) => some.includes(id))).toEqual(
+      some.filter((id) => whole.includes(id)),
+    );
+    expect(searches(t)).toHaveLength(3);
+  });
+
+  it("says nothing of it while it takes no longer than a moment", async () => {
+    const { waiting, letGo } = slowRig(NEURA.domain);
+    await opened();
+    vi.useFakeTimers();
+    try {
+      const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+      fireEvent.click(bar());
+      fireEvent.change(bar(), { target: { value: ASKED } });
+      fireEvent.keyDown(bar(), { key: "Enter" });
+      await pass(TOGETHER_MS - 1);
+      expect(waiting).toHaveLength(1);
+      expect(stone()).toBeNull();
+      await letGo();
+      await pass(0);
+      expect(found().getByText("28 in 3 drives")).toBeInTheDocument();
+      expect(found().queryByText(STILL)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("is waited for when the others found nothing", async () => {
+    const only = (operation: string, input: unknown) => {
+      if (operation !== "graph.search") return undefined;
+      const asked = input as GraphSearchInput;
+      const output = searchNodes(asked);
+      return asked.target.domain === NEURA.domain ? output : { ...output, hits: [], count: 0 };
+    };
+    const { waiting, letGo } = slowRig(NEURA.domain, ["graph.search"], only);
+    await opened();
+    fireEvent.click(bar());
+    fireEvent.change(bar(), { target: { value: ASKED } });
+    await waitFor(() => expect(waiting).toHaveLength(1));
+    await act(() => new Promise((then) => setTimeout(then, TOGETHER_MS + 100)));
+    // Nothing is not said before every drive was heard.
+    expect(stone()).toBeNull();
+    expect(screen.getByText("Searching…")).toBeInTheDocument();
+    await letGo();
+    await waitFor(() => expect(found().getByText(/^\d+ in neuradrive$/)).toBeInTheDocument());
+  });
+
+  it("is named when it fails after all, beside what stands", async () => {
+    const { letGo } = slowRig(NEURA.domain);
+    await opened();
+    await ask();
+    expect(found().getByText(STILL)).toBeInTheDocument();
+    await letGo("fail");
+    await waitFor(() =>
+      expect(found().getByRole("alert")).toHaveTextContent("keeper could not read neuradrive here"),
+    );
+    expect(found().queryByText(STILL)).toBeNull();
+    expect(found().getByText("24 in 2 drives")).toBeInTheDocument();
+    fireEvent.click(found().getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(found().getByText("28 in 3 drives")).toBeInTheDocument());
+  });
+
+  it.each([
+    { what: "with its top", narrowed: false, whole: "28 in 3 drives" },
+    { what: "with its top where it is not asked", narrowed: true, whole: /^\d+ in tgdrive$/ },
+  ])("holds up no other $what", async ({ narrowed, whole }) => {
+    const { t, held, waiting, letGo } = slowRig(NEURA.domain, ["graph.river", "graph.find"]);
+    held.on = false;
+    await opened();
+    held.on = true;
+    // It moved: its top is read again before it is known where a hit stands.
+    act(() => t.emit([]));
+    await waitFor(() => expect(waiting.length).toBeGreaterThan(0));
+    if (narrowed) {
+      fireEvent.click(bar());
+      for (const other of ["neuradrive", "makidrive"]) fireEvent.click(chip(other));
+    }
+    await ask();
+    if (narrowed) expect(found().queryByText(STILL)).toBeNull();
+    else expect(found().getByText(STILL)).toBeInTheDocument();
+    if (narrowed) expect(found().getByText(whole)).toBeInTheDocument();
+    await letGo();
+    await waitFor(() => expect(found().getByText(whole)).toBeInTheDocument());
+  });
+
+  it("takes nothing from an answer that stands when it is asked again", async () => {
+    const { t, held, waiting, letGo } = slowRig(NEURA.domain);
+    held.on = false;
+    await opened();
+    await answered();
+    await waitFor(() => expect(found().getByText("28 in 3 drives")).toBeInTheDocument());
+    held.on = true;
+    act(() => t.emit([]));
+    await waitFor(() => expect(waiting).toHaveLength(1), { timeout: 2000 });
+    await act(() => new Promise((then) => setTimeout(then, TOGETHER_MS + 100)));
+    expect(found().getByText("28 in 3 drives")).toBeInTheDocument();
+    expect(found().queryByText(STILL)).toBeNull();
+    await letGo();
+  });
+
+  it("takes no row from a table of numbers either", async () => {
+    const { t, held, waiting, letGo } = slowRig(NEURA.domain, ["graph.cypher"], (operation) => {
+      if (operation !== "graph.cypher") return undefined;
+      const cell = { kind: "number", text: "7", nodes: [], truncated: false };
+      return { columns: ["count(n)"], rows: [[cell]], truncated: false, elapsed_ms: 1 };
+    });
+    held.on = false;
+    await opened();
+    fireEvent.click(bar());
+    fireEvent.change(bar(), { target: { value: "MATCH (n) RETURN count(n)" } });
+    run(await editor());
+    await waitFor(() => expect(stone()).not.toBeNull());
+    await waitFor(() => expect(found().getByText("3 rows")).toBeInTheDocument());
+    held.on = true;
+    act(() => t.emit([]));
+    await waitFor(() => expect(waiting).toHaveLength(1), { timeout: 2000 });
+    await act(() => new Promise((then) => setTimeout(then, TOGETHER_MS + 100)));
+    expect(found().getByText("3 rows")).toBeInTheDocument();
+    expect(found().queryByText(STILL)).toBeNull();
+    await letGo();
+  });
+
+  describe("the whole answer", () => {
+    const QUESTION = {
+      text: "harbor",
+      mode: "best" as const,
+      drives: null,
+      hidden: [] as string[],
+      under: null,
+      kind: null,
+      priorities: [],
+      tags: [],
+      properties: [],
+      limit: 100,
+    };
+    const said = ({ hits, count, drives, failed, away }: AtlasFound) => ({
+      hits: hits.map(({ id }) => id),
+      count,
+      drives,
+      failed,
+      away,
+    });
+    const atlasOf = (t: RiverTransport) => new Atlas(createCoreClient(t), RIVER_DRIVES);
+
+    /** `many` files of one drive off the map, better and worse ones in turns with the others'. */
+    const files = (input: GraphSearchInput, many: number, first: number) => {
+      const from = Number(input.after ?? 0);
+      const all = Array.from({ length: many }, (_, at) => ({
+        score: 10_000 - at * 10 - first,
+        reasons: ["words"],
+        title: [{ text: `File ${at}`, hit: false }],
+        passage: [],
+        placed: null,
+        file: {
+          entry: `e${at}`,
+          folder: "",
+          link: `keeper://d/${input.target.domain}/file/e${at}`,
+        },
+      }));
+      const to = from + (input.limit ?? 100);
+      return {
+        ...searchNodes({ ...input, text: "zzzz", after: undefined }),
+        hits: all.slice(from, to),
+        count: many,
+        next: to < many ? String(to) : null,
+      };
+    };
+
+    it("is page by page what it is with no slow drive", async () => {
+      const answer = (operation: string, input: unknown) => {
+        if (operation !== "graph.search") return undefined;
+        const { domain } = (input as GraphSearchInput).target;
+        const at = RIVER_DRIVES.findIndex((drive) => drive.domain === domain);
+        return files(input as GraphSearchInput, domain === TG.domain ? 230 : 120, at);
+      };
+      const { t, held, waiting, letGo } = slowRig(NEURA.domain, ["graph.search"], answer);
+      const all = async (atlas: Atlas, soFar?: SoFar<AtlasFound>) => {
+        const pages: AtlasFound[] = [];
+        let after: string | null = null;
+        do {
+          const page: AtlasFound = await atlas.searchAll({ ...QUESTION, after }, soFar);
+          pages.push(page);
+          after = page.next;
+        } while (after !== null);
+        return pages;
+      };
+      held.on = false;
+      const plain = await all(atlasOf(t));
+      expect(plain.length).toBeGreaterThan(3);
+      held.on = true;
+      const parts: AtlasFound[] = [];
+      const slow = all(atlasOf(t), (part) => parts.push(part));
+      await waitFor(() => expect(parts).toHaveLength(1));
+      expect(waiting).toHaveLength(1);
+      expect(parts[0]).toMatchObject({ slow: [NEURA.domain], next: null });
+      expect(parts[0].hits).toHaveLength(100);
+      await letGo();
+      const whole = await slow;
+      expect(whole.map(said)).toEqual(plain.map(said));
+      expect(whole.map(({ next }) => next)).toEqual(plain.map(({ next }) => next));
+      // Of a first page alone, and never of what is whole.
+      expect(parts).toHaveLength(1);
+    });
+
+    it("has a folder of two drives once, though the part could not know", async () => {
+      const { t, held, letGo } = slowRig(NEURA.domain, ["graph.river", "graph.find"]);
+      const records = { ...QUESTION, text: "session records", mode: "words" as const };
+      held.on = false;
+      const plain = said(await atlasOf(t).searchAll(records));
+      held.on = true;
+      const parts: AtlasFound[] = [];
+      const slow = atlasOf(t).searchAll(records, (part) => parts.push(part));
+      await waitFor(() => expect(parts).not.toHaveLength(0));
+      expect(parts[0].hits.every(({ id }) => !id.includes("+"))).toBe(true);
+      await letGo();
+      const whole = said(await slow);
+      expect(whole).toEqual(plain);
+      expect(whole.hits.some((id) => id.includes("+"))).toBe(true);
+    });
+
+    it("keeps such a folder one while a drive that is not asked is slow", async () => {
+      const { t, held, letGo } = slowRig(HOME_DOMAIN.domain, ["graph.river", "graph.find"]);
+      const atlas = atlasOf(t);
+      const records = {
+        ...QUESTION,
+        text: "session records",
+        mode: "words" as const,
+        hidden: [driveKey(HOME_DOMAIN)],
+      };
+      held.on = false;
+      const plain = said(await atlas.searchAll(records));
+      held.on = true;
+      atlas.forget(HOME_DOMAIN);
+      expect(said(await atlas.searchAll(records, () => {}))).toEqual(plain);
+      await letGo();
+    });
+
+    it("does not ask a drive for its top again that had none", async () => {
+      const asked: string[] = [];
+      const t = rig({
+        answer: (operation, input) => {
+          if (operation !== "graph.river") return undefined;
+          if ((input as GraphSearchInput).target.domain !== NEURA.domain) return undefined;
+          asked.push(operation);
+          throw { code: "INTERNAL", reason: "storage", message: "no", retryable: true };
+        },
+      });
+      const atlas = atlasOf(t);
+      for (let i = 0; i < 3; i += 1) await atlas.searchAll(QUESTION, () => {});
+      expect(asked).toHaveLength(1);
+    });
+  });
+
+  it("holds up no other's rows of a query, and says what is wrong once all were heard", async () => {
+    const node = (domain: string) =>
+      searchNodes({ target: domain === TG.domain ? TG : NEURA, text: "harbor", mode: "words" })
+        .hits[0].placed as GraphPlacedNodeVm;
+    const { letGo } = slowRig(NEURA.domain, ["graph.cypher"], (operation, input) => {
+      if (operation !== "graph.cypher") return undefined;
+      const { target, check } = input as Cypher;
+      const none = { columns: ["n"], rows: [], truncated: false, elapsed_ms: 1 };
+      if (check === true) return none;
+      if (target.domain === HOME_DOMAIN.domain) {
+        const message = "There is no kind Boat here.";
+        return { ...none, problem: { message, start: 9, end: 13, replacement: null } };
+      }
+      return {
+        ...none,
+        rows: [[{ kind: "node", text: "it", nodes: [node(target.domain)], truncated: false }]],
+      };
+    });
+    await opened();
+    fireEvent.click(bar());
+    fireEvent.change(bar(), { target: { value: "MATCH (n:Boat) RETURN n" } });
+    run(await editor());
+    await waitFor(() => expect(stone()).not.toBeNull());
+    expect(found().getByText("Answer so far")).toBeInTheDocument();
+    expect(found().getByText("1 row")).toBeInTheDocument();
+    expect(found().getByText(STILL)).toBeInTheDocument();
+    expect(found().queryByText(/has no “Boat”/)).toBeNull();
+    await letGo();
+    await waitFor(() => expect(found().getByText("2 rows")).toBeInTheDocument());
+    expect(found().getByText("Answer")).toBeInTheDocument();
+    expect(found().queryByText(STILL)).toBeNull();
+    expect(found().getByText(/has no “Boat”/)).toBeInTheDocument();
   });
 });
 

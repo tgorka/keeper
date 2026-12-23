@@ -131,6 +131,25 @@ impl Homeserver {
         server
     }
 
+    /// The server an earlier run left in the run's folder, started again.
+    pub fn again(world: &World, synapse: &Path, port: u16, watcher: &Value) -> Self {
+        let mut server = Self {
+            programs: synapse.join("bin"),
+            folder: world.server.clone(),
+            port,
+            child: None,
+            watcher: watcher.as_str().expect("a token").to_owned(),
+            hands: 0,
+        };
+        server.up();
+        server
+    }
+
+    /// The administrator's access token, for [`Self::again`].
+    pub fn watcher(&self) -> &str {
+        &self.watcher
+    }
+
     /// `http://127.0.0.1:<port>`, as a person types it.
     pub fn address(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
@@ -334,9 +353,8 @@ impl Homeserver {
         )
     }
 
-    /// Every receipt anybody sent, from the server's own database: no request of its
-    /// administrator's answers that.
-    pub fn receipts(&self) -> Vec<Receipt> {
+    /// The server's own database, to read.
+    fn database(&self) -> rusqlite::Connection {
         let database = rusqlite::Connection::open_with_flags(
             self.folder.join("homeserver.db"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -345,6 +363,13 @@ impl Homeserver {
         database
             .busy_timeout(Duration::from_secs(10))
             .expect("a database that is in use");
+        database
+    }
+
+    /// Every receipt anybody sent, from the server's own database: no request of its
+    /// administrator's answers that.
+    pub fn receipts(&self) -> Vec<Receipt> {
+        let database = self.database();
         let mut receipts = database
             .prepare(
                 "SELECT receipt_type, user_id, event_id FROM receipts_linearized \
@@ -359,6 +384,27 @@ impl Homeserver {
             })
         });
         receipts.expect("its receipts").flatten().collect()
+    }
+
+    /// What the server holds of `user`'s drafts, by their rooms: anybody who runs it
+    /// reads them there.
+    pub fn drafts(&self, user: &str) -> Vec<(String, String)> {
+        let database = self.database();
+        let mut held = database
+            .prepare(
+                "SELECT room_id, content FROM room_account_data \
+                 WHERE user_id = ?1 AND account_data_type = 'dev.keeper.draft'",
+            )
+            .expect("its account data");
+        let held = held.query_map([user], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        });
+        let held = held.expect("its account data").flatten();
+        held.map(|(room, content)| {
+            let content: Value = serde_json::from_str(&content).unwrap_or_default();
+            (room, text(&content, "body"))
+        })
+        .collect()
     }
 
     /// Give the account `user` a name to show.

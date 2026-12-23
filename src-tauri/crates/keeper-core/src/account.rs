@@ -86,6 +86,10 @@ mod inbox_owners;
 pub(crate) mod lifetime;
 // Whether a bridge made a room, and who is a stand-in: one answer for all of it.
 pub(crate) mod bridged;
+// What the server must not get to read, whatever it says of a room, and how what it
+// has of that comes back.
+pub(crate) mod sealed;
+pub(crate) mod unsent;
 // Starting an account's sync again after it failed, ever more rarely.
 mod pacing;
 // Starting and stopping an account's sync, whatever the SDK does.
@@ -397,18 +401,26 @@ fn outbox_snapshot(data_dir: &Path, account_id: &str, room_id: &str) -> OutboxVm
             }
         })
         .collect();
-    OutboxVm { rows }
+    OutboxVm {
+        rows,
+        silent: false,
+    }
 }
 
-/// Emit one outbox snapshot for `(account_id, room_id)` into `sink`. Returns `false`
-/// when the sink is closed so the producer stops (Story 8.3).
+/// Emit one outbox snapshot for `(account_id, room_id)` into `sink`, and whether the
+/// account of `client` sends anything at all. Returns `false` when the sink is closed so
+/// the producer stops (Story 8.3).
 fn emit_outbox_snapshot(
+    client: &Client,
     data_dir: &Path,
     account_id: &str,
     room_id: &str,
     sink: &OutboxSink,
 ) -> bool {
-    sink(outbox_snapshot(data_dir, account_id, room_id))
+    sink(OutboxVm {
+        silent: !client.send_queue().is_enabled(),
+        ..outbox_snapshot(data_dir, account_id, room_id)
+    })
 }
 
 /// The interval between Undo-Send scheduler ticks (Story 8.3). Small enough that a
@@ -520,7 +532,10 @@ async fn run_outbox_scheduler(
             }
             let place = goes_to(&client, &parsed_room, &row).await;
             let stuck = match &place {
-                Ok(_) => None,
+                // Said by the dispatch itself, below, and still so until it goes.
+                Ok(_) => row
+                    .stuck
+                    .filter(|stuck| matches!(stuck, HeldStuck::NotEncrypted | HeldStuck::NotSure)),
                 Err(CoreError::Send(SendError::TargetNotFound)) => Some(HeldStuck::AnsweredGone),
                 Err(_) => Some(HeldStuck::AnsweredUnread),
             };
@@ -588,6 +603,23 @@ async fn run_outbox_scheduler(
                     let failures = backoff.get(&row.id).map_or(1, |(n, _)| n.saturating_add(1));
                     let wait_ms = outbox_retry_delay_ms(failures);
                     backoff.insert(row.id.clone(), (failures, now.saturating_add(wait_ms)));
+                    let why = match &e {
+                        CoreError::Send(SendError::NotEncrypted) => Some(HeldStuck::NotEncrypted),
+                        CoreError::Send(SendError::NotSure) => Some(HeldStuck::NotSure),
+                        _ => None,
+                    };
+                    let [.., apart] = STAGED_IN;
+                    let looked_at = row.attachment.as_ref().is_some_and(|file| {
+                        !Path::new(&file.path).starts_with(data_dir.join(apart))
+                    });
+                    if let Some(why) = why.filter(|why| looked_at || stuck != Some(*why)) {
+                        match hold_back(&data_dir, &row, why) {
+                            Ok(()) => changed = true,
+                            Err(e) => {
+                                tracing::warn!(account_id = %account_id, error = %e, "outbox scheduler: could not keep why a message is held");
+                            }
+                        }
+                    }
                     tracing::warn!(account_id = %account_id, error = %e, failures, wait_ms, "outbox scheduler: dispatch failed; will retry");
                 }
             }
@@ -749,14 +781,45 @@ async fn shown_reply(
 
 /// The folders held attachments' copies are staged in (Story 101.3), under the data
 /// directory: for the room, and for what needs a thread ([`registry::OutboxRow::needs_thread`]).
-/// A keeper from before threads clears the first of what its own outbox does not name.
-const STAGED_IN: [&str; 2] = ["outbox-files", "thread-files"];
+/// A keeper from before threads clears the first of what its own outbox does not name, and
+/// one from before companion E05 the second: what is held back ([`hold_back`]) is in a third.
+const STAGED_IN: [&str; 3] = ["outbox-files", "thread-files", "sealed-files"];
 
 /// Where a held attachment's copy is staged: one folder per held row.
 fn staging_dir(data_dir: &Path, row: &registry::OutboxRow) -> PathBuf {
-    let [room, thread] = STAGED_IN;
+    let [room, thread, _] = STAGED_IN;
     let within = if row.needs_thread() { thread } else { room };
     data_dir.join(within).join(&row.id)
+}
+
+/// `row` must not leave, for `why`: it waits where an earlier keeper does not look, which
+/// would send it, or clear its file away ([`registry::hold_back`]).
+fn hold_back(data_dir: &Path, row: &registry::OutboxRow, why: HeldStuck) -> Result<(), CoreError> {
+    let mut file = row.attachment.clone();
+    let mut moved = None;
+    if let Some(held) = &mut file {
+        let [.., apart] = STAGED_IN;
+        let from = Path::new(&held.path).parent().map(Path::to_path_buf);
+        let to = data_dir.join(apart).join(&row.id);
+        if let Some(from) = from.filter(|from| *from != to) {
+            let made = std::fs::create_dir_all(data_dir.join(apart));
+            match made.and_then(|()| std::fs::rename(&from, &to)) {
+                Ok(()) => {
+                    held.path = to.join(&held.filename).to_string_lossy().into_owned();
+                    moved = Some((to, from));
+                }
+                // It is found where it is as long as no earlier keeper clears it away.
+                Err(error) => {
+                    tracing::warn!(%error, "outbox: a held file stays where an earlier keeper looks");
+                }
+            }
+        }
+    }
+    let held = registry::hold_back(data_dir, &row.id, why, file.as_ref());
+    if let (Err(_), Some((now, before))) = (&held, moved) {
+        let _ = std::fs::rename(now, before);
+    }
+    held
 }
 
 /// Remove a staged copy and its row's folder once it is of no use. Best-effort: a
@@ -3468,7 +3531,14 @@ impl AccountManager {
 
     /// Hold `row` in the durable `outbox` whole (Stories 8.3, 101.3) and notify
     /// the account's outbox broadcast. The body is never logged.
+    ///
+    /// What could not leave now is not held to be refused later: the person is told at
+    /// once ([`sealed::check`]), and nothing is kept that an earlier keeper would send.
     async fn hold_row(&self, data_dir: &Path, row: &registry::OutboxRow) -> Result<(), CoreError> {
+        let room = RoomId::parse(&row.room_id).map_err(|_| SendError::RoomNotFound)?;
+        if let Ok(room) = self.room_for(&row.account_id, &room).await {
+            sealed::check(&room).await?;
+        }
         registry::insert_held(data_dir, row)?;
         self.notify_outbox(&row.account_id).await;
         tracing::info!(account_id = %row.account_id, room_id = %row.room_id, reply = row.reply_to.is_some(), attachment = row.attachment.is_some(), "send held in undo-send window");
@@ -3712,7 +3782,7 @@ impl AccountManager {
         // Activate the account if needed, reusing the live handle, then take a receiver
         // on its outbox broadcast and a clone of its subs map — all under the manager
         // lock so a concurrent subscribe cannot build a second Client/SyncService.
-        let (mut receiver, subs_arc) = {
+        let (mut receiver, subs_arc, client) = {
             let mut accounts = self.accounts.lock().await;
             if !accounts.contains_key(account_id) {
                 let (
@@ -3765,7 +3835,11 @@ impl AccountManager {
             let handle = accounts.get(account_id).ok_or_else(|| {
                 CoreError::Internal("account handle vanished after activation".to_owned())
             })?;
-            (handle.outbox_tx.subscribe(), handle.outbox_subs.clone())
+            (
+                handle.outbox_tx.subscribe(),
+                handle.outbox_subs.clone(),
+                handle.client.clone(),
+            )
         };
 
         let subscription_id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
@@ -3777,7 +3851,8 @@ impl AccountManager {
         let task = tokio::spawn(
             async move {
                 // Initial snapshot, then re-snapshot on every broadcast signal.
-                if !emit_outbox_snapshot(&data_dir, &account_id_task, &room_id_task, &sink) {
+                if !emit_outbox_snapshot(&client, &data_dir, &account_id_task, &room_id_task, &sink)
+                {
                     reaper_subs.lock().await.remove(&subscription_id);
                     return;
                 }
@@ -3785,6 +3860,7 @@ impl AccountManager {
                     match receiver.recv().await {
                         Ok(OutboxChange) => {
                             if !emit_outbox_snapshot(
+                                &client,
                                 &data_dir,
                                 &account_id_task,
                                 &room_id_task,
@@ -3796,6 +3872,7 @@ impl AccountManager {
                         // A lagged receiver just re-snapshots from authoritative rows.
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             if !emit_outbox_snapshot(
+                                &client,
                                 &data_dir,
                                 &account_id_task,
                                 &room_id_task,
@@ -5752,9 +5829,7 @@ impl AccountManager {
         let room_id: OwnedRoomId =
             RoomId::parse(room_id).map_err(|_| TimelineError::RoomNotFound)?;
         let room = self.room_for(account_id, &room_id).await?;
-        drafts::mirror_draft(account_id, &room, body)
-            .await
-            .map_err(|e| CoreError::Internal(e.to_string()))
+        drafts::mirror_draft(account_id, &room, body).await
     }
 
     /// Clear `(account_id, room_id)`'s draft mirror (Story 7.2): tombstone the
@@ -5773,9 +5848,7 @@ impl AccountManager {
         let room_id: OwnedRoomId =
             RoomId::parse(room_id).map_err(|_| TimelineError::RoomNotFound)?;
         let room = self.room_for(account_id, &room_id).await?;
-        drafts::clear_draft_mirror(account_id, &room)
-            .await
-            .map_err(|e| CoreError::Internal(e.to_string()))
+        drafts::clear_draft_mirror(account_id, &room).await
     }
 
     /// Read `(account_id, room_id)`'s remote draft from the account-data mirror
@@ -5788,15 +5861,14 @@ impl AccountManager {
     /// body is never logged.
     pub async fn load_remote_draft(
         &self,
+        platform: &Arc<dyn Platform>,
         account_id: &str,
         room_id: &str,
     ) -> Result<Option<RemoteDraftVm>, CoreError> {
         let room_id: OwnedRoomId =
             RoomId::parse(room_id).map_err(|_| TimelineError::RoomNotFound)?;
         let room = self.room_for(account_id, &room_id).await?;
-        drafts::load_remote_draft(&room)
-            .await
-            .map_err(|e| CoreError::Internal(e.to_string()))
+        drafts::load_remote_draft(&room, account_id, &platform.data_dir()?).await
     }
 
     /// Subscribe to live remote draft edits across every account (Story 7.2,
@@ -6346,39 +6418,16 @@ async fn activate(
     let notify_handler =
         notify::register_notify_handler(&client, account_id, platform.clone(), notify_config);
 
-    // Archive-first back-pagination enablement (Story 5.6, FR-17). Subscribe the
-    // SDK event cache once here — alongside the archive/redaction handlers and
-    // BEFORE `sync.start()` — so every synced batch (from the very first one)
-    // persists continuously into the on-disk `SqliteEventCacheStore` that
-    // `.sqlite_store()` already provisions in the sdk dir (SPINE persisted-event-
-    // cache storage rule: NFR-1–4 → event cache). `Timeline::paginate_backwards`
-    // then serves older events from local disk first — instant and offline —
-    // reaching the homeserver only at the true gap. `TimelineBuilder::build()`
-    // would otherwise call this lazily on first room open, so without it only
-    // rooms opened this session would persist; subscribing at activation closes
-    // that gap for any Chat. `subscribe()` is idempotent (`get_or_init`), so the
-    // later lazy call is a no-op.
-    //
-    // `subscribe()` spawns SDK-internal background tasks (room-updates writer,
-    // auto-shrink, redecryptor, thread-subscriber) held on the `Client` and
-    // aborted when its last clone drops — not by an explicit teardown in
-    // `shutdown()`. On sign-out `shutdown()` stops sync first (awaited), which
-    // quiesces the room-updates writer before `sign_out_cleanup` removes the sdk
-    // dir; tightening that ordering for the event-cache tasks is tracked as
-    // deferred work.
-    //
-    // Archive-first pagination is an enhancement, not a precondition for a usable
-    // account: a subscribe failure degrades to homeserver-only back-pagination
-    // rather than failing activation (mirrors the infallibly-registered
-    // archive/redaction handlers). In matrix-sdk 0.19 this is effectively
-    // unreachable — `subscribe()` only errors on an already-dropped client.
-    if let Err(e) = client.event_cache().subscribe() {
-        tracing::warn!(
-            account_id = %account_id,
-            error = %e,
-            "event cache subscribe failed; falling back to homeserver-only pagination"
-        );
-    }
+    // Before anything opens a room's queue: nothing leaves until `start_sending`, below.
+    client.send_queue().set_enabled(false).await;
+
+    // Archive-first back-pagination (Story 5.6, FR-17): the SDK's event cache takes in
+    // every batch from the first sync on and keeps it in the `SqliteEventCacheStore`
+    // that `.sqlite_store()` provisions in the sdk dir, so `Timeline::paginate_backwards`
+    // serves older events from this device first, offline too. The SDK turns that on
+    // with the client (`tests/event_cache_pagination.rs` holds it to that). Its tasks end
+    // with the client's last clone; `shutdown()` stops the sync first, which quiets the
+    // one that writes before `sign_out_cleanup` removes the sdk dir.
 
     // Re-persist the Keychain blob whenever the SDK rotates the session tokens,
     // so the (one-time-use) rotated OAuth refresh token survives a restart. A
@@ -6399,8 +6448,10 @@ async fn activate(
 
     // Enable the persistent send queue once at activation: this reloads any
     // unsent requests persisted by a prior process and respawns their tasks
-    // (force-quit resilience). Idempotent.
-    client.send_queue().set_enabled(true).await;
+    // (force-quit resilience). Idempotent. Where it is not sure that they go out
+    // encrypted, it stays off: whoever sends is told, and it is tried again then and at
+    // each reconnect.
+    let _ = sealed::start_sending(&client).await;
 
     let sync = std::sync::Arc::new(sync);
     let member_reader = members::read_small_rooms(&client, &sync);
@@ -6414,13 +6465,29 @@ async fn activate(
     // mutations are low-frequency and every subscriber re-reads authoritative rows, so
     // a `Lagged` receiver only re-snapshots.
     let (outbox_tx, _) = tokio::sync::broadcast::channel::<OutboxChange>(64);
+    //
+    // Beside it, and gone with it, the drafts are taken back that the server must not
+    // have (companion E05).
+    let held = run_outbox_scheduler(
+        client.clone(),
+        account_id.to_owned(),
+        platform.clone(),
+        outbox_tx.clone(),
+    );
+    let drafts = platform
+        .data_dir()
+        .map(|data_dir| unsent::watch(&client, account_id.to_owned(), data_dir));
+    // And where the account sends nothing, it is tried again, and whoever shows what is
+    // held says so.
+    let changed = outbox_tx.clone();
+    let trying = sealed::keep_trying(client.clone(), move || drop(changed.send(OutboxChange)));
     let outbox_scheduler = tokio::spawn(
-        run_outbox_scheduler(
-            client.clone(),
-            account_id.to_owned(),
-            platform.clone(),
-            outbox_tx.clone(),
-        )
+        async move {
+            match drafts {
+                Ok(drafts) => drop(tokio::join!(held, trying, drafts)),
+                Err(_) => drop(tokio::join!(held, trying)),
+            }
+        }
         .instrument(tracing::info_span!("outbox_scheduler", account_id = %account_id)),
     );
 

@@ -5,10 +5,15 @@
 # keeperd and keeper-cli where a program drafts a message.
 #
 #   scripts/messages-e2e.sh --synapse /path/to/matrix-synapse [--port 8448]
-#                           [--answers 100]
+#                           [--answers 100] [--older /path/to/messages_e2e]
 #
 # The first thing that is not so ends the run. --answers only answers invitations,
 # that many times: a sync that crosses the join shows itself once in a while.
+#
+# --older names the driver as another build of keeper has it (built in a checkout of
+# that version: cargo build -p keeperd --example messages_e2e). After the steps the two
+# then open the same people's data in turns, the older first: what one leaves behind
+# (keys, rooms, a draft, sends that wait) the next has to find, forward and back again.
 #
 # --synapse names the folder that holds bin/synapse_homeserver, as the package
 # matrix-synapse of nixpkgs has it:
@@ -29,12 +34,13 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SANDBOX="$REPO_ROOT/src-tauri/crates/keeper-t3/probe/sandbox.sh"
-synapse="" port=8448 more=()
+synapse="" older="" port=8448 more=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --synapse) synapse="${2:-}"; shift 2 ;;
     --port) port="${2:-}"; shift 2 ;;
     --answers) more+=(--answers "${2:-}"); shift 2 ;;
+    --older) older="$(readlink -f -- "${2:-}")"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -49,6 +55,7 @@ esac
 for program in synapse_homeserver register_new_matrix_user; do
   [ -x "$synapse/bin/$program" ] || { echo "no $program in $synapse/bin" >&2; exit 2; }
 done
+[ -z "$older" ] || [ -x "$older" ] || { echo "no driver of an older build: $older" >&2; exit 2; }
 command -v bwrap >/dev/null || { echo "bubblewrap (bwrap) is not here: the run needs its sandbox" >&2; exit 2; }
 
 cd "$REPO_ROOT/src-tauri"
@@ -56,6 +63,8 @@ kept="$PWD/target/messages-e2e"
 run="$kept/home"
 rm -rf "$kept"
 mkdir -p "$run/bin"
+# A copy: the older one may stand where this build goes.
+if [ -n "$older" ]; then cp "$older" "$kept/older"; fi
 
 # Everything is built outside, where cargo may write, and copied into the
 # sandbox's home, which hides the checkout.
@@ -82,13 +91,33 @@ rm "$kept"/*.json
 # keeperd starts its window through it.
 ln -s "$(readlink -f "$(command -v bash)")" "$run/bin/bash"
 
+drive() {
+  SANDBOX_HOME="$1" "$SANDBOX" --setenv KEEPER_MESSAGES_E2E sandbox \
+    /home/user/bin/messages_e2e --synapse "$synapse" --port "$port" "${@:2}"
+}
 status=0
-SANDBOX_HOME="$run" "$SANDBOX" --setenv KEEPER_MESSAGES_E2E sandbox \
-  /home/user/bin/messages_e2e --synapse "$synapse" --port "$port" "${more[@]}" || status=$?
+drive "$run" "${more[@]}" || status=$?
+
+if [ "$status" -eq 0 ] && [ -n "$older" ]; then
+  turns="$kept/turns"
+  mkdir -p "$turns/bin"
+  turn=0
+  for driver in "$kept/older" "$run/bin/messages_e2e" "$kept/older" "$run/bin/messages_e2e"; do
+    turn=$((turn + 1))
+    cp "$driver" "$turns/bin/messages_e2e"
+    if [ "$driver" = "$kept/older" ]; then whose="the older build"; else whose="this build"; fi
+    printf '\n==== turn %s on the same data: %s\n' "$turn" "$whose"
+    drive "$turns" --kept yes || status=$?
+    mv "$turns/logs" "$kept/turn-$turn"
+    [ "$status" -eq 0 ] || break
+  done
+  if [ "$status" -eq 0 ]; then rm -rf "$turns"; fi
+fi
 
 # The logs stay; the sandbox's home goes, unless something in it says why the
 # run failed.
 if [ -d "$run/logs" ]; then cp "$run"/logs/* "$kept/"; fi
+rm -f "$kept/older"
 if [ "$status" -eq 0 ]; then
   rm -rf "$run"
   echo "the logs and timings: $kept"

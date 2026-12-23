@@ -192,7 +192,7 @@ tokio-rustls = { workspace = true }
 # The timeline tests' event-cache store that can pause a page under the
 # cache's lock: the `EventCacheStore` trait and its in-memory store, which
 # `matrix-sdk` does not re-export. Already in the tree through it.
-matrix-sdk-base = "0.19"
+matrix-sdk-base = "0.20.1"
 # The container move's tests (Epic 98) move real directories; already in the
 # graph through keeper-sync.
 tempfile = { workspace = true }

@@ -1529,6 +1529,7 @@ pub(crate) fn to_ipc_error(err: CoreError) -> IpcError {
             SendError::RoomNotFound
             | SendError::NoOpenTimeline
             | SendError::EchoNotFound
+            | SendError::NotSure
             | SendError::Dispatch(_)
             | SendError::Upload(_),
         ) => (IpcErrorCode::SendFailed, true),
@@ -1538,7 +1539,10 @@ pub(crate) fn to_ipc_error(err: CoreError) -> IpcError {
         // Same `SendFailed` code, `false`. The empty-body guard exists so the
         // frontend's catch retains the draft rather than clearing unsent text.
         CoreError::Send(
-            SendError::TargetNotFound | SendError::NotEditable | SendError::EmptyBody,
+            SendError::TargetNotFound
+            | SendError::NotEditable
+            | SendError::EmptyBody
+            | SendError::NotEncrypted,
         ) => (IpcErrorCode::SendFailed, false),
         // Any verification failure (crypto not ready / flow not found / SDK action
         // failure) is retriable: the user can restart verification.
@@ -2691,7 +2695,7 @@ pub async fn load_remote_draft(
 ) -> Result<Option<RemoteDraftVm>, IpcError> {
     state
         .accounts
-        .load_remote_draft(&account_id, &room_id)
+        .load_remote_draft(&state.platform, &account_id, &room_id)
         .await
         .map_err(to_ipc_error)
 }

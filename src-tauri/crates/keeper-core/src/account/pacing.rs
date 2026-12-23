@@ -2,11 +2,11 @@
 //!
 //! # The fault upstream
 //!
-//! matrix-sdk-ui 0.19.1, `sync_service.rs`, its offline mode, to be reported. A sync
+//! matrix-sdk-ui, `sync_service.rs`, its offline mode, in 0.19.1 and, but for a server
+//! that no longer knows the account's token, still in 0.20.1; to be reported. A sync
 //! that failed is started again as soon as the server answers `/versions`. A server
-//! that is there and refuses, as one does that no longer knows the account's token,
-//! answers that at once: both syncs are started and refused again, many times a second,
-//! for as long as keeper runs.
+//! that is there and refuses answers that at once: both syncs are started and refused
+//! again, many times a second, for as long as keeper runs.
 //!
 //! # What is done here
 //!
@@ -36,7 +36,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::Instrument as _;
 
-use super::stopping;
+use super::{sealed, stopping};
 
 /// How long a sync runs that was no failure from the start. A server that has nothing
 /// to say lets each request wait for longer than this.
@@ -153,8 +153,11 @@ async fn run(client: Client, sync: Arc<SyncService>, wanted: Wanted) {
         match state {
             State::Running if again => {
                 pace.started(Instant::now());
-                client.send_queue().set_enabled(true).await;
-                tracing::info!("reconnected: send queue re-enabled and unsent requests respawned");
+                if sealed::start_sending(&client).await.is_ok() {
+                    tracing::info!(
+                        "reconnected: send queue re-enabled and unsent requests respawned"
+                    );
+                }
             }
             State::Error(error) => {
                 let pause = pace.failed(Instant::now());

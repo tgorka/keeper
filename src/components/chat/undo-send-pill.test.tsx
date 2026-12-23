@@ -6,7 +6,7 @@ vi.mock("@/lib/ipc/client", () => ({
   cancelHeldSend: vi.fn(() => Promise.resolve({ line: "", reply: null, attachment: null })),
 }));
 
-import { UndoSendPill } from "@/components/chat/undo-send-pill";
+import { SENDS_NOTHING, UndoSendPill } from "@/components/chat/undo-send-pill";
 import type { HeldSendVm } from "@/lib/ipc/client";
 import { cancelHeldSend } from "@/lib/ipc/client";
 import { composerStore } from "@/lib/stores/composer";
@@ -98,6 +98,8 @@ describe("UndoSendPill", () => {
   it.each([
     ["answeredGone", /^Not sent: .* is gone/],
     ["answeredUnread", /^Not sent yet: .* keeps trying/],
+    ["notEncrypted", /^Not sent: .* made encrypted, .* could read this/],
+    ["notSure", /^Not sent yet: .* goes out encrypted\. It keeps trying/],
   ] as const)("says why a reply cannot leave, counts nothing, and offers Undo: %s", async (stuck, why) => {
     act(() => {
       const row = { ...held("id1", -5_000), stuck };
@@ -108,6 +110,17 @@ describe("UndoSendPill", () => {
     expect(screen.queryByText(/Sending in/)).toBeNull();
     fireEvent.click(screen.getByTestId("undo-send-button"));
     await waitFor(() => expect(mockCancel).toHaveBeenCalledWith("acctA", "!r1", "id1", null));
+  });
+
+  it("says that an account sends nothing, with nothing held too, until it does again", () => {
+    render(<Conversation />);
+    expect(screen.queryByRole("status")).toBeNull();
+    act(() => outboxStore.getState().setSilent("acctB", true));
+    expect(screen.queryByRole("status")).toBeNull();
+    act(() => outboxStore.getState().setSilent("acctA", true));
+    expect(screen.getByRole("status")).toHaveTextContent(SENDS_NOTHING);
+    act(() => outboxStore.getState().setSilent("acctA", false));
+    expect(screen.queryByRole("status")).toBeNull();
   });
 
   it("clicking Undo cancels the held send and restores the returned body", async () => {

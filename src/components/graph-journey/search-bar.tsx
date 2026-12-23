@@ -98,8 +98,9 @@ export function announced(answer: SearchAnswer | null): string {
   // Else the stone's own sentences say it.
   if (answer.nowhere) return answer.away.length === 0 ? "" : awaited(answer.away);
   if (answer.count === 0) return nothingFound(answer);
-  if (answer.question.how === "cypher") return plural(answer.count, "row", "rows");
-  return `${counted(answer)} found ${whereFound(answer.drives)}`;
+  const far = answer.slow.length === 0 ? "" : " so far";
+  if (answer.question.how === "cypher") return plural(answer.count, "row", "rows") + far;
+  return `${counted(answer)} found${far} ${whereFound(answer.drives)}`;
 }
 
 /** One filter that is on: what it is called, and the question without it. */
@@ -669,7 +670,9 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
             )}
           </span>
           <span className="journey-search-end" data-grow="end">
-            {waiting && <span className="journey-search-waiting">Searching…</span>}
+            {(waiting || (answer !== null && answer.slow.length > 0)) && (
+              <span className="journey-search-waiting">Searching…</span>
+            )}
             {empty && limited === null ? <kbd className="journey-kbd">{chord}</kbd> : clear}
           </span>
         </div>

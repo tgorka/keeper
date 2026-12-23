@@ -5,14 +5,19 @@
 //! file is still wanted as its row is now, what a failure means for the files
 //! after it, which files were refused already, and the end of the domain while
 //! one was on its way.
+//!
+//! Nobody opened what it brings, so nobody misses it: once no file has those
+//! bytes any more, as when the note was written anew, [`Files::tidy`] lets them
+//! go. What a person or an agent opened is theirs and stays.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use keeper_files_api::local::LocalRefusal;
 use keeper_files_api::rows::{Entry, Lifecycle};
 use keeper_ports::{LinkState, ReplicaError, CREDENTIAL_REFUSED};
+use serde_json::json;
 
 use crate::{Files, FilesError, Target};
 
@@ -22,6 +27,13 @@ type Key = (String, String);
 /// So often a file may come to nothing by what may be its own fault, before it
 /// is taken for refused.
 const DOUBTS: u8 = 5;
+
+/// How long a body stays that no file has any more: the rows may come back in a
+/// moment, as when the replica is filled anew.
+const UNNAMED: i64 = 60 * 60 * 1000;
+
+/// So many bodies go at a time, a few hundredths of a second.
+const GOING: usize = 32;
 
 /// The files a server refused, each by itself: they are not asked for again
 /// until their row changes. It is the memory of whoever keeps it, and of the
@@ -114,18 +126,31 @@ impl Files {
         if held.is_some() {
             return Ok(Outcome::Here);
         }
-        let got = self.get(&Target::Entry(sought.entry.to_owned()), &mut |_| {});
+        // Written down before it is here: whoever opens it meanwhile takes it.
+        self.local_store().set_brought(sought.content_id)?;
+        let target = Target::Entry(sought.entry.to_owned());
+        let got = self.obtain(&target, &mut |_| {}, &|_| {});
         if !self.is_there() {
             self.clear_away(sought.content_id);
             return Ok(Outcome::Left);
         }
         let error = match got {
-            Ok(_) => {
+            Ok(got) => {
                 refusals.of(token).doubts.remove(&key);
+                // Somebody else fetched it in the same moment: it is theirs.
+                if !got.fetched {
+                    self.now_theirs(sought.content_id);
+                }
                 return Ok(Outcome::Fetched);
             }
             Err(error) => error,
         };
+        // What came of it in part goes as the body would. A body that is here all
+        // the same is somebody's: a labelled file's never counts as held.
+        let there = self.cache().path(sought.content_id)?.is_file();
+        if there {
+            self.now_theirs(sought.content_id);
+        }
         // Its path is the person's: never in a log.
         tracing::debug!(entry = %sought.entry, "files: a file was not fetched");
         Ok(match after(&error, link()) {
@@ -147,6 +172,85 @@ impl Files {
             After::Away => Outcome::Away,
             After::Over => Outcome::Left,
         })
+    }
+
+    /// Deletes the bodies [`Files::bring`] put into the cache that no live file
+    /// of the domain has had for an hour, unless somebody opened one meanwhile
+    /// or it waits to be sent; how many. To be asked now and then, as long as
+    /// `goes_on` says so: a body is only marked the first time. Whoever is
+    /// reading one reads on. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// This device's own rows cannot be read. Nothing is deleted that they were
+    /// not asked about.
+    pub fn tidy(&self, goes_on: &dyn Fn() -> bool) -> Result<usize, FilesError> {
+        // A replica that is not linked may be one that was never filled.
+        if !self.is_there() || self.source.replica.state().link != LinkState::Connected {
+            return Ok(0);
+        }
+        let (local, now) = (self.local_store(), self.now());
+        let queued = self.pending()?;
+        let queued: HashSet<String> = queued.into_iter().map(|put| put.content_id).collect();
+        let (mut marked, mut going) = (Vec::new(), Vec::new());
+        for (content_id, since) in local.brought()? {
+            if !goes_on() {
+                return Ok(0);
+            }
+            if queued.contains(&content_id) || self.is_named(&content_id)? {
+                if since.is_some() {
+                    marked.push((content_id, None));
+                }
+                continue;
+            }
+            // A clock that was set back counts from now.
+            match since.filter(|since| *since <= now) {
+                None => marked.push((content_id, Some(now))),
+                Some(since) if now - since >= UNNAMED => going.push((content_id, since)),
+                Some(_) => {}
+            }
+        }
+        if !marked.is_empty() {
+            local.set_unnamed_since(&marked)?;
+        }
+        let mut gone = 0;
+        for some in going.chunks(GOING) {
+            if !goes_on() {
+                break;
+            }
+            gone += local.let_go(some, |content_id| self.delete_body(content_id))?;
+        }
+        Ok(gone)
+    }
+
+    /// Whether the cached body `content_id`, and what came of it in part, is no
+    /// more here.
+    fn delete_body(&self, content_id: &str) -> bool {
+        let Ok(body) = self.cache().path(content_id) else {
+            return true;
+        };
+        [body.with_extension("part"), body].iter().all(|file| {
+            match std::fs::remove_file(file) {
+                Ok(()) => true,
+                // It never came, or somebody emptied the cache.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(error) => {
+                    // It is tried again the next time, and holds up no other.
+                    tracing::warn!(%error, "files: a body nothing needs is still here");
+                    false
+                }
+            }
+        })
+    }
+
+    /// Whether a live file of the domain has the bytes `content_id`.
+    fn is_named(&self, content_id: &str) -> Result<bool, FilesError> {
+        let named = self.source.replica.query(
+            "SELECT id FROM files_entries WHERE domain = ? AND content_id = ? \
+             AND lifecycle = 'live' LIMIT 1",
+            &[json!(self.at().domain), json!(content_id)],
+        )?;
+        Ok(!named.is_empty())
     }
 
     /// Whether the domain's files state is the one that was opened, and the

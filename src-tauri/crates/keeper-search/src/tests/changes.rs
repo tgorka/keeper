@@ -64,6 +64,20 @@ fn every_change_reaches_the_answers_without_a_restart() {
     assert_eq!(asked.index().total, 1);
 }
 
+/// Every so often (each fifth of a second here), whether something changes or
+/// not, and not at the start.
+#[test]
+fn what_was_brought_for_it_and_is_needed_no_more_is_let_go_of() {
+    let world = World::new();
+    world.file(10, ROOT, "umowa.md", "Latarnia i umowa.");
+    let began = Instant::now();
+    let _asked = world.built(None);
+    let tidied = || world.bytes.tidied.load(Ordering::SeqCst);
+    until("it is asked for again", || tidied() == 3);
+    let (times, took) = (tidied(), began.elapsed());
+    assert!(took >= Duration::from_millis(200) * u32::try_from(times).expect("few"));
+}
+
 #[test]
 fn a_grant_taken_back_takes_everything_with_it() {
     let world = World::new();

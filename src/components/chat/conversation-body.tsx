@@ -565,6 +565,7 @@ export function ConversationBody({
     outboxStore.getState().hold(roomAccount, room);
     subscribeOutbox(roomAccount, room, (batch) => {
       if (!cancelled) {
+        outboxStore.getState().setSilent(roomAccount, batch.silent === true);
         outboxStore.getState().applySnapshot(roomAccount, room, batch.rows);
       }
     })

@@ -52,6 +52,8 @@ pub struct Bytes {
     lease: Mutex<Option<Lease>>,
     /// The entries that were wanted no more.
     let_go: Mutex<Vec<String>>,
+    /// How often what is needed no more was to go.
+    pub tidied: AtomicU64,
 }
 
 impl Bytes {
@@ -137,6 +139,10 @@ impl Texts for Bytes {
                 Poll::Pending
             }
         }
+    }
+
+    fn tidy(&self, _: &dyn Fn() -> bool) {
+        self.tidied.fetch_add(1, Ordering::SeqCst);
     }
 }
 

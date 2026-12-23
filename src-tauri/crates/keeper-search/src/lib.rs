@@ -151,6 +151,13 @@ pub trait Texts: Send + Sync {
     fn let_go(&self, entries: &[String]) {
         let _ = entries;
     }
+
+    /// Lets go of what was brought for the index and is no file's any more, as
+    /// long as `goes_on` says so. Asked every quarter of an hour, when nothing
+    /// else is to be done.
+    fn tidy(&self, goes_on: &dyn Fn() -> bool) {
+        let _ = goes_on;
+    }
 }
 
 /// What a [`Texts`] tells of by itself.

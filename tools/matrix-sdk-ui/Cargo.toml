@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.96"
 name = "matrix-sdk-ui"
-version = "0.19.1"
+version = "0.20.1"
 build = false
 autolib = false
 autobins = false
@@ -35,16 +35,22 @@ experimental-encrypted-state-events = [
     "ruma/unstable-msc4362",
 ]
 experimental-search = ["matrix-sdk/experimental-search"]
-js = ["matrix-sdk/js"]
+js = [
+    "matrix-sdk/js",
+    "jiff/js",
+]
 rustls-aws-lc-rs = ["matrix-sdk/rustls-aws-lc-rs"]
 uniffi = [
     "dep:uniffi",
     "matrix-sdk/uniffi",
     "matrix-sdk-base/uniffi",
+    "ruma/unstable-uniffi",
 ]
 unstable-msc3956 = ["ruma/unstable-msc3956"]
 unstable-msc4274 = ["matrix-sdk/unstable-msc4274"]
+unstable-msc4354 = ["matrix-sdk/unstable-msc4354"]
 unstable-msc4426 = ["matrix-sdk/unstable-msc4426"]
+unstable-msc4546 = ["matrix-sdk/unstable-msc4546"]
 
 [lib]
 name = "matrix_sdk_ui"
@@ -71,18 +77,8 @@ default-features = false
 version = "2.13.2"
 default-features = false
 
-[dependencies.chrono]
-version = "0.4.45"
-features = [
-    "clock",
-    "std",
-    "oldtime",
-    "wasmbind",
-]
-default-features = false
-
 [dependencies.emojis]
-version = "0.9.0"
+version = "0.9.1"
 default-features = false
 
 [dependencies.eyeball]
@@ -131,27 +127,35 @@ version = "0.15.0"
 features = ["use_std"]
 default-features = false
 
+[dependencies.jiff]
+version = "1.0.2"
+features = [
+    "std",
+    "tz-system",
+]
+default-features = false
+
 [dependencies.matrix-sdk]
-version = "0.19.1"
+version = "0.20.1"
 features = ["e2e-encryption"]
 default-features = false
 
 [dependencies.matrix-sdk-base]
-version = "0.19.1"
+version = "0.20.1"
 
 [dependencies.matrix-sdk-common]
-version = "0.19.1"
+version = "0.20.1"
 
 [dependencies.mime]
-version = "0.3.17"
+version = "0.3.18"
 default-features = false
 
 [dependencies.pin-project-lite]
-version = "0.2.17"
+version = "0.2.18"
 default-features = false
 
 [dependencies.ruma]
-version = "0.17.0"
+version = "0.18.0"
 features = [
     "client-api-c",
     "compat-unset-avatar",
@@ -177,7 +181,6 @@ features = [
     "unstable-msc4306",
     "unstable-msc4308",
     "unstable-msc4310",
-    "unstable-msc4388",
     "html",
     "unstable-msc3381",
 ]
@@ -192,16 +195,16 @@ features = [
 default-features = false
 
 [dependencies.serde_json]
-version = "1.0.151"
+version = "1.0.154"
 features = ["std"]
 default-features = false
 
 [dependencies.thiserror]
-version = "2.0.20"
+version = "2.0.21"
 default-features = false
 
 [dependencies.tokio]
-version = "1.53.1"
+version = "1.54.1"
 features = ["sync"]
 default-features = false
 
@@ -219,7 +222,7 @@ features = [
 default-features = false
 
 [dependencies.unicode-normalization]
-version = "0.1.25"
+version = "0.1.26"
 default-features = false
 
 [dependencies.unicode-segmentation]
@@ -227,13 +230,13 @@ version = "1.13.3"
 default-features = false
 
 [dependencies.uniffi]
-version = "0.32.1"
+version = "0.32.2"
 features = ["cargo-metadata"]
 optional = true
 default-features = false
 
 [dev-dependencies.anyhow]
-version = "1.0.104"
+version = "1.0.105"
 default-features = false
 
 [dev-dependencies.assert-json-diff]
@@ -244,16 +247,12 @@ default-features = false
 version = "1.5.0"
 default-features = false
 
-[dev-dependencies.assert_matches2]
-version = "0.1.2"
-default-features = false
-
 [dev-dependencies.eyeball-im-util]
 version = "0.11.0"
 default-features = false
 
 [dev-dependencies.matrix-sdk]
-version = "0.19.1"
+version = "0.20.1"
 features = [
     "testing",
     "sqlite",
@@ -262,15 +261,18 @@ features = [
 default-features = false
 
 [dev-dependencies.matrix-sdk-test]
-version = "0.19.1"
+version = "0.20.1"
 
 [dev-dependencies.matrix-sdk-test-utils]
-version = "0.19.1"
+version = "0.20.1"
 
 [dev-dependencies.proptest]
-version = "1.11.0"
+version = "1.12.0"
 features = ["std"]
 default-features = false
+
+[dev-dependencies.strass]
+version = "0.2.2"
 
 [dev-dependencies.stream_assert]
 version = "0.1.1"
@@ -281,7 +283,7 @@ version = "3.27.0"
 default-features = false
 
 [dev-dependencies.url]
-version = "2.5.8"
+version = "2.5.9"
 default-features = false
 
 [dev-dependencies.wiremock]

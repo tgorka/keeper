@@ -486,6 +486,19 @@ impl Texts for HeldTexts {
             fetched.fetcher.let_go(&self.source.database, entries);
         }
     }
+
+    fn tidy(&self, goes_on: &dyn Fn() -> bool) {
+        let domain = &self.source.database;
+        match self.with_files(|files| files.tidy(goes_on)) {
+            None | Some(Ok(0)) => {}
+            Some(Ok(gone)) => {
+                tracing::debug!(%domain, gone, "search: old versions of fetched notes went");
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%domain, %error, "search: old versions of fetched notes are still here");
+            }
+        }
+    }
 }
 
 /// The text of `document`: lent, unless its bytes are on this device `anyway`.

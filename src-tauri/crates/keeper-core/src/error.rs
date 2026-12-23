@@ -253,6 +253,23 @@ pub enum SendError {
     #[error("cannot approve an empty draft")]
     EmptyBody,
 
+    /// keeper made the room as an encrypted one, and its server says now that it is
+    /// none, or leaves that out (companion E05). Non-retriable by itself: the answer is
+    /// the server's.
+    #[error(
+        "Nothing was sent. This group was made encrypted, and the server now says that it is not: \
+         whoever runs it could read what you write here, and what the others answer."
+    )]
+    NotEncrypted,
+
+    /// What waits in the account's queue could not be read, or not be made to go out
+    /// encrypted: nothing is sent on the account until it can (companion E05).
+    #[error(
+        "Nothing was sent. keeper could not make sure that what waits on this account goes out \
+         encrypted, so it sends nothing. It tries again by itself; starting keeper anew may help."
+    )]
+    NotSure,
+
     /// The SDK failed to enqueue (or re-drive) the send. The wrapped string is a
     /// non-secret description of the failure — never message plaintext.
     #[error("could not send the message: {0}")]

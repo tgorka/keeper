@@ -21,6 +21,8 @@ Press the bar, or Alt K (⌘ K on a Mac, Ctrl K elsewhere), and type. The answer
 
 - Capitals and accents never matter: `lodz` finds `Łódź`. The last word may be half written.
 - `"two words"` finds them side by side. `-word` leaves out what has that word.
+- A drive that takes long holds up no other: the stone shows what the others found, says `Still searching
+  tgdrive.`, and lays the rest in when it comes.
 - Each result shows the passage that matched, with the matched words marked, and says why it is there:
   `name`, `words` or `meaning`.
 - **Nothing narrows the search but the chips under the bar**: which drives, only under the stone you
@@ -71,8 +73,10 @@ reStructuredText and plain text files this device does not have, from your keepe
 fetches a file you open, and keeps them in the drive's file cache, never in the drive's folder. It does
 so by itself, one file at a time and out of your way, and begins again by itself after you were
 offline. It fetches nothing while less than 1 GB is free on the disk, and nothing the server does not
-let you read. On a computer it goes on with source code then. **Everything else stays where it is**: a
-web page, a table or a log that is only on the server is found by its name, until you open it.
+let you read. On a computer it goes on with source code then. When a note is written anew or deleted, its
+old text goes from the cache an hour or so later, unless you or an agent opened it. **Everything else
+stays where it is**: a web page, a table or a log that is only on the server is found by its name, until
+you open it.
 
 While keeper reads the files for the first time the stone says how far it is (`Reading the files:
 1,240 of 4,914`), and the results grow by themselves.

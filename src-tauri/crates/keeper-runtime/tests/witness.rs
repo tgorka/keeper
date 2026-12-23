@@ -46,7 +46,6 @@ fn run_probe(name: &str, deps_toml: &str, lib_rs: &str) -> CheckOutcome {
     let target_dir = ws.join("target").join("witness-check");
 
     let tools_tao = root.join("tools").join("tao");
-    let tools_matrix = root.join("tools").join("matrix-sdk-sqlite");
     let tools_syncular = root.join("tools").join("syncular-client");
 
     let manifest = format!(
@@ -62,11 +61,9 @@ edition = "2021"
 
 [patch.crates-io]
 tao = {{ path = "{}" }}
-matrix-sdk-sqlite = {{ path = "{}" }}
 syncular-client = {{ path = "{}" }}
 "#,
         tools_tao.display(),
-        tools_matrix.display(),
         tools_syncular.display(),
     );
 

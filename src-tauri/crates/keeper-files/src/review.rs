@@ -381,6 +381,7 @@ impl Files {
                 } => (id, content_id, size),
                 _ => continue,
             };
+            self.now_theirs(&content_id);
             let cached = self.cache.valid(&content_id, size)?;
             if cached.is_some() || content_id == EMPTY_CONTENT_ID {
                 self.may_hand_out(

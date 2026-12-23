@@ -48,6 +48,7 @@
     "check:journey-chunks": "bun run scripts/check-journey-chunks.ts",
     "check:a2ui-trim": "vitest run --config vitest.a2ui-trim.config.ts",
     "check:licenses": "bun run scripts/check-js-licenses.ts",
+    "check:advisories": "bash scripts/check-advisories.sh",
     "check:syncular": "syncular generate --manifest-dir syncular --check && syncular fmt --manifest-dir syncular --check",
     "check:syncular:live": "bun run scripts/check-syncular-live.ts",
     "gen:syncular": "syncular generate --manifest-dir syncular && syncular fmt --manifest-dir syncular",

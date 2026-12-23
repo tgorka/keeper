@@ -167,6 +167,18 @@ export const growRiver = {
   folder: add,
   file,
   move,
+  rename(id: string, title: string): void {
+    const node = NODES.get(id);
+    if (node !== undefined) NODES.set(id, { ...node, title });
+  },
+  /** Take `id` out, with all that is under it. */
+  remove(id: string): void {
+    const holder = NODES.get(PARENT.get(id) ?? "");
+    if (holder !== undefined) holder.members = holder.members.filter((one) => one !== id);
+    for (const member of NODES.get(id)?.members ?? []) growRiver.remove(member);
+    NODES.delete(id);
+    PARENT.delete(id);
+  },
   link: (from: string, to: string) => LINKS.push({ id: `l-${from}-${to}`, from, to }),
 };
 
