@@ -37,6 +37,9 @@ connections to the network: to the makers of the models, to `npm` for new
 versions of the agents, and to T3 Code's makers for usage counts. The service
 below switches the usage counts off.
 
+The window from the map starts with T3 Code's list of threads folded, so a conversation's details (lineage, servers,
+git) stand docked beside it; what you fold or unfold there stays.
+
 ## You already have T3 Code
 
 Then there is nothing to install. keeper finds a T3 Code server that runs on this

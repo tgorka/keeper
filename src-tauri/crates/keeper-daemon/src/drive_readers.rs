@@ -1,4 +1,4 @@
-//! Who reads a drive, and the person's yes to them (CO/AD-13, D-52): before keeper
+//! Who reads a drive, and the person's yes to them (CO/AD-13, D-53): before keeper
 //! writes a room or a person into a session's README, which everyone with that
 //! drive reads, it names them and asks. The companion names the same readers
 //! before it keeps a conversation there; its choices are its own.

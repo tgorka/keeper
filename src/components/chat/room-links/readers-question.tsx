@@ -1,5 +1,5 @@
 /**
- * Who reads the drive, before a room or a person is written into a session's README there (D-52): their
+ * Who reads the drive, before a room or a person is written into a session's README there (D-53): their
  * names, that a README is an ordinary file, and the person's yes. In keeper's main window alone, over
  * whatever asked; what is asked, and when, `src/lib/people/readers.ts` says.
  */

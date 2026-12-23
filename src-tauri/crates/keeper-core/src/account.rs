@@ -1895,8 +1895,7 @@ impl AccountManager {
         let subscriber = open_views::sliding_sync(&sync);
         let room_id_task = room_id.clone();
         let room_id_log = room_id.clone();
-        let span =
-            tracing::info_span!("timeline_producer", account_id = %account_id, room_id = %room_id);
+        let span = tracing::info_span!("timeline_producer", account_id = %account_id, view = subscription_id);
         // Held until its view is registered (R509): a producer whose sink is
         // already closed then reaps the view it registered and unsubscribes
         // its room, rather than reaping nothing first.
@@ -3773,8 +3772,7 @@ impl AccountManager {
         let account_id_task = account_id.to_owned();
         let room_id_task = room_id.to_owned();
         let reaper_subs = subs_arc.clone();
-        let span =
-            tracing::info_span!("outbox_producer", account_id = %account_id, room_id = %room_id);
+        let span = tracing::info_span!("outbox_producer", account_id = %account_id);
         let task = tokio::spawn(
             async move {
                 // Initial snapshot, then re-snapshot on every broadcast signal.
@@ -5683,8 +5681,7 @@ impl AccountManager {
 
         let subscription_id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
         let account_id_owned = account_id.to_owned();
-        let span =
-            tracing::info_span!("typing_producer", account_id = %account_id, room_id = %room_id);
+        let span = tracing::info_span!("typing_producer", account_id = %account_id);
         let reaper_subs = subs_arc.clone();
         let task = tokio::spawn(
             async move {

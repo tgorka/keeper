@@ -6,16 +6,10 @@ use std::sync::Arc;
 use keeper_wire_api::DataLock;
 
 use super::*;
-use crate::test_support::{holding_linked, TEST_SERVER};
+use crate::test_support::{holding_linked, seed_an_actor, TEST_SERVER};
 
 fn actor(path: &Path, id: &str, kind: &str, name: &str) {
-    let conn = rusqlite::Connection::open(path).expect("the replica");
-    conn.execute(
-        "INSERT INTO actors(id, kind, display_name, dir, created_at_ms, author_actor, \
-         author_client, _syncular_version) VALUES (?1, ?2, ?3, 'work', 1, 'ana', 'dev1', 1)",
-        [id, kind, name],
-    )
-    .expect("an actor");
+    seed_an_actor(path, "work", id, kind, name);
 }
 
 fn work(drive: &str) -> DriveAt {

@@ -4,8 +4,8 @@ import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { IconHint } from "@/components/ui/tooltip";
-import { logFailure } from "@/lib/failure";
 import type { RoomPersonVm } from "@/lib/ipc/gen/RoomPersonVm";
+import { logCode } from "@/lib/people/people";
 import { Address, calledOf, whoOf } from "./who";
 
 const ROLES = { admin: "Admin", moderator: "Moderator", member: null } as const;
@@ -27,7 +27,7 @@ export function PersonRow({
       await navigator.clipboard.writeText(person.handle);
       setCopied(true);
     } catch (raw) {
-      logFailure("roomPeople.copy")(raw);
+      logCode("roomPeople.copy")(raw);
       setCopied(false);
     }
   };

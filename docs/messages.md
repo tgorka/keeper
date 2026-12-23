@@ -240,8 +240,11 @@ operation for any of it.
   SDK by itself asks a failing server again for a quarter of an hour.
 - **The details of a room** show its name, its topic and its people: `room_people` answers the first 200 (admins,
   moderators, members, then the invited), how many there are, and what this account may do by the room's power
-  levels, right by right: the name and the topic are two, `canRename` and `canSetTopic`. Only that is offered. It is no subscription: the page asks this device first and, with `ask`, the server
-  once after, and again when the timeline shows an item that is no message.
+  levels, right by right: the name and the topic are two, `canRename` and `canSetTopic`. Only that is offered. It is no subscription: the page reads this device, and again when the timeline
+  shows an item that is no message. With `ask` it asks the server, only for whom this device does not know: at first,
+  after an act, and once somebody came or went. While the window is hidden it reads and asks nothing.
+- **The log names nobody.** Of an act that failed keeper.log has the kind and the status (`kind_of`, `logCode`): no room,
+  no address, nothing typed and nothing a server said. The page says all of it.
 - **A bridge's room** shows the same people and offers no change; a removal or a new name is refused in
   Rust too, naming the network where it is done. Whose room it is has three answers, read from this device alone (`account/bridged.rs`): a
   network's, Matrix's own, or not known yet. What is not known is not changed: the details offer nothing, say why (`settled`) and can be read again. A group made here is known at once.
@@ -403,7 +406,9 @@ one:
   (`src/lib/people/readers.ts`; `readers-question.tsx` shows it over whatever asked). The readers are the companion's, from
   the domain's directory (`keeper-daemon/src/drive_readers.rs`), of the server and as the person this device is paired
   with now. A yes is kept in `wire/state.db` for that drive and exactly those readers, by digests that name nobody: with
-  anyone more or fewer it is asked again, and also when they changed under the question. When keeper does not know who reads
+  anyone more or fewer it is asked again, and also when they changed under the question. In daemon mode the window asks
+  keeperd for both (`drive_readers`, `drive_readers_agree`); whichever process hosts the core opens that one store, so a
+  yes said in one mode holds in the other. When keeper does not know who reads
   it, it says so and asks each time. Where nobody can be asked nothing is written. Taking out asks nothing.
 - `linkToSession` changes no text that is not the last one: none while a file of that folder waits in this device's queue, and none while
   the drive still answers the revision that was last written over from here. It waits five seconds for a later one, then says

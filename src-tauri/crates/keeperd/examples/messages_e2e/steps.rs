@@ -1881,6 +1881,21 @@ impl<'a> Run<'a> {
             }
             let text = std::fs::read_to_string(&at).unwrap_or_default();
             let rooms = [&self.group, &self.portal];
+            // An act on a room or its people says that it was done, or why not.
+            let acts = text
+                .lines()
+                .filter(|line| line.contains(" keeper_core::account::rooms: "));
+            let named: Vec<&str> = acts
+                .filter(|line| {
+                    line.contains(":example.org")
+                        || rooms.iter().any(|room| line.contains(room.as_str()))
+                })
+                .collect();
+            self.report.holds(
+                &format!("{log} says of no act which room or whom it was about"),
+                named.is_empty(),
+                named,
+            );
             let naming = |own: bool| {
                 let lines = text
                     .lines()

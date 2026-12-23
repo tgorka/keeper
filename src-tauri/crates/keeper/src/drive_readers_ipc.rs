@@ -1,4 +1,4 @@
-//! Who reads a drive, and the person's yes to them (D-52, CO/AD-13), for keeper's
+//! Who reads a drive, and the person's yes to them (D-53, CO/AD-13), for keeper's
 //! main window alone: asked before a room or a person is written into a session's
 //! README. `keeper_daemon::drive_readers` decides, here or in keeperd; this file is
 //! the call site.
@@ -17,21 +17,27 @@ fn refusal(message: String) -> IpcError {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod here {
     use keeper_companion_api::DriveReadersVm;
+    use keeper_core::hq::Hq;
     use keeper_daemon::drive_readers::{self, DriveAt};
 
     use super::{refusal, IpcError};
     use crate::hq_ipc::Relayed;
 
-    /// Run `ask` over this process's own agents server. A yes is kept by the core
-    /// this process hosts (`wire::state`), and nowhere else.
-    async fn asked<T: Send + 'static>(
-        ask: impl FnOnce(&keeper_core::hq::Hq) -> Result<T, String> + Send + 'static,
+    /// Run `ask` off the async workers.
+    async fn answered<T: Send + 'static>(
+        ask: impl FnOnce() -> Result<T, String> + Send + 'static,
     ) -> Result<Relayed<T>, IpcError> {
-        let hq = crate::hq_ipc::require()?;
-        tauri::async_runtime::spawn_blocking(move || ask(&hq).map(Relayed::Here))
+        tauri::async_runtime::spawn_blocking(ask)
             .await
             .map_err(|error| refusal(error.to_string()))?
+            .map(Relayed::Here)
             .map_err(refusal)
+    }
+
+    /// What embedded mode answers: this process's agents server, and the yes in the
+    /// `wire/state.db` it opened as the core's host, which keeperd opens in daemon mode.
+    pub(crate) fn readers_here(hq: &Hq, at: &DriveAt) -> Result<DriveReadersVm, String> {
+        drive_readers::drive_readers(hq, crate::wire::state().as_deref(), at)
     }
 
     /// Who reads `drive` of `domain` on `server` now, and whether this person said
@@ -46,13 +52,13 @@ mod here {
             "drive_readers",
             serde_json::json!({"server": server, "domain": domain, "drive": drive})
         );
+        let hq = crate::hq_ipc::require()?;
         let at = DriveAt {
             server,
             domain,
             drive,
         };
-        asked(move |hq| drive_readers::drive_readers(hq, crate::wire::state().as_deref(), &at))
-            .await
+        answered(move || readers_here(&hq, &at)).await
     }
 
     /// The person said yes to `readers_seen`, the ids they were shown: `true` when
@@ -71,13 +77,14 @@ mod here {
                 "readers_seen": readers_seen,
             })
         );
+        let hq = crate::hq_ipc::require()?;
         let at = DriveAt {
             server,
             domain,
             drive,
         };
-        asked(move |hq| {
-            drive_readers::agree(hq, crate::wire::state().as_deref(), &at, &readers_seen)
+        answered(move || {
+            drive_readers::agree(&hq, crate::wire::state().as_deref(), &at, &readers_seen)
         })
         .await
     }
@@ -121,3 +128,7 @@ mod here {
 }
 
 pub use here::*;
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[path = "drive_readers_daemon_tests.rs"]
+mod daemon_tests;

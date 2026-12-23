@@ -15,6 +15,8 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<typeof import("@/lib/ipc/client")>()),
   roomInvite: rust.roomInvite,
 }));
+const report = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/crash-report", () => ({ reportFrontendError: report }));
 vi.mock("@/hooks/use-bridge-catalog", () => ({
   useBridgeCatalog: () => ({ catalog: [], loading: false, error: null }),
 }));
@@ -73,6 +75,10 @@ describe("a new group", () => {
     fireEvent.click(button("Make group"));
     expect(await screen.findByRole("alert")).toHaveTextContent(message);
     expect(screen.getByLabelText("People")).toHaveValue("ben");
+    // What was typed stays on the page: the log is given the kind alone.
+    expect(JSON.stringify(report.mock.calls.map(([, error]) => error.message))).toBe(
+      '["unsupported"]',
+    );
     expect(roomsStore.getState().selected).toBeNull();
   });
 
