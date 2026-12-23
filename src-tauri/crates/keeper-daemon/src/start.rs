@@ -245,10 +245,11 @@ mod tests {
     /// What the unit tells glibc about keeperd's memory is not the window's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_window_never_gets_keeperds_allocator_settings() {
+        // Values no child of another test is hurt by.
         for name in ALLOCATOR_VARS {
-            std::env::set_var(name, "2");
+            std::env::set_var(name, "1048576");
         }
-        let script = r#"env | grep -c ^MALLOC_ >&"$KEEPER_SHELL_FD""#;
+        let script = r#"echo "${MALLOC_ARENA_MAX-no} ${MALLOC_MMAP_THRESHOLD_-no} ${MALLOC_TRIM_THRESHOLD_-no}" >&"$KEEPER_SHELL_FD""#;
         let started = ShellStarter::command("bash", &["-c", script])
             .start()
             .expect("the shell starts");
@@ -261,7 +262,7 @@ mod tests {
             .expect("the child writes")
             .unwrap()
             .expect("a line");
-        assert_eq!(line, "0");
+        assert_eq!(line, "no no no");
         let mut child = started.child;
         let _ = child.wait().await;
     }

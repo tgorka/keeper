@@ -229,7 +229,7 @@ earlier flag is closed; a zero-wakeup idle would need the fallback removed, whic
 
 ## keeperd's memory after its rounds (story 5.10)
 
-keeperd looks at every drive again and again: a round at least every 30 seconds, a write-back pass at least
+keeperd looks at every drive again and again: a round every 30 seconds or so, a write-back pass at least
 every 60. For a drive with a folder here each of them may read the drive's whole list of files, which for
 175,000 of them takes some 160 MB for a few seconds. glibc keeps what a thread freed in that thread's arena,
 and there may be eight arenas a core. So the memory grew with every thread that had once done it, and with
@@ -249,6 +249,17 @@ The unit therefore says `MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=262144 MALLOC
 | After 12 rounds | 629 MB | 397 MB | 346 MB | 496 MB |
 | After 12 passes more | 815 MB | 408 MB | 346 MB | 490 MB |
 | At rest in the end | 1,168 MB | 415 MB | 359 MB | 664 MB |
+
+On the real computer, with three drives of which this is the largest, `RssAnon` of the running service:
+
+| After a start | as glibc does it | with the settings |
+| --- | --- | --- |
+| 7 minutes | 2,352 MB | 482 MB |
+| 14 minutes | 2,652 MB | 481 MB |
+| then, with the embedding model read | included above | 1,202 MB |
+
+The model is read when it is first asked for, some 860 MB, and had been within seconds in the first case. The
+rest of the difference, 1.4 GB, is more than the copy shows, as the window's own calls read there too.
 
 What it costs, in the same setting: 160 usual searches take 0.3 to 0.5 s with and without it. 160 questions of
 one letter, which find everything, take as long one by one, and eight at once 17 to 19 s instead of 7 to 11.
