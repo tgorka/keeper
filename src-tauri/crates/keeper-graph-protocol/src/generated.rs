@@ -11,16 +11,21 @@
 //! its owner's after-image holds `okf:generator` [`GENERATOR`] and an
 //! `okf:summary` naming it. Nothing clears a mark. The server's
 //! `kg_contents.generated_by` holds the same value (schema 18).
+//!
+//! [`admit_describe`] judges what a describe proposal may be made from: the
+//! domain's own documents, and by one exception a recording's transcript.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::okf::{admits_source_kind, SOURCE_KIND};
 use crate::value::{typed_ref, RefType};
 use crate::vocabulary::{EntityType, Operation};
 use crate::walk::{Generated as WalkGenerated, GeneratedField};
 use crate::worker::EventFrame;
+use crate::Refusal;
 
 pub use crate::file_ref::SUMMARY;
 
@@ -168,6 +173,10 @@ pub struct Reading {
     /// The content the node's summary reference names (owned by the node,
     /// under `okf:generator` [`GENERATOR`]), generated or not.
     pub summary_id: Option<String>,
+    /// Whether the generated texts come from a conversation: true only
+    /// while any text is generated and the node carries the mark
+    /// `keeper:source_kind`.
+    pub conversation: bool,
 }
 
 impl Reading {
@@ -190,6 +199,7 @@ impl Reading {
         self.any().then(|| WalkGenerated {
             fields: self.fields.clone(),
             stale: self.stale == Some(true),
+            conversation: self.conversation,
         })
     }
 }
@@ -252,13 +262,7 @@ pub fn read_node(
     if owned.as_ref().is_some_and(|(_, current)| *current) {
         fields.push(GeneratedField::Summary);
     }
-    let generated_title = properties(node)
-        .and_then(|p| p.get(GENERATED_TITLE))
-        .and_then(Value::as_str);
-    if describe
-        && generated_title.is_some()
-        && node.get("title").and_then(Value::as_str) == generated_title
-    {
+    if title_is_generated(node) {
         fields.push(GeneratedField::Title);
     }
     let summary_id = owned.map(|(id, _)| id);
@@ -282,7 +286,158 @@ pub fn read_node(
             .map(str::to_owned),
         source,
         summary_id,
+        conversation: from_conversation(node),
     }
+}
+
+/// Whether the node image's title is the generated one.
+fn title_is_generated(node: &Map<String, Value>) -> bool {
+    let generated = properties(node)
+        .and_then(|p| p.get(GENERATED_TITLE))
+        .and_then(Value::as_str);
+    is_describe(node)
+        && generated.is_some()
+        && node.get("title").and_then(Value::as_str) == generated
+}
+
+/// Whether the node image carries the mark of a text from a conversation.
+fn from_conversation(node: &Map<String, Value>) -> bool {
+    properties(node)
+        .and_then(|p| p.get(SOURCE_KIND))
+        .is_some_and(admits_source_kind)
+}
+
+/// The folders whose content nothing is ever made from, by a drive path's
+/// first segment.
+const INBOXES: [&str; 2] = ["inbox", "00-inbox"];
+/// A recording session's transcript file names, as keeper's transcription
+/// writes them.
+const TRANSCRIPTS: [&str; 2] = ["transcript.json", "transcript.md"];
+/// What a single media file's transcript adds to the media's full name.
+const TRANSCRIPT_SUFFIXES: [&str; 2] = [".transcript.json", ".transcript.md"];
+
+/// The node a describe proposal is for, as [`admit_describe`]'s caller
+/// knows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Described<'a> {
+    /// The path of the node's file or folder, relative to its drive.
+    pub path: &'a str,
+    /// Whether it is a recording: a folder that directly holds
+    /// `manifest.json`, or a `recording.json` whose `schema` is
+    /// `keeper.recording.v1`.
+    pub recording: bool,
+}
+
+/// The entry the proposal's `okf:source_content_id` names, as
+/// [`admit_describe`]'s caller knows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Source<'a> {
+    /// The entry's path, relative to the drive.
+    pub path: &'a str,
+    /// Whether it lies under the drive's untrusted globs.
+    pub outside: bool,
+    /// Whether it carries a source label.
+    pub labelled: bool,
+}
+
+/// Judge what a describe proposal was made from. `before` and `after` are
+/// the node's images around the change: judging the image, not the
+/// operations, catches a mark or a generated title left from an earlier
+/// text.
+///
+/// Every fact is the caller's to establish, and none is checked here: the
+/// paths, [`Described::recording`], [`Source::outside`],
+/// [`Source::labelled`], and that `source` is the entry
+/// `okf:source_content_id` names. Whether a text may replace the one that
+/// stands is not judged either: a person's text wins (INV-3).
+///
+/// In order:
+/// 1. nothing is made from a labelled source, nor from or for anything in
+///    the inbox;
+/// 2. a recording may be described from its own transcript, inside the
+///    untrusted globs or not: `after` carries the mark, the title is as in
+///    `before` and was not generated there (it would lose its marker and read
+///    as a person's), no `okf:generated_title` stands, and no text generated
+///    from another source, which the mark would cover too, still stands;
+/// 3. any other source is neither outside content nor a transcript, the node
+///    is no transcript's own, `after` holds no `keeper:source_kind`, whatever
+///    its value, and no text the mark covered in `before` still stands.
+///
+/// The images cannot say whether the operation itself sets the mark. It
+/// must, also when the mark stands already, so that a reviewer reads it in
+/// the proposal; that check is the caller's. Nor can they say whether a person
+/// rewrote the summary: its reference stays as it was, so such a summary counts
+/// as standing and the proposal is refused.
+///
+/// # Errors
+///
+/// [`Refusal::InvalidChange`], the bare code.
+pub fn admit_describe(
+    described: &Described<'_>,
+    source: &Source<'_>,
+    before: &Map<String, Value>,
+    after: &Map<String, Value>,
+) -> Result<(), Refusal> {
+    let holds = |name| properties(after).is_some_and(|p| p.contains_key(name));
+    let admitted = if source.labelled || in_inbox(source.path) || in_inbox(described.path) {
+        false
+    } else if described.recording && is_transcript_of(described.path, source.path) {
+        from_conversation(after)
+            && after.get("title") == before.get("title")
+            && !holds(GENERATED_TITLE)
+            && !title_is_generated(before)
+            && (from_conversation(before) || !keeps_generated_text(before, after))
+    } else {
+        !source.outside
+            && !is_transcript(file_name(source.path))
+            && !is_transcript(file_name(described.path))
+            && !holds(SOURCE_KIND)
+            && !(from_conversation(before) && keeps_generated_text(before, after))
+    };
+    if admitted {
+        Ok(())
+    } else {
+        Err(Refusal::InvalidChange)
+    }
+}
+
+/// Whether a generated text of `before` stands unchanged in `after`: a
+/// description whose source is the summary's content, or the summary at the
+/// same recorded revision.
+fn keeps_generated_text(before: &Map<String, Value>, after: &Map<String, Value>) -> bool {
+    let Some((id, _)) = summary_ref(before).filter(|_| is_describe(before)) else {
+        return false;
+    };
+    let summary = |node| properties(node).and_then(|p| p.get(SUMMARY));
+    let described = before.get("description").is_some_and(Value::is_string)
+        && before.get("description_source_id").and_then(Value::as_str) == Some(id.as_str());
+    (described && before.get("description") == after.get("description"))
+        || summary(before) == summary(after)
+}
+
+fn in_inbox(path: &str) -> bool {
+    path.split('/')
+        .next()
+        .is_some_and(|first| INBOXES.contains(&first))
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
+/// Whether a file of this name is a transcript.
+fn is_transcript(name: &str) -> bool {
+    TRANSCRIPTS.contains(&name)
+        || TRANSCRIPT_SUFFIXES.iter().any(|suffix| {
+            name.strip_suffix(suffix)
+                .is_some_and(|media| !media.is_empty())
+        })
+}
+
+/// Whether `path` is a transcript directly in `folder`.
+fn is_transcript_of(folder: &str, path: &str) -> bool {
+    path.rsplit_once('/')
+        .is_some_and(|(parent, name)| parent == folder && is_transcript(name))
 }
 
 /// Whether a content image is a person's note: its `generated_by` is null
@@ -314,7 +469,6 @@ mod tests {
     use super::*;
     use crate::change;
     use crate::worker::FrameOp;
-    use crate::Refusal;
 
     const DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000001";
     const N1: &str = "01JN0000000000000000000001";

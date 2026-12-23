@@ -10,7 +10,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
 use keeper_ports::Source;
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -18,8 +18,9 @@ use crate::cut::{self, Piece};
 use crate::drive::{signed, unsigned, Change, Drive, Known, Progress};
 use crate::fold::{each_word, folded};
 use crate::kind::{junk, Kind};
-use crate::store::{self, row_of, rows_of, thing_of, Trouble, MOST_PLACES};
-use crate::{html, Entry, News, Passage, Read};
+use crate::lead::Parts;
+use crate::store::{self, row_of, rows_of, Trouble, MOST_PLACES};
+use crate::{html, Entry, News, Read};
 
 /// The rows of one page of a listing. The replica has one reader for
 /// everyone, so none holds it for long.
@@ -43,6 +44,10 @@ const SLOW_TRIES: i64 = 3;
 
 /// The bytes looked at for a NUL.
 const HEAD: usize = 8 * 1024;
+
+/// The texts of one commit whose lead changed: each may have hundreds of
+/// passages.
+const LEADS: usize = 64;
 
 /// The passages looked up at once to be embedded.
 const PASSAGES: usize = 32;
@@ -116,8 +121,7 @@ fn batch<T>(
 }
 
 /// Replaces the vectors when the encoder is not the one they are of. The
-/// words stay; the texts are asked for again, since who gave them may hold
-/// their vectors of this profile too.
+/// words stay, and what is embedded is made of them: no text is read again.
 pub fn profile(drive: &Drive, db: &mut Connection) -> Result<(), Trouble> {
     let Some(encoder) = &drive.encoder else {
         return Ok(());
@@ -128,11 +132,6 @@ pub fn profile(drive: &Drive, db: &mut Connection) -> Result<(), Trouble> {
     batch(drive, db, |tx, _| {
         // What one encoder could not take another may.
         tx.execute_batch("DELETE FROM vectors; UPDATE meanings SET due = 1 WHERE due <> 1;")?;
-        tx.execute(
-            "UPDATE texts SET state = ?1 WHERE state = ?2 AND EXISTS (SELECT 1 FROM meanings m \
-             WHERE m.id > texts.thing << 16 AND m.id < (texts.thing + 1) << 16)",
-            params![State::Due as i64, State::Held as i64],
-        )?;
         store::set(tx, "profile", encoder.profile())
     })
 }
@@ -266,6 +265,8 @@ pub fn pass(
         moved.add(files(drive, db, &folders, stopping)?);
     }
     moved.any |= homes(drive, db, stopping)?;
+    // Last: a lead is made of what all of these wrote.
+    moved.any |= leads(drive, db, stopping)?;
     if store::get(db, "whole")?.is_none() {
         batch(drive, db, |tx, _| store::set(tx, "whole", "1"))?;
     }
@@ -394,7 +395,7 @@ fn nodes(drive: &Drive, db: &mut Connection, stopping: Stopping<'_>) -> Result<M
         batch(drive, db, |tx, changes| {
             for row in &page {
                 let mark = marks.get(text(row, "id")).copied().unwrap_or_default();
-                take_node(drive, tx, row, mark, changes)?;
+                take_node(tx, row, mark, changes)?;
             }
             Ok(())
         })?;
@@ -406,7 +407,6 @@ fn nodes(drive: &Drive, db: &mut Connection, stopping: Stopping<'_>) -> Result<M
 }
 
 fn take_node(
-    drive: &Drive,
     tx: &Transaction<'_>,
     row: &Map<String, Value>,
     mark: &str,
@@ -447,15 +447,7 @@ fn take_node(
     let end = description.char_indices().nth(cut::MOST);
     let said = &description[..end.map_or(description.len(), |(at, _)| at)];
     if !said.is_empty() {
-        let said = Said {
-            row: row_of(thing, 0),
-            start: 0,
-            stop: said.len(),
-            heading: title,
-            text: said,
-            vector: None,
-        };
-        say(drive, tx, said, changes)?;
+        say(tx, row_of(thing, 0), ["", title, said], changes)?;
     }
     Ok(())
 }
@@ -894,6 +886,72 @@ fn homes(drive: &Drive, db: &mut Connection, stopping: Stopping<'_>) -> Result<b
     Ok(!changed.is_empty())
 }
 
+/// What a file's lead is made of ([`crate::lead`]), as columns of its text
+/// `x`: its folder, its name, and its node's title, tags and description, all
+/// of them rows of this index's own domain. The description is the beginning
+/// of `about` that is embedded for the node itself.
+const LEAD: &str = "coalesce(p.path, ''), f.title, coalesce(n.title, ''), coalesce(n.tags, ''), \
+     coalesce(n.about, ''), coalesce(d.stop, 0) FROM texts x JOIN things f ON f.id = x.thing \
+     LEFT JOIN folders p ON p.id = f.folder LEFT JOIN things n ON n.id = f.home \
+     LEFT JOIN meanings d ON d.id = n.id << 16";
+
+/// The lead a row says that has the columns of [`LEAD`] from `at` on.
+fn lead_in(row: &Row<'_>, at: usize) -> Result<String, rusqlite::Error> {
+    let column = |n: usize| Ok::<_, rusqlite::Error>(row.get_ref(at + n)?.as_str()?);
+    let l0 = place(row.get(at + 5)?);
+    let parts = Parts {
+        path: column(0)?,
+        name: column(1)?,
+        title: column(2)?,
+        tags: column(3)?,
+        l0: column(4)?.get(..l0).unwrap_or_default(),
+    };
+    Ok(parts.lead())
+}
+
+/// Compares the lead of every text that is embedded with the one it was
+/// embedded under. Where it is another, the text's passages are to be embedded
+/// again, and until they are the vectors they had answer.
+fn leads(drive: &Drive, db: &mut Connection, stopping: Stopping<'_>) -> Result<bool, Trouble> {
+    let mut changed: Vec<(i64, String)> = Vec::new();
+    {
+        let sql = format!("SELECT x.thing, x.lead, {LEAD} WHERE x.lead IS NOT NULL");
+        let mut texts = db.prepare_cached(&sql)?;
+        let mut rows = texts.query([])?;
+        while let Some(row) = rows.next()? {
+            let lead = lead_in(row, 2)?;
+            if row.get_ref(1)?.as_str().ok() != Some(&lead) {
+                changed.push((row.get(0)?, lead));
+            }
+        }
+    }
+    for part in changed.chunks(LEADS) {
+        stopping()?;
+        batch(drive, db, |tx, changes| {
+            for (thing, lead) in part {
+                stopping()?;
+                tx.prepare_cached("UPDATE texts SET lead = ?2 WHERE thing = ?1")?
+                    .execute(params![thing, lead])?;
+                let range = rows_of(*thing);
+                let passages: Vec<(i64, String, String)> = tx
+                    .prepare_cached(
+                        "SELECT p.id, p.heading, p.text FROM meanings m \
+                         JOIN passages p ON p.id = m.id WHERE m.id BETWEEN ?1 AND ?2",
+                    )?
+                    .query_map([range.start(), range.end()], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })?
+                    .collect::<Result<_, _>>()?;
+                for (row, heading, text) in &passages {
+                    say(tx, *row, [lead, heading, text], changes)?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(!changed.is_empty())
+}
+
 fn drop_things(
     drive: &Drive,
     db: &mut Connection,
@@ -1123,8 +1181,6 @@ enum Prepared {
         kind: Kind,
         text: String,
         pieces: Vec<Piece>,
-        /// Those somebody else cut and embedded.
-        passages: Vec<Passage>,
         lent: bool,
     },
     NotHere {
@@ -1198,7 +1254,7 @@ fn take(
             let before = changes.len();
             tx.execute_batch("SAVEPOINT one")?;
             let written = in_time(drive, stopping, |go_on| {
-                take_text(drive, tx, &wanted, answer, changes, go_on)
+                take_text(tx, &wanted, answer, changes, go_on)
             });
             gone |= match written {
                 Err(Trouble::TooLong) => {
@@ -1251,11 +1307,9 @@ fn put_aside(
 
 /// The words of what was read, cut into passages.
 fn prepared(entry: &Entry, answer: Read, go_on: Stopping<'_>) -> Result<Prepared, Trouble> {
-    let lent = matches!(answer, Read::Lent { .. });
-    let (text, passages) = match answer {
-        Read::Text { text, passages } | Read::Lent { text, passages } if !nul(text.as_bytes()) => {
-            (text, passages)
-        }
+    let lent = matches!(answer, Read::Lent(_));
+    let text = match answer {
+        Read::Text(text) | Read::Lent(text) if !nul(text.as_bytes()) => text,
         Read::NotHere => return Ok(Prepared::NotHere { soon: false }),
         Read::NotYet => return Ok(Prepared::NotHere { soon: true }),
         _ => return Ok(Prepared::NotText),
@@ -1264,10 +1318,10 @@ fn prepared(entry: &Entry, answer: Read, go_on: Stopping<'_>) -> Result<Prepared
         return Ok(Prepared::NotText);
     };
     go_on()?;
-    // A page's markup is not its text, so ranges over it are none of ours.
-    let (text, passages) = match kind {
-        Kind::Html => (html::text(&text, go_on)?, Vec::new()),
-        _ => (text, passages),
+    // A page's markup is not its text.
+    let text = match kind {
+        Kind::Html => html::text(&text, go_on)?,
+        _ => text,
     };
     let mut pieces = cut::pieces(&text, kind, go_on)?;
     // Never so many (`cut::BESIDE`), and the numbers of the rows hang on it.
@@ -1276,7 +1330,6 @@ fn prepared(entry: &Entry, answer: Read, go_on: Stopping<'_>) -> Result<Prepared
         kind,
         text,
         pieces,
-        passages,
         lent,
     })
 }
@@ -1286,7 +1339,6 @@ const WRITTEN: usize = 64;
 
 /// Writes what came of one text. Whether one that was lent went.
 fn take_text(
-    drive: &Drive,
     tx: &Transaction<'_>,
     wanted: &Wanted,
     answer: Prepared,
@@ -1309,11 +1361,11 @@ fn take_text(
         kind,
         text,
         pieces,
-        passages,
         lent,
     } = answer
     else {
-        // Asked for its vectors alone, and the text here is of these bytes.
+        // Asked for as its bytes were told to have come, and the text here is
+        // of them.
         if state == State::Missing && wanted.held.as_ref() == Some(&entry.content_id) {
             set(State::Held, Some(&entry.content_id), wanted.lent)?;
             return Ok(false);
@@ -1324,16 +1376,25 @@ fn take_text(
         return Ok(wanted.lent);
     };
     drop_text(tx, wanted.thing, changes)?;
+    // What stands before each passage as it is embedded, and is kept as it was
+    // used: their digests are of it.
+    let lead: Option<String> = match kind.prose() {
+        true => Some(
+            tx.prepare_cached(&format!("SELECT {LEAD} WHERE x.thing = ?1"))?
+                .query_row([wanted.thing], |row| lead_in(row, 0))?,
+        ),
+        false => None,
+    };
+    tx.prepare_cached("UPDATE texts SET lead = ?2 WHERE thing = ?1")?
+        .execute(params![wanted.thing, lead])?;
     for (place, piece) in pieces.iter().enumerate() {
         if place.is_multiple_of(WRITTEN) {
             go_on()?;
         }
         let row = row_of(wanted.thing, place + 1);
         let part = text.get(piece.start..piece.end).unwrap_or_default();
-        tx.prepare_cached(
-            "INSERT INTO passages (id, start, heading, text) VALUES (?1, ?2, ?3, ?4)",
-        )?
-        .execute(params![row, number_of(piece.start), piece.heading, part])?;
+        tx.prepare_cached("INSERT INTO passages (id, heading, text) VALUES (?1, ?2, ?3)")?
+            .execute(params![row, piece.heading, part])?;
         let heading = folded(&piece.heading);
         tx.prepare_cached("INSERT INTO words (rowid, headings, text) VALUES (?1, ?2, ?3)")?
             .execute(params![row, heading, folded(part)])?;
@@ -1341,36 +1402,12 @@ fn take_text(
             tx.prepare_cached("INSERT INTO headings (rowid, path) VALUES (?1, ?2)")?
                 .execute(params![row, heading])?;
         }
-    }
-    if kind.prose() {
-        let given = !passages.is_empty()
-            && passages.len() <= MOST_PLACES
-            && cut::bearable(&text, passages.len())
-            && passages.iter().all(|p| {
-                text.get(p.start..p.end)
-                    .is_some_and(|part| (1..=4 * cut::MOST).contains(&part.len()))
-            });
-        let ranges: Vec<(usize, usize, Option<Vec<f32>>)> = if given {
-            passages
-                .into_iter()
-                .map(|p| (p.start, p.end, p.vector))
-                .collect()
-        } else {
-            pieces.iter().map(|p| (p.start, p.end, None)).collect()
-        };
-        for (place, (start, end, vector)) in ranges.into_iter().enumerate() {
-            if place.is_multiple_of(WRITTEN) {
-                go_on()?;
+        if let Some(lead) = &lead {
+            let mut count = 0;
+            each_word(part, |_, _| count += 1);
+            if count >= MEANT {
+                say(tx, row, [lead, &piece.heading, part], changes)?;
             }
-            let said = Said {
-                row: row_of(wanted.thing, place + 1),
-                start,
-                stop: end,
-                heading: heading_at(&pieces, start),
-                text: text.get(start..end).unwrap_or_default(),
-                vector,
-            };
-            say(drive, tx, said, changes)?;
         }
     }
     changes.push(Change::Lent {
@@ -1379,14 +1416,6 @@ fn take_text(
     });
     set(State::Held, Some(&entry.content_id), lent)?;
     Ok(false)
-}
-
-fn heading_at(pieces: &[Piece], at: usize) -> &str {
-    // The piece it is in, or the next: white space between two is of neither.
-    match pieces.get(pieces.partition_point(|piece| piece.end <= at)) {
-        Some(piece) => &piece.heading,
-        None => "",
-    }
 }
 
 fn drop_text(tx: &Transaction<'_>, thing: i64, changes: &mut Vec<Change>) -> Result<(), Trouble> {
@@ -1406,6 +1435,9 @@ fn drop_text(tx: &Transaction<'_>, thing: i64, changes: &mut Vec<Change>) -> Res
         tx.prepare_cached("DELETE FROM passages WHERE id BETWEEN ?1 AND ?2")?
             .execute([range.start(), range.end()])?;
     }
+    // It is of passages that are gone.
+    tx.prepare_cached("UPDATE texts SET lead = NULL WHERE thing = ?1 AND lead IS NOT NULL")?
+        .execute([thing])?;
     unsay(tx, thing, false, changes)
 }
 
@@ -1448,65 +1480,40 @@ fn place(number: i64) -> usize {
 
 // ── Meaning ───────────────────────────────────────────────────────────────
 
-/// The words the encoder is given for `text` under `heading`. A file's name
-/// is not among them, so renaming one embeds nothing again.
-fn meant(heading: &str, text: &str) -> String {
-    match heading {
-        "" => text.trim().to_owned(),
-        heading => format!("{heading}\n\n{}", text.trim()),
-    }
+/// The words the encoder is given: a file's lead ([`crate::lead`]), a heading
+/// and a text, each that says something apart from the next. A description has
+/// no lead and stands under its node's title.
+fn meant(words: [&str; 3]) -> String {
+    let words = words.map(str::trim);
+    let said: Vec<&str> = words.into_iter().filter(|part| !part.is_empty()).collect();
+    said.join("\n\n")
 }
 
-/// Something that means something: a range of a text, or a description.
-struct Said<'a> {
-    row: i64,
-    start: usize,
-    stop: usize,
-    heading: &'a str,
-    text: &'a str,
-    /// Its vector, from who gave the text.
-    vector: Option<Vec<f32>>,
-}
-
-/// Records what `said` means: by the vector given for it, by the one held
-/// for the same words, or by none yet.
+/// Records what `row` means: `words` as [`meant`] puts them together, the last
+/// of them its own. By the vector held for the same words, or by none yet. The
+/// one the row had answers until then under a changed lead alone ([`leads`]):
+/// a text or a description that is taken again is unsaid first ([`unsay`]).
 fn say(
-    drive: &Drive,
     tx: &Transaction<'_>,
-    said: Said<'_>,
+    row: i64,
+    words: [&str; 3],
     changes: &mut Vec<Change>,
 ) -> Result<(), Trouble> {
-    let row = said.row;
-    let mut count = 0;
-    each_word(said.text, |_, _| count += 1);
-    // A description is given with its title, and is what somebody chose to say.
-    if count < MEANT && !store::names_row(row) {
-        return Ok(());
-    }
-    let digest = Sha256::digest(meant(said.heading, said.text).as_bytes());
+    let digest = Sha256::digest(meant(words).as_bytes());
     let digest = digest.as_slice();
-    let given = drive.encoder.as_ref().zip(said.vector);
-    let vector = match given.and_then(|(encoder, vector)| encoder.kept(&vector)) {
-        Some(vector) => {
-            tx.prepare_cached("INSERT OR REPLACE INTO vectors (digest, vector) VALUES (?1, ?2)")?
-                .execute(params![digest, unsigned(&vector)])?;
-            Some(vector)
-        }
-        None => tx
-            .prepare_cached("SELECT vector FROM vectors WHERE digest = ?1")?
-            .query_row([digest], |row| row.get::<_, Vec<u8>>(0))
-            .optional()?
-            .map(|vector| signed(&vector)),
-    };
+    let vector = tx
+        .prepare_cached("SELECT vector FROM vectors WHERE digest = ?1")?
+        .query_row([digest], |row| row.get::<_, Vec<u8>>(0))
+        .optional()?
+        .map(|vector| signed(&vector));
+    let [.., text] = words;
     tx.prepare_cached(
-        "INSERT OR REPLACE INTO meanings (id, start, stop, digest, due) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT OR REPLACE INTO meanings (id, stop, digest, due) VALUES (?1, ?2, ?3, ?4)",
     )?
     .execute(params![
         row,
-        number_of(said.start),
-        number_of(said.stop),
+        number_of(text.len()),
         digest,
-
         vector.is_none()
     ])?;
     changes.extend(vector.map(|vector| Change::Said { row, vector }));
@@ -1537,8 +1544,6 @@ fn unsay(
 /// A passage to be embedded.
 pub struct Due {
     row: i64,
-    start: usize,
-    stop: usize,
     pub digest: Vec<u8>,
     /// The encoder could not take it before.
     pub failed: bool,
@@ -1547,7 +1552,7 @@ pub struct Due {
 impl Due {
     /// The words the encoder is given.
     pub fn words(&self, db: &Connection) -> Result<String, Trouble> {
-        words_of(db, self.row, self.start, self.stop)
+        words_of(db, self.row)
     }
 }
 
@@ -1556,7 +1561,7 @@ impl Due {
 /// digest `known` names are left out.
 pub fn due(db: &Connection, again: bool, known: &HashSet<Vec<u8>>) -> Result<Vec<Due>, Trouble> {
     let mut due = db.prepare_cached(
-        "SELECT m.id, m.start, m.stop, m.digest, m.due FROM meanings m \
+        "SELECT m.id, m.digest, m.due FROM meanings m \
          JOIN things t ON t.id = m.id >> 16 \
          WHERE m.due > 0 AND m.due <= ?1 ORDER BY m.due, t.changed DESC, m.id LIMIT ?2",
     )?;
@@ -1565,10 +1570,8 @@ pub fn due(db: &Connection, again: bool, known: &HashSet<Vec<u8>>) -> Result<Vec
     let rows = due.query_map([tries, most], |row| {
         Ok(Due {
             row: row.get(0)?,
-            start: place(row.get(1)?),
-            stop: place(row.get(2)?),
-            digest: row.get(3)?,
-            failed: row.get::<_, i64>(4)? > 1,
+            digest: row.get(1)?,
+            failed: row.get::<_, i64>(2)? > 1,
         })
     })?;
     let mut seen = HashSet::new();
@@ -1630,37 +1633,30 @@ pub fn embedded(
 }
 
 /// The words `row` was recorded to mean ([`meant`]), from what is held.
-fn words_of(db: &Connection, row: i64, start: usize, stop: usize) -> Result<String, Trouble> {
-    let thing = thing_of(row);
+fn words_of(db: &Connection, row: i64) -> Result<String, Trouble> {
     if store::names_row(row) {
-        let (title, about): (String, String) = db
-            .prepare_cached("SELECT title, about FROM things WHERE id = ?1")?
-            .query_row([thing], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        return Ok(meant(&title, about.get(start..stop).unwrap_or(&about)));
+        let mut described = db.prepare_cached(
+            "SELECT t.title, t.about, m.stop FROM meanings m JOIN things t ON t.id = m.id >> 16 \
+             WHERE m.id = ?1",
+        )?;
+        return Ok(described.query_row([row], |row| {
+            let (title, about) = (row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?);
+            let said = about.get(..place(row.get(2)?)).unwrap_or(about);
+            Ok(meant(["", title, said]))
+        })?);
     }
-    let mut passages = db.prepare_cached(
-        "SELECT start, heading, text FROM passages WHERE id BETWEEN ?1 AND ?2 \
-         AND start < ?4 AND start + octet_length(text) > ?3 ORDER BY id",
+    let mut passage = db.prepare_cached(
+        "SELECT coalesce(x.lead, ''), p.heading, p.text FROM passages p \
+         JOIN texts x ON x.thing = p.id >> 16 WHERE p.id = ?1",
     )?;
-    let range = rows_of(thing);
-    let mut rows = passages.query([
-        *range.start(),
-        *range.end(),
-        number_of(start),
-        number_of(stop),
-    ])?;
-    let mut heading = None;
-    let mut text = String::new();
-    while let Some(row) = rows.next()? {
-        let (at, part): (usize, String) = (place(row.get(0)?), row.get(2)?);
-        if heading.is_none() {
-            heading = Some(row.get::<_, String>(1)?);
-        }
-        let from = start.saturating_sub(at);
-        let to = (stop - at).min(part.len());
-        text.push_str(part.get(from..to).unwrap_or_default());
-    }
-    Ok(meant(heading.as_deref().unwrap_or_default(), &text))
+    Ok(passage.query_row([row], |row| {
+        let [lead, heading, text] = [0, 1, 2].map(|n| row.get_ref(n));
+        Ok(meant([
+            lead?.as_str()?,
+            heading?.as_str()?,
+            text?.as_str()?,
+        ]))
+    })?)
 }
 
 /// Drops the vectors no passage has any more, unless the drive is only gone

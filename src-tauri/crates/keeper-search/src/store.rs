@@ -17,7 +17,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 use crate::lists::Lists;
 
 /// Raised with every change to what the file holds or how it was read.
-const VERSION: &str = "3";
+const VERSION: &str = "4";
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -59,6 +59,9 @@ CREATE TABLE texts (
   content TEXT NOT NULL,           -- the bytes its text is wanted of
   held TEXT,                       -- the bytes the text here is of
   lent INTEGER NOT NULL DEFAULT 0, -- 1: the text here is under a lease
+  -- What stood before its passages when their digests were made; NULL where
+  -- none of the text here is embedded.
+  lead TEXT,
   slow INTEGER NOT NULL DEFAULT 0  -- how often it took too long
 );
 CREATE INDEX texts_state ON texts (state, changed);
@@ -66,17 +69,15 @@ CREATE INDEX texts_lent ON texts (thing) WHERE lent <> 0;
 
 CREATE TABLE passages (
   id INTEGER PRIMARY KEY,
-  start INTEGER NOT NULL,
   heading TEXT NOT NULL,
   text TEXT NOT NULL
 );
 
--- What is embedded: a range of a thing's text (place 1 on) or its
--- description (place 0), and the digest of the words the encoder was given.
+-- What is embedded: the passage of the same number, or a thing's description
+-- (place 0), and the digest of the words the encoder was given.
 CREATE TABLE meanings (
   id INTEGER PRIMARY KEY,
-  start INTEGER NOT NULL,
-  stop INTEGER NOT NULL,
+  stop INTEGER NOT NULL,           -- how many bytes of either
   digest BLOB NOT NULL,
   -- 0: it has its vector. 1: it is to be embedded; more, one less than the
   -- times the encoder could not take it. -1: it never could.

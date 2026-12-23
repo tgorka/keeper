@@ -54,18 +54,19 @@ const unloadedPlace = (sign: PlaceSign, again: () => null): PlaceVm => ({
 /**
  * The feed `load` brings, asked for once the map has drawn and not before. `useWanted` is a hook that
  * says whether this device has the feature at all: until then nothing is asked for and nothing said.
+ * It hears what the feed is given, as a module's its nodes: one without any may have nothing to say.
  */
-export function laterFeed(
+export function laterFeed<P extends object = object>(
   sign: PlaceSign,
-  load: () => Promise<{ default: ComponentType }>,
-  useWanted: () => boolean = () => true,
-): ComponentType {
+  load: () => Promise<{ default: ComponentType<P> }>,
+  useWanted: (given: P) => boolean = () => true,
+): ComponentType<P> {
   // A feed that came once is there at once when the map is opened again.
-  let held: ComponentType | null = null;
-  return function LaterFeed() {
+  let held: ComponentType<P> | null = null;
+  return function LaterFeed(props: P) {
     const drawn = useStore(drawnStore, (s) => s.drawn);
-    const wanted = useWanted();
-    const [Feed, setFeed] = useState<ComponentType | null>(() => held);
+    const wanted = useWanted(props);
+    const [Feed, setFeed] = useState<ComponentType<P> | null>(() => held);
     const [failed, setFailed] = useState(false);
 
     const tryAgain = useCallback(() => {
@@ -102,6 +103,6 @@ export function laterFeed(
     }, [Feed, failed, drawn, wanted, tryAgain]);
     useEffect(() => () => publishPlace(sign.id, null), []);
 
-    return Feed === null ? null : <Feed />;
+    return Feed === null ? null : <Feed {...props} />;
   };
 }

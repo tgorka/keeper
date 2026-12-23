@@ -101,7 +101,8 @@
         "okf:model",
         "okf:prompt",
         "okf:generator",
-        "okf:source_content_id"
+        "okf:source_content_id",
+        "keeper:source_kind"
       ]
     }
   },
@@ -477,6 +478,10 @@
     "accepted": ["open", "doing", "done", "dropped"],
     "refused": ["Open", "closed", "", true, null, ["open"]]
   },
+  "sourceKind": {
+    "accepted": ["conversation"],
+    "refused": ["Conversation", "document", "", true, null, ["conversation"]]
+  },
   "tag": {
     "accepted": ["product", "product/benchmarks", "two-words"],
     "refused": [
@@ -698,6 +703,58 @@
       "why": "versions on a Collection",
       "kind": "Collection",
       "properties": { "keeper:versions": { "sent": "3" } },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a source kind on a Resource",
+      "kind": "Resource",
+      "properties": { "keeper:source_kind": "conversation" }
+    },
+    {
+      "why": "a source kind on a Collection",
+      "kind": "Collection",
+      "properties": { "keeper:source_kind": "conversation" }
+    },
+    {
+      "why": "a source kind on a Concept",
+      "kind": "Concept",
+      "properties": { "keeper:source_kind": "conversation" },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a source kind on a custom kind",
+      "kind": "acme:thing",
+      "properties": { "keeper:source_kind": "conversation" },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a source kind in upper case",
+      "kind": "Collection",
+      "properties": { "keeper:source_kind": "Conversation" },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a source kind no version defines",
+      "kind": "Resource",
+      "properties": { "keeper:source_kind": "document" },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "an empty source kind",
+      "kind": "Collection",
+      "properties": { "keeper:source_kind": "" },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a source kind that is a boolean",
+      "kind": "Collection",
+      "properties": { "keeper:source_kind": true },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a source kind that is a list",
+      "kind": "Collection",
+      "properties": { "keeper:source_kind": ["conversation"] },
       "refusal": "invalid_change"
     },
     {
@@ -1006,6 +1063,1279 @@
       "relation": "keeper:unheard_of",
       "from": "Concept",
       "to": "Tag"
+    }
+  ],
+  "describes": [
+    {
+      "why": "a recording from its transcript.json",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/transcript.json",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          },
+          "keeper:source_kind": "conversation"
+        }
+      }
+    },
+    {
+      "why": "a recording from its transcript.md",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/transcript.md",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          },
+          "keeper:source_kind": "conversation"
+        }
+      }
+    },
+    {
+      "why": "a recording from the transcript of its one media file",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/audio.mp3.transcript.json",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          },
+          "keeper:source_kind": "conversation"
+        }
+      }
+    },
+    {
+      "why": "the same transcript as Markdown",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/audio.mp3.transcript.md",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          },
+          "keeper:source_kind": "conversation"
+        }
+      }
+    },
+    {
+      "why": "a recording outside the untrusted globs, marked all the same",
+      "described": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup",
+        "recording": true
+      },
+      "source": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup/transcript.json",
+        "outside": false,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          },
+          "keeper:source_kind": "conversation"
+        }
+      }
+    },
+    {
+      "why": "a recording described again",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/transcript.json",
+        "outside": true,
+        "labelled": false
+      },
+      "before": {
+        "title": "2026-08-06 1536 standup",
+        "description": null,
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          },
+          "keeper:source_kind": "conversation"
+        }
+      },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          },
+          "keeper:source_kind": "conversation"
+        }
+      }
+    },
+    {
+      "why": "no mark, the transcript inside the untrusted globs",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/transcript.json",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          }
+        }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "no mark, the transcript outside the untrusted globs",
+      "described": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup",
+        "recording": true
+      },
+      "source": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup/transcript.json",
+        "outside": false,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          }
+        }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "another value than conversation",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/transcript.json",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "document" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "the value in upper case, outside the untrusted globs",
+      "described": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup",
+        "recording": true
+      },
+      "source": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup/transcript.json",
+        "outside": false,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "Conversation" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a mark that is null",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/transcript.json",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": null }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a title from the transcript",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/transcript.json",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "Release plan",
+        "description": "The team agreed on the next release.",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "keeper:source_kind": "conversation",
+          "okf:generated_title": "Release plan"
+        }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a title that changes without okf:generated_title",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/transcript.json",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "Release plan",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a generated title proposed and the title left as it was",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/transcript.json",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "keeper:source_kind": "conversation",
+          "okf:generated_title": "2026-08-06 1536 standup"
+        }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a generated title left from an earlier text",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/transcript.json",
+        "outside": true,
+        "labelled": false
+      },
+      "before": {
+        "title": "2026-08-06 1536 standup",
+        "description": null,
+        "properties": { "okf:generator": "okf.describe", "okf:generated_title": "Release plan" }
+      },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "keeper:source_kind": "conversation",
+          "okf:generated_title": "Release plan"
+        }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a generated title kept and its marker dropped",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/transcript.json",
+        "outside": true,
+        "labelled": false
+      },
+      "before": {
+        "title": "Release plan",
+        "description": null,
+        "properties": { "okf:generator": "okf.describe", "okf:generated_title": "Release plan" }
+      },
+      "after": {
+        "title": "Release plan",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a generated title a person replaced, its marker dropped",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/transcript.json",
+        "outside": true,
+        "labelled": false
+      },
+      "before": {
+        "title": "2026-08-06 1536 standup",
+        "description": null,
+        "properties": { "okf:generator": "okf.describe", "okf:generated_title": "Release plan" }
+      },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      }
+    },
+    {
+      "why": "a file in inbox",
+      "described": { "path": "inbox/a.md", "recording": false },
+      "source": { "path": "inbox/a.md", "outside": true, "labelled": false },
+      "before": { "title": "a.md", "description": null, "properties": {} },
+      "after": {
+        "title": "a.md",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a file in inbox the caller does not call outside",
+      "described": { "path": "inbox/a.md", "recording": false },
+      "source": { "path": "inbox/a.md", "outside": false, "labelled": false },
+      "before": { "title": "a.md", "description": null, "properties": {} },
+      "after": {
+        "title": "a.md",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a recording in inbox, marked",
+      "described": { "path": "inbox/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "inbox/2026-08-06 1536 standup/transcript.json",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a recording in inbox, marked, not outside",
+      "described": { "path": "inbox/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "inbox/2026-08-06 1536 standup/transcript.json",
+        "outside": false,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a recording in inbox, unmarked",
+      "described": { "path": "inbox/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "inbox/2026-08-06 1536 standup/transcript.json",
+        "outside": false,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a file in 00-inbox",
+      "described": { "path": "00-inbox/a.md", "recording": false },
+      "source": { "path": "00-inbox/a.md", "outside": true, "labelled": false },
+      "before": { "title": "a.md", "description": null, "properties": {} },
+      "after": {
+        "title": "a.md",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a file in 00-inbox the caller does not call outside",
+      "described": { "path": "00-inbox/a.md", "recording": false },
+      "source": { "path": "00-inbox/a.md", "outside": false, "labelled": false },
+      "before": { "title": "a.md", "description": null, "properties": {} },
+      "after": {
+        "title": "a.md",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a recording in 00-inbox, marked",
+      "described": { "path": "00-inbox/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "00-inbox/2026-08-06 1536 standup/transcript.json",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a recording in 00-inbox, marked, not outside",
+      "described": { "path": "00-inbox/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "00-inbox/2026-08-06 1536 standup/transcript.json",
+        "outside": false,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a recording in 00-inbox, unmarked",
+      "described": { "path": "00-inbox/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "00-inbox/2026-08-06 1536 standup/transcript.json",
+        "outside": false,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a file in inbox, marked",
+      "described": { "path": "inbox/a.md", "recording": false },
+      "source": { "path": "inbox/a.md", "outside": true, "labelled": false },
+      "before": { "title": "a.md", "description": null, "properties": {} },
+      "after": {
+        "title": "a.md",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a node elsewhere from a file in inbox",
+      "described": { "path": "10-notes/a.md", "recording": false },
+      "source": { "path": "inbox/a.md", "outside": false, "labelled": false },
+      "before": { "title": "a.md", "description": null, "properties": {} },
+      "after": {
+        "title": "a.md",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a node in inbox from a file elsewhere",
+      "described": { "path": "inbox/a.md", "recording": false },
+      "source": { "path": "10-notes/a.md", "outside": false, "labelled": false },
+      "before": { "title": "a.md", "description": null, "properties": {} },
+      "after": {
+        "title": "a.md",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "outside content that is no transcript",
+      "described": { "path": "70-comms/a.md", "recording": false },
+      "source": { "path": "70-comms/a.md", "outside": true, "labelled": false },
+      "before": { "title": "a.md", "description": null, "properties": {} },
+      "after": {
+        "title": "a.md",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "outside content that is no transcript, marked",
+      "described": { "path": "70-comms/a.md", "recording": false },
+      "source": { "path": "70-comms/a.md", "outside": true, "labelled": false },
+      "before": { "title": "a.md", "description": null, "properties": {} },
+      "after": {
+        "title": "a.md",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "another file of the recording",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/notes.md",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "another file of the recording, marked",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/notes.md",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a transcript's suffix with no name before it",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/.transcript.json",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "the transcript of another recording",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-07 0900 planning/transcript.json",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "the transcript of a recording whose name starts the same",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup 2/transcript.json",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "the transcript of a folder below the recording",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/part/transcript.json",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "the transcript of a folder below, unmarked and not outside",
+      "described": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup",
+        "recording": true
+      },
+      "source": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup/part/transcript.json",
+        "outside": false,
+        "labelled": false
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "the transcript in a folder that is no recording",
+      "described": { "path": "40-media/talks", "recording": false },
+      "source": {
+        "path": "40-media/talks/talk.mp4.transcript.json",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "talks", "description": null, "properties": {} },
+      "after": {
+        "title": "talks",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "the same, unmarked and not outside",
+      "described": { "path": "40-media/talks", "recording": false },
+      "source": {
+        "path": "40-media/talks/talk.mp4.transcript.json",
+        "outside": false,
+        "labelled": false
+      },
+      "before": { "title": "talks", "description": null, "properties": {} },
+      "after": {
+        "title": "talks",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "the transcript's own node",
+      "described": {
+        "path": "recordings/2026/2026-08-06 1536 standup/transcript.md",
+        "recording": false
+      },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/transcript.md",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "transcript.md", "description": null, "properties": {} },
+      "after": {
+        "title": "transcript.md",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "the transcript's own node, marked",
+      "described": {
+        "path": "recordings/2026/2026-08-06 1536 standup/transcript.md",
+        "recording": false
+      },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/transcript.md",
+        "outside": true,
+        "labelled": false
+      },
+      "before": { "title": "transcript.md", "description": null, "properties": {} },
+      "after": {
+        "title": "transcript.md",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "the transcript's own node, not outside",
+      "described": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup/transcript.md",
+        "recording": false
+      },
+      "source": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup/transcript.md",
+        "outside": false,
+        "labelled": false
+      },
+      "before": { "title": "transcript.md", "description": null, "properties": {} },
+      "after": {
+        "title": "transcript.md",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "the mark removed while the description from the conversation stands",
+      "described": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup",
+        "recording": true
+      },
+      "source": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup/notes.md",
+        "outside": false,
+        "labelled": false
+      },
+      "before": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "description_source_id": "01JN0000000000000000000011",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          },
+          "keeper:source_kind": "conversation"
+        }
+      },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "description_source_id": "01JN0000000000000000000011",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "2"
+            }
+          }
+        }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "the mark removed while the summary from the conversation stands",
+      "described": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup",
+        "recording": true
+      },
+      "source": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup/notes.md",
+        "outside": false,
+        "labelled": false
+      },
+      "before": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "description_source_id": "01JN0000000000000000000011",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          },
+          "keeper:source_kind": "conversation"
+        }
+      },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "Notes on the next release.",
+        "description_source_id": "01JN0000000000000000000011",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          }
+        }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "the mark removed with both texts replaced from the person's own notes",
+      "described": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup",
+        "recording": true
+      },
+      "source": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup/notes.md",
+        "outside": false,
+        "labelled": false
+      },
+      "before": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "description_source_id": "01JN0000000000000000000011",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          },
+          "keeper:source_kind": "conversation"
+        }
+      },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "Notes on the next release.",
+        "description_source_id": "01JN0000000000000000000011",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "2"
+            }
+          }
+        }
+      }
+    },
+    {
+      "why": "the mark removed while a person's own description stands",
+      "described": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup",
+        "recording": true
+      },
+      "source": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup/notes.md",
+        "outside": false,
+        "labelled": false
+      },
+      "before": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "description_source_id": null,
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          },
+          "keeper:source_kind": "conversation"
+        }
+      },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "description_source_id": null,
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "2"
+            }
+          }
+        }
+      }
+    },
+    {
+      "why": "a description from the transcript while a summary from another source stands",
+      "described": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup",
+        "recording": true
+      },
+      "source": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup/transcript.json",
+        "outside": false,
+        "labelled": false
+      },
+      "before": {
+        "title": "2026-08-06 1536 standup",
+        "description": "Notes on the next release.",
+        "description_source_id": "01JN0000000000000000000011",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          }
+        }
+      },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "description_source_id": "01JN0000000000000000000011",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          },
+          "keeper:source_kind": "conversation"
+        }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a summary from the transcript while a description from another source stands",
+      "described": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup",
+        "recording": true
+      },
+      "source": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup/transcript.json",
+        "outside": false,
+        "labelled": false
+      },
+      "before": {
+        "title": "2026-08-06 1536 standup",
+        "description": "Notes on the next release.",
+        "description_source_id": "01JN0000000000000000000011",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          }
+        }
+      },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "Notes on the next release.",
+        "description_source_id": "01JN0000000000000000000011",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "2"
+            }
+          },
+          "keeper:source_kind": "conversation"
+        }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "both texts from another source replaced from the transcript",
+      "described": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup",
+        "recording": true
+      },
+      "source": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup/transcript.json",
+        "outside": false,
+        "labelled": false
+      },
+      "before": {
+        "title": "2026-08-06 1536 standup",
+        "description": "Notes on the next release.",
+        "description_source_id": "01JN0000000000000000000011",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          }
+        }
+      },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "description_source_id": "01JN0000000000000000000011",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "2"
+            }
+          },
+          "keeper:source_kind": "conversation"
+        }
+      }
+    },
+    {
+      "why": "a summary from the transcript while a person's own description stands",
+      "described": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup",
+        "recording": true
+      },
+      "source": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup/transcript.json",
+        "outside": false,
+        "labelled": false
+      },
+      "before": {
+        "title": "2026-08-06 1536 standup",
+        "description": "Notes on the next release.",
+        "description_source_id": "01JN0000000000000000000012",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          }
+        }
+      },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "Notes on the next release.",
+        "description_source_id": "01JN0000000000000000000012",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "2"
+            }
+          },
+          "keeper:source_kind": "conversation"
+        }
+      }
+    },
+    {
+      "why": "the transcript's own node from another file",
+      "described": {
+        "path": "40-media/recordings/2026/2026-08-06 1536 standup/transcript.md",
+        "recording": false
+      },
+      "source": { "path": "10-notes/a.md", "outside": false, "labelled": false },
+      "before": { "title": "transcript.md", "description": null, "properties": {} },
+      "after": {
+        "title": "transcript.md",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a labelled transcript",
+      "described": { "path": "recordings/2026/2026-08-06 1536 standup", "recording": true },
+      "source": {
+        "path": "recordings/2026/2026-08-06 1536 standup/transcript.json",
+        "outside": true,
+        "labelled": true
+      },
+      "before": { "title": "2026-08-06 1536 standup", "description": null, "properties": {} },
+      "after": {
+        "title": "2026-08-06 1536 standup",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "a labelled document",
+      "described": { "path": "10-notes/a.md", "recording": false },
+      "source": { "path": "10-notes/a.md", "outside": false, "labelled": true },
+      "before": { "title": "a.md", "description": null, "properties": {} },
+      "after": {
+        "title": "a.md",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "an own document",
+      "described": { "path": "10-notes/a.md", "recording": false },
+      "source": { "path": "10-notes/a.md", "outside": false, "labelled": false },
+      "before": { "title": "a.md", "description": null, "properties": {} },
+      "after": {
+        "title": "a.md",
+        "description": "The team agreed on the next release.",
+        "properties": {
+          "okf:generator": "okf.describe",
+          "okf:summary": {
+            "$ref": {
+              "entity_type": "content",
+              "id": "01JN0000000000000000000011",
+              "revision": "1"
+            }
+          }
+        }
+      }
+    },
+    {
+      "why": "an own document, with a title",
+      "described": { "path": "10-notes/a.md", "recording": false },
+      "source": { "path": "10-notes/a.md", "outside": false, "labelled": false },
+      "before": { "title": "a.md", "description": null, "properties": {} },
+      "after": {
+        "title": "Release plan",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "okf:generated_title": "Release plan" }
+      }
+    },
+    {
+      "why": "inbox below the first segment is a folder like any other",
+      "described": { "path": "10-notes/inbox/a.md", "recording": false },
+      "source": { "path": "10-notes/inbox/a.md", "outside": false, "labelled": false },
+      "before": { "title": "a.md", "description": null, "properties": {} },
+      "after": {
+        "title": "a.md",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe" }
+      }
+    },
+    {
+      "why": "an own document with a false mark",
+      "described": { "path": "10-notes/a.md", "recording": false },
+      "source": { "path": "10-notes/a.md", "outside": false, "labelled": false },
+      "before": { "title": "a.md", "description": null, "properties": {} },
+      "after": {
+        "title": "a.md",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "an own document with a mark left from an earlier text",
+      "described": { "path": "10-notes/a.md", "recording": false },
+      "source": { "path": "10-notes/a.md", "outside": false, "labelled": false },
+      "before": {
+        "title": "a.md",
+        "description": null,
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      },
+      "after": {
+        "title": "a.md",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": "conversation" }
+      },
+      "refusal": "invalid_change"
+    },
+    {
+      "why": "an own document with a mark that says nothing",
+      "described": { "path": "10-notes/a.md", "recording": false },
+      "source": { "path": "10-notes/a.md", "outside": false, "labelled": false },
+      "before": { "title": "a.md", "description": null, "properties": {} },
+      "after": {
+        "title": "a.md",
+        "description": "The team agreed on the next release.",
+        "properties": { "okf:generator": "okf.describe", "keeper:source_kind": null }
+      },
+      "refusal": "invalid_change"
     }
   ],
   "version2": {

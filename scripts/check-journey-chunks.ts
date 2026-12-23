@@ -22,9 +22,9 @@
  * - what only a press loads (the Cypher panel, the inspector, a file's viewer): every other dynamic
  *   chunk of that folder, each by name with what it brings beside the river, against 30 KB. A person
  *   who never writes a query does not wait for the panel, and it cannot grow unseen;
- * - what comes by itself once the map has drawn (`AFTER_MAP`: a place's feed behind `laterFeed`), each by
- *   name with what it brings beside the river, against 30 KB: it does not hold the map up, and it
- *   cannot grow unseen either;
+ * - what comes by itself once the map has drawn (`AFTER_MAP`: a place's feed behind `laterFeed`, and what
+ *   finds the modules' nodes), each by name with what it brings beside the river, against 30 KB: it does
+ *   not hold the map up, and it cannot grow unseen either;
  * - what such a chunk loads by an `import()` of its own from elsewhere, a library or another part of
  *   keeper: each by name and size, and only what `ELSEWHERE` below allows, with its reason. Anything
  *   else fails, so no weight leaves the count by moving out of the folder;
@@ -34,9 +34,9 @@
  *
  * What it cannot see: when an `import()` runs. It reads which chunk asks for which, so one the river
  * made by itself as it opens would be taken for a press's. There is none but those `AFTER_MAP` names,
- * whose tests (`src/lib/places/later.test.tsx`) hold them to come after the map: whatever else the
- * river loads without a press belongs in its own chunk, where it is counted. A press's parts are loaded
- * through `pressed.ts`, whose tests hold it to that.
+ * whose tests (`later.test.tsx` and `module-nodes.test.tsx` in `src/lib/places`) hold them to come after
+ * the map: whatever else the river loads without a press belongs in its own chunk, where it is counted.
+ * A press's parts are loaded through `pressed.ts`, whose tests hold it to that.
  *
  * Run: bun run check:journey-chunks
  */
@@ -93,10 +93,11 @@ export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string 
   },
 ];
 
-/** The feeds that come once the map has drawn, by the module `feeds.tsx` asks for. */
+/** What comes once the map has drawn, by the module `feeds.tsx` or what it holds asks for. */
 export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
   { name: "Companion", module: /\/src\/lib\/places\/companion\.tsx$/ },
   { name: "People", module: /\/src\/lib\/places\/people\.tsx$/ },
+  { name: "Modules' nodes", module: /\/src\/lib\/places\/follow-nodes\.ts$/ },
 ];
 
 const KB = 1024;

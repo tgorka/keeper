@@ -2624,6 +2624,8 @@ i could alsways come back to what i was looking for".
   over whole visits. How it is used and extended: [river.md](river.md).
 - **A feature is data.** It publishes what it says and does; the map draws it and holds no feature's
   code. So a feature is added without an edit of the map, and the web page bundles none.
+- **Amended 2026-12-23 by D-57:** a feature that is a module stands on the nodes that say so, and on its
+  folder only in a drive that has none.
 - **It widens INV-12.** The map was drawn from the drives' rows alone; a place is drawn from what
   keeper itself says on this device. Never from an agent's payload: those stay framed.
 - **Private to the device.** Pins, kept searches and seen notices are one device-only setting
@@ -2841,6 +2843,37 @@ one node of the map. Story 1.2 of `epic-graph-shape` (keeper-hq's planning tree)
 - **Status / owner:** decided and built 2026-12-23; the owner decided the priority, its order and the
   modules, story 1.2 what `n.priority` means.
 
+## D-55 — The search embeds a text under where it is and what it is, and EmbeddingGemma 2 is the next model to try
+
+The owner wants the best model for Polish and English, EmbeddingGemma 2 or an equal, and a change of
+model only after a comparison on questions in both languages.
+
+- **What a passage carries.** Its file's folders, tags, title (or name) and description, then its
+  headings and its words. Never an overview (`okf:summary`). The words that are shown, marked and
+  matched stay the text's own.
+- **Every vector is made on the device.** Those the context engine lends carry none of that, and vectors
+  with and without it are never in one index, so its texts are taken and its vectors left.
+- **What it costs, stated so it is chosen.** A first build embeds every passage, some 70 ms each. A
+  renamed folder has all that is under it embedded again; the old vectors answer meanwhile.
+- **What was measured.** The table is in [search.md](search.md#which-model-reads-the-meanings).
+  EmbeddingGemma 2 finds more within a language (first in Polish 89 against 76 of 156, in English 111
+  against 104) and for an English question with a Polish answer (67 against 33). For a Polish question
+  with an English answer it finds fewer (32 against 52). Its file of 4 bits finds nearly as many.
+- **Why that last number is not the model's last word.** keeper takes off today's model's vectors what
+  only tells one language from the other, by constants made for that model. EmbeddingGemma 2 has none
+  yet and was compared as it is. A calculation outside the index, over the same questions and documents
+  but without what stands before a passage, took the same off its vectors: a Polish question then had its
+  English answer first 81 times instead of 33, an English one its Polish answer 85 instead of 52, and
+  within a language it lost a few (81 instead of 86, 104 instead of 106). The constants were made of the
+  very documents that were searched, so this is a hint and no result.
+- **What it would cost.** A question took 72 ms against 20 and a passage 647 ms against 80, on a busy
+  machine. The unquantised model is 1.1 GB, the one of 4 bits 174 MB, today's 470 MB.
+- **Decision.** The installed model stays. EmbeddingGemma 2 is the candidate, its file of 4 bits first.
+  It is installed only once it has constants of its own made of other public texts
+  (`what_a_model_takes_for_granted` makes them for today's model), the table is made again with them,
+  its time is measured on a quiet computer and its terms are checked.
+- **Status / owner.** Measured and proposed 2026-12-23; the owner decides on the change of model.
+
 ## D-56 — A drive follows a source through a document, and a runner meets keeper only in commands
 
 A connection keeps a copy of something outside (repositories, chosen files, recordings) in one folder of a
@@ -2869,3 +2902,35 @@ runner on one named machine. graph-modules E11 S1 fixes where the two meet: [con
   files are in the drive by then, and a run that cannot end would start again for ever.
 - **What it amends.** D-46 stands: this is no git sync, and nothing here makes a source the store of a drive.
 - **Status / owner.** Decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-57 — A node's module picks what stands on it, by its id alone
+
+Owner, 2026-12-23: a module is a node of the graph with `keeper:module`, and it brings its view, its new
+action and its settings to that node. graph-modules E03 S1 fixes how the two meet, with Recordings as the
+first. How a module is added: [river.md](river.md).
+
+- **Four slots of the shell registry:** `node/view/v1`, `node/create/v1`, `node/settings/v1` and
+  `node/open/v1`. The `app` module declares them, since neither the map nor what stands on it is a module of
+  the runtime; no agent's surface may ask for one. Only views are mounted so far.
+- **The id decides, not the folder.** A fill is called `<module>.view`, `.create`, `.settings` or `.open`, and
+  the part before the dot is the node's `keeper:module`. A folder that is only called `recordings` picks
+  nothing. So a new module is its fills, their bindings (`src/lib/contributions/nodes.tsx`) and its feed; no
+  file of the map is edited.
+- **One set of props for all four:** the module, where the fill stands, the nodes that hold its settings, and
+  its node in each drive. A view is mounted once for all drives. The settings' nodes are those that lead to
+  the module's by `keeper:configures`; the list is empty until a module's settings stand on its node, and is
+  there now so that it needs no second version of the slots.
+- **A drive gives one node.** Where its graph holds several of one module, that is the first in the map's
+  order: two folders of one drive are never one stone (D-47), so only one can be part of the other drives'.
+- **A drive that is not shaped yet loses nothing.** Where it has no node of a module, the feature is found as
+  before: Recordings by the folder of the drive's `recordings` role. Drives of one domain share a graph; where
+  its node is the folder of one, the others keep theirs. The role still says where a recording is written, on a
+  shaped drive too, and what the stone says of it leads there.
+- **An unknown module is no fault.** A node of a module this keeper has no fill for is a plain list with all its
+  properties, as on the web page and in a node's own window, which mount no fill.
+- **Read, never written.** Each drive's graph is asked by `graph.find` when the map is opened, which does not
+  wait for it, and again when that graph moves; the answers are the window's, while the map is open. No fill
+  writes a graph event by being drawn, read or refreshed.
+- **Refused:** a kind of node for each module, which the river would not draw and an agent's grant would not
+  admit; modules loaded while keeper runs.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.

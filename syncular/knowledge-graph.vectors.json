@@ -50430,6 +50430,37 @@
           },
           "repeat": false
         }
+      },
+      {
+        "name": "generated-from-conversation",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E105",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "d"
+          },
+          "node": {
+            "id": "01J9999988888777776666N105",
+            "kind": "Collection",
+            "title": "2026-08-06 1536 standup",
+            "description": "The team agreed on the next release.",
+            "cut": false,
+            "tags": [],
+            "more": false,
+            "okf:importance": null,
+            "has_members": true,
+            "entry": "01J9999988888777776666F105",
+            "lifecycle": "live",
+            "generated": {
+              "fields": ["description", "summary"],
+              "stale": false,
+              "conversation": true
+            }
+          },
+          "repeat": false
+        }
       }
     ],
     "invalid_rows": [
@@ -51723,6 +51754,30 @@
             "more": false,
             "okf:importance": null,
             "generated": { "fields": ["summary"], "stale": "false" }
+          },
+          "repeat": false
+        }
+      },
+      {
+        "name": "generated-conversation-not-bool",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E211",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "k"
+          },
+          "node": {
+            "id": "01J9999988888777776666N211",
+            "kind": "Resource",
+            "title": "Architecture notes",
+            "description": "Overview of the walk query contract.",
+            "cut": false,
+            "tags": [],
+            "more": false,
+            "okf:importance": null,
+            "generated": { "fields": ["summary"], "stale": false, "conversation": "true" }
           },
           "repeat": false
         }

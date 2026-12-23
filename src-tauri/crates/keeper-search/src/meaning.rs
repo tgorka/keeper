@@ -34,26 +34,34 @@ const ALL: f32 = 0.95;
 
 /// How a profile's vectors are read.
 ///
-/// `kce-e5-small-384-v1`, measured on 22 December 2026 with the installed
-/// model over 40 invented documents among the 4 914 texts of a real drive, 13
-/// of them in Polish (`tests/across.rs`). Of 20 questions whose answer is
-/// known, those that had it first, among the first 5 and among the first 30,
-/// by meaning; and before, when the cosine was taken as it is and 0.82 was
-/// nothing:
+/// `kce-e5-small-384-v1`, measured on 23 December 2026 with the installed
+/// model over 40 invented documents among 700 public ones, each of these in
+/// Polish and in English (`tests/across.rs` with `KEEPER_QUESTIONS`). Of 20
+/// questions whose answer is known, those that had it first, among the first 5
+/// and among the first 30, by meaning: as passages are embedded now, under the
+/// lead of their file ([`crate::lead`]), and with their headings alone:
 ///
-/// | the answer is | now | before |
+/// | the answer is | with a lead | without |
 /// |---|---|---|
-/// | Polish, asked in Polish | 10, 15, 19 | 10, 11, 14 |
-/// | English, asked in English | 14, 17, 19 | 5, 10, 12 |
-/// | in the other language | 9, 12, 16 | 0, 0, 3 |
-/// | in the question's own words | 17, 18, 19 | 15, 15, 16 |
+/// | Polish, asked in Polish | 11, 15, 16 | 10, 14, 17 |
+/// | English, asked in English | 14, 19, 20 | 12, 19, 20 |
+/// | in the other language | 8, 16, 18 | 7, 15, 18 |
+/// | in the question's own words | 18, 18, 18 | 18, 19, 19 |
 ///
-/// The other 30 questions, asked once all this was settled, 10 a group:
-/// 6, 8, 10 (before 4, 5, 5); 3, 6, 8 (3, 4, 4); 4, 7, 8 (0, 0, 0). In `best`
-/// the wrong things found by meaning alone went from 22 to 1 for the middle
-/// one of the questions the words answer, and from 317 to 30 at most.
+/// The other 30 questions, 10 a group: 5, 8, 9 (without 5, 9, 9); 4, 7, 9 (the
+/// same); 6, 7, 7 (6, 6, 8). The lead moves a question or two either way here,
+/// where a file's name says little and no file has a node; the numbers below
+/// serve both alike, so they stay.
 ///
-/// A passage and a question at random are now at a cosine of 0.02, and one
+/// They were chosen on 22 December among the 4 914 texts of a real drive, 13 of
+/// them in Polish, before there was a lead. When the cosine was taken as it is
+/// and 0.82 was nothing, no answer in the other language was among the first 5
+/// there; straightened, 12 of 20 were. In `best` the wrong things found by
+/// meaning alone went from 22 to 1 for the middle one of the questions the
+/// words answer, and from 317 to 30 at most. The cosines that follow are of
+/// that drive too.
+///
+/// A passage and a question at random are at a cosine of 0.02, and one
 /// pair in a hundred over 0.16. The nearest of all to a question the drive
 /// does not answer is at 0.23 for half of them; the right answers are at 0.11
 /// to 0.57, half of them over 0.27. No number tells the one from the other:

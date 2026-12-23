@@ -43,3 +43,11 @@ threads-required = "num-test-threads"
 [[profile.default.overrides]]
 filter = 'package(keeper-cli) & test(=bench_state_patch_through_the_mcp_door)'
 threads-required = "num-test-threads"
+
+# keeper-search's questions to a real embedding model (`tests/across.rs`) and its
+# largest drive in numbers (`tests/timed.rs`) are `#[ignore]`d and run by hand:
+# they embed thousands of passages, for minutes or most of an hour, and end by
+# themselves when nothing comes of it.
+[[profile.default.overrides]]
+filter = 'package(keeper-search) & (test(/^tests::across::/) | test(/^tests::timed::/))'
+slow-timeout = { period = "600s", terminate-after = 30 }

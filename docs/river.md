@@ -10,7 +10,7 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 
 | Place | Lives on | On its flag | On its stone |
 | --- | --- | --- | --- |
-| Recordings | the drives' recordings folder, when they are one stone | the running time, with pause and resume; else how many are saved | choose the drive, start, pause, finish; what was recorded |
+| Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose the drive, start, pause, finish; what was recorded |
 | Messages | a stone of its own | unread, or who needs an answer | chats and agent conversations; each opens where it is read |
 | Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
@@ -51,10 +51,43 @@ A feature is **data**, never a component on the map. To add one:
 1. Write `src/lib/places/<name>.tsx`: a component that renders nothing, reads the feature's own hooks and stores, and calls
    `publishPlace("<id>", vm)` in an effect, `null` when the feature is not on this device. Put the making of the `PlaceVm`
    in a pure function and test that over every state.
-2. Add it to `PLACE_FEEDS` (`feeds.tsx`) and its id to `PLACE_ORDER` (`published.ts`).
+2. Add it to `PLACE_FEEDS` (`feeds.tsx`) and its id to `PLACE_ORDER` (`published.ts`). If it lives on nodes of its own, it
+   is a module instead: see below.
 3. If `bun run check:journey-chunks` then finds that opening the river loads too much, let the feed come later: wrap it in
    `laterFeed` (`later.tsx`) and name it in the check's `AFTER_MAP`. It is asked for once the map has drawn, and its place
    says "Loading" until it knows what it holds.
+
+### A module: a feature that stands on a node
+
+A node of the graph says which **module** it is in `keeper:module`, and what keeper has for that module stands on it: picked
+by that id alone, whatever the folder is called. A module brings four things at most, each a fill of a slot in the shell
+registry, called after the module:
+
+| Slot | Fill | What it brings |
+| --- | --- | --- |
+| `node/view/v1` | `<module>.view` | what the module says on its stone, its flag and its strip; as data, like every feature |
+| `node/create/v1` | `<module>.create` | its new action |
+| `node/settings/v1` | `<module>.settings` | its settings |
+| `node/open/v1` | `<module>.open` | how it opens a node; the only one that draws |
+
+Views are mounted today, Recordings is the first; the other three are declared, and nothing asks for their fills yet. All
+four hand a fill the same `NodeSlotProps`: the `module`, the `space` it stands in, the nodes that hold its `settings`, and
+in `at` its node in each drive that has one. To add a module:
+
+1. Declare its fills in `keeper-app-api` (`contributions.rs`), then write the registry's snapshot with
+   `KEEPER_WRITE_CATALOGUE=1 cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-cli the_registry_snapshot_is_the_composition`.
+2. Write its feed as in step 1 above. It is mounted once, for all drives, also while no drive has a node of it; put
+   `stonesOf(at, folders)` (`module-nodes.ts`) into the `PlaceVm`'s `folders`, where `folders` are what the feature is found
+   by in a drive that is not shaped by modules yet, or `[]`.
+3. Bind it in `src/lib/contributions/nodes.tsx`, behind `laterFeed` as in step 3 above; one that is nothing without a node
+   says so there (`({ at }) => at.length > 0`), or its place says "Loading" where no drive has it. It goes into no list
+   of `feeds.tsx`, and nothing under `src/components/graph-journey/` is edited.
+
+keeper asks each drive's graph for the nodes when the map is opened, without holding it up, and again when that graph moves.
+A graph with several nodes of one module gives the first in the map's order. A module no fill is called after is a plain list that keeps its
+properties, and so is every module on the web page and in a node's own window, which mount no fill.
+
+### What the map makes of it
 
 The map draws it: flag, stone, strip on its folder, neighbours with named edges. `PlaceVm` is
 `src/components/graph-journey/places/contract.ts`. Before writing one, answer five questions:

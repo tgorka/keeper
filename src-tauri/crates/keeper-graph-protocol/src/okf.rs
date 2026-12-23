@@ -12,10 +12,11 @@
 //!   [`later_key`], [`title`]);
 //! - `okf:importance`'s range ([`admits_importance`]);
 //! - the `keeper:` names (version 3): their values ([`admits_priority`],
-//!   [`admits_module`], [`admits_status`], [`admits_tag`]) and, over one node
-//!   or one edge, their kinds too ([`Profile::check_node`],
-//!   [`Profile::check_edge`]) — called by whoever judges a change, never by
-//!   the change rules themselves.
+//!   [`admits_module`], [`admits_status`], [`admits_tag`],
+//!   [`admits_source_kind`]) and, over one node or one edge, their kinds too
+//!   ([`Profile::check_node`], [`Profile::check_edge`]) — called by whoever
+//!   judges a change, never by the change rules themselves. When a text must
+//!   carry [`SOURCE_KIND`] is [`crate::generated::admit_describe`]'s.
 //!
 //! `syncular/okf-profile.vectors.json` pins every rule here; keeper-hq's
 //! server tests read the same two files. The profile writes nothing: a domain
@@ -75,6 +76,9 @@ pub const TAG: &str = "keeper:tag";
 pub const VERSIONS: &str = "keeper:versions";
 /// The relation from a parallel version to the main file.
 pub const VARIANT_OF: &str = "keeper:variant_of";
+/// With a generated text, what it was made from when that is no document of
+/// the domain's own; reserved for model text.
+pub const SOURCE_KIND: &str = "keeper:source_kind";
 /// [`PRIORITY`]'s range, both ends included.
 pub const PRIORITY_MIN: i64 = 0;
 /// See [`PRIORITY_MIN`].
@@ -83,6 +87,8 @@ pub const PRIORITY_MAX: i64 = 99;
 pub const MAX_MODULE_BYTES: usize = 64;
 /// The values of [`STATUS`].
 pub const STATUSES: [&str; 4] = ["open", "doing", "done", "dropped"];
+/// [`SOURCE_KIND`]'s one value: a recording's own transcript.
+pub const CONVERSATION: &str = "conversation";
 /// The most levels (`topic/subtopic`) of a [`TAG`].
 pub const MAX_TAG_LEVELS: usize = 2;
 
@@ -103,6 +109,7 @@ pub struct Profile {
     pub priority: Priority,
     pub module: Module,
     pub status: Status,
+    pub source_kind: SourceKind,
     pub tag: Tag,
     pub names: Vec<ProfileName>,
     pub model_text: ModelText,
@@ -178,6 +185,14 @@ pub struct Module {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Status {
+    pub property: String,
+    pub values: Vec<String>,
+}
+
+/// `keeper:source_kind`'s closed set.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceKind {
     pub property: String,
     pub values: Vec<String>,
 }
@@ -290,6 +305,7 @@ impl Profile {
                 MODULE => admits_module(value),
                 STATUS => admits_status(value),
                 TAG => admits_tag(value),
+                SOURCE_KIND => admits_source_kind(value),
                 // `keeper:versions`: its shape is not fixed yet.
                 _ => true,
             };
@@ -430,6 +446,12 @@ pub fn admits_module(value: &Value) -> bool {
 #[must_use]
 pub fn admits_status(value: &Value) -> bool {
     value.as_str().is_some_and(|v| STATUSES.contains(&v))
+}
+
+/// `keeper:source_kind`: [`CONVERSATION`].
+#[must_use]
+pub fn admits_source_kind(value: &Value) -> bool {
+    value.as_str() == Some(CONVERSATION)
 }
 
 /// `keeper:tag`: a tag already in its canonical text ([`tag::normalise`]),

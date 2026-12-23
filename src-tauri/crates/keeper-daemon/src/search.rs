@@ -9,12 +9,12 @@
 //!   either, and deletes those it had once it is clear that it stays removed:
 //!   a sign-in that lapsed is told in the same words.
 //! - A file's text comes from what this device already holds of it
-//!   ([`HeldTexts`]): the context engine's snapshot, with the vectors it
-//!   brought and under its lease, then the drive's folder, then the file
+//!   ([`HeldTexts`]): the context engine's snapshot, under its lease and
+//!   without the vectors it brought, then the drive's folder, then the file
 //!   cache. A note or a plain text that is in none of them is fetched into the
 //!   cache ([`keeper_search::fetch`]), quietly and as any file is; nothing else
 //!   is.
-//! - Vectors come from the process's one embedding model, where this build
+//! - Every vector comes from the process's one embedding model, where this build
 //!   has it and the person installed it.
 
 use std::path::{Path, PathBuf};
@@ -481,7 +481,7 @@ impl Texts for HeldTexts {
         if let Some(snapshot) = &self.snapshot {
             use keeper_core::hq::kce::Held;
             match snapshot.read(&entry.id, &entry.content_id) {
-                Held::Here(document) => return embedded(document, self.bytes(entry).is_some()),
+                Held::Here(document) => return text_of(document, self.bytes(entry).is_some()),
                 Held::Soon => return Read::NotYet,
                 Held::No => {}
             }
@@ -528,22 +528,14 @@ impl Texts for HeldTexts {
     }
 }
 
-/// `document` with the vectors it brought: lent, unless its bytes are on this
-/// device `anyway`.
+/// The text of `document`: lent, unless its bytes are on this device `anyway`.
+/// The vectors that came with it are left: they say nothing of where the file
+/// is and what it is, and the index holds none such (`keeper_search`).
 #[cfg(feature = "native-kce")]
-fn embedded(document: keeper_core::hq::kce::Document, anyway: bool) -> Read {
-    let passages = document.passages.into_iter();
-    let passages = passages
-        .map(|passage| keeper_search::Passage {
-            start: passage.start,
-            end: passage.end,
-            vector: Some(passage.vector),
-        })
-        .collect();
-    let text = document.text;
+fn text_of(document: keeper_core::hq::kce::Document, anyway: bool) -> Read {
     match anyway {
-        true => Read::Text { text, passages },
-        false => Read::Lent { text, passages },
+        true => Read::Text(document.text),
+        false => Read::Lent(document.text),
     }
 }
 

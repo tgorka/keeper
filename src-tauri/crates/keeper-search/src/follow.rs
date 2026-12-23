@@ -489,9 +489,11 @@ impl<'a> Writer<'a> {
                 }
             };
             if halves.files || halves.graph {
+                // What it looked up is of the words as they were, and a pass
+                // that fails has written some of them all the same.
+                self.line.clear();
                 let moved = write::pass(drive, db, halves, &stopping)?;
                 if moved.any {
-                    self.line.clear();
                     self.forget_at.get_or_insert(began + FORGET);
                 }
                 if moved.gone {
@@ -629,6 +631,8 @@ impl<'a> Writer<'a> {
     /// Words went that may be left on the disk: in the log, which is emptied
     /// now, and in the word index, which is swept later. Their vectors too.
     fn gone(&mut self) {
+        // It may name a passage that went.
+        self.line.clear();
         let now = Instant::now();
         self.forget_at.get_or_insert(now + FORGET);
         self.log.never();

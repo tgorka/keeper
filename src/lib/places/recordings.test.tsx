@@ -296,6 +296,30 @@ describe("what Recordings says", () => {
     );
   });
 
+  it("stands on its module's node, and leads to where they are kept (graph-modules E03-REQ-04)", () => {
+    const at = [{ domain: "alpha", server: "https://hq.example", node: "audio" }];
+    const folder = (domain: string): DriveFolder => ({
+      domain,
+      drive: "main",
+      path: "media/recordings",
+      link: `keeper://d/${domain}/node/kept`,
+      profileId: null,
+    });
+    const place = here({ at, folders: [folder("alpha"), folder("beta")] });
+    expect(place.folders).toEqual(["keeper://d/alpha/node/audio", "keeper://d/beta/node/kept"]);
+    expect(place.face.links.map(({ target }) => target)).toEqual([
+      { to: "node", link: "keeper://d/alpha/node/kept" },
+      { to: "node", link: "keeper://d/beta/node/kept" },
+    ]);
+    // The one that runs goes into its drive's folder, whatever the stone is.
+    const live = here({
+      at: [{ ...at[0], domain: "tgdrive" }],
+      status: LIVE,
+    });
+    expect(live.folders).toEqual(["keeper://d/tgdrive/node/audio"]);
+    expect(live.ties).toEqual([{ link: LINK, verb: "Records into" }]);
+  });
+
   it("says no drive's name before it is known which it is", () => {
     expect(here({ status: LIVE, folders: [], setup: null }).face.lead).toBeNull();
   });
@@ -555,6 +579,8 @@ const device = vi.hoisted(() => ({
   listenRecordingsReconciled: vi.fn(),
   listenRecordingRemoved: vi.fn(),
   filesReadonlyRoots: vi.fn(),
+  filesReadonlyList: vi.fn(),
+  filesRoles: vi.fn(),
 }));
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
@@ -828,6 +854,33 @@ describe("the Recordings feed", () => {
     await pass(IDLE_POLL_MS);
     expect(place()?.reading.tone).toBe("live");
     stop();
+  });
+
+  it("stands on the node of its module where a drive has one, else in the drive's folder", async () => {
+    device.filesReadonlyRoots.mockResolvedValue(
+      ["alpha", "beta"].map((domain) => ({ domain, drive: "main" })),
+    );
+    device.filesRoles.mockResolvedValue({ recordings: "media/recordings" });
+    device.filesReadonlyList.mockImplementation(async (domain: string) => ({
+      editId: null,
+      entries: [
+        {
+          kind: "folder",
+          name: "recordings",
+          path: "media/recordings",
+          node: { id: `kept-${domain}` },
+        },
+      ],
+    }));
+    const kept = ["keeper://d/alpha/node/kept-alpha", "keeper://d/beta/node/kept-beta"];
+    const { rerender } = render(<RecordingsPlace />);
+    await pass(0);
+    expect(place()?.folders).toEqual(kept);
+    const at = [{ domain: "alpha", server: "https://hq.example", node: "audio" }];
+    rerender(<RecordingsPlace at={at} />);
+    expect(place()?.folders).toEqual(["keeper://d/alpha/node/audio", kept[1]]);
+    rerender(<RecordingsPlace at={[...at, { ...at[0], domain: "beta" }]} />);
+    expect(place()?.folders).toEqual(["keeper://d/alpha/node/audio", "keeper://d/beta/node/audio"]);
   });
 
   it("is not there while the home hides it, and leaves the map with it", async () => {
