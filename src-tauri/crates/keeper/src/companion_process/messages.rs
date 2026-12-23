@@ -72,6 +72,8 @@ pub(crate) struct Geometry {
 pub(crate) enum FromWindow {
     /// The window is there.
     Ready {},
+    /// It came forward, as it was told to.
+    Raised {},
     /// The page stands at this path of the window's origin. Never the query
     /// or the fragment.
     At { path: String },
@@ -88,6 +90,7 @@ impl std::fmt::Debug for FromWindow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Ready {} => "Ready",
+            Self::Raised {} => "Raised",
             Self::At { .. } => "At",
             Self::External { .. } => "External",
             Self::Geometry(_) => "Geometry",
@@ -178,6 +181,7 @@ mod tests {
         };
         for (message, text) in [
             (FromWindow::Ready {}, r#"{"is":"ready"}"#),
+            (FromWindow::Raised {}, r#"{"is":"raised"}"#),
             (
                 FromWindow::At {
                     path: "/pair".to_owned(),

@@ -12,7 +12,10 @@ use super::*;
 const ORIGIN: &str = "http://127.0.0.1:3773";
 
 /// Says it is there, notes its arguments, its environment and each line it is
-/// told, and ends when told to close or when its input does.
+/// told, and ends when told to close or when its input does. An address may have it
+/// closed by the person: at once, with something of it left for a second (`SHUT`), a
+/// second before it can say so (`BUSY`), or as it comes forward for the next place
+/// (`CROSSED`).
 const STANDS_IN: &str = r#"#!/bin/sh
 echo start >> "$NOTES/starts"
 printf '%s\n' "$@" > "$NOTES/arguments"
@@ -27,6 +30,12 @@ while read -r line; do
     *LEAVE*) echo '{"is":"external","url":"https://example.com/a"}'
              echo '{"is":"external","url":"file:///etc/passwd"}'
              echo '{"is":"geometry","width":900,"height":700,"place":[1,2],"maximized":false}' ;;
+    *SHUT*) echo '{"is":"closed"}'; sleep 1 & exit 0 ;;
+    *BUSY*) sleep 1; echo '{"is":"closed"}'; exit 0 ;;
+    *CROSSED*) read -r line; read -r line
+               echo '{"is":"raised"}'; sleep 0.1; echo '{"is":"closed"}'; sleep 1; exit 0 ;;
+    *HANGS*) exec sleep 60 ;;
+    *'"raise"'*) echo '{"is":"raised"}' ;;
     *'"close"'*) echo '{"is":"closed"}'; exit 0 ;;
   esac
 done
@@ -279,6 +288,68 @@ async fn a_window_that_crashed_is_started_only_when_asked_for() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(shell.starts(), 1);
     assert_eq!(open(&windows, &shell, ORIGIN, "/").await, Ok(true));
+    assert_eq!(shell.starts(), 2);
+}
+
+/// A place asked for while the window ends is not told to a window that goes: it waits
+/// until that one is over and has a window of its own. Whether the window said that it
+/// was closed, was closed and could not say so yet, came forward before it heard of the
+/// close, or crashed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_place_asked_for_as_the_window_ends_is_opened() {
+    for ends in ["SHUT", "BUSY", "CROSSED", "CRASH"] {
+        let shell = Shell::new(STANDS_IN);
+        let mut windows = windows();
+        windows.waits.close = Duration::from_secs(10);
+        let opened = open(&windows, &shell, ORIGIN, &format!("/{ends}")).await;
+        assert_eq!(opened, Ok(true), "{ends}");
+        let (first, second) = tokio::join!(
+            open(&windows, &shell, ORIGIN, "/thread/t1"),
+            open(&windows, &shell, ORIGIN, "/thread/t2"),
+        );
+        assert_eq!((first, second), (Ok(true), Ok(true)), "{ends}");
+        assert_eq!(shell.starts(), 2, "{ends}: one window more, for both");
+        // What the second window was told, whatever the first one still heard.
+        let told = shell.noted("told", "raise\"}\n").await;
+        let anew = told.rsplit(r#"{"do":"theme","look":"system"}"#).next();
+        let places: Vec<_> = anew.expect("told").matches("/thread/t").collect();
+        assert_eq!(places.len(), 2, "{ends}: {told}");
+    }
+}
+
+/// It waits no longer than a window may take to end, and one that is not known to be
+/// over is said: no other starts beside it. Asked again once it is, it opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_that_does_not_end_is_said() {
+    static KNOWN: AtomicBool = AtomicBool::new(false);
+    let shell = Shell::new(STANDS_IN);
+    let mut windows = windows();
+    windows.waits.kill = Duration::from_millis(300);
+    windows.waits.gone = |group| KNOWN.load(Ordering::SeqCst) && process::gone(group);
+    assert_eq!(open(&windows, &shell, ORIGIN, "/SHUT").await, Ok(true));
+    windows.waits.ready = Duration::from_millis(500);
+    let start = Instant::now();
+    let refused = open(&windows, &shell, ORIGIN, "/thread/t1").await;
+    assert_eq!(refused, Err("window_failed"));
+    assert!(start.elapsed() < Duration::from_secs(3), "bounded");
+    assert_eq!(shell.starts(), 1);
+    KNOWN.store(true, Ordering::SeqCst);
+    windows.waits.ready = Duration::from_secs(20);
+    let opened = open(&windows, &shell, ORIGIN, "/thread/t1").await;
+    assert_eq!((opened, shell.starts()), (Ok(true), 2));
+}
+
+/// A window that does not come forward is no window: it is ended, and the place asked for
+/// has another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_that_hangs_is_replaced() {
+    let shell = Shell::new(STANDS_IN);
+    let mut windows = windows();
+    assert_eq!(open(&windows, &shell, ORIGIN, "/HANGS").await, Ok(true));
+    shell.noted("told", "HANGS").await;
+    // No less than the new one needs to come, on a busy machine.
+    windows.waits.ready = Duration::from_secs(5);
+    assert_eq!(open(&windows, &shell, ORIGIN, "/thread/t1").await, Ok(true));
     assert_eq!(shell.starts(), 2);
 }
 

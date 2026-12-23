@@ -1231,16 +1231,7 @@ async fn the_list_starts_folded(desk: &Desk, conversation: &str) {
     let again = |expected: &'static str| async move {
         let window = desk.window();
         run("xdotool", &["windowquit", &window]).expect("closed");
-        // Until keeper knows that it is over, with all it started, it asks the window that
-        // was to come forward.
-        let start = Instant::now();
-        while let Some(open) = &desk.windows.state.lock().await.open {
-            if !open.process.runs() {
-                break;
-            }
-            assert!(start.elapsed() < Duration::from_secs(20), "the window went");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        // At once, while it still ends: it is not asked to come forward any more.
         desk.open(conversation).await;
         desk.stands(conversation);
         is("as it was", expected);
