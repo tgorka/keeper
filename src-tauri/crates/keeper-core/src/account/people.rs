@@ -8,30 +8,27 @@
 //! nothing, and what a room or a person is called stays out of every error and
 //! every log line.
 //!
-//! A person's rooms are the direct chats with them, by the person's own list of
-//! those, and the rooms of at most [`MOST_PEOPLE`] they are in: a larger one is
-//! not theirs in particular. It is left out by its count, before anybody in it
-//! is read.
+//! A person's rooms are the direct chats with them and the others they are in, of
+//! at most [`MOST_PEOPLE`] people: a larger one is not theirs in particular, and is
+//! left out by its count before anybody in it is read.
+//!
+//! No server is asked anything here: what is asked when a note is opened says
+//! whose note it is. All of it is what a sync brought to this device. A room that
+//! it does not hold enough of is counted for the handles it may be about, and is
+//! never told as "none".
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use futures_util::{stream, StreamExt, TryStreamExt};
-use matrix_sdk::config::RequestConfig;
-use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState;
-use matrix_sdk::ruma::api::client::state::get_state_events;
-use matrix_sdk::ruma::api::error::ErrorKind;
-use matrix_sdk::ruma::events::StateEventType;
+use futures_util::{stream, StreamExt};
 use matrix_sdk::ruma::matrix_uri::MatrixId;
 use matrix_sdk::ruma::{MatrixUri, OwnedUserId, UserId};
 use matrix_sdk::{Client, Room};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use ts_rs::TS;
 
+use super::bridged::{bridged, stand_in, Bridged};
 use super::{resolved_room_name, AccountManager};
 use crate::bridge;
-use crate::bridges::data;
 use crate::error::{AccountError, CoreError};
 use crate::platform::Platform;
 use crate::registry;
@@ -40,8 +37,6 @@ use crate::registry;
 const MOST_PEOPLE: u64 = 20;
 /// How many rooms are looked into at a time.
 const AT_ONCE: usize = 8;
-/// The longest the people of one room are waited for.
-const ROOM_WAIT: Duration = Duration::from_secs(10);
 /// The longest handle that is read, in bytes: a Matrix id has at most 255.
 const LONGEST: usize = 512;
 
@@ -84,8 +79,14 @@ pub struct HandleRoomsVm {
     /// The address it leads to, to show beside the name; the handle itself when
     /// its form is not read.
     pub address: String,
-    /// The direct chats with it, and the rooms of at most 20 people it is in.
+    /// The direct chats with it and the rooms it is in, of at most 20 people.
     pub rooms: Vec<HandleRoomVm>,
+    /// How many more rooms may be one of these: this device does not know who is in
+    /// them, or could not read it.
+    pub unread: u32,
+    /// How many rooms hold somebody called as this handle's stand-in would be,
+    /// where the room does not show that they are one.
+    pub unproven: u32,
 }
 
 /// Whom a handle leads to.
@@ -94,7 +95,7 @@ enum Whom {
     /// Nobody keeper can find a room with: a mail address, or what it does not read.
     Nobody,
     User(OwnedUserId),
-    /// A bridge's stand-in, whose name ends with `id`, in a room of `network`.
+    /// Whom `network`'s bridge calls `id`, by the stand-in it gives them.
     StandIn {
         network: &'static str,
         id: String,
@@ -186,257 +187,229 @@ impl Handle {
     }
 }
 
-/// Whether a stand-in called `name` stands for `id`: the name ends with it, and
-/// not in the middle of a longer id.
-fn stands_for(name: &str, id: &str) -> bool {
-    name.strip_suffix(id)
-        .is_some_and(|front| !front.ends_with(|c: char| c.is_ascii_alphanumeric()))
-}
-
-impl Whom {
-    /// Whether `user` is them on the account `me`, as far as a name says: a
-    /// stand-in is one only in a room its own bridge made ([`bridge_of`]).
-    fn may_be(&self, user: &UserId, me: &UserId) -> bool {
-        match self {
-            Self::Nobody => false,
-            // The person is in every room of theirs.
-            Self::User(id) => id == user && user != me,
-            Self::StandIn { id, .. } => {
-                user.server_name() == me.server_name() && stands_for(user.localpart(), id)
-            }
-        }
-    }
-}
-
-/// The network whose bridge made a room, and what the bridge calls it.
-struct Bridged {
-    network: &'static str,
-    label: Option<String>,
-}
-
-/// The state events a bridge leaves in a room it made (MSC2346, and before it).
-const BRIDGE_EVENTS: [&str; 2] = ["m.bridge", "uk.half-shot.bridge"];
-
-/// What a bridge's state event says, when a bridge of the account's own server
-/// said it. Anybody who may write state in a room can write one that names a
-/// bridge. So the bot it names is one keeper knows as that network's, and the
-/// event is that bot's own or, in a chat a stand-in opened, a stand-in's under
-/// the name the bridge gives them: a server keeps both kinds of name to its bridge.
-fn bridged(event: &Value, me: &UserId) -> Option<Bridged> {
-    let content = event.get("content")?;
-    let protocol = bridge::parse_bridge_protocol_id(content)?;
-    let network = data::canonical_network_id(&protocol)?;
-    let bot = bridge::parse_bridge_bot(content)?;
-    let known = data::bot_network(bot.localpart()).is_some_and(|(of, _)| of == network);
-    let sender = UserId::parse(event.get("sender")?.as_str()?).ok()?;
-    let own = [&bot, &sender]
-        .iter()
-        .all(|id| id.server_name() == me.server_name());
-    let said = sender == bot
-        || (sender.localpart().strip_prefix(network)).is_some_and(|rest| rest.starts_with('_'));
-    (known && own && said).then(|| Bridged {
-        network,
-        label: bridge::parse_bridge_network_name(content),
-    })
-}
-
-/// The bridge that made `room`: as this device holds its state, else as the server
-/// does, for a sliding sync does not bring a bridge's events.
-async fn bridge_of(room: &Room, me: &UserId) -> Result<Option<Bridged>, Unread> {
-    let mut held = false;
-    for kind in BRIDGE_EVENTS {
-        let events = room.get_state_events(StateEventType::from(kind)).await;
-        for event in events.map_err(|_| Unread)? {
-            held = true;
-            let event = match &event {
-                RawAnySyncOrStrippedState::Sync(raw) => raw.deserialize_as_unchecked(),
-                RawAnySyncOrStrippedState::Stripped(raw) => raw.deserialize_as_unchecked(),
-            };
-            if let Some(found) = event.ok().and_then(|event| bridged(&event, me)) {
-                return Ok(Some(found));
-            }
-        }
-    }
-    if held {
-        return Ok(None);
-    }
-    let request = get_state_events::v3::Request::new(room.room_id().to_owned());
-    let client = room.client();
-    let asked = client
-        .send(request)
-        .with_request_config(RequestConfig::short_retry());
-    let state = match tokio::time::timeout(ROOM_WAIT, asked).await {
-        Ok(Ok(answer)) => answer.room_state,
-        Ok(Err(refused)) if is_final(refused.client_api_error_kind()) => return Ok(None),
-        _ => return Err(Unread),
-    };
-    let events = state.iter().filter_map(|raw| {
-        let kind = raw.get_field::<String>("type").ok()??;
-        let of_a_bridge = BRIDGE_EVENTS.contains(&kind.as_str());
-        of_a_bridge.then(|| raw.deserialize_as_unchecked::<Value>().ok())?
-    });
-    Ok(events.into_iter().find_map(|event| bridged(&event, me)))
+/// Whether `user` is called as a stand-in for `id` would be, whatever its bridge
+/// calls them. That proves nothing: anybody may be called `eve_123`.
+fn may_stand_for(user: &UserId, id: &str, me: &UserId) -> bool {
+    let front = user.localpart().strip_suffix(id);
+    user != me
+        && user.server_name() == me.server_name()
+        && front.is_some_and(|front| !front.ends_with(|c: char| c.is_ascii_alphanumeric()))
 }
 
 /// What is to be known of a room could not be read. It names nothing.
 struct Unread;
 
-/// Whether the server will say the same again: the room is not this account's to
-/// ask about, whatever this device still holds of it.
-fn is_final(kind: Option<&ErrorKind>) -> bool {
-    matches!(kind, Some(ErrorKind::Forbidden | ErrorKind::NotFound))
+/// Who is in a room now, as far as this device knows for sure.
+struct People {
+    here: Vec<OwnedUserId>,
+    /// Whether that is all of them.
+    all: bool,
 }
 
-/// Who is in `room` now. This device may hold only some of them, or some who left
-/// while it was away: unless it knows that it holds them all, or the server named
-/// each of them beside their count, the server is asked.
-async fn people_in(room: &Room, me: &UserId) -> Result<Vec<OwnedUserId>, Unread> {
-    if !room.are_members_synced() {
-        // A server names the first few of a room beside how many are in it.
-        let info = room.clone_info();
-        let mut named: Vec<OwnedUserId> = vec![me.to_owned()];
-        for hero in info.heroes() {
-            if !named.contains(&hero.user_id) {
-                named.push(hero.user_id.clone());
-            }
-        }
-        if info.invited_members_count() == 0 && named.len() as u64 == info.joined_members_count() {
-            return Ok(named);
-        }
-        match tokio::time::timeout(ROOM_WAIT, room.sync_members()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(refused)) if is_final(refused.client_api_error_kind()) => {}
-            _ => return Err(Unread),
+/// Who is in `room`, or `None` when it holds more than [`MOST_PEOPLE`]. A sync
+/// brings this device some of a room's people; it may hold some who left while it
+/// was away. So it goes by the people it knows it holds all of, else by those the
+/// server names beside its own count of the room.
+async fn people_in(room: &Room, me: &UserId) -> Result<Option<People>, Unread> {
+    let info = room.clone_info();
+    let joined = info.joined_members_count();
+    if joined > MOST_PEOPLE {
+        return Ok(None);
+    }
+    let synced = room.are_members_synced();
+    let held = if synced || info.invited_members_count() > 0 {
+        room.joined_user_ids().await.map_err(|_| Unread)?
+    } else {
+        Vec::new()
+    };
+    if synced {
+        let few = held.len() as u64 <= MOST_PEOPLE;
+        return Ok(few.then_some(People {
+            here: held,
+            all: true,
+        }));
+    }
+    if joined == 0 {
+        // Nobody counted it: it may be of any size.
+        return Err(Unread);
+    }
+    let mut here = vec![me.to_owned()];
+    for hero in info.heroes() {
+        // One who was only asked is named too, and is not in it yet.
+        let asked = info.invited_members_count() > 0 && !held.contains(&hero.user_id);
+        if !asked && !here.contains(&hero.user_id) {
+            here.push(hero.user_id.clone());
         }
     }
-    room.joined_user_ids().await.map_err(|_| Unread)
+    let all = here.len() as u64 == joined;
+    Ok(Some(People { here, all }))
 }
 
-/// Whether nobody but the person, `whom` and a bridge's bot is among `here`, who
-/// are all of a room's people.
-fn alone(here: &[&UserId], whom: &Whom, me: &UserId) -> bool {
-    let bot = |user: &UserId| {
-        user.server_name() == me.server_name() && data::bot_network(user.localpart()).is_some()
+/// What one room is to one handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    /// Theirs, and whether it is a chat with them alone.
+    Room { direct: bool },
+    /// It may be: who is in it is not known here.
+    Unread,
+    /// Somebody in it is called so, and the room does not show that it is they.
+    Unproven,
+}
+
+/// What a room of `people`, listed as a direct chat with `listed`, is to whoever
+/// `is` says they are.
+fn meets(
+    people: &People,
+    listed: Option<&UserId>,
+    me: &UserId,
+    is: impl Fn(&UserId) -> bool,
+) -> Option<Found> {
+    // The person is in every room of theirs.
+    let is = |user: &UserId| user != me && is(user);
+    let bot = |user: &UserId| stand_in(user, me).is_some_and(|one| one.id.is_none());
+    let listed = listed.is_some_and(is);
+    let alone = (people.here.iter()).all(|user| user == me || is(user) || bot(user));
+    if people.here.iter().any(|user| is(user)) {
+        let direct = listed && people.all && alone;
+        return Some(Found::Room { direct });
+    }
+    if !people.all {
+        return Some(Found::Unread);
+    }
+    // Their chat, which they have not joined yet or left: nobody else reads it. One
+    // others are in is no longer theirs, whatever the person's own list says.
+    (listed && alone).then_some(Found::Room { direct: true })
+}
+
+/// What `room` is to whom `network` calls `id`, by the bridge that made it.
+fn stands_in(
+    (network, id): (&str, &str),
+    bridge: &Bridged,
+    people: &People,
+    listed: Option<&UserId>,
+    me: &UserId,
+) -> Option<Found> {
+    let own = match bridge {
+        // Whether it is a room of that network at all is not known yet.
+        Bridged::NotKnown => return Some(Found::Unread),
+        Bridged::By(bridge) if bridge.network != network => return None,
+        Bridged::By(bridge) => bridge.own,
+        Bridged::No => None,
     };
-    here.iter()
-        .all(|&user| user == me || whom.may_be(user, me) || bot(user))
+    let met = own.and_then(|self_hosted| {
+        meets(people, listed, me, |user| {
+            stand_in(user, me).is_some_and(|one| {
+                (one.network, one.self_hosted, one.id) == (network, self_hosted, Some(id))
+            })
+        })
+    });
+    if matches!(met, Some(Found::Room { .. })) {
+        return met;
+    }
+    let mut here = people.here.iter().map(AsRef::as_ref).chain(listed);
+    if here.any(|user| may_stand_for(user, id, me)) {
+        return Some(Found::Unproven);
+    }
+    // A room somebody only calls that network's may still hold more than is known.
+    let unread = matches!(bridge, Bridged::By(_)) && !people.all;
+    met.or(unread.then_some(Found::Unread))
 }
 
-/// One room `sought` lead to: which of them, each with whether it is a chat with
-/// them alone, and what the bridge that made it is called.
-struct Met {
-    whose: Vec<(usize, bool)>,
-    label: Option<String>,
-}
-
-/// Which of `sought` meet the person in `room`.
-async fn met_in(room: &Room, sought: &[Handle], me: &UserId) -> Result<Met, Unread> {
-    let mut met = Met {
-        whose: Vec::new(),
-        label: None,
+/// What `room` is to each of `sought`, by its place among them.
+async fn found_in(
+    room: &Room,
+    sought: &[Handle],
+    me: &UserId,
+) -> Result<Vec<(usize, Found)>, Unread> {
+    let Some(people) = people_in(room, me).await? else {
+        return Ok(Vec::new());
     };
     let targets = room.direct_targets();
-    let targets: Vec<&UserId> = targets.iter().filter_map(|of| of.as_user_id()).collect();
-    let small = room.joined_members_count() <= MOST_PEOPLE;
-    if !small && targets.is_empty() {
-        return Ok(met);
-    }
-    // The people of a room without a count are read to count them.
-    let people = if small {
-        people_in(room, me).await?
+    let mut targets = targets.iter().filter_map(|of| of.as_user_id());
+    let listed = targets.next().filter(|_| targets.next().is_none());
+    let any = |one: &Handle| matches!(one.whom, Whom::StandIn { .. });
+    let bridge = if sought.iter().any(any) {
+        bridged(room, me).await
     } else {
-        Vec::new()
+        Bridged::No
     };
-    let few = people.len() as u64 <= MOST_PEOPLE;
-    let here: Vec<&UserId> = if few {
-        people.iter().map(AsRef::as_ref).collect()
-    } else {
-        Vec::new()
-    };
-
-    let among = |of: &[&UserId], whom: &Whom| of.iter().any(|user| whom.may_be(user, me));
-    let mut whose: Vec<(usize, bool)> = Vec::new();
-    for (at, Handle { whom, .. }) in sought.iter().enumerate() {
-        // In the person's own list of direct chats, even one they left.
-        let listed = targets.len() == 1 && among(&targets, whom);
-        if listed || among(&here, whom) {
-            whose.push((at, listed && small && few && alone(&here, whom, me)));
-        }
-    }
-    let stand_in = |at: &usize| matches!(sought[*at].whom, Whom::StandIn { .. });
-    if whose.iter().any(|(at, _)| stand_in(at)) {
-        // Somebody here is called as a stand-in would be: whether one is, the room's
-        // own bridge says.
-        let bridge = bridge_of(room, me).await?;
-        whose.retain(|(at, _)| match &sought[*at].whom {
-            Whom::StandIn { network, .. } => bridge
-                .as_ref()
-                .is_some_and(|bridge| bridge.network == *network),
-            _ => true,
-        });
-        met.label = bridge.and_then(|bridge| bridge.label);
-    }
-    met.whose = whose;
-    Ok(met)
+    let found = sought.iter().enumerate().filter_map(|(at, one)| {
+        let found = match &one.whom {
+            Whom::Nobody => None,
+            Whom::User(id) => meets(&people, listed, me, |user| user == id),
+            Whom::StandIn { network, id } => stands_in((network, id), &bridge, &people, listed, me),
+        };
+        Some((at, found?))
+    });
+    Ok(found.collect())
 }
 
-/// The rooms of one account that `sought` lead to, each with whose it is.
-async fn rooms_on(
-    account_id: &str,
-    client: &Client,
-    sought: &[Handle],
-) -> Result<Vec<(usize, HandleRoomVm)>, Unread> {
+/// What one account's rooms are to each of `sought`.
+#[derive(Default, Clone)]
+struct Rooms {
+    rooms: Vec<HandleRoomVm>,
+    unread: u32,
+    unproven: u32,
+}
+
+/// Add to `all`, one for each of `sought`, what the rooms of one account are to it.
+async fn look_through(account_id: &str, client: &Client, sought: &[Handle], all: &mut [Rooms]) {
     let Some(me) = client.user_id() else {
-        return Err(Unread);
+        all.iter_mut().for_each(|one| one.unread += 1);
+        return;
     };
     let rooms = client.joined_rooms().into_iter().filter(|room| {
         // As every list of chats: a Space is no chat, nor is an agent's old room.
         !room.is_space() && !crate::old_agent_rooms::is_old_agent_room(room.room_type().as_ref())
     });
-    let met: Vec<Vec<(usize, HandleRoomVm)>> = stream::iter(rooms)
+    let mut read = stream::iter(rooms)
         .map(|room| async move {
-            let Met { whose, label } = met_in(&room, sought, me).await?;
-            if whose.is_empty() {
-                return Ok(Vec::new());
+            let found = found_in(&room, sought, me).await;
+            let theirs = |(_, found): &(usize, Found)| matches!(found, Found::Room { .. });
+            if !matches!(&found, Ok(found) if found.iter().any(theirs)) {
+                return (found, None);
             }
             let name = resolved_room_name(&room, room.room_id().as_str()).await;
-            let network = match label {
-                Some(label) => Some(label),
-                None => bridge::room_bridge_network(&room).await,
-            };
-            let vm = |direct| HandleRoomVm {
+            let vm = HandleRoomVm {
                 account_id: account_id.to_owned(),
                 room_id: room.room_id().to_string(),
-                name: name.clone(),
-                network: network.clone(),
-                direct,
+                name,
+                network: bridge::room_bridge_network(&room).await,
+                direct: false,
             };
-            Ok(whose
-                .into_iter()
-                .map(|(at, direct)| (at, vm(direct)))
-                .collect())
+            (found, Some(vm))
         })
-        .buffer_unordered(AT_ONCE)
-        .try_collect()
-        .await?;
-    Ok(met.into_iter().flatten().collect())
+        .buffer_unordered(AT_ONCE);
+    while let Some((found, vm)) = read.next().await {
+        // A room that could not be read may be any of theirs, and takes no other with it.
+        let found = found.unwrap_or_else(|Unread| {
+            let anybody = sought.iter().enumerate();
+            let anybody = anybody.filter(|(_, one)| one.whom != Whom::Nobody);
+            anybody.map(|(at, _)| (at, Found::Unread)).collect()
+        });
+        for (at, found) in found {
+            match (found, &vm) {
+                (Found::Room { direct }, Some(vm)) => all[at].rooms.push(HandleRoomVm {
+                    direct,
+                    ..vm.clone()
+                }),
+                (Found::Unproven, _) => all[at].unproven += 1,
+                (Found::Unread | Found::Room { .. }, _) => all[at].unread += 1,
+            }
+        }
+    }
 }
 
 impl AccountManager {
     /// What each of `handles` is and the rooms it leads to, in their order, over
     /// every account of the person's that is up: the chats with them first, then
-    /// by name. It is refused when a room that may be one of them could not be
-    /// read, or none of the person's accounts is up yet: neither is "no room".
+    /// by name. It asks no server. It is refused when none of the person's accounts
+    /// is up yet, which is not "no room".
     pub async fn people_rooms(
         &self,
         platform: &Arc<dyn Platform>,
         handles: &[String],
     ) -> Result<Vec<HandleRoomsVm>, CoreError> {
-        let unread = || {
-            CoreError::Account(AccountError::SyncStart(
-                "the rooms of an account could not be read".to_owned(),
-            ))
-        };
         let clients: Vec<_> = {
             let accounts = self.accounts.lock().await;
             let live = accounts.iter();
@@ -444,21 +417,20 @@ impl AccountManager {
                 .collect()
         };
         if clients.is_empty() && !registry::list_accounts(&platform.data_dir()?)?.is_empty() {
-            return Err(unread());
+            let why = "none of the accounts is up yet".to_owned();
+            return Err(AccountError::SyncStart(why).into());
         }
         let sought: Vec<Handle> = handles.iter().map(|handle| Handle::read(handle)).collect();
-        let mut rooms: Vec<Vec<HandleRoomVm>> = vec![Vec::new(); sought.len()];
+        let mut all = vec![Rooms::default(); sought.len()];
         if sought.iter().any(|one| one.whom != Whom::Nobody) {
             for (account_id, client) in &clients {
-                let found = rooms_on(account_id, client, &sought).await;
-                for (at, room) in found.map_err(|Unread| unread())? {
-                    rooms[at].push(room);
-                }
+                look_through(account_id, client, &sought, &mut all).await;
             }
         }
-        let read = handles.iter().zip(sought).zip(rooms);
+        let read = handles.iter().zip(sought).zip(all);
         Ok(read
-            .map(|((handle, read), mut rooms)| {
+            .map(|((handle, read), all)| {
+                let mut rooms = all.rooms;
                 rooms.sort_by_cached_key(|room| {
                     let name = room.name.to_lowercase();
                     (
@@ -473,6 +445,8 @@ impl AccountManager {
                     kind: read.kind,
                     address: read.address,
                     rooms,
+                    unread: all.unread,
+                    unproven: all.unproven,
                 }
             })
             .collect())

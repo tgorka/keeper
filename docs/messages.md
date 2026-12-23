@@ -93,6 +93,21 @@ Not built yet (Companion E05 S5). `crates/keeper-messages-api` (the contract), `
 `keeper-daemon/src/messages.rs`, `src/components/chat/drafted/`, `src/lib/stores/proposed-drafts.ts`,
 `src/lib/ipc/messenger/drafts.ts`.
 
+## Bridged rooms and stand-ins
+
+`keeper-core/src/account/bridged.rs` alone says whether a bridge made a room and who in it is a bridge's stand-in, from
+what this device holds. It asks no server: that would say which room, and so whom, the person looks at.
+
+- `bridged(room, me)` answers one of three: `No`; `By(bridge)` with its network; `NotKnown`, which is no "no". The room
+  list asks for `m.bridge` and `uk.half-shot.bridge` of every room (`tools/matrix-sdk-ui`, D-39). Rooms an account had
+  before that are not known until the room list, over a connection of a new name, was sent each of them once more: the
+  arrival of a room's creation marks it told.
+- `bridge.own` says that the bridge itself wrote that state. Anybody who may write state in a room can name a bridge
+  there: such a room is `By` it all the same, and nobody in it is then known to be a stand-in.
+- `stand_in(user, me)` is the one rule of names: a bot of `known-bots.json`, or `<network>_<id>` by the network's id, one
+  of its aliases (`slackgo`) or its bot's name, each with `sh-` before it or not, on the account's own server. Never
+  `matrix`, and never the account itself.
+
 ## People
 
 A person is a note of `type: person` in a drive, and the People place of the map (`docs/river.md`) shows where they are
@@ -101,21 +116,25 @@ met. Its `handles`, one or a list, are read in Rust alone (`keeper-core/src/acco
 | Written | Leads to |
 | --- | --- |
 | `matrix:u/ana:example.org`, or `@ana:example.org` | the direct chats with that id and the rooms it is in |
-| `slack:<team>/<user>`, `discord:<user>` | the same for the bridge's stand-in: a member of this account's server whose name ends with the id, in a room that network's bridge made. The bridge's own bot has to say so, by a name of `known-bots.json`, or one of its stand-ins under the usual `slack_…`, `discord_…`: a bridge with other names finds no room |
+| `slack:<team>/<user>`, `discord:<user>` | the same for the stand-in of exactly that id, in a room its own bridge made |
 | `mailto:ana@example.org`, or the bare address | nothing: it is shown and can be copied |
 | anything else | nothing: it is shown as written, and the place says that keeper does not read it |
 
-- `people_rooms {handles}` answers for each handle its kind, its address and its rooms, in the order given. A direct
-  chat is one the person's own account lists so (`m.direct`); `direct` says that nobody else is in it now. Any other
-  room counts only with at most 20 people in it; a larger one is left out by its count, before a member of it is read.
-- It asks a server only what no sync brought: who is in a small room this device knows in part, and which bridge made a
-  room with somebody called as the stand-in is, for a sliding sync brings no `m.bridge`. When that fails, or no account
-  is up yet, the whole answer is refused: "no room" is said only of rooms that were read.
-- An account that is not up is not looked through. The page names it, by the accounts' own status.
-- A note may lie, so its name never stands without the address (`src/lib/places/people.tsx`), and what is invisible in a
-  name or an address is drawn. At most 1,000 people of a drive and 20 handles of a note are read, and the place says so.
+- `people_rooms {handles}` answers for each handle its kind, its address and its rooms, in the order given. **It asks no
+  server.** Any room of more than 20 people is left out by its count, a direct chat too, before a member of it is read.
+  A direct chat (`m.direct`) others are in and they are not is no longer theirs; `direct` says that nobody else is in it.
+- What this device cannot tell it counts and never calls "none": `unread`, the rooms it does not know all people of, or
+  whose bridge is not known; `unproven`, the rooms with somebody only called as the stand-in is. A sync names the first
+  five others of a room, so one of seven to twenty people is known in full once keeper has read its people, as it does
+  when something is sent in an encrypted one.
+- The answer is refused only while no account is up. One that is not up is not looked through; the page names it.
+- A note may lie, so its name never stands without the address (`src/lib/places/people.tsx`). An address is drawn letter
+  by letter: any but a plain one by its number, so no two look alike, and the whole of a long one stands under the row
+  that copies it. At most 1,000 people of a drive and 20 handles of a note are read, and the place says so.
 - People are read from the graph on this device (`src/lib/people/people.ts`), each drive on its own; a person's sessions
-  and conversations are of their note's drive. Failures are logged by their code alone (`logCode`).
+  and conversations are of their note's drive. Before each further question the page asks whether the person still
+  stands there, the place is seen and the companion is on. Failures are logged by their code alone (`logCode`).
+- The map's Back leaves a chosen person first, then the place.
 
 ## A session's rooms and people
 

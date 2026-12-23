@@ -30,7 +30,8 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 - **Keep a search** at the head of its answer. Its flag says how many of its results are new since you last looked.
 - **An edge's name is a button.** It says what the relationship is, and offers questions about it that can be kept too.
 - **A person** is a note with `type: person`; its `handles` say where they are met. A note may be wrong, so the address it
-  leads to always stands beside the name. The same person's notes in two drives are two people. Nothing is sent from there.
+  leads to always stands beside the name. The same person's notes in two drives are two people. Nothing is sent from there,
+  and Back leads from one person to the list.
 
 Pins, kept searches and seen notices are private to this device and shared by every window of keeper on it
 (`ui.journey_places`). A node's own window shows the flags of folders, files and kept searches; features have theirs in

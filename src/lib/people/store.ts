@@ -62,6 +62,8 @@ export interface PeopleState {
   name: string;
   /** The drives of this device; `null` until they were read once. */
   drives: readonly DrivePeople[] | null;
+  /** Why the drives themselves could not be read; `null` when they were, or this device has none. */
+  failed: string | null;
   about: About;
 }
 
@@ -78,6 +80,7 @@ export const peopleStore = createStore<PeopleState>()(() => ({
   chosen: null,
   name: "",
   drives: null,
+  failed: null,
   about: NOTHING_KNOWN,
 }));
 
@@ -114,6 +117,12 @@ async function readDrive(at: DriveAt): Promise<DrivePeople> {
   }
 }
 
+export const DRIVES_UNREAD = "The drives of this device could not be read.";
+
+/** Whether this keeper has no drives to read at all, as on a phone: nothing failed then. */
+const hasNone = (raw: unknown): boolean =>
+  String((raw as { code?: unknown } | null)?.code).toLowerCase() === "unsupported";
+
 let looking: Promise<void> | null = null;
 let again = false;
 
@@ -125,7 +134,8 @@ async function look(): Promise<void> {
     logCode("people.drives")(raw);
     const { drives: had } = peopleStore.getState();
     const unread = (at: DrivePeople) => ({ ...at, failed: peopleUnread(at.domain) });
-    peopleStore.setState({ drives: had?.map(unread) ?? null });
+    const failed = hasNone(raw) ? null : DRIVES_UNREAD;
+    peopleStore.setState({ drives: had?.map(unread) ?? null, failed });
     return;
   }
   const { chosen } = peopleStore.getState();
@@ -136,6 +146,7 @@ async function look(): Promise<void> {
   const same = JSON.stringify(now) === JSON.stringify(chosen);
   peopleStore.setState({
     drives,
+    failed: null,
     ...(gone || at === undefined ? { chosen: null } : now === null || same ? {} : { chosen: now }),
   });
 }
@@ -186,14 +197,32 @@ async function linksOf(person: Person): Promise<Asked<readonly SessionLinks[]>> 
   }
 }
 
-/** Whether the companion is on, read once where this window does not know it yet. */
-async function companionOn(): Promise<boolean> {
-  if (companionStore.getState().on === null) await lookAtCompanion();
-  return companionStore.getState().on === true;
+/**
+ * Whether a reading that is under way is still wanted. It is asked before every question a reading
+ * goes on with: once the person chose another, left the place or switched the companion off, nothing
+ * more is asked on behalf of the one before.
+ */
+type Wanted = () => boolean;
+
+/** Whether a person can see the place now. */
+let seen = false;
+let turn = 0;
+let roomsTurn = 0;
+
+/** Say whether a person can see the place: what is still being read is given up when they cannot. */
+export function showPeople(shown: boolean): void {
+  if (seen && !shown) {
+    turn += 1;
+    roomsTurn += 1;
+  }
+  seen = shown;
 }
 
 /** The companion's conversations of `projects`, the newest first, over what is not archived. */
-async function conversationsOf(projects: ReadonlySet<string>): Promise<Conversations> {
+async function conversationsOf(
+  projects: ReadonlySet<string>,
+  wanted: Wanted,
+): Promise<Conversations | null> {
   const rows = new Map<string, ThreadRowVm>();
   let more = false;
   if (projects.size === 0) return { rows: [], more };
@@ -201,6 +230,7 @@ async function conversationsOf(projects: ReadonlySet<string>): Promise<Conversat
     let cursor: string | null = null;
     let pages = 0;
     do {
+      if (!wanted() || companionStore.getState().on !== true) return null;
       const page: { rows: ThreadRowVm[]; nextCursor: string | null } = await coreClient().call(
         "companion.threads",
         cursor === null ? { shelf, limit: PAGE } : { shelf, limit: PAGE, cursor },
@@ -214,11 +244,16 @@ async function conversationsOf(projects: ReadonlySet<string>): Promise<Conversat
   return { rows: [...rows.values()].sort((a, b) => b.updatedAtMs - a.updatedAtMs), more };
 }
 
-async function talksOf(sessions: Asked<readonly SessionLinks[]>): Promise<About["conversations"]> {
+/** `null` where none is spoken of: the companion is off, or nobody wants to know any more. */
+async function talksOf(
+  sessions: Asked<readonly SessionLinks[]>,
+  wanted: Wanted,
+): Promise<About["conversations"]> {
   if (sessions.value === null) return { value: null, failed: CONVERSATIONS_UNKNOWN };
   const projects = new Set(sessions.value.flatMap((session) => session.projects));
   try {
-    return { value: await conversationsOf(projects), failed: null };
+    const value = await conversationsOf(projects, wanted);
+    return value === null ? null : { value, failed: null };
   } catch (raw: unknown) {
     // Switched off meanwhile: there is nothing to say of it.
     if (isCoreError(raw) && raw.reason === "off") return null;
@@ -229,15 +264,13 @@ async function talksOf(sessions: Asked<readonly SessionLinks[]>): Promise<About[
   }
 }
 
-let turn = 0;
-let roomsTurn = 0;
-
 /**
  * Read what is known of `person`, each part shown as it comes. Another person's answers are dropped;
  * the same one's stand until newer ones come, so nothing flickers while it is read again. `rooms` is
  * whether to look for their rooms too: a drive that changed moves nobody into one.
  */
 export async function readAbout(person: Person, rooms = true): Promise<void> {
+  if (!seen || !isSame(peopleStore.getState().chosen, person)) return;
   turn += 1;
   if (rooms) roomsTurn += 1;
   await Promise.all([rooms ? readRooms(person, roomsTurn) : null, readRest(person, turn)]);
@@ -245,16 +278,16 @@ export async function readAbout(person: Person, rooms = true): Promise<void> {
 
 async function readRooms(person: Person, mine: number): Promise<void> {
   const rooms = await roomsOf(person);
-  if (mine !== roomsTurn || !isSame(peopleStore.getState().chosen, person)) return;
+  if (mine !== roomsTurn) return;
   peopleStore.setState(({ about }) => ({ about: { ...about, rooms } }));
 }
 
 async function readRest(person: Person, mine: number): Promise<void> {
+  const wanted = () => mine === turn;
   const say = (part: Partial<About>) => {
-    if (mine !== turn || !isSame(peopleStore.getState().chosen, person)) return;
-    peopleStore.setState(({ about }) => ({ about: { ...about, ...part } }));
+    if (wanted()) peopleStore.setState(({ about }) => ({ about: { ...about, ...part } }));
   };
-  const path = pathOf(person).then(
+  const path = pathOf(person, wanted).then(
     (found) => say({ path: found }),
     // The note's own row stands without it.
     logCode("people.path"),
@@ -262,12 +295,14 @@ async function readRest(person: Person, mine: number): Promise<void> {
   const rest = (async () => {
     const sessions = await linksOf(person);
     say({ sessions });
-    if (!(await companionOn())) {
+    // Whether the companion is on is read once, where this window does not know it yet.
+    if (wanted() && companionStore.getState().on === null) await lookAtCompanion();
+    if (companionStore.getState().on !== true) {
       say({ conversations: null });
       return;
     }
     if (peopleStore.getState().about.conversations === null) say({ conversations: NOT_YET });
-    say({ conversations: await talksOf(sessions) });
+    say({ conversations: await talksOf(sessions, wanted) });
   })();
   await Promise.all([path, rest]);
 }
@@ -275,7 +310,11 @@ async function readRest(person: Person, mine: number): Promise<void> {
 // What is known is of one person: whoever chooses another, nothing of the last one stays. New
 // handles lead elsewhere than the old ones did.
 peopleStore.subscribe((now, before) => {
-  if (now.chosen === before.chosen || now.about === NOTHING_KNOWN) return;
+  if (now.chosen === before.chosen) return;
+  // What was being read was of the one before, or of what their note said then.
+  turn += 1;
+  roomsTurn += 1;
+  if (now.about === NOTHING_KNOWN) return;
   if (!isSame(now.chosen, before.chosen)) peopleStore.setState({ about: NOTHING_KNOWN });
   else if (now.chosen?.handles.join("\n") !== before.chosen?.handles.join("\n")) {
     peopleStore.setState({ about: { ...now.about, rooms: NOT_YET } });
@@ -284,6 +323,7 @@ peopleStore.subscribe((now, before) => {
 
 /** Test-only: as a window that has read nothing. */
 export function resetPeopleForTest(): void {
+  showPeople(false);
   turn += 1;
   roomsTurn += 1;
   again = false;

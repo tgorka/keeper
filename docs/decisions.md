@@ -2231,7 +2231,7 @@ an owner's included — change who is in a domain.
   with story 114.2's contract rung, is the contract and its vectors; enforcement is keeper-hq's
   server side of story 114.2. Owner is the architect.
 
-## D-39 — keeper builds two upstream crates from vendored copies until their fixes are released
+## D-39 — keeper builds three upstream crates from vendored copies until their fixes are released
 
 Story 115.6 moves keeper to Syncular 0.97.0, the newest release, which the owner asked for even at
 the cost of switching Matrix off for a while. It did not come to that: two upstream crates needed
@@ -2252,7 +2252,14 @@ one small change each, and keeper builds both from copies under `tools/`, wired 
   error type ambiguous (E0282/E0283). Nothing else in the copy differs from the published crate.
   **Removal:** when a Syncular release carries the annotation, or otherwise compiles in keeper's
   graph.
-- **Rule for both:** each directory's `VENDORED.md` names the published version, the sha256 of the
+- **`tools/matrix-sdk-ui`** (added 2026-12-23, companion E05 S6) — matrix-sdk-ui 0.19.1 whose room
+  list also asks for every room's `m.bridge` and `uk.half-shot.bridge` state. A sliding sync brings
+  only the state it was asked for, and upstream's list is a constant. Without it no live account
+  knows which network a room is of; asking for one room's state when a person is looked up would
+  tell the server who is. Accounts begin a new room list connection once, so that rooms they had
+  before are brought with it.
+  **Removal:** when a matrix-sdk-ui release lets the required state of the room list be added to.
+- **Rule for all three:** each directory's `VENDORED.md` names the published version, the sha256 of the
   `.crate` it came from and the exact diff; no other edit is made inside them. A copy is retired by
   deleting its directory and its `[patch.crates-io]` line and running `cargo update -p <crate>`.
 - **Gate:** `bun run check:one-sqlite` — the build holds exactly one `libsqlite3-sys` (0.39.x); and

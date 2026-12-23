@@ -7,6 +7,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import axe from "axe-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useStore } from "zustand";
 
 vi.mock("sonner", () => ({ toast: Object.assign(vi.fn(), { error: vi.fn() }) }));
 vi.mock("@/lib/open-room", () => ({ openRoom: vi.fn() }));
@@ -20,7 +21,9 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 }));
 
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
+import { placeKey, pointerStep } from "@/components/graph-journey/places/keys";
 import { PlaceStone } from "@/components/graph-journey/places/place-stone";
+import { VisitControls } from "@/components/graph-journey/places/visit-controls";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import { type AccountVm, companionOpen, frontendErrorReport } from "@/lib/ipc/client";
 import { peopleRooms } from "@/lib/ipc/messenger/people";
@@ -117,6 +120,7 @@ const stateOf = (parts: Partial<PeoplePlaceState> = {}): PeoplePlaceState => ({
   chosen: null,
   name: "",
   drives: [drive("harbor", [ADA, BO])],
+  failed: null,
   about: NOTHING_KNOWN,
   accounts: [{ accountId: "acct-1", userId: "@me:example.org", up: true }],
   messages: null,
@@ -137,6 +141,22 @@ describe("the people of a drive", () => {
     expect(peopleVm(stateOf({ drives: null }))).toBeNull();
     expect(peopleVm(stateOf({ drives: [] }))).toBeNull();
     expect(peopleVm(stateOf({ drives: [drive("harbor", [])] }))).toBeNull();
+  });
+
+  it("stands where a drive could not be read, says so and offers to try again", async () => {
+    const failed = "The people of harbor could not be read.";
+    const go = deeds();
+    const place = here({ drives: [drive("harbor", [], { failed })], go });
+    expect(place.reading).toMatchObject({ tone: "warn", text: "Not checked" });
+    expect([place.face.rows, place.face.empty]).toEqual([[], failed]);
+    await place.face.acts.find(({ label }) => label === "Try again")?.run();
+    expect(go.again).toHaveBeenCalled();
+    const none = here({ drives: null, failed: "The drives of this device could not be read." });
+    expect(none.face.empty).toBe("The drives of this device could not be read.");
+    // Another drive's people are listed all the same, and it is still offered.
+    const some = here({ drives: [drive("harbor", [ADA]), drive("club", [], { failed })] });
+    expect(some.face.rows).toHaveLength(1);
+    expect(some.face.acts.map(({ label }) => label)).toEqual(["Try again"]);
   });
 
   it("lists each by name with their addresses beside it", () => {
@@ -256,9 +276,63 @@ describe("one person", () => {
     expect(lead).toMatch(/^\uFFFDA{46}…: matrix:u\/bo:example\.org$/);
   });
 
+  it("marks an address of unusual letters, and spells the whole of it where it is copied", () => {
+    const alike = "@\u0430na:example.org";
+    const long = `@${"a".repeat(80)}:example.org`;
+    const rooms = {
+      value: [alike, long].map((address) => ({
+        ...peopleRoomsFake(["matrix:u/bo:example.org"])[0],
+        handle: address,
+        address,
+      })),
+      failed: null,
+    };
+    const go = deeds();
+    const place = here({ chosen: person("Ana", [alike, long]), about: known({ rooms }), go });
+    const [, first, spelled, chat] = place.face.rows;
+    expect(first).toMatchObject({
+      title: "@\\u{430}na:example.org",
+      detail: "Unusual letters, Matrix, 1 room",
+      tone: "warn",
+    });
+    expect(spelled).toMatchObject({ title: "@\\u{430}na:example.org", inset: true });
+    expect(chat.detail).toBe("Chat with @\\u{430}na:example.org");
+    const lines = place.face.rows.filter(({ id }) => id.startsWith("spelled:1:"));
+    expect(lines.map(({ title }) => title).join("")).toBe(long);
+    expect(lines[1].detail).toBe("As it is spelled, 2 of 3");
+    expect(rowOf(place, "handle:1")?.detail).toBe("Matrix, 1 room");
+    // Nowhere does the letter stand as it looks.
+    const listed = here({ drives: [drive("harbor", [person("Ana", [alike])])] });
+    expect(JSON.stringify([place.face, listed.face])).not.toContain("\u0430");
+    // What is copied is the address itself.
+    first.acts?.[0].run();
+    expect(go.copy).toHaveBeenCalledWith(alike);
+  });
+
+  it("says that rooms were not read or only sound like theirs, instead of none", () => {
+    const [read] = peopleRoomsFake(["matrix:u/ada:example.org"]);
+    const rooms = {
+      value: [{ ...read, rooms: [], unread: 2, unproven: 1 }],
+      failed: null,
+    };
+    const place = here({ chosen: ADA, about: known({ rooms }) });
+    expect(says(place)).toContainEqual(["@ada:example.org", "Matrix, no room found so far"]);
+    expect(says(place)).toContainEqual([
+      "2 more rooms may have them",
+      "This device does not know who is in",
+    ]);
+    expect(says(place)).toContainEqual([
+      "1 room with a like name",
+      "Nothing there shows that it is them",
+    ]);
+    expect(place.face.note).toContain("Some rooms could not be read: more may be theirs.");
+  });
+
   it("says that a wrong address finds nothing, and which one is the person's own", () => {
     const rooms = (address: string) => ({
-      value: [{ handle: address, kind: "matrix" as const, address, rooms: [] }],
+      value: [
+        { handle: address, kind: "matrix" as const, address, rooms: [], unread: 0, unproven: 0 },
+      ],
       failed: null,
     });
     const chosen = person("Cy", ["@nobody:example.org"]);
@@ -278,11 +352,20 @@ describe("one person", () => {
       { accountId: "acct-2", userId: "@work:example.org", up: false },
     ];
     const rooms = {
-      value: [{ handle: "@cy:h", kind: "matrix" as const, address: "@cy:h", rooms: [] }],
+      value: [
+        {
+          handle: "@cy:h",
+          kind: "matrix" as const,
+          address: "@cy:h",
+          rooms: [],
+          unread: 0,
+          unproven: 0,
+        },
+      ],
       failed: null,
     };
     const place = here({ chosen: person("Cy", ["@cy:h"]), about: known({ rooms }), accounts });
-    expect(rowOf(place, "handle:0")?.detail).toBe("Matrix, no room found yet");
+    expect(rowOf(place, "handle:0")?.detail).toBe("Matrix, no room found so far");
     expect(place.face.note).toContain(
       "Not looked through, as it is not up yet: @work:example.org.",
     );
@@ -425,6 +508,42 @@ describe("People's stone", () => {
 });
 
 // ── The feed ─────────────────────────────────────────────────────────────────────────────────
+
+const focused = () => screen.getByRole("heading", { name: "People" });
+
+/** The map as far as Back goes, of its own parts: they are what the feed has to hear. */
+function River({ onBack, away = false }: { onBack(): void; away?: boolean }) {
+  const people = useStore(publishedStore, ({ places }) => places.find(({ id }) => id === "people"));
+  return (
+    <>
+      <PeoplePlace />
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: as the map hears its keys. */}
+      <div
+        className="journey-view"
+        onKeyDown={(event) => placeKey(event.nativeEvent)?.type === "back" && onBack()}
+        onMouseUp={(event) => pointerStep(event.nativeEvent)?.type === "back" && onBack()}
+      >
+        <VisitControls back="Work" forward={null} onBack={onBack} onForward={() => {}} />
+        {people !== undefined && !away && (
+          <ul aria-label="Stones">
+            <PlaceStone
+              place={people}
+              bounds={{ left: 0, top: 0, width: 615, height: 540 }}
+              cutout="outcrop-water"
+              onlyFresh={false}
+              onOnlyFresh={() => {}}
+              pin={null}
+              returnedTo={null}
+              onRow={() => {}}
+              onTarget={() => {}}
+              driveOf={() => undefined}
+            />
+          </ul>
+        )}
+      </div>
+    </>
+  );
+}
 
 const place = () => publishedStore.getState().places.find(({ id }) => id === "people");
 const later = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
@@ -625,6 +744,147 @@ describe("the People feed", () => {
     expect(rowOf(place(), "sessions")?.detail).toBe("1");
     expect(calls.filter((operation) => operation.startsWith("companion."))).toEqual([]);
     expect(rowOf(place(), "conversations")).toBeUndefined();
+  });
+
+  it("goes on with no reading once it is of no use to anybody", async () => {
+    const plan = [session("Plan")];
+    const pages = () => count("companion.threads");
+    // Every page says that there is another, and the test answers each by hand.
+    const answers: (() => void)[] = [];
+    threads.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answers.push(() => resolve(companionPage([], { nextCursor: "more" })));
+        }),
+    );
+    vi.mocked(sessionsOf).mockResolvedValue(plan);
+    render(<PeoplePlace />);
+    const begin = async () => {
+      act(() => resetCompanionForTest(true));
+      act(() => showPlaces(["people"]));
+      act(() => choosePerson(ADA));
+      await later();
+      const asked = pages();
+      expect(asked).toBeGreaterThan(0);
+      return asked;
+    };
+    const goOn = async () => {
+      act(() => {
+        for (const answer of answers.splice(0)) answer();
+      });
+      await later();
+    };
+    let asked = await begin();
+    await goOn();
+    expect(pages()).toBe(asked + 1);
+
+    // Another person, who is in no session.
+    vi.mocked(sessionsOf).mockResolvedValue([]);
+    act(() => choosePerson(BO));
+    await later();
+    asked = pages();
+    await goOn();
+    expect(pages()).toBe(asked);
+
+    // Nobody sees the place any more.
+    vi.mocked(sessionsOf).mockResolvedValue(plan);
+    asked = await begin();
+    act(() => showPlaces([]));
+    await goOn();
+    expect(pages()).toBe(asked);
+
+    // The companion was switched off.
+    asked = await begin();
+    vi.mocked(sessionsOf).mockReturnValue(new Promise(() => {}));
+    act(() => resetCompanionForTest(false));
+    await goOn();
+    expect(pages()).toBe(asked);
+  });
+
+  it("asks nothing more of a drive for a person who was left", async () => {
+    let show: (view: unknown) => void = () => {};
+    const call = vi.fn();
+    const before = answer;
+    resetCoreClientForTest({
+      call: async (operation: string, input: never) => {
+        call(operation);
+        if (operation !== "graph.view_node") return before(operation, input);
+        return await new Promise((resolve) => {
+          show = resolve;
+        });
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+    } as unknown as CoreClient);
+    render(<PeoplePlace />);
+    act(() => showPlaces(["people"]));
+    await later();
+    act(() => choosePerson(ADA));
+    await later();
+    act(() => choosePerson(null));
+    call.mockClear();
+    await act(async () =>
+      show({ locator: { entry_id: "e" }, parent: { id: "f" }, properties: [] }),
+    );
+    await later();
+    expect(call).not.toHaveBeenCalled();
+  });
+
+  it("stands with why it knows nobody, and lists them once the drive can be read", async () => {
+    held = { harbor: new Error("no") };
+    render(<PeoplePlace />);
+    await later();
+    expect(place()?.face.empty).toBe("The people of harbor could not be read.");
+    held.harbor = [ADA];
+    await act(async () => {
+      await place()
+        ?.face.acts.find(({ id }) => id === "again")
+        ?.run();
+    });
+    expect(place()?.face.rows).toHaveLength(1);
+    expect(place()?.face.acts).toEqual([]);
+  });
+
+  it("is no place where this keeper has no drives at all", async () => {
+    resetCoreClientForTest({
+      call: async () => {
+        throw { code: "unsupported", message: "no" };
+      },
+    } as unknown as CoreClient);
+    render(<PeoplePlace />);
+    await later();
+    expect(place()).toBeUndefined();
+  });
+
+  it.each<[string, () => void]>([
+    ["its control", () => fireEvent.click(screen.getByRole("button", { name: "Back to Work" }))],
+    ["Alt and the arrow", () => fireEvent.keyDown(focused(), { key: "ArrowLeft", altKey: true })],
+    ["the bracket", () => fireEvent.keyDown(focused(), { key: "[" })],
+    ["the mouse", () => fireEvent.mouseUp(focused(), { button: 3 })],
+  ])("leaves the person by the map's Back (%s), and the place by the next", async (_, back) => {
+    const left = vi.fn();
+    render(<River onBack={left} />);
+    act(() => showPlaces(["people"]));
+    await later();
+    act(() => choosePerson(ADA));
+    await later();
+    back();
+    expect(peopleStore.getState().chosen).toBeNull();
+    expect(place()?.face.rows).toHaveLength(2);
+    expect(left).not.toHaveBeenCalled();
+    back();
+    expect(left).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the map's Back alone while the person stands on no stone", async () => {
+    const left = vi.fn();
+    render(<River onBack={left} away />);
+    act(() => showPlaces(["people"]));
+    await later();
+    act(() => choosePerson(ADA));
+    await later();
+    fireEvent.click(screen.getByRole("button", { name: "Back to Work" }));
+    expect(left).toHaveBeenCalledTimes(1);
+    expect(peopleStore.getState().chosen).toEqual(ADA);
   });
 
   it("shows the conversations of the projects their sessions bind, by the project's key alone", async () => {

@@ -44,7 +44,7 @@ const KNOWN: Record<string, readonly [HandleKindVm, string, readonly HandleRoomV
 export function peopleRoomsFake(handles: readonly string[]): HandleRoomsVm[] {
   return handles.map((handle) => {
     const [kind, address, rooms] = KNOWN[handle] ?? ["unknown", handle, []];
-    return { handle, kind, address, rooms: [...rooms] };
+    return { handle, kind, address, rooms: [...rooms], unread: 0, unproven: 0 };
   });
 }
 
