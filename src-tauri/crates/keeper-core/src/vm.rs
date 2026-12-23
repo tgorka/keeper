@@ -1542,7 +1542,7 @@ pub struct TimelineBatch {
     #[ts(optional)]
     pub thread: Option<String>,
     /// What the person took back in this thread and did not send, kept since before
-    /// keeper last quit: with `thread`, once, and only where there is any (D-52).
+    /// keeper last quit: with `thread`, once, and only where there is any (D-53).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<Vec<HeldRestoreVm>>")]
     pub given_back: Vec<HeldRestoreVm>,
@@ -2773,7 +2773,7 @@ pub struct HeldReplyVm {
     /// Its plain-text body as the timeline showed it, empty when it did not.
     pub body: String,
     /// Whether a reply made in the room goes to a thread all the same, where the
-    /// original stands: absent when it does not, or keeper cannot say (D-52). The
+    /// original stands: absent when it does not, or keeper cannot say (D-53). The
     /// original need not be loaded for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<bool>")]

@@ -22,7 +22,7 @@ sender: string, senderDisplayName: string | null,
 body: string, 
 /**
  * Whether a reply made in the room goes to a thread all the same, where the
- * original stands: absent when it does not, or keeper cannot say (D-52). The
+ * original stands: absent when it does not, or keeper cannot say (D-53). The
  * original need not be loaded for it.
  */
 intoThread?: boolean, };

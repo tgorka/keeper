@@ -30,6 +30,6 @@ pagination?: PaginationStatusBatch,
 thread?: string, 
 /**
  * What the person took back in this thread and did not send, kept since before
- * keeper last quit: with `thread`, once, and only where there is any (D-52).
+ * keeper last quit: with `thread`, once, and only where there is any (D-53).
  */
 givenBack?: Array<HeldRestoreVm>, };

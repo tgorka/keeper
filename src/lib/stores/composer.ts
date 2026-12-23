@@ -36,7 +36,7 @@ export type PendingContext =
       eventId?: string;
       /**
        * The reply goes into the thread the original is in, though it is made in the room
-       * (D-52). Known when the reply begins: the original may leave the timeline.
+       * (D-53). Known when the reply begins: the original may leave the timeline.
        */
       intoThread?: boolean;
     }
@@ -53,7 +53,7 @@ export interface ReplyTarget {
   bodyPreview: string;
   /** The original's event, for a reply an Undo gave back (Story 101.3, R447). */
   eventId?: string;
-  /** Whether the reply goes into the original's thread, made in the room (D-52). */
+  /** Whether the reply goes into the original's thread, made in the room (D-53). */
   intoThread?: boolean;
 }
 

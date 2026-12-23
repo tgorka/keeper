@@ -985,7 +985,7 @@ pub struct AccountManager {
     /// The replies Undo gave back: what a reply may name though its view does
     /// not show it (D-53).
     restored_replies: restored_replies::RestoredReplies,
-    /// What was taken back in threads and the page has, by its row (D-52).
+    /// What was taken back in threads and the page has, by its row (D-53).
     taken_back: threads::TakenBack,
 }
 
@@ -3552,7 +3552,7 @@ impl AccountManager {
         // composer restores it. Deleting before the draft write means a crash in the
         // gap loses the row but the text is the user's own most recent intent to
         // re-type — never a silently sent message.
-        // What was written in a thread is no draft of the room's (D-52): it stays in its
+        // What was written in a thread is no draft of the room's (D-53): it stays in its
         // own row, taken back, until something is sent from that thread.
         if row.thread_root.is_some() {
             registry::take_back(&data_dir, id)?;

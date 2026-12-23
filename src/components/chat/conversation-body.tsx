@@ -412,7 +412,8 @@ export function ConversationBody({
         underWay.current > 0 ||
         files.pending.length > 0 ||
         files.reading > 0 ||
-        (pending?.mode !== "edit" && unsent.current.trim() !== "")
+        // An edit's text is its message's: what it set aside is what is not sent.
+        (pending?.mode === "edit" ? beforeEdit : unsent).current.trim() !== ""
       );
     });
   }, [inThread, composer, tray]);

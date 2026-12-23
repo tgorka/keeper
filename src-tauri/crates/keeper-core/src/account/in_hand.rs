@@ -1,4 +1,4 @@
-//! A held send is in one hand at a time (D-52): the scheduler's, which sends it, or
+//! A held send is in one hand at a time (D-53): the scheduler's, which sends it, or
 //! Undo's, which gives it back. Both read the row first and act later, with waits in
 //! between; each takes the row here before it acts and looks again whether it is
 //! still there, so nothing the person took back goes out, and nothing that went out

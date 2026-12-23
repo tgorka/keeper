@@ -1,4 +1,4 @@
-//! Answers deleted while their thread is open (D-52). The SDK takes such a message out
+//! Answers deleted while their thread is open (D-53). The SDK takes such a message out
 //! of a thread's timeline: deleted, it says no thread any more. The room draws "Message
 //! deleted" in its place, and so does the thread: its row stays as that, and what the
 //! SDK says of its own list, by index, is said to the page of the list with those rows.

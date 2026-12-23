@@ -175,15 +175,23 @@ on a message nobody answered begins one. A bridged Slack channel's threads are M
   by its name as well.
 - **What is written there lands there.** The composer's one gate sends it with the thread's root, which keeper writes itself,
   for words and files alike (`in_thread` in `send.rs`): left to the SDK, an answer after a deleted one can begin a thread of
-  its own. What answers no message in particular says so (`is_falling_back`) and mentions nobody. The outbox row keeps the
+  its own. What answers no message in particular says so (`is_falling_back`) and mentions nobody. The held row keeps the
   root (`thread_root`), so Undo Send and a restart change nothing.
+- **What needs a thread is held apart**, in `thread_outbox`, with its files under `thread-files/`. A keeper from before
+  threads reads `outbox` alone and would send it to the whole room: it does not see it, so after a step back it waits, and
+  goes on once keeper is newer again. Signing out deletes both (`account::forget_held`).
+- **A held send is in one hand at a time** (`account/in_hand.rs`): the scheduler takes the row before it sends and looks
+  whether it is still there, and Undo takes it before it gives it back. Of an original that is gone the server is asked
+  once; one it fails to give is asked for again.
 - **In the room, Reply on a marked message goes to that message's thread**, and keeper says so before it is sent. Files sent
   under a reply answer the same message, each of them (`replyToKey`, `replyToEvent` of the two attachment commands). A held
   reply keeps where its original stood (`ReplyWithin`): deleted meanwhile, the reply still goes to the thread, and one whose
   place nobody can tell stays held rather than go to the room, and says why (`HeldSendVm.stuck`), with Undo as the way out. On a message that is in no thread, Reply is a plain reply; the
   Slack bridge makes a thread of that too, so no word in keeper promises otherwise.
 - **An undone answer goes back to its thread's composer.** While the thread is closed its held answer shows in the room, and
-  Undo there opens the thread.
+  Undo there opens the thread. During an edit it waits for the edit's end, then stands before what was typed. Its row keeps
+  it, taken back, until something is sent from the thread: after a restart the first batch of the thread's first view
+  brings it (`givenBack`). An undone reply says whether it goes to a thread (`intoThread`), loaded or not.
 - **Its unsent text is not the room's draft.** It is neither saved nor mirrored. When the thread closes, in whatever way, the
   page keeps text and files for its next opening (`keepUnsent` in `src/lib/stores/outbox.ts`); quitting keeper drops them, and so does
   signing the account out, for whatever comes back later too.
@@ -195,7 +203,9 @@ on a message nobody answered begins one. A bridged Slack channel's threads are M
 
 matrix-sdk 0.19 leaves gaps that keeper closes, and some it does not. With two threads in memory it gives a deletion to
 whichever it finds first; `timeline/deleted.rs` asks the room instead, so an open thread draws the message as deleted and the
-room counts one answer less. Others' edits of a thread's first message, and reactions to it, come to the room's view alone;
+room counts one answer less. Where the SDK does bring the deletion, it takes the message out of the thread: `timeline/kept.rs`
+keeps its row, as deleted, while the thread is open. Opened later, the thread is without it: a deleted message says no
+thread any more. Others' edits of a thread's first message, and reactions to it, come to the room's view alone;
 the page draws them in the thread from there. What stays: the count is of the answers this device has read, and is made anew
 only when a sync brings one, so it can lag after a gap in the sync or a deletion while the room was closed; and when the
 server refuses the first message, the SDK drops the older answers that came with it, and Retry fails the same way.
