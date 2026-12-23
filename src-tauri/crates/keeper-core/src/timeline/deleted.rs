@@ -67,6 +67,13 @@ impl Seen {
         self.uncounted.changed(items, items.get(at)?, new)
     }
 
+    /// Whether `item` is a message of a thread that the room knows to be deleted.
+    pub(super) fn is_deleted(&self, item: &TimelineItem) -> bool {
+        let event = item.as_event().and_then(|event| event.event_id());
+        let deletions = self.deletions.as_ref();
+        deletions.is_some_and(|deletions| event.is_some_and(|event| deletions.gone.contains(event)))
+    }
+
     pub(super) fn correct(&self, item: &TimelineItem, vm: TimelineItemVm) -> TimelineItemVm {
         let vm = self.uncounted.correct(item, vm);
         match &self.deletions {
@@ -176,6 +183,12 @@ impl Deletions {
                 sender_display_name,
                 timestamp,
                 ..
+            }
+            | TimelineItemVm::Utd {
+                key,
+                sender,
+                sender_display_name,
+                timestamp,
             } => TimelineItemVm::Redacted {
                 key,
                 sender,
@@ -203,6 +216,18 @@ fn deletes(diff: &VectorDiff<matrix_sdk::deserialized_responses::TimelineEvent>)
                 )
         })
     })
+}
+
+/// The one item of `items` that `diff` takes out.
+pub(super) fn taken_out<'i>(
+    diff: &VectorDiff<Arc<TimelineItem>>,
+    items: &'i Vector<Arc<TimelineItem>>,
+) -> Option<&'i Arc<TimelineItem>> {
+    match diff {
+        VectorDiff::Remove { index } => items.get(*index),
+        VectorDiff::PopBack => items.last(),
+        _ => None,
+    }
 }
 
 /// What `diff` brings.

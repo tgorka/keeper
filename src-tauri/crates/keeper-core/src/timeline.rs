@@ -807,8 +807,10 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
     // What the SDK leaves out of a thread, or of its count ([`deleted`]).
     let mut seen = deleted::Seen::new(deletions);
     seen.ask(initial.iter()).await;
+    // The rows of answers deleted while this is open, which the SDK takes out.
+    let mut kept = kept::Kept::default();
 
-    let reset = vec![TimelineOp::Reset {
+    let reset = kept.through(TimelineOp::Reset {
         items: initial
             .iter()
             .map(|i| {
@@ -816,7 +818,7 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
                 seen.correct(i, watch.missed.correct(i, vm))
             })
             .collect(),
-    }];
+    });
     // The items as the SDK holds them, kept beside the drawing so an item the
     // send queue changes the drawing of can be drawn anew at its index.
     let mut mirror = initial;
@@ -879,6 +881,8 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
             fill.pages += 1;
             filling = Some(fill_page(&timeline));
         }
+        // By their place in the batch's ops, removals of answers whose rows stay.
+        let mut staying: HashMap<usize, TimelineItemVm> = HashMap::new();
         let mut batch = tokio::select! {
             diffs = stream.next() => {
                 let Some(diffs) = diffs else {
@@ -892,6 +896,20 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
                 for d in diffs {
                     if let VectorDiff::Set { index: at, value } = &d {
                         recounted.extend(seen.changed(&mirror, *at, value));
+                    }
+                    if let Some(item) = deleted::taken_out(&d, &mirror) {
+                        seen.ask(std::iter::once(item)).await;
+                        if seen.is_deleted(item) {
+                            let vm = item_to_vm(
+                                item,
+                                &index,
+                                &own_user_id,
+                                &account_id,
+                                &room_id_str,
+                                view,
+                            );
+                            staying.insert(ops.len(), seen.correct(item, vm));
+                        }
                     }
                     d.clone().apply(&mut mirror);
                     ops.push(timeline_diff_to_op(map_diff_indexing(
@@ -995,6 +1013,15 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
                 TimelineBatch { ops, ..TimelineBatch::default() }
             }
         };
+        // Until here by the SDK's list; the page's has the rows that stay as well.
+        let ops = std::mem::take(&mut batch.ops).into_iter().enumerate();
+        batch.ops = ops
+            .flat_map(|(at, op)| match (staying.remove(&at), &op) {
+                (Some(vm), TimelineOp::Remove { index }) => vec![kept.keep(*index as usize, vm)],
+                (Some(vm), TimelineOp::PopBack) => vec![kept.keep_last(vm)],
+                _ => kept.through(op),
+            })
+            .collect();
         shown.apply(&batch.ops);
         if let Some(start) = &thread_start {
             sdk_status.hit_start = start.reached(&mirror);
@@ -1318,6 +1345,7 @@ impl Shown {
 }
 
 mod deleted;
+mod kept;
 mod missed;
 
 #[cfg(test)]

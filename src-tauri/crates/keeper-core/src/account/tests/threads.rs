@@ -811,6 +811,75 @@ async fn what_is_sent_after_a_deleted_answer_lands_in_the_open_thread() {
     lands_in(&messages_sent(&server, 1).await[0], ROOT);
 }
 
+/// An answer deleted while its thread is open stays in its place as deleted, as in the
+/// room, and what comes after it comes after it; an act still meets its message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_answer_stays_in_the_open_thread_as_deleted() {
+    let (server, person, client) = a_whole_thread().await;
+    let room = person.open(ACCOUNT, ROOM, Shows::Room).await;
+    let key = room.key("the question").await;
+    let (thread, _) = open_thread(&person, room.id, &key).await;
+    // Loaded whole: a page on its way would bring the thread without the deleted one.
+    thread
+        .drawn
+        .until("the whole thread", |drawn| {
+            words(drawn) == ["the question", "one", "two", "three"]
+                && boundary(drawn) == Some((PaginationState::Idle, true))
+        })
+        .await;
+    let rows = |view: &View| -> Vec<String> {
+        let items = view.drawn.items().into_iter();
+        let rows = items.filter_map(|item| match item {
+            TimelineItemVm::Message { body, .. } => Some(body),
+            TimelineItemVm::Redacted { sender, .. } => Some(format!("deleted, {sender}")),
+            _ => None,
+        });
+        rows.collect()
+    };
+    delete(&server, &client, 2, "$m11:h").await;
+    let now = ["the question", "deleted, @ben:h", "two", "three"];
+    let same = |view: &View, now: &[&str]| rows(view) == now;
+    thread
+        .drawn
+        .until("the row stays", |_| same(&thread, &now))
+        .await;
+    let in_the_room = rows(&room);
+    assert_eq!(
+        in_the_room
+            .iter()
+            .filter(|row| row.starts_with("deleted"))
+            .count(),
+        1
+    );
+
+    let more = vec![message(BEN, in_thread(text("four"), ROOT), 15)];
+    bring(&server, &client, sync(3, ROOM, Vec::new(), more, false)).await;
+    delete(&server, &client, 4, "$m14:h").await;
+    let now = [
+        "the question",
+        "deleted, @ben:h",
+        "two",
+        "deleted, @ben:h",
+        "four",
+    ];
+    thread
+        .drawn
+        .until("both rows, in their places", |_| same(&thread, &now))
+        .await;
+    let key = thread.key("two").await;
+    person
+        .manager
+        .edit_message(ACCOUNT, ROOM, thread.id, &key, "mended")
+        .await
+        .expect("edited");
+    let sent = messages_sent(&server, 1).await;
+    assert_eq!(sent[0]["m.relates_to"]["event_id"], "$m13:h");
+    thread
+        .drawn
+        .until("the edit on its own row", |_| rows(&thread)[2] == "mended")
+        .await;
+}
+
 /// The same for words.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_is_said_after_a_deleted_answer_lands_in_the_open_thread() {

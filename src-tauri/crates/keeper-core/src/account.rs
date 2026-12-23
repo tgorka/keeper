@@ -6095,10 +6095,7 @@ impl AccountManager {
         // Before the account's own row goes: that one takes the held rows along, and with
         // them the names of their files.
         let forgotten = platform.data_dir();
-        if let Err(error) = forgotten
-            .map_err(CoreError::from)
-            .and_then(|dir| forget_held(&dir, account_id))
-        {
+        if let Err(error) = forgotten.and_then(|dir| forget_held(&dir, account_id)) {
             tracing::warn!(account_id = %account_id, %error, "sign-out: what was held could not be cleared");
         }
         crate::auth::sign_out_cleanup(platform.as_ref(), account_id)?;
