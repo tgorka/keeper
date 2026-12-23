@@ -70,12 +70,11 @@ fn edge(n: u32, relation: &str, from: u32, to: u32, properties: Value) -> RowOp 
 }
 
 /// The state directory `keeper-cli graph --state` opens: a folder, two
-/// documents in it, a link and a tag.
-fn seeded_state(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "keeper-cli-vocabulary-{}-{name}",
-        std::process::id()
-    ));
+/// documents in it, a link and a tag. Its name is short: keeper's socket is
+/// under it, and its path holds 104 bytes on a Mac, whose temporary folder has
+/// half of them.
+fn seeded_state() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("kc-vocab-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let state = dir.join("state");
     std::fs::create_dir_all(&state).expect("state");
@@ -148,7 +147,7 @@ fn vocabulary(state: &Path) -> (Value, Option<i32>) {
 /// E05-REQ-18: every list of the seeded graph, offline, from the process.
 #[test]
 fn vocabulary_prints_the_replicas_names_with_no_server() {
-    let state = seeded_state("offline");
+    let state = seeded_state();
     let (answer, code) = vocabulary(&state);
     assert_eq!(code, Some(0), "{answer}");
     assert_eq!(

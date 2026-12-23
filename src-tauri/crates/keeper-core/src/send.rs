@@ -71,11 +71,14 @@
 //! the caller. This module itself logs nothing secret.
 
 use matrix_sdk::room::edit::EditedContent;
+use matrix_sdk::ruma::events::relation::Thread;
+use matrix_sdk::ruma::events::room::encrypted::Relation as SaidRelation;
 use matrix_sdk::ruma::events::room::message::{
-    RoomMessageEventContent, RoomMessageEventContentWithoutRelation, TextMessageEventContent,
+    Relation, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
+    TextMessageEventContent,
 };
-use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
-use matrix_sdk::ruma::OwnedEventId;
+use matrix_sdk::ruma::events::{AnyMessageLikeEventContent, AnySyncTimelineEvent};
+use matrix_sdk::ruma::{EventId, OwnedEventId};
 use matrix_sdk::send_queue::SendHandle;
 use matrix_sdk::{Room, RoomState};
 use matrix_sdk_ui::timeline::{AttachmentConfig, AttachmentSource, Timeline};
@@ -161,10 +164,14 @@ impl MessageKind {
 /// which event its message became — the spoken question's follower (AD-384) — can
 /// tell it from the queue's own reports. The caller is responsible for the
 /// trim-guard; an empty `text` is treated as a no-op here defensively (`None`).
+///
+/// `thread` is the event at the root of the thread it was written in, `None` for the
+/// room (D-52): where the message goes, and no more a trigger than [`MessageKind`].
 pub async fn submit(
     timeline: &Timeline,
     text: &str,
     kind: MessageKind,
+    thread: Option<&OwnedEventId>,
     trigger: SendTrigger,
 ) -> Result<Option<SendHandle>, SendError> {
     if text.trim().is_empty() {
@@ -177,7 +184,7 @@ pub async fn submit(
         trigger = trigger.as_label(),
         "dispatching content through send gate"
     );
-    dispatch(timeline, text, kind).await.map(Some)
+    dispatch(timeline, text, kind, thread).await.map(Some)
 }
 
 /// The sole SDK-enqueue primitive (FR-41, AD-13): enqueue `text` as a plain-text
@@ -196,18 +203,79 @@ pub(crate) async fn dispatch(
     timeline: &Timeline,
     text: &str,
     kind: MessageKind,
+    thread: Option<&OwnedEventId>,
 ) -> Result<SendHandle, SendError> {
     join_if_invited(timeline.room()).await?;
-    let message = match kind {
+    let mut message = match kind {
         MessageKind::Text => RoomMessageEventContent::text_plain(text),
         MessageKind::Emote => RoomMessageEventContent::emote_plain(text),
     };
+    if let Some(root) = thread {
+        let after = newest_in_thread(timeline, root).await.event;
+        message.relates_to = Some(Relation::Thread(Thread::plain(root.clone(), after)));
+    }
     let content = AnyMessageLikeEventContent::RoomMessage(message);
     // SOLE-SEND-GATE: the one and only `Timeline::send` call site (FR-41 guard).
     timeline
         .send(content)
         .await
         .map_err(|e| SendError::Dispatch(e.to_string()))
+}
+
+/// The message a new one in a thread comes after.
+struct Newest {
+    event: OwnedEventId,
+    /// Whether the SDK, asked to, would pick the same one.
+    as_the_sdk: bool,
+}
+
+/// The newest message of the thread at `root` that `timeline` shows and that still
+/// says so; the root when there is none.
+///
+/// The SDK picks the newest one its timeline shows, and reads which thread it is in
+/// from the room's copy of it. A deleted message says none, and the SDK then makes
+/// that message the root of a thread of its own. An open thread can still show it:
+/// with two threads in memory the SDK gives a deletion to whichever it finds first
+/// (matrix-sdk 0.19, `event_cache/caches/aggregator.rs`). So keeper, which knows the
+/// root, never leaves the thread to that copy.
+async fn newest_in_thread(timeline: &Timeline, root: &OwnedEventId) -> Newest {
+    let items = timeline.items().await;
+    let shown = items.iter().rev().filter_map(|item| {
+        let event = item.as_event()?.event_id()?;
+        Some(event.to_owned())
+    });
+    for (at, event) in shown.enumerate() {
+        if says_thread(timeline.room(), &event, root).await {
+            let as_the_sdk = at == 0;
+            return Newest { event, as_the_sdk };
+        }
+    }
+    Newest {
+        event: root.clone(),
+        as_the_sdk: items.iter().all(|item| {
+            let event = item.as_event().and_then(|event| event.event_id());
+            event.is_none()
+        }),
+    }
+}
+
+/// Whether `event` begins the thread at `root` or says it is in it, as the room has
+/// it now. One the room has no copy of yet, just sent, is as its view shows it.
+async fn says_thread(room: &Room, event: &EventId, root: &EventId) -> bool {
+    if event == root {
+        return true;
+    }
+    let Ok((cache, _handles)) = room.event_cache().await else {
+        return true;
+    };
+    let Ok(Some(copy)) = cache.find_event(event).await else {
+        return true;
+    };
+    let Ok(AnySyncTimelineEvent::MessageLike(message)) = copy.raw().deserialize() else {
+        return false;
+    };
+    let relation = message.original_content().and_then(|said| said.relation());
+    matches!(relation, Some(SaidRelation::Thread(thread)) if thread.event_id == root)
 }
 
 /// A person's send into a room they are only invited to is their acceptance of
@@ -248,24 +316,35 @@ pub async fn submit_reply(
     timeline: &Timeline,
     in_reply_to_key: &str,
     text: &str,
+    thread: Option<&OwnedEventId>,
 ) -> Result<(), SendError> {
     if text.trim().is_empty() {
         return Ok(());
     }
     let event_id = reply_target(timeline, in_reply_to_key).await?;
-    submit_reply_to(timeline, event_id, text).await
+    submit_reply_to(timeline, event_id, text, thread).await
 }
 
 /// Dispatch a plain-text reply to `event_id` — a reply held for Undo-Send
 /// names its original by event, since a render key lives only as long as one
 /// timeline (Story 101.3, R432). Holds the sole `Timeline::send_reply` call.
+///
+/// In a thread, a reply to a message deleted meanwhile goes to the thread as a
+/// message of its own: the SDK would begin another thread with it ([`says_thread`]).
 pub async fn submit_reply_to(
     timeline: &Timeline,
     event_id: OwnedEventId,
     text: &str,
+    thread: Option<&OwnedEventId>,
 ) -> Result<(), SendError> {
     if text.trim().is_empty() {
         return Ok(());
+    }
+    if let Some(root) = thread {
+        if !says_thread(timeline.room(), &event_id, root).await {
+            let kind = MessageKind::Text;
+            return dispatch(timeline, text, kind, thread).await.map(drop);
+        }
     }
     join_if_invited(timeline.room()).await?;
     let content = RoomMessageEventContentWithoutRelation::text_plain(text);
@@ -500,7 +579,18 @@ pub async fn submit_attachment(
     filename: &str,
     mime: Mime,
     caption: Option<&str>,
+    thread: Option<&OwnedEventId>,
 ) -> Result<(), SendError> {
+    // The SDK takes no thread for a file, only a message to answer. It is given one
+    // where its own pick would name another thread: elsewhere the file then reads as
+    // an answer to that message, still in the thread.
+    let in_reply_to = match thread {
+        Some(root) => {
+            let newest = newest_in_thread(timeline, root).await;
+            (!newest.as_the_sdk).then_some(newest.event)
+        }
+        None => None,
+    };
     let source = AttachmentSource::Data {
         bytes,
         filename: filename.to_owned(),
@@ -512,6 +602,7 @@ pub async fn submit_attachment(
             .map(str::trim)
             .filter(|c| !c.is_empty())
             .map(TextMessageEventContent::plain),
+        in_reply_to,
         ..AttachmentConfig::default()
     };
     join_if_invited(timeline.room()).await?;
@@ -646,9 +737,30 @@ mod tests {
         let mut sources = vec![("account.rs".to_owned(), production.to_owned())];
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/account");
         collect(&dir, &mut sources);
-        let tests = dir.join("tests").display().to_string();
-        sources.retain(|(name, _)| !name.starts_with(&tests));
+        sources.retain(|(name, _)| !is_a_test(&dir, name));
         sources
+    }
+
+    /// Whether the source `name` is under `account/tests/`, `dir` being `account/`.
+    fn is_a_test(dir: &std::path::Path, name: &str) -> bool {
+        std::path::Path::new(name).starts_with(dir.join("tests"))
+    }
+
+    /// Whole parts of the path are compared: a production file whose name only
+    /// begins as the folder's is read by the caller gate.
+    #[test]
+    fn only_what_is_under_the_tests_folder_is_left_out() {
+        let dir = std::path::Path::new("src/account");
+        for (name, test) in [
+            ("src/account/tests/views.rs", true),
+            ("src/account/tests/deeper/views.rs", true),
+            ("src/account/tests_helpers.rs", false),
+            ("src/account/tests.rs", false),
+            ("src/account/testsuite/send.rs", false),
+            ("src/account/rooms.rs", false),
+        ] {
+            assert_eq!(is_a_test(dir, name), test, "{name}");
+        }
     }
 
     /// What is wrong with who calls the send gate in `sources`, or nothing.

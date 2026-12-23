@@ -51,6 +51,10 @@ impl Shell for DaemonPorts {
         open_files_here(hq, domain)
     }
 
+    fn open_files_to_fetch(&self, hq: &Hq, domain: &str) -> Result<Files, String> {
+        open_files_with(hq, domain, true, false)
+    }
+
     fn vaults(&self) -> Arc<dyn NotesVaults> {
         Arc::new(WindowVaults(self.link.clone()))
     }

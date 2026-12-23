@@ -33,7 +33,6 @@
  * round trip. Commands are off while editing (the text is that message's body).
  * Pending messenger attachments use raw captions; session captions still ask Rust.
  */
-import { type DialogFilter, open } from "@tauri-apps/plugin-dialog";
 import { ArrowUp, Camera, Image, Paperclip, Plus, X } from "lucide-react";
 import {
   type ClipboardEvent,
@@ -71,6 +70,7 @@ import { useSlashMenu } from "@/hooks/use-slash-menu";
 import { logFailure, sayFailure } from "@/lib/failure";
 import { formatFileSize } from "@/lib/file-size";
 import {
+  attachmentPick,
   type ChatCommandPreviewVm,
   type ChatInlinePreviewVm,
   chatCommandPreview,
@@ -1212,18 +1212,20 @@ export function Composer({
     }
   }, [draft]);
 
-  /** Open the native file picker and add each chosen path to the tray. */
-  async function pickFiles(filters?: DialogFilter[]) {
+  /**
+   * Open the native file picker and add each chosen path to the tray. Rust opens it, and so knows
+   * what this window may attach (D-52).
+   */
+  async function pickFiles(filters?: Parameters<typeof attachmentPick>[0]) {
     if (!attachEnabled) {
       return;
     }
     try {
-      const selection = await open({ multiple: true, filters });
-      if (selection == null) {
+      const paths = await attachmentPick(filters);
+      if (paths === null) {
         // Dialog cancelled → no-op.
         return;
       }
-      const paths = Array.isArray(selection) ? selection : [selection];
       tray.getState().addMany(
         paths.map((path) => ({
           id: attachmentId(),

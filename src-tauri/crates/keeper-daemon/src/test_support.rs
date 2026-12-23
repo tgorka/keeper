@@ -121,7 +121,21 @@ pub async fn holding_tgdrive_signed_in(
     opener: Arc<dyn keeper_ports::Opener>,
     sign_in: Arc<dyn keeper_core::hq::signin::SignIn>,
 ) -> Arc<Hq> {
-    holding_opened(data_dir, "tgdrive", seed, routes, opener, sign_in).await
+    let at = (TEST_SERVER, "keeper-test");
+    holding_tgdrive_at(at, data_dir, seed, routes, opener, sign_in).await
+}
+
+/// [`holding_tgdrive_signed_in`], paired with the server and by the token `at`
+/// names.
+pub async fn holding_tgdrive_at(
+    at: (&str, &str),
+    data_dir: &Path,
+    seed: impl FnOnce(&Path),
+    routes: Arc<dyn keeper_core::hq::routes::Routes>,
+    opener: Arc<dyn keeper_ports::Opener>,
+    sign_in: Arc<dyn keeper_core::hq::signin::SignIn>,
+) -> Arc<Hq> {
+    holding_opened(at, data_dir, "tgdrive", seed, routes, opener, sign_in).await
 }
 
 /// An `Hq` paired as `ana` holding `domain`, its replica seeded and linked
@@ -131,10 +145,11 @@ pub async fn holding_linked(
     domain: &'static str,
     seed: impl FnOnce(&Path),
 ) -> Arc<Hq> {
+    let at = (TEST_SERVER, "keeper-test");
     let opener = Arc::new(keeper_replica::SyncularOpener);
     let nobody = Arc::new(keeper_core::hq::signin::NoAccount);
     let routes = Discovers::of(domain);
-    let hq = holding_opened(data_dir, domain, seed, routes, opener, nobody).await;
+    let hq = holding_opened(at, data_dir, domain, seed, routes, opener, nobody).await;
     let deadline = Instant::now() + Duration::from_secs(10);
     while hq.domain_link(domain).is_none() {
         assert!(Instant::now() < deadline, "{domain} was not linked");
@@ -144,6 +159,7 @@ pub async fn holding_linked(
 }
 
 async fn holding_opened(
+    at: (&str, &str),
     data_dir: &Path,
     domain: &str,
     seed: impl FnOnce(&Path),
@@ -152,7 +168,7 @@ async fn holding_opened(
     sign_in: Arc<dyn keeper_core::hq::signin::SignIn>,
 ) -> Arc<Hq> {
     use keeper_ports::Replica as _;
-    let server = keeper_ports::server::ServerUrl::parse(TEST_SERVER)
+    let server = keeper_ports::server::ServerUrl::parse(at.0)
         .expect("url")
         .expect("an address");
     keeper_core::registry::set_agents_server_url(data_dir, Some(&server)).expect("server");
@@ -175,7 +191,7 @@ async fn holding_opened(
     let device = Paired {
         dir: data_dir.to_path_buf(),
         key: format!("agents-server/{}", server.as_str()),
-        item: json!({"token": "keeper-test", "actorId": "ana", "clientId": "dev1", "name": "x"})
+        item: json!({"token": at.1, "actorId": "ana", "clientId": "dev1", "name": "x"})
             .to_string()
             .into(),
     };
@@ -358,6 +374,9 @@ pub struct Discovers {
     /// The person's actor, this device's client and the domain it opens.
     opens: [String; 3],
     removed: std::sync::atomic::AtomicBool,
+    left: std::sync::atomic::AtomicBool,
+    /// The origin of the domain's object store, where it says one.
+    store: std::sync::Mutex<Option<String>>,
     /// What a sign-in of [`SignedIn`]'s is answered: whether it is taken.
     takes: tokio::sync::watch::Sender<Option<bool>>,
 }
@@ -382,6 +401,8 @@ impl Discovers {
             writes: std::sync::Mutex::new("open"),
             opens: [actor, client, domain].map(str::to_owned),
             removed: std::sync::atomic::AtomicBool::new(false),
+            left: std::sync::atomic::AtomicBool::new(false),
+            store: std::sync::Mutex::default(),
             takes: tokio::sync::watch::Sender::new(None),
         })
     }
@@ -396,6 +417,19 @@ impl Discovers {
     pub fn remove(&self) {
         self.removed
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// From the next discovery on, the person is in the domain no more.
+    pub fn leave(&self) {
+        self.left.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// From the next discovery on, the domain's files are kept at `origin`.
+    pub fn keep_files_at(&self, origin: String) {
+        *self
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(origin);
     }
 
     /// From the next discovery on, `files_writes` is `writes`.
@@ -426,8 +460,15 @@ mod discovers {
                 .writes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let store = self
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let left = self.left.load(std::sync::atomic::Ordering::SeqCst);
             let [actor_id, client_id, domain] = self.opens.clone();
             let entry = serde_json::from_value(serde_json::json!({
+                "store": store,
                 "name": domain, "mount": format!("/{domain}"), "kind": "personal",
                 "display_name": domain, "files_writes": writes,
                 "delegated_keys": ["drive/card.toml"]
@@ -441,8 +482,8 @@ mod discovers {
                 Ok(Discovery {
                     actor_id,
                     client_id,
-                    databases: vec![domain],
-                    entries: vec![entry],
+                    databases: if left { Vec::new() } else { vec![domain] },
+                    entries: if left { Vec::new() } else { vec![entry] },
                 })
             })
         }

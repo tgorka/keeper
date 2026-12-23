@@ -528,10 +528,13 @@ fn index_item(index: &mut ReplyIndex, item: &TimelineItem) {
 /// snapshot/diff pass. `Clear`/`Reset` reset the index (the whole set of loaded
 /// originals is being replaced). The resulting VMs read the (now-updated) index so
 /// each reply's preview carries its original's opaque render key.
+// One argument per thing an item's drawing is made of.
+#[allow(clippy::too_many_arguments)]
 fn map_diff_indexing(
     diff: VectorDiff<Arc<TimelineItem>>,
     index: &mut ReplyIndex,
     missed: &missed::Missed,
+    seen: &deleted::Seen,
     own_user_id: &UserId,
     account_id: &str,
     room_id: &str,
@@ -563,10 +566,8 @@ fn map_diff_indexing(
         | VectorDiff::Truncate { .. } => {}
     }
     diff.map(|item| {
-        missed.correct(
-            &item,
-            item_to_vm(&item, index, own_user_id, account_id, room_id, view),
-        )
+        let vm = item_to_vm(&item, index, own_user_id, account_id, room_id, view);
+        seen.correct(&item, missed.correct(&item, vm))
     })
 }
 
@@ -606,6 +607,8 @@ pub struct OpenTimeline {
     watch: missed::Watch,
     /// What of the room it shows.
     shows: Shows,
+    /// What the room knows deleted of a thread; `None` for the room's own view.
+    deletions: Option<deleted::Deletions>,
 }
 
 impl OpenTimeline {
@@ -711,6 +714,15 @@ pub async fn open_timeline(
         .await
         .map_err(|e| TimelineError::Build(e.to_string()))?;
     let watch = missed::Watch::open(room.send_queue()).await;
+    // Before the snapshot: a deletion that comes after it is heard.
+    let deletions = match shows {
+        Shows::Room => None,
+        Shows::Thread(_) => Some(
+            deleted::Deletions::watch(&room)
+                .await
+                .map_err(|e| TimelineError::Build(e.to_string()))?,
+        ),
+    };
     let (initial, stream) = timeline.subscribe().await;
     Ok(OpenTimeline {
         view,
@@ -722,6 +734,7 @@ pub async fn open_timeline(
         asks: HistoryAsks::default(),
         watch,
         shows: shows.clone(),
+        deletions,
     })
 }
 
@@ -761,6 +774,7 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
         asks,
         mut watch,
         shows,
+        deletions,
     } = open;
 
     // The room id string is stable for the whole producer; capture it once for the
@@ -775,14 +789,16 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
         index_item(&mut index, item);
     }
 
+    // What the SDK leaves out of a thread, or of its count ([`deleted`]).
+    let mut seen = deleted::Seen::new(deletions);
+    seen.ask(initial.iter()).await;
+
     let reset = vec![TimelineOp::Reset {
         items: initial
             .iter()
             .map(|i| {
-                watch.missed.correct(
-                    i,
-                    item_to_vm(i, &index, &own_user_id, &account_id, &room_id_str, view),
-                )
+                let vm = item_to_vm(i, &index, &own_user_id, &account_id, &room_id_str, view);
+                seen.correct(i, watch.missed.correct(i, vm))
             })
             .collect(),
     }];
@@ -850,21 +866,32 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
                 };
                 // Items arrived: what the last fill page brought is counted.
                 fill.settling = None;
-                let ops: Vec<TimelineOp> = diffs
-                    .into_iter()
-                    .map(|d| {
-                        d.clone().apply(&mut mirror);
-                        timeline_diff_to_op(map_diff_indexing(
-                            d,
-                            &mut index,
-                            &watch.missed,
-                            &own_user_id,
-                            &account_id,
-                            &room_id_str,
-                            view,
-                        ))
-                    })
-                    .collect();
+                seen.ask(diffs.iter().flat_map(deleted::values)).await;
+                let mut ops: Vec<TimelineOp> = Vec::with_capacity(diffs.len());
+                let mut recounted: Vec<OwnedEventId> = Vec::new();
+                for d in diffs {
+                    if let VectorDiff::Set { index: at, value } = &d {
+                        recounted.extend(seen.changed(&mirror, *at, value));
+                    }
+                    d.clone().apply(&mut mirror);
+                    ops.push(timeline_diff_to_op(map_diff_indexing(
+                        d,
+                        &mut index,
+                        &watch.missed,
+                        &seen,
+                        &own_user_id,
+                        &account_id,
+                        &room_id_str,
+                        view,
+                    )));
+                }
+                // The first message of a thread that just lost an answer is drawn
+                // anew: its count changed and the SDK may not say so.
+                ops.extend(deleted::drawn_anew(&mirror, &recounted, |item| {
+                    let vm =
+                        item_to_vm(item, &index, &own_user_id, &account_id, &room_id_str, view);
+                    seen.correct(item, watch.missed.correct(item, vm))
+                }));
                 // A window the SDK reset — a limited sync unloads it to its
                 // last chunk — is filled again from its new start (R509).
                 if ops.iter().any(|op| matches!(op, TimelineOp::Clear | TimelineOp::Reset { .. })) {
@@ -915,12 +942,21 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
                 }
                 TimelineBatch::default()
             }
+            () = seen.deletion() => {
+                // The room took a deletion in: whether it was one of this thread's.
+                let gone: Vec<OwnedEventId> = seen.ask(mirror.iter()).await;
+                let ops = deleted::drawn_anew(&mirror, &gone, |item| {
+                    let vm =
+                        item_to_vm(item, &index, &own_user_id, &account_id, &room_id_str, view);
+                    seen.correct(item, watch.missed.correct(item, vm))
+                });
+                TimelineBatch { ops, pagination: None }
+            }
             change = watch.next() => {
                 let draw = |item: &Arc<TimelineItem>| {
-                    watch.missed.correct(
-                        item,
-                        item_to_vm(item, &index, &own_user_id, &account_id, &room_id_str, view),
-                    )
+                    let vm =
+                        item_to_vm(item, &index, &own_user_id, &account_id, &room_id_str, view);
+                    seen.correct(item, watch.missed.correct(item, vm))
                 };
                 let ops = match change {
                     missed::Change::One(touched) => mirror
@@ -1261,6 +1297,7 @@ impl Shown {
     }
 }
 
+mod deleted;
 mod missed;
 
 #[cfg(test)]

@@ -2,9 +2,6 @@
 //! answered. What is sent from a thread's view carries that thread's root, at
 //! once and after Undo Send and a restart; what the room shows of a thread.
 
-use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,11 +9,12 @@ use matrix_sdk::Client;
 use serde_json::{json, Value};
 
 use super::homeserver::{
-    bring, in_thread, message, room_state, sync, text, Drawn, Homeserver, Person, View, BEN, ME,
+    bring, in_thread, message, page, room_state, sync, text, Drawn, Homeserver, Person, View, BEN,
+    ME,
 };
 use crate::account::AccountManager;
 use crate::error::{CoreError, SendError};
-use crate::forges::testing::{self, Reply, Seen};
+use crate::forges::testing::Seen;
 use crate::registry;
 use crate::send::MessageKind;
 use crate::timeline::Shows;
@@ -26,91 +24,13 @@ const ACCOUNT: &str = "acct";
 const ROOM: &str = "!r:h";
 /// The message the thread begins with, by Ben.
 const ROOT: &str = "$m10:h";
+/// The last of the older answers in a long thread.
+const OLDER: u64 = 205;
 
-/// The homeserver as the person's client reaches it: `/relations` is answered
-/// here, as the SDK asks for a thread — by its root alone, a page at a time — and
-/// everything else is the shared homeserver's.
-struct Front {
-    server: Homeserver,
-    fake: testing::Fake,
-    relations: Arc<Mutex<Relations>>,
-}
-
-#[derive(Default)]
-struct Relations {
-    refused: bool,
-    /// The thread's answers, oldest first: what a page not among `pages` holds.
-    answers: Vec<Value>,
-    /// Pages by the `from` they answer (`""`: none), oldest event first, and
-    /// where the next begins.
-    pages: HashMap<String, (Vec<Value>, Option<String>)>,
-}
-
-impl Front {
-    fn new() -> Front {
-        let server = Homeserver::new();
-        let relations: Arc<Mutex<Relations>> = Arc::default();
-        let (behind, known) = (server.base().to_owned(), Arc::clone(&relations));
-        let fake = testing::serve(move |seen| {
-            if !seen.path.contains("/relations/") {
-                return forward(&behind, seen);
-            }
-            let known = known.lock().expect("relations");
-            if known.refused {
-                return Reply::json(403, r#"{"errcode":"M_FORBIDDEN","error":"no"}"#);
-            }
-            let from = seen.query.get("from").map_or("", String::as_str);
-            let page = known.pages.get(from).cloned();
-            let (events, next) = page.unwrap_or_else(|| (known.answers.clone(), None));
-            let mut said = json!({ "chunk": events.into_iter().rev().collect::<Vec<_>>() });
-            if let Some(next) = next {
-                said["next_batch"] = json!(next);
-            }
-            Reply::json(200, &said.to_string())
-        });
-        Front {
-            server,
-            fake,
-            relations,
-        }
-    }
-
-    fn page(&self, from: &str, events: Vec<Value>, next: Option<&str>) {
-        let mut known = self.relations.lock().expect("relations");
-        let page = (events, next.map(str::to_owned));
-        known.pages.insert(from.to_owned(), page);
-    }
-
-    /// Take in files: what the server says of its limit, and of a file it was given.
-    fn take_files(&self) {
-        self.server
-            .picture("config", r#"{"m.upload.size":1000000}"#);
-        self.server
-            .picture("upload", r#"{"content_uri":"mxc://h/note"}"#);
-    }
-
-    fn refuse_relations(&self, refused: bool) {
-        self.relations.lock().expect("relations").refused = refused;
-    }
-
-    /// `account` live here with what `first` brings and Undo Send off.
-    async fn person(&self, first: Value) -> (Person, Client) {
-        let person = Person::new();
-        registry::set_undo_send_window(&person.platform.data_dir, 0).expect("no window");
-        person.sign_in_at(ACCOUNT, &self.fake.base, 1);
-        let client = go_live(&person).await;
-        bring(&self.server, &client, first).await;
-        (person, client)
-    }
-
-    /// The messages sent so far, once there are `count`.
-    async fn sent(&self, count: usize) -> Vec<Value> {
-        let sent = self
-            .server
-            .until_asked("/send/m.room.message/", count)
-            .await;
-        sent.iter().map(Seen::json).collect()
-    }
+/// The messages sent so far, once there are `count`.
+async fn messages_sent(server: &Homeserver, count: usize) -> Vec<Value> {
+    let sent = server.until_asked("/send/m.room.message/", count).await;
+    sent.iter().map(Seen::json).collect()
 }
 
 /// The person's account live, showing nothing.
@@ -124,39 +44,10 @@ async fn go_live(person: &Person) -> Client {
     person.live(ACCOUNT).await
 }
 
-/// `seen` asked of the server at `base`.
-fn forward(base: &str, seen: &Seen) -> Reply {
-    let query: Vec<String> = seen
-        .query
-        .iter()
-        .map(|(key, value)| format!("{key}={value}"))
-        .collect();
-    let query = if query.is_empty() {
-        String::new()
-    } else {
-        format!("?{}", query.join("&"))
-    };
-    let mut stream = TcpStream::connect(base.trim_start_matches("http://")).expect("the server");
-    let head = format!(
-        "{} {}{query} HTTP/1.1\r\nHost: h\r\nContent-Length: {}\r\n\r\n",
-        seen.method,
-        seen.path,
-        seen.body.len()
-    );
-    stream.write_all(head.as_bytes()).expect("asked");
-    stream.write_all(seen.body.as_bytes()).expect("asked");
-    let mut answer = Vec::new();
-    stream.read_to_end(&mut answer).expect("answered");
-    let answer = String::from_utf8_lossy(&answer).into_owned();
-    let (head, body) = answer.split_once("\r\n\r\n").expect("an answer");
-    let status = head.split(' ').nth(1).and_then(|code| code.parse().ok());
-    Reply::json(status.expect("a status"), body)
-}
-
 /// A thread of `ROOT` with three answers — Ben's, the person's, Ben's — in a room
 /// that says something else too.
-async fn a_whole_thread() -> (Front, Person, Client) {
-    let front = Front::new();
+async fn a_whole_thread() -> (Homeserver, Person, Client) {
+    let server = Homeserver::new();
     let first = vec![
         message(BEN, text("the question"), 10),
         message(BEN, in_thread(text("one"), ROOT), 11),
@@ -164,30 +55,30 @@ async fn a_whole_thread() -> (Front, Person, Client) {
         message(ME, in_thread(text("two"), ROOT), 13),
         message(BEN, in_thread(text("three"), ROOT), 14),
     ];
-    let answers = vec![first[1].clone(), first[3].clone()];
-    let (person, client) = front
-        .person(sync(1, ROOM, room_state(BEN), first, true))
-        .await;
-    // A server says a deleted answer is in no thread any more.
-    front.relations.lock().expect("relations").answers = answers;
-    (front, person, client)
+    let (person, client) = Person::with_rooms(
+        &server,
+        ACCOUNT,
+        sync(1, ROOM, room_state(BEN), first, true),
+    )
+    .await;
+    (server, person, client)
 }
 
 /// [`a_whole_thread`], the last of its answers deleted.
-async fn a_thread() -> (Front, Person, Client) {
-    let (front, person, client) = a_whole_thread().await;
-    delete(&front, &client, 2, "$m14:h").await;
-    (front, person, client)
+async fn a_thread() -> (Homeserver, Person, Client) {
+    let (server, person, client) = a_whole_thread().await;
+    delete(&server, &client, 2, "$m14:h").await;
+    (server, person, client)
 }
 
 /// Ben deletes `event`, in sync `n`.
-async fn delete(front: &Front, client: &Client, n: u64, event: &str) {
+async fn delete(server: &Homeserver, client: &Client, n: u64, event: &str) {
     let deleted = json!({
         "type": "m.room.redaction", "sender": BEN, "content": { "redacts": event },
         "event_id": format!("$d{n}:h"), "origin_server_ts": 5_000 + n,
     });
     let deletion = sync(n, ROOM, Vec::new(), vec![deleted], false);
-    bring(&front.server, client, deletion).await;
+    bring(server, client, deletion).await;
 }
 
 /// The thread of the message `view` draws under `key`, open.
@@ -262,7 +153,7 @@ fn lands_in(sent: &Value, root: &str) {
 /// Counted, Marked, Opened, Read quietly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_room_counts_a_thread_and_marks_its_answers_and_the_thread_reads_in_order() {
-    let (front, person, _client) = a_thread().await;
+    let (server, person, _client) = a_thread().await;
     let room = person.open(ACCOUNT, ROOM, Shows::Room).await;
     let the_last = Some(ThreadLastVm {
         sender: ME.to_owned(),
@@ -301,15 +192,14 @@ async fn the_room_counts_a_thread_and_marks_its_answers_and_the_thread_reads_in_
             })
             .await;
     }
-    assert!(front.server.said().is_empty(), "opening it says nothing");
+    assert!(server.said().is_empty(), "opening it says nothing");
 }
 
 /// Answered: a message, an action, a reply and a file sent from a thread each
 /// carry its root, also where the newest answer was deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_is_sent_from_a_thread_lands_in_it() {
-    let (front, person, _client) = a_thread().await;
-    front.take_files();
+    let (server, person, _client) = a_thread().await;
     let room = person.open(ACCOUNT, ROOM, Shows::Room).await;
     let key = room.key("the question").await;
     let (thread, _) = open_thread(&person, room.id, &key).await;
@@ -317,7 +207,7 @@ async fn what_is_sent_from_a_thread_lands_in_it() {
     let (manager, platform) = (&person.manager, person.platform());
 
     say(&person, thread.id, "three again").await;
-    let sent = front.sent(1).await;
+    let sent = messages_sent(&server, 1).await;
     assert_eq!(sent[0]["body"], "three again");
     lands_in(&sent[0], ROOT);
     // Beside it in the room, marked.
@@ -331,7 +221,7 @@ async fn what_is_sent_from_a_thread_lands_in_it() {
         .send_reply(&platform, ACCOUNT, ROOM, thread.id, &one, "to one")
         .await
         .expect("replied");
-    let sent = front.sent(2).await;
+    let sent = messages_sent(&server, 2).await;
     lands_in(&sent[1], ROOT);
     assert_eq!(
         sent[1]["m.relates_to"]["m.in_reply_to"]["event_id"],
@@ -353,7 +243,7 @@ async fn what_is_sent_from_a_thread_lands_in_it() {
         )
         .await
         .expect("attached");
-    let sent = front.sent(3).await;
+    let sent = messages_sent(&server, 3).await;
     assert_eq!(sent[2]["msgtype"], "m.file");
     lands_in(&sent[2], ROOT);
 }
@@ -362,13 +252,12 @@ async fn what_is_sent_from_a_thread_lands_in_it() {
 /// more, and what is sent next still lands in this one, not in one of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_is_sent_after_a_deleted_answer_lands_in_the_open_thread() {
-    let (front, person, client) = a_whole_thread().await;
-    front.take_files();
+    let (server, person, client) = a_whole_thread().await;
     let room = person.open(ACCOUNT, ROOM, Shows::Room).await;
     let key = room.key("two").await;
     let (thread, _) = open_thread(&person, room.id, &key).await;
     thread.key("three").await;
-    delete(&front, &client, 2, "$m14:h").await;
+    delete(&server, &client, 2, "$m14:h").await;
     thread
         .drawn
         .until("the newest answer gone", |drawn| {
@@ -383,18 +272,18 @@ async fn what_is_sent_after_a_deleted_answer_lands_in_the_open_thread() {
         .send_attachment_path(&person.platform(), ACCOUNT, ROOM, thread.id, &file, None)
         .await
         .expect("attached");
-    lands_in(&front.sent(1).await[0], ROOT);
+    lands_in(&messages_sent(&server, 1).await[0], ROOT);
 }
 
 /// The same for words.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_is_said_after_a_deleted_answer_lands_in_the_open_thread() {
-    let (front, person, client) = a_whole_thread().await;
+    let (server, person, client) = a_whole_thread().await;
     let room = person.open(ACCOUNT, ROOM, Shows::Room).await;
     let key = room.key("two").await;
     let (thread, _) = open_thread(&person, room.id, &key).await;
     thread.key("three").await;
-    delete(&front, &client, 2, "$m14:h").await;
+    delete(&server, &client, 2, "$m14:h").await;
     thread
         .drawn
         .until("the newest answer gone", |drawn| {
@@ -402,38 +291,127 @@ async fn what_is_said_after_a_deleted_answer_lands_in_the_open_thread() {
         })
         .await;
     say(&person, thread.id, "after it").await;
-    lands_in(&front.sent(1).await[0], ROOT);
+    lands_in(&messages_sent(&server, 1).await[0], ROOT);
+}
+
+/// Two threads of one room, the newest answer of each deleted. The SDK gives both
+/// deletions to one of the threads; yet in each the answer is gone, the room counts
+/// one less, and words, a file and a reply sent next land in that very thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deletion_in_one_of_two_threads_is_seen_and_sends_nothing_astray() {
+    let server = Homeserver::new();
+    let of = |root: u64| format!("$m{root}:h");
+    let mut first = Vec::new();
+    for root in [10, 30] {
+        first.push(message(BEN, text(&format!("question {root}")), root));
+        for n in [1, 2] {
+            let said = text(&format!("answer {root}-{n}"));
+            first.push(message(BEN, in_thread(said, &of(root)), root + n));
+        }
+    }
+    let first = sync(1, ROOM, room_state(BEN), first, true);
+    let (person, client) = Person::with_rooms(&server, ACCOUNT, first).await;
+    let room = person.open(ACCOUNT, ROOM, Shows::Room).await;
+    let mut threads = Vec::new();
+    for root in [10, 30] {
+        let key = room.key(&format!("question {root}")).await;
+        let (thread, _) = open_thread(&person, room.id, &key).await;
+        thread.key(&format!("answer {root}-2")).await;
+        let answered = thread.key(&format!("answer {root}-1")).await;
+        threads.push((root, thread, answered));
+    }
+    for (n, root) in [(2, 10), (3, 30)] {
+        delete(&server, &client, n, &of(root + 2)).await;
+    }
+    let mut count = 0;
+    for (root, thread, answered) in &threads {
+        let gone = format!("answer {root}-2");
+        thread
+            .drawn
+            .until("the deleted answer gone", |drawn| {
+                drawn.key(&gone).is_none()
+            })
+            .await;
+        let question = format!("question {root}");
+        room.drawn
+            .until("one answer counted", |_| {
+                matches!(
+                    thread_of(&room, &question),
+                    Some(ThreadVm::Begins { answers: 1, .. })
+                )
+            })
+            .await;
+
+        say(&person, thread.id, "words").await;
+        let platform = person.platform();
+        let bytes = b"a note".to_vec();
+        person
+            .manager
+            .send_attachment_bytes(
+                &platform,
+                ACCOUNT,
+                ROOM,
+                thread.id,
+                bytes,
+                "note.txt",
+                "text/plain",
+                None,
+            )
+            .await
+            .expect("attached");
+        person
+            .manager
+            .send_reply(&platform, ACCOUNT, ROOM, thread.id, answered, "a reply")
+            .await
+            .expect("replied");
+        count += 3;
+        for said in &messages_sent(&server, count).await[count - 3..] {
+            lands_in(said, &of(*root));
+        }
+    }
+
+    // A held answer finds its thread too, and one opened now shows no deleted one.
+    registry::set_undo_send_window(&person.platform.data_dir, 1).expect("window");
+    for (root, thread, _) in &threads {
+        person.close(ACCOUNT, thread).await;
+        let key = room.key(&format!("question {root}")).await;
+        let (again, _) = open_thread(&person, room.id, &key).await;
+        again.key(&format!("answer {root}-1")).await;
+        assert!(again.drawn.key(&format!("answer {root}-2")).is_none());
+        say(&person, again.id, "held").await;
+        count += 1;
+        let held = messages_sent(&server, count).await;
+        lands_in(&held[count - 1], &of(*root));
+    }
 }
 
 /// Begun: the first answer to a message makes its thread, and the room counts it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_first_answer_begins_a_thread() {
-    let front = Front::new();
+    let server = Homeserver::new();
     let first = vec![message(BEN, text("anyone?"), 20)];
-    let (person, client) = front
-        .person(sync(1, ROOM, room_state(BEN), first, true))
-        .await;
+    let (person, client) = Person::with_rooms(
+        &server,
+        ACCOUNT,
+        sync(1, ROOM, room_state(BEN), first, true),
+    )
+    .await;
     let room = person.open(ACCOUNT, ROOM, Shows::Room).await;
     let key = room.key("anyone?").await;
     assert_eq!(thread_of(&room, "anyone?"), None);
     let (thread, _) = open_thread(&person, room.id, &key).await;
     thread.key("anyone?").await;
     say(&person, thread.id, "me").await;
-    let sent = front.sent(1).await;
+    let sent = messages_sent(&server, 1).await;
     lands_in(&sent[0], "$m20:h");
 
     // The server says it back.
-    let path = front.server.asked("/send/m.room.message/")[0].path.clone();
+    let path = server.asked("/send/m.room.message/")[0].path.clone();
     let mut back = message(ME, in_thread(text("me"), "$m20:h"), 21);
     let txn = path.rsplit('/').next().expect("a transaction");
     back["event_id"] = json!(format!("$sent-{txn}:h"));
     let back = vec![back];
-    bring(
-        &front.server,
-        &client,
-        sync(2, ROOM, Vec::new(), back, false),
-    )
-    .await;
+    bring(&server, &client, sync(2, ROOM, Vec::new(), back, false)).await;
     room.drawn
         .until("one answer", |_| {
             matches!(
@@ -448,7 +426,7 @@ async fn the_first_answer_begins_a_thread() {
 /// on the message says.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reply_in_the_room_to_an_answer_goes_to_its_thread() {
-    let (front, person, _client) = a_thread().await;
+    let (server, person, _client) = a_thread().await;
     let room = person.open(ACCOUNT, ROOM, Shows::Room).await;
     let platform = person.platform();
     for (at, window) in [0, 1].into_iter().enumerate() {
@@ -459,7 +437,7 @@ async fn a_reply_in_the_room_to_an_answer_goes_to_its_thread() {
             .send_reply(&platform, ACCOUNT, ROOM, room.id, &key, "yes")
             .await
             .expect("replied");
-        lands_in(&front.sent(at + 1).await[at], ROOT);
+        lands_in(&messages_sent(&server, at + 1).await[at], ROOT);
     }
 }
 
@@ -467,8 +445,7 @@ async fn a_reply_in_the_room_to_an_answer_goes_to_its_thread() {
 /// meanwhile, and each goes to its thread.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_answer_finds_its_thread_after_a_restart() {
-    let (front, person, _client) = a_thread().await;
-    front.take_files();
+    let (server, person, _client) = a_thread().await;
     let data_dir = person.platform.data_dir.clone();
     registry::set_undo_send_window(&data_dir, 4).expect("window");
     let room = person.open(ACCOUNT, ROOM, Shows::Room).await;
@@ -499,14 +476,14 @@ async fn a_held_answer_finds_its_thread_after_a_restart() {
     let roots: Vec<Option<&str>> = held.iter().map(|row| row.thread_root.as_deref()).collect();
     assert_eq!(roots, [Some(ROOT), Some(ROOT), Some(ROOT), None]);
     manager.shutdown_all().await;
-    assert!(front.server.said().is_empty(), "nothing left yet");
+    assert!(server.said().is_empty(), "nothing left yet");
 
     let Person { platform, manager } = person;
     drop(manager);
     let manager = AccountManager::new(platform.as_ref(), &data_dir);
     let person = Person { platform, manager };
     let _client = go_live(&person).await;
-    let sent = front.sent(4).await;
+    let sent = messages_sent(&server, 4).await;
     for said in &sent {
         if said["body"] == "for the room" {
             assert_eq!(said.get("m.relates_to"), None);
@@ -515,14 +492,14 @@ async fn a_held_answer_finds_its_thread_after_a_restart() {
         }
     }
     tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(front.sent(4).await.len(), 4, "each once");
+    assert_eq!(messages_sent(&server, 4).await.len(), 4, "each once");
 }
 
 /// Taken back: an undone answer names its thread, keeps its words, and leaves the
 /// room's own draft alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_undone_answer_goes_back_to_its_thread_and_not_to_the_rooms_draft() {
-    let (front, person, _client) = a_thread().await;
+    let (server, person, _client) = a_thread().await;
     let data_dir = person.platform.data_dir.clone();
     registry::set_undo_send_window(&data_dir, 30).expect("window");
     registry::set_draft(&data_dir, ACCOUNT, ROOM, "the room's own", 1).expect("a draft");
@@ -553,14 +530,14 @@ async fn an_undone_answer_goes_back_to_its_thread_and_not_to_the_rooms_draft() {
     let (again, same) = open_thread(&person, room.id, &name).await;
     assert_eq!(same, name);
     again.key("one").await;
-    assert!(front.server.said().is_empty(), "nothing left");
+    assert!(server.said().is_empty(), "nothing left");
 }
 
 /// E05-REQ-07: one message, shown in the room and in its thread, is edited and
 /// deleted from each by that view's own key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_answer_is_edited_from_the_room_and_from_its_thread() {
-    let (front, person, _client) = a_thread().await;
+    let (server, person, _client) = a_thread().await;
     let manager = &person.manager;
     let room = person.open(ACCOUNT, ROOM, Shows::Room).await;
     let key = room.key("the question").await;
@@ -585,7 +562,7 @@ async fn an_answer_is_edited_from_the_room_and_from_its_thread() {
             .edit_message(ACCOUNT, ROOM, view, key, said)
             .await
             .expect("edited");
-        let sent = front.sent(at + 1).await;
+        let sent = messages_sent(&server, at + 1).await;
         assert_eq!(sent.len(), at + 1, "one edit each");
         assert_eq!(sent[at]["m.relates_to"]["rel_type"], "m.replace");
         assert_eq!(sent[at]["m.relates_to"]["event_id"], "$m13:h");
@@ -598,28 +575,23 @@ async fn an_answer_is_edited_from_the_room_and_from_its_thread() {
 /// though the room never loaded that one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn older_answers_that_cannot_be_read_are_said_and_asked_for_again() {
-    let front = Front::new();
-    let root = message(BEN, text("long ago"), 1);
-    let older: Vec<Value> = (2..6)
-        .map(|n| message(BEN, in_thread(text(&format!("answer {n}")), "$m1:h"), n))
-        .collect();
-    // The server knows the first message; the room's window does not show it.
-    front
-        .server
-        .queue_sync(sync(9, "!elsewhere:h", room_state(BEN), vec![root], true));
-    front.refuse_relations(true);
-    let person = Person::new();
-    registry::set_undo_send_window(&person.platform.data_dir, 0).expect("no window");
-    person.sign_in_at(ACCOUNT, &front.fake.base, 1);
-    let client = go_live(&person).await;
-    super::homeserver::sync_once(&client).await;
-    let newest = vec![message(BEN, in_thread(text("the newest"), "$m1:h"), 6)];
-    bring(
-        &front.server,
-        &client,
-        sync(1, ROOM, room_state(BEN), newest, true),
-    )
-    .await;
+    let server = Homeserver::new();
+    // More answers than one page of the fill holds. The server knows them and the
+    // first message; the room's window shows the newest alone.
+    let mut said = vec![message(BEN, text("long ago"), 1)];
+    said.extend((2..=OLDER).map(|n| {
+        let said = text(&format!("answer {n}"));
+        message(BEN, in_thread(said, "$m1:h"), n)
+    }));
+    server.serve_page("never asked for", page(said, None));
+    server.refuse("/relations/", 403, "M_FORBIDDEN", "no");
+    let newest = vec![message(
+        BEN,
+        in_thread(text("the newest"), "$m1:h"),
+        OLDER + 1,
+    )];
+    let first = sync(1, ROOM, room_state(BEN), newest, true);
+    let (person, _client) = Person::with_rooms(&server, ACCOUNT, first).await;
 
     let room = person.open(ACCOUNT, ROOM, Shows::Room).await;
     let key = room.key("the newest").await;
@@ -632,9 +604,7 @@ async fn older_answers_that_cannot_be_read_are_said_and_asked_for_again() {
         .await;
     assert_eq!(words(&thread.drawn), ["the newest"]);
 
-    front.refuse_relations(false);
-    front.page("p1", older[2..].to_vec(), Some("p0"));
-    front.page("p0", older[..2].to_vec(), None);
+    server.allow("/relations/");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(words(&thread.drawn), ["the newest"], "only when asked");
     person
@@ -642,19 +612,13 @@ async fn older_answers_that_cannot_be_read_are_said_and_asked_for_again() {
         .load_earlier_messages(ACCOUNT, ROOM, thread.id)
         .await
         .expect("asked");
+    let mut whole = vec!["long ago".to_owned()];
+    whole.extend((2..=OLDER).map(|n| format!("answer {n}")));
+    whole.push("the newest".to_owned());
     thread
         .drawn
         .until("the whole thread", |drawn| {
-            words(drawn)
-                == [
-                    "long ago",
-                    "answer 2",
-                    "answer 3",
-                    "answer 4",
-                    "answer 5",
-                    "the newest",
-                ]
-                && boundary(drawn) == Some((PaginationState::Idle, true))
+            words(drawn) == whole && boundary(drawn) == Some((PaginationState::Idle, true))
         })
         .await;
 }
@@ -662,11 +626,11 @@ async fn older_answers_that_cannot_be_read_are_said_and_asked_for_again() {
 /// A thread is opened by a key its view shows, or by its own name in its room.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_thread_is_opened_only_from_a_view_that_shows_it() {
-    let (front, person, _client) = a_thread().await;
+    let (server, person, _client) = a_thread().await;
     let room = person.open(ACCOUNT, ROOM, Shows::Room).await;
     let key = room.key("the question").await;
     let (thread, name) = open_thread(&person, room.id, &key).await;
-    let before = front.server.requests().len();
+    let before = server.requests().len();
     let platform = person.platform();
     for (view, root) in [
         (thread.id, key.as_str()),
@@ -688,5 +652,5 @@ async fn a_thread_is_opened_only_from_a_view_that_shows_it() {
         .subscribe_thread(&platform, ACCOUNT, "!other:h", room.id, &name, sink)
         .await;
     assert!(elsewhere.is_err());
-    assert_eq!(front.server.requests().len(), before);
+    assert_eq!(server.requests().len(), before);
 }

@@ -6,7 +6,7 @@
  *
  * It stands beside the room where there is room for both, over it where there is not (`covers`), and
  * on a phone it takes the whole level; its Back, and Escape, return to the room. Its unsent text is
- * not the room's draft and lives as long as it is open.
+ * not the room's draft: it waits, while keeper runs, for the thread to be opened again.
  */
 import { X } from "lucide-react";
 import { type KeyboardEvent, useEffect, useRef, useState } from "react";
@@ -77,6 +77,8 @@ export function ThreadPanel({
     if (
       e.key === "Escape" &&
       !e.defaultPrevented &&
+      // An input method's own Escape: it cancels what is being composed.
+      !e.nativeEvent.isComposing &&
       // A menu or a dialog of its own bubbles here through React, not through the page.
       e.currentTarget.contains(e.target as Node)
     ) {
@@ -104,9 +106,14 @@ export function ThreadPanel({
           side="right"
           showCloseButton={false}
           aria-describedby={undefined}
-          // Answered by `onKeyDown`, after what is inside had its turn.
-          onEscapeKeyDown={(e) => e.preventDefault()}
-          onKeyDown={onKeyDown}
+          // The sheet hears Escape before anything in it: it stays while there is something
+          // in the thread for that key to take back.
+          onEscapeKeyDown={(e) => {
+            const { pending, selectedKey } = stores.composer.getState();
+            if (e.isComposing || pending !== null || selectedKey !== null) {
+              e.preventDefault();
+            }
+          }}
           data-thread=""
           className="gap-0 bg-background data-[side=right]:w-full data-[side=right]:border-l-0 data-[side=right]:sm:max-w-none"
         >

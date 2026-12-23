@@ -2478,8 +2478,9 @@ export async function recordingRevealFolder(): Promise<void> {
  * restores — the line, the message a held reply answered and a held attachment's
  * staged file (Story 101.3, R432). Performs **zero** network dispatch. Cancel of an
  * already-dispatched/absent row is an idempotent no-op resolving with an empty line.
- * `view` is the view the Undo was pressed in: a held reply comes back with the key
- * its original has there.
+ * `view` is the view the Undo was pressed in, `null` while none is open there: a held
+ * reply comes back with the key its original has in it. A view that is closed, or a row
+ * held for another room, is refused and the message stays held (D-52).
  */
 export async function cancelHeldSend(
   accountId: string,
@@ -2541,7 +2542,8 @@ export async function sendReply(
  * Send a plain-text reply to the message `eventId` names (Story 101.3, R447):
  * a reply an Undo gave back, whose original may be outside the loaded timeline,
  * so it is named by event rather than by a render key. Held for the room kind's
- * Undo-Send window like any reply; rejects as {@link sendReply} does.
+ * Undo-Send window like any reply; rejects as {@link sendReply} does, and for an event
+ * that is neither in the view nor given back by an Undo in this room (D-52).
  */
 export async function sendReplyToEvent(
   accountId: string,
@@ -2669,9 +2671,24 @@ export async function roomNetworkLabel(accountId: string, roomId: string): Promi
 }
 
 /**
+ * Choose files to attach to a message: Rust opens the native file dialog over this window
+ * and answers the paths chosen, or `null` when it was cancelled. A window other than
+ * keeper's main one may attach only what was chosen here, dropped on it or given back by
+ * an Undo ({@link sendAttachmentPath}, D-52), so the composer asks here and never through
+ * the dialog plugin. Rejects with the {@link IpcError} envelope (`code: "unsupported"`)
+ * while a dialog is open over the window already.
+ */
+export async function attachmentPick(
+  filters?: readonly { name: string; extensions: string[] }[],
+): Promise<string[] | null> {
+  return await invoke<string[] | null>("attachment_pick", { filters: filters ?? null });
+}
+
+/**
  * Send a media attachment from an OS file path (FR-13, AD-4, Story 3.7). The
  * composer attach button and native drag-drop both deliver a **path** — the Rust
- * core reads the file itself, so no media bytes cross IPC. `caption` is the trimmed
+ * core reads the file itself, so no media bytes cross IPC; from any window but the
+ * main one, only a file that window was given (D-52). `caption` is the trimmed
  * composer text (omit when empty). The local echo + every send-state transition
  * arrive back over the room's existing timeline subscription (no echo is
  * synthesized here). Resolves on successful enqueue; rejects with the
@@ -2819,15 +2836,16 @@ export async function appLifecycleChanged(phase: LifecyclePhase): Promise<void> 
  * Incognito policy (the user chose to acknowledge), so own + remote clients see it
  * read. Best-effort: a dispatch failure is swallowed in the core (never a UI error),
  * so this resolves even then. Callers may fire-and-forget and swallow rejections.
- * Rejects with the {@link IpcError} envelope (`code: "timelineUnavailable"`) only on
- * an unknown room/inactive account.
+ * `view` is the view the release was pressed in, always: there is none without an open
+ * chat. Rejects with the {@link IpcError} envelope (`code: "timelineUnavailable"`) only
+ * once that view is closed.
  */
 export async function releaseReceipt(
   accountId: string,
   roomId: string,
-  view?: number | null,
+  view: number,
 ): Promise<void> {
-  await invoke<void>("release_receipt", { accountId, roomId, view: view ?? null });
+  await invoke<void>("release_receipt", { accountId, roomId, view });
 }
 
 /**

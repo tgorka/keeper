@@ -420,22 +420,28 @@ fn the_messages_operations_are_the_persons_two_windows() {
 }
 
 /// E05-REQ-08: the messenger's commands beside the companion, from each window:
-/// opening the messages window, a person's rooms and a session's links are the
-/// main window's; a room, its thread and its people both windows'; the detached
-/// Atlas has none.
+/// opening the messages window, making a group room, a person's rooms and a
+/// session's links are the main window's; a room, its drafts, its thread and its
+/// people both windows'; the detached Atlas has none.
 #[test]
 fn the_messengers_commands_are_the_windows_the_contract_names() {
     let all = registered();
     let both = [
         "rooms_at",
         "conversation_room",
+        "room_drafts_subscribe",
+        "attachment_pick",
         "thread_subscribe",
-        "room_create",
         "room_people",
         "room_person_remove",
         "room_rename",
     ];
-    let mains = ["messages_open", "people_rooms", "session_links_edit"];
+    let mains = [
+        "messages_open",
+        "room_create",
+        "people_rooms",
+        "session_links_edit",
+    ];
     for name in both.iter().chain(&mains) {
         assert!(all.iter().any(|n| n == name), "{name} is registered");
         assert!(admits("main", name), "{name}");
@@ -449,10 +455,13 @@ fn the_messengers_commands_are_the_windows_the_contract_names() {
             assert!(!admits(label, name), "{label} {name}");
         }
     }
-    // What the main window keeps one of, and what is not a chat's.
+    // What the main window keeps one of, and what is not a chat's. Every account's
+    // unsent text is among them: a room's own window hears that room's alone.
     for name in [
         "inbox_subscribe",
         "bridge_subscribe_health",
+        "draft_mirror_subscribe",
+        "draft_mirror_unsubscribe",
         "sign_out",
         "approve_draft",
         "list_pending_drafts",

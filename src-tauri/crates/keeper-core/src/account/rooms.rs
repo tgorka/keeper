@@ -73,7 +73,11 @@ pub struct RoomPeopleVm {
     /// changed there. `null` for a room of Matrix's own.
     pub network: Option<String>,
     pub can_invite: bool,
+    /// Whether this account may change the name (`m.room.name`).
     pub can_rename: bool,
+    /// Whether it may change the topic (`m.room.topic`): a room may allow the one
+    /// and not the other.
+    pub can_set_topic: bool,
 }
 
 const UNBUILT: CoreError = CoreError::NotBuilt(

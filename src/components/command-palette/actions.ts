@@ -66,6 +66,7 @@ import type { RoomSelection } from "@/lib/stores/rooms";
 import { searchStore } from "@/lib/stores/search";
 import { searchSurfaceStore } from "@/lib/stores/search-surface";
 import { sessionsListStore } from "@/lib/stores/sessions-list";
+import { timelineStore } from "@/lib/stores/timeline";
 
 /** The open-chat context an open-chat action operates on. */
 export type PaletteActionContext = RoomSelection;
@@ -213,7 +214,10 @@ export const paletteActionHandlers: Record<string, PaletteActionHandler> = {
   "unpin-chat": (ctx) => (ctx ? unpinRoom(ctx.accountId, ctx.roomId) : undefined),
   "favorite-chat": (ctx) => (ctx ? favoriteRoom(ctx.accountId, ctx.roomId) : undefined),
   "unfavorite-chat": (ctx) => (ctx ? unfavoriteRoom(ctx.accountId, ctx.roomId) : undefined),
-  "mark-read": (ctx) => (ctx ? markRoomRead(ctx.accountId, ctx.roomId) : undefined),
+  // In the view the open chat is drawn in (D-52), `null` where it is not drawn: a second
+  // view of the room, a thread's or another window's, is not this act's.
+  "mark-read": (ctx) =>
+    ctx ? markRoomRead(ctx.accountId, ctx.roomId, timelineStore.getState().view) : undefined,
   "mark-unread": (ctx) => (ctx ? markRoomUnread(ctx.accountId, ctx.roomId) : undefined),
   "toggle-incognito-chat": async (ctx) => {
     if (ctx === null) {

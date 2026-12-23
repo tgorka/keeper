@@ -23,6 +23,20 @@ const calls = vi.hoisted(() => ({
   loadDraft: vi.fn(() => Promise.resolve(null)),
   subscribeThread: vi.fn(),
   phone: false,
+  drop: (_event: unknown) => {},
+}));
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({
+    // The room listens first and the thread after it: a drop reaches both.
+    onDragDropEvent: (hear: (event: unknown) => void) => {
+      const before = calls.drop;
+      calls.drop = (event) => {
+        before(event);
+        hear(event);
+      };
+      return Promise.resolve(() => {});
+    },
+  }),
 }));
 vi.mock("@/hooks/use-shell-layout", async (original) => ({
   ...(await original<typeof import("@/hooks/use-shell-layout")>()),
@@ -120,7 +134,7 @@ function open(stores: ConversationStores = createConversationStores()) {
         accountId={ACCOUNT}
         roomId={ROOM}
         followsSearch={false}
-        acceptsWindowDrops={false}
+        acceptsWindowDrops
       />
     </ConversationStoresProvider>,
   );
@@ -138,6 +152,7 @@ async function openThread() {
 beforeEach(() => {
   vi.clearAllMocks();
   calls.phone = false;
+  calls.drop = () => {};
   outboxStore.getState().clear();
   calls.subscribeTimeline.mockImplementation(
     (_a: string, _r: string, onBatch: (batch: TimelineBatch) => void) => {
@@ -306,6 +321,123 @@ describe("an open thread", () => {
     fireEvent.click(within(level).getByRole("button", { name: "Back to the chat" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(screen.getByText("by the way")).toBeVisible();
+  });
+});
+
+describe("a thread's edges", () => {
+  it("shows its first message as the room has it now: edits and reactions", async () => {
+    const stores = open();
+    const panel = await openThread();
+    const mended = {
+      ...said("v41-0", "the question, mended", {
+        ...(IN_THE_ROOM[0] as { thread: ThreadVm }).thread,
+      }),
+      isEdited: true,
+    } as TimelineItemVm;
+    act(() =>
+      stores.timeline.getState().applyBatch({ ops: [{ op: "set", index: 0, item: mended }] }),
+    );
+    expect(await within(panel).findByText("the question, mended")).toBeVisible();
+  });
+
+  it("closes on Escape on a phone, once a reply under way was cancelled", async () => {
+    calls.phone = true;
+    open();
+    fireEvent.click(await screen.findByRole("button", { name: /^2 replies/ }));
+    const level = await screen.findByRole("dialog", { name: "Thread" });
+    const field = await within(level).findByRole("textbox");
+    await waitFor(() => expect(field).toBeEnabled());
+    const row = within(level).getByText("one").closest("[data-msg-key]") as HTMLElement;
+    fireEvent.click(within(row).getByRole("button", { name: "Reply" }));
+    expect(within(level).getByText("Replying to Ben")).toBeVisible();
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(within(level).queryByText("Replying to Ben")).toBeNull();
+    fireEvent.keyDown(field, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+});
+
+describe("what is not sent yet", () => {
+  const close = () => fireEvent.click(screen.getByRole("button", { name: "Close the thread" }));
+  const write = (panel: HTMLElement, value: string) =>
+    fireEvent.change(within(panel).getByRole("textbox"), { target: { value } });
+
+  it("waits for its thread to be opened again, and never reaches the room", async () => {
+    const stores = open();
+    write(await openThread(), "unsent");
+    close();
+    expect(screen.getByRole("textbox")).toHaveValue("");
+    const panel = await openThread();
+    await waitFor(() => expect(within(panel).getByRole("textbox")).toHaveValue("unsent"));
+    // Taken back once: cleared here, it does not return.
+    write(panel, "");
+    close();
+    expect(within(await openThread()).getByRole("textbox")).toHaveValue("");
+    expect(stores.attachments.getState().pending).toEqual([]);
+  });
+
+  it("is kept when its send fails after the thread was closed, and not when it went", async () => {
+    let end: (sent: boolean) => void = () => {};
+    calls.sendText.mockImplementation(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          end = (sent) => (sent ? resolve() : reject(new Error("closed")));
+        }),
+    );
+    open();
+    for (const [sent, left] of [
+      [false, "on its way"],
+      [true, ""],
+    ] as const) {
+      const panel = await openThread();
+      write(panel, "on its way");
+      fireEvent.keyDown(within(panel).getByRole("textbox"), { key: "Enter" });
+      await waitFor(() => expect(calls.sendText).toHaveBeenCalled());
+      close();
+      await act(async () => end(sent));
+      const again = await openThread();
+      await waitFor(() => expect(within(again).getByRole("textbox")).toHaveValue(left));
+      write(again, "");
+      close();
+      calls.sendText.mockClear();
+    }
+  });
+
+  it("stands beside an undone answer that comes back while the thread is closed", async () => {
+    calls.cancelHeldSend.mockResolvedValue({
+      line: "undone",
+      reply: null,
+      attachment: null,
+      thread: NAME,
+    });
+    open();
+    write(await openThread(), "unsent");
+    close();
+    act(() => outbox({ rows: [held("b", "undone", NAME)] }));
+    fireEvent.click(screen.getByTestId("undo-send-button"));
+    const panel = await screen.findByRole("complementary", { name: "Thread" });
+    await waitFor(() => expect(within(panel).getByRole("textbox")).toHaveValue("unsent\nundone"));
+  });
+
+  it("takes a file dropped on it, where the page's own points say", async () => {
+    vi.stubGlobal("devicePixelRatio", 2);
+    const stores = open();
+    const panel = await openThread();
+    const at = vi.fn((x: number, _y: number) => (x > 500 ? panel : document.body));
+    document.elementFromPoint = at as typeof document.elementFromPoint;
+    try {
+      const drop = (x: number, path: string) =>
+        act(() => calls.drop({ payload: { type: "drop", paths: [path], position: { x, y: 9 } } }));
+      drop(700, "/files/for-the-thread.png");
+      drop(100, "/files/for-the-room.png");
+      expect(within(panel).getByText("for-the-thread.png")).toBeVisible();
+      expect(within(panel).queryByText("for-the-room.png")).toBeNull();
+      const { pending } = stores.attachments.getState();
+      expect(pending.map(({ filename }) => filename)).toEqual(["for-the-room.png"]);
+    } finally {
+      vi.unstubAllGlobals();
+      Reflect.deleteProperty(document, "elementFromPoint");
+    }
   });
 });
 

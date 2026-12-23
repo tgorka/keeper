@@ -3,7 +3,13 @@
 /**
  * The project a conversation belongs to.
  */
-export type ThreadProjectVm = { id: string, title: string, 
+export type ThreadProjectVm = { id: string, 
+/**
+ * What a session's README binds the project by in `t3_projects`:
+ * `<environment>/<project>`. Compare this, never `id`: another server's home
+ * may have a project of the same id.
+ */
+key: string, title: string, 
 /**
  * The project's folder's last name, when it has one.
  */

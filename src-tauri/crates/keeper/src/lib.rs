@@ -261,6 +261,8 @@ mod companion_window;
 // group's people, a person's rooms and a session's links, on every target; the
 // window's own command answers that there is none where there cannot be.
 mod addresses_ipc;
+// Which files of this device a window other than the main one may attach.
+mod attach_files;
 mod messages_window;
 mod people_ipc;
 mod rooms_ipc;
@@ -1296,6 +1298,8 @@ pub fn run_with(mode: Mode) {
                 addresses_ipc::rooms_at,
                 messages_window::messages_open,
                 messages_window::conversation_room,
+                messages_window::room_drafts_subscribe,
+                attach_files::attachment_pick,
                 threads_ipc::thread_subscribe,
                 rooms_ipc::room_create,
                 rooms_ipc::room_people,
@@ -1985,6 +1989,8 @@ pub fn run_with(mode: Mode) {
     // Desktop-only: on iOS the OS owns app lifecycle — there is no window close.
     #[cfg(desktop)]
     let builder = builder.on_window_event(|window, event| {
+        // Any window: a file dropped on it is one it may attach (D-52).
+        attach_files::heard(window.label(), event);
         // Any window: its Core API watches end with it (KD/AD-2).
         if matches!(event, WindowEvent::Destroyed) {
             core_ipc::close_webview(window.label());
@@ -2059,6 +2065,8 @@ pub fn run_with(mode: Mode) {
     });
     #[cfg(not(desktop))]
     let builder = builder.on_window_event(|window, event| {
+        // Any window: a file dropped on it is one it may attach (D-52).
+        attach_files::heard(window.label(), event);
         // Any window: its Core API watches end with it (KD/AD-2).
         if matches!(event, tauri::WindowEvent::Destroyed) {
             core_ipc::close_webview(window.label());

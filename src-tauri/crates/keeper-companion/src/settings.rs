@@ -59,9 +59,21 @@ pub async fn settings(companion: &Companion) -> Result<CompanionSettingsVm, Faul
     })
 }
 
-/// `project` as a row and Settings show it: its folder's last name alone.
+/// The project `id` of the home `environment` as a session's README names it in
+/// `t3_projects`: `<environment>/<project>`.
 #[must_use]
-pub fn project_vm(companion: &Companion, project: &ProjectRecord) -> ThreadProjectVm {
+pub fn project_key(environment: &str, id: &str) -> String {
+    format!("{environment}/{id}")
+}
+
+/// `project` of the home `environment` as a row and Settings show it: its folder's
+/// last name alone.
+#[must_use]
+pub fn project_vm(
+    companion: &Companion,
+    environment: &str,
+    project: &ProjectRecord,
+) -> ThreadProjectVm {
     let folder = project
         .workspace_root
         .as_deref()
@@ -69,19 +81,20 @@ pub fn project_vm(companion: &Companion, project: &ProjectRecord) -> ThreadProje
         .map(|name| companion.clean(&name.to_string_lossy()));
     ThreadProjectVm {
         id: project.id.clone(),
+        key: project_key(environment, &project.id),
         title: companion.clean(&project.title),
         folder,
     }
 }
 
 fn projects(companion: &Companion) -> Vec<ThreadProjectVm> {
-    let known: Vec<ProjectRecord> = companion.listing(|listing| {
+    let (home, known): (String, Vec<ProjectRecord>) = companion.listing(|listing| {
         let open = listing.projects().filter(|project| !project.archived);
-        open.cloned().collect()
+        (listing.environment().to_owned(), open.cloned().collect())
     });
     let mut projects: Vec<ThreadProjectVm> = known
         .iter()
-        .map(|project| project_vm(companion, project))
+        .map(|project| project_vm(companion, &home, project))
         .collect();
     projects.sort_by(|a, b| (&a.title, &a.id).cmp(&(&b.title, &b.id)));
     projects

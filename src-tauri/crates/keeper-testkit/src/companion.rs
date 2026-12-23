@@ -460,6 +460,10 @@ impl CompanionServer for FakeCompanionServer {
         let sequence = self.0.sequence.load(Ordering::SeqCst);
         self.answer("snapshot", move |script| {
             Ok(Snapshot {
+                environment_id: script.facts.as_ref().map_or_else(
+                    |_| ENVIRONMENT.to_owned(),
+                    |facts| facts.environment_id.clone(),
+                ),
                 sequence,
                 projects: script.projects.clone(),
                 threads: script.threads.clone(),

@@ -2573,13 +2573,21 @@ this queries - it should be easy to use …)".
   the confined worker's callers: its names are written in hex and it is not in the desktop package,
   so it is no language to type.
 - **The index is keeper's own, on this device** (`keeper-search`): one SQLite file a drive beside its
-  replica, a cache that goes when the drive does. It is made of what the device already holds:
-  nothing is downloaded or sent for it, and the rows decide what may be shown.
+  replica, a cache that goes when the drive does. It is made of what the device already holds and, as
+  amended below, of the notes that are fetched for it; nothing is sent for it, and the rows decide what
+  may be shown.
 - **The language is keeper's own too** (`keeper-cypher`), because the rows are in memory anyway and a
   query must stop at its time and its memory whatever is typed. It never writes: a change goes
   through `graph.edit`, where it can be refused, proposed and undone.
 - **No operation crosses a domain for it** (D-47 holds): a query runs in each drive, and the window
   lays the answers side by side. A name one drive has is no mistake there; the others are named.
+- **Amended 2026-12-22: notes are fetched for it.** It was "nothing is downloaded for it", and a note
+  that was only on the server was found by its name alone. Owner, on the proposal to fetch notes and
+  plain text only: "tak, pobieraj tylko notatki i zwykły tekst, bez kodu na razie". So the process that
+  keeps the index brings Markdown, Org, reStructuredText and plain text that is not on the device and
+  not lent by the context engine, through the grant and the cache of every other fetch, one file at a
+  time. That is a small part of what is only on the server: the rest, source code most of it, stays
+  there. `keeper-cli serve` fetches nothing for its index.
 - **Status / owner:** decided and built 2026-12-22; the owner.
 
 ## D-49 — What keeper does has a place on the River, and a pin is a flag
@@ -2671,13 +2679,17 @@ What each part is and where it lives: [messages.md](messages.md).
   window's, a thread's. A message's key counts up in each view on its own, so every act of an open
   room — send, reply, edit, react, delete, retry, page, mark read — and the address of every picture
   name the view they belong to. keeper looks the message up in that view and in no other; when it is
-  not there, or the view is closed, keeper refuses and changes nothing, Undo Send's hold included. An
+  not there, or the view is closed, keeper refuses and changes nothing, Undo Send's hold included. One
+  message may be named though the view does not show it: that of a reply Undo gave back, which Rust
+  remembers until it is sent. An
   act made in no view (Approvals, the outbox, a chat row) uses the newest view of the whole room, or a
   timeline of its own, and never a thread's: what is sent through that lands in the thread.
 - **One messages window, one room at a time, no chat list.** Rust keeps one inbox and one bridge health
   subscription a process, and a second window's would stop the main window's. The list stays in Chats
   and on the Messages place. The window reaches the commands and operations `window_gate` names for it
-  and no other; sending text, otherwise the main window's alone, is its one named exception. "From the
+  and no other; sending text, otherwise the main window's alone, is its one named exception. It hears of the
+  drafts in the room it shows and not of every account's, and attaches a file by its path only when the person
+  chose it in keeper's own dialog, dropped it on that window or took it back with Undo there. "From the
   companion" means the Companion place and its sessions' rooms: the companion window is T3 Code's page
   and can call nothing of keeper's (CO/AD-8).
 - **A program may leave a draft and learns nothing.** `messages.draft` is `write`, itself the proposal,

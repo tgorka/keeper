@@ -47,6 +47,7 @@ import {
   COMPANION_SENTENCE,
   companionFake,
   companionPage,
+  companionProject,
   companionStatus,
   companionThread,
 } from "../../../dev/companion-fixture";
@@ -126,7 +127,7 @@ describe("what Companion says", () => {
         companionThread("w", { state: "working", subagents: 1, pinned: true }),
         companionThread("f", { state: "failed", error: "No route." }),
         companionThread("s", { state: "snoozed", snoozedUntilMs: NOW + 26 * 3_600_000 }),
-        companionThread("i", { title: " ", project: { id: "p", title: "", folder: "pier" } }),
+        companionThread("i", { title: " ", project: companionProject("p", "", "pier") }),
       ]),
     });
     expect(place.face.rows.map(({ title, detail, tone }) => [title, detail, tone])).toEqual([

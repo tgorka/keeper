@@ -147,6 +147,34 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+/**
+ * Between two listeners of one press of a key a browser lets React draw. Whatever is drawn before
+ * React has heard of the letter gives the field its old value back, and the letter is gone.
+ */
+it("draws nothing for a letter until the field has it", async () => {
+  await opened();
+  const field = screen.getByRole("searchbox") as HTMLInputElement;
+  let drawn = 0;
+  const watch = new MutationObserver(() => {
+    drawn += 1;
+  });
+  watch.observe(view(), { attributes: true, attributeFilter: ["data-ambient"] });
+  const was = view().getAttribute("data-ambient");
+  expect(was).not.toBe("held");
+  // The page's own listeners alone, as they are called before React's on the root.
+  const quiet = (event: Event) => event.stopImmediatePropagation();
+  window.document.body.addEventListener("input", quiet, true);
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(view()).toHaveAttribute("data-ambient", was);
+  expect(drawn).toBe(0);
+  window.document.body.removeEventListener("input", quiet, true);
+  // Then the ambience stands.
+  await waitFor(() => expect(view()).toHaveAttribute("data-ambient", "held"));
+  watch.disconnect();
+});
+
 describe("light (E02-REQ-36)", () => {
   it("starts in Soft shade, cycles with L, names it in Options and is kept for the next mount", async () => {
     const { unmount } = await opened();
@@ -521,6 +549,7 @@ describe("held where it would be in the way", () => {
     try {
       const field = screen.getByLabelText("A note beside the map");
       fireEvent.input(field, { target: { value: "h" } });
+      act(() => vi.advanceTimersByTime(0));
       expect(view()).toHaveAttribute("data-ambient", "held");
       act(() => vi.advanceTimersByTime(1_000));
       fireEvent.input(field, { target: { value: "ha" } });

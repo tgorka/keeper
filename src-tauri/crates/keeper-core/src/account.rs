@@ -145,6 +145,7 @@ pub type DraftMirrorSink = Box<dyn Fn(DraftMirrorBatch) -> bool + Send + Sync>;
 pub type OutboxSink = Box<dyn Fn(OutboxVm) -> bool + Send + Sync>;
 
 mod open_views;
+mod restored_replies;
 
 use open_views::OpenView;
 
@@ -514,7 +515,7 @@ async fn run_outbox_scheduler(
             // Dispatch-then-delete: hand to the SDK send queue (which persists it),
             // then remove the row. A dispatch error is best-effort — leave the row to
             // retry next tick rather than deleting an undispatched message.
-            let sent = dispatch_held(&timeline, &row).await;
+            let sent = dispatch_held(&timeline, &row, thread.as_ref()).await;
             match sent {
                 Ok(()) => {
                     backoff.remove(&row.id);
@@ -551,23 +552,27 @@ async fn run_outbox_scheduler(
 /// attachment through [`send::submit_attachment`] from its staged copy with
 /// the body as its caption, a reply through [`send::submit_reply_to`] to the
 /// event it names, anything else through [`send::dispatch`] as its kind.
-async fn dispatch_held(timeline: &Timeline, row: &registry::OutboxRow) -> Result<(), CoreError> {
+async fn dispatch_held(
+    timeline: &Timeline,
+    row: &registry::OutboxRow,
+    thread: Option<&OwnedEventId>,
+) -> Result<(), CoreError> {
     if let Some(file) = &row.attachment {
         let bytes = tokio::fs::read(&file.path)
             .await
             .map_err(|e| SendError::Upload(format!("could not read the held file: {e}")))?;
         let mime = mime::Mime::from_str(&file.mime).unwrap_or(mime::APPLICATION_OCTET_STREAM);
         let caption = (!row.body.trim().is_empty()).then_some(row.body.as_str());
-        send::submit_attachment(timeline, bytes, &file.filename, mime, caption).await?;
+        send::submit_attachment(timeline, bytes, &file.filename, mime, caption, thread).await?;
         return Ok(());
     }
     if let Some(reply) = &row.reply_to {
         let event = OwnedEventId::try_from(reply.event_id.as_str())
             .map_err(|_| SendError::TargetNotFound)?;
-        send::submit_reply_to(timeline, event, &row.body).await?;
+        send::submit_reply_to(timeline, event, &row.body, thread).await?;
         return Ok(());
     }
-    send::dispatch(timeline, &row.body, row.kind).await?;
+    send::dispatch(timeline, &row.body, row.kind, thread).await?;
     Ok(())
 }
 
@@ -772,6 +777,9 @@ pub struct AccountManager {
     /// Every inbox producer of every account, held until registered here,
     /// and which inbox subscription is the newest (story 102.5, R519).
     inbox_owners: InboxOwners,
+    /// The replies Undo gave back: what a reply may name though its view does
+    /// not show it (D-52).
+    restored_replies: restored_replies::RestoredReplies,
 }
 
 /// Monotonic source of subscription ids handed back to the frontend.
@@ -864,6 +872,7 @@ impl AccountManager {
             badge,
             lifetimes: AccountLifetimes::default(),
             inbox_owners: InboxOwners::default(),
+            restored_replies: restored_replies::RestoredReplies::default(),
         }
     }
 
@@ -1636,6 +1645,7 @@ impl AccountManager {
             shows,
             timeline: open.timeline(),
             asks: open.asks(),
+            closed: tokio::sync::watch::Sender::new(()),
         };
         let subscriber = open_views::sliding_sync(&sync);
         let room_id_task = room_id.clone();
@@ -3132,7 +3142,8 @@ impl AccountManager {
         {
             return Ok(());
         }
-        send::submit(&timeline, body, kind, SendTrigger::ComposerSend).await?;
+        let thread = thread.as_ref();
+        send::submit(&timeline, body, kind, thread, SendTrigger::ComposerSend).await?;
         tracing::info!(account_id = %account_id, room_id = %room_id, "message dispatched");
         Ok(())
     }
@@ -3265,6 +3276,12 @@ impl AccountManager {
     /// it, notify the outbox broadcast, and return the restored body. Performs **zero**
     /// network dispatch. Cancel of an already-dispatched or absent row is an idempotent
     /// no-op that returns an empty body. The body is never logged.
+    ///
+    /// `view` is the view Undo was pressed in, `None` where none is open yet. The
+    /// row and the draft change only once both the view and the room fit (D-52): a
+    /// view that is closed → [`SendError::NoOpenTimeline`]; a row held for another
+    /// room than `room_id` → [`SendError::TargetNotFound`]. The message then stays
+    /// held.
     pub async fn cancel_held_send(
         &self,
         platform: &Arc<dyn Platform>,
@@ -3282,23 +3299,26 @@ impl AccountManager {
         let Some(row) = row else {
             return Ok(crate::vm::HeldRestoreVm::default());
         };
+        // Everything that may refuse it comes before the first change.
+        if room_id != row.room_id {
+            tracing::warn!(account_id = %account_id, caller_room = %room_id, row_room = %row.room_id, "cancel: the row is held for another room; nothing changed");
+            return Err(SendError::TargetNotFound.into());
+        }
+        let pressed_in = match view {
+            Some(view) => {
+                let room = RoomId::parse(&row.room_id).map_err(|_| SendError::RoomNotFound)?;
+                Some(self.view_of(account_id, &room, view).await?)
+            }
+            None => None,
+        };
         // Delete first (zero network), then persist the body as the room Draft so the
         // composer restores it. Deleting before the draft write means a crash in the
         // gap loses the row but the text is the user's own most recent intent to
         // re-type — never a silently sent message.
         registry::delete_outbox(&data_dir, id)?;
-        // The frontend always cancels a hold from its own open Chat, so the caller's
-        // `room_id` normally equals the row's stored room; if they ever diverge, trust the
-        // row (the message was held for *its* room) and surface the mismatch rather than
-        // restoring the body into the wrong room.
-        if room_id != row.room_id {
-            tracing::warn!(account_id = %account_id, caller_room = %room_id, row_room = %row.room_id, "cancel: caller room differs from held row's room; restoring into the row's own room");
-        }
         // Persist the body as the room Draft best-effort: even if this write fails the
         // body is still returned below so the composer restores it live — the held text
-        // is never lost to a draft-write error after the row is already gone. Restore into
-        // the row's *own* room (`row.room_id`, the canonical room recorded at hold time),
-        // not the caller-supplied `room_id`, so the draft can never land in the wrong room.
+        // is never lost to a draft-write error after the row is already gone.
         // The line exactly as typed comes back — `/me waves` stays an action, `//etc`
         // keeps its escape, an alias stays the alias (R393).
         let restored = row.typed_line().to_owned();
@@ -3316,20 +3336,19 @@ impl AccountManager {
         // A held reply comes back replying (Story 101.3, R432, R447): to its
         // event, whether or not the view the Undo was pressed in still shows the
         // original — with that item's key and what it says when it does, else
-        // with the sender and body kept when the reply was held.
+        // with the sender and body kept when the reply was held. That it came back
+        // is remembered: the page then names the event, and Rust knows why it may.
         let reply = match row.reply_to {
             Some(held) => {
-                let shown = match (
-                    view,
-                    OwnedEventId::try_from(held.event_id.as_str()),
-                    RoomId::parse(&row.room_id),
-                ) {
-                    (Some(view), Ok(event), Ok(room)) => {
-                        match self.view_of(account_id, &room, view).await {
-                            Ok(timeline) => shown_reply(&timeline, &event).await,
-                            Err(_) => None,
-                        }
-                    }
+                self.restored_replies.keep(
+                    account_id,
+                    &row.room_id,
+                    row.thread_root.as_deref(),
+                    held.clone(),
+                );
+                let event = OwnedEventId::try_from(held.event_id.as_str()).ok();
+                let shown = match (pressed_in, event) {
+                    (Some(timeline), Some(event)) => shown_reply(&timeline, &event).await,
                     _ => None,
                 };
                 let (key, quote) = match shown {
@@ -3650,8 +3669,8 @@ impl AccountManager {
         };
         // An approved draft is text: a draft is never an action. One line, so the
         // AD-13 caller scan reads the trigger at its call.
-        let kind = MessageKind::Text;
-        send::submit(&timeline, body, kind, SendTrigger::ApprovalPaneApprove).await?;
+        let (to, kind) = (&timeline, MessageKind::Text);
+        send::submit(to, body, kind, None, SendTrigger::ApprovalPaneApprove).await?;
         tracing::info!(account_id = %account_id, room_id = %room_id, "draft approved and dispatched");
         Ok(())
     }
@@ -3699,7 +3718,7 @@ impl AccountManager {
                 )
                 .await;
         }
-        send::submit_reply(&timeline, in_reply_to_key, body).await?;
+        send::submit_reply(&timeline, in_reply_to_key, body, thread.as_ref()).await?;
         tracing::info!(account_id = %account_id, room_id = %room_id, "reply dispatched");
         Ok(())
     }
@@ -3710,8 +3729,13 @@ impl AccountManager {
     /// Held for the room kind's Undo-Send window like any reply; otherwise
     /// through [`send::submit_reply_to`], the sole `Timeline::send_reply` call.
     ///
-    /// Errors: an unparsable event id → [`SendError::TargetNotFound`]; the rest
-    /// as [`Self::send_reply`].
+    /// The event is one the view shows, or that of a reply an Undo gave back in
+    /// this room and no send used since ([`restored_replies`], D-52): the page's
+    /// word alone names no message.
+    ///
+    /// Errors: an unparsable event id, or an event that is neither →
+    /// [`SendError::TargetNotFound`], and nothing is held; the rest as
+    /// [`Self::send_reply`].
     pub async fn send_reply_to_event(
         &self,
         platform: &Arc<dyn Platform>,
@@ -3724,26 +3748,60 @@ impl AccountManager {
         let event = OwnedEventId::try_from(event_id).map_err(|_| SendError::TargetNotFound)?;
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
         let (timeline, thread) = self.view_to_send(account_id, &room_id, view).await?;
+        if body.trim().is_empty() {
+            return Ok(());
+        }
+        let shown = shown_reply(&timeline, &event).await.map(|(_, reply)| reply);
+        let place = thread.as_ref().map(|root| root.as_str());
+        let restored = self
+            .restored_replies
+            .take(account_id, &room_id, place, &event);
+        let reply = shown
+            .or_else(|| restored.clone())
+            .ok_or(SendError::TargetNotFound)?;
+        let answered = self
+            .answer(
+                platform,
+                account_id,
+                &room_id,
+                thread.as_ref(),
+                &timeline,
+                event,
+                reply,
+                body,
+            )
+            .await;
+        if let (Err(_), Some(restored)) = (&answered, restored) {
+            // Nothing used it: the person may press Send again.
+            self.restored_replies
+                .keep(account_id, room_id.as_str(), place, restored);
+        }
+        answered
+    }
+
+    /// Hold the reply to `event`, which `reply` quotes, or send it through
+    /// `timeline` where nothing is held.
+    // One argument per fact of the reply and where it goes, as `send_text`.
+    #[allow(clippy::too_many_arguments)]
+    async fn answer(
+        &self,
+        platform: &Arc<dyn Platform>,
+        account_id: &str,
+        room_id: &RoomId,
+        thread: Option<&OwnedEventId>,
+        timeline: &Timeline,
+        event: OwnedEventId,
+        reply: registry::HeldReply,
+        body: &str,
+    ) -> Result<(), CoreError> {
         let data_dir = platform.data_dir()?;
-        let window = self.undo_window(&data_dir, account_id, &room_id).await?;
-        if window > 0 && !body.trim().is_empty() {
-            let reply = match shown_reply(&timeline, &event).await {
-                Some((_, reply)) => reply,
-                None => registry::HeldReply::unshown(event.as_str()),
-            };
+        let window = self.undo_window(&data_dir, account_id, room_id).await?;
+        if window > 0 {
             return self
-                .hold_reply(
-                    &data_dir,
-                    account_id,
-                    &room_id,
-                    thread.as_ref(),
-                    body,
-                    window,
-                    reply,
-                )
+                .hold_reply(&data_dir, account_id, room_id, thread, body, window, reply)
                 .await;
         }
-        send::submit_reply_to(&timeline, event, body).await?;
+        send::submit_reply_to(timeline, event, body, thread).await?;
         tracing::info!(account_id = %account_id, room_id = %room_id, "reply dispatched");
         Ok(())
     }
@@ -4057,7 +4115,8 @@ impl AccountManager {
         {
             return Ok(());
         }
-        send::submit_attachment(&timeline, bytes, &filename, mime.clone(), caption).await?;
+        let thread = thread.as_ref();
+        send::submit_attachment(&timeline, bytes, &filename, mime.clone(), caption, thread).await?;
         tracing::info!(
             account_id = %account_id,
             room_id = %room_id,
@@ -4123,7 +4182,8 @@ impl AccountManager {
         {
             return Ok(());
         }
-        send::submit_attachment(&timeline, bytes, safe_name, mime.clone(), caption).await?;
+        let thread = thread.as_ref();
+        send::submit_attachment(&timeline, bytes, safe_name, mime.clone(), caption, thread).await?;
         tracing::info!(
             account_id = %account_id,
             room_id = %room_id,
@@ -5063,37 +5123,37 @@ impl AccountManager {
 
     /// Release a PUBLIC read receipt on the room's latest event — the explicit,
     /// user-triggered "Mark read publicly" action (Story 8.2, AD-14, FR-45). A
-    /// best-effort sibling of [`Self::mark_room_read`]: it reuses the same timeline
-    /// open / transient-build pattern, then dispatches exactly one public `m.read`
-    /// through [`signals::release_receipt`] — regardless of the effective Incognito
-    /// policy, because the user chose to acknowledge. Best-effort: every dispatch
-    /// failure is logged and swallowed (returns `Ok(())`) so a failure is never a UI
-    /// error.
+    /// best-effort sibling of [`Self::mark_room_read`]: it dispatches exactly one
+    /// public `m.read` through [`signals::release_receipt`] — regardless of the
+    /// effective Incognito policy, because the user chose to acknowledge — for what
+    /// open view `view`, which the action was pressed in, shows. It has no caller
+    /// without one, so no other view is borrowed and none is built. Best-effort:
+    /// every dispatch failure is logged and swallowed (returns `Ok(())`) so a failure
+    /// is never a UI error.
     ///
-    /// Errors: an unparsable/unknown room id, or an account that isn't live →
-    /// [`TimelineError::RoomNotFound`]. A best-effort receipt-dispatch failure is NOT
+    /// Errors: an unparsable room id, or a view that is closed or shows another
+    /// room → [`TimelineError::RoomNotFound`]. A best-effort receipt-dispatch failure is NOT
     /// an error — it is logged and swallowed.
     pub async fn release_receipt(
         &self,
         account_id: &str,
         room_id: &str,
-        view: Option<u64>,
+        view: u64,
     ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId =
             RoomId::parse(room_id).map_err(|_| TimelineError::RoomNotFound)?;
-        let room = self.room_for(account_id, &room_id).await?;
-
-        let timeline = self.receipt_timeline(account_id, &room, view).await?;
-        if let Some(timeline) = timeline {
-            match signals::release_receipt(&timeline).await {
-                Ok(released) => {
-                    if released {
-                        tracing::debug!(account_id = %account_id, room_id = %room_id, "public read receipt released");
-                    }
+        let timeline = self
+            .view_of(account_id, &room_id, view)
+            .await
+            .map_err(|_| TimelineError::RoomNotFound)?;
+        match signals::release_receipt(&timeline).await {
+            Ok(released) => {
+                if released {
+                    tracing::debug!(account_id = %account_id, room_id = %room_id, "public read receipt released");
                 }
-                Err(e) => {
-                    tracing::debug!(account_id = %account_id, room_id = %room_id, error = %e, "release-receipt dispatch failed (best-effort)");
-                }
+            }
+            Err(e) => {
+                tracing::debug!(account_id = %account_id, room_id = %room_id, error = %e, "release-receipt dispatch failed (best-effort)");
             }
         }
         Ok(())
@@ -5533,6 +5593,7 @@ impl AccountManager {
         // account's rooms stop being queryable (the whole index is only rebuilt on a
         // full inbox re-subscribe; single-account sign-out must prune here). Idempotent.
         self.palette.lock().await.remove_account(account_id);
+        self.restored_replies.forget(account_id);
         // The account is taken out under the accounts lock every activation
         // holds (R516, review R102L6-02): an activation under way when this
         // began has published it by now, and one that starts later is refused
@@ -7159,6 +7220,8 @@ pub fn vector_diff_to_op(diff: VectorDiff<RoomVm>) -> RoomListOp {
 pub(crate) mod tests {
     // The loopback homeserver the tests of rooms, threads and people share.
     pub(crate) mod homeserver;
+    // What it answers beside what the tests of rooms prove of it.
+    mod server;
     // D-52: an act meets the message of the view it was made in.
     mod views;
     // Companion E05 S3: a room's threads, read and answered.
@@ -8561,7 +8624,7 @@ pub(crate) mod tests {
 
     /// R447 (R101C2-06): an undone reply comes back a reply — to the event it
     /// named, with the sender and body kept when it was held — even when no
-    /// open timeline shows the original (here, none can open at all).
+    /// view is open where Undo was pressed (here, none can open at all).
     #[tokio::test]
     async fn an_undone_reply_keeps_its_original_when_the_timeline_does_not_show_it() {
         let data_dir = outbox_test_dir("undo-reply-unloaded");
@@ -8578,7 +8641,7 @@ pub(crate) mod tests {
         registry::insert_held(&data_dir, &row).expect("hold the reply");
 
         let restored = manager
-            .cancel_held_send(&platform, "acctA", room, Some(1), &row.id)
+            .cancel_held_send(&platform, "acctA", room, None, &row.id)
             .await
             .expect("cancel");
         assert_eq!(restored.line, "Tatry first");

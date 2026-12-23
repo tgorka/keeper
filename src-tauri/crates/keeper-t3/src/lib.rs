@@ -345,6 +345,15 @@ impl T3Server {
 
     /// An HTTP read with the credential, as JSON.
     async fn read(&self, segments: &[&str], query: Option<&str>) -> Result<Value, CompanionError> {
+        self.read_of(segments, query).await.map(|(_, value)| value)
+    }
+
+    /// [`T3Server::read`], and the environment id of the server that answered.
+    async fn read_of(
+        &self,
+        segments: &[&str],
+        query: Option<&str>,
+    ) -> Result<(String, Value), CompanionError> {
         let (found, Credential { token, session_id }) = self.connected().await?;
         let url = found.base.url(segments, query);
         let answer = http::get(
@@ -359,7 +368,8 @@ impl T3Server {
         let body = self
             .answered(&found, &session_id, answer.and_then(http::Answer::ok))
             .await?;
-        serde_json::from_slice(&body).map_err(|_| CompanionError::Protocol)
+        let value = serde_json::from_slice(&body).map_err(|_| CompanionError::Protocol)?;
+        Ok((found.facts.environment_id, value))
     }
 
     /// A socket opened with the credential, on the server found now.
@@ -388,9 +398,9 @@ impl T3Server {
         socket.call(tag, payload).await
     }
 
-    /// The active state, from the HTTP shell.
-    async fn shell(&self) -> Result<Value, CompanionError> {
-        self.read(
+    /// The active state, from the HTTP shell, and whose it is.
+    async fn shell(&self) -> Result<(String, Value), CompanionError> {
+        self.read_of(
             &["api", "orchestration", "shell"],
             Some("omitIdleSubagents=1&omitOlderSettled=1"),
         )
@@ -401,7 +411,7 @@ impl T3Server {
         let limit = limit.min(decode::OLDER_MAX);
         let before = match cursor {
             Some(cursor) => decode::before(&cursor)?,
-            None => match decode::older_before(&self.shell().await?) {
+            None => match decode::older_before(&self.shell().await?.1) {
                 Some(before) => json!({ "settledAt": before }),
                 None => return Ok(Page::default()),
             },
@@ -507,7 +517,10 @@ impl CompanionServer for T3Server {
     }
 
     fn snapshot(&self) -> BoxFuture<'_, Result<Snapshot, CompanionError>> {
-        Box::pin(async move { decode::snapshot(&self.shell().await?) })
+        Box::pin(async move {
+            let (environment_id, value) = self.shell().await?;
+            decode::snapshot(environment_id, &value)
+        })
     }
 
     fn watch(&self, sequence: u64) -> BoxStream<'static, WatchEvent> {

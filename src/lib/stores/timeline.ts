@@ -33,7 +33,7 @@ export interface OpenThread {
   view: number;
   /** What it was opened by: the key of one of its messages in that view, or its name. */
   key: string;
-  /** What keeper calls the thread, or `null` while the page was not told. */
+  /** What keeper calls the thread, or `null` until it is open. */
   name: string | null;
 }
 

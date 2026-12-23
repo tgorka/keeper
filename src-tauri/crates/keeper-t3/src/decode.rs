@@ -139,12 +139,13 @@ fn threads(value: &Value) -> Vec<ThreadRecord> {
 
 /// A full shell snapshot (the HTTP shell, or a socket `snapshot` without
 /// `resolvedRepositoryIdentityRoots`).
-pub(crate) fn snapshot(value: &Value) -> Result<Snapshot, CompanionError> {
+pub(crate) fn snapshot(environment_id: String, value: &Value) -> Result<Snapshot, CompanionError> {
     let older = value.get("olderSettled").unwrap_or(&Value::Null);
     let older_settled = rows(older, "counts")
         .filter_map(|count| count.get("count").and_then(Value::as_u64))
         .fold(0u64, u64::saturating_add);
     Ok(Snapshot {
+        environment_id,
         sequence: sequence(value, "snapshotSequence")?,
         projects: projects(value),
         threads: threads(value),

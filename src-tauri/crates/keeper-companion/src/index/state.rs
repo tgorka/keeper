@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use keeper_companion_api::{Shelf, ThreadNeeds, ThreadProjectVm, ThreadRowVm, ThreadState};
 use keeper_ports::companion::{Pending, ProjectRecord, ThreadRecord};
 
-use crate::settings::project_vm;
+use crate::settings::{project_key, project_vm};
 use crate::Companion;
 
 /// The state `row` shows at `now`: the first that holds. `archived` is
@@ -70,10 +70,12 @@ pub fn subagent_counts<'a>(rows: impl Iterator<Item = &'a ThreadRecord>) -> Hash
     counts
 }
 
-/// One row as a page shows it, every text through the redactor.
+/// One row as a page shows it, every text through the redactor. `environment` is
+/// the home its list is of ([`crate::Listing::environment`]).
 #[must_use]
 pub fn row_vm(
     companion: &Companion,
+    environment: &str,
     row: &ThreadRecord,
     project: Option<&ProjectRecord>,
     subagents: u32,
@@ -91,10 +93,11 @@ pub fn row_vm(
     let project = project.map_or_else(
         || ThreadProjectVm {
             id: row.project_id.clone(),
+            key: project_key(environment, &row.project_id),
             title: String::new(),
             folder: None,
         },
-        |project| project_vm(companion, project),
+        |project| project_vm(companion, environment, project),
     );
     let error = (state == ThreadState::Failed)
         .then(|| row.last_error.as_deref().map(|text| companion.clean(text)))

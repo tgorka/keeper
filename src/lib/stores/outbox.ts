@@ -15,7 +15,7 @@
 import { useEffect, useMemo } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
-import { logFailure } from "@/lib/failure";
+import { sayFailure } from "@/lib/failure";
 import type { HeldRestoreVm, HeldSendVm } from "@/lib/ipc/client";
 import { cancelHeldSend } from "@/lib/ipc/client";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
@@ -117,30 +117,47 @@ type RestoreStores = Pick<ConversationStores, "composer" | "timeline" | "attachm
 
 /**
  * What waits for its room, or its thread, to be shown again (Story 101.3, R447),
- * keyed by {@link placeKey}: each puts back into the conversation it is given
- * what a cancel, or a send that was refused, handed over after the person left the
- * room it was made in.
+ * keyed by {@link placeKey}: what a cancel, or a send that was refused, handed over
+ * after the person left the place it was made in, or what they had written there and
+ * not sent.
  */
-const waiting = new Map<string, ((stores: RestoreStores) => void)[]>();
+const waiting = new Map<string, GivenBack[]>();
 /** The place each open conversation shows, by its stores: not state anyone renders. */
 const showing = new Map<RestoreStores, string>();
+/** Something a place gets back: a line for its composer, and what is not text. */
+interface GivenBack {
+  line: string;
+  rest?: (stores: RestoreStores) => void;
+}
+
 /** Each shown conversation's take of the restores waiting for its room. */
 const drains = new Set<() => void>();
 
 /** How the reply banner names an original the timeline never showed (R447). */
 export const REPLY_UNSHOWN_SENDER = "an earlier message";
 
-/** Put `restored` back into `stores`, the conversation showing the room it was held in. */
+/**
+ * Put `given` back into `stores`, the conversation showing the place it is for. The
+ * composer takes one text at a time, so lines that waited together come back as one.
+ */
 function putBack(
   accountId: string,
   roomId: string,
-  restored: HeldRestoreVm,
+  given: readonly GivenBack[],
   stores: RestoreStores,
 ): void {
-  const composer = stores.composer.getState();
-  if (restored.line.length > 0) {
-    composer.restore(accountId, roomId, restored.line);
+  const lines = given.map(({ line }) => line).filter((line) => line.length > 0);
+  if (lines.length > 0) {
+    stores.composer.getState().restore(accountId, roomId, lines.join("\n"));
   }
+  for (const { rest } of given) {
+    rest?.(stores);
+  }
+}
+
+/** What an undone send had beside its line: the message it answers, its file. */
+function putBackRest(restored: HeldRestoreVm, stores: RestoreStores): void {
+  const composer = stores.composer.getState();
   const reply = restored.reply;
   if (reply !== null) {
     // Named by its event, so the draft is still a reply even when the original is
@@ -179,8 +196,8 @@ function putBack(
  * thread.
  *
  * `cancelHeldSend` is idempotent in Rust — an already-dispatched (window-elapsed) row
- * comes back empty, so nothing is restored. Errors are logged and swallowed (mirrors
- * the pill): a failed cancel never crashes the affordance and never restores stale
+ * comes back empty, so nothing is restored. A refusal is said and logged: the message is
+ * still held and will go. It never crashes the affordance and never restores stale
  * text. Keeping this in one place stops the pill-undo and delete-undo from drifting
  * apart.
  */
@@ -196,7 +213,7 @@ export async function undoHeldSend(
     id,
     stores.timeline.getState().view,
   ).catch((raw: unknown) => {
-    logFailure("outbox.cancelHeldSend")(raw);
+    sayFailure("outbox.cancelHeldSend", "keeper couldn't take the message back.")(raw);
     return null;
   });
   if (
@@ -207,17 +224,19 @@ export async function undoHeldSend(
   }
   const thread = restored.thread ?? null;
   const place = roomKey(accountId, roomId);
-  giveBack(accountId, roomId, thread, stores, (shown) =>
-    putBack(accountId, roomId, restored, shown),
-  );
+  giveBack(accountId, roomId, thread, stores, {
+    line: restored.line,
+    rest: (shown) => putBackRest(restored, shown),
+  });
   const { view, openBeside } = stores.timeline.getState();
   if (thread !== null && !stores.inThread && view !== null && showing.get(stores) === place) {
-    openBeside({ view, key: thread, name: thread });
+    // Its name is said once it is open: until then its held answers stay in the room.
+    openBeside({ view, key: thread, name: null });
   }
 }
 
 /**
- * Run `put` on `stores` while they show the place, else on the next conversation that
+ * Put `given` back into `stores` while they show the place, else on the next conversation that
  * does.
  */
 function giveBack(
@@ -225,14 +244,14 @@ function giveBack(
   roomId: string,
   thread: string | null,
   stores: RestoreStores,
-  put: (stores: RestoreStores) => void,
+  given: GivenBack,
 ): void {
   const key = placeKey(accountId, roomId, thread);
   if (showing.get(stores) === key) {
-    put(stores);
+    putBack(accountId, roomId, [given], stores);
     return;
   }
-  waiting.set(key, [...(waiting.get(key) ?? []), put]);
+  waiting.set(key, [...(waiting.get(key) ?? []), given]);
   for (const drain of [...drains]) {
     drain();
   }
@@ -252,9 +271,31 @@ export function giveBackFiles(
   files: PendingAttachment[],
   stores: RestoreStores,
 ): void {
-  giveBack(accountId, roomId, thread, stores, (shown) =>
-    shown.attachments.getState().addMany(files),
-  );
+  giveBack(accountId, roomId, thread, stores, {
+    line: "",
+    rest: (shown) => shown.attachments.getState().addMany(files),
+  });
+}
+
+/**
+ * Keep what was written in `thread` and not sent, when it closes (D-52): the room's
+ * draft is saved by its composer, a thread's is not, and a thread closes in many ways
+ * that do not look like throwing words away. It waits, while keeper runs, for the
+ * thread to be opened again.
+ */
+export function keepUnsent(
+  accountId: string,
+  roomId: string,
+  thread: string,
+  text: string,
+  files: PendingAttachment[],
+): void {
+  if (text.trim().length === 0 && files.length === 0) {
+    return;
+  }
+  const key = placeKey(accountId, roomId, thread);
+  const rest = (shown: RestoreStores) => shown.attachments.getState().addMany(files);
+  waiting.set(key, [...(waiting.get(key) ?? []), { line: text, rest }]);
 }
 
 /**
@@ -284,9 +325,7 @@ export function useHeldRestores(
         return;
       }
       waiting.delete(key);
-      for (const put of restores) {
-        put(stores);
-      }
+      putBack(accountId, roomId, restores, stores);
     };
     drain();
     drains.add(drain);

@@ -3,6 +3,7 @@
 //! shows; a key of another view or a closed view changes nothing; an act made
 //! in no view never borrows one that shows a thread.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use matrix_sdk::Client;
@@ -12,7 +13,9 @@ use super::homeserver::{
     bring, decoded, in_thread, message, page, picture, room_state, sync, text, Homeserver, Person,
     View, BEN, ME,
 };
-use crate::error::{CoreError, SendError};
+use crate::account::AccountManager;
+use crate::drafts::draft_mirror_batch;
+use crate::error::{CoreError, SendError, TimelineError};
 use crate::forges::testing::Seen;
 use crate::media::MediaVariant;
 use crate::registry;
@@ -303,10 +306,7 @@ async fn every_act(
         ),
         (
             "mark read publicly",
-            manager
-                .release_receipt(ACCOUNT, ROOM, Some(view))
-                .await
-                .err(),
+            manager.release_receipt(ACCOUNT, ROOM, view).await.err(),
         ),
     ]);
     acts
@@ -551,4 +551,234 @@ async fn an_act_without_a_view_never_borrows_a_threads() {
     for (key, value) in relation.as_object().expect("an object") {
         assert_eq!(&body(&sent[3])["m.relates_to"][key], value);
     }
+}
+
+/// What [`registry`] holds of the person's in [`ROOM`]: the held rows' ids, and
+/// the unsent text.
+fn kept(person: &Person) -> (Vec<String>, Option<String>) {
+    let data_dir = &person.platform.data_dir;
+    let rows = registry::list_outbox_rows_for_account(data_dir, ACCOUNT).expect("the outbox");
+    let draft = registry::get_draft(data_dir, ACCOUNT, ROOM).expect("the draft");
+    (rows.into_iter().map(|row| row.id).collect(), draft)
+}
+
+/// E05-REQ-07: Undo pressed in a view that is closed, never was or shows another
+/// room, or for another room than the row's, is refused before anything changes:
+/// the message stays held and what stands in the composer's draft stays. Pressed
+/// where no view is open yet, it takes the message back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undo_in_a_closed_view_or_another_room_changes_nothing() {
+    let (server, person, first, second) = two_views().await;
+    let (manager, platform) = (&person.manager, person.platform());
+    let data_dir = &person.platform.data_dir;
+    registry::set_undo_send_window(data_dir, 60).expect("window");
+    manager
+        .send_text(
+            &platform,
+            ACCOUNT,
+            ROOM,
+            second.id,
+            "held",
+            MessageKind::Text,
+            "held",
+        )
+        .await
+        .expect("held");
+    registry::set_draft(data_dir, ACCOUNT, ROOM, "typed since", 1).expect("a draft");
+    let (rows, draft) = kept(&person);
+    assert_eq!(rows.len(), 1);
+    person.close(ACCOUNT, &first).await;
+
+    for (room, view) in [
+        (ROOM, Some(first.id)),
+        (ROOM, Some(u64::MAX)),
+        ("!other:h", Some(second.id)),
+        ("!other:h", None),
+    ] {
+        let undone = manager
+            .cancel_held_send(&platform, ACCOUNT, room, view, &rows[0])
+            .await;
+        assert!(
+            matches!(undone, Err(CoreError::Send(_))),
+            "{room} {view:?}: {undone:?}"
+        );
+        assert_eq!(
+            kept(&person),
+            (rows.clone(), draft.clone()),
+            "{room} {view:?}"
+        );
+    }
+
+    let undone = manager
+        .cancel_held_send(&platform, ACCOUNT, ROOM, None, &rows[0])
+        .await
+        .expect("no view was open where it was pressed");
+    assert_eq!(undone.line, "held");
+    assert_eq!(kept(&person), (Vec::new(), Some("held".to_owned())));
+    assert!(server.said().is_empty(), "nothing left");
+}
+
+/// E05-REQ-07: a reply names a message its view does not show only while that is
+/// the message of a reply Undo gave back. Any other absent target is refused, and
+/// nothing is held for it; what Undo gave back is answered once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_to_a_message_not_shown_needs_the_undo_that_gave_it_back() {
+    // `$m2:h`, `mine before`, is older than what the view loads.
+    let absent = "$m2:h";
+    let (server, person, _client) = room().await;
+    let view = person.open(ACCOUNT, ROOM, Shows::Room).await;
+    view.key("mine").await;
+    let (manager, platform) = (&person.manager, person.platform());
+    let data_dir = &person.platform.data_dir;
+    let reply = |event: &'static str| {
+        manager.send_reply_to_event(&platform, ACCOUNT, ROOM, view.id, event, "answered")
+    };
+    let refused = |answer: Result<(), CoreError>| {
+        assert!(
+            matches!(answer, Err(CoreError::Send(SendError::TargetNotFound))),
+            "{answer:?}"
+        );
+    };
+    for window in [0, 60] {
+        registry::set_undo_send_window(data_dir, window).expect("window");
+        for event in [absent, "$nowhere:h"] {
+            refused(reply(event).await);
+        }
+        assert_eq!(kept(&person).0, Vec::<String>::new(), "nothing is held");
+    }
+    assert!(server.said().is_empty(), "nothing left");
+
+    // A reply held while `mine before` was shown, and undone where it is not.
+    let mut row = AccountManager::held_row(ACCOUNT, ROOM, "answered", 60);
+    let quoted = registry::HeldReply {
+        event_id: absent.to_owned(),
+        sender: ME.to_owned(),
+        sender_display_name: Some("Ana".to_owned()),
+        body: "mine before".to_owned(),
+    };
+    row.reply_to = Some(quoted.clone());
+    registry::insert_held(data_dir, &row).expect("held");
+    let undone = manager
+        .cancel_held_send(&platform, ACCOUNT, ROOM, Some(view.id), &row.id)
+        .await
+        .expect("undone");
+    let back = undone.reply.expect("still a reply");
+    assert_eq!((back.event_id.as_str(), back.key), (absent, None));
+
+    // That one, and no other, in that room; it is held as what it answers.
+    refused(reply("$nowhere:h").await);
+    reply(absent).await.expect("held again");
+    let rows = registry::list_outbox_rows_for_account(data_dir, ACCOUNT).expect("the outbox");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].reply_to.as_ref(), Some(&quoted));
+    refused(reply(absent).await);
+    assert_eq!(kept(&person).0.len(), 1, "it was given back once");
+
+    // Undone again and sent at once: a send that failed may be tried again.
+    manager
+        .cancel_held_send(&platform, ACCOUNT, ROOM, Some(view.id), &rows[0].id)
+        .await
+        .expect("undone");
+    registry::set_undo_send_window(data_dir, 0).expect("no window");
+    server.refuse("/event/", 403, "M_FORBIDDEN", "not now");
+    let failed = reply(absent).await;
+    assert!(
+        matches!(failed, Err(CoreError::Send(SendError::Dispatch(_)))),
+        "{failed:?}"
+    );
+    server.allow("/event/");
+    reply(absent).await.expect("sent");
+    let sent = server.until_asked("/send/m.room.message/", 1).await;
+    let relation = &body(&sent[0])["m.relates_to"];
+    assert_eq!(relation["m.in_reply_to"]["event_id"], absent);
+    refused(reply(absent).await);
+
+    // A message the view shows needs no Undo.
+    reply("$m20:h").await.expect("sent");
+}
+
+/// What Undo gave back is the account's: it goes with it at a sign-out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undone_reply_is_forgotten_with_its_account() {
+    let (_server, person, _client) = room().await;
+    let (manager, platform) = (&person.manager, person.platform());
+    let mut row = AccountManager::held_row(ACCOUNT, ROOM, "answered", 60);
+    row.reply_to = Some(registry::HeldReply::unshown("$m2:h"));
+    registry::insert_held(&person.platform.data_dir, &row).expect("held");
+    manager
+        .cancel_held_send(&platform, ACCOUNT, ROOM, None, &row.id)
+        .await
+        .expect("undone");
+    assert_eq!(manager.restored_replies.len(), 1);
+    manager.shutdown(ACCOUNT).await;
+    assert_eq!(manager.restored_replies.len(), 0);
+}
+
+/// E05-REQ-08: a window that shows one room hears of the drafts in that room, on
+/// that account, and of no other; only through a view of it that is open, and no
+/// longer than that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rooms_drafts_are_heard_while_its_view_shows_it() {
+    let (_server, person, first, second) = two_views().await;
+    let manager = &person.manager;
+    let heard: Arc<Mutex<Vec<String>>> = Arc::default();
+    let listen = || {
+        let heard = Arc::clone(&heard);
+        Box::new(move |edit: crate::vm::DraftMirrorBatch| {
+            let body = edit.body.unwrap_or_default();
+            let said = format!("{} {} {body}", edit.account_id, edit.room_id);
+            heard.lock().expect("heard").push(said);
+            true
+        })
+    };
+    let edited = |account: &str, room: &str, body: &str| {
+        let edit = draft_mirror_batch(account, room, body.to_owned(), 1);
+        // No relay left is no failure here.
+        let _ = manager.draft_mirror_tx.send(edit);
+    };
+    let relays = || manager.draft_mirror_tx.receiver_count();
+    let before = relays();
+
+    person.close(ACCOUNT, &second).await;
+    for (account, room, view) in [
+        (ACCOUNT, ROOM, second.id),
+        (ACCOUNT, ROOM, u64::MAX),
+        (ACCOUNT, "!other:h", first.id),
+        (ACCOUNT, "no room", first.id),
+        ("other", ROOM, first.id),
+    ] {
+        let refused = manager
+            .subscribe_room_drafts(account, room, view, listen())
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(CoreError::Timeline(TimelineError::RoomNotFound))
+            ),
+            "{account} {room}: {refused:?}"
+        );
+    }
+    assert_eq!(relays(), before, "a refused one hears nothing");
+
+    manager
+        .subscribe_room_drafts(ACCOUNT, ROOM, first.id, listen())
+        .await
+        .expect("heard");
+    edited("other", ROOM, "another account's");
+    edited(ACCOUNT, "!other:h", "another room's");
+    edited(ACCOUNT, ROOM, "this one's");
+    first
+        .drawn
+        .until("the draft", |_| !heard.lock().expect("heard").is_empty())
+        .await;
+    let only = vec![format!("{ACCOUNT} {ROOM} this one's")];
+    assert_eq!(*heard.lock().expect("heard"), only);
+
+    person.close(ACCOUNT, &first).await;
+    first
+        .drawn
+        .until("the end of it", |_| relays() == before)
+        .await;
+    edited(ACCOUNT, ROOM, "after");
+    assert_eq!(*heard.lock().expect("heard"), only);
 }

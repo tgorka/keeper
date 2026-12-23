@@ -15,7 +15,6 @@ import type { ChatCommandPreviewVm, ChatInlinePreviewVm } from "@/lib/ipc/client
 import { attachmentsStore } from "@/lib/stores/attachments";
 import { draftsStore } from "@/lib/stores/drafts";
 
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 vi.mock("@/lib/ipc/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/ipc/client")>();
