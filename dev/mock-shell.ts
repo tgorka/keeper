@@ -211,8 +211,14 @@ import {
   MOCK_NIX,
 } from "./mock-desktop";
 import { graphMockHandlers } from "./mock-graph";
-import { mockWindowOpened, placesMockHandlers, talkOnDisk } from "./mock-places";
+import { filesOfRecording, mockWindowOpened, placesMockHandlers, talkOnDisk } from "./mock-places";
 import { MOCK_OWN_NAME, RECORDING_MOCK_PROFILES, recordingMockHandlers } from "./recording-fixture";
+import {
+  bytesOfRecording,
+  fetchOfRecording,
+  isOfRecording,
+  textOfRecording,
+} from "./recording-open-fixture";
 import { stopped } from "./river-cypher-fixture";
 import {
   growRiver,
@@ -10546,6 +10552,7 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     return true;
   },
   files_readonly_text: (payload) => {
+    if (isOfRecording(String(payload.entryId))) return textOfRecording(String(payload.entryId));
     const text = riverLeafText(String(payload.entryId ?? ""));
     if (text === null) {
       return Promise.reject({
@@ -11818,6 +11825,8 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       : [mockReadOnlyRoot(), mockOpenRoot(), ...(MOCK_EMPTY_HELD.held ? [mockEmptyRoot()] : [])],
   files_readonly_list: (payload): ReadOnlyListingVm => {
     const path = String(payload.path ?? "");
+    const recorded = filesOfRecording(path);
+    if (recorded) return { ...mockOpenListing(path), entries: recorded };
     if (payload.domain === MOCK_OPEN.domain) return mockOpenListing(path);
     if (payload.domain === MOCK_EMPTY.domain) return mockEmptyListing(path);
     const entries = mockReadOnlyEntries(path);
@@ -11898,7 +11907,9 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       deleteDrive: false,
     };
   },
-  files_readonly_get: (): null => null,
+  files_readonly_get: ({ entryId }) =>
+    isOfRecording(String(entryId)) ? fetchOfRecording(String(entryId)) : null,
+  files_readonly_bytes: () => bytesOfRecording(),
   files_set_folder: (payload): null => {
     if (payload.domain === MOCK_OPEN.domain) {
       MOCK_OPEN_FOLDER.folder = String(payload.folder ?? "");

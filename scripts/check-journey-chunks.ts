@@ -20,9 +20,9 @@
  *   what both bring counted once. Until `src/components/graph-journey/` exists (journey E02 S2) it
  *   prints "no journey chunk yet"; once it exists, either chunk missing fails;
  * - what only a press loads (the Cypher panel, the inspector, a menu, the stone of an answer, a file's
- *   viewer, and the settings a feature's stone opens, `PRESSED_PLACES`): every other dynamic chunk of
- *   that folder, each by name with what it brings beside the river, against 30 KB. A person who never
- *   writes a query does not wait for the panel, and it cannot grow unseen;
+ *   viewer, and from `PRESSED_PLACES` the settings of a feature and what a module opens itself): every
+ *   other dynamic chunk of that folder, each by name with what it brings beside the river, against
+ *   30 KB. A person who never writes a query does not wait for the panel, and it cannot grow unseen;
  * - what comes by itself once the map has drawn (`AFTER_MAP`: a place's feed behind `laterFeed`, what
  *   finds the modules' nodes, and Spike), each by name with what it brings beside the river, against
  *   30 KB: it does not hold the map up, and it cannot grow unseen either;
@@ -109,7 +109,12 @@ export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
 ];
 
 /** What only a press on a feature's stone loads, from the feature's own folder. */
-export const PRESSED_PLACES: readonly RegExp[] = [/\/src\/lib\/places\/recordings-settings\.ts$/];
+export const PRESSED_PLACES: readonly RegExp[] = [
+  /\/src\/lib\/places\/recordings-settings\.ts$/,
+  /\/src\/lib\/places\/recordings-open\.tsx$/,
+  // The frame a module opens its own in (`node/open/v1`), which that press brings too.
+  /\/src\/lib\/contributions\/node-open\.tsx$/,
+];
 
 const KB = 1024;
 const MB = 1024 * 1024;

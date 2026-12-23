@@ -1,13 +1,23 @@
 /**
- * What the two fills of Recordings know together (graph-modules E03 S3): the view (`recordings.tsx`),
- * which reads and publishes, and the new action (`recordings-create.ts`), whose code comes later. It is
- * the open map's: closing the map forgets it.
+ * What the fills of Recordings know together (graph-modules E03 S3): the view (`recordings.tsx`), which
+ * reads and publishes; the new action (`recordings-create.ts`), whose code comes later; and what opens a
+ * recording (`recordings-open.tsx`), whose code comes with the press. It is the open map's: closing the
+ * map forgets it.
  */
 import { createStore } from "zustand/vanilla";
 import { logFailure } from "@/lib/failure";
 import { type RecordingStatusVm, recordingAudioSetup } from "@/lib/ipc/client";
 import type { RecordingAudioSetupVm } from "@/lib/ipc/gen/RecordingAudioSetupVm";
 import type { DriveAsked, DriveFolder } from "./drive-folders";
+import type { SavedRecording } from "./recordings";
+
+/** Rust's own words for what went wrong, as a sentence; keeper's name keeps its small letter. */
+export function sentence(text: string): string {
+  const said = text.trim();
+  if (said === "") return "";
+  const capital = said.startsWith("keeper") ? said : said[0].toUpperCase() + said.slice(1);
+  return /[.!?]$/.test(capital) ? capital : `${capital}.`;
+}
 
 export interface RecordingsHere {
   /** Each drive's recordings folder, where it has one. */
@@ -18,9 +28,11 @@ export interface RecordingsHere {
   setup: RecordingAudioSetupVm | null;
   /** The session started from the stone, as Rust answered the start. */
   started: RecordingStatusVm | null;
+  /** The recordings the stone lists. */
+  listed: readonly SavedRecording[];
 }
 
-const NOTHING: RecordingsHere = { setup: null, folders: [], drives: [], started: null };
+const NOTHING: RecordingsHere = { setup: null, folders: [], drives: [], started: null, listed: [] };
 
 export const recordingsHere = createStore<RecordingsHere>(() => NOTHING);
 

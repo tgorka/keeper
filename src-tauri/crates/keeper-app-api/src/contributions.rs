@@ -357,6 +357,10 @@ pub const INBOX_VIEW_FILL: &str = "inbox.view";
 /// value comes from (graph-modules E03 S4); its component id is its own id.
 pub const RECORDINGS_SETTINGS_FILL: &str = "recordings.settings";
 
+/// Fill: a recording in keeper's own player, beside its transcript (graph-modules
+/// E03 S5); its component id is its own id.
+pub const RECORDINGS_OPEN_FILL: &str = "recordings.open";
+
 /// The modules whose slots the app module fills: `files`, the host of
 /// Files' header (story 123.7), optional so a list without it still starts.
 pub static REQUIRES: &[Requirement] = &[Requirement {
@@ -829,7 +833,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         SlotDecl {
             id: NODE_OPEN_SLOT,
             agents: false,
-            order: &[],
+            order: &[RECORDINGS_OPEN_FILL],
         },
     ],
     fills: &[
@@ -878,6 +882,13 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             id: RECORDINGS_SETTINGS_FILL,
             slot: NODE_SETTINGS_SLOT,
             component: RECORDINGS_SETTINGS_FILL,
+            condition: Condition::ALWAYS,
+        },
+        // Always: a recording listed here plays here, or says what is missing.
+        SlotFill {
+            id: RECORDINGS_OPEN_FILL,
+            slot: NODE_OPEN_SLOT,
+            component: RECORDINGS_OPEN_FILL,
             condition: Condition::ALWAYS,
         },
     ],
@@ -957,9 +968,9 @@ mod tests {
         assert_eq!(CONTRIBUTIONS.panel_kinds.len(), 3);
         // Files' header slot is the files module's since 123.7; a node has four.
         assert_eq!(CONTRIBUTIONS.slots.len(), 5);
-        // A file's export and attach, what Recordings, the Calendar and Inbox say on a node, a new recording and
-        // the settings of recordings.
-        assert_eq!(CONTRIBUTIONS.fills.len(), 7);
+        // A file's export and attach, what Recordings, the Calendar and Inbox say on a node, a new recording,
+        // the settings of recordings and how one opens.
+        assert_eq!(CONTRIBUTIONS.fills.len(), 8);
     }
 
     /// E03-REQ-01, E03-REQ-03: a node's four slots take modules' fills alone,

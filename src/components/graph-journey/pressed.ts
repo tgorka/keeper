@@ -9,9 +9,11 @@
  * again when the part has come, so its effects can place the focus in it and the map can see how much
  * the inspector covers; and while it is on its way it can be taken back.
  */
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { type ComponentType, useEffect, useRef, useSyncExternalStore } from "react";
 import { logFailure } from "@/lib/failure";
 import { isTyping } from "./layout";
+import type { Opened } from "./places/contract";
+import type { JourneyShell, NodeOpenProps } from "./shell-port";
 
 /** A part of the view in a chunk of its own, loaded once and kept for as long as the window is open. */
 export interface PressedPart<T> {
@@ -91,6 +93,16 @@ export const TOPIC_DIALOG = pressedPart("this dialog", () =>
 export const STONE_OVERVIEW = pressedPart("the whole overview", () =>
   import("./stone-overview").then((module) => module.StoneOverview),
 );
+
+/** What opens `opened`, as keeper's shell brings it for its module (D-77). */
+export const openerOf = (
+  shell: JourneyShell | undefined,
+  opened: Opened | null,
+): PressedPart<ComponentType<NodeOpenProps>> =>
+  pressedPart(`“${opened?.title ?? ""}”`, async () => {
+    if (shell?.nodeOpen === undefined || opened === null) throw new Error("nothing opens it here");
+    return shell.nodeOpen(opened.module);
+  });
 
 const logPart = logFailure("journey.pressedPart");
 

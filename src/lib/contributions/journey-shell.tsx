@@ -103,11 +103,13 @@ export const desktopJourneyShell: JourneyShell = {
   openLink: openKeeperLink,
   places: { ...keptPlaces, feeds: publishedPlaces, showing: showPlaces },
   LeafViewer,
+  nodeOpen: async (module) => (await import("@/lib/contributions/node-open")).openerFor(module),
 };
 
 /**
  * A node's detached window's: `window_gate.rs` keeps the organise commands, what the search leaves out
- * and the replica's listing to the app window, which alone has a Files view to show a file in.
+ * and the replica's listing to the app window, which alone has a Files view to show a file in. No
+ * feature stands in a detached one, so nothing of a module's is opened there either (D-77).
  */
 const detachedJourneyShell: JourneyShell = {
   ...desktopJourneyShell,
@@ -115,6 +117,7 @@ const detachedJourneyShell: JourneyShell = {
   leftOut: undefined,
   openLink: undefined,
   pictures: { read: readFile },
+  nodeOpen: undefined,
 };
 
 /**
