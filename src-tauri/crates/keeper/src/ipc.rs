@@ -2570,17 +2570,23 @@ pub fn set_honor_remote_deletions(
 /// body, so a stored row is always non-empty. Sync — a small keeper-local write, never
 /// a secret. Failures funnel
 /// through [`to_ipc_error`]; the frontend fires this fire-and-forget so a failure never
-/// blocks typing. The body is never logged.
+/// blocks typing. The body is never logged. With `where_none`, a draft that is kept
+/// already stays as it is (`registry::keep_draft`).
 #[tauri::command]
 pub fn set_draft(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
     body: String,
+    where_none: Option<bool>,
 ) -> Result<(), IpcError> {
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
-    keeper_core::registry::set_draft(&data_dir, &account_id, &room_id, &body, now_ms())
-        .map_err(to_ipc_error)
+    let write = if where_none == Some(true) {
+        keeper_core::registry::keep_draft
+    } else {
+        keeper_core::registry::set_draft
+    };
+    write(&data_dir, &account_id, &room_id, &body, now_ms()).map_err(to_ipc_error)
 }
 
 /// Read the composer draft for `(account_id, room_id)` (Story 7.1). Resolves with the
@@ -2599,15 +2605,26 @@ pub fn get_draft(
 
 /// Delete the composer draft for `(account_id, room_id)` (Story 7.1). Idempotent —
 /// clearing an absent draft (send succeeded, or the body trimmed to empty) is a no-op.
-/// Failures funnel through [`to_ipc_error`].
+/// With `own`, only a draft that reads as one of them goes (`registry::delete_own_draft`):
+/// what another window wrote there stays. Answers whether one stays. Failures funnel
+/// through [`to_ipc_error`].
 #[tauri::command]
 pub fn delete_draft(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
-) -> Result<(), IpcError> {
+    own: Option<Vec<String>>,
+) -> Result<bool, IpcError> {
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
-    keeper_core::registry::delete_draft(&data_dir, &account_id, &room_id).map_err(to_ipc_error)
+    match own {
+        Some(own) => {
+            keeper_core::registry::delete_own_draft(&data_dir, &account_id, &room_id, &own)
+        }
+        None => {
+            keeper_core::registry::delete_draft(&data_dir, &account_id, &room_id).map(|()| false)
+        }
+    }
+    .map_err(to_ipc_error)
 }
 
 /// List every draft's `(account_id, room_id)` key (Story 7.1). Presence only — the
