@@ -1,6 +1,6 @@
 /**
  * What is written into a session's README, everyone with its drive reads, agents too. So before a room
- * or a person is added the person is told who that is and says yes (D-52), as before the companion keeps
+ * or a person is added the person is told who that is and says yes (D-53), as before the companion keeps
  * a conversation there (CO/AD-13). keeper remembers a yes for the drive and exactly those readers: with
  * anyone else it asks again. Who they are, and the yes, are Rust's to know (`drive_readers`), of the
  * account this device is paired with alone; here nothing of them is kept but the question on screen.

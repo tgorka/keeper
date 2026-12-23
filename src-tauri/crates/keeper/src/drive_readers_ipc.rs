@@ -1,4 +1,4 @@
-//! Who reads a drive, and the person's yes to them (D-52, CO/AD-13), for keeper's
+//! Who reads a drive, and the person's yes to them (D-53, CO/AD-13), for keeper's
 //! main window alone: asked before a room or a person is written into a session's
 //! README. `keeper_daemon::drive_readers` decides, here or in keeperd; this file is
 //! the call site.
