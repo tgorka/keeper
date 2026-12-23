@@ -157,6 +157,7 @@ pub enum Change {
         thing: i64,
         description: bool,
     },
+    /// The vector the row has from now on.
     Said {
         row: i64,
         vector: Vec<i8>,
@@ -210,16 +211,28 @@ impl Memory {
 
     fn apply(&mut self, changes: Vec<Change>) {
         // Vectors go in one sweep before any comes: a text taken again drops
-        // its old ones and brings its new.
+        // its old ones and brings its new, and a new one takes the place of
+        // the one its row had, which answered until now.
         let mut unsaid: HashSet<(i64, bool)> = HashSet::new();
+        let mut said: HashSet<i64> = HashSet::new();
         for change in &changes {
-            if let Change::Unsaid { thing, description } = change {
-                unsaid.insert((*thing, *description));
+            match change {
+                Change::Unsaid { thing, description } => {
+                    unsaid.insert((*thing, *description));
+                }
+                Change::Said { row, .. } => {
+                    said.insert(*row);
+                }
+                _ => {}
             }
         }
-        if let Some(vectors) = self.vectors.as_mut().filter(|_| !unsaid.is_empty()) {
-            vectors
-                .drop_where(|row| unsaid.contains(&(store::thing_of(row), store::names_row(row))));
+        if let Some(vectors) = &mut self.vectors {
+            if !(unsaid.is_empty() && said.is_empty()) {
+                vectors.drop_where(|row| {
+                    said.contains(&row)
+                        || unsaid.contains(&(store::thing_of(row), store::names_row(row)))
+                });
+            }
         }
         for change in changes {
             match change {
@@ -281,7 +294,8 @@ impl Progress {
                 State::NotText => {}
             }
         }
-        // Asked for its vectors alone: its words are here all the while.
+        // Asked for only to know whether it is lent still: its words are here
+        // all the while.
         let again: u32 = db
             .prepare_cached("SELECT count(*) FROM texts WHERE state = ?1 AND held = content")?
             .query_row([State::Due as i64], |row| row.get(0))?;

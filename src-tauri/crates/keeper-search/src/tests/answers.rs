@@ -566,7 +566,7 @@ fn no_text_and_no_question_is_too_odd_to_read() {
 #[test]
 fn bytes_are_text_when_most_of_them_are() {
     let text = |bytes: &[u8]| match Read::of(bytes.to_vec()) {
-        Read::Text { text, .. } => Some(text),
+        Read::Text(text) => Some(text),
         _ => None,
     };
     assert_eq!(text("Łódź".as_bytes()).as_deref(), Some("Łódź"));
