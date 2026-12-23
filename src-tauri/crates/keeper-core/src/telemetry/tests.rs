@@ -501,7 +501,8 @@ fn forwarding(telemetry: &Arc<Telemetry>, emit: impl FnOnce()) {
 /// `keeper_logfile::default_filter("info")`, spelled out: keeper-core
 /// does not depend on keeper-logfile.
 fn keeper_sync_default_filter() -> String {
-    "info,gix_attributes=error,gix_worktree_state=error,gix_dir=warn,rmcp=off".to_owned()
+    "info,gix_attributes=error,gix_worktree_state=error,gix_dir=warn,matrix_sdk::client=warn,rmcp=off"
+        .to_owned()
 }
 
 /// Every queued record's `/batch/` body, as text.
