@@ -95,6 +95,17 @@ describe("a page told in part", () => {
     });
   });
 
+  it("is no news behind a whole answer whose next page failed", async () => {
+    const { asked, hook, now } = open();
+    await act(async () => asked[0].land(page("ab", { next: "2", count: 4 })));
+    act(() => hook.result.current.loadMore());
+    await act(async () => asked[1].fail(new Error("no")));
+    expect(now()).toMatchObject({ status: "failed", ids: "ab" });
+    hook.rerender({ text: "a", refresh: 1 });
+    expect(asked).toHaveLength(3);
+    expect(asked[2].soFar).toBeUndefined();
+  });
+
   it("is no news behind an answer that found nothing", async () => {
     const { asked, hook } = open();
     await act(async () => asked[0].land(page("")));

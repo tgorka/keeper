@@ -137,7 +137,22 @@ function file(
 }
 
 /** Grow the fixture for one test; the next {@link resetRiverFixture} forgets it. */
-export const growRiver = { folder: add, file };
+export const growRiver = {
+  folder: add,
+  file,
+  rename(id: string, title: string): void {
+    const node = NODES.get(id);
+    if (node !== undefined) NODES.set(id, { ...node, title });
+  },
+  /** Take `id` out, with all that is under it. */
+  remove(id: string): void {
+    const holder = NODES.get(PARENT.get(id) ?? "");
+    if (holder !== undefined) holder.members = holder.members.filter((one) => one !== id);
+    for (const member of NODES.get(id)?.members ?? []) growRiver.remove(member);
+    NODES.delete(id);
+    PARENT.delete(id);
+  },
+};
 
 const HIGH = 20;
 const LOW = 80;

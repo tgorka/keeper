@@ -1628,6 +1628,11 @@ export default function RiverView({
     if (row !== undefined && at !== undefined) cells.current.at.set(row, at);
   };
 
+  /** Whoever goes on while a drive is still searched is not brought to the row it may hold. */
+  const wentOn = () => {
+    if (found !== null && found.slow.length > 0) setRevealFound(null);
+  };
+
   // Closing the inspector or the filter unmounts the control pressed: focus moves to what takes its
   // place, once that is mounted.
   useEffect(() => {
@@ -3669,6 +3674,8 @@ export default function RiverView({
         data-motion={ambience.motion ? "full" : "reduce"}
         data-light={ambience.light}
         data-ambient={ambience.ambient}
+        onKeyDownCapture={wentOn}
+        onPointerDownCapture={wentOn}
         onKeyDown={onViewKeyDown}
         onMouseUp={(event) => {
           const step = modalOpen ? null : pointerStep(event.nativeEvent);

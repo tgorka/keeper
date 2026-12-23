@@ -522,6 +522,8 @@ export class Atlas {
   private readonly known = new Map<string, Known>();
   /** The stone a collection belongs to, as last listed. */
   private groups = new Map<string, Group>();
+  /** The stones at the top of several drives, as last listed. */
+  private top: ReadonlySet<Group> = new Set();
   /** Each drive's top, once read. */
   private readonly trunks = new Map<string, Trunk>();
   /** Every stone given an id, by it. */
@@ -598,18 +600,24 @@ export class Atlas {
   }
 
   /**
-   * Drop what was read of `drive`, or of every drive. Which folders were one stone stands until they
-   * are listed again: nobody waits for a slow drive to say so of the others' ({@link topFor}).
+   * Drop what was read of `drive`, or of every drive, and which folders are one stone: those are
+   * listed again. But at the top what other drives alone share stands, for nobody waits for a slow
+   * drive to say it of them ({@link topFor}), and the top is listed first whatever is asked.
    */
   forget(drive?: DomainVm): void {
     if (drive === undefined) {
       this.known.clear();
       this.absent.clear();
       this.groups = new Map();
-    } else {
-      this.known.delete(driveKey(drive));
-      this.absent.delete(driveKey(drive));
+      return;
     }
+    this.known.delete(driveKey(drive));
+    this.absent.delete(driveKey(drive));
+    const others = ({ members }: Group) =>
+      members.every((one) => driveKey(one.drive) !== driveKey(drive));
+    this.groups = new Map(
+      [...this.groups].filter(([, group]) => this.top.has(group) && others(group)),
+    );
   }
 
   // ── What one drive answers ───────────────────────────────────────────────────────────────
@@ -839,6 +847,7 @@ export class Atlas {
     }
     const at = (member: Member) => this.drives.indexOf(member.drive);
     const stones = order.map(({ members }) => this.groupOf(members.sort((a, b) => at(a) - at(b))));
+    if (group.root) this.top = new Set(stones);
     for (const stone of stones) {
       for (const { drive, node } of stone.members) {
         this.groups.set(this.idOf(drive, node.id), stone);

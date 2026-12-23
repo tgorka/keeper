@@ -203,8 +203,9 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
       }));
     }
     const { pause } = given.current;
-    const start = () =>
-      void read(question, page, again ? shown.hits.length : 0, again && shown.slow.length === 0);
+    // Also when a page after it failed.
+    const whole = shown.key === key && shown.first !== null && shown.slow.length === 0;
+    const start = () => void read(question, page, again ? shown.hits.length : 0, whole);
     if (pause > 0 && !again) timer.current = setTimeout(start, pause);
     else start();
   };
