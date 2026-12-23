@@ -11034,8 +11034,12 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
           tags: [],
           playablePath: here ? `/Users/alice/Movies/keeper/${folder}/audio.mp3` : null,
           transcript: null,
-          transcribable: false,
+          transcribable: here,
           outside: { source, device: "Omi", timeUncertain: !here, revision: 1, here },
+          // `?arrivalFailed`: this Mac tried it twice by itself.
+          ...(here && new URLSearchParams(window.location.search).has("arrivalFailed")
+            ? { transcriptionFailed: "audio.mp3 could not be decoded." }
+            : {}),
         };
       }),
     ].filter((row) => !removedRecordings.has(row.sessionId));

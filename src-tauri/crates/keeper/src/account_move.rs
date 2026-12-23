@@ -74,7 +74,7 @@ fn bound_key(account_id: &str) -> String {
 }
 
 /// The device id this install's record holds, as the last bind kept it.
-fn bound_id(data_dir: &Path, account_id: &str) -> Option<String> {
+pub(crate) fn bound_id(data_dir: &Path, account_id: &str) -> Option<String> {
     let key = bound_key(account_id);
     registry::stored_settings(data_dir, &[key.as_str()])
         .ok()

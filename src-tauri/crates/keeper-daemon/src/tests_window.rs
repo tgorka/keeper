@@ -1377,3 +1377,32 @@ async fn the_windows_save_is_published_through_keeperd() {
     drop(channel);
     drop(headless.stop().await);
 }
+
+/// E13-REQ-04 in daemon mode: the window's two calls about what arrives reach keeperd
+/// with the arguments the window sends. This keeperd holds no record of the person's
+/// devices, and says that instead of an answer nobody could trust.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_arrives_is_asked_of_keeperd() {
+    let (_dir, headless, channel, _folder) = attached_with_a_drive().await;
+    let ask = crate::window::arrivals::ArrivalsAsk {
+        device: "01JDESK0000000000000000000".to_owned(),
+        recordings: true,
+        folders: vec![("files-a".to_owned(), "media/recordings/one".to_owned())],
+    };
+    let ask = serde_json::to_value(ask).expect("json");
+    let say = json!({"device": "01JDESK", "drive": "files-a", "transcribes": true});
+    for (command, args) in [("arrivals_read", ask), ("arrivals_say", say)] {
+        let refused = call(&channel, command, args)
+            .await
+            .expect_err("no record of this device");
+        assert!(
+            refused["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("which of your devices transcribes"),
+            "{command}: {refused}"
+        );
+    }
+    drop(channel);
+    drop(headless.stop().await);
+}

@@ -24,13 +24,14 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 
 use keeper_files_api::recording::{
     parse, OutsideRecording, OutsideRecordingVm, Parsed, DOCUMENT, MANIFEST, MAX_DOCUMENT,
+    TRANSCRIPT_JSON,
 };
 use keeper_files_api::roles;
 use keeper_files_api::rows::{Entry, Kind};
 use keeper_files_api::RESERVED_DRIVE;
 use keeper_paths::civil_from_unix_ms;
 use keeper_paths::names::name_fold;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use ts_rs::TS;
 
@@ -121,6 +122,32 @@ impl RecordingsInDriveVm {
     }
 }
 
+/// A recording another program made, as what transcribes it by itself asks of a drive
+/// (D-73): only one whose document is on this device, since all that is known of it is
+/// in there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Arrival {
+    /// Its folder, drive-relative.
+    pub folder: String,
+    /// Its identity ([`OutsideRecording::id`]).
+    pub id: String,
+    pub revision: u32,
+    pub recorded_ms: i64,
+    /// Its audio is in the drive's folder on this device, of the size the drive has it
+    /// in; else it is on the server.
+    pub here: bool,
+    /// The drive has a transcript of it, on whatever device that was made.
+    pub transcribed: bool,
+}
+
+/// One file or folder in a drive's folder: its name, and which bytes it has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Holding {
+    pub name: String,
+    /// `sha256:<hex>` of a file's bytes; `None` for a folder.
+    pub content: Option<String>,
+}
+
 /// The recordings of each of `domains`, opened by `open` and read by itself, so
 /// what is said of one holds nothing of another. One that cannot be opened or
 /// read is answered as unread, and the others are listed.
@@ -191,8 +218,13 @@ struct Found {
     vm: DriveRecordingVm,
     /// When, as [`DriveRecordingVm::recorded_at`] is written; `None` is oldest.
     order: Option<String>,
-    /// The names of what has to be in its folder for it to be here.
-    files: Vec<String>,
+    /// What has to be in its folder for it to be here: names, and their sizes in the
+    /// drive.
+    files: Vec<(String, Option<u64>)>,
+    /// When another program's was heard, where its document is here.
+    heard_ms: Option<i64>,
+    /// There is a transcript of it.
+    transcribed: bool,
 }
 
 /// What each document says, by its content, which always says the same: the list
@@ -265,11 +297,24 @@ impl Found {
                 said = Some(one);
             }
         }
+        // Under a session's name for it, or a file's: a person may have transcribed the
+        // audio alone.
+        let transcribed = files().any(|file| {
+            file.name == TRANSCRIPT_JSON
+                || media
+                    .iter()
+                    .any(|media| file.name == format!("{}.{TRANSCRIPT_JSON}", media.name))
+        });
         Self {
+            heard_ms: said.as_ref().map(|one| one.recorded_ms),
+            transcribed,
             files: if media.is_empty() {
-                vec![document.to_owned()]
+                vec![(document.to_owned(), None)]
             } else {
-                media.iter().map(|file| file.name.clone()).collect()
+                media
+                    .iter()
+                    .map(|file| (file.name.clone(), file.size))
+                    .collect()
             },
             vm: DriveRecordingVm {
                 folder_id: id,
@@ -302,9 +347,28 @@ impl Found {
 
     /// Whether every file it needs is a file below `root`, the drive's folder.
     fn is_in(&self, root: &Path) -> bool {
-        self.files.iter().all(|name| {
-            keeper_paths::lexical_join(root, &format!("{}/{name}", self.vm.folder))
-                .is_ok_and(|path| path.is_file())
+        self.sizes_in(root).all(|(here, _)| here.is_some())
+    }
+
+    /// Whether every one of them is the drive's: while a newer audio is on its way, the
+    /// one it replaces still lies there under the same name.
+    fn is_the_drives_in(&self, root: &Path) -> bool {
+        self.sizes_in(root)
+            .all(|(here, size)| here.is_some() && (size.is_none() || here == size))
+    }
+
+    /// The size each file it needs has below `root`, beside the one in the drive.
+    fn sizes_in<'a>(
+        &'a self,
+        root: &'a Path,
+    ) -> impl Iterator<Item = (Option<u64>, Option<u64>)> + 'a {
+        self.files.iter().map(move |(name, size)| {
+            let here = keeper_paths::lexical_join(root, &format!("{}/{name}", self.vm.folder))
+                .ok()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .filter(std::fs::Metadata::is_file)
+                .map(|file| file.len());
+            (here, *size)
         })
     }
 }
@@ -364,6 +428,69 @@ impl Files {
         Ok(out)
     }
 
+    /// The recordings another program made in `drive` whose documents are here.
+    /// `None` while the drive's rows have not all arrived: what is missing then may
+    /// only not be known.
+    ///
+    /// # Errors
+    ///
+    /// Any [`FilesError`] reading the drive's rows.
+    pub fn arrivals(&self, drive: &str) -> Result<Option<Vec<Arrival>>, FilesError> {
+        if !self.rows_are_here(drive)? {
+            return Ok(None);
+        }
+        let nodes = self.folders_of_module(MODULE)?;
+        let root = self.local.drive(drive)?.and_then(|row| row.folder);
+        let arrival = |one: Found| {
+            Some(Arrival {
+                here: root
+                    .as_deref()
+                    .is_some_and(|root| one.is_the_drives_in(root)),
+                recorded_ms: one.heard_ms?,
+                revision: one.vm.outside.as_ref()?.revision,
+                id: one.vm.session_id?,
+                folder: one.vm.folder,
+                transcribed: one.transcribed,
+            })
+        };
+        let found = self.found_in(drive, &nodes)?;
+        Ok(Some(found.into_iter().filter_map(arrival).collect()))
+    }
+
+    /// What `folder` of `drive` holds in the drive, whether it is on this device or
+    /// not; nothing where the drive has no such folder, and `None` while the drive's
+    /// rows have not all arrived.
+    ///
+    /// # Errors
+    ///
+    /// Any [`FilesError`] reading the drive's rows.
+    pub fn known_holdings(
+        &self,
+        drive: &str,
+        folder: &str,
+    ) -> Result<Option<Vec<Holding>>, FilesError> {
+        if !self.rows_are_here(drive)? {
+            return Ok(None);
+        }
+        let tree = self.live_tree(drive)?;
+        let Some(at) = tree.at(folder)?.filter(|entry| entry.kind == Kind::Dir) else {
+            return Ok(Some(Vec::new()));
+        };
+        let holding = |child: Entry| Holding {
+            name: child.name,
+            content: child.content_id,
+        };
+        let children = self.children(&at.id)?;
+        Ok(Some(children.into_iter().map(holding).collect()))
+    }
+
+    /// Whether this domain has `drive` and all of its rows have arrived.
+    fn rows_are_here(&self, drive: &str) -> Result<bool, FilesError> {
+        let drives = self.drives()?;
+        Ok(drives.iter().any(|one| one.name == drive)
+            && !self.drives_pending(&drives)?.iter().any(|one| one == drive))
+    }
+
     /// The newest `limit` recordings of `drive`, newest first, and how many it
     /// has. `nodes` are the folders of the module's nodes, of every drive.
     fn recordings_in(
@@ -372,6 +499,28 @@ impl Files {
         nodes: &[String],
         limit: usize,
     ) -> Result<(Vec<DriveRecordingVm>, usize), FilesError> {
+        let mut found = self.found_in(drive, nodes)?;
+        let total = found.len();
+        found.sort_by(|a, b| (&b.order, &b.vm.folder).cmp(&(&a.order, &a.vm.folder)));
+        found.truncate(limit);
+        let root = self.local.drive(drive)?.and_then(|row| row.folder);
+        let page = found
+            .into_iter()
+            .map(|one| {
+                let here = root.as_deref().is_some_and(|root| one.is_in(root));
+                let outside = one.vm.outside.clone();
+                DriveRecordingVm {
+                    here,
+                    outside: outside.map(|outside| OutsideRecordingVm { here, ..outside }),
+                    ..one.vm
+                }
+            })
+            .collect();
+        Ok((page, total))
+    }
+
+    /// Every recording of `drive`, in no order.
+    fn found_in(&self, drive: &str, nodes: &[String]) -> Result<Vec<Found>, FilesError> {
         let tree = self.live_tree(drive)?;
         let mut tops = Vec::new();
         for id in nodes {
@@ -432,23 +581,7 @@ impl Files {
             }
         }
 
-        let total = found.len();
-        found.sort_by(|a, b| (&b.order, &b.vm.folder).cmp(&(&a.order, &a.vm.folder)));
-        found.truncate(limit);
-        let root = self.local.drive(drive)?.and_then(|row| row.folder);
-        let page = found
-            .into_iter()
-            .map(|one| {
-                let here = root.as_deref().is_some_and(|root| one.is_in(root));
-                let outside = one.vm.outside.clone();
-                DriveRecordingVm {
-                    here,
-                    outside: outside.map(|outside| OutsideRecordingVm { here, ..outside }),
-                    ..one.vm
-                }
-            })
-            .collect();
-        Ok((page, total))
+        Ok(found)
     }
 
     /// What recording a folder with these `children` holds, if it holds one. A
@@ -831,6 +964,96 @@ mod tests {
         let one = &read.recordings[1];
         assert_eq!((one.here, one.outside.as_ref()), (true, Some(&said(true))));
         assert_eq!(device.replica.requests(), asked);
+    }
+
+    /// E13-REQ-04: what is asked before one is transcribed by itself. A transcript in
+    /// the drive counts wherever it was made, under the folder's name or the audio's.
+    #[test]
+    fn an_arrival_says_whether_its_audio_is_here_and_whether_it_has_a_transcript() {
+        let world = World::new("alpha");
+        world.node(&world.kept, MODULE);
+        world.record(&world.kept, "2026/2026-12-22 1403 own");
+        let held = [
+            world.outside("2026/a", &json!({ "revision": 3 })),
+            world.outside("2026/b", &json!({ "source_id": "two" })),
+            world.outside("2026/c", &json!({ "source_id": "three" })),
+        ];
+        world.outside("2026/d", &json!({ "source_id": "not-here-yet" }));
+        for (folder, name) in [
+            ("2026/b", TRANSCRIPT_JSON),
+            ("2026/c", "audio.mp3.transcript.json"),
+        ] {
+            let id = World::folders(&world.server, &world.kept, folder);
+            world.file(&id, name, 'c', 50);
+        }
+        let device = device(&world, "alpha");
+        for bytes in &held {
+            device.holds(bytes);
+        }
+        // The audio of the revision before lies there until the new one has come.
+        device.put_on_disk(&format!("{KEPT}/2026/a/audio.mp3"));
+        let arrivals = || {
+            let read = device.files.arrivals("alpha").expect("read");
+            let mut read = read.expect("known");
+            read.sort_by(|one, other| one.folder.cmp(&other.folder));
+            read
+        };
+        assert!(!arrivals()[0].here);
+        let audio = format!("{KEPT}/2026/a/audio.mp3");
+        fs::write(device.folder.path().join(audio), vec![0; 4_000]).expect("write");
+        let read = arrivals();
+        assert_eq!(
+            read.iter()
+                .map(|one| (one.id.as_str(), one.revision, one.here, one.transcribed))
+                .collect::<Vec<_>>(),
+            [
+                ("outside.omi.one", 3, true, false),
+                ("outside.omi.two", 1, false, true),
+                ("outside.omi.three", 1, false, true),
+            ]
+        );
+        assert_eq!(read[0].folder, format!("{KEPT}/2026/a"));
+        assert_eq!(
+            Some(read[0].recorded_ms),
+            keeper_paths::epoch_ms_from_rfc3339("2026-12-21T09:05:00+02:00")
+        );
+        // A drive this device does not know, and one whose rows are on their way.
+        assert_eq!(device.files.arrivals("beta").expect("read"), None);
+        world.server.create_drive("owner", "late");
+        device.replica.pull();
+        assert_eq!(device.files.arrivals("late").expect("read"), None);
+        assert_eq!(device.files.known_holdings("late", "").expect("read"), None);
+    }
+
+    #[test]
+    fn a_folders_holdings_are_the_drives_and_not_this_disks() {
+        let world = World::new("alpha");
+        let folder = World::folders(&world.server, &world.kept, "2026/a");
+        world.file(&folder, TRANSCRIPT_JSON, 'c', 50);
+        World::folders(&world.server, &folder, "more");
+        let device = device(&world, "alpha");
+        device.put_on_disk(&format!("{KEPT}/2026/a/audio.mp3"));
+        let holds = |folder: &str| {
+            let holds = device.files.known_holdings("alpha", folder).expect("read");
+            let mut holds: Vec<_> = holds
+                .expect("known")
+                .into_iter()
+                .map(|one| (one.name, one.content))
+                .collect();
+            holds.sort();
+            holds
+        };
+        assert_eq!(
+            holds(&format!("{KEPT}/2026/a")),
+            [
+                ("more".to_owned(), None),
+                (
+                    TRANSCRIPT_JSON.to_owned(),
+                    Some(format!("sha256:{}", "c".repeat(64)))
+                ),
+            ]
+        );
+        assert_eq!(holds(&format!("{KEPT}/2026/gone")), []);
     }
 
     /// Before its document is here nothing is made of its folder's name.

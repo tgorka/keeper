@@ -32,7 +32,8 @@
  *
  * A running or failed transcription shows under the row as the job strip the
  * Files pane uses — the bar, the phase, the elapsed time, Cancel and Try again —
- * so a session transcribed from here reads the same as one transcribed there.
+ * so a session transcribed from here reads the same as one transcribed there. One this Mac
+ * tried by itself and gave up on says why in the same place, with the same Try again.
  *
  * A recording another program made also says what it was heard with and where it
  * comes from, as its own document has them, whether its time is uncertain, and that
@@ -105,6 +106,13 @@ export const RECORDINGS_TRANSCRIBE_LABEL = "Transcribe";
 
 /** The control that opens the session's transcript. */
 export const RECORDINGS_SHOW_TRANSCRIPT_LABEL = "Show transcript";
+
+/** What a recording says that keeper tried to transcribe unasked and left to a person. */
+export const RECORDINGS_NOT_TRANSCRIBED =
+  "keeper tried to transcribe this by itself and could not.";
+
+/** The control that has it tried once more. */
+export const RECORDINGS_TRY_AGAIN_LABEL = "Try again";
 
 /** What a session with no start stamp (a pre-21.5 manifest) says instead of a date. */
 export const RECORDINGS_NO_DATE_LABEL = "Date unknown";
@@ -195,7 +203,9 @@ export function RecordingRow({
   // While a job runs or has failed, its strip carries Cancel and Try again, so
   // the row's own Transcribe would be a second button for the same thing.
   const jobShown = job !== undefined && job.phase !== "done" && job.phase !== "cancelled";
-  const offerTranscribe = canTranscribe && hit.transcribable && !jobShown;
+  const gaveUp =
+    canTranscribe && transcript === null && !jobShown ? hit.transcriptionFailed : undefined;
+  const offerTranscribe = canTranscribe && hit.transcribable && !jobShown && gaveUp === undefined;
 
   return (
     // A `div`, not an `li`: the windowed list (Story 44.10) owns the positioned
@@ -335,6 +345,22 @@ export function RecordingRow({
         </div>
       </div>
       {jobShown && <TranscriptionJob path={hit.absolutePath} onOpen={onShowTranscript} />}
+      {gaveUp !== undefined && (
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <p role="status" className="min-w-0 break-words">
+            {RECORDINGS_NOT_TRANSCRIBED} {gaveUp}
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            aria-label={`${RECORDINGS_TRY_AGAIN_LABEL}: ${headline}`}
+            onClick={() => onTranscribe(hit, false)}
+          >
+            {RECORDINGS_TRY_AGAIN_LABEL}
+          </Button>
+        </div>
+      )}
       <TranscribeAgainDialog
         open={asking}
         onClose={() => setAsking(false)}

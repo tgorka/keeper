@@ -10,6 +10,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { logFailure } from "@/lib/failure";
 import {
+  type ArrivalsVm,
   type DictionaryTermVm,
   dictionaryTermDelete,
   dictionaryTermSave,
@@ -17,6 +18,8 @@ import {
   type PersonVm,
   type TranscriptionLanguage,
   type TranscriptionModelsVm,
+  transcriptionArrivals,
+  transcriptionArrivalsSet,
   transcriptionModelsAvailable,
   transcriptionModelsFetch,
   voicesPeopleMerge,
@@ -65,6 +68,84 @@ export function AfterRecordingSwitch() {
     </div>
   );
 }
+/** Above the drives whose arriving recordings this Mac may transcribe by itself. */
+export const ARRIVALS_LEGEND = "Transcribe recordings that arrive";
+
+/**
+ * One switch for each of the person's own drives (D-73): this Mac transcribes what another
+ * program records into it. One Mac does it for a drive, so turning it on here turns it off there.
+ */
+function ArrivalSwitches() {
+  const id = useId();
+  const [arrivals, setArrivals] = useState<ArrivalsVm | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    let live = true;
+    void transcriptionArrivals()
+      .then((next) => live && setArrivals(next))
+      .catch((cause: unknown) => {
+        logFailure("transcription.arrivals")(cause);
+        live && setError(syncErrorMessage(cause));
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
+  const set = async (profileId: string, here: boolean) => {
+    setSaving(true);
+    setError(null);
+    try {
+      setArrivals(await transcriptionArrivalsSet(profileId, here));
+    } catch (cause) {
+      logFailure("transcription.arrivalsSet")(cause);
+      setError(syncErrorMessage(cause));
+    } finally {
+      setSaving(false);
+    }
+  };
+  const drives = arrivals?.drives ?? [];
+  const refusal = arrivals?.refusal ?? null;
+  // Without an account there is no drive anything could arrive in.
+  if (drives.length === 0 && refusal === null && error === null) return null;
+  return (
+    <fieldset className="min-w-0 space-y-2" aria-describedby={`${id}-note`}>
+      <legend className="font-medium">{ARRIVALS_LEGEND}</legend>
+      {drives.map((drive) => (
+        <div key={drive.profileId} className="space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <Label htmlFor={`${id}-${drive.profileId}`} className="min-w-0 break-words">
+              {drive.name}
+            </Label>
+            <Switch
+              id={`${id}-${drive.profileId}`}
+              checked={drive.here}
+              disabled={saving}
+              onCheckedChange={(here) => void set(drive.profileId, here)}
+            />
+          </div>
+          {drive.elsewhere !== null && (
+            <p className="break-words text-muted-foreground text-xs">
+              {drive.elsewhere} does it now. Turn it on here to have this Mac do it instead.
+            </p>
+          )}
+        </div>
+      ))}
+      <p id={`${id}-note`} className="text-muted-foreground text-xs">
+        What another program, such as a wearable recorder, puts into your own drive. One at a time,
+        on this Mac only, while it is on mains power and nothing is being recorded. Drives you share
+        with others are not listed.
+      </p>
+      {refusal !== null && <p className="text-muted-foreground text-xs">{refusal}</p>}
+      {error !== null && (
+        <p role="alert" className="text-destructive">
+          {error}
+        </p>
+      )}
+    </fieldset>
+  );
+}
+
 export function TranscriptionSection({ open }: { open: boolean }) {
   return open ? <TranscriptionSettings /> : null;
 }
@@ -206,6 +287,7 @@ function TranscriptionSettings() {
             <option value="pl">Polish</option>
           </select>
           <AfterRecordingSwitch />
+          <ArrivalSwitches />
           {models && (
             <>
               <ModelSelect

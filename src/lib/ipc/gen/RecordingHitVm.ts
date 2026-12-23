@@ -116,4 +116,9 @@ transcribable: boolean,
  * Who made it and with what, for a recording another program made (D-66);
  * absent for keeper's own.
  */
-outside?: OutsideRecordingVm, };
+outside?: OutsideRecordingVm, 
+/**
+ * Why it has no transcript, where this Mac tried by itself and left it to a
+ * person (D-73); absent for every other.
+ */
+transcriptionFailed?: string, };
