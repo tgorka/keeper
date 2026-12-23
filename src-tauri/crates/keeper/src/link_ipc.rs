@@ -171,9 +171,10 @@ async fn first_binding() -> bool {
 }
 
 /// Resolve `link` through the Core API as the person, then bring keeper
-/// forward and hand the target to the listening window (or keep it until one
-/// listens). A refusal is one debug line naming its code.
-pub fn link_arrived(app: &AppHandle, link: &str) {
+/// forward, unless it was just now (`shown`), and hand the target to the
+/// listening window (or keep it until one listens). A refusal is one debug
+/// line naming its code.
+pub fn link_arrived(app: &AppHandle, link: &str, shown: bool) {
     let app = app.clone();
     let link = link.to_owned();
     tauri::async_runtime::spawn(async move {
@@ -192,9 +193,11 @@ pub fn link_arrived(app: &AppHandle, link: &str) {
         match answer {
             Ok(_) => {
                 #[cfg(desktop)]
-                crate::tray::show_main_window(&app);
+                if !shown {
+                    crate::tray::show_main_window(&app);
+                }
                 #[cfg(not(desktop))]
-                let _ = &app;
+                let _ = (&app, shown);
             }
             Err(error) => {
                 tracing::debug!(code = %error.code, "deep-link: keeper link not opened");

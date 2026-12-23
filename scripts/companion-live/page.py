@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Ask the companion window's page a question, through WebKitGTK's own inspector.
 
-    page.py <host:port> <origin> <javascript expression>
+    page.py <host:port> <origin> <javascript expression> [<frame>]
 
 The live test (`companion_window::live_tests`) runs the window with
 WEBKIT_INSPECTOR_HTTP_SERVER=<host:port>, which only a debug build's web view
 answers on; keeper has no such door of its own. Prints the expression's value
-as JSON, awaited when it is a promise, in the page on <origin>. Standard
-library only.
+as JSON, awaited when it is a promise, in the page on <origin>, or in its frame
+of that number, the first being 0: a frame with no origin tells its page
+nothing. Standard library only.
 """
 import base64
 import json
@@ -65,7 +66,7 @@ class Socket:
 
 
 def main():
-    where, origin, expression = sys.argv[1:]
+    where, origin, expression, *frame = sys.argv[1:]
     with urllib.request.urlopen(f"http://{where}/", timeout=20) as answer:
         listing = answer.read().decode()
     # One row a page: its address, then the socket it is inspected on.
@@ -82,6 +83,9 @@ def main():
             if info["type"] == "page" and not info.get("isProvisional"):
                 target = info["targetId"]
 
+    # The script world of each frame, by the frame's id.
+    worlds = {}
+
     def ask(number, method, params):
         inner = json.dumps({"id": number, "method": method, "params": params})
         inspector.send(
@@ -96,13 +100,24 @@ def main():
             if said.get("method") != "Target.dispatchMessageFromTarget":
                 continue
             answer = json.loads(said["params"]["message"])
+            if answer.get("method") == "Runtime.executionContextCreated":
+                context = answer["params"]["context"]
+                if context.get("type", "normal") == "normal":
+                    worlds[context["frameId"]] = context["id"]
             if answer.get("id") == number:
                 if "error" in answer:
                     raise SystemExit(f"the page did not answer: {answer['error']}")
                 return answer["result"]
 
     wrapped = f"(async () => JSON.stringify(await ({expression})) ?? 'null')()"
-    promise = ask(1, "Runtime.evaluate", {"expression": wrapped})["result"]
+    question = {"expression": wrapped}
+    if frame:
+        ask(3, "Runtime.enable", {})
+        inside = ask(4, "Page.getResourceTree", {})["frameTree"].get("childFrames", [])
+        if len(inside) <= int(frame[0]):
+            raise SystemExit(f"the page has no frame {frame[0]}")
+        question["contextId"] = worlds[inside[int(frame[0])]["frame"]["id"]]
+    promise = ask(1, "Runtime.evaluate", question)["result"]
     answer = ask(
         2, "Runtime.awaitPromise", {"promiseObjectId": promise["objectId"], "returnByValue": True}
     )

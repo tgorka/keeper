@@ -30,6 +30,11 @@ pub(crate) fn set_app(app: tauri::AppHandle) {
     let _ = APP.set(app);
 }
 
+/// The Tauri app handle, once `setup` recorded it.
+pub(crate) fn app() -> Option<&'static tauri::AppHandle> {
+    APP.get()
+}
+
 impl NotesVaults for ShellVaults {
     fn vaults(&self) -> Vec<String> {
         notes_vault::vaults().into_iter().map(|v| v.id).collect()

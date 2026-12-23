@@ -449,7 +449,8 @@ impl Client {
 
     /// The launcher frame (KD/AD-17): ask keeper's background service to
     /// focus or start keeper's window, opening `link` when one is given.
-    /// Answered whether the wire is on or off.
+    /// Answered whether the wire is on or off; where the app hosts keeper
+    /// itself, by its own window and only while the wire is on.
     pub async fn open_window(&self, link: Option<String>) -> Result<Value, WireError> {
         let call_id = new_call_id();
         let frame = ClientFrame::OpenWindow(OpenWindow {

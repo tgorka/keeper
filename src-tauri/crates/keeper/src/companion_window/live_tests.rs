@@ -4,12 +4,14 @@
 //!
 //! One test runs on a page the test serves (`live_page.html`), which signs in
 //! as T3 Code's client does and then tries everything the window must refuse,
-//! ask about or let through; the other on a real T3 Code 0.1.17.
+//! ask about or let through; another on a real T3 Code 0.1.17; the last on the
+//! conversation `scripts/atlas-card-e2e.sh` made, with atlas cards in it.
 //!
 //! Ignored: they need a display and a sandbox, and run only in the one
-//! `scripts/companion-window-live.sh` makes. What the page says is read
-//! through WebKitGTK's inspector (`scripts/companion-live/page.py`), which a
-//! debug build's web view alone answers.
+//! `scripts/companion-window-live.sh` makes, or that script's own. What the
+//! page says is read through WebKitGTK's inspector
+//! (`scripts/companion-live/page.py`), which a debug build's web view alone
+//! answers.
 
 #![cfg(target_os = "linux")]
 
@@ -204,13 +206,19 @@ impl Desk {
     /// The value of `expression` in the page; `None` when there is no page
     /// to ask.
     fn page(&self, expression: &str) -> Option<Value> {
+        self.asked(&[expression])
+    }
+
+    /// The value of `expression` in the page's frame numbered `frame`.
+    fn frame(&self, frame: usize, expression: &str) -> Option<Value> {
+        self.asked(&[expression, &frame.to_string()])
+    }
+
+    fn asked(&self, question: &[&str]) -> Option<Value> {
         let script = self.home.join("bin/page.py");
-        let arguments = [
-            script.to_str().expect("UTF-8"),
-            "127.0.0.1:9229",
-            &self.origin,
-            expression,
-        ];
+        let inspector = std::env::var("WEBKIT_INSPECTOR_HTTP_SERVER").expect("the inspector");
+        let mut arguments = vec![script.to_str().expect("UTF-8"), &inspector, &self.origin];
+        arguments.extend(question);
         serde_json::from_str(&run("python3", &arguments)?).ok()
     }
 
@@ -225,12 +233,12 @@ impl Desk {
     /// Click the middle of what `element` (an expression) is, as a person
     /// does.
     fn click_on(&self, element: &str, button: &str) {
-        let middle = format!(
-            "(() => {{ const r = ({element}).getBoundingClientRect(); \
-             return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)]; }})()"
-        );
-        let at = self.page(&middle).expect("it is there");
-        let (x, y) = (at[0].to_string(), at[1].to_string());
+        let at = self.page(&middle(element)).expect("it is there");
+        self.click_at(&at[0], &at[1], button);
+    }
+
+    fn click_at(&self, x: &Value, y: &Value, button: &str) {
+        let (x, y) = (x.to_string(), y.to_string());
         let window = self.window();
         let moved = ["mousemove", "--sync", "--window", &window, &x, &y];
         run("xdotool", &moved).expect("moved");
@@ -288,6 +296,14 @@ impl Desk {
             })
             .collect()
     }
+}
+
+/// The middle of what `element` (an expression) is, as an expression.
+fn middle(element: &str) -> String {
+    format!(
+        "(() => {{ const r = ({element}).getBoundingClientRect(); \
+         return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)]; }})()"
+    )
 }
 
 // ------------------------------------------------------------- a test's page
@@ -1185,15 +1201,102 @@ fn colours(desk: &Desk) {
         ("accent", "--primary"),
     ] {
         let expected = &theme["variants"]["light"][role];
-        let same = format!(
-            "(() => {{ const paint = (colour) => {{ \
-             const c = document.createElement('canvas').getContext('2d'); \
-             c.fillStyle = colour; c.fillRect(0, 0, 1, 1); \
-             return String(c.getImageData(0, 0, 1, 1).data); }}; \
-             const worn = getComputedStyle(document.documentElement).getPropertyValue('{variable}'); \
-             return [paint(worn), paint({expected})]; }})()"
-        );
-        let painted = desk.page(&same).expect("painted");
-        assert_eq!(painted[0], painted[1], "{role}");
+        let worn = desk.page(&painted(&worn(variable)));
+        assert!(worn.is_some(), "{role}");
+        assert_eq!(worn, desk.page(&painted(&expected.to_string())), "{role}");
     }
+}
+
+/// The page's own value of `variable`, as an expression.
+fn worn(variable: &str) -> String {
+    format!("getComputedStyle(document.documentElement).getPropertyValue('{variable}')")
+}
+
+/// The pixel `colour` (an expression) paints, as an expression: a colour has
+/// more than one way to be written.
+fn painted(colour: &str) -> String {
+    format!(
+        "(() => {{ const c = document.createElement('canvas').getContext('2d'); \
+         c.fillStyle = {colour}; c.fillRect(0, 0, 1, 1); \
+         return String(c.getImageData(0, 0, 1, 1).data); }})()"
+    )
+}
+
+/// Companion E04 S5: an atlas card in the window, in the conversation that
+/// `scripts/atlas-card-e2e.sh` made on its server and still runs. It wears
+/// keeper's colours, dark and light; a pick is taken, and a stone is opened in
+/// the keeper that runs beside this test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/atlas-card-e2e.sh runs it in its sandbox"]
+async fn an_atlas_card_in_the_window() {
+    let home = sandbox();
+    let given = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
+    let t3 = Arc::new(T3 {
+        program: given("KEEPER_COMPANION_LIVE_SERVER").into(),
+        base: home.join("t3-home"),
+        work: home.join("work/crossing"),
+        port: given("KEEPER_ATLAS_CARD_PORT").parse().expect("a port"),
+        running: Mutex::new(None),
+    });
+    let place = given("KEEPER_ATLAS_CARD_PLACE");
+    let desk = Desk::new("window-data", &t3.origin());
+    let real = Real {
+        fake: FakeCompanionServer::new(connected_to(&t3.origin())),
+        t3: Arc::clone(&t3),
+    };
+    let core = private(&home.join("window-core"));
+    crate::shell_registry::serve_for_test(Arc::new(core_beside(&core, Arc::new(real))));
+    desk.open(&place).await;
+    desk.stands(&place);
+
+    let holds = |expression: &str| desk.frame(0, expression) == Some(json!(true));
+    // The conversation opens at its end; its first card is far above.
+    let scroller = "document.querySelector('.messages-timeline-scroll')";
+    let first = "document.querySelector('iframe[sandbox]')";
+    wait("the card is drawn", 60, || {
+        desk.page(&format!("({scroller}.scrollTo(0, 0), 1)"));
+        holds("document.getElementById('card').innerText.includes('Read ')")
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let ground = painted("getComputedStyle(document.documentElement).backgroundColor");
+    for (look, name) in [(Look::Dark, "dark"), (Look::Light, "light")] {
+        desk.look(look).await;
+        let dark = look == Look::Dark;
+        wait("the page follows", 30, || {
+            desk.page("document.documentElement.classList.contains('dark')") == Some(json!(dark))
+        });
+        wait("the card stands on the page's own ground", 30, || {
+            let page = desk.page(&painted(&worn("--background")));
+            page.is_some() && desk.frame(0, &ground) == page
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        desk.shot(&format!("cards-window-{name}"));
+    }
+
+    let press = |label: &str| {
+        let button = format!(
+            "[...document.querySelectorAll('button')].find((b) => b.ariaLabel === {label:?})"
+        );
+        let inside = desk.frame(0, &middle(&button)).expect("the button");
+        let frame = format!(
+            "(() => {{ const r = {first}.getBoundingClientRect(); return [r.x, r.y]; }})()"
+        );
+        let frame = desk.page(&frame).expect("the frame");
+        let at = |n: usize| {
+            let sum = inside[n].as_f64().expect("inside") + frame[n].as_f64().expect("the frame");
+            json!(sum.round())
+        };
+        desk.click_at(&at(0), &at(1), "1");
+    };
+    press("Pick Approach from the west for the agent");
+    wait("the pick is taken", 30, || {
+        holds("document.querySelectorAll('[aria-pressed=\"true\"]').length === 1")
+    });
+    press("Open Approach from the west in keeper");
+    wait("the stone is opened", 30, || {
+        holds("document.querySelector('.note')?.textContent.endsWith('Opened in keeper.') === true")
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    desk.shot("cards-window-opened");
+    assert_eq!((desk.browsed(), desk.questions()), (vec![], 0));
 }

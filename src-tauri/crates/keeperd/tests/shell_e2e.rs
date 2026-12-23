@@ -471,6 +471,53 @@ fn no_daemon_embeds_after_five_seconds() {
     );
 }
 
+/// Companion E04 S4, E04-REQ-05: the app that hosts keeper's core itself
+/// answers `open_window` on its socket with its own window. It follows a link
+/// that navigates and no other: the one that would talk to keeper, sent first,
+/// never reaches the deep-link handler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_embedded_app_answers_open_window_with_its_own() {
+    let Some(keeper) = keeper() else { return };
+    let home = Home::new();
+    home.settings(&[("wire.enabled", "1")]);
+    let mut command = home.command(&keeper);
+    command.env("RUST_LOG", "info,keeper_lib=debug");
+    let app = Running::spawn(command);
+    let socket = home.data().join("wire/wire.sock");
+    assert!(
+        until(Duration::from_secs(60), || socket.exists()),
+        "no socket: {:?}",
+        app.lines()
+    );
+    let client = Client::connect(&home.data(), "shell-e2e").await.unwrap();
+    for link in ["keeper://voice/talk", "keeper://view/journey"] {
+        assert_eq!(
+            client.open_window(Some(link.to_owned())).await.unwrap(),
+            json!({"window": "focused"}),
+            "{link}"
+        );
+    }
+    client.close().await;
+    assert!(
+        until(Duration::from_secs(20), || app
+            .said("received a keeper:// resource or view link")),
+        "the link was not followed: {:?}",
+        app.lines()
+    );
+    assert!(
+        !app.said("received keeper://voice URL"),
+        "{:?}",
+        app.lines()
+    );
+    // Once for each frame, the link's own arrival included.
+    std::thread::sleep(Duration::from_secs(1));
+    let shown = app.lines();
+    let shown = shown
+        .iter()
+        .filter(|l| l.contains("main window shown and focused"));
+    assert_eq!(shown.count(), 2, "{:?}", app.lines());
+}
+
 /// E05-REQ-06 (story E05 S2): keeper's window in daemon mode reaches the
 /// Agents window's reads through keeperd's agents server over its pair. The
 /// debug build's `KEEPER_TEST_AGENTS_PROBE` seam makes the attached window

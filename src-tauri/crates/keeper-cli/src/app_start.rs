@@ -11,8 +11,8 @@ use keeper_graph::wire_host::{GraphWireHost, HeldDomain};
 use keeper_ports::{ReplicaSpec, Source};
 use keeper_replica::SyncularReplica;
 use keeper_runtime::{parse_policy, system_now_ms};
-use keeper_runtime_api::{DomainRef, Listener};
-use keeper_wire::{Dispatch, Limits};
+use keeper_runtime_api::{BoxFuture, DomainRef, Listener, Reply};
+use keeper_wire::{Dispatch, Launcher, Limits};
 use keeper_wire_api::{DataLock, LockError};
 use serde_json::{json, Value};
 
@@ -72,6 +72,21 @@ impl Settings {
 
 fn emit(printer: &Printer, value: &Value) {
     printer.answer(value, ToString::to_string);
+}
+
+/// The app's window in this composition: it says on stdout what it was asked,
+/// `{"open_window": <link or null>}`, and shows nothing.
+struct SaidWindow(Printer);
+
+impl Launcher for SaidWindow {
+    fn app_version(&self) -> String {
+        env!("CARGO_PKG_VERSION").to_owned()
+    }
+
+    fn open_window(&self, link: Option<String>) -> BoxFuture<'static, Reply> {
+        emit(&self.0, &json!({"open_window": link}));
+        Box::pin(std::future::ready(Ok(json!({"window": "focused"}))))
+    }
 }
 
 /// Run the app-start composition and return the exit code.
@@ -280,7 +295,16 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
                 Ok(Arc::new(runtime.wire_dispatcher(Arc::new(host))) as Arc<dyn Dispatch>)
             };
 
-            keeper_wire::follow_switch(lock_arc, on, compose, Limits::default(), quit_rx).await;
+            let window = SaidWindow(Printer::new(printer.is_json()));
+            keeper_wire::follow_switch(
+                lock_arc,
+                on,
+                compose,
+                Some(Arc::new(window)),
+                Limits::default(),
+                quit_rx,
+            )
+            .await;
         } else {
             while !*quit_rx.borrow() {
                 if quit_rx.changed().await.is_err() {

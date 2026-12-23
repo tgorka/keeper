@@ -61,6 +61,7 @@ fn run() -> Result<(), String> {
             lock,
             debug_override,
             move || Ok(Arc::clone(&dispatcher)),
+            None,
             Limits::default(),
             quit_rx,
         )

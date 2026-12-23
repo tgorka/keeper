@@ -740,6 +740,114 @@ pub(crate) mod desktop_tests {
             .expect("no panic");
     }
 
+    /// A shell with a window of its own, which records what it was asked.
+    #[derive(Default)]
+    struct Windowed(Arc<Mutex<Vec<Option<String>>>>);
+
+    impl keeper_wire::Launcher for Windowed {
+        fn app_version(&self) -> String {
+            "0.0.0-window".to_owned()
+        }
+        fn open_window(
+            &self,
+            link: Option<String>,
+        ) -> keeper_runtime_api::BoxFuture<'static, keeper_runtime_api::Reply> {
+            self.0.lock().expect("asked").push(link);
+            Box::pin(std::future::ready(Ok(json!({"window": "focused"}))))
+        }
+    }
+
+    impl Shell for Windowed {
+        fn hq(&self) -> Option<Arc<Hq>> {
+            None
+        }
+        fn open_files(&self, _: &Hq, domain: &str) -> Result<Files, String> {
+            Err(format!("{domain} is not held here"))
+        }
+        fn open_files_here(&self, _: &Hq, domain: &str) -> Result<Files, String> {
+            Err(format!("{domain} is not held here"))
+        }
+        fn open_files_to_fetch(&self, _: &Hq, domain: &str) -> Result<Files, String> {
+            Err(format!("{domain} is not held here"))
+        }
+        fn vaults(&self) -> Arc<dyn NotesVaults> {
+            Arc::new(HeldVaults(Vec::new()))
+        }
+        fn window(&self) -> Option<Arc<dyn keeper_wire::Launcher>> {
+            Some(Arc::new(Self(Arc::clone(&self.0))))
+        }
+    }
+
+    /// Companion E04 S4, E04-REQ-05: where the app hosts the core itself, the
+    /// socket the switch serves opens the window the shell lends, beside the
+    /// catalogue, and not once the switch is off; a shell with none refuses the
+    /// frame as unknown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_shells_window_answers_on_the_socket_it_serves() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let windowed = Windowed::default();
+        let asked = Arc::clone(&windowed.0);
+        let shells: [(Arc<dyn Shell>, bool); 2] =
+            [(Arc::new(windowed), true), (Arc::new(Ports(None)), false)];
+        for (shell, has_window) in shells {
+            let slot = slot!();
+            let t = tempfile::tempdir().expect("dir");
+            std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("private");
+            let data = t.path().join("dev.tgorka.keeper");
+            let keeper_wire_api::Admission::Held(lock) =
+                keeper_wire_api::admit(&data, "keeper-daemon test", Duration::ZERO)
+            else {
+                panic!("the test takes the lock");
+            };
+            let state = state_slot();
+            let switches = fill_under(state, &lock);
+            switches.set("wire.enabled", "1").expect("switch on");
+            let core = Arc::new(start_with(slot, state));
+            let (quit, watching) = tokio::sync::watch::channel(false);
+            let task =
+                tokio::spawn(core.follow_switch(data.clone(), Arc::new(lock), shell, watching));
+            assert!(serving(&data, Duration::from_secs(15)).await);
+
+            let client = Client::connect(&data, "keeper-daemon-test")
+                .await
+                .expect("connects");
+            let link = "keeper://view/journey".to_owned();
+            let answer = client.open_window(Some(link.clone())).await;
+            let was_asked = std::mem::take(&mut *asked.lock().expect("asked"));
+            if has_window {
+                assert_eq!(answer.expect("opens"), json!({"window": "focused"}));
+                assert_eq!(was_asked, [Some(link.clone())]);
+            } else {
+                let refused = answer.expect_err("no window");
+                assert_eq!(refused.field.as_deref(), Some("/type"));
+                assert_eq!(was_asked, []);
+            }
+            // Off and on again, before the poll that would see either: what
+            // this connection read was read under the switch before.
+            for value in ["0", "1"] {
+                switches.set("wire.enabled", value).expect("the switch");
+            }
+            assert!(client.open_window(Some(link.clone())).await.is_err());
+            assert_eq!(*asked.lock().expect("asked"), []);
+            // Off, on a connection since, before the poll that stops the
+            // socket or after it: nothing opens.
+            let client = Client::connect(&data, "keeper-daemon-test")
+                .await
+                .expect("connects again");
+            switches.set("wire.enabled", "0").expect("switch off");
+            assert!(client.open_window(Some(link)).await.is_err());
+            assert_eq!(*asked.lock().expect("asked"), []);
+            client.close().await;
+            quit.send_replace(true);
+            tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .expect("the switch's task ends on quit")
+                .expect("no panic");
+        }
+    }
+
     /// Review (Neon, c2199e03) HIGH 1: with the switch off (INV-6's default)
     /// a binding lists the domains' operations for the person: `graph.river`
     /// is in the live catalogue and answers for itself, not as an unknown

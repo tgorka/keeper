@@ -1,6 +1,7 @@
 //! Story 123.3 switch tests: debug-only override (AC13), stop latency on
 //! switch-off, and compose refusal; 123.4-AC7: switching off ends a stream
-//! and a call in flight.
+//! and a call in flight. Companion E04 S4: a socket with a window answers
+//! `open_window` while the switch is on.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -8,12 +9,14 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use keeper_runtime::{app_module, AppInfo, Runtime};
-use keeper_wire::{follow_switch, Dispatch, Limits, DEBUG_ON_VAR};
-use keeper_wire_api::{socket_path, DataLock};
+use keeper_runtime_api::{BoxFuture, Reply};
+use keeper_wire::{follow_switch, Dispatch, Launcher, Limits, DEBUG_ON_VAR};
+use keeper_wire_api::client::Client;
+use keeper_wire_api::{socket_path, Code, DataLock};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
@@ -139,6 +142,7 @@ async fn switch_off_stops_within_a_second() {
             lock,
             move || enabled_for_task.load(Ordering::SeqCst),
             move || Ok(Arc::clone(&dispatcher)),
+            None,
             Limits::default(),
             quit_rx,
         )
@@ -203,6 +207,7 @@ async fn switch_compose_refusal_warns_and_serves_nothing() {
             lock,
             || true,
             || Err("no".to_owned()),
+            None,
             Limits::default(),
             quit_rx,
         )
@@ -241,6 +246,7 @@ async fn switching_off_ends_a_stream_and_a_call_in_flight() {
             lock,
             move || enabled_for_task.load(Ordering::SeqCst),
             move || Ok(Arc::clone(&dispatcher)),
+            None,
             Limits::default(),
             quit_rx,
         )
@@ -293,4 +299,89 @@ async fn switching_off_ends_a_stream_and_a_call_in_flight() {
         .await
         .expect("follow_switch did not stop on quit")
         .expect("follow_switch task panicked");
+}
+
+/// A window that records the links it was asked to open.
+#[derive(Default)]
+struct Window(Mutex<Vec<Option<String>>>);
+
+impl Launcher for Window {
+    fn app_version(&self) -> String {
+        "0.0.0-window".to_owned()
+    }
+    fn open_window(&self, link: Option<String>) -> BoxFuture<'static, Reply> {
+        self.0.lock().unwrap().push(link);
+        Box::pin(std::future::ready(Ok(
+            serde_json::json!({"window": "focused"}),
+        )))
+    }
+}
+
+/// Companion E04 S4, E04-REQ-05: with a window the socket answers
+/// `open_window` beside its catalogue while the switch is on; a connection
+/// the switch-off ended opens nothing, and nobody is there to connect to.
+/// With no window the frame is an unknown type, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_is_opened_while_the_switch_is_on() {
+    const LINK: &str = "keeper://view/journey";
+    for with_window in [true, false] {
+        let dir = common::data_dir();
+        let sock = socket_path(dir.path());
+        let lock = Arc::new(DataLock::acquire(dir.path(), "switch-test").expect("acquire lock"));
+        let fixture = common::Fixture::new(1);
+        let dispatcher: Arc<dyn Dispatch> = Arc::new(common::FixtureDispatch(fixture));
+        let window = Arc::new(Window::default());
+        let launcher = with_window.then(|| Arc::clone(&window) as Arc<dyn Launcher>);
+        let enabled = Arc::new(AtomicBool::new(true));
+        let on = Arc::clone(&enabled);
+        let (quit_tx, quit_rx) = watch::channel(false);
+        let task = tokio::spawn(follow_switch(
+            lock,
+            move || on.load(Ordering::SeqCst),
+            move || Ok(Arc::clone(&dispatcher)),
+            launcher,
+            Limits::default(),
+            quit_rx,
+        ));
+        assert!(
+            common::eventually(Duration::from_secs(1), || sock.exists()).await,
+            "socket did not appear"
+        );
+        let client = Client::connect(dir.path(), "switch-test").await.unwrap();
+        assert!(!client
+            .describe(Default::default())
+            .await
+            .unwrap()
+            .operations
+            .is_empty());
+        let answer = client.open_window(Some(LINK.to_owned())).await;
+        let asked = std::mem::take(&mut *window.0.lock().unwrap());
+        if with_window {
+            assert_eq!(answer.unwrap(), serde_json::json!({"window": "focused"}));
+            assert_eq!(asked, [Some(LINK.to_owned())]);
+        } else {
+            let refused = answer.unwrap_err();
+            assert_eq!(refused.code, Code::InvalidArgument);
+            assert_eq!(refused.field.as_deref(), Some("/type"));
+        }
+
+        enabled.store(false, Ordering::SeqCst);
+        assert!(
+            common::eventually(Duration::from_millis(1200), || {
+                !sock.exists() && client.is_closed()
+            })
+            .await,
+            "the switch-off left the socket or the connection"
+        );
+        let refused = client.open_window(Some(LINK.to_owned())).await.unwrap_err();
+        assert_eq!(refused.code, Code::Unavailable);
+        assert!(Client::connect(dir.path(), "switch-test").await.is_err());
+        assert_eq!(*window.0.lock().unwrap(), []);
+
+        let _ = quit_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("follow_switch did not stop on quit")
+            .expect("follow_switch task panicked");
+    }
 }

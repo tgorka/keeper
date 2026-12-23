@@ -108,6 +108,28 @@ pub struct StateStore {
     changes: tokio::sync::watch::Sender<u64>,
 }
 
+/// The wire's switch.
+const ENABLED: &str = "wire.enabled";
+/// How often [`ENABLED`] was written as off, in `meta`: counted in the
+/// transaction that writes it, so whoever holds the file open sees both.
+const OFFS: &str = "wire_offs";
+
+/// One more switch-off, in `writes`, the transaction that writes it.
+fn count_off(writes: &Connection) -> rusqlite::Result<()> {
+    writes
+        .execute(
+            "INSERT INTO meta(key, value) VALUES (?1, '1') \
+             ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+            [OFFS],
+        )
+        .map(drop)
+}
+
+/// Whether `value` of [`ENABLED`] switches the wire on.
+fn enables(value: &str) -> bool {
+    value.trim() == "1"
+}
+
 impl StateStore {
     /// Holding `lock`: make `wire/` (0700), create `wire/state.db` (0600)
     /// when absent and narrow an existing one to 0600 — never through a
@@ -363,11 +385,16 @@ impl StateStore {
 
     /// Remove `key`.
     pub fn remove(&self, key: &str) -> Result<(), StateError> {
-        let removed = self
-            .lock()
-            .execute("DELETE FROM settings WHERE key = ?1", [key])
-            .map(|_| ())
-            .map_err(|error| self.sqlite(error));
+        let removed = (|| {
+            let mut conn = self.lock();
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+            if key == ENABLED {
+                count_off(&tx)?;
+            }
+            tx.commit()
+        })()
+        .map_err(|error| self.sqlite(error));
         self.changed();
         removed
     }
@@ -413,6 +440,10 @@ impl StateStore {
             )
             .map_err(|error| self.sqlite(error))?;
         }
+        let off = |(key, value): &(&str, String)| *key == ENABLED && !enables(value);
+        if values.iter().any(off) {
+            count_off(&tx).map_err(|error| self.sqlite(error))?;
+        }
         tx.commit().map_err(|error| self.sqlite(error))?;
         drop(conn);
         self.changed();
@@ -442,10 +473,32 @@ impl StateStore {
     /// debug build's override is set (INV-6).
     #[must_use]
     pub fn switched_on(&self) -> bool {
-        let enabled = self
-            .read("wire.enabled")
-            .is_some_and(|value| value.trim() == "1");
+        let enabled = self.read(ENABLED).is_some_and(|value| enables(&value));
         enabled || keeper_wire::debug_override()
+    }
+
+    /// The switch now ([`keeper_wire::Launcher::switch`]): `None` while it is
+    /// off, else how often it was off so far. One statement reads both, so no
+    /// write comes in between; what cannot be read is off.
+    #[must_use]
+    pub fn switch(&self) -> Option<u64> {
+        let read = self.lock().query_row(
+            "SELECT (SELECT value FROM settings WHERE key = ?1), \
+                    (SELECT CAST(value AS INTEGER) FROM meta WHERE key = ?2)",
+            [ENABLED, OFFS],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<u32>>(1)?,
+                ))
+            },
+        );
+        let (value, offs) = read.unwrap_or_else(|error| {
+            tracing::warn!(target: "keeper::daemon", %error, "the wire's switch could not be read");
+            (None, None)
+        });
+        let on = value.is_some_and(|value| enables(&value)) || keeper_wire::debug_override();
+        on.then_some(offs.unwrap_or(0).into())
     }
 
     /// Whether the companion is switched on (`companion.enabled` is `1`):

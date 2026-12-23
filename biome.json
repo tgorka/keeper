@@ -14,6 +14,7 @@
       "!src-tauri/gen",
       "!src-tauri/crates/*/gen",
       "!src-tauri/crates/keeper-wire-api/schema/keeper.wire.v1.json",
+      "!src-tauri/crates/keeper-cli/assets/atlas-v1.html",
       "!src/lib/ipc/gen",
       "!src/lib/core/gen",
       "!syncular/syncular.generated.ts",

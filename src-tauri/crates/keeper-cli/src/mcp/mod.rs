@@ -10,8 +10,12 @@
 //! stays up when nothing listens: each call then answers that keeper is not
 //! running with its wire on (SR-7). It ends when its stdin closes.
 //!
+//! Beside the operations it offers one card and its one page, keeper's own
+//! ([`atlas`], D-51); it serves no other resource and no HTML an agent wrote.
+//!
 //! The app never speaks MCP; only this binary links `rmcp` (MA-G10).
 
+mod atlas;
 mod context;
 mod door;
 mod kce;
@@ -26,8 +30,9 @@ use std::path::PathBuf;
 use keeper_wire_api::{Code, Detail, OperationEntry, OperationPage};
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
-    Implementation, JsonObject, ListToolsResult, MetaObject, PaginatedRequestParams,
-    ProtocolVersion, ServerCapabilities, ServerConfig,
+    Implementation, JsonObject, ListResourcesResult, ListToolsResult, MetaObject,
+    PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
+    ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt as _};
@@ -226,7 +231,14 @@ async fn decide(door: &Door) -> Surface {
             Err(_) => return Surface::without_listener(),
         }
     }
-    Surface::with_listener(&described)
+    let mut card = true;
+    for id in atlas::NEEDS {
+        match door.operation(id, Detail::Concise).await {
+            Ok(entry) => card &= entry.is_some() && available(id),
+            Err(_) => return Surface::without_listener(),
+        }
+    }
+    Surface::with_listener(&described, card)
 }
 
 fn meta() -> Option<MetaObject> {
@@ -541,6 +553,10 @@ impl McpDoor {
             SEARCH => self.search(&args).await,
             DESCRIBE => self.describe(&args).await,
             CALL => self.call(&args).await,
+            atlas::SHOW_ATLAS if self.surface.card => atlas::show_atlas(&self.door, &args).await,
+            atlas::OPEN_IN_ATLAS if self.surface.card => {
+                atlas::open_in_atlas(&self.door, &args).await
+            }
             name => match self.surface.pinned_operation(name) {
                 Some(entry) => self.pinned(entry, args).await,
                 // Only an unknown tool is a protocol error.
@@ -556,7 +572,11 @@ impl McpDoor {
 
 impl ServerHandler for McpDoor {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        ServerConfig::new(capabilities)
             .with_server_info(Implementation::new("keeper-cli", env!("CARGO_PKG_VERSION")))
             .with_instructions(INSTRUCTIONS)
     }
@@ -586,6 +606,27 @@ impl ServerHandler for McpDoor {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         self.tool(request).await.map(Into::into)
+    }
+
+    /// The atlas card's page and nothing else, whether or not keeper
+    /// listens: it is this program's own and holds no data.
+    fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListResourcesResult, McpError>> + Send + '_ {
+        std::future::ready(Ok(atlas::resources()))
+    }
+
+    fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ReadResourceResponse, McpError>> + Send + '_ {
+        std::future::ready(match atlas::read(&request.uri) {
+            Some(page) => Ok(page.into()),
+            None => Err(McpError::resource_not_found("resource not found", None)),
+        })
     }
 }
 

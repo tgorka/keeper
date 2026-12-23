@@ -439,6 +439,7 @@ pub fn show_main_window(app: &AppHandle) {
     if let Err(error) = window.set_focus() {
         tracing::warn!(%error, "tray: could not focus main window");
     }
+    tracing::debug!("tray: main window shown and focused");
 }
 
 /// Fire the graceful recording stop from the tray (Story 18.1): the identical

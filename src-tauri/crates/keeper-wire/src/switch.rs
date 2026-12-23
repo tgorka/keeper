@@ -11,7 +11,7 @@ use std::time::Duration;
 use keeper_wire_api::DataLock;
 use tokio::sync::watch;
 
-use crate::{Dispatch, Hooks, Limits, Server};
+use crate::{Dispatch, Hooks, Launcher, Limits, Server};
 
 /// How often [`follow_switch`] reads the switch.
 pub const SWITCH_POLL: Duration = Duration::from_millis(200);
@@ -38,11 +38,14 @@ pub fn debug_override() -> bool {
 /// when `quit` turns `true` (then return). At each switch-on, `compose` builds
 /// what the socket dispatches to (the root subscribes its listed domains
 /// there); a refusal is logged once per switch-on and asked again at the next
-/// read. Must run inside a tokio runtime.
+/// read. With a `launcher` (the app's own window) the socket answers
+/// `open_window` too, while it serves; with none it does not know the frame.
+/// Must run inside a tokio runtime.
 pub async fn follow_switch<On, Compose>(
     lock: Arc<DataLock>,
     on: On,
     compose: Compose,
+    launcher: Option<Arc<dyn Launcher>>,
     limits: Limits,
     mut quit: watch::Receiver<bool>,
 ) where
@@ -58,12 +61,17 @@ pub async fn follow_switch<On, Compose>(
         if on() {
             if serving.is_none() {
                 let started = compose().and_then(|dispatch| {
-                    Server::start(
-                        Arc::clone(&lock),
-                        dispatch,
-                        limits.clone(),
-                        Hooks::default(),
-                    )
+                    let (lock, limits) = (Arc::clone(&lock), limits.clone());
+                    match launcher.clone() {
+                        Some(launcher) => Server::start_daemon(
+                            lock,
+                            launcher,
+                            Some(dispatch),
+                            limits,
+                            Hooks::default(),
+                        ),
+                        None => Server::start(lock, dispatch, limits, Hooks::default()),
+                    }
                     .map_err(|error| error.to_string())
                 });
                 match started {

@@ -206,6 +206,55 @@ The service listens on this computer only and has its home in `~/.t3`, where
 keeper finds it. `t3 update` updates it and `t3 service uninstall` removes it.
 There is no such server for Intel Macs, and keeper does not run on them either.
 
+## Stones of your map in a conversation
+
+An agent in T3 Code can show you **stones** of keeper's map as a card inside the
+conversation: the notes and collections it talks about. T3 Code draws cards for
+**Claude Code and Codex**; another agent's answer is the same facts as text.
+
+**Switch it on.** The agent needs keeper's MCP server. Add it once, under the name
+`keeper`; keeper never changes an agent's settings itself.
+
+```sh
+claude mcp add --scope user keeper -- keeper-cli mcp   # Claude Code
+codex mcp add keeper -- keeper-cli mcp                 # Codex
+```
+
+keeper must run with its local socket on (Settings › Agents), and an agent sees only the
+domains you listed there ([local-api.md](local-api.md)). An agent finds the server in its
+next session. Then ask in words: *which of our notes matter for this?*
+
+**What a card shows.** The agent names the stones, up to twelve; keeper writes
+everything on the card itself, from this device: title, kind, path, date, what a
+collection holds, and the first eight members when one collection is alone on the card.
+*Not available* stands for every stone keeper does not show, whatever the reason. A card
+is a record with its time on it: it stays in the conversation when the agent's session
+is over, and it does not change when your notes do.
+
+**What you can do on it.**
+
+- **Pick** tells the agent which stones you mean. It gets their links with your next
+  message, and nothing else; a pick sends no message and approves nothing. When you come
+  back to a conversation the marks are gone, though T3 Code still holds the last pick; a
+  new pick takes its place.
+- **Open** brings keeper's window to that stone in the Atlas. It runs through the agent's
+  session, so when that is over the card asks you to send a message first. keeper's window
+  comes forward three times in a row at most, then once a second.
+
+If you gave Claude Code a rule that denies or asks about `mcp__` tools, T3 Code applies it
+to the card's *Open* as well.
+
+## For maintainers: the card, end to end
+
+```sh
+scripts/atlas-card-e2e.sh --server /path/to/t3 --agent claude   # then --agent codex
+```
+
+It runs the real T3 Code server and its web client, the agent program as it is, the real
+`keeper-cli mcp` and keeper with its window, in a sandbox without a network; only the
+model and keeper's server are stand-ins. Run it when T3 Code's pin moves. A real model, a
+Wayland desktop and a Mac are outside it.
+
 ## For maintainers: moving the pin
 
 ```sh
