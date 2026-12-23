@@ -55,6 +55,21 @@ fn the_atlas_list_is_the_five_marked_operations() {
     }
 }
 
+/// E05-REQ-06: which project a conversation is of, its home's id with it, is told
+/// to the person's windows alone: no operation a door reaches answers a project.
+#[test]
+fn a_projects_key_leaves_through_no_door() {
+    let mut told = Vec::new();
+    for spec in OPERATIONS {
+        let answer = (spec.output)().to_value().to_string();
+        if answer.contains("ThreadProjectVm") {
+            assert_eq!(spec.effect, Effect::Secret, "{}", spec.id);
+            told.push(spec.id);
+        }
+    }
+    assert_eq!(told, [THREADS, NEXT, SETTINGS]);
+}
+
 /// Every reason has its own wire spelling and one sentence, and serializes
 /// as that spelling.
 #[test]
