@@ -198,7 +198,7 @@ import { Stone, type StonePlace } from "./stone";
 import { type Ambience, useAmbience } from "./use-ambience";
 import { type Finder, type FinderHit, useFinder } from "./use-finder";
 import type { Inspector } from "./use-inspector";
-import { type RiverFocus, useRiver } from "./use-river";
+import { domainOf, type RiverFocus, useRiver } from "./use-river";
 import { type SearchAnswer, type SearchState, useCypherHelp, useSearch } from "./use-search";
 
 /** A label is narrower than its boulder: the edges end on the label's near side. */
@@ -1438,7 +1438,7 @@ export default function RiverView({
   const [initial] = useState(() => {
     const { latest, count } = openedLinkStore.getState();
     const opened = !detached && count > followedLinks ? journeyFocusOf(latest) : null;
-    return { focus: focus ?? opened ?? undefined, count };
+    return { focus: focus ?? opened ?? undefined, opened: focus ? null : opened, count };
   });
   const river = useRiver(initial.focus);
   const { frame, shown, status, atlas, error } = river;
@@ -1487,6 +1487,8 @@ export default function RiverView({
    * A watch tick, or a travel started from outside the map, never moves focus.
    */
   const travelFocus = useRef<string | null>(null);
+  /** What an opened link leads to, until its frame lands: a note is selected there. */
+  const openedNode = useRef<RiverFocus | null>(initial.opened);
   /** The press under way folded the bar: its click does nothing more. */
   const foldedByPress = useRef(false);
   /** The stone travelled to is to be filtered: its field takes focus instead. */
@@ -2487,12 +2489,43 @@ export default function RiverView({
       const next = journeyFocusOf(state.latest);
       if (next === null) return;
       setSelection(null);
+      openedNode.current = next;
       goTo(next);
     };
     // A link opened between the first render and this effect.
     follow(openedLinkStore.getState());
     return openedLinkStore.subscribe(follow);
   }, [detached, goTo, initial.count]);
+
+  // An opened link's frame landed: a note is framed in its collection, and its row is selected there.
+  // A collection stands in the river itself (a drive's own folder as the root): no row is.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each frame that lands.
+  useEffect(() => {
+    const opened = openedNode.current;
+    if (opened === null || frame === null || atlas === null) return;
+    const drive = domainOf(atlas.drives, opened);
+    if (drive === undefined) return;
+    const id = atlas.idOf(drive, opened.node);
+    // Another frame than the link's: that one is still on its way.
+    if (shown.focus !== id) return;
+    openedNode.current = null;
+    const stands = [...atlas.placesOf(frame.focus), ...atlas.foldersOf(frame.focus)];
+    if (stands.some((at) => at.id === opened.node && driveKey(at.drive) === driveKey(drive)))
+      return;
+    // What would hide the row: an answer over the map, or a filter it may not pass.
+    if (searching) search.end();
+    leaveFilter();
+    const node = (frame.selected?.id === id ? frame.selected : null) ?? rowOf(frame, id) ?? null;
+    setSelection({ id, holder: frame.focus, node });
+    setReveal(id);
+    if (node !== null) return;
+    // A merged stone's frame does not hold the note: its own drive says what it is.
+    void places.links.read(nodeLink(drive.domain, opened.node)).then((state) => {
+      if (typeof state === "string" || state.hit.node.id !== id) return;
+      const { node, path } = state.hit;
+      setSelection((now) => (now?.id === id && now.node === null ? { ...now, node, path } : now));
+    });
+  }, [frame]);
 
   // The focus's title, for a detached window's document title.
   const focusNodeTitle = path[path.length - 1]?.title ?? null;
@@ -2574,6 +2607,9 @@ export default function RiverView({
     path?: readonly GraphRiverNodeVm[],
   ) => {
     if (frame === null) return;
+    // Where the map already stands at an opened link's note, the row picked now is the later choice.
+    if (atlas?.placesOf(shown.focus ?? "")[0]?.id === openedNode.current?.node)
+      openedNode.current = null;
     walk.settle();
     keepIncomingOf(id);
     setSelection({ id, holder, node: node ?? rowOf(frame, id) ?? null, path });

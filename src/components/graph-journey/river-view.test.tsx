@@ -1032,6 +1032,101 @@ describe("a journey link opened in keeper's window (D1.3 hand-off)", () => {
     expect(again.rivers[0]?.focus).toBeNull();
   });
 
+  /** A link to `node`, as a card's Open hands it over. */
+  const linkTo = (node: string) => ({ ...to2026, focus: { ...to2026.focus, node } });
+  /** The rows shown as the picked one, or as one come back to. */
+  const markedRows = () =>
+    [
+      ...document.querySelectorAll<HTMLElement>(
+        '[data-row][aria-current="true"], .journey-face-row-selected [data-row], .journey-face-returned [data-row]',
+      ),
+    ].map((row) => row.dataset.row);
+  /** Only `id`'s row is marked, and the cursor is on it. */
+  const onlyRow = async (id: string) => {
+    await waitFor(() => {
+      expect(new Set(markedRows())).toEqual(new Set([id]));
+      expect((document.activeElement as HTMLElement).dataset.row).toBe(id);
+    });
+  };
+
+  it("selects the note a link opens, and no other row, with the map already open", async () => {
+    await opened(fakeClient());
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+    // The person is on the first row of the very collection the note is in.
+    const first = document.querySelector<HTMLElement>(`[data-row="${RIVER_IDS.harborWalk}"]`);
+    fireEvent.click(first as HTMLElement);
+    first?.focus();
+    await onlyRow(RIVER_IDS.harborWalk);
+    act(() => openedLinkStore.getState().keep(linkTo("f-2026-5")));
+    await onlyRow("f-2026-5");
+    expect(stoneOf(RIVER_IDS.y2026)?.dataset.place).toBe("river");
+    expect(crumbs().slice(0, 4)).toEqual(["tgdrive", "Notes", "Journal", "2026"]);
+  });
+
+  it("selects the note a link opens from another stone, over a filter left there", async () => {
+    await opened(fakeClient());
+    fireEvent.click(screen.getByRole("button", { name: /^Filter in / }));
+    fireEvent.change(document.querySelector("[data-filter-field]") as HTMLElement, {
+      target: { value: "nothing is called this" },
+    });
+    act(() => openedLinkStore.getState().keep(linkTo("f-2026-5")));
+    await onlyRow("f-2026-5");
+    expect(document.querySelector("[data-filter-field]")).toBeNull();
+  });
+
+  it("selects the note of a link that opened the map", async () => {
+    openedLinkStore.getState().keep(linkTo("f-2026-5"));
+    fakeClient();
+    render(<RiverView />);
+    await onlyRow("f-2026-5");
+    expect(stoneOf(RIVER_IDS.y2026)?.dataset.place).toBe("river");
+  });
+
+  it("travels to a collection a link opens with no row selected", async () => {
+    await opened(fakeClient());
+    act(() => openedLinkStore.getState().keep(linkTo("f-2026-5")));
+    await onlyRow("f-2026-5");
+    act(() => openedLinkStore.getState().keep(linkTo(RIVER_IDS.y2026)));
+    await waitFor(() => expect(markedRows()).toEqual([]));
+    act(() => openedLinkStore.getState().keep(linkTo(RIVER_IDS.journal)));
+    await waitFor(() => expect(stoneOf(RIVER_IDS.journal)?.dataset.place).toBe("river"));
+    await screen.findByRole("list", { name: "Journal entries" });
+    expect(markedRows()).toEqual([]);
+  });
+
+  it("does not select the note again once the person has let it go", async () => {
+    const fake = await opened(fakeClient());
+    act(() => openedLinkStore.getState().keep(linkTo("f-2026-5")));
+    await onlyRow("f-2026-5");
+    fireEvent.click(document.querySelector(`[data-row="${RIVER_IDS.harborWalk}"]`) as HTMLElement);
+    const asked = fake.rivers.length;
+    act(() => {
+      fake.watches[0].onEvent({ domain: "tgdrive", revision: "next", changed: [], more: true });
+    });
+    await waitFor(() => expect(fake.rivers.length).toBeGreaterThan(asked));
+    await act(async () => {});
+    expect(new Set(markedRows())).toEqual(new Set([RIVER_IDS.harborWalk]));
+  });
+
+  it("keeps the row picked after the same link was opened again and could not be read", async () => {
+    const fake = await opened(fakeClient());
+    act(() => openedLinkStore.getState().keep(linkTo("f-2026-5")));
+    await onlyRow("f-2026-5");
+    fake.fail = STORAGE_FAILED;
+    act(() => openedLinkStore.getState().keep(linkTo("f-2026-5")));
+    await screen.findByRole("alert");
+    fake.fail = null;
+    fireEvent.click(document.querySelector(`[data-row="${RIVER_IDS.harborWalk}"]`) as HTMLElement);
+    act(() =>
+      fake.watches[0].onEvent({ domain: "tgdrive", revision: "next", changed: [], more: true }),
+    );
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    await act(async () => {});
+    expect(new Set(markedRows())).toEqual(new Set([RIVER_IDS.harborWalk]));
+  });
+
   it("keeps the map walked and says in the error bar that a link's domain is not here", async () => {
     const fake = await opened(fakeClient());
     await travel(RIVER_IDS.notes);
