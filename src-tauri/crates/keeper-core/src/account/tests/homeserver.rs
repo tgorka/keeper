@@ -529,9 +529,9 @@ fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
 
 // ---- The person --------------------------------------------------------
 
-/// The person's session as keeper keeps it in the keychain.
-fn session_blob() -> String {
-    format!(r#"{{"kind":"Password","user_id":"{ME}","device_id":"MAC","access_token":"t"}}"#)
+/// `user`'s session as keeper keeps it in the keychain.
+fn session_blob(user: &str) -> String {
+    format!(r#"{{"kind":"Password","user_id":"{user}","device_id":"MAC","access_token":"t"}}"#)
 }
 
 /// `client` signed in as the person.
@@ -609,10 +609,15 @@ impl Person {
     /// Sign `account` in as the person against `homeserver`, added at
     /// `created`: accounts are started in the order they were added.
     pub(crate) fn sign_in_at(&self, account: &str, homeserver: &str, created: i64) {
+        self.sign_in_as(ME, account, homeserver, created);
+    }
+
+    /// [`Self::sign_in_at`], as `user`: the person has another name on another server.
+    pub(crate) fn sign_in_as(&self, user: &str, account: &str, homeserver: &str, created: i64) {
         crate::registry::insert_account(
             &self.platform.data_dir,
             account,
-            ME,
+            user,
             homeserver,
             "MAC",
             created,
@@ -621,7 +626,10 @@ impl Person {
         )
         .expect("registry");
         self.platform
-            .keychain_set(&crate::auth::session_keychain_key(account), &session_blob())
+            .keychain_set(
+                &crate::auth::session_keychain_key(account),
+                &session_blob(user),
+            )
             .expect("keychain");
     }
 

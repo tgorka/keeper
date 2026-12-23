@@ -243,7 +243,7 @@ function handleRows(
             {
               id: `unread:${at}`,
               title: `${counted(read.unread, "more room")} may have them`,
-              detail: "This device does not know who is in",
+              detail: "This device does not know enough of them",
               icon: "warning" as const,
               inset: true,
             },

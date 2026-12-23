@@ -22,11 +22,11 @@ use std::sync::Arc;
 use futures_util::{stream, StreamExt};
 use matrix_sdk::ruma::matrix_uri::MatrixId;
 use matrix_sdk::ruma::{MatrixUri, OwnedUserId, UserId};
-use matrix_sdk::{Client, Room};
+use matrix_sdk::{Client, Room, RoomMemberships};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::bridged::{bridged, stand_in, Bridged};
+use super::bridged::{bridged_among, stand_in, Bridged, Told};
 use super::{resolved_room_name, AccountManager};
 use crate::bridge;
 use crate::error::{AccountError, CoreError};
@@ -81,8 +81,8 @@ pub struct HandleRoomsVm {
     pub address: String,
     /// The direct chats with it and the rooms it is in, of at most 20 people.
     pub rooms: Vec<HandleRoomVm>,
-    /// How many more rooms may be one of these: this device does not know who is in
-    /// them, or could not read it.
+    /// How many more rooms may be one of these: this device does not know, or could
+    /// not read, who is in them or which network they are of.
     pub unread: u32,
     /// How many rooms hold somebody called as this handle's stand-in would be,
     /// where the room does not show that they are one.
@@ -216,13 +216,8 @@ async fn people_in(room: &Room, me: &UserId) -> Result<Option<People>, Unread> {
     if joined > MOST_PEOPLE {
         return Ok(None);
     }
-    let synced = room.are_members_synced();
-    let held = if synced || info.invited_members_count() > 0 {
-        room.joined_user_ids().await.map_err(|_| Unread)?
-    } else {
-        Vec::new()
-    };
-    if synced {
+    if room.are_members_synced() {
+        let held = room.joined_user_ids().await.map_err(|_| Unread)?;
         let few = held.len() as u64 <= MOST_PEOPLE;
         return Ok(few.then_some(People {
             here: held,
@@ -234,11 +229,20 @@ async fn people_in(room: &Room, me: &UserId) -> Result<Option<People>, Unread> {
         return Err(Unread);
     }
     let mut here = vec![me.to_owned()];
-    for hero in info.heroes() {
-        // One who was only asked is named too, and is not in it yet.
-        let asked = info.invited_members_count() > 0 && !held.contains(&hero.user_id);
-        if !asked && !here.contains(&hero.user_id) {
-            here.push(hero.user_id.clone());
+    here.extend(info.heroes().iter().map(|hero| hero.user_id.clone()));
+    here.sort_unstable();
+    here.dedup();
+    if info.invited_members_count() > 0 {
+        // The server names those who were only asked too, and they are not in it yet.
+        // A sync brings the membership of few, so most who are in are not known to be.
+        let asked = room.members_no_sync(RoomMemberships::INVITE).await;
+        let asked = asked.map_err(|_| Unread)?;
+        here.retain(|user| !asked.iter().any(|asked| asked.user_id() == user));
+        if here.len() as u64 > joined {
+            // One of them was asked, and it is not known who: sure are those alone who
+            // are known to be in it.
+            let held = room.joined_user_ids().await.map_err(|_| Unread)?;
+            here.retain(|user| user == me || held.contains(user));
         }
     }
     let all = here.len() as u64 == joined;
@@ -250,7 +254,7 @@ async fn people_in(room: &Room, me: &UserId) -> Result<Option<People>, Unread> {
 enum Found {
     /// Theirs, and whether it is a chat with them alone.
     Room { direct: bool },
-    /// It may be: who is in it is not known here.
+    /// It may be: who is in it, or its network, is not known here.
     Unread,
     /// Somebody in it is called so, and the room does not show that it is they.
     Unproven,
@@ -320,6 +324,7 @@ async fn found_in(
     room: &Room,
     sought: &[Handle],
     me: &UserId,
+    told: &Told,
 ) -> Result<Vec<(usize, Found)>, Unread> {
     let Some(people) = people_in(room, me).await? else {
         return Ok(Vec::new());
@@ -329,7 +334,7 @@ async fn found_in(
     let listed = targets.next().filter(|_| targets.next().is_none());
     let any = |one: &Handle| matches!(one.whom, Whom::StandIn { .. });
     let bridge = if sought.iter().any(any) {
-        bridged(room, me).await
+        bridged_among(room, me, told).await
     } else {
         Bridged::No
     };
@@ -355,16 +360,19 @@ struct Rooms {
 /// Add to `all`, one for each of `sought`, what the rooms of one account are to it.
 async fn look_through(account_id: &str, client: &Client, sought: &[Handle], all: &mut [Rooms]) {
     let Some(me) = client.user_id() else {
-        all.iter_mut().for_each(|one| one.unread += 1);
+        for (one, _) in (all.iter_mut().zip(sought)).filter(|(_, of)| of.whom != Whom::Nobody) {
+            one.unread += 1;
+        }
         return;
     };
+    let told = &Told::load(client).await;
     let rooms = client.joined_rooms().into_iter().filter(|room| {
         // As every list of chats: a Space is no chat, nor is an agent's old room.
         !room.is_space() && !crate::old_agent_rooms::is_old_agent_room(room.room_type().as_ref())
     });
     let mut read = stream::iter(rooms)
         .map(|room| async move {
-            let found = found_in(&room, sought, me).await;
+            let found = found_in(&room, sought, me, told).await;
             let theirs = |(_, found): &(usize, Found)| matches!(found, Found::Room { .. });
             if !matches!(&found, Ok(found) if found.iter().any(theirs)) {
                 return (found, None);

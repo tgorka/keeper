@@ -12,18 +12,24 @@
 //! name (`ROOM_LIST_CONNECTION`), so the server begins anew and sends every joined
 //! room once more, each with all the state asked for: its `m.room.create`, which
 //! every room has, and its bridge's in the same answer. When the creation of a room
-//! arrives, the room is marked in the account's own store ([`mark_told`]). The SDK
-//! waits for that before it keeps its place in the sync, so a keeper that ends in
-//! between is sent the room again. A room joined later is told the same way, when
-//! its first sync comes.
+//! arrives, the room is among the told ones in the account's own store ([`Told`],
+//! [`mark_told`]). The SDK waits for that before it keeps its place in the sync, so
+//! a keeper that ends in between is sent the room again. A room joined later is
+//! told the same way, when its first sync comes.
+
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState;
 use matrix_sdk::event_handler::EventHandlerHandle;
 use matrix_sdk::ruma::events::room::create::RoomCreateEventContent;
 use matrix_sdk::ruma::events::{StateEventType, SyncStateEvent};
-use matrix_sdk::ruma::{RoomId, UserId};
+use matrix_sdk::ruma::{OwnedRoomId, RoomId, UserId};
+use matrix_sdk::sync::{RoomUpdates, State};
 use matrix_sdk::{Client, Room};
 use serde_json::Value;
+use tokio::sync::broadcast::error::TryRecvError;
+use tokio::sync::Mutex;
 
 use crate::bridge;
 use crate::bridges::data::{self, SELF_HOSTED_BOT_PREFIX};
@@ -122,7 +128,14 @@ fn read(event: &Value, me: &UserId) -> Option<Bridge> {
 }
 
 /// Whether a bridge made `room`, for the account `me`, as this device knows it.
+/// Whoever asks about many rooms loads [`Told`] once and asks [`bridged_among`].
+#[allow(dead_code)] // Group rooms (Companion E05 S4) ask it of one room.
 pub(crate) async fn bridged(room: &Room, me: &UserId) -> Bridged {
+    bridged_among(room, me, &Told::load(&room.client()).await).await
+}
+
+/// [`bridged`], where the rooms the account was told of are at hand.
+pub(crate) async fn bridged_among(room: &Room, me: &UserId, told: &Told) -> Bridged {
     let mut named = None;
     for kind in BRIDGE_EVENTS {
         let Ok(events) = room.get_state_events(StateEventType::from(kind)).await else {
@@ -144,37 +157,106 @@ pub(crate) async fn bridged(room: &Room, me: &UserId) -> Bridged {
     }
     match named {
         Some(bridge) => Bridged::By(bridge),
-        None if was_told(room).await => Bridged::No,
+        None if told.holds(room.room_id()) => Bridged::No,
         None => Bridged::NotKnown,
     }
 }
 
-/// The key of a room's mark in the account's own store.
-fn mark(room: &RoomId) -> Vec<u8> {
-    format!("keeper.bridge-state-told::{room}").into_bytes()
+/// The rooms whose bridge state a sync brought, if they have any.
+#[derive(Debug, Default)]
+pub(crate) struct Told(HashSet<OwnedRoomId>);
+
+/// Where an account's own store keeps [`Told`].
+const TOLD: &[u8] = b"keeper.bridge-state-told";
+
+impl Told {
+    /// As the account's store holds them; none where it cannot be read, which holds
+    /// a person back and misleads nobody.
+    pub(crate) async fn load(client: &Client) -> Self {
+        Self::read(client).await.unwrap_or_default()
+    }
+
+    /// `None` where the store could not be read: nothing is to be written over it.
+    async fn read(client: &Client) -> Option<Self> {
+        let kept = client.state_store().get_custom_value(TOLD).await.ok()?;
+        let rooms = kept.and_then(|kept| serde_json::from_slice(&kept).ok());
+        Some(Self(rooms.unwrap_or_default()))
+    }
+
+    fn holds(&self, room: &RoomId) -> bool {
+        self.0.contains(room)
+    }
+
+    /// Add `rooms` to them, in the store first.
+    async fn add(&mut self, client: &Client, rooms: Vec<OwnedRoomId>) -> Option<()> {
+        let all: Vec<&OwnedRoomId> = self.0.iter().chain(&rooms).collect();
+        let all = serde_json::to_vec(&all).ok()?;
+        client
+            .state_store()
+            .set_custom_value(TOLD, all)
+            .await
+            .ok()?;
+        self.0.extend(rooms);
+        Some(())
+    }
 }
 
-async fn was_told(room: &Room) -> bool {
-    let client = room.client();
-    let mark = mark(room.room_id());
-    let told = client.state_store().get_custom_value(&mark).await;
-    matches!(told, Ok(Some(_)))
+/// The rooms of a sync's `updates` whose creation it brought.
+fn created(updates: &RoomUpdates) -> impl Iterator<Item = &OwnedRoomId> {
+    let joined = updates.joined.iter();
+    joined.filter_map(|(room, update)| {
+        let (State::Before(state) | State::After(state)) = &update.state;
+        let is = |kind: Option<String>| kind.as_deref() == Some("m.room.create");
+        let mut kinds = state.iter().map(|raw| raw.get_field("type").ok().flatten());
+        kinds.any(is).then_some(room)
+    })
 }
 
-/// Mark each room whose creation a sync brings: with it came every kind of state
-/// that is asked for. Register it before the account syncs. One that could not be
-/// marked stays not known, which holds a person back and misleads nobody.
+/// Remember each room whose creation a sync brings: with it came every kind of
+/// state that is asked for. Register it before the account syncs, and remove it
+/// after its last sync: what a sync brings with nobody here to remember it is not
+/// sent again.
+///
+/// The SDK calls this for one room of an answer after another, and says before the
+/// first which rooms the answer is of. So the first call writes for all of them,
+/// and the others find their room told.
 pub(crate) fn mark_told(client: &Client) -> EventHandlerHandle {
+    let updates = client.subscribe_to_all_room_updates();
+    // What was told so far, once it was read.
+    let kept = Arc::new(Mutex::new((updates, None::<Told>)));
     client.add_event_handler(
-        |_: SyncStateEvent<RoomCreateEventContent>, room: Room| async move {
-            if was_told(&room).await {
-                return;
-            }
-            let client = room.client();
-            let mark = mark(room.room_id());
-            let marked = client.state_store().set_custom_value(&mark, vec![1]);
-            if marked.await.is_err() {
-                tracing::warn!("a room could not be marked as told of its bridge");
+        move |_: SyncStateEvent<RoomCreateEventContent>, room: Room| {
+            let kept = Arc::clone(&kept);
+            async move {
+                let mut kept = kept.lock().await;
+                let (updates, told) = &mut *kept;
+                let mut new = HashSet::from([room.room_id().to_owned()]);
+                loop {
+                    match updates.try_recv() {
+                        Ok(answer) => new.extend(created(&answer).cloned()),
+                        // Older answers went by: they brought no room anew, or this
+                        // would have been called for it.
+                        Err(TryRecvError::Lagged(_)) => {}
+                        Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+                    }
+                }
+                let client = room.client();
+                if told.is_none() {
+                    *told = Told::read(&client).await;
+                }
+                let marked = match told {
+                    Some(told) => {
+                        new.retain(|room| !told.holds(room));
+                        if new.is_empty() {
+                            return;
+                        }
+                        told.add(&client, new.into_iter().collect()).await
+                    }
+                    None => None,
+                };
+                if marked.is_none() {
+                    tracing::warn!("the rooms told of their bridge could not be kept");
+                }
             }
         },
     )

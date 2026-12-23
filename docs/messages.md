@@ -101,7 +101,7 @@ what this device holds. It asks no server: that would say which room, and so who
 - `bridged(room, me)` answers one of three: `No`; `By(bridge)` with its network; `NotKnown`, which is no "no". The room
   list asks for `m.bridge` and `uk.half-shot.bridge` of every room (`tools/matrix-sdk-ui`, D-39). Rooms an account had
   before that are not known until the room list, over a connection of a new name, was sent each of them once more: the
-  arrival of a room's creation marks it told.
+  arrival of a room's creation makes it one of the told, which are written once for each answer of the server.
 - `bridge.own` says that the bridge itself wrote that state. Anybody who may write state in a room can name a bridge
   there: such a room is `By` it all the same, and nobody in it is then known to be a stand-in.
 - `stand_in(user, me)` is the one rule of names: a bot of `known-bots.json`, or `<network>_<id>` by the network's id, one

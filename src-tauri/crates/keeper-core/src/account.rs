@@ -236,6 +236,7 @@ type ActivatedAccount = (
     EventHandlerHandle,
     EventHandlerHandle,
     EventHandlerHandle,
+    EventHandlerHandle,
     JoinHandle<()>,
     tokio::sync::broadcast::Sender<OutboxChange>,
 );
@@ -301,6 +302,10 @@ struct AccountHandle {
     /// Removed from the `Client` in [`AccountManager::shutdown`] alongside the
     /// archive/redaction handlers so no handler leaks past teardown.
     draft_handler: EventHandlerHandle,
+    /// Remembers which rooms a sync told of their bridge (`bridged::mark_told`).
+    /// Removed in [`AccountManager::shutdown`] once the sync has stopped, not with
+    /// the others: a room told after it is gone would not be told again.
+    bridge_handler: EventHandlerHandle,
     /// Account-wide post-decryption notify event handler (Story 10.1, AD-18):
     /// registered on the `Client` in [`activate`], it taps each `m.room.message`,
     /// applies the notify rules (skip own/backlog/non-notifying), and posts a native
@@ -980,6 +985,7 @@ impl AccountManager {
                     archive_handler,
                     redaction_handler,
                     draft_handler,
+                    bridge_handler,
                     notify_handler,
                     outbox_scheduler,
                     outbox_tx,
@@ -1005,6 +1011,7 @@ impl AccountManager {
                         archive_handler,
                         redaction_handler,
                         draft_handler,
+                        bridge_handler,
                         notify_handler,
                         verification_flow_tx: Arc::new(verification::FlowSlot::default()),
                         login_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -1423,6 +1430,7 @@ impl AccountManager {
                     archive_handler,
                     redaction_handler,
                     draft_handler,
+                    bridge_handler,
                     notify_handler,
                     outbox_scheduler,
                     outbox_tx,
@@ -1448,6 +1456,7 @@ impl AccountManager {
                         archive_handler,
                         redaction_handler,
                         draft_handler,
+                        bridge_handler,
                         notify_handler,
                         verification_flow_tx: Arc::new(verification::FlowSlot::default()),
                         login_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -1534,6 +1543,7 @@ impl AccountManager {
                     archive_handler,
                     redaction_handler,
                     draft_handler,
+                    bridge_handler,
                     notify_handler,
                     outbox_scheduler,
                     outbox_tx,
@@ -1559,6 +1569,7 @@ impl AccountManager {
                         archive_handler,
                         redaction_handler,
                         draft_handler,
+                        bridge_handler,
                         notify_handler,
                         verification_flow_tx: Arc::new(verification::FlowSlot::default()),
                         login_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -1710,6 +1721,7 @@ impl AccountManager {
                     archive_handler,
                     redaction_handler,
                     draft_handler,
+                    bridge_handler,
                     notify_handler,
                     outbox_scheduler,
                     outbox_tx,
@@ -1735,6 +1747,7 @@ impl AccountManager {
                         archive_handler,
                         redaction_handler,
                         draft_handler,
+                        bridge_handler,
                         notify_handler,
                         verification_flow_tx: Arc::new(verification::FlowSlot::default()),
                         login_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -1836,6 +1849,7 @@ impl AccountManager {
                     archive_handler,
                     redaction_handler,
                     draft_handler,
+                    bridge_handler,
                     notify_handler,
                     outbox_scheduler,
                     outbox_tx,
@@ -1861,6 +1875,7 @@ impl AccountManager {
                         archive_handler,
                         redaction_handler,
                         draft_handler,
+                        bridge_handler,
                         notify_handler,
                         verification_flow_tx: Arc::new(verification::FlowSlot::default()),
                         login_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -1961,6 +1976,7 @@ impl AccountManager {
                     archive_handler,
                     redaction_handler,
                     draft_handler,
+                    bridge_handler,
                     notify_handler,
                     outbox_scheduler,
                     outbox_tx,
@@ -1986,6 +2002,7 @@ impl AccountManager {
                         archive_handler,
                         redaction_handler,
                         draft_handler,
+                        bridge_handler,
                         notify_handler,
                         verification_flow_tx: Arc::new(verification::FlowSlot::default()),
                         login_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -2130,6 +2147,7 @@ impl AccountManager {
                     archive_handler,
                     redaction_handler,
                     draft_handler,
+                    bridge_handler,
                     notify_handler,
                     outbox_scheduler,
                     outbox_tx,
@@ -2155,6 +2173,7 @@ impl AccountManager {
                         archive_handler,
                         redaction_handler,
                         draft_handler,
+                        bridge_handler,
                         notify_handler,
                         verification_flow_tx: Arc::new(verification::FlowSlot::default()),
                         login_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -2295,6 +2314,7 @@ impl AccountManager {
                 archive_handler,
                 redaction_handler,
                 draft_handler,
+                bridge_handler,
                 notify_handler,
                 outbox_scheduler,
                 outbox_tx,
@@ -2320,6 +2340,7 @@ impl AccountManager {
                     archive_handler,
                     redaction_handler,
                     draft_handler,
+                    bridge_handler,
                     notify_handler,
                     verification_flow_tx: Arc::new(verification::FlowSlot::default()),
                     login_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -3371,6 +3392,7 @@ impl AccountManager {
                     archive_handler,
                     redaction_handler,
                     draft_handler,
+                    bridge_handler,
                     notify_handler,
                     outbox_scheduler,
                     outbox_tx,
@@ -3396,6 +3418,7 @@ impl AccountManager {
                         archive_handler,
                         redaction_handler,
                         draft_handler,
+                        bridge_handler,
                         notify_handler,
                         verification_flow_tx: Arc::new(verification::FlowSlot::default()),
                         login_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -5514,6 +5537,7 @@ impl AccountManager {
             // Stop the SyncService first so no further diffs are produced, then
             // abort the reconnect supervisor and any remaining producer tasks.
             handle.sync.stop().await;
+            handle.client.remove_event_handler(handle.bridge_handler);
             handle.reconnect_supervisor.abort();
             // Abort the Undo-Send outbox scheduler (Story 8.3) so no held send is
             // dispatched after the account goes down, and abort every live outbox
@@ -5835,7 +5859,7 @@ async fn activate(
     // The room list asks for every room's bridge state too (D-39), so whether a
     // bridge made a room is read here and no server is asked about one room. Each
     // room it told of is marked before the sync goes on.
-    bridged::mark_told(&client);
+    let bridge_handler = bridged::mark_told(&client);
     let sync = SyncService::builder(client.clone())
         .with_room_list_conn_id(ROOM_LIST_CONNECTION.to_owned())
         .with_offline_mode()
@@ -5884,6 +5908,7 @@ async fn activate(
         client.remove_event_handler(draft_handler);
         client.remove_event_handler(notify_handler);
         sync.stop().await;
+        client.remove_event_handler(bridge_handler);
         reconnect_supervisor.abort();
         outbox_scheduler.abort();
         session_persister.abort();
@@ -5898,6 +5923,7 @@ async fn activate(
         archive_handler,
         redaction_handler,
         draft_handler,
+        bridge_handler,
         notify_handler,
         outbox_scheduler,
         outbox_tx,
@@ -7514,6 +7540,7 @@ pub(crate) mod tests {
             _archive_handler,
             _redaction_handler,
             _draft_handler,
+            _bridge_handler,
             _notify_handler,
             outbox_scheduler,
             _outbox_tx,
