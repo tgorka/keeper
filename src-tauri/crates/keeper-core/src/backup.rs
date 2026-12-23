@@ -2,7 +2,7 @@
 //!
 //! This module owns **every** recovery/backup SDK call, the `RecoveryState`, and
 //! all secret-storage / backup key material for an account. It goes through
-//! matrix-sdk 0.19's high-level [`Recovery`] API exclusively
+//! matrix-sdk's high-level [`Recovery`] API exclusively
 //! (`client.encryption().recovery()`) — never the low-level `backups()` /
 //! `secret_storage()` layers, which the SDK docs forbid mixing.
 //!
@@ -182,14 +182,38 @@ pub async fn enable(client: &Client) -> Result<String, CoreError> {
 /// Invalid keys are mapped to *named* errors via [`map_recover_error`]: a
 /// malformed key and a well-formed-but-wrong key are distinct. The recovery key
 /// is NEVER logged.
+///
+/// The account's own identity is verified by this only where its private key came with
+/// the secrets, which the server keeps and may leave out: one of the server's own making
+/// would else be taken for the person's (RUSTSEC-2026-0702). The SDK sees to it since
+/// 0.20.1. keeper cannot take such a mark back, so it looks, and does not call that
+/// restored.
 pub async fn restore(client: &Client, recovery_key: &str) -> Result<(), CoreError> {
-    match client.encryption().recovery().recover(recovery_key).await {
+    let before = is_own_identity_verified(client).await;
+    let restored = client.encryption().recovery().recover(recovery_key).await;
+    if !before && is_own_identity_verified(client).await {
+        let held = client.encryption().cross_signing_status().await;
+        if !held.is_some_and(|held| held.has_master) {
+            tracing::error!("an identity was verified whose private key did not come");
+            let why = "the server did not give the key that proves the account's identity is yours";
+            return Err(BackupError::RestoreFailed(why.to_owned()).into());
+        }
+    }
+    match restored {
         Ok(()) => {
             tracing::info!("restored secrets from key backup; room keys downloading");
             Ok(())
         }
         Err(err) => Err(map_recover_error(&err).into()),
     }
+}
+
+async fn is_own_identity_verified(client: &Client) -> bool {
+    let Some(me) = client.user_id() else {
+        return false;
+    };
+    let identity = client.encryption().get_user_identity(me).await;
+    matches!(identity, Ok(Some(identity)) if identity.is_verified())
 }
 
 #[cfg(test)]
@@ -224,7 +248,12 @@ mod tests {
     /// the start when given, and no backup yet. Its one room is encrypted and holds
     /// [`sealed`].
     fn server(held: Option<Value>) -> testing::Fake {
-        let data: Mutex<HashMap<String, String>> = Mutex::default();
+        server_with(held, HashMap::new())
+    }
+
+    /// [`server`], which holds the account data `data` from the start.
+    fn server_with(held: Option<Value>, data: HashMap<String, String>) -> testing::Fake {
+        let data = Mutex::new(data);
         let identity = Mutex::new(held);
         let backup: Mutex<Option<Value>> = Mutex::default();
         let ok = |body: Value| Reply::json(200, &body.to_string());
@@ -336,11 +365,12 @@ mod tests {
         let key = enable(&signed_in(&server).await).await.expect("enabled");
 
         let client = signed_in(&server).await;
-        client.event_cache().subscribe().expect("the event cache");
         let settings = SyncSettings::default().timeout(Duration::ZERO);
         client.sync_once(settings).await.expect("sync");
         let room = client.joined_rooms().remove(0);
-        let (_cache, _handles) = room.event_cache().await.expect("the room's");
+        let (_cache, _handles) = crate::timeline::room_cache(&room)
+            .await
+            .expect("the room's");
         let asked = || {
             let seen = server.requests();
             seen.iter()
@@ -395,6 +425,67 @@ mod tests {
         assert_eq!(uploaded(&server).len(), 0);
         let state = client.encryption().recovery().state();
         assert_eq!(map_recovery_state(&state), BackupStatus::Incomplete);
+    }
+
+    /// The account data a server was given: the secrets, sealed with the recovery key.
+    fn given(server: &testing::Fake) -> HashMap<String, String> {
+        let seen = server.requests();
+        let put = seen.iter().filter(|seen| seen.method == "PUT");
+        put.filter_map(|seen| {
+            let (_, kind) = seen.path.split_once("/account_data/")?;
+            Some((kind.to_owned(), seen.body.clone()))
+        })
+        .collect()
+    }
+
+    /// A server that wants its own identity taken for the person's as they enter their
+    /// recovery key (RUSTSEC-2026-0699, 0702): it leaves out of what it holds the
+    /// private keys it cannot forge, or shows another identity beside them. None of it
+    /// is verified; the person's own, whose private key came, is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_recovery_key_verifies_no_identity_but_the_persons_own() {
+        let first = server(None);
+        let key = enable(&signed_in(&first).await).await.expect("enabled");
+        let (own, secrets) = (uploaded(&first)[0].json(), given(&first));
+        assert!(
+            secrets.contains_key("m.cross_signing.master"),
+            "{secrets:?}"
+        );
+        let another = server(None);
+        enable(&signed_in(&another).await).await.expect("enabled");
+        let forged = uploaded(&another)[0].json();
+
+        let master = ["m.cross_signing.master"].as_slice();
+        let all = &[
+            "m.cross_signing.master",
+            "m.cross_signing.self_signing",
+            "m.cross_signing.user_signing",
+        ][..];
+        let none = [].as_slice();
+        for (what, shown, left_out, verified) in [
+            ("an honest one", &own, none, true),
+            ("no master key", &own, master, false),
+            ("no private key", &own, all, false),
+            ("its own identity", &forged, none, false),
+            (
+                "its own identity, and no master key",
+                &forged,
+                master,
+                false,
+            ),
+            ("its own identity, and no private key", &forged, all, false),
+        ] {
+            let mut data = secrets.clone();
+            data.retain(|kind, _| !left_out.contains(&kind.as_str()));
+            let server = server_with(Some(shown.clone()), data);
+            let client = signed_in(&server).await;
+            let restored = restore(&client, &key).await;
+            assert_eq!(is_own_identity_verified(&client).await, verified, "{what}");
+            // Nor is this device, which would be signed by such an identity.
+            let state = client.encryption().verification_state().get();
+            let all = matrix_sdk::encryption::VerificationState::Verified;
+            assert!(verified || state != all, "{what}: {restored:?}");
+        }
     }
 
     #[test]

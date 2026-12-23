@@ -20,11 +20,12 @@
  * disappears from this list when the scheduler dispatches it or the user undoes it.
  */
 import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useStore } from "zustand";
 import { readChord } from "@/lib/chord";
 import type { HeldSendVm } from "@/lib/ipc/client";
 import type { HeldStuck } from "@/lib/ipc/gen/HeldStuck";
 import { useConversationStores } from "@/lib/stores/conversation-stores";
-import { undoHeldSend, useHeldSends } from "@/lib/stores/outbox";
+import { outboxStore, undoHeldSend, useHeldSends } from "@/lib/stores/outbox";
 
 /** Whole seconds remaining until `dispatchAtMs`, clamped at 0 (never negative). */
 function secondsLeft(dispatchAtMs: number, now: number): number {
@@ -44,6 +45,7 @@ interface UndoSendPillProps {
  */
 export function UndoSendPill({ accountId, roomId, scope }: UndoSendPillProps) {
   const held = useHeldSends(accountId, roomId);
+  const silent = useStore(outboxStore, (state) => state.silent.has(accountId));
   const stores = useConversationStores();
   // One shared tick drives every pill's countdown so N pills don't run N intervals.
   const [now, setNow] = useState(() => Date.now());
@@ -93,12 +95,17 @@ export function UndoSendPill({ accountId, roomId, scope }: UndoSendPillProps) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [undo, scope]);
 
-  if (held.length === 0) {
+  if (held.length === 0 && !silent) {
     return null;
   }
 
   return (
     <div className="mb-2 flex flex-col gap-1.5" data-testid="undo-send-pill-stack">
+      {silent && (
+        <p role="status" className="px-1 text-muted-foreground text-xs">
+          {SENDS_NOTHING}
+        </p>
+      )}
       {held.map((row) => (
         <PillRow key={row.id} row={row} now={now} onUndo={undo} />
       ))}
@@ -106,12 +113,20 @@ export function UndoSendPill({ accountId, roomId, scope }: UndoSendPillProps) {
   );
 }
 
+/** What is said while the account sends nothing, not even what shows as on its way. */
+export const SENDS_NOTHING =
+  "Nothing is sent on this account for now: keeper couldn't make sure that what waits goes out encrypted. It keeps trying.";
+
 /** Why a held message did not leave, and what the person can do (D-53). */
 export const HELD_STUCK: Record<HeldStuck, string> = {
   answeredGone:
     "Not sent: the message this replies to is gone, so keeper can't tell where the reply belongs. Undo puts it back in the composer.",
   answeredUnread:
     "Not sent yet: keeper couldn't read the message this replies to. It keeps trying; Undo puts it back in the composer.",
+  notSure:
+    "Not sent yet: keeper couldn't make sure that this goes out encrypted. It keeps trying; Undo puts it back in the composer.",
+  notEncrypted:
+    "Not sent: this group was made encrypted, and the server now says it isn't, so whoever runs it could read this. Undo puts it back in the composer.",
 };
 
 interface PillRowProps {

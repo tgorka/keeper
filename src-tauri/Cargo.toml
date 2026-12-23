@@ -94,12 +94,12 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
 # Matrix core (homed in keeper-core; unused in 1.1 but owned here per AD-6)
-matrix-sdk = { version = "0.19", features = ["e2e-encryption", "qrcode", "sqlite", "sso-login"] }
-matrix-sdk-ui = "0.19"
+matrix-sdk = { version = "0.20.1", features = ["e2e-encryption", "qrcode", "sqlite", "sso-login"] }
+matrix-sdk-ui = "0.20.1"
 # A person's encrypted file decrypted from a bounded download (story 101.2,
 # R444): the SDK's own `AttachmentDecryptor`, with its SHA-256 integrity check,
 # which `matrix-sdk` does not re-export. Already in the tree through it.
-matrix-sdk-crypto = { version = "0.19", default-features = false }
+matrix-sdk-crypto = { version = "0.20.1", default-features = false }
 # QR-code rendering for device-verification *display* (Story 3.2). The matrix-sdk
 # `qrcode` feature (above) pulls this same crate for `QrVerification::to_qr_code`;
 # depended on directly for the `svg` renderer. `default-features = false` drops
@@ -256,8 +256,8 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
 ] }
 # Account registry + opaque account ids. rusqlite is also matrix-sdk's store engine:
 # the graph links one libsqlite3-sys (`bun run check:one-sqlite`). 0.41 because
-# syncular-client >= 0.58 requires it (story 115.6); matrix-sdk-sqlite follows
-# through the vendored copy patched in below.
+# syncular-client >= 0.58 requires it (story 115.6), and matrix-sdk-sqlite 0.20
+# does; 0.21 is on 0.43, so the two move together or not at all.
 ulid = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 # The agents' database (AD-418, AD-421): the person's own syncular server, one
@@ -525,17 +525,14 @@ panic = "abort"
 # tools/tao/NOTICE. Retire it when upstream has both: delete this table and the
 # directory.
 #
-# Two vendored copies, story 115.6 (decision D-39): matrix-sdk-sqlite 0.19.1 with
-# its rusqlite requirement moved to 0.41, so Matrix links beside syncular-client
-# 0.97.0 on one libsqlite3-sys; and syncular-client 0.97.0 with one type
-# annotation that keeper's graph needs. Each directory's VENDORED.md holds the
+# Two vendored copies more (decision D-39). Each directory's VENDORED.md holds the
 # exact diff and the condition that retires it.
 #
-# A third (D-39, companion E05 S6): matrix-sdk-ui 0.19.1, whose room list asks
-# the server for every room's bridge state too. Upstream names the state it asks
-# for in a constant and lets nobody add to it.
+# syncular-client 0.97.0 with one type annotation that keeper's graph needs (story
+# 115.6), and matrix-sdk-ui 0.20.1, whose room list asks the server for every room's
+# bridge state too (companion E05 S6): upstream names the state it asks for in a
+# constant and lets nobody add to it.
 [patch.crates-io]
 tao = { path = "../tools/tao" }
-matrix-sdk-sqlite = { path = "../tools/matrix-sdk-sqlite" }
 matrix-sdk-ui = { path = "../tools/matrix-sdk-ui" }
 syncular-client = { path = "../tools/syncular-client" }

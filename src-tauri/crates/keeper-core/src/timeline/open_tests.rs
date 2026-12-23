@@ -82,7 +82,6 @@ impl Device {
             .await
             .expect("client");
         homeserver::restore(&client).await;
-        client.event_cache().subscribe().expect("event cache");
         Device { server, client }
     }
 

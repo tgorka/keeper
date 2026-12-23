@@ -4,6 +4,143 @@ All notable changes to this project will be documented in this file.
 
 <!-- changelog start -->
 
+## [0.20.1](https://github.com/matrix-org/matrix-rust-sdk/tree/0.20.1) - 2026-12-17
+
+No significant changes.
+
+## [0.20.0](https://github.com/matrix-org/matrix-rust-sdk/tree/0.20.0) - 2026-11-25
+
+### Added
+
+- `RoomListService` enables the sticky events sliding sync extension
+  ([MSC4480](https://github.com/matrix-org/matrix-spec-proposals/pull/4480))
+  when built with the `unstable-msc4354` feature.
+  ([#7014](https://github.com/matrix-org/matrix-rust-sdk/pull/7014))
+- The `timeline::TimelineFocusKind` enum gains a new method: `room_id`. It is a
+  small thing, but it can be useful in some cases!
+  ([#7034](https://github.com/matrix-org/matrix-rust-sdk/pull/7034))
+- Add `Timeline::retry_send()` and `Timeline::abort_send()`, with `SendTarget`,
+  to retry or abort a pending edit, redaction, or reaction on an item, or the
+  item itself while it's a local echo. Aborting the last pending edit puts the
+  message, or the poll's question, back to what it was before. Both return
+  whether there was anything of that kind left to act on.
+  ([#7039](https://github.com/matrix-org/matrix-rust-sdk/pull/7039))
+- Add `EncryptedMessage::utd_cause()`, which returns the `UtdCause` for
+  un-decryptable events received via a Megolm session, so clients can tell users
+  why a message could not be decrypted. It returns `None` for events received
+  via Olm or an unknown algorithm.
+  ([#7122](https://github.com/matrix-org/matrix-rust-sdk/pull/7122))
+- Add `Timeline::edit_with_attachment()`, which replaces the attachment of a
+  message the current user sent, or adds one to a message which had none,
+  through the send queue.
+  ([#7127](https://github.com/matrix-org/matrix-rust-sdk/pull/7127))
+- Add custom gallery and item fields to `Timeline::send_gallery`.
+  ([#7154](https://github.com/matrix-org/matrix-rust-sdk/pull/7154))
+- Add `EventTimelineItem::redaction_reason()`, the reason given with the event's
+  redaction: from the server's `redacted_because`, or from our own redaction
+  while it is still pending.
+  ([#7357](https://github.com/matrix-org/matrix-rust-sdk/pull/7357))
+- Add `Timeline::fully_read_event_id` and
+  `Timeline::subscribe_fully_read_event_id` to get and observe the ID of the
+  closest visible event at or before the user's `m.fully_read` marker, which may
+  point to an event that isn't rendered (e.g. a reaction or an edit). If the
+  marker's event isn't loaded, or no visible event before it is, this is the
+  marker's own event ID.
+  ([#7360](https://github.com/matrix-org/matrix-rust-sdk/pull/7360))
+- Add `image_packs::image_packs()`, which returns the
+  [image packs](https://spec.matrix.org/v1.19/client-server-api/#image-packs)
+  that can be used in a room: the packs enabled globally through
+  `m.image_pack.rooms`, followed by the room's own packs and the packs of the
+  joined spaces it belongs to.
+  ([#7497](https://github.com/matrix-org/matrix-rust-sdk/pull/7497))
+- Add `SpaceService::joined_ancestors_of()`, which returns all the joined spaces
+  a room or space descends from.
+  ([#7497](https://github.com/matrix-org/matrix-rust-sdk/pull/7497))
+- Add `NotificationItem::can_send_message`, telling whether the current user is
+  allowed to send an `m.room.message` event in the room of the notification,
+  according to the room's power levels.
+  ([#7544](https://github.com/matrix-org/matrix-rust-sdk/pull/7544))
+- Add `ImagePack::is_enabled_globally`, telling whether the user enabled the
+  pack in all the rooms through their `m.image_pack.rooms` account data.
+  ([#7554](https://github.com/matrix-org/matrix-rust-sdk/pull/7554))
+
+### Changed
+
+- In a `Timeline`, a `MsgLikeContent::thread_summary` is **no longer** set to
+  `None` if all in-thread events are redacted. Instead,
+  `ThreadSummary::num_replies` becomes `0` and `ThreadSummary::latest_reply`
+  becomes `None`. A `MsgLikeContent::thread_summary` is `None` if and only if
+  the event is **not** a thread root.
+  ([#7034](https://github.com/matrix-org/matrix-rust-sdk/pull/7034))
+- [**breaking**] Reactions move from `TimelineItemContent::reactions()` back to
+  `EventTimelineItem::reactions()`, returning a reference instead of an
+  `Option`. Only the `MsgLike` variant could hold them, so an annotation on a
+  membership change, a profile change, another state event, a call invite or an
+  unparsable event was dropped. MSC2677 makes any event type eligible for an
+  annotation. ([#7049](https://github.com/matrix-org/matrix-rust-sdk/pull/7049))
+- [**breaking**] The `votes` field from `PollResult` is now a map of `String` to
+  `Vec<OwnedUserId>` rather than `Vec<String>`. The strings were already Matrix
+  user IDs but this change makes it obvious.
+  ([#7161](https://github.com/matrix-org/matrix-rust-sdk/pull/7161))
+- Rooms without a latest event are no longer sorted after every room having one
+  in the room list. They get a timestamp back-filled from the rooms around them
+  by recency stamp. Rooms with the same timestamp are ordered by their
+  recency stamp.
+  ([#7377](https://github.com/matrix-org/matrix-rust-sdk/pull/7377))
+- Room info notable updates are now handled in batches by the room list. All the
+  updates already waiting are processed at once, at most once per room. A
+  burst of updates reorders the list in one go instead of room by room.
+  ([#7379](https://github.com/matrix-org/matrix-rust-sdk/pull/7379))
+- The `RoomListService` now requests the `m.room.image_pack` state events of all
+  rooms, so that the image packs of a room and of its spaces are available
+  locally. ([#7497](https://github.com/matrix-org/matrix-rust-sdk/pull/7497))
+- Migrated from the unmaintained chrono crate to jiff. This is an internal
+  change only.
+  ([#7525](https://github.com/matrix-org/matrix-rust-sdk/pull/7525))
+
+### Fixed
+
+- A pending edit now follows the send queue's updates to its content, so an edit
+  replacing an attachment points at the uploaded media as soon as the upload is
+  done, instead of a local cache entry that no longer exists.
+  ([#6921](https://github.com/matrix-org/matrix-rust-sdk/pull/6921))
+- A redacted timeline item keeps the redacted event's raw JSON again, so the
+  redaction's `unsigned.redacted_because` (and its reason) is available on a
+  live timeline, not only on one rebuilt from the cache.
+  ([#7213](https://github.com/matrix-org/matrix-rust-sdk/pull/7213))
+- Reply previews of a redacted message keep the redacted message's own sender
+  and timestamp instead of showing the redactor as its author.
+  ([#7234](https://github.com/matrix-org/matrix-rust-sdk/pull/7234))
+- When a user sends the same reaction from two devices, the timeline keeps
+  showing it even if the local copy fails or is aborted. Before, it disappeared
+  or showed as failed.
+  ([#7236](https://github.com/matrix-org/matrix-rust-sdk/pull/7236))
+- Fix a race in `Timeline` creation where events received while the timeline was
+  being built could be added twice, resulting in duplicated items.
+  ([#7284](https://github.com/matrix-org/matrix-rust-sdk/pull/7284))
+- The timeline's read marker is now displayed when the `m.fully_read` event
+  isn't rendered (e.g. a reaction or an edit), after the closest previous
+  visible event.
+  ([#7355](https://github.com/matrix-org/matrix-rust-sdk/pull/7355))
+- Fix a bug where the `Timeline` was cleared but was containing at least a local
+  event and at least a remote event not mapped to any timeline item (like a
+  reaction). The mapping between timeline items and remote events could become
+  broken. This is fixed by introducing a new
+  `ObservableItemsTransaction::clear_remotes_only` method to clean up the code
+  in `TimelineStateTransaction::clear` and to address the problem correctly.
+  ([#7372](https://github.com/matrix-org/matrix-rust-sdk/pull/7372))
+- The room list no longer ignores room info updates that only change the bump
+  stamp, so a room without a latest event now moves when its bump stamp changes.
+  ([#7379](https://github.com/matrix-org/matrix-rust-sdk/pull/7379))
+- Fix a bug where `SyncService` enters offline mode when an access token is
+  revoked, instead of terminating with an error.
+  ([#7425](https://github.com/matrix-org/matrix-rust-sdk/pull/7425))
+- In offline mode, `SyncService` now waits 1 second instead of 100 milliseconds
+  between `/versions` requests when the server returns an error that isn't
+  retried with exponential backoff. This avoids hammering the homeserver while
+  waiting to come back online.
+  ([#7484](https://github.com/matrix-org/matrix-rust-sdk/pull/7484))
+
 ## [0.19.1](https://github.com/matrix-org/matrix-rust-sdk/tree/0.19.1) - 2026-09-18
 
 No significant changes.
@@ -15,50 +152,50 @@ No significant changes.
 - [**breaking**] `EncryptionSyncService::run_fixed_iterations` has been replaced
   by `EncryptionSyncService::run_iterations`, which returns a stream yielding
   once per iteration; take as many items from it as iterations you want to run.
-  ([#6982](https://github.com/matrix-org/matrix-rust-sdk/pulls/6982))
+  ([#6982](https://github.com/matrix-org/matrix-rust-sdk/pull/6982))
 
 ### Added
 
 - Added a new `edit_revisions` method on `Timeline` that returns the edit
   history of an event.
-  ([#6630](https://github.com/matrix-org/matrix-rust-sdk/pulls/6630))
+  ([#6630](https://github.com/matrix-org/matrix-rust-sdk/pull/6630))
 - Make `matrix-sdk-ui` sliding sync services use the client-owned sync presence
   value for generated requests, so background sync flows can avoid marking the
   user online without UI-service-specific presence APIs.
-  ([#6672](https://github.com/matrix-org/matrix-rust-sdk/pulls/6672))
+  ([#6672](https://github.com/matrix-org/matrix-rust-sdk/pull/6672))
 - Add a reactive `search::SearchService` that aggregates results of different
   kinds (currently only messages) into a single list of typed `SearchResult`s,
   observed as a stream of `VectorDiff`s. Gated behind the new
   `experimental-search` feature.
-  ([#6695](https://github.com/matrix-org/matrix-rust-sdk/pulls/6695))
+  ([#6695](https://github.com/matrix-org/matrix-rust-sdk/pull/6695))
 - Add `status` and `call` fields to the timeline `Profile`, carrying the
   sender's
   [MSC4426](https://github.com/matrix-org/matrix-spec-proposals/pull/4426) user
   status and call indicator from their global profile.
-  ([#6704](https://github.com/matrix-org/matrix-rust-sdk/pulls/6704))
+  ([#6704](https://github.com/matrix-org/matrix-rust-sdk/pull/6704))
 - Add `SyncServiceBuilder::with_profiles_extension` to enable the Profiles
   sliding sync extension, which syncs global profile fields such as `m.status`
   and `m.call`.
-  ([#6726](https://github.com/matrix-org/matrix-rust-sdk/pulls/6726))
+  ([#6726](https://github.com/matrix-org/matrix-rust-sdk/pull/6726))
 - The timeline's `AttachmentConfig` gained an `extra_content` field, and the
   timeline a `send_with_extra_content()` method, forwarded to the underlying
   send queue. Extra fields never override the fields of the event itself.
-  ([#6812](https://github.com/matrix-org/matrix-rust-sdk/pulls/6812))
+  ([#6812](https://github.com/matrix-org/matrix-rust-sdk/pull/6812))
 - The timeline gained a `toggle_reaction_with_extra_content()` method,
   forwarding extra top-level content fields to the underlying send queue when a
   reaction is added. Extra fields never override the fields of the event itself.
-  ([#6848](https://github.com/matrix-org/matrix-rust-sdk/pulls/6848))
+  ([#6848](https://github.com/matrix-org/matrix-rust-sdk/pull/6848))
 - Add `Timeline::send_location`, moved from the FFI bindings. It builds a
   `m.location` room message, sends it through the send queue, and returns the
   `SendHandle`. It optionally sends the location as a reply, with the same
   semantics as `Timeline::send_reply`.
-  ([#6891](https://github.com/matrix-org/matrix-rust-sdk/pulls/6891))
+  ([#6891](https://github.com/matrix-org/matrix-rust-sdk/pull/6891))
 - Add `RoomListService::remove_room_subscriptions`, which removes the
   subscriptions of the given rooms, and
   `RoomListService::reset_and_add_room_subscriptions`, which replaces the whole
   subscription set and marks the members of the new rooms as missing. Both
   forward to the room subscription methods of `SlidingSync` with the room list
-  settings. ([#6932](https://github.com/matrix-org/matrix-rust-sdk/pulls/6932))
+  settings. ([#6932](https://github.com/matrix-org/matrix-rust-sdk/pull/6932))
 - `SpaceService` has two new cheap accessor functions for asking about the
   ancestors of a given room or space:
   - `joined_parent_ids_of_child()`: returns the room IDs of a room or space's
@@ -69,48 +206,48 @@ No significant changes.
 - [**breaking**] Allow specifying membership states for
   `TimelineEventCondition::MembershipChange`, with a new
   `MembershipChangeFilter` enum.
-  ([#6644](https://github.com/matrix-org/matrix-rust-sdk/pulls/6644))
+  ([#6644](https://github.com/matrix-org/matrix-rust-sdk/pull/6644))
 - The `TimelineItemContent::RtcNotification` now contains an optional
   `ActiveCallInfo` struct, which provides information about the active call
   associated with the notification. This allows to render in the timeline more
   detailed context about the active call (members, join state, etc...)
-  ([#6668](https://github.com/matrix-org/matrix-rust-sdk/pulls/6668))
+  ([#6668](https://github.com/matrix-org/matrix-rust-sdk/pull/6668))
 
-  ([#6967](https://github.com/matrix-org/matrix-rust-sdk/pulls/6967))
+  ([#6967](https://github.com/matrix-org/matrix-rust-sdk/pull/6967))
 - Allow filtering out or only including custom message-like and state events
   using `TimelineEventCondition::AnyCustomMessageLikeEvent` and
   `TimelineEventCondition::AnyCustomStateEvent`.
-  ([#6969](https://github.com/matrix-org/matrix-rust-sdk/pulls/6969))
+  ([#6969](https://github.com/matrix-org/matrix-rust-sdk/pull/6969))
 - Add `EventTimelineItem::edit_send_state()` and
   `EventTimelineItem::redaction_send_state()`, exposing the send state of our
   own pending edits and redactions.
-  ([#6974](https://github.com/matrix-org/matrix-rust-sdk/pulls/6974))
+  ([#6974](https://github.com/matrix-org/matrix-rust-sdk/pull/6974))
 - Add `NotificationClientTimeouts` and `NotificationClient::with_timeouts` to
   make the timeouts applied while fetching a notification configurable. The
   defaults are unchanged.
-  ([#7023](https://github.com/matrix-org/matrix-rust-sdk/pulls/7023))
+  ([#7023](https://github.com/matrix-org/matrix-rust-sdk/pull/7023))
 
 ### Changed
 
 - [**breaking**] Send redactions issued via `Timeline::redact` through the send
-  queue. ([#6428](https://github.com/matrix-org/matrix-rust-sdk/pulls/6428))
+  queue. ([#6428](https://github.com/matrix-org/matrix-rust-sdk/pull/6428))
 - `RoomListService::set_room_subscriptions` now updates subscriptions
   non-destructively.
-  ([#6652](https://github.com/matrix-org/matrix-rust-sdk/pulls/6652))
+  ([#6652](https://github.com/matrix-org/matrix-rust-sdk/pull/6652))
 - [**breaking**] `SpaceRoom::heroes` is now `Option<Vec<RoomHeroWithProfile>>`
   instead of `Option<Vec<RoomHero>>`, exposing each hero's status and call
   fields from their global profile. These fields are only populated when syncing
   via sliding sync with the profiles extension enabled.
-  ([#6733](https://github.com/matrix-org/matrix-rust-sdk/pulls/6733))
+  ([#6733](https://github.com/matrix-org/matrix-rust-sdk/pull/6733))
 - [**breaking**] `Timeline::send_reply` now returns the `SendHandle` of the
   queued reply, instead of `()`. Replies go through the send queue like any
   other message, so callers can now track, abort, or retry them, as they already
   can with `Timeline::send`.
-  ([#6881](https://github.com/matrix-org/matrix-rust-sdk/pulls/6881))
+  ([#6881](https://github.com/matrix-org/matrix-rust-sdk/pull/6881))
 - `RoomListService::subscribe_to_rooms` is renamed to
   `RoomListService::set_room_subscriptions`, to match the room subscription
   methods of `SlidingSync`.
-  ([#6927](https://github.com/matrix-org/matrix-rust-sdk/pulls/6927))
+  ([#6927](https://github.com/matrix-org/matrix-rust-sdk/pull/6927))
 - This patch changes the `room_list_service::filters::unread` filter to
   `read_receipts` and adds a new parameter: `ReadReceiptsCategory`. Before it
   was looking at the `ReadReceipts::num_notifications` field only, now it can
@@ -133,47 +270,47 @@ No significant changes.
 
   ```rust
   filters::read_receipts(filters::ReadReceiptsCategory::Notifications)
-  ``` ([#6928](https://github.com/matrix-org/matrix-rust-sdk/pulls/6928))
+  ``` ([#6928](https://github.com/matrix-org/matrix-rust-sdk/pull/6928))
 - `Timeline::redact()` now forwards its `reason` when the target is a local
   echo, instead of silently dropping it: if the echo was being sent and the send
   completes, the server-side redaction carries the reason.
-  ([#6931](https://github.com/matrix-org/matrix-rust-sdk/pulls/6931))
+  ([#6931](https://github.com/matrix-org/matrix-rust-sdk/pull/6931))
 - The `ThreadSummary::public_read_receipt_event_id` and
   `ThreadSummary::private_read_receipt_event_id` fields have been removed. They
   were a hack introduced in the past and no longer make sense. Use `ThreadInfo`
   if you need information about the read receipts, with
   `matrix_sdk::event_cache::ThreadEventCache::read_receipts()`.
-  ([#6938](https://github.com/matrix-org/matrix-rust-sdk/pulls/6938))
+  ([#6938](https://github.com/matrix-org/matrix-rust-sdk/pull/6938))
 - [**breaking**] `ReactionStatus` is gone: `ReactionInfo::status` is replaced by
   `ReactionInfo::send_state`, an `Option<EventSendState>` that is `None` for
   reactions received from the server. Every aggregation (reactions, edits,
   redactions) now carries the same send state, and failed, retried and uploading
   aggregations are reflected on their timeline item instead of being ignored.
-  ([#6974](https://github.com/matrix-org/matrix-rust-sdk/pulls/6974))
+  ([#6974](https://github.com/matrix-org/matrix-rust-sdk/pull/6974))
 - When an event in a notification can't be decrypted, the encryption sync run to
   obtain the missing room key now attempts decryption after every iteration and
   stops as soon as it succeeds, instead of always running two iterations before
   trying once. Two iterations are still run at least, and further ones only
   while a deadline of two poll timeouts has not passed, so the time spent when
   the key never arrives is unchanged.
-  ([#6982](https://github.com/matrix-org/matrix-rust-sdk/pulls/6982))
+  ([#6982](https://github.com/matrix-org/matrix-rust-sdk/pull/6982))
 - [**breaking**] The Profiles sliding sync extension (MSC4262) is now always
   enabled like the other extensions.
   `SyncServiceBuilder::with_profiles_extension` has been removed.
-  ([#6984](https://github.com/matrix-org/matrix-rust-sdk/pulls/6984))
+  ([#6984](https://github.com/matrix-org/matrix-rust-sdk/pull/6984))
 - Expose `TimelineEventFilter` and `TimelineEventCondition` in the FFI layer
   when the `uniffi` feature is enabled.
-  ([#6985](https://github.com/matrix-org/matrix-rust-sdk/pulls/6985))
+  ([#6985](https://github.com/matrix-org/matrix-rust-sdk/pull/6985))
 - Opening a thread timeline whose events are already in the event cache now
   looks up the related events of all thread events concurrently, instead of
   awaiting one event cache query per thread event. The related events are
   collected in the same order as before, so the timeline items are unchanged.
-  ([#6994](https://github.com/matrix-org/matrix-rust-sdk/pulls/6994))
+  ([#6994](https://github.com/matrix-org/matrix-rust-sdk/pull/6994))
 
 ### Fixed
 
 - Only report duplicate read receipts within the same receipt thread.
-  ([#6637](https://github.com/matrix-org/matrix-rust-sdk/pulls/6637))
+  ([#6637](https://github.com/matrix-org/matrix-rust-sdk/pull/6637))
 - `Timeline::mark_as_read` and `Timeline::send_single_receipt` now decide
   whether to send a read receipt based only on the real receipts the homeserver
   knows about, ignoring local-only implicit receipts. Both also avoid pointing a
@@ -181,28 +318,28 @@ No significant changes.
   from another user instead. Previously a receipt could be left behind unread
   messages when the user's own messages were the most recent, leaving the
   homeserver's push/badge count stuck.
-  ([#6837](https://github.com/matrix-org/matrix-rust-sdk/pulls/6837))
+  ([#6837](https://github.com/matrix-org/matrix-rust-sdk/pull/6837))
 - Joined child spaces whose parent space the user has left now appear at the top
   level if they have no other joined parent spaces.
-  ([#6858](https://github.com/matrix-org/matrix-rust-sdk/pulls/6858))
+  ([#6858](https://github.com/matrix-org/matrix-rust-sdk/pull/6858))
 - Fixed redacted messages not having thread summaries.
-  ([#6897](https://github.com/matrix-org/matrix-rust-sdk/pulls/6897))
+  ([#6897](https://github.com/matrix-org/matrix-rust-sdk/pull/6897))
 - Show the UTD error for events from `TimelineItemContent::from_event()` instead
   of the generic "Unsupported event".
-  ([#6898](https://github.com/matrix-org/matrix-rust-sdk/pulls/6898))
+  ([#6898](https://github.com/matrix-org/matrix-rust-sdk/pull/6898))
 - `Timeline::edit()` now keeps a local echo's thread or reply relation when
   replacing its content. The edited content is relation-free by type, and
   replacing the pending event's content wholesale used to detach it: editing a
   not-yet-sent thread reply made it go out as a top-level message.
-  ([#6936](https://github.com/matrix-org/matrix-rust-sdk/pulls/6936))
+  ([#6936](https://github.com/matrix-org/matrix-rust-sdk/pull/6936))
 - When the Timeline received an update from the Event Cache about an event
   removal, if the Timeline contained a local timeline item, it could have
   resulted in a broken mapping between the timeline items and the remote events.
   The consequences to that are numerous, but for instance, some timeline items
   could have been wrongly removed, or not removed when expected.
-  ([#6983](https://github.com/matrix-org/matrix-rust-sdk/pulls/6983))
+  ([#6983](https://github.com/matrix-org/matrix-rust-sdk/pull/6983))
 - Keep holding the permit while the encryption sync stream is running.
-  ([#7018](https://github.com/matrix-org/matrix-rust-sdk/pulls/7018))
+  ([#7018](https://github.com/matrix-org/matrix-rust-sdk/pull/7018))
 
 ## [0.18.0](https://github.com/matrix-org/matrix-rust-sdk/tree/0.18.0) - 2026-06-02
 
@@ -212,12 +349,12 @@ No significant changes.
   are now asynchronous so we can properly check if they are DMs on demand
   instead of trusting the pre-computed value. Some other related functions are
   now `async` too.
-  ([#6561](https://github.com/matrix-org/matrix-rust-sdk/pulls/6561))
+  ([#6561](https://github.com/matrix-org/matrix-rust-sdk/pull/6561))
 
 ### Fixed
 
 - Remove the ability to reply to live location events.
-  ([#6563](https://github.com/matrix-org/matrix-rust-sdk/pulls/6563))
+  ([#6563](https://github.com/matrix-org/matrix-rust-sdk/pull/6563))
 
 ## [0.17.0] - 2026-05-08
 

@@ -271,6 +271,64 @@ it without a server): the key of what the person said last may be on that device
 *Restore* takes that key on another device. A message the device cannot read then has its key fetched from the backup when
 it is met (`settings` in `backup.rs`), one after another; the SDK by itself fetches none.
 
+## What the server can read
+
+Whoever runs a homeserver reads everything keeper leaves there that is not end-to-end encrypted, in an encrypted room
+too. The server is not trusted to say which rooms those are (`keeper-core/src/account/sealed.rs`):
+
+- **A group made in keeper stays encrypted.** keeper remembers which it made, and by name which it asked for and the
+  server never confirmed. If the SDK or the server does not call such a group encrypted, no message, reply, file, edit or
+  approval goes there, and the person is told: whoever runs the server could read it, and what the others answer. What is
+  held for Undo when that happens stays held, says so, and waits in a table that an earlier keeper does not read. **Only this
+  device knows that**, and only while the person is signed in: another device of theirs, and this one after a sign-out,
+  believe the server until the group's encryption came.
+- **What waits in the queue goes out encrypted or not at all.** Before the queue is switched on, each such group with something
+  waiting is made to be encrypted for the SDK. If keeper cannot do that, or not read what waits, the whole account sends
+  nothing: that stands above the message field and is said to whoever sends, and it is tried again every quarter of a minute
+  (`sealed::start_sending`, `keep_trying`).
+- **What is not sent stays on this computer**, unless the room is known to be unencrypted (`drafts.rs`; next heading).
+- **The recovery key verifies no identity but the person's own**: one whose private key the server left out, or replaced, is
+  not taken for theirs.
+- **An invitation shares no history.** keeper asks for it itself and sends nobody the keys of earlier messages; the details of
+  a room say so under *Invite someone*. It takes the
+  ones that somebody else's client sends along with an invitation to the person.
+
+| What | Where it is at the server | Encrypted | Does the person know |
+| --- | --- | --- | --- |
+| Messages, captions, files and their names, edits | events of the room, the media store | in an encrypted room; the size of a file shows | yes |
+| Which message is answered, edited, or begins a thread | beside the encrypted text (`m.relates_to`) | no, as Matrix has it | no |
+| A reaction, its emoji | `m.reaction` | no, as Matrix has it | no |
+| A deletion | `m.room.redaction`; keeper gives no reason | no; it holds no words | no |
+| **A room's name and topic** | state of the room | **no, in an encrypted room too** | **no**: the dialog that makes a group says that the room is encrypted |
+| Who is in a room, who invited or removed whom | state of the room | no | no |
+| Pinned, archived, marked as unread | tags of the room, `m.marked_unread` | no | no |
+| Whom the person writes to directly | `m.direct`: people and rooms by their ids, written when a direct invitation is accepted | no | no |
+| What is muted | the account's push rules | no | no |
+| What was read, that somebody types | receipts, typing notices | no | yes: Incognito holds them back, but for the private mark of what was read |
+| Unsent text of a room known to be unencrypted | `dev.keeper.draft` in the room's account data | no; the room is not either | no |
+| The keys of messages, and the account's own | key backup and secret storage | with the recovery key | yes |
+| The name of the device | `keeper`, given at the sign-in | no | no |
+
+keeper sends no presence, sets no name or picture of the person, registers no pusher at a homeserver and asks it for no
+preview of a link. Held sends, a program's drafts, a thread's unsent text, the archive, the search and what is Incognito are
+on this computer alone.
+
+## What follows the person to their other devices
+
+- **From the account:** the rooms, their messages, what is pinned, archived, muted, read or marked as unread.
+- **Unsent text, only of a room known to be unencrypted.** Account data is the one place a homeserver keeps such a text for
+  other devices, and it is never end-to-end encrypted. In an encrypted room, in one keeper does not know enough of yet and in
+  a group it made encrypted, the text stays on this device. One function writes the event (`drafts::put`), for the composer,
+  Approvals and Undo alike, and it asks the server first whether the room is unencrypted *now*: somebody may have changed that
+  while the person was out of the room or keeper was closed.
+- **What an older keeper put there is taken back** (`account/unsent.rs`). Until companion E05 keeper did not look at whether the
+  room is encrypted. Whenever a sync tells of a room's draft or of its encryption, and once after the start, keeper reads what
+  the server holds now, keeps it here whole, and only then empties the server's. It becomes the room's draft where this device
+  has none; else, or longer than a draft may be, it is offered above the message field (*Edited on another device*). Where
+  the reading or the keeping fails nothing is emptied, and it is tried again. A device with an older keeper goes on writing its
+  text there until it is updated; keeper follows it, one look a second, and lets go of the text once that device sent it.
+- **Nothing else:** the settings, the archive, held sends and drafts of programs are each device's own.
+
 ## What is deleted is gone
 
 Every database keeper writes words into overwrites what is deleted from it (`overwrites_what_it_deletes` in `registry.rs`):
@@ -433,6 +491,11 @@ the package's: `nix build --no-link --print-out-paths nixpkgs#matrix-synapse`. W
 administrator reads it, and who asked it what from its own log. The driver is `keeperd/examples/messages_e2e/`; the log and
 the timings (`report.json`) stay in `src-tauri/target/messages-e2e/`. It is no part of CI.
 
+With `--older <driver>`, the same driver built from another version of keeper, two people's data is then opened by the two
+builds in turns, the older first: each has to find what the other left (its keys and backup, the rooms, a message that came
+while keeper was closed, one waiting in the queue, one held for Undo, a draft), and leaves the same again. That is how a
+change of matrix-sdk is proved, forward and back. A draft the older one left readable at the server is gone with the next.
+
 | Step | What it holds to |
 | --- | --- |
 | 1 | Sign-in by password, a wrong one leaving nothing; the first sync; the backup set up on a new account, whose own key then signs for its device |
@@ -443,7 +506,8 @@ the timings (`report.json`) stay in `src-tauri/target/messages-e2e/`. It is no p
 | 6 | A bridge's room, made up by its bot's own state: *not known yet* while only invited, then the network, by a sync and no other request; every act on it refused; a thread of it as a bridge reads one. A person's note opened again and again asks the server nothing. A room synced before keeper asked for bridges, known once a sync came; and keeper closed ten times while a sync keeps starting anew |
 | 7 | No receipt in the whole run before one is asked for: not for an open room, not for its thread. Then one, of the newest message, and a private one in Incognito. That only a window in front asks is the page's part, and its tests' |
 | 8 | A draft by `keeper-cli` over the real `keeperd`: refused while the socket is off or writes are refused; kept over a restart of keeperd, read by no program, and nothing at the server until the person sends it. Then it goes word for word as they read it, held for Undo like any message; a discarded one never goes |
-| 9 | After signing out: no secret, no store, no draft, no held message, not even as bytes `keeper.db` forgot. A late Undo or Send writes nothing back. Signed in again, the recovery key opens all that was said |
+| 9 | What is typed in the encrypted group and not sent: not at the server, in none of its files, and it is not even told; the same in a channel that is not encrypted follows the person |
+| 10 | After signing out: no secret, no store, no draft, no held message, not even as bytes `keeper.db` forgot. A late Undo or Send writes nothing back. Signed in again, the recovery key opens all that was said |
 | Logs | `keeper.log` as a person has it, and at `keeper_core=trace`: no message, no name or topic of a room, no person's or file's name, no password, token or recovery key. Ids of accounts, rooms and events are there |
 
 The first thing that is not so ends the run, with what was there instead. `--answers 100` only answers invitations, a

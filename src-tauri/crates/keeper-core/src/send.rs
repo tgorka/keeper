@@ -88,10 +88,11 @@ use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId};
 use matrix_sdk::send_queue::SendHandle;
 use matrix_sdk::sync::RoomUpdate;
 use matrix_sdk::{Room, RoomState};
-use matrix_sdk_ui::timeline::{EventTimelineItem, Timeline};
+use matrix_sdk_ui::timeline::{EventTimelineItem, SendTarget, Timeline, TimelineEventItemId};
 use mime::Mime;
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::account::sealed;
 use crate::error::SendError;
 
 /// What caused a content dispatch through the single send gate (AD-13).
@@ -228,7 +229,7 @@ async fn enqueue(
     thread: Option<&OwnedEventId>,
     answers: Option<&OwnedEventId>,
 ) -> Result<SendHandle, SendError> {
-    join_if_invited(timeline.room()).await?;
+    may_send(timeline.room()).await?;
     if let Some(root) = thread {
         let (relation, mentions) = in_thread(timeline, root, answers).await;
         message.relates_to = Some(Relation::Thread(relation));
@@ -250,7 +251,7 @@ async fn enqueue(
 /// The SDK, left to it, reads the thread from the room's copy of a message, and a
 /// deleted one says none: the SDK then makes that message the root of a thread of its
 /// own. An open thread can still show it, as with two threads in memory the SDK gives
-/// a deletion to whichever it finds first (matrix-sdk 0.19,
+/// a deletion to whichever it finds first (matrix-sdk 0.20,
 /// `event_cache/caches/aggregator.rs`). keeper knows the root and writes it.
 async fn in_thread(
     timeline: &Timeline,
@@ -293,7 +294,7 @@ async fn newest_in_thread(timeline: &Timeline, root: &OwnedEventId) -> OwnedEven
 /// The thread the room's copy of `event` says it is in: `None` when the room has no
 /// copy, `Some(None)` when that one says no thread, as a deleted one does.
 pub(crate) async fn said_thread(room: &Room, event: &EventId) -> Option<Option<OwnedEventId>> {
-    let (cache, _handles) = room.event_cache().await.ok()?;
+    let (cache, _handles) = crate::timeline::room_cache(room).await.ok()?;
     let copy = cache.find_event(event).await.ok()??;
     let said = copy.raw().deserialize().ok();
     Some(said.and_then(|said| thread_in(&said)))
@@ -423,13 +424,26 @@ async fn join_if_invited(room: &Room) -> Result<(), SendError> {
     Ok(())
 }
 
+/// What stands before every message, file and edit: the person is in `room`, and what
+/// they write is not to be read by its server where keeper made it encrypted
+/// ([`sealed`]). A reaction and a deletion hold no words, and go unencrypted into any
+/// room, as Matrix has them.
+async fn may_send(room: &Room) -> Result<(), SendError> {
+    // First, so that nothing is waited for between the join and the queue: a message that
+    // waited for the same join must not overtake the one before it.
+    sealed::check(room).await?;
+    join_if_invited(room).await
+}
+
 /// Join `room`; a sync that says meanwhile that the person is in it has done it.
 async fn join(room: &Room) -> Result<(), SendError> {
+    // Before, for the SDK's store drops the invitation with the join.
+    let invited_as = sealed::was_told(room).await;
     match room.join().await {
         Err(e) if room.state() != RoomState::Joined => Err(SendError::Dispatch(format!(
             "could not join the room you were invited to: {e}"
         ))),
-        _ => Ok(()),
+        _ => sealed::joined_anew(room, invited_as == Some(true)).await,
     }
 }
 
@@ -481,7 +495,7 @@ pub async fn submit_reply_to(
         let sent = enqueue(timeline, message, thread, Some(&event_id)).await;
         return sent.map(drop);
     }
-    join_if_invited(timeline.room()).await?;
+    may_send(timeline.room()).await?;
     let content = RoomMessageEventContentWithoutRelation::text_plain(text);
     // SOLE-REPLY-GATE: the one and only `Timeline::send_reply` call site (FR-41).
     timeline
@@ -543,6 +557,7 @@ pub async fn submit_edit(
     };
     let content =
         EditedContent::RoomMessage(RoomMessageEventContentWithoutRelation::text_plain(new_text));
+    may_send(timeline.room()).await?;
     // SOLE-EDIT-GATE: the one and only `Timeline::edit` call site (FR-41).
     timeline
         .edit(&item_id, content)
@@ -631,68 +646,44 @@ pub async fn redact(
     Ok(())
 }
 
-/// Re-drive an already-dispatched, wedged local echo (NOT a new dispatch).
-///
-/// Locates the timeline item whose `unique_id().0 == item_key`, takes its
-/// `local_echo_send_handle()`, and calls `unwedge()` — re-driving the *existing*
-/// request in place (same `unique_id`, no duplicate bubble). Because it feeds no
-/// new content, it does not touch the single-gate invariant.
-///
-/// The item may instead be this account's own message whose queued deletion
-/// the server refused: the SDK gives a redaction no `unwedge`, so its request
-/// is aborted (the message shows again) and the deletion is queued anew
-/// through [`redact`], the one redaction gate.
-pub async fn retry(timeline: &Timeline, item_key: &str) -> Result<(), SendError> {
+/// What waits on the item `item_key`: the account's own message on its way, or the
+/// deletion of one that was sent.
+async fn waiting(
+    timeline: &Timeline,
+    item_key: &str,
+) -> Result<(TimelineEventItemId, SendTarget), SendError> {
     let items = timeline.items().await;
-    let event = items
-        .iter()
-        .find(|item| item.unique_id().0 == item_key)
-        .and_then(|item| item.as_event())
-        .ok_or(SendError::EchoNotFound)?;
-    if let Some(handle) = event.local_echo_send_handle() {
-        handle
-            .unwedge()
-            .await
-            .map_err(|e| SendError::Dispatch(e.to_string()))?;
-        // The SDK stops a room's queue at any failed request and `unwedge`
-        // does not start it again: the person asked for the send, so the room
-        // sends again.
-        timeline.room().send_queue().set_enabled(true);
-        return Ok(());
-    }
-    let (handle, reason) = queued_redaction(timeline, event)
-        .await
-        .ok_or(SendError::EchoNotFound)?;
-    drop(items);
-    handle
-        .abort()
-        .await
-        .map_err(|e| SendError::Dispatch(e.to_string()))?;
-    // The SDK stops a room's queue at any failed request; the refused one is
-    // gone now, so the room sends again.
-    timeline.room().send_queue().set_enabled(true);
-    redact(timeline, item_key, reason.as_deref()).await
+    let item = items.iter().find(|item| item.unique_id().0 == item_key);
+    let event = item.and_then(|item| item.as_event());
+    let event = event.ok_or(SendError::EchoNotFound)?;
+    let target = if event.local_echo_send_handle().is_some() {
+        SendTarget::Event
+    } else if event.redaction_send_state().is_some() {
+        SendTarget::Redaction
+    } else {
+        return Err(SendError::EchoNotFound);
+    };
+    Ok((event.identifier(), target))
 }
 
-/// This account's queued deletion of `event` and its reason, while the send
-/// queue still holds it: the handle the timeline item does not expose.
-async fn queued_redaction(
-    timeline: &Timeline,
-    event: &matrix_sdk_ui::timeline::EventTimelineItem,
-) -> Option<(matrix_sdk::send_queue::SendRedactionHandle, Option<String>)> {
-    use matrix_sdk::send_queue::LocalEchoContent;
-    event.redaction_send_state()?;
-    let event_id = event.event_id()?;
-    let (echoes, _updates) = timeline.room().send_queue().subscribe().await.ok()?;
-    echoes.into_iter().find_map(|echo| match echo.content {
-        LocalEchoContent::Redaction {
-            redacts,
-            reason,
-            send_handle,
-            ..
-        } if redacts == event_id => Some((send_handle, reason)),
-        _ => None,
-    })
+/// Re-drive what waits on the item `item_key` after the server refused it (NOT a new
+/// dispatch): the account's own message, or the deletion of one that was sent.
+///
+/// The SDK sends the *existing* request again (same `unique_id`, no duplicate bubble; a
+/// deletion keeps its reason). It feeds no new content, so it does not touch the
+/// single-gate invariant.
+pub async fn retry(timeline: &Timeline, item_key: &str) -> Result<(), SendError> {
+    let (item, target) = waiting(timeline, item_key).await?;
+    sealed::check(timeline.room()).await?;
+    let again = timeline.retry_send(&item, target).await;
+    if !again.map_err(|e| SendError::Dispatch(e.to_string()))? {
+        // It went out, or was cancelled, a moment ago.
+        return Err(SendError::EchoNotFound);
+    }
+    // The SDK stops a room's queue when the server cannot be reached and does not start
+    // it again by itself: the person asked for the send, so the room sends again.
+    timeline.room().send_queue().set_enabled(true);
+    Ok(())
 }
 
 /// The sole media-dispatch gate (FR-41, AD-13, Story 3.7, FR-13): enqueue an
@@ -754,7 +745,7 @@ pub async fn submit_attachment(
             .map(|relation| serde_json::Map::from_iter([("m.relates_to".to_owned(), relation)])),
         ..AttachmentConfig::default()
     };
-    join_if_invited(timeline.room()).await?;
+    may_send(timeline.room()).await?;
     // SOLE-ATTACHMENT-GATE: the one and only `send_attachment` call site (FR-41 guard).
     timeline
         .room()
@@ -765,47 +756,24 @@ pub async fn submit_attachment(
     Ok(())
 }
 
-/// Cancel an in-flight (or queued) local echo by aborting its SDK send handle —
-/// best-effort, symmetric with [`retry`]'s `unwedge` (Story 3.7).
+/// Take back what waits on the item `item_key` — best-effort, symmetric with [`retry`]
+/// (Story 3.7).
 ///
-/// Locates the timeline item whose `unique_id().0 == item_key`, takes its
-/// `local_echo_send_handle()`, and calls `abort()`. `Ok(true)` means the send was
-/// aborted (the SDK emits a `CancelledLocalEvent` diff that removes the echo);
-/// `Ok(false)` means it had already been dispatched — a no-op that leaves the
-/// message sent. Feeds no new content, so it does not touch the single-gate rule.
-///
-/// On this account's own message whose deletion is still queued, it aborts
-/// the deletion instead: the message shows again, and the room's later sends,
-/// which wait behind a refused request, go on.
+/// A message that is not gone yet is taken off the queue (the SDK emits a
+/// `CancelledLocalEvent` diff that removes the echo); one that went out meanwhile stays
+/// sent, which is no error. On this account's own message whose deletion is still
+/// queued, the deletion is taken back instead: the message shows again. The room's
+/// later sends, which wait behind a refused request, go on. Feeds no new content, so it
+/// does not touch the single-gate rule.
 pub async fn cancel(timeline: &Timeline, item_key: &str) -> Result<(), SendError> {
-    let items = timeline.items().await;
-    let event = items
-        .iter()
-        .find(|item| item.unique_id().0 == item_key)
-        .and_then(|item| item.as_event())
-        .ok_or(SendError::EchoNotFound)?;
-    // Best-effort: `Ok(false)` (already dispatched) is not an error — the message
-    // simply stays sent, or deleted.
-    if let Some(handle) = event.local_echo_send_handle() {
-        handle
-            .abort()
-            .await
-            .map_err(|e| SendError::Upload(e.to_string()))?;
-        // A refused request stops the room's queue; the person took it away,
-        // so the room's later sends go on.
+    let (item, target) = waiting(timeline, item_key).await?;
+    let gone = timeline.abort_send(&item, target).await;
+    gone.map_err(|e| SendError::Dispatch(e.to_string()))?;
+    // The SDK stops a room's queue when the server cannot be reached; what the person
+    // took back may be what it stopped at. The account's own switch comes first.
+    if timeline.room().client().send_queue().is_enabled() {
         timeline.room().send_queue().set_enabled(true);
-        return Ok(());
     }
-    let (handle, _reason) = queued_redaction(timeline, event)
-        .await
-        .ok_or(SendError::EchoNotFound)?;
-    handle
-        .abort()
-        .await
-        .map_err(|e| SendError::Dispatch(e.to_string()))?;
-    // The SDK stops a room's queue at any failed request; the refused one is
-    // gone now, so the room sends again.
-    timeline.room().send_queue().set_enabled(true);
     Ok(())
 }
 

@@ -166,6 +166,19 @@ describe("the open room's people", () => {
     ]);
   });
 
+  it.each([
+    [true, /written after you invite them, and nothing from before/],
+    [false, /can also read what was written before/],
+  ])("says what somebody invited can read of before: encrypted %s", async (encrypted, reads) => {
+    await open({ ...ROOM, encrypted });
+    expect(screen.getByLabelText("Invite someone")).toHaveAccessibleDescription(reads);
+  });
+
+  it("promises nothing about before while it is not known", async () => {
+    await open(ROOM);
+    expect(screen.getByLabelText("Invite someone")).not.toHaveAccessibleDescription();
+  });
+
   it("offers the topic by its own permission", async () => {
     await open({ ...ROOM, canRename: false });
     expect(screen.queryByRole("button", { name: "Change the name" })).toBeNull();

@@ -1059,7 +1059,8 @@ fn ensure_outbox_columns(conn: &Connection) -> Result<(), CoreError> {
                 })?;
         }
     }
-    ensure_thread_outbox(conn, existing.iter().any(|c| c == "thread_root"))
+    ensure_thread_outbox(conn, existing.iter().any(|c| c == "thread_root"))?;
+    ensure_sealed_outbox(conn)
 }
 
 /// The held sends that go to a thread, or answer a message in one (Companion E05 S3),
@@ -1108,6 +1109,53 @@ fn ensure_thread_outbox(conn: &Connection, mixed: bool) -> Result<(), CoreError>
          COMMIT",
     )
     .map_err(failed)
+}
+
+/// The held sends that must not leave as things are ([`hold_back`], companion E05): their
+/// room was made here encrypted and its server says it is none, or keeper cannot make sure
+/// of it. In a table of their own for the reason [`ensure_thread_outbox`] has one: an
+/// earlier keeper does not know why they wait, and would send them unencrypted.
+fn ensure_sealed_outbox(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sealed_outbox(\
+            id TEXT PRIMARY KEY, \
+            account_id TEXT NOT NULL, \
+            room_id TEXT NOT NULL, \
+            body TEXT NOT NULL, \
+            held_at_ts INTEGER NOT NULL, \
+            dispatch_at_ts INTEGER NOT NULL, \
+            kind TEXT, \
+            line TEXT, \
+            reply_to TEXT, \
+            attachment TEXT, \
+            thread_root TEXT, \
+            stuck TEXT, \
+            taken_back INTEGER NOT NULL DEFAULT 0\
+        )",
+    )
+    .map_err(|e| CoreError::Internal(format!("could not ensure sealed outbox schema: {e}")))?;
+    // A build between marked them where they were.
+    let failed = |e| CoreError::Internal(format!("could not move what is held back: {e}"));
+    let marked = "stuck = 'not encrypted'";
+    let there = format!(
+        "SELECT EXISTS (SELECT 1 FROM outbox WHERE {marked}) \
+         OR EXISTS (SELECT 1 FROM thread_outbox WHERE {marked})"
+    );
+    let there: bool = conn
+        .query_row(&there, [], |row| row.get(0))
+        .map_err(failed)?;
+    if !there {
+        return Ok(());
+    }
+    let moved = MOVED_FROM.map(|(table, of_a_thread)| {
+        format!(
+            "INSERT OR IGNORE INTO sealed_outbox({HELD}, thread_root, taken_back, stuck) \
+                SELECT {HELD}, {of_a_thread}, stuck FROM {table} WHERE {marked}; \
+             DELETE FROM {table} WHERE {marked};"
+        )
+    });
+    conn.execute_batch(&format!("BEGIN IMMEDIATE; {} COMMIT", moved.concat()))
+        .map_err(failed)
 }
 
 /// The `settings` key holding the global Incognito default (Story 8.1). Stored as
@@ -4002,10 +4050,7 @@ pub fn set_outbox_stuck(
     id: &str,
     stuck: Option<HeldStuck>,
 ) -> Result<(), CoreError> {
-    let stored = stuck.map(|stuck| match stuck {
-        HeldStuck::AnsweredGone => "gone",
-        HeldStuck::AnsweredUnread => "unread",
-    });
+    let stored = stuck.map(stored_stuck);
     let conn = open(data_dir)?;
     for table in HELD_IN {
         conn.execute(
@@ -4015,6 +4060,57 @@ pub fn set_outbox_stuck(
         .map_err(|e| CoreError::Internal(format!("could not mark outbox row: {e}")))?;
     }
     Ok(())
+}
+
+fn stored_stuck(stuck: HeldStuck) -> &'static str {
+    match stuck {
+        HeldStuck::AnsweredGone => "gone",
+        HeldStuck::AnsweredUnread => "unread",
+        HeldStuck::NotEncrypted => "not encrypted",
+        HeldStuck::NotSure => "not sure",
+    }
+}
+
+/// The row `id` must not leave, for `why`, and an earlier keeper would send it: it goes to
+/// the table that one does not read ([`ensure_sealed_outbox`]), with its file where
+/// `attachment` says that is now. In one transaction: it is never in both, nor in none.
+pub fn hold_back(
+    data_dir: &Path,
+    id: &str,
+    why: HeldStuck,
+    attachment: Option<&HeldAttachment>,
+) -> Result<(), CoreError> {
+    let failed = |e| CoreError::Internal(format!("could not hold back outbox row: {e}"));
+    let attachment = attachment
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| CoreError::Internal(format!("could not write a held attachment: {e}")))?;
+    let mut conn = open(data_dir)?;
+    let moving = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(failed)?;
+    for (table, of_a_thread) in MOVED_FROM {
+        let copy = format!(
+            "INSERT INTO sealed_outbox({HELD}, thread_root, taken_back) \
+             SELECT {HELD}, {of_a_thread} FROM {table} WHERE id = ?1"
+        );
+        moving
+            .execute(&copy, rusqlite::params![id])
+            .map_err(failed)?;
+        moving
+            .execute(
+                &format!("DELETE FROM {table} WHERE id = ?1"),
+                rusqlite::params![id],
+            )
+            .map_err(failed)?;
+    }
+    moving
+        .execute(
+            "UPDATE sealed_outbox SET stuck = ?2, attachment = ?3 WHERE id = ?1",
+            rusqlite::params![id, stored_stuck(why), attachment],
+        )
+        .map_err(failed)?;
+    moving.commit().map_err(failed)
 }
 
 /// Remove a held-send row by its unique `id` (Story 8.3). Idempotent — deleting an
@@ -4035,11 +4131,13 @@ pub fn delete_outbox(data_dir: &Path, id: &str) -> Result<(), CoreError> {
 /// ([`list_taken_back`]).
 pub fn take_back(data_dir: &Path, id: &str) -> Result<(), CoreError> {
     let conn = open(data_dir)?;
-    conn.execute(
-        "UPDATE thread_outbox SET taken_back = 1 WHERE id = ?1",
-        rusqlite::params![id],
-    )
-    .map_err(|e| CoreError::Internal(format!("could not take back outbox row: {e}")))?;
+    for table in OF_THREADS {
+        conn.execute(
+            &format!("UPDATE {table} SET taken_back = 1 WHERE id = ?1"),
+            rusqlite::params![id],
+        )
+        .map_err(|e| CoreError::Internal(format!("could not take back outbox row: {e}")))?;
+    }
     Ok(())
 }
 
@@ -4053,11 +4151,12 @@ pub fn list_taken_back(
 ) -> Result<Vec<OutboxRow>, CoreError> {
     let asked = rusqlite::params![account_id, room_id, root];
     let only = "taken_back = 1 AND account_id = ?1 AND room_id = ?2 AND thread_root = ?3";
-    let select = format!("SELECT {HELD}, thread_root, stuck FROM thread_outbox WHERE {only}");
-    list_held(data_dir, &select, asked)
+    let of = OF_THREADS
+        .map(|table| format!("SELECT {HELD}, thread_root, stuck FROM {table} WHERE {only}"));
+    list_held(data_dir, &of.join(" UNION ALL "), asked)
 }
 
-/// Delete every row held for `account_id`, in both tables and taken back or not, and
+/// Delete every row held for `account_id`, in each table and taken back or not, and
 /// answer their ids: their staged files are named by them.
 pub fn delete_held_of(data_dir: &Path, account_id: &str) -> Result<Vec<String>, CoreError> {
     let failed = |e| CoreError::Internal(format!("could not delete account outbox rows: {e}"));
@@ -4074,31 +4173,44 @@ pub fn delete_held_of(data_dir: &Path, account_id: &str) -> Result<Vec<String>, 
     Ok(ids)
 }
 
-/// Drop what is held for threads of accounts that are not here any more: one signed out
-/// by a keeper that did not know the table. No text of an account outlives it.
+/// Drop what is held, for threads or held back, of accounts that are not here any more: one
+/// signed out by a keeper that did not know the table. No text of an account outlives it.
 pub fn forget_strange_threads(data_dir: &Path) -> Result<(), CoreError> {
     let conn = open(data_dir)?;
-    conn.execute(
-        "DELETE FROM thread_outbox WHERE account_id NOT IN (SELECT account_id FROM accounts)",
-        [],
-    )
-    .map_err(|e| CoreError::Internal(format!("could not clear thread outbox rows: {e}")))?;
+    for table in OF_THREADS {
+        let strange = "account_id NOT IN (SELECT account_id FROM accounts)";
+        conn.execute(&format!("DELETE FROM {table} WHERE {strange}"), [])
+            .map_err(|e| CoreError::Internal(format!("could not clear held rows: {e}")))?;
+    }
     Ok(())
 }
 
-/// Where held sends are: `outbox`, which every keeper reads, and what needs a thread.
-const HELD_IN: [&str; 2] = ["outbox", "thread_outbox"];
+/// Where held sends are: `outbox`, which every keeper reads, what needs a thread, and what
+/// is held back ([`hold_back`]).
+const HELD_IN: [&str; 3] = ["outbox", "thread_outbox", "sealed_outbox"];
 
-/// The columns both have, in the order [`map_outbox_row`] reads them.
+/// Where a row that is held back comes from, and its thread there and whether the person
+/// took it back: one that was is never sent, wherever it is.
+const MOVED_FROM: [(&str, &str); 2] = [
+    ("outbox", "NULL, 0"),
+    ("thread_outbox", "thread_root, taken_back"),
+];
+
+/// Those of them that name a thread, and keep what the person took back there.
+const OF_THREADS: [&str; 2] = ["thread_outbox", "sealed_outbox"];
+
+/// The columns all have, in the order [`map_outbox_row`] reads them.
 const HELD: &str = "id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, line, \
                     reply_to, attachment";
 
-/// The rows still held, those of both tables, that `only` leaves.
+/// The rows still held, those of every table, that `only` leaves.
 fn select_held(only: &str) -> String {
+    let [threads, sealed] = OF_THREADS.map(|table| {
+        format!("SELECT {HELD}, thread_root, stuck FROM {table} WHERE taken_back = 0 AND {only}")
+    });
     format!(
         "SELECT {HELD}, NULL, stuck FROM outbox WHERE {only} \
-         UNION ALL \
-         SELECT {HELD}, thread_root, stuck FROM thread_outbox WHERE taken_back = 0 AND {only}"
+         UNION ALL {threads} UNION ALL {sealed}"
     )
 }
 
@@ -4137,10 +4249,10 @@ pub fn held_row(data_dir: &Path, id: &str) -> Result<Option<OutboxRow>, CoreErro
 /// List every held-send row across all accounts, oldest first (Story 8.3), with what
 /// was taken back in threads: whose staged files are still needed.
 pub fn list_outbox_rows(data_dir: &Path) -> Result<Vec<OutboxRow>, CoreError> {
-    let select = format!(
-        "SELECT {HELD}, NULL, stuck FROM outbox \
-         UNION ALL SELECT {HELD}, thread_root, stuck FROM thread_outbox"
-    );
+    let [threads, sealed] =
+        OF_THREADS.map(|table| format!("SELECT {HELD}, thread_root, stuck FROM {table}"));
+    let select =
+        format!("SELECT {HELD}, NULL, stuck FROM outbox UNION ALL {threads} UNION ALL {sealed}");
     list_held(data_dir, &select, &[])
 }
 
@@ -4185,6 +4297,8 @@ fn map_outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRow> {
         stuck: match r.get::<_, Option<String>>(11)?.as_deref() {
             Some("gone") => Some(HeldStuck::AnsweredGone),
             Some("unread") => Some(HeldStuck::AnsweredUnread),
+            Some("not encrypted") => Some(HeldStuck::NotEncrypted),
+            Some("not sure") => Some(HeldStuck::NotSure),
             _ => None,
         },
     })
