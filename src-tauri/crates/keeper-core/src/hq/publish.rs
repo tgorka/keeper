@@ -161,7 +161,7 @@ impl Hq {
 
     /// `database` as this device holds it, linked or not, and where its
     /// documents wait.
-    fn held_domain(&self, database: &str) -> Option<(Source, PathBuf)> {
+    pub(super) fn held_domain(&self, database: &str) -> Option<(Source, PathBuf)> {
         let data_dir = self.data_dir().ok()?;
         let inner = lock(&self.inner);
         let (server, pairing) = (inner.server.as_ref()?, inner.pairing.as_ref()?);

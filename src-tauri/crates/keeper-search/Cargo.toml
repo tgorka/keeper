@@ -15,6 +15,8 @@ workspace = true
 [dependencies]
 keeper-graph-api = { path = "../keeper-graph-api" }
 keeper-ports = { path = "../keeper-ports" }
+# What a drive leaves out of its search (`left`).
+keeper-settings-api = { path = "../keeper-settings-api" }
 rusqlite = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

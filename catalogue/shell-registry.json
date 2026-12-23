@@ -377,6 +377,15 @@
           }
         },
         {
+          "id": "search",
+          "module": "app",
+          "component": "search",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
           "id": "model-providers",
           "module": "app",
           "component": "model-providers",

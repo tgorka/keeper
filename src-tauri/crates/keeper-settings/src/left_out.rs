@@ -1,0 +1,512 @@
+//! What a drive leaves out of the search (D-60), as a person sees and changes
+//! it: [`read`] lists the lines of its `drive/search.toml` with how many files
+//! each leaves out, and [`change`] writes a line as that person.
+//!
+//! The index reads the same row itself and goes by it (`keeper_search`): nothing
+//! here touches it, or a file. What waits for the link, and what the server
+//! refused, is as for every document this device publishes
+//! ([`crate::publish`]).
+
+use std::collections::HashMap;
+
+use keeper_paths::names::name_fold;
+use keeper_ports::{Replica, Source, CONFLICT};
+use keeper_settings_api::search::{is_temp, LeftOut, Reach, SearchDoc, SEARCH_KEY, TEMP};
+use keeper_settings_api::write::DomainKind;
+use keeper_settings_api::Refusal;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use ts_rs::TS;
+
+use crate::publish::{connected, held, refusal, save, NotPublished, Row, Target, TABLE};
+use crate::seed::row_text;
+use crate::SettingsError;
+
+/// What one drive leaves out of the search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SearchLeftOutVm {
+    pub domain: String,
+    pub display_name: String,
+    pub from: SearchLeftOutFrom,
+    /// `temp` first, then those of the document.
+    pub lines: Vec<SearchLeftOutLineVm>,
+    /// The megabytes up to which a file's meaning is read.
+    pub max_mb: u32,
+    /// Why it cannot be changed here, in a sentence; `null` when it can.
+    pub fixed: Option<String>,
+    /// What became of the last change, or what is wrong with the document.
+    pub said: Option<String>,
+    /// A change is on its way: this answer is about to be another.
+    pub saving: bool,
+    /// The folder that was asked about.
+    pub place: Option<SearchPlaceVm>,
+}
+
+/// Whose document the lines are of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum SearchLeftOutFrom {
+    /// The drive's own.
+    Drive,
+    /// The general domain's, which holds where a drive has none.
+    General,
+    /// Nobody's: only `temp` is left out.
+    Nobody,
+}
+
+/// What is left of a file for the search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum SearchLeaves {
+    Nothing,
+    /// Its name alone.
+    Name,
+    /// Its name and its words, and no meaning.
+    Words,
+    All,
+}
+
+impl From<Reach> for SearchLeaves {
+    fn from(reach: Reach) -> Self {
+        match reach {
+            Reach::Nothing => Self::Nothing,
+            Reach::Name => Self::Name,
+            Reach::Words => Self::Words,
+            Reach::Meaning => Self::All,
+        }
+    }
+}
+
+impl SearchLeaves {
+    fn reach(self) -> Reach {
+        match self {
+            Self::Nothing => Reach::Nothing,
+            Self::Name => Reach::Name,
+            Self::Words => Reach::Words,
+            Self::All => Reach::Meaning,
+        }
+    }
+}
+
+/// A folder, by its path in the drive, or a tag, as `tag:life/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SearchLeftOutLineVm {
+    pub line: String,
+    pub leaves: SearchLeaves,
+    /// The live files it stands for; `null` for a folder the drive does not
+    /// have.
+    pub files: Option<u32>,
+}
+
+/// One folder of the map.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SearchPlaceVm {
+    /// Its path in the drive, which its line is; empty for the drive itself.
+    pub folder: String,
+    pub leaves: SearchLeaves,
+    /// The folder above it that leaves it out already, and what that leaves.
+    pub above: Option<SearchLeftOutLineVm>,
+    pub files: u32,
+}
+
+/// One change of a drive's document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[ts(export)]
+pub enum SearchLeftOutChange {
+    /// `line` leaves this from now on; `all` takes the line out.
+    Line { line: String, leaves: SearchLeaves },
+    /// The largest file whose meaning is read.
+    MaxMb { max_mb: u32 },
+}
+
+/// The general domain's document, for a drive with none of its own.
+pub type General<'a> = Option<&'a dyn Replica>;
+
+/// A document as this device holds it.
+struct Held {
+    doc: SearchDoc,
+    from: SearchLeftOutFrom,
+    fault: Option<String>,
+}
+
+impl Held {
+    /// What a person sees as the drive's: what waits to be sent, else its row,
+    /// else the general domain's.
+    fn of(target: &Target<'_>, general: General<'_>) -> Result<Self, SettingsError> {
+        let own = match held(target.waiting, SEARCH_KEY)? {
+            Some(waiting) => Some(waiting.text),
+            None => Row::read(target.source, SEARCH_KEY)?.text,
+        };
+        let from = match own {
+            Some(_) => SearchLeftOutFrom::Drive,
+            None => SearchLeftOutFrom::General,
+        };
+        let Some(text) = own.or_else(|| general.and_then(text_in)) else {
+            return Ok(Self {
+                doc: SearchDoc::default(),
+                from: SearchLeftOutFrom::Nobody,
+                fault: None,
+            });
+        };
+        let read = SearchDoc::parse(&text);
+        Ok(Self {
+            fault: read.as_ref().err().map(|fault| {
+                format!(
+                    "{fault} It is not followed: what was left out before still is. A change \
+                     here writes a new one."
+                )
+            }),
+            doc: read.unwrap_or_default(),
+            from,
+        })
+    }
+}
+
+/// The rules `source`'s drive goes by; `None` where its document cannot be read
+/// or followed, and what was left out before still is. The index of the map
+/// reads them so itself; this is for keeper's other one, of a person's notes.
+#[must_use]
+pub fn rules(source: &Source, general: General<'_>) -> Option<SearchDoc> {
+    let own = Row::read(source, SEARCH_KEY).ok()?.text;
+    match own.or_else(|| general.and_then(text_in)) {
+        Some(text) => SearchDoc::parse(&text).ok(),
+        None => Some(SearchDoc::default()),
+    }
+}
+
+/// The document's text in the general domain's replica.
+fn text_in(replica: &dyn Replica) -> Option<String> {
+    let sql = "SELECT key, value, value_blob FROM config_values WHERE key = ?1";
+    let rows = replica.query(sql, &[json!(SEARCH_KEY)]).ok()?;
+    let row = rows.iter().find(|row| text(row, "key") == SEARCH_KEY)?;
+    row_text(row, |blob| replica.cached_blob(blob)).ok()
+}
+
+fn text<'a>(row: &'a Map<String, Value>, key: &str) -> &'a str {
+    row.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// What `target`, which a person calls `display_name`, leaves out; with `node`,
+/// the folder of the map that is its, and how it stands.
+///
+/// # Errors
+///
+/// This device's own copy does not read.
+pub fn read(
+    target: &Target<'_>,
+    display_name: &str,
+    general: General<'_>,
+    node: Option<&str>,
+) -> Result<SearchLeftOutVm, SettingsError> {
+    let held = Held::of(target, general)?;
+    let drive = Drive::of(target.source)?;
+    let mut lines: Vec<SearchLeftOutLineVm> = TEMP
+        .iter()
+        .map(|temp| (temp, drive.under(temp)))
+        // What live drives call it is shown where there is one.
+        .filter(|(temp, files)| **temp == TEMP[0] || files.is_some())
+        .map(|(temp, files)| SearchLeftOutLineVm {
+            line: (*temp).to_owned(),
+            leaves: SearchLeaves::Nothing,
+            files: files.or(Some(0)),
+        })
+        .collect();
+    for (line, reach) in held.doc.lines() {
+        lines.push(drive.line(target.source, line, reach)?);
+    }
+    let (said, saving) = said(target)?;
+    let place = match node {
+        Some(node) => drive.place(target.source, &held.doc, node)?,
+        None => None,
+    };
+    Ok(SearchLeftOutVm {
+        domain: target.source.database.clone(),
+        display_name: display_name.to_owned(),
+        from: held.from,
+        lines,
+        max_mb: held.doc.max_mb(),
+        fixed: fixed(target),
+        said: held.fault.or(said),
+        saving,
+        place,
+    })
+}
+
+/// Makes `change` of `target`'s document, which begins as what the drive goes by
+/// now. A sentence where nothing was written.
+///
+/// # Errors
+///
+/// It could not be written on this device.
+pub fn change(
+    target: &Target<'_>,
+    general: General<'_>,
+    change: &SearchLeftOutChange,
+    now_ms: i64,
+) -> Result<Option<String>, SettingsError> {
+    if let Some(fixed) = fixed(target) {
+        return Ok(Some(fixed));
+    }
+    let doc = Held::of(target, general)?.doc;
+    let next = match change {
+        SearchLeftOutChange::MaxMb { max_mb } => doc
+            .with_max_mb(*max_mb)
+            .ok_or("Not saved. The size must be a whole number of megabytes, 1 to 1024."),
+        SearchLeftOutChange::Line { line, leaves } => match LeftOut::of(line) {
+            None => Err(
+                "Not saved. Name a folder of the drive, as files/code, or a tag, as \
+                 tag:life/health.",
+            ),
+            Some(line) if line.tag().is_none() && is_temp(line.text()) => {
+                Err("temp is never searched, and no setting changes that.")
+            }
+            Some(line) => doc
+                .with(line, leaves.reach())
+                .ok_or("Not saved. The list is full."),
+        },
+    };
+    let text = match next {
+        Ok(next) => next.render(),
+        Err(why) => return Ok(Some(why.to_owned())),
+    };
+    if let Some(why) = refusal(target, SEARCH_KEY, &text) {
+        return Ok(Some(sentence(&why).to_owned()));
+    }
+    save(target, SEARCH_KEY, &text, now_ms)?;
+    Ok(None)
+}
+
+/// Why nobody at this device changes `target`'s document.
+fn fixed(target: &Target<'_>) -> Option<String> {
+    let why = match target.kind {
+        _ if target.removed => sentence(&NotPublished::DeviceRemoved),
+        DomainKind::General => sentence(&NotPublished::OperatorOnly),
+        DomainKind::Personal | DomainKind::Group => return None,
+    };
+    Some(why.to_owned())
+}
+
+/// What became of the last change made here, and whether it is on its way.
+fn said(target: &Target<'_>) -> Result<(Option<String>, bool), SettingsError> {
+    if held(target.waiting, SEARCH_KEY)?.is_some() {
+        return Ok(match connected(target.source) {
+            true => (Some("Saving…".to_owned()), true),
+            false => (
+                Some("Waiting. It is saved when this device is online.".to_owned()),
+                false,
+            ),
+        });
+    }
+    let writes = target.source.replica.row_writes(TABLE, SEARCH_KEY, None)?;
+    if !writes.pending.is_empty() {
+        return Ok((Some("Saving…".to_owned()), connected(target.source)));
+    }
+    let Some(refused) = writes.refused.first() else {
+        return Ok((None, false));
+    };
+    let why = match refused.rejection.code.as_str() {
+        CONFLICT => NotPublished::ChangedElsewhere,
+        code if code == Refusal::ConfigWriterRefused.code() => NotPublished::NotOwner,
+        _ => NotPublished::Refused,
+    };
+    Ok((Some(sentence(&why).to_owned()), false))
+}
+
+/// Why a change was not taken, in the words of this list.
+fn sentence(why: &NotPublished) -> &'static str {
+    match why {
+        NotPublished::NotOwner => {
+            "Not saved. Only the owner of this drive can change what it leaves out."
+        }
+        NotPublished::OperatorOnly => {
+            "Only the operator of your keeper server changes this list. It holds for every drive \
+             that has none of its own."
+        }
+        NotPublished::DeviceRemoved => {
+            "This device was removed from the server, so nothing can be changed here."
+        }
+        NotPublished::NamesDrive => {
+            "Not saved. The line names a drive, and shared settings may not."
+        }
+        NotPublished::ChangedElsewhere => {
+            "Not saved. The list was changed elsewhere first. This is how it stands; make your \
+             change again."
+        }
+        NotPublished::TooLong => "Not saved. The list is too long.",
+        _ => "Not saved. The server did not accept it.",
+    }
+}
+
+/// The folders of a domain's drives and how many live files each holds itself.
+struct Drive {
+    /// Each folder's parent and its name.
+    folders: HashMap<String, (String, String)>,
+    children: HashMap<String, Vec<String>>,
+    files: HashMap<String, u32>,
+}
+
+impl Drive {
+    fn of(source: &Source) -> Result<Self, SettingsError> {
+        let mut drive = Self {
+            folders: HashMap::new(),
+            children: HashMap::new(),
+            files: HashMap::new(),
+        };
+        let asked = [json!(source.database)];
+        let folders = "SELECT id, parent_id, name FROM files_entries \
+             WHERE domain = ?1 AND kind = 'dir' AND lifecycle = 'live'";
+        for row in rows(source, folders, &asked)? {
+            let (id, parent) = (text(&row, "id"), text(&row, "parent_id"));
+            if id != parent {
+                let beside = drive.children.entry(parent.to_owned()).or_default();
+                beside.push(id.to_owned());
+            }
+            let place = (parent.to_owned(), text(&row, "name").to_owned());
+            drive.folders.insert(id.to_owned(), place);
+        }
+        let files = "SELECT parent_id, count(*) AS files FROM files_entries \
+             WHERE domain = ?1 AND kind = 'file' AND lifecycle = 'live' GROUP BY parent_id";
+        for row in rows(source, files, &asked)? {
+            drive
+                .files
+                .insert(text(&row, "parent_id").to_owned(), number(&row, "files"));
+        }
+        Ok(drive)
+    }
+
+    fn below(&self, folder: &str) -> &[String] {
+        self.children.get(folder).map_or(&[], Vec::as_slice)
+    }
+
+    /// The live files under the folder `path`, in whichever of the domain's
+    /// drives has it; `None` where none does.
+    fn under(&self, path: &str) -> Option<u32> {
+        let roots = self
+            .folders
+            .iter()
+            .filter(|(id, (parent, _))| id == &parent);
+        let mut at: Vec<&str> = roots.map(|(id, _)| id.as_str()).collect();
+        for name in path.split('/').map(name_fold) {
+            at = at
+                .iter()
+                .flat_map(|folder| self.below(folder))
+                .filter(|id| {
+                    let own = self.folders.get(*id);
+                    own.is_some_and(|(_, own)| name_fold(own) == name)
+                })
+                .map(String::as_str)
+                .collect();
+        }
+        (!at.is_empty()).then(|| self.count(at))
+    }
+
+    fn count<'a>(&'a self, mut at: Vec<&'a str>) -> u32 {
+        let mut files = 0_u32;
+        // A folder has one parent, so no more are met than there are.
+        for _ in 0..self.folders.len() {
+            let Some(folder) = at.pop() else { break };
+            files = files.saturating_add(self.files.get(folder).copied().unwrap_or_default());
+            at.extend(self.below(folder).iter().map(String::as_str));
+        }
+        files
+    }
+
+    fn line(
+        &self,
+        source: &Source,
+        line: &LeftOut,
+        reach: Reach,
+    ) -> Result<SearchLeftOutLineVm, SettingsError> {
+        let files = match line.tag() {
+            None => self.under(line.text()),
+            Some(tag) => {
+                let sql = "SELECT count(*) AS files FROM kg_file_refs r \
+                     JOIN files_entries e ON e.id = r.entry_id \
+                     WHERE r.graph = ?1 AND e.kind = 'file' AND e.lifecycle = 'live' AND EXISTS \
+                     (SELECT 1 FROM kg_node_tags nt JOIN kg_tags t ON t.id = nt.tag_id \
+                      WHERE nt.graph = r.graph AND nt.node_id = r.node_id \
+                      AND (t.text = ?2 OR substr(t.text, 1, length(?2) + 1) = ?2 || '/'))";
+                let found = rows(source, sql, &[json!(source.database), json!(tag)])?;
+                Some(found.first().map_or(0, |row| number(row, "files")))
+            }
+        };
+        Ok(SearchLeftOutLineVm {
+            line: line.text().to_owned(),
+            leaves: reach.into(),
+            files,
+        })
+    }
+
+    /// The folder of the drive that the map's `node` is; `None` where it is
+    /// none.
+    fn place(
+        &self,
+        source: &Source,
+        doc: &SearchDoc,
+        node: &str,
+    ) -> Result<Option<SearchPlaceVm>, SettingsError> {
+        let sql = "SELECT entry_id FROM kg_file_refs WHERE graph = ?1 AND node_id = ?2";
+        let found = rows(source, sql, &[json!(source.database), json!(node)])?;
+        let entries = found.iter().map(|row| text(row, "entry_id"));
+        let Some(folder) = entries
+            .into_iter()
+            .find(|id| self.folders.contains_key(*id))
+        else {
+            return Ok(None);
+        };
+        let mut names: Vec<&str> = Vec::new();
+        let mut at = folder;
+        for _ in 0..self.folders.len() {
+            match self.folders.get(at) {
+                Some((parent, name)) if parent != at => {
+                    names.push(name);
+                    at = parent;
+                }
+                _ => break,
+            }
+        }
+        names.reverse();
+        let path = names.join("/");
+        let above = match doc.above(&path) {
+            Some((line, reach)) => Some(self.line(source, line, reach)?),
+            None => None,
+        };
+        Ok(Some(SearchPlaceVm {
+            leaves: doc.folder(&path).into(),
+            above,
+            files: self.count(vec![folder]),
+            folder: path,
+        }))
+    }
+}
+
+/// Rows of the replica; a table it has not is one with no rows.
+fn rows(
+    source: &Source,
+    sql: &str,
+    params: &[Value],
+) -> Result<Vec<Map<String, Value>>, SettingsError> {
+    match source.replica.query(sql, params) {
+        Err(error) if error.to_string().contains("no such table") => Ok(Vec::new()),
+        rows => Ok(rows?),
+    }
+}
+
+fn number(row: &Map<String, Value>, key: &str) -> u32 {
+    let number = row.get(key).and_then(Value::as_u64).unwrap_or_default();
+    u32::try_from(number).unwrap_or(u32::MAX)
+}

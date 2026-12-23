@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
 use keeper_graph_api::{GraphSearchIndexVm, GraphSearchState, SearchQuestion, SearchRanking};
-use keeper_ports::{LinkState, Source};
+use keeper_ports::{LinkState, Replica, Source};
 use rusqlite::{Connection, InterruptHandle};
 
 use crate::encoder::{Encoder, Mail};
@@ -21,6 +21,8 @@ use crate::{rank, Clock, Domain, Lease, Texts};
 pub struct Drive {
     pub server: String,
     pub source: Source,
+    /// The general domain's, for what the drive leaves out ([`crate::left`]).
+    pub default: Option<Arc<dyn Replica>>,
     pub file: PathBuf,
     pub texts: Arc<dyn Texts>,
     pub encoder: Option<Arc<Encoder>>,
@@ -318,6 +320,7 @@ impl Drive {
         let drive = Self {
             server: domain.server,
             source: domain.source,
+            default: domain.default,
             readers: Readers::new(domain.file.clone()),
             file: domain.file,
             texts: domain.texts,

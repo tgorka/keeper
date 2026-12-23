@@ -64,7 +64,7 @@ impl Ideas {
     }
 
     /// What it was given since this was last asked, in the order of the words.
-    fn given(&self) -> Vec<String> {
+    pub fn given(&self) -> Vec<String> {
         let mut given = std::mem::take(&mut *self.given.lock().expect("given"));
         given.sort();
         given

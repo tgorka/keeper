@@ -167,6 +167,7 @@ import {
   ACTION_DIALOG,
   came,
   FEATURE_STONE,
+  LEAVE_OUT,
   RELATION_NOTE,
   usePressed,
   WATER_INSPECTOR,
@@ -1465,7 +1466,8 @@ export default function RiverView({
         : rows,
     );
   }, []);
-  const ActionDialog = usePressed(ACTION_DIALOG, actionDialog !== null, {
+  const dialog = actionDialog?.kind === "leave-out" ? LEAVE_OUT : ACTION_DIALOG;
+  const ActionDialog = usePressed(dialog, actionDialog !== null, {
     close: () => setActionDialog(null),
     refuse: (sentence) => setRefusal(sentence),
     until: "press",
@@ -3233,7 +3235,11 @@ export default function RiverView({
       parentTitle: node.title,
       places: atlas === null ? [] : onMap(atlas.foldersOf(node.id)),
     });
-  const change = (kind: "rename" | "delete", node: GraphRiverNodeVm, places?: readonly Place[]) => {
+  const change = (
+    kind: "rename" | "delete" | "leave-out",
+    node: GraphRiverNodeVm,
+    places?: readonly Place[],
+  ) => {
     const at = places ?? (atlas === null ? [] : onMap(atlas.placesOf(node.id)));
     setActionDialog(
       kind === "rename"
@@ -3300,6 +3306,17 @@ export default function RiverView({
     frame?.path[0]?.id === node.id
       ? []
       : [
+          ...(shell?.leftOut && node.kind === "Collection"
+            ? [
+                {
+                  kind: "item" as const,
+                  id: `leave-out-${id}`,
+                  label: "Leave out of the search…",
+                  icon: <Search className="size-3.5" />,
+                  onSelect: () => change("leave-out", node),
+                },
+              ]
+            : []),
           {
             kind: "item",
             id: `rename-${id}`,
@@ -4030,6 +4047,7 @@ export default function RiverView({
             client={client}
             domain={atlas.drives[0]}
             filesShell={shell?.files}
+            leftOut={shell?.leftOut}
             onClose={() => setActionDialog(null)}
             onComplete={(outcome) => {
               const left = settleOutcome(outcome);

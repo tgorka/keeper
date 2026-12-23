@@ -80,6 +80,8 @@ import type { RecordingAudioSetupVm } from "./gen/RecordingAudioSetupVm";
 import type { RecordingAudioStartVm } from "./gen/RecordingAudioStartVm";
 import type { ReleaseCheckVm } from "./gen/ReleaseCheckVm";
 import type { ReleaseMode } from "./gen/ReleaseMode";
+import type { SearchLeftOutChange } from "./gen/SearchLeftOutChange";
+import type { SearchLeftOutVm } from "./gen/SearchLeftOutVm";
 import type { SignInLinkVm } from "./gen/SignInLinkVm";
 import type { SyncNowVm } from "./gen/SyncNowVm";
 import type { TelemetryConsentVm } from "./gen/TelemetryConsentVm";
@@ -8497,6 +8499,29 @@ export async function settingsPublication(
   text: string,
 ): Promise<SettingsPublicationVm | null> {
   return await invoke<SettingsPublicationVm | null>("settings_publication", { file, text });
+}
+
+/**
+ * What each drive of this device leaves out of the search, or `domain`'s alone, with how many files
+ * each line leaves out; with `node` how the folder of its map stands.
+ */
+export async function searchLeftOut(
+  domain: string | null,
+  node: string | null,
+): Promise<SearchLeftOutVm[]> {
+  return await invoke<SearchLeftOutVm[]>("search_left_out", { domain, node });
+}
+
+/**
+ * The person's change of what `domain` leaves out: how it stands then; `null` for a drive this
+ * device does not hold. It deletes no file.
+ */
+export async function searchLeaveOut(
+  domain: string,
+  change: SearchLeftOutChange,
+  node: string | null,
+): Promise<SearchLeftOutVm | null> {
+  return await invoke<SearchLeftOutVm | null>("search_leave_out", { domain, change, node });
 }
 
 /**

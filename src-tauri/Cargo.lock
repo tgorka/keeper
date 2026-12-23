@@ -4969,6 +4969,7 @@ dependencies = [
  "keeper-kce",
  "keeper-ports",
  "keeper-replica",
+ "keeper-settings-api",
  "keeper-testkit",
  "rusqlite",
  "rustix",
@@ -5019,6 +5020,7 @@ dependencies = [
 name = "keeper-settings-api"
 version = "0.14.4"
 dependencies = [
+ "keeper-graph-protocol",
  "keeper-paths",
  "regex",
  "serde",

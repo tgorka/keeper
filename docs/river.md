@@ -26,6 +26,8 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   shows the number and sets high, normal or low (20, 50, 80); a stone's Sort says what follows the priority.
 - **One module is one stone.** Folders that say they are the same module (`keeper:module`) stand as one, whatever each
   drive calls them; so do folders of one name. The stone has the first drive's title and the lowest number.
+- **Leave out of the search…** in a stone's menu says how its folder is searched: in full, by its words or by its name.
+  It deletes nothing; what it means is in [search.md](search.md#what-is-left-out).
 - **Pin** what stands in the river with the control at its head or `P`, a file from its menu. Five flags fit. A slot keeps
   its place when another empties; right click a flag to move it or take it down.
 - **Back and Forward** are the arrows before the path, `Alt ←` and `Alt →`, `[` and `]`, or the mouse's own buttons. They
