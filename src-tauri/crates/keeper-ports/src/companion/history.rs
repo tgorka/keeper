@@ -134,6 +134,12 @@ pub trait Drives: Send + Sync {
     fn drive(&self, id: &str) -> Option<DriveFacts> {
         self.drives().into_iter().find(|drive| drive.id == id)
     }
+    /// Whether the drive `id` names may still be opened: it is this person's, and
+    /// this device has not got to it yet since keeper started. One that
+    /// [`Self::drive`] does not find is not here only when this is `false`.
+    fn opening(&self, _id: &str) -> bool {
+        false
+    }
     /// Whether this device keeps a file at `path`, relative to the drive `id`
     /// names, written there yet or not: what is written where it does not
     /// stays here alone. Ask it for the very file about to be written: a

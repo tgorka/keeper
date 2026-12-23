@@ -43,6 +43,8 @@ tracing = { workspace = true }
 # contract for the ids of the slot the module hosts (Files' header).
 keeper-runtime-api = { path = "../keeper-runtime-api", optional = true }
 keeper-app-api = { path = "../keeper-app-api", optional = true, features = ["catalogue"] }
+# The port the graph's levels read a file's text through.
+keeper-graph-api = { path = "../keeper-graph-api", optional = true }
 # A put's inline bytes (`content`, story 123.7): base64 in its input.
 base64 = { workspace = true, optional = true }
 
@@ -55,6 +57,7 @@ module = [
     "dep:keeper-runtime-api",
     "dep:keeper-app-api",
     "dep:base64",
+    "dep:keeper-graph-api",
 ]
 
 # Write-back (119.2): a drive folder is checked and walked through one open

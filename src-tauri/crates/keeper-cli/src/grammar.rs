@@ -1090,6 +1090,7 @@ mod tests {
                 "find",
                 "history",
                 "inspect",
+                "level",
                 "neighbours",
                 "outline",
                 "pending",

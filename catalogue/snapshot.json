@@ -2101,6 +2101,11 @@
                 "type": "string"
               },
               {
+                "const": "starting",
+                "description": "keeper has not opened a chosen drive yet, as for a while after it\nstarts: what ended meanwhile is kept once it has.",
+                "type": "string"
+              },
+              {
                 "const": "keeping",
                 "description": "Conversations are kept as chosen.",
                 "type": "string"
@@ -2273,6 +2278,11 @@
               {
                 "const": "not_chosen",
                 "description": "The person has not chosen what is kept.",
+                "type": "string"
+              },
+              {
+                "const": "starting",
+                "description": "keeper has not opened a chosen drive yet, as for a while after it\nstarts: what ended meanwhile is kept once it has.",
                 "type": "string"
               },
               {
@@ -2501,6 +2511,11 @@
               {
                 "const": "not_chosen",
                 "description": "The person has not chosen what is kept.",
+                "type": "string"
+              },
+              {
+                "const": "starting",
+                "description": "keeper has not opened a chosen drive yet, as for a while after it\nstarts: what ended meanwhile is kept once it has.",
                 "type": "string"
               },
               {
@@ -3311,6 +3326,11 @@
                 "type": "string"
               },
               {
+                "const": "starting",
+                "description": "keeper has not opened a chosen drive yet, as for a while after it\nstarts: what ended meanwhile is kept once it has.",
+                "type": "string"
+              },
+              {
                 "const": "keeping",
                 "description": "Conversations are kept as chosen.",
                 "type": "string"
@@ -3518,6 +3538,11 @@
               {
                 "const": "not_chosen",
                 "description": "The person has not chosen what is kept.",
+                "type": "string"
+              },
+              {
+                "const": "starting",
+                "description": "keeper has not opened a chosen drive yet, as for a while after it\nstarts: what ended meanwhile is kept once it has.",
                 "type": "string"
               },
               {
@@ -12126,6 +12151,256 @@
         "domain": "/target"
       },
       "summary": "look up one node, edge or content",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/node"
+        ],
+        "words": [
+          "graph",
+          "level"
+        ]
+      },
+      "concise": [
+        "/ok"
+      ],
+      "effect": "read",
+      "id": "graph.level",
+      "input": {
+        "$defs": {
+          "Target": {
+            "additionalProperties": false,
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "`graph.level`: one node at the level its caller names, with its members\nbeside it, from this device's rows as they are now.",
+        "properties": {
+          "after": {
+            "description": "The page cursor the previous page answered (`next`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "chars": {
+            "default": 4000,
+            "description": "The most characters of text of a page: 1 to 32000.",
+            "type": "integer"
+          },
+          "level": {
+            "description": "0: one sentence, what it is. 1: an overview, what is in it. 2: the\nthing itself, a file's text or the notes written on it.",
+            "type": "integer"
+          },
+          "limit": {
+            "default": 20,
+            "description": "The most members of a page: 0 (none) to 50.",
+            "type": "integer"
+          },
+          "node": {
+            "description": "The node; the domain's root when absent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/Target"
+          }
+        },
+        "required": [
+          "target",
+          "level"
+        ],
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "GraphLevelMemberVm": {
+            "properties": {
+              "generated": {
+                "type": "boolean"
+              },
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/$defs/GraphLevelState"
+              },
+              "text": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "title",
+              "state",
+              "generated"
+            ],
+            "type": "object"
+          },
+          "GraphLevelNodeVm": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "link": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "title",
+              "link"
+            ],
+            "type": "object"
+          },
+          "GraphLevelState": {
+            "oneOf": [
+              {
+                "enum": [
+                  "current"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "stale",
+                "type": "string"
+              },
+              {
+                "const": "unchecked",
+                "type": "string"
+              },
+              {
+                "const": "missing",
+                "type": "string"
+              },
+              {
+                "const": "members",
+                "type": "string"
+              },
+              {
+                "const": "none",
+                "type": "string"
+              },
+              {
+                "const": "unreadable",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "properties": {
+          "count": {
+            "type": "integer"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "generated": {
+            "type": "boolean"
+          },
+          "level": {
+            "type": "integer"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/$defs/GraphLevelMemberVm"
+            },
+            "type": "array"
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node": {
+            "$ref": "#/$defs/GraphLevelNodeVm"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/$defs/GraphLevelState"
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ok",
+          "domain",
+          "revision",
+          "node",
+          "level",
+          "state",
+          "generated",
+          "members",
+          "count"
+        ],
+        "type": "object"
+      },
+      "page": {
+        "cursor": "/after",
+        "limit": "/limit",
+        "next": "/next"
+      },
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "what a node is at level 0 (a sentence), 1 (an overview) or 2 (its text), whether that is current, and its members with their sentences, from this device's replica",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],

@@ -183,6 +183,8 @@ struct Inner {
     documents: Option<crate::ui::DocumentReader>,
     /// This composition's search index, where it keeps one.
     search: Option<Arc<dyn api::SearchIndex>>,
+    /// What reads a file's text for `graph.level`.
+    texts: Option<Arc<dyn api::EntryTexts>>,
 }
 
 /// The facade the graph's handlers are given: one method per verb, each
@@ -264,6 +266,20 @@ impl GraphModule {
         documents: Option<crate::ui::DocumentReader>,
         search: Option<Arc<dyn api::SearchIndex>>,
     ) -> Self {
+        Self::composed(config, domains, documents, search, None)
+    }
+
+    /// [`GraphModule::searching`] with what reads a file's text, which
+    /// `graph.level` answers a file's levels from; without it such a level is
+    /// `unreadable`.
+    #[must_use]
+    pub fn composed(
+        config: GraphConfig,
+        domains: Vec<DomainBinding>,
+        documents: Option<crate::ui::DocumentReader>,
+        search: Option<Arc<dyn api::SearchIndex>>,
+        texts: Option<Arc<dyn api::EntryTexts>>,
+    ) -> Self {
         Self {
             facade: Arc::new(GraphFacade {
                 inner: Arc::new(Inner {
@@ -271,6 +287,7 @@ impl GraphModule {
                     domains,
                     documents,
                     search,
+                    texts,
                 }),
             }),
         }
@@ -360,6 +377,7 @@ impl Module for GraphModule {
         bind!(b, f, read, "graph.view_node", view_node);
         bind!(b, f, read, "graph.find", find);
         bind!(b, f, read, "graph.vocabulary", vocabulary);
+        bind!(b, f, read, "graph.level", level);
         // `graph.search` and `graph.cypher` read who calls: one place among
         // those that run is the person's.
         let facade = Arc::clone(f);
@@ -1340,6 +1358,14 @@ impl GraphFacade {
     pub async fn vocabulary(&self, _: &Read, input: api::Vocabulary) -> Reply {
         let (_, source) = self.bound(&input.target)?;
         reading(move || crate::vocabulary::vocabulary(&source)).await
+    }
+
+    /// `graph.level`: one node at the level named, with its members, from
+    /// the domain's replica; a file's text through the files module's rules.
+    pub async fn level(&self, _: &Read, input: api::Level) -> Reply {
+        let (_, source) = self.bound(&input.target)?;
+        let texts = self.inner.texts.clone();
+        reading(move || crate::level::level(&source, &input, texts.as_deref())).await
     }
 
     /// `graph.watch` (RJ/AD-3, KD/AD-9): a tick after each commit that
