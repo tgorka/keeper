@@ -3733,7 +3733,7 @@ pub async fn room_set_topic(
         .accounts
         .room_set_topic(&account_id, &room_id, &topic)
         .await
-        .map_err(to_ipc_error)
+        .map_err(crate::rooms_ipc::said)
 }
 
 /// `/invite`: invite a Matrix user to the room (Story 100.5). A refusal is
@@ -3749,7 +3749,7 @@ pub async fn room_invite(
         .accounts
         .room_invite(&account_id, &room_id, &user_id)
         .await
-        .map_err(to_ipc_error)
+        .map_err(crate::rooms_ipc::said)
 }
 
 /// `/leave`, after the person confirmed it: leave the room (Story 100.5). A

@@ -31,10 +31,10 @@
 //! `Accounts::room_set_topic`, `room_invite` and `room_leave`. Nothing here
 //! speaks Matrix: it only decides.
 
-use matrix_sdk::ruma::UserId;
-
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+
+use crate::account::rooms::person_at;
 
 /// The one sentence the empty state and `/help` both teach, because rule 4 is
 /// the only part of this surface a person cannot guess from the menu.
@@ -508,7 +508,7 @@ fn act(spec: &CommandSpec, args: Option<&str>) -> Resolution {
         ("plain", Some(text)) => Resolution::Text(text.to_string()),
         ("shrug", Some(text)) => Resolution::Text(format!("{SHRUG} {text}")),
         ("shrug", None) => Resolution::Text(SHRUG.to_string()),
-        ("invite", Some(user)) if UserId::parse(user).is_err() => Resolution::Refusal {
+        ("invite", Some(user)) if person_at(user).is_none() => Resolution::Refusal {
             reason: RefusalReason::NotAMatrixId,
             message: format!(
                 "/invite needs a Matrix id like @name:server, and \"{user}\" is not one. Nothing \

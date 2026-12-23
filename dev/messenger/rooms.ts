@@ -89,6 +89,7 @@ export const roomHandlers: Handlers = {
       total: people.length,
       found: those.length,
       complete: true,
+      settled: true,
       network: kind === "bridged" ? "Slack" : null,
       name,
       topic: "Who brings what, and when we leave.",

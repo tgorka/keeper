@@ -53,6 +53,21 @@ describe("chatCommandHost", () => {
     expect(reportFrontendError).toHaveBeenCalledTimes(2);
   });
 
+  it("says Rust's own reason where it gave one, and no other failure's words", async () => {
+    const refused = (code: string, message: string) =>
+      chatCommandHost({
+        setTopic: () => Promise.reject({ code, message, accountId: null, retriable: false }),
+        invite: vi.fn(),
+        askLeave: vi.fn(),
+      })({ name: "topic", args: "Friday" });
+    const bridged = "This room is Slack's: its topic is changed there.";
+    expect((await refused("unsupported", bridged))?.message).toBe(bridged);
+    expect((await refused("sendFailed", "The server refused it."))?.message).toBe(
+      "The server refused it.",
+    );
+    expect((await refused("internal", "room not found"))?.message).toBe(CHAT_TOPIC_FAILED);
+  });
+
   it("only asks before leaving", async () => {
     const { deps, run } = host();
     expect(await run({ name: "leave", args: null })).toBeNull();

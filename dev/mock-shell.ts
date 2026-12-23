@@ -10715,7 +10715,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     String(payload.userId) === "@refused:example.org"
       ? Promise.reject({
           code: "sendFailed",
-          message: "could not send the message: M_FORBIDDEN",
+          message: `${payload.userId} was not invited. The server refused it: that person takes no invitations.`,
           accountId: null,
           retriable: true,
         })

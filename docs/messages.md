@@ -102,8 +102,12 @@ operation for any of it.
   levels, right by right: the name and the topic are two, `canRename` and `canSetTopic`. Only that is offered. It is no subscription: the page asks this device first and, with `ask`, the server
   once after, and again when the timeline shows an item that is no message.
 - **A bridge's room** shows the same people and offers no change; a removal or a new name is refused in
-  Rust too, naming the network where it is done. The sync asks for no bridge's state, so `rooms.rs` asks the server for it: once a run
-  for the list, and before each act. Until it was asked, nothing is offered.
+  Rust too, naming the network where it is done. Whose room it is has three answers, `bridged` in `rooms.rs`: a network's, Matrix's
+  own, or not known. What is not known is not changed: the details offer nothing, say why (`settled`) and can ask again.
+- **Inviting and the topic** go the same way whether they are asked for in the details, by `/invite` and `/topic`, or by
+  another try after a group was made (`room_invite`, `room_set_topic`): the same checks, the same bound, Rust's sentence.
+- **A name is its owner's to choose.** `who.tsx` draws it cleaned by `plain` (`src/lib/people/people.ts`), kept to
+  itself, and never without the address, which stands from the left in a type of one width and is in each label.
 - An address is copied as a note's `handles` writes it (`matrix:u/ana:example.org`), and `room_create` reads that form
   as well as the bare id.
 

@@ -4401,49 +4401,6 @@ impl AccountManager {
         })
     }
 
-    /// Change `room_id`'s topic, as the person typed it after `/topic` (Story
-    /// 100.5). A refusal from the server is logged at WARN with the room and
-    /// the error, and returned for the composer's sentence (R381).
-    pub async fn room_set_topic(
-        &self,
-        account_id: &str,
-        room_id: &str,
-        topic: &str,
-    ) -> Result<(), CoreError> {
-        let parsed = RoomId::parse(room_id).map_err(|_| TimelineError::RoomNotFound)?;
-        let room = self.room_for(account_id, &parsed).await?;
-        room.set_room_topic(topic).await.map_err(|error| {
-            tracing::warn!(account_id = %account_id, room_id = %parsed, error = %error, "slash command: the topic was not changed");
-            SendError::Dispatch(error.to_string())
-        })?;
-        tracing::info!(account_id = %account_id, room_id = %parsed, "room topic changed");
-        Ok(())
-    }
-
-    /// Invite `user_id` to `room_id`, as the person typed it after `/invite`
-    /// (Story 100.5). An id that does not parse is refused before anything is
-    /// sent; a refusal from the server is logged at WARN and returned (R381).
-    pub async fn room_invite(
-        &self,
-        account_id: &str,
-        room_id: &str,
-        user_id: &str,
-    ) -> Result<(), CoreError> {
-        let parsed = RoomId::parse(room_id).map_err(|_| TimelineError::RoomNotFound)?;
-        let user = matrix_sdk::ruma::UserId::parse(user_id).map_err(|_| {
-            CoreError::Unsupported(format!(
-                "\"{user_id}\" is not a Matrix id like @name:server."
-            ))
-        })?;
-        let room = self.room_for(account_id, &parsed).await?;
-        room.invite_user_by_id(&user).await.map_err(|error| {
-            tracing::warn!(account_id = %account_id, room_id = %parsed, error = %error, "slash command: the invite was not sent");
-            SendError::Dispatch(error.to_string())
-        })?;
-        tracing::info!(account_id = %account_id, room_id = %parsed, "invite sent");
-        Ok(())
-    }
-
     /// Leave `room_id`, after the person confirmed `/leave` (Story 100.5). The
     /// room leaves the list through the room-list stream like any leave from
     /// another client; a refusal is logged at WARN and returned (R381).

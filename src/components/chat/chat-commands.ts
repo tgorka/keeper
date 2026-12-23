@@ -9,6 +9,8 @@
  * never only one of them (R381).
  */
 import { reportFrontendError } from "@/lib/crash-report";
+import type { IpcError } from "@/lib/ipc/client";
+import { plain } from "@/lib/people/people";
 
 /** A command as the composer hands it over: the registry name and its argument. */
 export interface ChatCommandInvocation {
@@ -31,6 +33,15 @@ export const CHAT_TOPIC_FAILED =
 export const chatInvited = (user: string) => `Invited ${user}.`;
 export const chatInviteFailed = (user: string) =>
   `keeper couldn't invite ${user}: the server refused it or could not be reached.`;
+/**
+ * Why an act on a room was not done: Rust's own sentence where it gave one — what cannot be asked
+ * for (`unsupported`), or what the server refused and why (`sendFailed`) — else `fallback`. A server
+ * chose some of those words: what hides in them is drawn.
+ */
+export function roomActRefusal(raw: unknown, fallback: string): string {
+  const { code, message } = (raw ?? {}) as Partial<IpcError>;
+  return (code === "unsupported" || code === "sendFailed") && message ? plain(message) : fallback;
+}
 export const chatCommandUnknown = (name: string) =>
   `keeper has no way to run /${name} here, so nothing happened.`;
 
@@ -54,7 +65,7 @@ export function chatCommandHost(deps: {
       return { tone: "done", message: done };
     } catch (error) {
       reportFrontendError(`chat-command:${command.name}`, error, null);
-      return { tone: "failed", message: failed };
+      return { tone: "failed", message: roomActRefusal(error, failed) };
     }
   };
   return async (command) => {

@@ -130,6 +130,9 @@ pub struct RoomPeopleVm {
     /// The network whose bridge made the room: its people are seen here and
     /// changed there. `null` for a room of Matrix's own.
     pub network: Option<String>,
+    /// Whether it is known whose room it is. While it is not, `network` says
+    /// nothing and nothing may be changed.
+    pub settled: bool,
     /// The name and the topic the room was given, for whoever changes them.
     pub name: Option<String>,
     pub topic: Option<String>,
@@ -142,7 +145,7 @@ pub struct RoomPeopleVm {
 }
 
 /// The person `address` names: a Matrix id, or `matrix:u/…` as keeper copies it.
-fn person_at(address: &str) -> Option<OwnedUserId> {
+pub(crate) fn person_at(address: &str) -> Option<OwnedUserId> {
     let address = address.trim();
     if let Ok(user) = UserId::parse(address) {
         return Some(user);
@@ -202,72 +205,59 @@ async fn stand_in_of(client: &Client, user: &UserId) -> Option<&'static str> {
     None
 }
 
-/// What the server said of a room's bridge, by account and room: the sync brings
-/// this device no bridge's state, so it is asked for once a run.
-struct Said {
-    network: Option<String>,
-    /// The server answered; else it is asked again.
-    sure: bool,
+/// Whose room it is: the three answers, and not knowing is never "nobody's".
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Bridged {
+    /// The network whose bridge made it.
+    By(String),
+    /// Known to be a room of Matrix's own.
+    No,
+    /// Neither this device nor the server has said yet.
+    Unknown,
 }
 
-type Bridges = HashMap<(OwnedUserId, OwnedRoomId), Said>;
+type Bridges = HashMap<(OwnedUserId, OwnedRoomId), Bridged>;
+/// What the server said, by account and room, so it is asked once a run. A
+/// failure is not kept: whoever asks next asks again.
 static BRIDGES: LazyLock<Mutex<Bridges>> = LazyLock::new(Mutex::default);
 
-fn key(room: &Room) -> (OwnedUserId, OwnedRoomId) {
-    (room.own_user_id().to_owned(), room.room_id().to_owned())
-}
-
-/// The network `room` is bridged to, and whether that is known, from what this
-/// device holds and what the server said before.
-async fn network_held(room: &Room) -> (Option<String>, bool) {
+/// Whose room `room` is. With `ask`, the server is asked where this device does
+/// not know: the sync brings it no bridge's state.
+async fn bridged(room: &Room, ask: bool) -> Bridged {
     if let Some(network) = bridge::room_bridge_network(room).await {
-        return (Some(network), true);
+        return Bridged::By(network);
     }
-    let said = BRIDGES.lock().unwrap_or_else(PoisonError::into_inner);
-    said.get(&key(room))
-        .map_or((None, false), |said| (said.network.clone(), said.sure))
-}
-
-/// Whether the server was asked of `room`'s bridge, answered or not.
-fn asked_before(room: &Room) -> bool {
-    let said = BRIDGES.lock().unwrap_or_else(PoisonError::into_inner);
-    said.contains_key(&key(room))
-}
-
-/// The network `room` is bridged to, the server asked. One that does not answer
-/// leaves what is held.
-async fn network_asked(room: &Room) -> Option<String> {
-    let (held, _) = network_held(room).await;
+    let key = (room.own_user_id().to_owned(), room.room_id().to_owned());
+    let said = {
+        let said = BRIDGES.lock().unwrap_or_else(PoisonError::into_inner);
+        said.get(&key).cloned()
+    };
+    match said {
+        Some(said) => return said,
+        None if !ask => return Bridged::Unknown,
+        None => {}
+    }
     let request = get_state_events::v3::Request::new(room.room_id().to_owned());
     let client = room.client();
-    let asked = client
-        .send(request)
-        .with_request_config(RequestConfig::short_retry());
-    let (network, sure) = match tokio::time::timeout(ACT, asked).await {
-        Ok(Ok(state)) => {
-            let network = state.room_state.iter().find_map(|event| {
-                let kind = event.get_field::<String>("type").ok()??;
-                if !["m.bridge", "uk.half-shot.bridge"].contains(&kind.as_str()) {
-                    return None;
-                }
-                let content = event.get_field::<serde_json::Value>("content").ok()??;
-                bridge::parse_bridge_network_name(&content)
-            });
-            (network.or(held), true)
-        }
-        Ok(Err(error)) => {
-            tracing::warn!(room_id = %room.room_id(), error = %error, "a room's bridge was not read from the server");
-            (held, false)
-        }
-        Err(_) => (held, false),
+    let asked = async {
+        let config = RequestConfig::short_retry();
+        Ok(client.send(request).with_request_config(config).await?)
     };
+    let Ok(state) = within(ACT, asked).await else {
+        return Bridged::Unknown;
+    };
+    let network = state.room_state.iter().find_map(|event| {
+        let kind = event.get_field::<String>("type").ok()??;
+        if !["m.bridge", "uk.half-shot.bridge"].contains(&kind.as_str()) {
+            return None;
+        }
+        let content = event.get_field::<serde_json::Value>("content").ok()??;
+        bridge::parse_bridge_network_name(&content)
+    });
+    let answer = network.map_or(Bridged::No, Bridged::By);
     let mut said = BRIDGES.lock().unwrap_or_else(PoisonError::into_inner);
-    let answer = Said {
-        network: network.clone(),
-        sure,
-    };
-    said.insert(key(room), answer);
-    network
+    said.insert(key, answer.clone());
+    answer
 }
 
 /// The name of the network `id` in the catalogue.
@@ -275,6 +265,15 @@ fn network_name(id: &str) -> String {
     let catalogue = bridges::catalog().unwrap_or_default();
     let known = catalogue.into_iter().find(|known| known.network_id == id);
     known.map_or_else(|| id.to_owned(), |known| known.name)
+}
+
+/// Why `user` cannot be invited to a room of Matrix's own, when a bridge made
+/// them up.
+async fn stand_in_sentence(client: &Client, user: &UserId) -> Option<String> {
+    let network = network_name(stand_in_of(client, user).await?);
+    Some(format!(
+        "{user} is not a Matrix account: the {network} bridge made it to stand in for somebody. A group with people of {network} begins in {network}."
+    ))
 }
 
 /// A server's words, fit to stand in a sentence: one line, bounded, no end stop.
@@ -328,10 +327,24 @@ async fn within<T>(
     }
 }
 
+/// Invite `user` to `room` within `limit`, or why the server did not: what
+/// `Room::invite_user_by_id` does, with a bound on asking again.
+async fn invite(room: &Room, user: &UserId, limit: Duration) -> Result<(), String> {
+    let whom = invite_user::InviteUserId::new(user.to_owned());
+    let whom = invite_user::InvitationRecipient::UserId(whom);
+    let request = invite_user::Request::new(room.room_id().to_owned(), whom);
+    let client = room.client();
+    let config = RequestConfig::short_retry();
+    let asked = async { Ok(client.send(request).with_request_config(config).await?) };
+    within(limit, asked).await?;
+    // Who may read what is sent next is asked of the server first.
+    room.mark_members_missing();
+    Ok(())
+}
+
 /// Invite each of `people` to `room`, one by one: whom the server would not
 /// invite, and why. One that is slow or refused stops nobody after them.
 async fn invite_each(room: &Room, people: &[OwnedUserId]) -> Vec<InvitationRefusedVm> {
-    let client = room.client();
     let until = Instant::now() + INVITING;
     let mut refused = Vec::new();
     for user in people {
@@ -339,24 +352,13 @@ async fn invite_each(room: &Room, people: &[OwnedUserId]) -> Vec<InvitationRefus
         let answer = if left.is_zero() {
             Err("keeper did not ask: the invitations before it took too long.".to_owned())
         } else {
-            // `Room::invite_user_by_id` with a bound on asking again.
-            let whom = invite_user::InvitationRecipient::UserId(invite_user::InviteUserId::new(
-                user.clone(),
-            ));
-            let request = invite_user::Request::new(room.room_id().to_owned(), whom);
-            within(left.min(ACT), async {
-                let config = RequestConfig::short_retry();
-                client.send(request).with_request_config(config).await?;
-                Ok(())
-            })
-            .await
+            invite(room, user, left.min(ACT)).await
         };
         if let Err(reason) = answer {
             let user_id = user.to_string();
             refused.push(InvitationRefusedVm { user_id, reason });
         }
     }
-    room.mark_members_missing();
     refused
 }
 
@@ -420,11 +422,8 @@ impl AccountManager {
             return not_asked("Name at least one person to invite.".to_owned());
         }
         for user in &invited {
-            if let Some(network) = stand_in_of(&client, user).await {
-                let network = network_name(network);
-                return not_asked(format!(
-                    "{user} is not a Matrix account: the {network} bridge made it to stand in for somebody. A group with people of {network} begins in {network}. No group was made."
-                ));
+            if let Some(sentence) = stand_in_sentence(&client, user).await {
+                return not_asked(format!("{sentence} No group was made."));
             }
         }
 
@@ -473,13 +472,9 @@ impl AccountManager {
             .await
             .map_err(|error| CoreError::Internal(error.to_string()))?;
         let levels = room.power_levels_or_default().await;
-        let network = match network_held(&room).await {
-            (network, sure) if sure || !ask => network,
-            _ => network_asked(&room).await,
-        };
+        let bridged = bridged(&room, ask).await;
         let me = room.own_user_id();
-        // Nothing is offered before the server was asked whose room it is.
-        let changes = asked_before(&room) && network.is_none() && room.state() == RoomState::Joined;
+        let changes = bridged == Bridged::No && room.state() == RoomState::Joined;
 
         let count = |many: usize| u32::try_from(many).unwrap_or(u32::MAX);
         let complete = room.are_members_synced();
@@ -524,7 +519,11 @@ impl AccountManager {
             total,
             found,
             complete,
-            network,
+            settled: bridged != Bridged::Unknown,
+            network: match bridged {
+                Bridged::By(network) => Some(network),
+                _ => None,
+            },
             name: room.name(),
             topic: room.topic(),
             can_invite: changes && levels.user_can_invite(me),
@@ -591,6 +590,62 @@ impl AccountManager {
         Ok(())
     }
 
+    /// Change the room's topic, for everyone in it; an empty one takes it away.
+    /// `/topic` and the room's details both ask here.
+    pub async fn room_set_topic(
+        &self,
+        account_id: &str,
+        room_id: &str,
+        topic: &str,
+    ) -> Result<(), RoomActError> {
+        let room = self.people_room(account_id, room_id).await?;
+        changeable(&room).await?;
+        let levels = room.power_levels_or_default().await;
+        if !levels.user_can_send_state(room.own_user_id(), StateEventType::RoomTopic) {
+            return Err(RoomActError::NotAsked(
+                "This room does not let you change its topic.".to_owned(),
+            ));
+        }
+        within(ACT, room.set_room_topic(topic))
+            .await
+            .map_err(|reason| {
+                RoomActError::Refused(format!("The topic was not changed. {reason}"))
+            })?;
+        tracing::info!(account_id = %account_id, room_id = %room.room_id(), "room topic changed");
+        Ok(())
+    }
+
+    /// Invite the person `address` names to the room. `/invite`, the room's
+    /// details and another try after a group was made all ask here.
+    pub async fn room_invite(
+        &self,
+        account_id: &str,
+        room_id: &str,
+        address: &str,
+    ) -> Result<(), RoomActError> {
+        let not_asked = |sentence: String| Err(RoomActError::NotAsked(sentence));
+        let Some(user) = person_at(address) else {
+            return not_asked(format!(
+                "\u{201c}{}\u{201d} is not a Matrix id like @name:server.",
+                address.trim()
+            ));
+        };
+        let room = self.people_room(account_id, room_id).await?;
+        changeable(&room).await?;
+        if let Some(sentence) = stand_in_sentence(&room.client(), &user).await {
+            return not_asked(sentence);
+        }
+        let levels = room.power_levels_or_default().await;
+        if !levels.user_can_invite(room.own_user_id()) {
+            return not_asked("This room does not let you invite people.".to_owned());
+        }
+        invite(&room, &user, ACT)
+            .await
+            .map_err(|reason| RoomActError::Refused(format!("{user} was not invited. {reason}")))?;
+        tracing::info!(account_id = %account_id, room_id = %room.room_id(), "invite sent");
+        Ok(())
+    }
+
     /// `room_id` as `account_id` holds it.
     async fn people_room(&self, account_id: &str, room_id: &str) -> Result<Room, CoreError> {
         let room_id = RoomId::parse(room_id).map_err(|_| TimelineError::RoomNotFound)?;
@@ -599,13 +654,18 @@ impl AccountManager {
 }
 
 /// Whether anything about `room` is changed here: a bridge's room is changed in
-/// its network, and the bridge brings the change.
+/// its network, and the bridge brings the change. What is not known is not
+/// changed.
 async fn changeable(room: &Room) -> Result<(), RoomActError> {
-    match network_asked(room).await {
-        Some(network) => Err(RoomActError::NotAsked(format!(
-            "This room is {network}'s: its people and its name are changed there."
+    match bridged(room, true).await {
+        Bridged::No => Ok(()),
+        Bridged::By(network) => Err(RoomActError::NotAsked(format!(
+            "This room is {network}'s: its people, its name and its topic are changed there."
         ))),
-        None => Ok(()),
+        Bridged::Unknown => Err(RoomActError::Refused(
+            "Nothing was changed: keeper could not find out whether a bridge made this room. Try again."
+                .to_owned(),
+        )),
     }
 }
 
@@ -938,7 +998,7 @@ mod tests {
             .await;
         assert_eq!(
             removed.expect_err("refused").to_string(),
-            "This room is Slack's: its people and its name are changed there."
+            "This room is Slack's: its people, its name and its topic are changed there."
         );
         assert!(person
             .manager
@@ -966,6 +1026,146 @@ mod tests {
         assert!(read.complete);
         let read = people(&person, Some(" PERSON 49 ")).await;
         assert_eq!((read.people.len(), read.total), (8, 500));
+    }
+
+    /// Not knowing whose room it is changes nothing and says so: an admin is
+    /// offered nothing, each act is refused, and once it is known all is offered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_room_nobody_can_say_the_bridge_of_is_not_changed() {
+        let (server, person, _client) = with_room(vec![levels(json!({ ME: 100 }))]).await;
+        let manager = &person.manager;
+        server.refuse("/rooms/!team:h/state", 500, "M_UNKNOWN", "down");
+        server.refuse("/rooms/%21team%3Ah/state", 500, "M_UNKNOWN", "down");
+        server.refuse("/rooms/!team%3Ah/state", 500, "M_UNKNOWN", "down");
+        let read = people(&person, None).await;
+        assert!(!read.settled && read.network.is_none());
+        assert!(!read.can_invite && !read.can_rename && !read.can_set_topic);
+        assert!(read.people.iter().all(|who| !who.removable));
+        for act in [
+            manager.room_invite(ACCOUNT, ROOM, CY).await,
+            manager.room_set_topic(ACCOUNT, ROOM, "Plans").await,
+            manager.rename_room(ACCOUNT, ROOM, "Crew").await,
+            manager.remove_person(ACCOUNT, ROOM, BEN).await,
+        ] {
+            let said = act.expect_err("refused").to_string();
+            assert!(said.starts_with("Nothing was changed: "), "{said}");
+        }
+        assert!(server.said().is_empty());
+        assert!(server.asked("/invite").is_empty() && server.asked("/kick").is_empty());
+
+        for part in [
+            "/rooms/!team:h/state",
+            "/rooms/%21team%3Ah/state",
+            "/rooms/!team%3Ah/state",
+        ] {
+            server.allow(part);
+        }
+        let read = people(&person, None).await;
+        assert!(read.settled && read.can_rename);
+        let asked = server.asked("/state").len();
+        manager
+            .rename_room(ACCOUNT, ROOM, "Crew")
+            .await
+            .expect("renamed");
+        people(&person, Some("b")).await;
+        let whole = server.asked("/state");
+        let whole = whole.iter().filter(|seen| seen.path.ends_with("/state"));
+        assert!(whole.count() <= asked, "it is not asked again for each act");
+    }
+
+    /// Every act on a bridge's room is refused before it is sent, though the
+    /// room's power levels would let this account do it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_act_on_a_bridged_room_is_sent() {
+        let (server, person, _client) = with_room(vec![
+            levels(json!({ ME: 100 })),
+            bridge_state("slack", "Slack", 6),
+        ])
+        .await;
+        let manager = &person.manager;
+        for act in [
+            manager.room_invite(ACCOUNT, ROOM, CY).await,
+            manager.room_set_topic(ACCOUNT, ROOM, "Plans").await,
+            manager.rename_room(ACCOUNT, ROOM, "Crew").await,
+            manager.remove_person(ACCOUNT, ROOM, BEN).await,
+        ] {
+            let said = act.expect_err("refused").to_string();
+            assert!(said.starts_with("This room is Slack's: "), "{said}");
+        }
+        assert!(server.said().is_empty());
+        assert!(server.asked("/invite").is_empty() && server.asked("/kick").is_empty());
+    }
+
+    /// An invitation takes an address as it is copied, names a stand-in and a
+    /// wrong address before it asks, and says the server's reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_invitation_is_checked_and_its_refusal_said() {
+        let bot = called("@slackbot:h", "Bridge", "join", 6);
+        let (server, person, _client) = with_room(vec![bot]).await;
+        let invite = |address: &'static str| person.manager.room_invite(ACCOUNT, ROOM, address);
+        for (address, says) in [
+            ("cy", "“cy” is not a Matrix id like @name:server."),
+            (
+                "@slack_t1-u2:h",
+                "@slack_t1-u2:h is not a Matrix account: the Slack bridge",
+            ),
+        ] {
+            let said = invite(address).await.expect_err(says).to_string();
+            assert!(said.contains(says) && !said.contains("No group"), "{said}");
+        }
+        assert!(server.asked("/invite").is_empty());
+
+        server.refuse_invite(CY, 403, "M_FORBIDDEN", "No invitations today.");
+        assert_eq!(
+            invite(CY).await.expect_err("refused").to_string(),
+            "@cy:other.example was not invited. The server refused it: No invitations today."
+        );
+        server.allow_invite(CY);
+        invite(" matrix:u/cy:other.example ")
+            .await
+            .expect("invited");
+        assert_eq!(server.membership(ROOM, CY).as_deref(), Some("invite"));
+    }
+
+    /// A server that fails is asked a few times and then said to have failed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failing_server_is_not_asked_for_a_quarter_of_an_hour() {
+        let (server, person, _client) = with_room(vec![levels(json!({ ME: 100 }))]).await;
+        server.refuse("/invite", 502, "M_UNKNOWN", "Cannot connect");
+        let invited = person.manager.room_invite(ACCOUNT, ROOM, CY);
+        let invited = tokio::time::timeout(ACT, invited).await.expect("in time");
+        assert_eq!(
+            invited.expect_err("refused").to_string(),
+            "@cy:other.example was not invited. The server refused it: Cannot connect."
+        );
+        assert!(server.asked("/invite").len() <= 3);
+    }
+
+    /// The topic is changed for everyone, and a refusal is said.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_topic_is_changed_as_the_room_and_the_server_allow() {
+        let (server, person, _client) = with_room(vec![levels(json!({ ME: 100 }))]).await;
+        let set = |topic: &'static str| person.manager.room_set_topic(ACCOUNT, ROOM, topic);
+        server.refuse("/state/m.room.topic", 403, "M_FORBIDDEN", "Not today");
+        assert_eq!(
+            set("Plans").await.expect_err("refused").to_string(),
+            "The topic was not changed. The server refused it: Not today."
+        );
+        server.allow("/state/m.room.topic");
+        set("Plans").await.expect("changed");
+        let said = server.asked("/state/m.room.topic");
+        assert_eq!(
+            said.last().map(|seen| seen.json()["topic"].clone()),
+            Some(json!("Plans"))
+        );
+
+        let (server, member, _client) = with_room(vec![levels(json!({ BEN: 100 }))]).await;
+        let said = member.manager.room_set_topic(ACCOUNT, ROOM, "Plans").await;
+        assert_eq!(
+            said.expect_err("refused").to_string(),
+            "This room does not let you change its topic."
+        );
+        assert!(server.said().is_empty());
     }
 
     /// E05-REQ-10: what the device holds is read without a request, and the
@@ -1041,7 +1241,7 @@ mod tests {
     }
 
     /// E05-REQ-10: the sync brings no bridge's state to this device, so the
-    /// server is asked: once for the list, and again before an act.
+    /// server is asked, once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_bridge_only_the_server_knows_of_is_asked_for() {
         const PORTAL: &str = "!portal:h";
@@ -1094,7 +1294,7 @@ mod tests {
             .expect_err("refused")
             .to_string()
             .starts_with("This room is Slack's"));
-        assert_eq!((asked("/state"), asked("/m.room.name/")), (2, 0));
+        assert_eq!((asked("/state"), asked("/m.room.name/")), (1, 0));
     }
 
     /// An act does not wait for a server that never gets to it.

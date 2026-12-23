@@ -8,7 +8,7 @@ use tauri::State;
 use crate::ipc::{to_ipc_error, AppState};
 
 /// An act's refusal is a whole sentence already: it crosses as it stands.
-fn said(error: RoomActError) -> IpcError {
+pub(crate) fn said(error: RoomActError) -> IpcError {
     let (code, retriable) = match &error {
         RoomActError::NotAsked(_) => (IpcErrorCode::Unsupported, false),
         RoomActError::Refused(_) => (IpcErrorCode::SendFailed, true),

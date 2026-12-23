@@ -3,7 +3,6 @@
 //! person refused where another is invited (S4).
 
 use super::homeserver::{room_state, sync, Homeserver, Person, BEN, ME};
-use crate::error::{CoreError, SendError};
 use crate::media::MediaVariant;
 use crate::timeline::Shows;
 use crate::vm::TimelineItemVm;
@@ -77,12 +76,8 @@ async fn one_person_is_refused_where_another_is_invited() {
     let invite = |user: &'static str| person.manager.room_invite(ACCOUNT, ROOM, user);
     server.refuse_invite(CY, 403, "M_FORBIDDEN", "cy may not be asked");
     invite(BEN).await.expect("ben is invited");
-    match invite(CY).await {
-        Err(CoreError::Send(SendError::Dispatch(why))) => {
-            assert!(why.contains("cy may not be asked"), "{why}");
-        }
-        answer => panic!("{answer:?}"),
-    }
+    let why = invite(CY).await.expect_err("cy is refused").to_string();
+    assert!(why.contains("cy may not be asked"), "{why}");
     assert_eq!(server.membership(ROOM, BEN).as_deref(), Some("invite"));
     assert_eq!(server.membership(ROOM, CY), None);
     server.allow_invite(CY);

@@ -28,6 +28,11 @@ complete: boolean,
  */
 network: string | null, 
 /**
+ * Whether it is known whose room it is. While it is not, `network` says
+ * nothing and nothing may be changed.
+ */
+settled: boolean, 
+/**
  * The name and the topic the room was given, for whoever changes them.
  */
 name: string | null, topic: string | null, canInvite: boolean, 
