@@ -129,9 +129,12 @@ fn read(event: &Value, me: &UserId) -> Option<Bridge> {
 
 /// Whether a bridge made `room`, for the account `me`, as this device knows it.
 /// Whoever asks about many rooms loads [`Told`] once and asks [`bridged_among`].
-#[allow(dead_code)] // Group rooms (Companion E05 S4) ask it of one room.
 pub(crate) async fn bridged(room: &Room, me: &UserId) -> Bridged {
-    bridged_among(room, me, &Told::load(&room.client()).await).await
+    let told = Told::load(&room.client()).await;
+    match bridged_among(room, me, &told).await {
+        Bridged::NotKnown if was_made(room).await => Bridged::No,
+        known => known,
+    }
 }
 
 /// [`bridged`], where the rooms the account was told of are at hand.
@@ -262,15 +265,28 @@ pub(crate) fn mark_told(client: &Client) -> EventHandlerHandle {
     )
 }
 
-/// Mark `room`, which the person has just made here, before a sync tells of it: no
-/// bridge made it.
+/// Where an account's own store keeps that `room` was made here. A key a room, and
+/// never a place in [`Told`]: that list has one writer, which holds it in memory.
+fn made(room: &RoomId) -> Vec<u8> {
+    format!("keeper.room-made-here::{room}").into_bytes()
+}
+
+/// Remember that the person has just made `room` here, before a sync tells of it:
+/// no bridge did.
 pub(crate) async fn mark_made(room: &Room) {
     let client = room.client();
-    let mark = mark(room.room_id());
-    let marked = client.state_store().set_custom_value(&mark, vec![1]);
+    let store = client.state_store();
+    let marked = store.set_custom_value(&made(room.room_id()), vec![1]);
     if marked.await.is_err() {
-        tracing::warn!("a room made here could not be marked as no bridge's");
+        tracing::warn!("a room made here could not be remembered as no bridge's");
     }
+}
+
+async fn was_made(room: &Room) -> bool {
+    let client = room.client();
+    let marked = client.state_store().get_custom_value(&made(room.room_id()));
+    let marked = marked.await;
+    matches!(marked, Ok(Some(_)))
 }
 
 #[cfg(test)]

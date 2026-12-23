@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ts_rs::TS;
 
-use super::bridged::{bridged, mark_made, stand_in, Bridge, Bridged};
+use super::bridged::{bridged, bridged_among, mark_made, stand_in, Bridge, Bridged, Told};
 use super::AccountManager;
 use crate::bridge;
 use crate::bridges::{self, data};
@@ -179,8 +179,9 @@ async fn stand_in_of(client: &Client, user: &UserId) -> Option<&'static str> {
         .flat_map(|known| &known.localparts)
         .filter_map(|bot| UserId::parse(format!("@{prefix}{bot}:{}", me.server_name())).ok())
         .collect();
+    let told = Told::load(client).await;
     for room in client.joined_rooms() {
-        if let Bridged::By(bridge) = bridged(&room, me).await {
+        if let Bridged::By(bridge) = bridged_among(&room, me, &told).await {
             if bridge.network == made_up.network && bridge.own == Some(made_up.self_hosted) {
                 return Some(made_up.network);
             }
@@ -700,6 +701,14 @@ mod tests {
         let made = make(&person, " Trip ", &[BEN, "matrix:u/cy:other.example", BEN]).await;
         let made = made.expect("made");
         assert_eq!((made.account_id.as_str(), made.refused.len()), (ACCOUNT, 0));
+        // Known to be no bridge's before any sync, and told of no other room.
+        let room = client.get_room(&RoomId::parse(&made.room_id).expect("an id"));
+        let whose = bridged(&room.expect("held"), &UserId::parse(ME).expect("an id")).await;
+        assert_eq!(whose, Bridged::No);
+        assert!(
+            people(&person, None).await.settled,
+            "the other room stays told"
+        );
         assert!(Person::holds(&client, &made.room_id), "it can be opened");
 
         let asked = server.asked("/createRoom");
