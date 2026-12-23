@@ -9,11 +9,13 @@ use keeper_core::account::rooms::{RoomActError, RoomPeopleVm};
 use keeper_core::error::{AuthError, CoreError};
 use keeper_core::registry;
 use keeper_core::send::MessageKind;
-use keeper_core::vm::{BackupStatus, PaletteMode, ThreadVm, TimelineItemVm};
+use keeper_core::vm::{BackupStatus, PaletteMode, SendState, ThreadVm, TimelineItemVm};
+use keeper_wire_api::{Code, Door};
 use serde_json::{json, Value};
 
 use crate::homeserver::{but_members, id_of, Hand, Homeserver, Receipt};
 use crate::person::{Person, View};
+use crate::service::Service;
 use crate::world::{files, found_in, until, Report, World, KEEPER_LOG, TRACE_LOG};
 
 /// The group everything encrypted happens in, by its first name and its second.
@@ -29,6 +31,9 @@ const STAND_IN: &str = "slack_t1-u2";
 /// Another it made, in a channel nobody looks at.
 const OTHER: &str = "slack_t1-u9";
 const QUIET: &str = "harbor-lost-property";
+
+/// A program's draft that the person throws away.
+const DISCARDED: &str = "This one goes nowhere.";
 
 /// Seconds keeper holds what is sent, where a step says that it does: long enough
 /// for a keeper to end and start in it on a busy machine.
@@ -46,6 +51,7 @@ pub fn run(world: &World, synapse: &Path, port: u16) {
     run.the_group_is_changed();
     run.a_bridge_tells_of_its_room();
     run.nothing_is_read_unasked();
+    run.a_programs_draft_is_the_persons_to_send();
     run.signing_out_leaves_nothing();
     run.the_logs_hold_no_words();
     run.report.end();
@@ -365,7 +371,7 @@ impl<'a> Run<'a> {
         let answer = self.whisper("then I bring the rope");
         let ben_sees = self.ben.open(&room);
         let begun = Instant::now();
-        self.ben.say(&ben_sees, &answer);
+        answers_an_invitation(&mut self.report, &self.ben, &ben_sees, &answer);
         ana_sees.shows(&answer);
         self.report
             .took("Ben joined by answering, and Ana reads it", begun.elapsed());
@@ -383,7 +389,7 @@ impl<'a> Run<'a> {
         let third = self.whisper("and I bring the lamp");
         self.cy.chat("Cy is shown the invitation", &room, |_| true);
         let cy_sees = self.cy.open(&room);
-        self.cy.say(&cy_sees, &third);
+        answers_an_invitation(&mut self.report, &self.cy, &cy_sees, &third);
         let raw = self.next_of(&room, &cy);
         self.is_sealed(&raw);
         for view in [&ana_sees, &ben_sees] {
@@ -1393,6 +1399,181 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// Step 8: a program leaves a draft; only the person sends it, and it goes as the
+    /// person read it.
+    fn a_programs_draft_is_the_persons_to_send(&mut self) {
+        self.report.step("8. a program's draft, sent by the person");
+        let room = self.group.clone();
+        let (ana, account) = (self.ana.id.clone(), self.ana.account.clone());
+        let address = address_of(&room);
+        let ben_sees = self.ben.open(&room);
+        let mut service = Service::new(self.world, &self.ana);
+        let begun = Instant::now();
+        service.up();
+        self.report
+            .took("keeperd up on Ana's data folder", begun.elapsed());
+
+        for words in [
+            "The mast is mended",
+            "Shall we sail",
+            DISCARDED,
+            "Taken back in time",
+        ] {
+            self.whisper(words);
+        }
+        // With what a person would not see: they read it plain, and that is what goes.
+        let typed = "The mast is mended.\r\n\r\n\r\n\r\nShall we sail\u{200b} on Friday?";
+        let mark = self.server.mark_when_quiet(&ana);
+        let draft = |service: &Service, text: &str| -> (bool, String) {
+            service.cli(&[
+                "messages", "draft", "--room", &address, "--text", text, "--from", "ship-bot",
+            ])
+        };
+        // As keeper comes, no program reaches it, and one that does changes nothing.
+        for (change, why) in [
+            (json!({}), "the socket is off"),
+            (json!({ "enabled": true }), "writes are refused"),
+        ] {
+            service.ask("wire.settings_set", &change);
+            let (done, said) = draft(&service, DISCARDED);
+            self.report.holds(
+                &format!("while {why}, a program leaves nothing"),
+                !done && service.drafts().is_empty(),
+                said,
+            );
+        }
+        // Even where the person lets programs change things at once, it only waits.
+        service.ask("wire.settings_set", &json!({ "writes": "apply" }));
+        let begun = Instant::now();
+        let (done, said) = draft(&service, typed);
+        self.report
+            .took("keeper-cli messages draft", begun.elapsed());
+        let answer: Value = serde_json::from_str(&said).unwrap_or(Value::Null);
+        let left = answer["draft"].as_str().unwrap_or_default().to_owned();
+        self.report.holds(
+            "a program is told that its draft waits, and no more",
+            done && answer == json!({ "draft": left, "state": "waiting" }) && left.len() == 26,
+            said,
+        );
+        let waiting = service.drafts();
+        self.report.is("the person has one draft", waiting.len(), 1);
+        let kept = waiting[0].clone();
+        let shown = kept["text"].as_str().unwrap_or_default().to_owned();
+        self.report.is(
+            "in plain words, with who left it and by which door",
+            (shown.as_str(), &kept["from"], &kept["door"], &kept["room"]),
+            (
+                "The mast is mended.\n\n\nShall we sail on Friday?",
+                &json!("ship-bot"),
+                &json!("cli"),
+                &json!(address),
+            ),
+        );
+        for door in [Door::Cli, Door::Mcp] {
+            let read = service.knock(door, "messages.drafts");
+            self.report.holds(
+                &format!("no program reads what waits, by {door:?}"),
+                read.as_ref()
+                    .is_err_and(|error| error.code == Code::NotFound),
+                &read,
+            );
+        }
+        service.down();
+        service.up();
+        self.report.is(
+            "it waits still after keeperd started again",
+            service.drafts(),
+            vec![kept.clone()],
+        );
+        std::thread::sleep(Duration::from_secs(2));
+        self.nothing_else("nothing of it was sent", &room);
+        self.asked_nothing("nor was the server asked anything", mark, &ana);
+
+        // Send, as Approvals does it: the room looked up again, begun, sent, told.
+        let platform = self.ana.platform();
+        let addresses = std::slice::from_ref(&address);
+        let at = self.ana.wait(self.ana.manager().rooms_at(addresses));
+        let at: Vec<(&str, &str)> = at[0]
+            .rooms
+            .iter()
+            .map(|at| (at.account_id.as_str(), at.room_id.as_str()))
+            .collect();
+        self.report.is(
+            "its address leads to the group",
+            at,
+            vec![(account.as_str(), room.as_str())],
+        );
+        let hold = service.settle(&left, "sending", None);
+        self.report
+            .holds("keeper lets one begin to send it", hold.is_some(), &hold);
+        let send = |run: &Self, address: &str, text: &str| {
+            let manager = run.ana.manager();
+            run.ana
+                .wait(manager.send_drafted(&platform, address, &account, &room, text))
+        };
+        let astray = send(self, &address_of(&self.portal), &shown);
+        self.report.holds(
+            "it goes nowhere but where its address leads",
+            astray.is_err(),
+            &astray,
+        );
+        self.nothing_else("and still nothing was sent", &room);
+        let begun = Instant::now();
+        send(self, &address, &shown).expect("sent");
+        ben_sees.shows(&shown);
+        self.report.took(
+            "sent, and read by Ben word for word as Ana read it",
+            begun.elapsed(),
+        );
+        let raw = self.next_of(&room, &ana);
+        self.is_sealed(&raw);
+        service.settle(&left, "sent", hold.as_deref());
+        self.report
+            .is("it waits no more", service.drafts().len(), 0);
+
+        let (done, said) = draft(&service, DISCARDED);
+        self.report.holds("another is left", done, said);
+        let other = id_in(&service.drafts());
+        service.settle(&other, "discarded", None);
+        self.report.is("and discarded", service.drafts().len(), 0);
+
+        // One the person takes back while it is held for Undo.
+        let words = "Taken back in time.";
+        let (done, said) = draft(&service, words);
+        self.report.holds("a third is left", done, said);
+        let third = id_in(&service.drafts());
+        self.ana.holds_for(HELD);
+        let hold = service.settle(&third, "sending", None);
+        send(self, &address, words).expect("held");
+        service.settle(&third, "sent", hold.as_deref());
+        let held = self.ana.held(&room);
+        self.report
+            .is("sent, it is held for Undo as any message", held.len(), 1);
+        let manager = self.ana.manager();
+        let back = manager.cancel_held_send(&platform, &account, &room, None, &held[0].id);
+        let back = self.ana.wait(back).expect("undone");
+        self.report
+            .is("and Undo gives it back", back.line.as_str(), words);
+        self.ana.holds_for(0);
+        std::thread::sleep(Duration::from_secs(2));
+        self.nothing_else("one message was sent of the three", &room);
+        let clear = found_in(&self.world.server, &self.whispered);
+        self.report.holds(
+            "the server has no word of any of them",
+            clear.is_empty(),
+            clear,
+        );
+        service.down();
+        let left = found_in(&self.ana.data, &[DISCARDED.to_owned()]);
+        self.report.should_hold(
+            "what the person discarded is in no file, not even as deleted bytes",
+            "wire/state.db overwrites what it deletes",
+            left.is_empty(),
+            left,
+        );
+        self.ben.close(ben_sees);
+    }
+
     /// Step 9: signing out, and what stays in the data folder.
     fn signing_out_leaves_nothing(&mut self) {
         self.report.step("9. signing out");
@@ -1453,6 +1634,12 @@ impl<'a> Run<'a> {
         ));
         self.report
             .holds("a Send that comes late is refused", said.is_err(), &said);
+        let saved = registry::set_draft(&self.ana.data, &account, &room, &unsent[0], 2);
+        self.report.holds(
+            "and so is a composer's last save",
+            saved.is_err(),
+            format!("{saved:?}"),
+        );
         std::thread::sleep(Duration::from_secs(3));
 
         let mut left: Vec<String> = Vec::new();
@@ -1539,7 +1726,13 @@ impl<'a> Run<'a> {
         );
 
         self.nothing_else("and nothing that was held was sent", &room);
-        self.asked_nothing("signing out asks the server nothing", mark, &ana);
+        let mut asked = self.server.asked(mark, &ana);
+        asked.retain(|asked| !asked.path.contains("/room_keys/keys"));
+        self.report.holds(
+            "signing out gives the backup the last keys, and asks the server nothing else",
+            asked.is_empty(),
+            asked,
+        );
 
         // The same person comes back, and the key they were given opens the past.
         let password = self.ana.password.clone();
@@ -1630,7 +1823,7 @@ impl<'a> Run<'a> {
         self.report
             .is("each session was there to look for", secrets.len(), 9);
         words.push(("a password, token or recovery key", secrets));
-        for log in [KEEPER_LOG, TRACE_LOG] {
+        for log in [KEEPER_LOG, TRACE_LOG, "keeperd-1.log", "keeperd-2.log"] {
             let at = self.world.logs.join(log);
             for (what, words) in &words {
                 let found = found_in(&at, words);
@@ -1658,10 +1851,56 @@ impl<'a> Run<'a> {
     }
 }
 
+/// `person` says `said` in a room they are only invited to: that is how keeper joins
+/// it. The message may be refused, as a sync that was under way while they joined
+/// says once more that they are only invited, and the SDK's send queue goes by that.
+/// The person sees it as failed; what Retry then does is held to.
+#[track_caller]
+fn answers_an_invitation(report: &mut Report, person: &Person, view: &View, said: &str) {
+    person.say(view, said);
+    let (failed, _) = view.until("the answer sent, or failed", |items| {
+        items.iter().find_map(|item| match item {
+            TimelineItemVm::Message {
+                body,
+                key,
+                send_state,
+                ..
+            } if body == said => match send_state {
+                Some(SendState::Failed) => Some(Some(key.clone())),
+                None | Some(SendState::Sent) => Some(None),
+                Some(SendState::Sending) => None,
+            },
+            _ => None,
+        })
+    });
+    report.should_hold(
+        &format!(
+            "{} answers an invitation, and that is sent at once",
+            person.called
+        ),
+        "a sync under way during the join cannot undo it for the send queue",
+        failed.is_none(),
+        view.lines(),
+    );
+    if let Some(key) = failed {
+        std::thread::sleep(Duration::from_secs(1));
+        person.retry(view, &key);
+        view.shows(said);
+        report.holds("Retry sends it", true, ());
+    }
+}
+
 /// Whether the details of a room offer any change.
 fn offers(seen: &RoomPeopleVm) -> bool {
     let removes = seen.people.iter().any(|person| person.removable);
     seen.can_invite || seen.can_rename || seen.can_set_topic || removes
+}
+
+/// The id of the one draft that waits.
+#[track_caller]
+fn id_in(waiting: &[Value]) -> String {
+    assert_eq!(waiting.len(), 1, "one draft waits: {waiting:#?}");
+    waiting[0]["id"].as_str().unwrap_or_default().to_owned()
 }
 
 /// `room`'s address, as a session's README writes it.

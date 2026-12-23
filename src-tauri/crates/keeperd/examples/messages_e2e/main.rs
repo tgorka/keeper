@@ -11,8 +11,8 @@
 //! writes its state and speaks for its people, as a bridge does through the same
 //! server), the secret store (kept in memory, across a restart of keeper too),
 //! and the page, whose place this takes: it opens views, presses Send and reads
-//! what they draw. The server, the encryption, the send queue and the sync are
-//! the real ones.
+//! what they draw. The server, the encryption, the send queue, the sync and, for a
+//! program's draft, `keeperd` and `keeper-cli` are the real ones.
 #![cfg_attr(not(target_os = "linux"), allow(unused))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -21,14 +21,24 @@ mod homeserver;
 #[cfg(target_os = "linux")]
 mod person;
 #[cfg(target_os = "linux")]
+mod service;
+#[cfg(target_os = "linux")]
 mod steps;
+/// The companion run's: one stand-in for keeper's window serves both.
+#[cfg(target_os = "linux")]
+#[path = "../companion_e2e/window.rs"]
+mod window;
 #[cfg(target_os = "linux")]
 mod world;
 
 #[cfg(target_os = "linux")]
 fn main() {
     let (mut synapse, mut port) = (std::path::PathBuf::new(), 0);
-    let mut given = std::env::args().skip(1);
+    let mut given = std::env::args().skip(1).peekable();
+    if given.next_if(|first| first == "--window").is_some() && given.peek().is_none() {
+        // keeperd started this as keeper's window.
+        return window::run();
+    }
     while let Some(name) = given.next() {
         let value = given.next().unwrap_or_default();
         match name.as_str() {

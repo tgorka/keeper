@@ -76,6 +76,8 @@ pub struct Person {
     /// What others see beside their messages.
     pub called: String,
     pub password: String,
+    pub home: PathBuf,
+    /// keeper's data folder in it, where `keeperd` finds it by itself.
     pub data: PathBuf,
     /// keeper's own id of the account.
     pub account: String,
@@ -92,12 +94,14 @@ impl Person {
         let password = format!("{name}-made-up-{}", std::process::id());
         server.register(name, &password, false);
         server.call(&id_of(name), called);
-        let data = world.people.join(name);
+        let home = world.people.join(name);
+        let data = home.join(".local/share/dev.tgorka.keeper");
         std::fs::create_dir_all(&data).expect("a folder");
         Self {
             id: id_of(name),
             called: called.to_owned(),
             password,
+            home,
             system: Arc::new(System {
                 data: data.clone(),
                 secrets: Mutex::default(),
@@ -349,6 +353,14 @@ impl Person {
             said,
         ))
         .unwrap_or_else(|error| panic!("{} could not say it: {error}", self.id));
+    }
+
+    /// Press Retry on the message `view` draws under `key`.
+    #[track_caller]
+    pub fn retry(&self, view: &View, key: &str) {
+        let manager = self.manager();
+        self.wait(manager.retry_send(&self.account, &view.room, view.id, key))
+            .unwrap_or_else(|error| panic!("{} could not retry: {error}", self.id));
     }
 
     /// Send `said` from `view`'s composer as a reply to the message it draws under

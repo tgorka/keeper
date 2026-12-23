@@ -17,7 +17,9 @@ const HOST: &str = "probe-host";
 pub struct World {
     /// The server's folder.
     pub server: PathBuf,
-    /// Each person's keeper has its data folder in here.
+    /// keeper's programs, as the script built them.
+    pub bin: PathBuf,
+    /// Each person has a home in here.
     pub people: PathBuf,
     pub logs: PathBuf,
 }
@@ -72,6 +74,7 @@ impl World {
         }
         let world = Self {
             server: home.join("server"),
+            bin: home.join("bin"),
             people: home.join("people"),
             logs: home.join("logs"),
         };

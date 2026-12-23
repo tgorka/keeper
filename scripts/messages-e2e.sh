@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # keeper's messages end to end, on Linux (companion E05): the real keeper-core,
-# with three people signed in, against a real Matrix homeserver.
+# with three people signed in, against a real Matrix homeserver, and the real
+# keeperd and keeper-cli where a program drafts a message.
 #
 #   scripts/messages-e2e.sh --synapse /path/to/matrix-synapse [--port 8448]
 #
@@ -51,10 +52,10 @@ run="$kept/home"
 rm -rf "$kept"
 mkdir -p "$run/bin"
 
-# Built outside, where cargo may write, and copied into the sandbox's home,
-# which hides the checkout.
-cargo build -p keeperd --example messages_e2e --message-format=json >"$kept/driver.json"
-driver="$(python3 -c '
+# Everything is built outside, where cargo may write, and copied into the
+# sandbox's home, which hides the checkout.
+built() {
+  python3 -c '
 import json, sys
 found = ""
 for line in sys.stdin:
@@ -63,11 +64,18 @@ for line in sys.stdin:
     except ValueError:
         continue
     if message.get("reason") == "compiler-artifact" and message.get("executable"):
-        if message["target"]["name"] == "messages_e2e":
+        if message["target"]["name"] == sys.argv[1]:
             found = message["executable"]
-print(found)' <"$kept/driver.json")"
-cp "$driver" "$run/bin/messages_e2e"
-rm "$kept/driver.json"
+print(found)' "$1"
+}
+cargo build -p keeperd -p keeper-cli --bins --message-format=json >"$kept/bins.json"
+cargo build -p keeperd --example messages_e2e --message-format=json >"$kept/driver.json"
+cp "$(built keeperd <"$kept/bins.json")" "$run/bin/keeperd"
+cp "$(built keeper-cli <"$kept/bins.json")" "$run/bin/keeper-cli"
+cp "$(built messages_e2e <"$kept/driver.json")" "$run/bin/messages_e2e"
+rm "$kept"/*.json
+# keeperd starts its window through it.
+ln -s "$(readlink -f "$(command -v bash)")" "$run/bin/bash"
 
 status=0
 SANDBOX_HOME="$run" "$SANDBOX" --setenv KEEPER_MESSAGES_E2E sandbox \
