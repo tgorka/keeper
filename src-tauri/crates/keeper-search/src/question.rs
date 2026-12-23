@@ -13,10 +13,10 @@
 //! and single letters are left out while there is another word: a thing that
 //! has nothing else is no answer, and one that lacks them is.
 
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use crate::drive::Name;
-use crate::fold::{each_word, each_word_of};
+use crate::fold::{each_name_of, each_part, each_word, each_word_of};
 
 const QUOTES: [char; 6] = ['"', '„', '“', '”', '«', '»'];
 
@@ -30,7 +30,7 @@ const MOST_WITHOUT: usize = 8;
 const PHRASE: usize = 16;
 const WORDS: usize = 64;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Question {
     pub units: Vec<Unit>,
     pub without: Vec<Unit>,
@@ -44,7 +44,7 @@ pub struct Question {
 }
 
 /// One word, or several side by side.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Unit {
     words: Vec<String>,
     /// The words of the units before it.
@@ -70,8 +70,12 @@ pub struct Words {
 }
 
 struct Found {
-    /// Which of the text's words it is, and where it stands.
+    /// Which of the text's words it is, and where it stands. A name of source
+    /// code that is made of several goes on to its `last`.
     word: usize,
+    last: usize,
+    /// The name it is a part of; 0 for a word that stands for itself.
+    name: usize,
     place: Range<usize>,
     /// A bit for each word of the question it is, begins with, or may be
     /// another form of.
@@ -82,23 +86,31 @@ struct Found {
 
 impl Words {
     pub fn read(&mut self, text: &str, question: &Question) {
-        self.found.clear();
-        self.count = each_word_of(text, &question.begins, |count, place, word| {
-            let (mut exact, mut begun, mut formed) = (0, 0, 0);
-            for (at, (asked, form)) in question.words().zip(&question.forms).enumerate() {
-                exact |= u64::from(asked == word) << at;
-                begun |= u64::from(word.starts_with(asked)) << at;
-                formed |= u64::from(!form.is_empty() && word.starts_with(form.as_str())) << at;
-            }
-            if begun | formed != 0 {
-                self.found.push(Found {
-                    word: count,
-                    place,
-                    exact,
-                    begun,
-                    formed,
-                });
-            }
+        let Self { count, found } = self;
+        found.clear();
+        *count = each_word_of(text, &question.begins, |at, place, word| {
+            found.extend(question.found(at..=at, 0, place, word));
+        });
+    }
+
+    /// The same of source code, where a name is told whole and as each of the
+    /// words it is made of. Those are counted: whole it stands for all of them.
+    pub fn read_code(&mut self, text: &str, question: &Question) {
+        let Self { count, found } = self;
+        found.clear();
+        *count = each_name_of(text, &question.begins, |words, place| {
+            let name = text.get(place.clone()).unwrap_or_default();
+            let (mut part, of) = (words.start, words.start + 1);
+            // Before its parts, as it begins with the first of them.
+            each_word(name, |_, word| {
+                let whole = words.start..=words.end - 1;
+                found.extend(question.found(whole, 0, place.clone(), word));
+            });
+            each_part(name, |at, word| {
+                let at = place.start + at.start..place.start + at.end;
+                found.extend(question.found(part..=part, of, at, word));
+                part += 1;
+            });
         });
     }
 
@@ -219,6 +231,18 @@ impl Question {
         self
     }
 
+    /// The question as source code is asked it: for its words as they are, and
+    /// their beginnings where those say something ([`Unit::is_open_in_code`]).
+    pub fn of_code(&self) -> Self {
+        let mut question = self.clone();
+        for unit in &mut question.units {
+            unit.open = unit.is_open_in_code();
+            unit.form = None;
+        }
+        question.settle();
+        question
+    }
+
     /// What the reader of a text needs at hand, from the units as they are.
     fn settle(&mut self) {
         let mut before = 0;
@@ -242,6 +266,32 @@ impl Question {
         } else if self.units.len() < MOST && self.words().count() + unit.words.len() <= WORDS {
             self.units.push(unit);
         }
+    }
+
+    /// The word `word` of a text, or the several it stands for, if the question
+    /// has it; `name` is the one it is a part of.
+    fn found(
+        &self,
+        at: RangeInclusive<usize>,
+        name: usize,
+        place: Range<usize>,
+        word: &str,
+    ) -> Option<Found> {
+        let (mut exact, mut begun, mut formed) = (0, 0, 0);
+        for (at, (asked, form)) in self.words().zip(&self.forms).enumerate() {
+            exact |= u64::from(asked == word) << at;
+            begun |= u64::from(word.starts_with(asked)) << at;
+            formed |= u64::from(!form.is_empty() && word.starts_with(form.as_str())) << at;
+        }
+        (begun | formed != 0).then(|| Found {
+            word: *at.start(),
+            last: *at.end(),
+            name,
+            place,
+            exact,
+            begun,
+            formed,
+        })
     }
 
     /// The words of every unit, one after another.
@@ -316,7 +366,7 @@ impl Question {
                     marks.push(Mark {
                         unit,
                         first: found.word,
-                        last: last.word,
+                        last: last.last,
                         start: found.place.start,
                         end: last.place.end,
                         how,
@@ -379,6 +429,14 @@ impl Unit {
         alone && !self.quoted
     }
 
+    /// Whether the last word is a beginning in source code too. Of three letters
+    /// it is one in nearly every passage: it says nothing, and measured, listing
+    /// those took ten times as long as with a letter more.
+    pub fn is_open_in_code(&self) -> bool {
+        let last = self.words.last();
+        self.open && last.is_some_and(|word| word.chars().count() > 3)
+    }
+
     /// The unit as FTS5 is asked for it. Its words are letters and digits,
     /// so nothing in them reads as an operator.
     pub fn expression(&self) -> String {
@@ -412,27 +470,36 @@ impl Unit {
     }
 
     /// Where the unit ends when it begins with the first of `found`, and how
-    /// it stands there.
+    /// it stands there. The words side by side are a text's own, or all of them
+    /// parts of one name, as the index has them.
     fn stands<'a>(&self, found: &'a [Found]) -> Option<(&'a Found, How)> {
-        let first = found.first()?.word;
-        let last = self.words.len() - 1;
-        for at in 0..=last {
-            let found = found.get(at).filter(|found| found.word == first + at)?;
-            let bit = 1_u64 << (self.before + at);
-            let how = if found.exact & bit != 0 {
-                How::Whole
-            } else if at == last && self.open && found.begun & bit != 0 {
-                How::Begun
-            } else if found.formed & bit != 0 {
-                How::Form
-            } else {
-                return None;
-            };
-            if at == last {
-                return Some((found, how));
-            }
+        let first = found.first()?;
+        let mut stood = (first, self.how(first, 0)?);
+        let mut left = &found[1..];
+        for at in 1..self.words.len() {
+            let next = stood.0.last + 1;
+            // In source code a name and the first of its words begin alike.
+            let here = left.iter().enumerate();
+            let here = here.take_while(|(_, found)| found.word <= next);
+            let mut here = here.filter(|(_, at)| at.word == next && at.name == first.name);
+            let (place, found, how) =
+                here.find_map(|(place, found)| Some((place, found, self.how(found, at)?)))?;
+            stood = (found, how);
+            left = &left[place + 1..];
         }
-        None
+        Some(stood)
+    }
+
+    /// How `found` is the unit's word at `at`; `None` where it is another.
+    fn how(&self, found: &Found, at: usize) -> Option<How> {
+        let bit = 1_u64 << (self.before + at);
+        if found.exact & bit != 0 {
+            Some(How::Whole)
+        } else if at + 1 == self.words.len() && self.open && found.begun & bit != 0 {
+            Some(How::Begun)
+        } else {
+            (found.formed & bit != 0).then_some(How::Form)
+        }
     }
 }
 
@@ -669,5 +736,40 @@ mod tests {
         let marks = question.marks(&words);
         let marks: Vec<_> = marks.iter().map(|m| (m.unit, m.first, m.how)).collect();
         assert_eq!(marks, [(1, 0, How::Begun), (0, 1, How::Whole)]);
+    }
+
+    #[test]
+    fn a_name_in_source_code_is_told_whole_and_by_its_words() {
+        let marks = |asked: &str, text: &str| {
+            let question = Question::of(asked);
+            let mut words = Words::default();
+            words.read_code(text, &question);
+            let marks = question.marks(&words);
+            let of = |m: &Mark| (text[m.start..m.end].to_owned(), m.first, m.last, m.how);
+            (marks.iter().map(of).collect::<Vec<_>>(), words.len())
+        };
+        let text = "let theDay = parseDate(parse_date);";
+        for (asked, found) in [
+            ("\"date\"", vec![("Date", 4, 4), ("date", 6, 6)]),
+            ("\"parsedate\"", vec![("parseDate", 3, 4)]),
+            ("\"parseDate\"", vec![("parseDate", 3, 4)]),
+            (
+                "\"parse_date\"",
+                vec![("parseDate", 3, 4), ("parse_date", 5, 6)],
+            ),
+            ("\"theDay parseDate\"", vec![("theDay = parseDate", 1, 4)]),
+            ("\"theday parse date\"", vec![]),
+            ("\"let day\"", vec![]),
+        ] {
+            let found: Vec<_> = found
+                .into_iter()
+                .map(|(text, first, last)| (text.to_owned(), first, last, How::Whole))
+                .collect();
+            assert_eq!(marks(asked, text), (found, 7), "{asked}");
+        }
+        // Begun, both the name and its first word are.
+        let (begun, _) = marks("pars", "parseDate");
+        let begun: Vec<_> = begun.iter().map(|m| (m.1, m.2, m.3)).collect();
+        assert_eq!(begun, [(0, 1, How::Begun), (0, 0, How::Begun)]);
     }
 }

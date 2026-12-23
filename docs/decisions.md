@@ -2614,6 +2614,8 @@ this queries - it should be easy to use …)".
   nixi". `serve` keeps an index, so the rule above is its rule as well, with the token it was started
   with; a verb run once keeps none and fetches nothing. The list of what is fetched is `keeper-search`'s
   (`fetch`) and what a failure means `keeper-files`' (`quiet`), for both.
+- **Amended 2026-12-23 by D-68: a computer fetches source code too**, after the notes and one file at a time.
+  `keeper-cli serve` and a phone do not.
 - **Status / owner:** decided and built 2026-12-22; the owner.
 
 ## D-49 — What keeper does has a place on the River, and a pin is a flag
@@ -3258,6 +3260,45 @@ rules are in `syncular/README.md` (*What a page says*) and `syncular/okf-format.
   person in a drive before 0.3 and where the version is not known, as in what a model is told; from 0.3 on only
   `human:` is one.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-68 — Source code is found by its words, in a table of its own and up to 1 GB a computer
+
+D-48 left source code out "for now", and AD-15 of the graph's modules asks for it by its words. Story 11.6 of
+`epic-connection-github` (keeper-hq's planning tree) built it, for repositories that a connection (D-56) brings into a
+drive: some 77 of them, 640 MB together.
+
+- **What source code is** one table in `kind.rs` says, by extension or whole name, and the settings of a project (TOML,
+  YAML, JSON) stand in it: a project is asked for what it depends on as often as for a function. An `.env` does not, as
+  it holds passwords. At most 1 MiB, and UTF-8.
+- **What a tool wrote is found by its name:** lock files, minified files by their name or their long lines, and source
+  files in a folder called `vendor`. Notes in such a folder are read as before, since a person may call one so.
+- **Words are cut at a capital too,** as they already are at an underscore: beside `parsedate` stand `parse` and `date`.
+  The query is not cut: `parseDate` finds what is called so, not all that has both words. Notes are not cut so.
+- **No vectors.** Nothing of it is given to the model, whatever `drive/search.toml` says. The Markdown of a project is
+  notes, and is embedded unless the drive's list says otherwise.
+- **Notes are found as if there were none of it.** A hundred times the words of the notes would change how those are
+  ranked: `bm25()` hangs on how often a word is in all the rest, a file with every word of a question leaves out what
+  lacks one, and an answer has a thousand places. So the words of source code are in a table of their own, no file of it
+  leaves out a note, and what is found by its text alone has the places the notes leave and stands after them at one
+  score. The passages are seven times as long as a note's, and beginnings are kept of no word: a common word is in fewer
+  rows, and the index is a fifth smaller. So a beginning counts from four letters on, and other forms of a word (D-48's
+  `best`) are not looked for in code.
+- **A computer fetches it, after the notes.** The process that keeps the index asks for source files where it asks for
+  notes, and they have their turn when no note waits; none is asked for before the drive's list has come, which may
+  leave it out. That 1 GB of the disk is free is asked before every file, since a round may bring as much. A phone does
+  not link the index. `keeper-cli serve` keeps one and fetches notes alone.
+- **At most 1 GB a computer,** counted as the files' own bytes over all its drives. Of a drive with more than there is
+  room for, the files changed last are held, and the rest is found by name and not fetched. A drive that has room keeps
+  it until it needs less. One drive's index tells another's only how many bytes it holds (INV-1).
+- **The switch is the drive's list** (D-60): `files/code` under `[words] exclude`. The story had a device setting of its
+  own before D-60 was built; there is no second one. So it holds for the drive on every device, not for one computer,
+  and for all that is in the folder, the notes of a project too. What waited to be fetched is let go. The index's file
+  gives the disk back what it does not need any more, once that is 64 MB and a third of it; less is written over by what
+  comes next. The fetched files stay in the file cache, whose ceiling is as it was.
+- **An index made before is brought up,** not made anew: source code is read once more, and of the notes nothing.
+- **Measured** on an invented tree of that size: [search.md](search.md#source-code).
+- **Status / owner:** decided and built 2026-12-23; the owner decided words without vectors and the 1 GB, story 11.6 the
+  rest.
 
 ## D-70 — A module's settings are rows of data on its stone, each with whose value it is
 

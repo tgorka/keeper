@@ -4,7 +4,8 @@
 //! `words` holds two kinds of row under one number, `thing << 16 | place`:
 //! place 0 is the thing's names, the others its passages. So a passage says
 //! whose it is without a second look, and the text is kept once, in
-//! `passages`.
+//! `passages`. The passages of source code have their words in `code` instead,
+//! under numbers of the same kind.
 
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -17,12 +18,44 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 use crate::lists::Lists;
 
 /// Raised with every change to what the file holds or how it was read.
-const VERSION: &str = "5";
+const VERSION: &str = "6";
 
-/// The version before it, and what brings a file of it up: its texts and its
-/// vectors, hours of work on a large drive, are as they were.
-const BEFORE: &str = "4";
-const BROUGHT_UP: &str = "ALTER TABLE texts ADD COLUMN meant INTEGER NOT NULL DEFAULT 1";
+/// The versions before it, and what brings a file of each up to the next: the
+/// texts and the vectors of notes, hours of work on a large drive, are as they
+/// were.
+const BEFORE: [(&str, &str); 2] = [
+    (
+        "4",
+        "ALTER TABLE texts ADD COLUMN meant INTEGER NOT NULL DEFAULT 1;",
+    ),
+    // Every file is looked at once more: source code is read anew, and what is
+    // no source code any more goes.
+    (
+        "5",
+        "ALTER TABLE texts ADD COLUMN code INTEGER NOT NULL DEFAULT 0;
+         DROP INDEX texts_state;
+         UPDATE things SET mark = '' WHERE entry IS NOT NULL;
+         INSERT OR REPLACE INTO meta (key, value) VALUES ('sweep', '1');",
+    ),
+];
+
+/// The pages nothing is in may be given back. Said before the first table is
+/// made, or before the file is written anew.
+const LOOSE: &str = "PRAGMA auto_vacuum = INCREMENTAL;";
+
+/// What source code has of its own, which the versions before did not.
+const CODE: &str = "
+CREATE INDEX texts_state ON texts (state, code, changed DESC);
+CREATE INDEX texts_code ON texts (changed) WHERE code <> 0;
+-- The words of source code, apart from `words`: a hundred times as many as a
+-- drive's notes have, which are listed and ranked as if there were none. `parts`
+-- holds the words its names are made of. No beginnings are kept of either.
+CREATE VIRTUAL TABLE code USING fts5 (
+  text, parts,
+  content = '', contentless_delete = 1,
+  tokenize = 'unicode61 remove_diacritics 2'
+);
+";
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -68,9 +101,9 @@ CREATE TABLE texts (
   -- none of the text here is embedded.
   lead TEXT,
   slow INTEGER NOT NULL DEFAULT 0, -- how often it took too long
-  meant INTEGER NOT NULL DEFAULT 1 -- 0: the drive leaves it out of the meaning
+  meant INTEGER NOT NULL DEFAULT 1, -- 0: the drive leaves it out of the meaning
+  code INTEGER NOT NULL DEFAULT 0  -- 1: it is source code
 );
-CREATE INDEX texts_state ON texts (state, changed);
 CREATE INDEX texts_lent ON texts (thing) WHERE lent <> 0;
 
 CREATE TABLE passages (
@@ -116,6 +149,9 @@ CREATE VIRTUAL TABLE places USING fts5 (
 
 /// `bm25()` over `words`, weighted as JS/AD-3 gives it.
 pub const BM25: &str = "bm25(words, 8.0, 6.0, 4.0, 3.0, 3.0, 1.0)";
+
+/// The same over `code`.
+pub const BM25_OF_CODE: &str = "bm25(code)";
 
 /// The bits of a row's number that say which row of its thing it is.
 const PLACES: u32 = 16;
@@ -219,9 +255,18 @@ fn existing(path: &Path) -> Result<Option<Connection>, Trouble> {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     settle(&db)?;
-    if is(&db, BEFORE)? {
+    let mut from = None;
+    for (at, (version, _)) in BEFORE.iter().enumerate() {
+        if is(&db, version)? {
+            from = Some(at);
+        }
+    }
+    if let Some(from) = from {
         let tx = db.transaction()?;
-        tx.execute_batch(BROUGHT_UP)?;
+        for (_, brings_up) in &BEFORE[from..] {
+            tx.execute_batch(brings_up)?;
+        }
+        tx.execute_batch(CODE)?;
         set(&tx, "version", VERSION)?;
         tx.commit()?;
     }
@@ -246,9 +291,11 @@ pub fn make(path: &Path) -> Result<Connection, Trouble> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(path)?;
     let mut db = Connection::open(path)?;
+    db.execute_batch(LOOSE)?;
     settle(&db)?;
     let tx = db.transaction()?;
     tx.execute_batch(SCHEMA)?;
+    tx.execute_batch(CODE)?;
     set(&tx, "version", VERSION)?;
     tx.commit()?;
     Ok(db)
@@ -283,6 +330,60 @@ pub fn empty_log(db: &Connection) -> Result<bool, Trouble> {
     });
     db.busy_timeout(BUSY)?;
     Ok(busy? == 0)
+}
+
+/// How many bytes of the file nothing is in before they are given back, and
+/// the pages one step gives.
+#[cfg(not(test))]
+const IDLE: i64 = 64 * 1024 * 1024;
+#[cfg(test)]
+const IDLE: i64 = 1024 * 1024;
+const GIVEN_BACK: usize = 1024;
+
+fn number(db: &Connection, pragma: &str) -> Result<i64, Trouble> {
+    Ok(db.pragma_query_value(None, pragma, |row| row.get(0))?)
+}
+
+/// Whether much of the file is not needed any more, and a third of it at least:
+/// a drive's source code was left out, say. What a sweep leaves behind is less,
+/// and is written over by what comes next.
+pub fn is_loose(db: &Connection) -> Result<bool, Trouble> {
+    let idle = number(db, "freelist_count")?;
+    let enough = idle * number(db, "page_size")? >= IDLE;
+    Ok(enough && idle * 3 >= number(db, "page_count")?)
+}
+
+/// Gives the disk back some of what the file does not need any more. Whether
+/// that was all; the file is shorter once the log is emptied.
+pub fn shrink(db: &Connection) -> Result<bool, Trouble> {
+    if number(db, "auto_vacuum")? == 0 {
+        return written_anew(db).map(|()| true);
+    }
+    let before = number(db, "freelist_count")?;
+    let mut pages = db.prepare_cached(&format!("PRAGMA incremental_vacuum({GIVEN_BACK})"))?;
+    let mut rows = pages.query([])?;
+    // A row for each page: only what is asked for is done.
+    while rows.next()?.is_some() {}
+    let left = number(db, "freelist_count")?;
+    Ok(left == 0 || left == before)
+}
+
+/// Writes a file anew without what it does not need, which one of the versions
+/// before can give back in no other way, and only once: from then on it is like
+/// any other. A stop ends it, and it changes nothing until it is done.
+fn written_anew(db: &Connection) -> Result<(), Trouble> {
+    // Half a gigabyte of source code may stay: not in memory, but in a file of
+    // SQLite's own, which no one else may read and which has no name.
+    db.pragma_update(None, "temp_store", "FILE")?;
+    let done = db.execute_batch(&format!("{LOOSE} VACUUM;"));
+    db.pragma_update(None, "temp_store", "MEMORY")?;
+    match done.map_err(Trouble::from) {
+        Err(Trouble::Storage(error)) => {
+            tracing::warn!(%error, "search: an index stays as large as it is");
+            Ok(())
+        }
+        done => done,
+    }
 }
 
 /// Whether the file is of this version. One with no `meta` at all, left by

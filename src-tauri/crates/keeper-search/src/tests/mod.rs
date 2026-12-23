@@ -6,6 +6,7 @@
 mod across;
 mod answers;
 mod changes;
+mod code;
 mod left_out;
 mod meanings;
 mod nearest;
@@ -49,11 +50,17 @@ pub struct Bytes {
     news: Mutex<(Option<News>, Option<Waker>)>,
     /// The lease of what is lent.
     lease: Mutex<Option<Lease>>,
+    /// The entries that were wanted no more.
+    let_go: Mutex<Vec<String>>,
 }
 
 impl Bytes {
     pub fn asked(&self) -> Vec<String> {
         self.asked.lock().expect("asked").clone()
+    }
+
+    pub fn let_go(&self) -> Vec<String> {
+        self.let_go.lock().expect("let go").clone()
     }
 
     pub fn answer(&self, entry: &str, read: Read) {
@@ -105,9 +112,16 @@ impl Texts for Bytes {
             return read.clone();
         }
         match self.held.lock().expect("held").get(&entry.content_id) {
-            Some(bytes) => Read::of(bytes.clone()),
+            Some(bytes) => entry.read(bytes.clone()),
             None => Read::NotHere,
         }
+    }
+
+    fn let_go(&self, entries: &[String]) {
+        self.let_go
+            .lock()
+            .expect("let go")
+            .extend_from_slice(entries);
     }
 
     fn lease(&self) -> Lease {
