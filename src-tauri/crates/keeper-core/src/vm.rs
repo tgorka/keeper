@@ -4041,6 +4041,11 @@ pub struct RecordingHitVm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub outside: Option<OutsideRecordingVm>,
+    /// Why it has no transcript, where this Mac tried by itself and left it to a
+    /// person (D-73); absent for every other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub transcription_failed: Option<String>,
 }
 
 /// One page of the Recordings browser, with the count behind it (Story 44.11,

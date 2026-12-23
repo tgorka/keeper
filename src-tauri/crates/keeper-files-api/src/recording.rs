@@ -24,6 +24,11 @@ pub const DOCUMENT: &str = "recording.json";
 /// What makes a folder a recording of keeper's own.
 pub const MANIFEST: &str = "manifest.json";
 
+/// keeper's own text beside a recording's audio: the transcript, and the same for
+/// reading.
+pub const TRANSCRIPT_JSON: &str = "transcript.json";
+pub const TRANSCRIPT_MD: &str = "transcript.md";
+
 /// The one `schema` this rule reads.
 pub const SCHEMA: &str = "keeper.recording.v1";
 

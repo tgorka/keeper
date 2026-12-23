@@ -21,12 +21,14 @@ import {
 import {
   RECORDINGS_COPIED_LABEL,
   RECORDINGS_COPY_ID_LABEL,
+  RECORDINGS_NOT_TRANSCRIBED,
   RECORDINGS_ON_SERVER_LABEL,
   RECORDINGS_PLAY_LABEL,
   RECORDINGS_REVEAL_LABEL,
   RECORDINGS_ROW_DURABILITY_TESTID,
   RECORDINGS_SHOW_TRANSCRIPT_LABEL,
   RECORDINGS_TRANSCRIBE_LABEL,
+  RECORDINGS_TRY_AGAIN_LABEL,
   RecordingRow,
 } from "@/components/recordings/recording-row";
 import {
@@ -58,6 +60,7 @@ function hit(p: Partial<RecordingHitVm> & Pick<RecordingHitVm, "sessionId">): Re
     transcript: p.transcript === undefined ? null : p.transcript,
     transcribable: p.transcribable ?? true,
     outside: p.outside,
+    transcriptionFailed: p.transcriptionFailed,
   };
 }
 
@@ -373,6 +376,40 @@ describe("RecordingRow", () => {
         }),
       );
       expect(onTranscribe).toHaveBeenCalledWith(vm, true);
+    });
+
+    // E13-REQ-04: an engine that failed twice.
+    describe("a recording keeper gave up on by itself", () => {
+      const why = "audio.mp3 could not be decoded.";
+      const failed = hit({ sessionId: "s1", title: "Standup", transcriptionFailed: why });
+      const again = `${RECORDINGS_TRY_AGAIN_LABEL}: Standup`;
+
+      it("says so and why, with one way to try again", () => {
+        const onTranscribe = vi.fn();
+        renderRow(failed, { onTranscribe });
+        expect(screen.getByRole("status")).toHaveTextContent(
+          `${RECORDINGS_NOT_TRANSCRIBED} ${why}`,
+        );
+        expect(
+          screen.queryByRole("button", { name: `${RECORDINGS_TRANSCRIBE_LABEL}: Standup` }),
+        ).not.toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: again }));
+        expect(onTranscribe).toHaveBeenCalledExactlyOnceWith(failed, false);
+      });
+
+      it("gives way to the job a person started, and to a transcript", () => {
+        const { unmount } = renderRow(failed, { job: job({}) });
+        expect(screen.queryByRole("button", { name: again })).not.toBeInTheDocument();
+        unmount();
+        renderRow({ ...failed, transcript: "/t/transcript.json" });
+        expect(screen.queryByText(why, { exact: false })).not.toBeInTheDocument();
+      });
+
+      it("offers nothing where this device cannot transcribe", () => {
+        renderRow(failed, { canTranscribe: false });
+        expect(screen.queryByText(why, { exact: false })).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: again })).not.toBeInTheDocument();
+      });
     });
 
     it("keeps a failure's sentence and Try again under the row, and no second Transcribe", () => {

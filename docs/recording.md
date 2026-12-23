@@ -380,7 +380,12 @@ recordings folder with an audio file and a `recording.json` (D-66):
 - A folder with a `manifest.json` is keeper's own recording and is never read by this rule. keeper writes no
   `manifest.json` into another program's folder.
 
-It is listed, searched (by its title, source and device), played and removed as any other recording.
+It is listed, searched (by its title, source and device), played, transcribed and removed as any other
+recording. One Mac of yours can also transcribe it by itself once it arrives; `transcript.json` and
+`transcript.md` are then written beside its audio (`docs/transcription.md` § *Recordings that arrive*).
+
+A program that takes its recording back removes its own two files. The Mac that wrote the transcript then
+removes that too, if nobody changed it and nothing else is in the folder.
 
 ### Every synced folder that holds recordings is indexed
 

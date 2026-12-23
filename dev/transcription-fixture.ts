@@ -1,4 +1,5 @@
 import type {
+  ArrivalsVm,
   DictionaryTermVm,
   MediaClipVm,
   PersonVm,
@@ -235,6 +236,25 @@ export function transcriptionMockHandlers(
           : [],
     };
   if (params.has("noVoices")) status.voicesDrives = [];
+  const where = params.get("arrivals");
+  const arrivals: ArrivalsVm =
+    where === "refused"
+      ? {
+          drives: [],
+          refusal:
+            "Your account does not know this Mac yet. It will once keeper has synced with it.",
+        }
+      : {
+          drives: [
+            {
+              profileId: "p1",
+              name: "alpha",
+              here: where === "here",
+              elsewhere: where === "elsewhere" ? "studio-mac" : null,
+            },
+          ],
+          refusal: null,
+        };
   const read = (payload: Record<string, unknown>) => {
     const path = String(payload.path);
     let vm = transcripts.get(path);
@@ -322,6 +342,16 @@ export function transcriptionMockHandlers(
       if (p.asrModel != null) status.asrModel = String(p.asrModel);
       if (p.diarizationModel != null) status.diarizationModel = String(p.diarizationModel);
       return structuredClone(status);
+    },
+    // `?arrivals=here|elsewhere|refused`: which Mac transcribes what arrives (D-73).
+    transcription_arrivals: () => structuredClone(arrivals),
+    transcription_arrivals_set: (p) => {
+      for (const drive of arrivals.drives)
+        if (drive.profileId === p.profileId) {
+          drive.here = Boolean(p.here);
+          drive.elsewhere = null;
+        }
+      return structuredClone(arrivals);
     },
     transcription_models_available: () => ({
       asr: [

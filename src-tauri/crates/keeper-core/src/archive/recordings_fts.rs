@@ -1028,6 +1028,7 @@ fn recording_hit_vm(
         transcript: None,
         transcribable: false,
         outside: hit.outside_json.as_deref().and_then(decode_outside),
+        transcription_failed: None,
     }
 }
 

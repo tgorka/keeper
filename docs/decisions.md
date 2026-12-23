@@ -3191,5 +3191,44 @@ graph-modules E13 S1: a recording made outside keeper stands among keeper's own.
   no recording.
 - **keeper writes only a title into the document.** Participants, a note and tags are refused rather than lost, as the
   format has no place for them.
-- **Not here:** transcribing it on arrival (E13 S2). Until then such a recording is not offered for transcription.
+- **Not here:** transcribing it on arrival (E13 S2, D-73).
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-73 — What another program recorded is transcribed by itself, on one Mac of the person's
+
+graph-modules E13 S2: a recording from elsewhere (D-66) is transcribed once it is in the drive, on the owner's own
+Mac with the engine it has (D-29). The rule is `keeper_core::transcription::arrivals`; the shell reads, fetches and
+starts the job. What a person sees of it is in [transcription.md](transcription.md), *Recordings that arrive*.
+
+- **Which Mac is a word in each device's own record of the drive's roles**, `roles:drive:files:<server>/<domain>/<drive>`
+  in the person's settings: `{"transcribes", "at_ms"}`. Only the device writes its own, all of the person's devices read
+  all of them, and the newest counts. A *no* is written too, not a record removed: else turning one Mac off would
+  hand the drive back to the one that had it before. A word is always newer than those before it, whichever clock is
+  ahead. The server needs no change.
+- **Only the drives of the person's own domain.** No record exists that two people's devices both read and each may
+  write, so two people could both turn it on for a drive they share, and each transcript would be a conflict of the
+  other. Refused: letting them, and trusting the transcript's own arrival to stop the second.
+- **The sync that brings a device's other roles into line leaves this word.** It removes what is not gathered from
+  the device, and this is not.
+- **What is due is asked of the drive's rows and not of the index:** the rows know of a transcript made on another
+  device and of audio that is still on the server.
+- **A recording with a transcript is never due again,** also in a new revision: what a person may have corrected is
+  not written over unasked. A source that raises a revision before there is a transcript has the newest heard; one that
+  writes another audio while it is heard has that try thrown away.
+- **Two failures, and a person.** What keeper did not outlive is a failure, what gave way is none, and neither is a
+  server that is away. It is counted on this Mac in a file beside its other data: no setting, and nobody else's.
+- **Who removes the transcript of a recording its source took back:** the Mac that wrote it, which kept what it wrote
+  (`sha256` of each file). It goes when the rows and the disk show nothing else in the folder and both files have those
+  very bytes. The source cannot tell keeper's text from a person's correction of it, and another device cannot either.
+  Refused: a mark in the transcript that says who wrote it, which would outlive the correction.
+- **Its speakers are named from its own domain's voices only** (INV-1), and a person who names one in the transcript
+  teaches only those. For keeper's own recordings and for a file a person picks, the first drive that keeps voices still
+  serves where their own has none, as before.
+- **Before it writes, a job asks once more who transcribes for the drive.** Another Mac chosen meanwhile has begun the
+  same recording by then, and one transcript would be the conflict of the other.
+- **Any job a person starts goes first,** and a recording a person removes is let go of. A step of the engine cannot be
+  cut short, so this happens at the end of one.
+- **It can be transcribed by hand now** wherever a session can: Recordings, Files, a note's block. Heard by hand or by
+  itself, it is one file, its tracks mixed, and dated by `recorded_at`.
+- **Not here:** the phone, Linux and Windows, which have no engine, and Ogg Opus, which the engine cannot read.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.

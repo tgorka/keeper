@@ -44,12 +44,16 @@ use std::time::{Duration, Instant};
 use keeper_core::platform::Platform;
 use keeper_core::recording::SessionManifest;
 use keeper_core::registry;
+use keeper_core::transcription::arrivals::Ended;
 use keeper_core::transcription::dictionary::{
     plan_accept_suggestion, plan_delete_term, plan_save_term,
 };
 use keeper_core::transcription::media::transcript_media as media_of;
 use keeper_core::transcription::model::SELF_SPEAKER_ID;
 use keeper_core::transcription::models::{self as model_files, MODELS_TOML};
+use keeper_core::transcription::plan::{
+    existing_transcript, is_session_folder, SESSION_TRANSCRIPT_JSON, SESSION_TRANSCRIPT_MD,
+};
 use keeper_core::transcription::progress::{Estimate, PartLoad};
 use keeper_core::transcription::render;
 use keeper_core::transcription::vm::{
@@ -69,13 +73,12 @@ use keeper_core::transcription::{
 };
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_core::voice::turn_models::TurnFetch;
+use keeper_files_api::recording::{DOCUMENT, MANIFEST};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::ipc::{to_ipc_error, AppState};
-
-/// A session folder is a folder holding this file (keeper-rec's ledger).
-const SESSION_MANIFEST: &str = "manifest.json";
+use crate::transcribe_arrivals::{self as arrivals, Arriving};
 
 /// Where the hydrated models live inside the data directory (AD-341).
 const MODELS_DIR: &str = "models";
@@ -189,7 +192,7 @@ fn unsupported(reason: &EngineUnavailable) -> IpcError {
     }
 }
 
-fn data_dir(platform: &dyn Platform) -> Result<PathBuf, IpcError> {
+pub(crate) fn data_dir(platform: &dyn Platform) -> Result<PathBuf, IpcError> {
     platform.data_dir().map_err(to_ipc_error)
 }
 
@@ -283,7 +286,7 @@ fn staging_path(parent: &Path) -> PathBuf {
 
 /// Write `bytes` beside `path` and rename it over: a reader — or a sync —
 /// sees the old file or the new one, never a torn one.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let temp = staging_path(parent);
@@ -368,6 +371,11 @@ static APP: OnceLock<AppHandle> = OnceLock::new();
 /// Keep the app handle (`lib.rs` setup). Write-once.
 pub fn install(app: &AppHandle) {
     let _ = APP.set(app.clone());
+}
+
+/// The app, once it is set up.
+pub(crate) fn app() -> Option<&'static AppHandle> {
+    APP.get()
 }
 
 /// Say that the transcript at `json` was written — a job's result, a
@@ -456,12 +464,61 @@ pub(crate) fn drive_for_path(drives: Vec<VoicesDrive>, path: &Path) -> Option<Vo
     drives.into_iter().nth(index)
 }
 
+/// The drive whose voices the recording or the transcript at `path` is matched against and
+/// teaches: [`drive_for_path`] of every voices drive, and for a recording another program
+/// made only of those of its own domain.
+fn voices_for(platform: &Arc<dyn Platform>, path: &Path) -> Option<VoicesDrive> {
+    let voices = if is_from_elsewhere(path) {
+        voices_of_its_domain(&crate::files_drives::held(), path)
+    } else {
+        voices_drives(platform)
+    };
+    drive_for_path(voices, path)
+}
+
+/// Whether `path` is the folder of a recording another program made, or a file in one. A
+/// transcript whose recording was taken back is still of one: its folder has no manifest.
+fn is_from_elsewhere(path: &Path) -> bool {
+    let folder = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    let has = |name: &str| folder.join(name).is_file();
+    let transcript = path
+        .file_name()
+        .is_some_and(|name| is_transcript_name(&name.to_string_lossy()));
+    !has(MANIFEST) && (has(DOCUMENT) || transcript)
+}
+
+/// The voices drives of the domain `target` lies in, and none when it lies in no
+/// drive: whom keeper knows from another domain is not named in a recording it was
+/// handed (INV-1 of the graph's modules).
+fn voices_of_its_domain(
+    held: &[crate::files_drives::HeldDrive],
+    target: &Path,
+) -> Vec<VoicesDrive> {
+    let Some((own, _)) = crate::files_drives::locate_in(held, target) else {
+        return Vec::new();
+    };
+    let of_domain: Vec<_> = held
+        .iter()
+        .filter(|drive| drive.domain == own.domain)
+        .cloned()
+        .collect();
+    voices_drives_of_held(&of_domain)
+}
+
 fn drive_by_id(platform: &Arc<dyn Platform>, profile_id: &str) -> Result<VoicesDrive, IpcError> {
     voices_drives(platform)
         .into_iter()
         .find(|drive| drive.profile_id == profile_id)
         .ok_or_else(|| refused("That drive does not keep voices (or is paused)."))
 }
+
+const NO_VOICES_IN_ITS_DOMAIN: &str = "This recording came from another program, and no drive \
+     beside it keeps voices. Turn on \u{201c}This folder keeps voices\u{201d} for its own drive in \
+     Settings \u{2192} Sync to name speakers.";
 
 const NO_VOICES_DRIVE: &str = "No drive keeps voices yet. Turn on \u{201c}This folder keeps \
      voices\u{201d} for a synced folder in Settings \u{2192} Sync to name speakers.";
@@ -737,6 +794,8 @@ struct Job {
     /// The person asked to replace the transcript, corrections and all: the
     /// job writes over it instead of refusing (see [`write_fresh_transcript`]).
     replace: bool,
+    /// Nobody asked for it: the recording that arrived (D-73).
+    arriving: Option<Arriving>,
     cancel: Arc<AtomicBool>,
     platform: Arc<dyn Platform>,
     progress: Mutex<Progress>,
@@ -789,11 +848,31 @@ impl Progress {
     }
 }
 
+/// A job queued or running, as a cancel and a removal see it.
+struct Queued {
+    cancel: Arc<AtomicBool>,
+    target: PathBuf,
+    /// Nobody asked for it.
+    by_itself: bool,
+}
+
+impl Queued {
+    /// Whether it transcribes `folder` or a file inside it. `folder` is canonical; the
+    /// target is compared as given and resolved.
+    fn touches(&self, folder: &Path) -> bool {
+        self.target.starts_with(folder)
+            || self
+                .target
+                .canonicalize()
+                .is_ok_and(|resolved| resolved.starts_with(folder))
+    }
+}
+
 struct Jobs {
     next_id: AtomicU64,
     /// Every job queued or running, by id — what a cancel finds — with what
     /// it transcribes, so a recording being read is not removed under it.
-    cancels: Mutex<HashMap<String, (Arc<AtomicBool>, PathBuf)>>,
+    cancels: Mutex<HashMap<String, Queued>>,
     queue: mpsc::Sender<Job>,
 }
 
@@ -807,13 +886,9 @@ static JOBS: LazyLock<Jobs> = LazyLock::new(|| {
                 // the worker lives on for the jobs queued behind it.
                 let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&job)));
                 if ran.is_err() {
-                    job.report(
-                        TranscriptionPhase::Failed,
-                        0,
-                        0,
-                        Some("Transcription stopped unexpectedly.".to_owned()),
-                        None,
-                    );
+                    let sentence = "Transcription stopped unexpectedly.".to_owned();
+                    job.arrival_ended(Ended::Failed(sentence.clone()));
+                    job.report(TranscriptionPhase::Failed, 0, 0, Some(sentence), None);
                 }
                 lock(&JOBS.cancels).remove(&job.id);
             }
@@ -829,12 +904,68 @@ static JOBS: LazyLock<Jobs> = LazyLock::new(|| {
     }
 });
 
-/// Queue a job; answers its id. Refused only when the worker is gone.
+/// Queue a job; answers its id. Refused only when the worker is gone. A job nobody asked
+/// for gives way to it.
 fn enqueue(
     platform: Arc<dyn Platform>,
     target: PathBuf,
     channel: Option<Channel<TranscriptionProgressVm>>,
     replace: bool,
+) -> Result<String, String> {
+    stop_arrivals();
+    enqueue_job(platform, target, channel, replace, None)
+}
+
+/// Has every job nobody asked for end at its next step.
+pub(crate) fn stop_arrivals() {
+    for queued in lock(&JOBS.cancels).values() {
+        if queued.by_itself {
+            queued.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// How long a removal waits for a job nobody asked for to end its step.
+const STOPPING: Duration = Duration::from_secs(5);
+
+/// Has a job nobody asked for let go of `folder`, which is canonical; whether it still
+/// holds it.
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub(crate) fn arrival_holds(folder: &Path) -> bool {
+    let holds = || {
+        lock(&JOBS.cancels)
+            .values()
+            .any(|queued| queued.by_itself && queued.touches(folder))
+    };
+    if !holds() {
+        return false;
+    }
+    stop_arrivals();
+    let until = Instant::now() + STOPPING;
+    while Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+        if !holds() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Queue the recording that arrived in `folder` (D-73).
+pub(crate) fn enqueue_arrival(
+    platform: Arc<dyn Platform>,
+    folder: PathBuf,
+    arriving: &Arriving,
+) -> Result<String, String> {
+    enqueue_job(platform, folder, None, false, Some(arriving.clone()))
+}
+
+fn enqueue_job(
+    platform: Arc<dyn Platform>,
+    target: PathBuf,
+    channel: Option<Channel<TranscriptionProgressVm>>,
+    replace: bool,
+    arriving: Option<Arriving>,
 ) -> Result<String, String> {
     let jobs = &*JOBS;
     let id = format!(
@@ -842,12 +973,18 @@ fn enqueue(
         jobs.next_id.fetch_add(1, Ordering::Relaxed)
     );
     let cancel = Arc::new(AtomicBool::new(false));
-    lock(&jobs.cancels).insert(id.clone(), (Arc::clone(&cancel), target.clone()));
+    let queued = Queued {
+        cancel: Arc::clone(&cancel),
+        target: target.clone(),
+        by_itself: arriving.is_some(),
+    };
+    lock(&jobs.cancels).insert(id.clone(), queued);
     let job = Job {
         id: id.clone(),
         target,
         channel,
         replace,
+        arriving,
         cancel,
         platform,
         progress: Mutex::new(Progress::new()),
@@ -861,15 +998,11 @@ fn enqueue(
 }
 
 /// Whether a queued or running job transcribes `folder` or a file inside it.
-/// `folder` is canonical; a job's target is compared as given and resolved.
 #[cfg_attr(not(desktop), allow(dead_code))]
 pub(crate) fn job_touches(folder: &Path) -> bool {
-    lock(&JOBS.cancels).values().any(|(_, target)| {
-        target.starts_with(folder)
-            || target
-                .canonicalize()
-                .is_ok_and(|resolved| resolved.starts_with(folder))
-    })
+    lock(&JOBS.cancels)
+        .values()
+        .any(|queued| queued.touches(folder))
 }
 
 /// How a job stopped short.
@@ -882,6 +1015,9 @@ enum Stop {
     /// What the job was to transcribe is gone — a recording removed before
     /// its queued job ran. Nothing failed; the job ends quietly.
     Gone,
+    /// A job nobody asked for gave way: to a recording that began, to the battery, or
+    /// to other audio its source wrote meanwhile. The recording is due as before.
+    GaveWay,
 }
 
 impl From<String> for Stop {
@@ -1001,8 +1137,23 @@ impl Job {
     fn check(&self) -> Result<(), Stop> {
         if self.cancel.load(Ordering::SeqCst) {
             Err(Stop::Cancelled)
+        } else if self.arriving.is_some() && !arrivals::may_go_on() {
+            Err(Stop::GaveWay)
         } else {
             Ok(())
+        }
+    }
+
+    /// Writes down how it went, where nobody asked for this job.
+    fn arrival_ended(&self, ended: Ended) {
+        let Some(arriving) = &self.arriving else {
+            return;
+        };
+        match self.platform.data_dir() {
+            Ok(dir) => arrivals::ended(&dir, arriving, ended),
+            Err(error) => {
+                tracing::warn!(%error, "transcription: no data directory to write down how it went");
+            }
         }
     }
 }
@@ -1036,6 +1187,11 @@ fn run_job(job: &Job) {
         drop(stop);
         outcome
     });
+    job.arrival_ended(match &outcome {
+        Ok(_) => Ended::Done,
+        Err(Stop::Failed(sentence)) => Ended::Failed(sentence.clone()),
+        Err(_) => Ended::GaveWay,
+    });
     match outcome {
         Ok(path) => job.report(
             TranscriptionPhase::Done,
@@ -1044,7 +1200,9 @@ fn run_job(job: &Job) {
             None,
             Some(path.to_string_lossy().into_owned()),
         ),
-        Err(Stop::Cancelled) => job.report(TranscriptionPhase::Cancelled, 0, 0, None, None),
+        Err(Stop::Cancelled | Stop::GaveWay) => {
+            job.report(TranscriptionPhase::Cancelled, 0, 0, None, None);
+        }
         Err(Stop::Gone) => {
             tracing::info!(job = %job.id, "transcription: what the job was to transcribe is gone");
             job.report(TranscriptionPhase::Cancelled, 0, 0, None, None);
@@ -1135,10 +1293,17 @@ fn only_absent(root: &Path, mut plan: BankPlan) -> BankPlan {
 fn transcribe(job: &Job) -> Result<PathBuf, Stop> {
     // A job on a keeper-files drive's file that is not here fetches it
     // first (D-2's explicit verb; 119.4): the recording's segments, or the
-    // file itself.
-    crate::files_drives::fetch_target(&job.target).map_err(Stop::Failed)?;
+    // file itself. One that arrived was fetched before it was queued, and a server
+    // that is away by now is no fault of its audio.
+    if job.arriving.is_none() {
+        crate::files_drives::fetch_target(&job.target).map_err(Stop::Failed)?;
+    }
     if !job.target.exists() {
         return Err(Stop::Gone);
+    }
+    // A person's job, or another device's, was done first.
+    if job.arriving.is_some() && has_transcript(&job.target) {
+        return Err(Stop::GaveWay);
     }
     let engine = platform_engine();
     if let Err(reason) = availability() {
@@ -1149,8 +1314,7 @@ fn transcribe(job: &Job) -> Result<PathBuf, Stop> {
         .data_dir()
         .map_err(|error| Stop::Failed(error.to_string()))?;
 
-    let is_session = job.target.is_dir() && job.target.join(SESSION_MANIFEST).is_file();
-    let plan = if is_session {
+    let plan = if job.target.is_dir() && is_session_folder(&job.target) {
         let manifest =
             SessionManifest::load(&job.target).map_err(|error| Stop::Failed(error.to_string()))?;
         plan_for_session(&job.target, &manifest)
@@ -1164,7 +1328,8 @@ fn transcribe(job: &Job) -> Result<PathBuf, Stop> {
     job.check()?;
 
     let parts = u32::try_from(plan.parts.len()).unwrap_or(u32::MAX);
-    let drive = drive_for_path(voices_drives(&job.platform), &job.target);
+    let from_elsewhere = plan.recorded_at.as_ref().map(|_| Heard::of(&job.target));
+    let drive = voices_for(&job.platform, &job.target);
     let set = load_models(engine.as_ref(), &data_dir)?;
     let language = registry::get_transcription_language(&data_dir).unwrap_or_default();
 
@@ -1255,7 +1420,7 @@ fn transcribe(job: &Job) -> Result<PathBuf, Stop> {
                 parts: source_parts,
                 title: plan_title(&plan),
             },
-            created_at: now_stamp(),
+            created_at: plan.recorded_at.clone().unwrap_or_else(now_stamp),
             engine: EngineStamp {
                 asr: set.asr_dir.clone(),
                 diarizer: set.diarizer_dir.clone(),
@@ -1265,8 +1430,67 @@ fn transcribe(job: &Job) -> Result<PathBuf, Stop> {
         },
     );
 
+    // Its source may have written another audio while this one was heard.
+    if from_elsewhere
+        .as_ref()
+        .is_some_and(|before| *before != Heard::of(&job.target))
+    {
+        return Err(match job.arriving {
+            Some(_) => Stop::GaveWay,
+            None => Stop::Failed(REPLACED.to_owned()),
+        });
+    }
+    // Another Mac may have been chosen for the drive meanwhile, and transcribes it too.
+    if job
+        .arriving
+        .as_ref()
+        .is_some_and(|arriving| !arrivals::is_still_ours(arriving))
+    {
+        return Err(Stop::GaveWay);
+    }
     finish(job, &plan.out_json, &plan.out_md, &transcript, parts)?;
+    if let Some(Heard { id: Some(id), .. }) = &from_elsewhere {
+        let json = transcript.to_json().map_err(|error| error.to_string())?;
+        let files = [
+            (SESSION_TRANSCRIPT_JSON.to_owned(), json.into_bytes()),
+            (
+                SESSION_TRANSCRIPT_MD.to_owned(),
+                render::markdown(&transcript).into_bytes(),
+            ),
+        ];
+        arrivals::wrote(&data_dir, &job.target, id, &files);
+    }
     Ok(plan.out_json)
+}
+
+const REPLACED: &str = "This recording was replaced while it was transcribed. Try again.";
+
+/// Which audio of a recording from elsewhere was heard.
+#[derive(Debug, PartialEq, Eq)]
+struct Heard {
+    id: Option<String>,
+    revision: Option<u32>,
+    audio: Option<(String, u64)>,
+}
+
+impl Heard {
+    fn of(folder: &Path) -> Self {
+        let session = SessionManifest::load(folder).ok();
+        let recording = session
+            .as_ref()
+            .and_then(|session| session.outside())
+            .map(|outside| &outside.recording);
+        Self {
+            id: recording.map(|one| one.id()),
+            revision: recording.map(|one| one.revision),
+            audio: recording.and_then(|one| {
+                let bytes = std::fs::symlink_metadata(folder.join(&one.audio))
+                    .ok()?
+                    .len();
+                Some((one.audio.clone(), bytes))
+            }),
+        }
+    }
 }
 
 /// The job's last step. A job cancelled by now writes nothing, so a
@@ -1375,7 +1599,7 @@ pub fn after_recording(platform: Arc<dyn Platform>, folder: PathBuf, profile_id:
 /// Run a command's body on the blocking pool (AD-34-5): every one of them
 /// reads the registry, sync.db or a voices bank — which may sit on an
 /// external volume — and none may freeze the window while it does.
-async fn off_main<T: Send + 'static>(
+pub(crate) async fn off_main<T: Send + 'static>(
     body: impl FnOnce() -> Result<T, IpcError> + Send + 'static,
 ) -> Result<T, IpcError> {
     crate::ipc::off_async_runtime(body).await?
@@ -1498,8 +1722,8 @@ pub fn transcription_start(
 /// the surface can race a cancel against the job's own end.
 #[tauri::command]
 pub fn transcription_cancel(job_id: String) -> Result<(), IpcError> {
-    if let Some((cancel, _)) = lock(&JOBS.cancels).get(&job_id) {
-        cancel.store(true, Ordering::SeqCst);
+    if let Some(queued) = lock(&JOBS.cancels).get(&job_id) {
+        queued.cancel.store(true, Ordering::SeqCst);
     }
     Ok(())
 }
@@ -1515,7 +1739,7 @@ fn transcript_vm(
     path: &Path,
     transcript: Transcript,
 ) -> TranscriptVm {
-    let people = drive_for_path(voices_drives(platform), path)
+    let people = voices_for(platform, path)
         .map(|drive| PersonVm::list(&Bank::load(&drive.root), &transcript.engine.embedding))
         .unwrap_or_default();
     TranscriptVm {
@@ -1772,8 +1996,13 @@ fn assign(
     speaker_id: &str,
     naming: Naming,
 ) -> Result<TranscriptVm, IpcError> {
-    let drive =
-        drive_for_path(voices_drives(platform), path).ok_or_else(|| refused(NO_VOICES_DRIVE))?;
+    let drive = voices_for(platform, path).ok_or_else(|| {
+        refused(if is_from_elsewhere(path) {
+            NO_VOICES_IN_ITS_DOMAIN
+        } else {
+            NO_VOICES_DRIVE
+        })
+    })?;
     let snapshot = read_transcript(path).map_err(refused)?;
     let speaker = snapshot.speaker(speaker_id).cloned().ok_or_else(|| {
         refused(format!(
@@ -1834,8 +2063,46 @@ fn commit_assignment(
 }
 
 /// Whether a transcription job is queued or running.
-fn jobs_busy() -> bool {
+pub(crate) fn busy() -> bool {
     !lock(&JOBS.cancels).is_empty()
+}
+
+/// Whether the models a job loads are here and whole, the ones picked in Settings among
+/// them: what [`load_models`] asks. Asked of the disk alone, since a window attached to
+/// keeperd does not know what the organisation publishes now.
+pub(crate) fn ready(data_dir: &Path) -> bool {
+    let root = models_root(data_dir);
+    model_set(data_dir).is_ok_and(|set| model_files::missing(&root, &set).is_empty())
+        && keeper_settings::models::ready_digest(&root, model_files::TRANSCRIPTION_GROUP).is_some()
+}
+
+/// Whether there is a transcript of the recording in `folder`, under its folder's name
+/// or its audio's.
+pub(crate) fn has_transcript(folder: &Path) -> bool {
+    existing_transcript(folder).is_some()
+        || SessionManifest::load(folder).is_ok_and(|session| {
+            session
+                .segments
+                .iter()
+                .any(|segment| existing_transcript(&folder.join(&segment.file)).is_some())
+        })
+}
+
+/// Whether the audio of the recording from elsewhere in `folder` is on this disk.
+pub(crate) fn audio_is_here(folder: &Path) -> bool {
+    SessionManifest::load(folder)
+        .is_ok_and(|session| session.outside().is_some_and(|outside| outside.audio_here))
+}
+
+/// Whether `name` is one a recording's transcript is written under.
+pub(crate) fn is_transcript_name(name: &str) -> bool {
+    [SESSION_TRANSCRIPT_JSON, SESSION_TRANSCRIPT_MD].contains(&name)
+}
+
+/// Held while transcripts are looked at and removed: no correction and no job writes
+/// one meanwhile.
+pub(crate) fn transcript_writes() -> MutexGuard<'static, ()> {
+    lock(&TRANSCRIPT_WRITES)
 }
 
 /// The speaker's clip, cut from the media it was heard in, with its
@@ -1873,7 +2140,7 @@ fn cut_sample(
     let embedding = match &speaker.embedding {
         Some(vector) => Some(vector.clone()),
         // The engine is one queue: embedding now would wait behind the job.
-        None if jobs_busy() => {
+        None if busy() => {
             tracing::info!(speaker = %speaker.id, "transcription: a job holds the engine; the clip is kept and embedded by the next job");
             None
         }
@@ -2268,6 +2535,7 @@ mod tests {
             target: target.to_owned(),
             channel: None,
             replace: true,
+            arriving: None,
             cancel: Arc::new(AtomicBool::new(cancelled)),
             platform: Arc::new(NoPlatform),
             progress: Mutex::new(Progress::new()),
@@ -2625,5 +2893,99 @@ mod tests {
         let mut without_voices = dev.held.clone();
         without_voices.roles = keeper_files_api::roles::DriveRoles::default();
         assert!(VoicesDrive::of_held(&without_voices).is_none());
+    }
+
+    /// INV-1: whoever is known in another domain is not named in a recording that
+    /// arrived in this one, and one that lies in no drive has nobody's voices.
+    #[test]
+    fn a_recording_from_elsewhere_hears_only_its_own_domains_voices() {
+        let world = crate::files_drives::tests::World::new();
+        let dev = crate::files_drives::tests::device(&world, "ana.1", false);
+        let own = dev.held.clone();
+        let mut other = own.clone();
+        other.domain = "another".to_owned();
+        other.folder = own.folder.with_file_name("another-drive");
+        let inside = own.folder.join("media/recordings/one");
+        let named = |held: &[crate::files_drives::HeldDrive], target: &Path| {
+            voices_of_its_domain(held, target)
+                .into_iter()
+                .map(|drive| drive.local_path)
+                .collect::<Vec<_>>()
+        };
+        let both = [other.clone(), own.clone()];
+        assert_eq!(named(&both, &inside), [own.folder.clone()]);
+
+        let mut silent = own.clone();
+        silent.roles = keeper_files_api::roles::DriveRoles::default();
+        assert!(named(&[other, silent], &inside).is_empty());
+        assert!(named(&both, Path::new("/elsewhere/one")).is_empty());
+    }
+
+    /// Queued behind a person's job on the same recording, it finds that one's transcript.
+    #[test]
+    fn a_job_nobody_asked_for_leaves_a_transcript_that_is_there_by_now() {
+        let dir = scratch();
+        std::fs::write(dir.join(SESSION_TRANSCRIPT_JSON), UNTOUCHED).expect("write");
+        let mut job = replace_job(&dir, false);
+        job.replace = false;
+        job.arriving = Some(Arriving {
+            device: "desk".to_owned(),
+            drive: "files-a".to_owned(),
+            id: "outside.omi.one".to_owned(),
+        });
+        assert!(matches!(transcribe(&job), Err(Stop::GaveWay)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The viewer and an assignment ask as the job does: which files are such a
+    /// recording's, also once its source took it back.
+    #[test]
+    fn a_transcript_of_a_recording_from_elsewhere_is_known_as_one() {
+        let dir = scratch();
+        let transcript = dir.join(SESSION_TRANSCRIPT_JSON);
+        let touch = |name: &str| std::fs::write(dir.join(name), "{}").expect("write");
+        touch(SESSION_TRANSCRIPT_JSON);
+        assert!(is_from_elsewhere(&transcript), "its recording is gone");
+        touch("recording.json");
+        let of_audio = dir.join("audio.mp3.transcript.json");
+        for path in [&dir, &transcript, &of_audio] {
+            assert!(is_from_elsewhere(path), "{}", path.display());
+        }
+        touch("manifest.json");
+        for path in [&dir, &transcript, &of_audio] {
+            assert!(!is_from_elsewhere(path), "{}", path.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = scratch().join("call.mov.transcript.json");
+        assert!(!is_from_elsewhere(&file), "a file a person picked");
+    }
+
+    /// Its source may write another audio while the first is heard.
+    #[test]
+    fn a_recording_replaced_while_it_was_heard_is_noticed() {
+        let dir = scratch();
+        let write = |revision: u32, title: Option<&str>, audio: &[u8]| {
+            let document = serde_json::json!({
+                "schema": "keeper.recording.v1", "source": "omi", "source_id": "one",
+                "revision": revision, "audio": "audio.mp3", "title": title,
+                "recorded_at": "2026-10-20T14:03:07+02:00",
+                "ended_at": "2026-10-20T14:41:55+02:00",
+                "duration_ms": 1000, "time_quality": "good",
+            });
+            std::fs::write(dir.join("audio.mp3"), audio).expect("audio");
+            std::fs::write(dir.join("recording.json"), document.to_string()).expect("document");
+            Heard::of(&dir)
+        };
+        let before = write(1, None, b"sound");
+        assert_eq!(before.id.as_deref(), Some("outside.omi.one"));
+        assert_eq!(write(1, Some("Harbor walk"), b"sound"), before);
+        assert_ne!(write(2, None, b"sound"), before);
+        assert_ne!(write(1, None, b"another sound"), before);
+
+        assert!(audio_is_here(&dir));
+        assert!(!has_transcript(&dir));
+        std::fs::write(dir.join("audio.mp3.transcript.json"), "{}").expect("write");
+        assert!(has_transcript(&dir), "of the audio alone");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

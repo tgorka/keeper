@@ -224,7 +224,8 @@ fn same_json(a: &str, b: &str) -> bool {
 ///
 /// Writes entries that are missing or differ from `wanted` and deletes any current entries under
 /// `prefix` that are absent from `wanted`. Returns `(written, removed)` counts of committed
-/// changes.
+/// changes. What a person said of who transcribes for a drive ([`crate::transcriber`]) is gathered
+/// from nowhere, so it is neither.
 ///
 /// # Errors
 ///
@@ -238,7 +239,10 @@ pub fn converge(
 ) -> Result<(usize, usize), SettingsError> {
     let mut current = BTreeMap::new();
     for record in settings.records()? {
-        if &record.device != device || !record.key.starts_with(prefix) {
+        if &record.device != device
+            || !record.key.starts_with(prefix)
+            || crate::transcriber::is_word(&record.key)
+        {
             continue;
         }
         if let Some(value) = settings.value_of(&record)? {

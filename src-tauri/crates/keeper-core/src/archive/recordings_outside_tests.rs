@@ -180,8 +180,8 @@ fn a_folder_with_its_document_and_audio_is_one_row_that_plays() {
     .expect("asked")
     .expect("known");
     assert_eq!(targets.len(), 3, "the folder and its two files");
-    // Transcribing it is a story of its own.
-    assert!(!row.transcribable);
+    assert!(row.transcribable);
+    assert_eq!((row.transcript, row.transcription_failed), (None, None));
 }
 
 /// E13-REQ-02: nothing is taken from the files' dates or the folder's name.

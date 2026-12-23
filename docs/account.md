@@ -846,7 +846,9 @@ records. A changed key is noted in the device's own table, `account.<id>.changed
 record is written, so a quit loses no change. A value a record applies is never noted as a
 change here. The device then writes its drives, model providers and Matrix accounts into the
 offer records (only its own place in each entry changes, as `drives.toml` did) and its drive
-roles as its own `roles:drive` records.
+roles as its own `roles:drive` records. One such record is a person's word and not gathered:
+`roles:drive:files:<server>/<domain>/<drive>` says that this device transcribes what arrives in that
+drive, or no longer does, and when that was said (D-73). The newest of all devices' counts.
 
 Git folder sync ended in 121.4 (D-46), so git drives are no longer offered.
 

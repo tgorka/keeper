@@ -1,7 +1,7 @@
 import { open as openFile } from "@tauri-apps/plugin-dialog";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { TranscriptionSection } from "@/components/settings/transcription-section";
+import { ARRIVALS_LEGEND, TranscriptionSection } from "@/components/settings/transcription-section";
 import * as ipc from "@/lib/ipc/client";
 import { transcriptionStore } from "@/lib/stores/transcription";
 import { TRANSCRIPT_FIXTURE } from "../../../dev/transcription-fixture";
@@ -19,7 +19,15 @@ vi.mock("@/lib/ipc/client", () => ({
   voicesPersonRename: vi.fn(),
   transcriptionModelsAvailable: vi.fn(),
   transcriptionSettingsSet: vi.fn(),
+  transcriptionArrivals: vi.fn(),
+  transcriptionArrivalsSet: vi.fn(),
+  frontendErrorReport: vi.fn(() => Promise.resolve()),
 }));
+
+const drive = (here: boolean, elsewhere: string | null = null): ipc.ArrivalsVm => ({
+  drives: [{ profileId: "files-a", name: "alpha", here, elsewhere }],
+  refusal: null,
+});
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -44,6 +52,7 @@ beforeEach(() => {
   });
   vi.mocked(ipc.voicesPeople).mockResolvedValue(structuredClone(TRANSCRIPT_FIXTURE.people));
   vi.mocked(ipc.dictionaryTerms).mockResolvedValue([]);
+  vi.mocked(ipc.transcriptionArrivals).mockResolvedValue({ drives: [], refusal: null });
   vi.mocked(ipc.transcriptRead).mockResolvedValue(structuredClone(TRANSCRIPT_FIXTURE));
   vi.mocked(ipc.transcriptMedia).mockResolvedValue({
     parts: [],
@@ -58,6 +67,57 @@ beforeEach(() => {
     ],
     diarization: [{ id: "speaker-diarization", complete: true }],
     defaults: { asr: "parakeet-tdt-0.6b-v3", diarization: "speaker-diarization" },
+  });
+});
+
+// E13-REQ-04: which Mac transcribes what arrives in a drive.
+describe("the drives whose arriving recordings are transcribed", () => {
+  it("has a switch for each drive, off until a person turns it on", async () => {
+    vi.mocked(ipc.transcriptionArrivals).mockResolvedValue(drive(false));
+    vi.mocked(ipc.transcriptionArrivalsSet).mockResolvedValue(drive(true));
+    render(<TranscriptionSection open />);
+    const alpha = await screen.findByRole("switch", { name: "alpha" });
+    expect(alpha).not.toBeChecked();
+    fireEvent.click(alpha);
+    await waitFor(() => expect(alpha).toBeChecked());
+    expect(ipc.transcriptionArrivalsSet).toHaveBeenCalledExactlyOnceWith("files-a", true);
+  });
+
+  it("names the other Mac that does it, whose place this one can take", async () => {
+    vi.mocked(ipc.transcriptionArrivals).mockResolvedValue(drive(false, "studio-mac"));
+    vi.mocked(ipc.transcriptionArrivalsSet).mockResolvedValue(drive(true));
+    render(<TranscriptionSection open />);
+    expect(await screen.findByText(/^studio-mac does it now\./)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("switch", { name: "alpha" }));
+    await waitFor(() => expect(screen.queryByText(/studio-mac/)).not.toBeInTheDocument());
+  });
+
+  it("stays as it was where the change is refused, and says why", async () => {
+    vi.mocked(ipc.transcriptionArrivals).mockResolvedValue(drive(false));
+    vi.mocked(ipc.transcriptionArrivalsSet).mockRejectedValue({
+      code: "internal",
+      message: "Not now.",
+      accountId: null,
+      retriable: false,
+    });
+    render(<TranscriptionSection open />);
+    fireEvent.click(await screen.findByRole("switch", { name: "alpha" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Not now.");
+    expect(screen.getByRole("switch", { name: "alpha" })).not.toBeChecked();
+  });
+
+  it("is absent without a drive of the person's own, and says what is not known yet", async () => {
+    const { unmount } = render(<TranscriptionSection open />);
+    await screen.findByText("Ready");
+    expect(screen.queryByText(ARRIVALS_LEGEND)).not.toBeInTheDocument();
+    unmount();
+    vi.mocked(ipc.transcriptionArrivals).mockResolvedValue({
+      drives: [],
+      refusal: "Your account does not know this Mac yet.",
+    });
+    render(<TranscriptionSection open />);
+    expect(await screen.findByText(ARRIVALS_LEGEND)).toBeInTheDocument();
+    expect(screen.getByText("Your account does not know this Mac yet.")).toBeInTheDocument();
   });
 });
 
