@@ -223,16 +223,7 @@ pub struct NoteRules {
 /// person's notes.
 #[must_use]
 pub fn rules(source: &Source, general: General<'_>) -> Option<NoteRules> {
-    // The server may not take a change that is on its way to it.
-    let writes = source.replica.row_writes(TABLE, SEARCH_KEY, None).ok()?;
-    if source.replica.state().link != LinkState::Local && !writes.pending.is_empty() {
-        return None;
-    }
-    let own = Row::read(source, SEARCH_KEY).ok()?.text;
-    let doc = match text_of(own, general).ok()? {
-        Some(text) => SearchDoc::parse(&text).ok()?,
-        None => SearchDoc::default(),
-    };
+    let (doc, _) = in_force(source, general).ok()?;
     let mut tagged: BTreeMap<String, SearchLeaves> = BTreeMap::new();
     for (line, reach) in doc.lines() {
         let Some(tag) = line.tag() else { continue };
@@ -247,6 +238,64 @@ pub fn rules(source: &Source, general: General<'_>) -> Option<NoteRules> {
         document: doc.render(),
         tagged,
     })
+}
+
+/// The document `source`'s drive goes by now and whose it is, or why that is
+/// not known, to stand after a colon.
+pub(crate) fn in_force(
+    source: &Source,
+    general: General<'_>,
+) -> Result<(SearchDoc, SearchLeftOutFrom), String> {
+    let unread = |_| "this device could not read it".to_owned();
+    // The server may not take a change that is on its way to it.
+    let writes = source.replica.row_writes(TABLE, SEARCH_KEY, None);
+    let changing = !writes.map_err(|e| unread(e.into()))?.pending.is_empty();
+    if changing && source.replica.state().link != LinkState::Local {
+        return Err("a change of it is on its way to the server".to_owned());
+    }
+    let own = Row::read(source, SEARCH_KEY).map_err(unread)?.text;
+    let from = match own {
+        Some(_) => SearchLeftOutFrom::Drive,
+        None => SearchLeftOutFrom::General,
+    };
+    // A row whose text does not read is no missing one.
+    let row = |replica: &dyn Replica| {
+        let sql = "SELECT key FROM config_values WHERE key = ?1";
+        let rows = replica.query(sql, &[json!(SEARCH_KEY)]);
+        rows.map_or(true, |rows| !rows.is_empty())
+    };
+    if own.is_none() && row(source.replica.as_ref()) {
+        return Err("its document does not read here".to_owned());
+    }
+    match text_of(own, general) {
+        Err(()) => Err("the organisation's list is not on this device yet".to_owned()),
+        Ok(None) if general.is_some_and(row) => {
+            Err("the organisation's document does not read here".to_owned())
+        }
+        Ok(None) => Ok((SearchDoc::default(), SearchLeftOutFrom::Nobody)),
+        Ok(Some(text)) => match SearchDoc::parse(&text) {
+            Ok(doc) => Ok((doc, from)),
+            Err(_) => Err("its document cannot be followed".to_owned()),
+        },
+    }
+}
+
+/// The lines of `doc`, each with how many files of the drive it stands for.
+#[cfg(feature = "module")]
+pub(crate) fn lines(
+    source: &Source,
+    doc: &SearchDoc,
+) -> Result<Vec<SearchLeftOutLineVm>, SettingsError> {
+    let lines: Vec<_> = doc.lines().collect();
+    // Every folder of the domain is read to count them.
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let drive = Drive::of(source)?;
+    lines
+        .into_iter()
+        .map(|(line, reach)| drive.line(source, line, reach))
+        .collect()
 }
 
 /// The live files whose node has the tag `?2` or one below it, by their paths

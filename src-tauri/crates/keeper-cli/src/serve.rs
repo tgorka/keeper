@@ -368,6 +368,7 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
     let indexes = {
         let (state, url) = (args.state.clone(), args.url.clone());
         let (sources, token) = (listed_sources.clone(), token.clone());
+        let organisation = organisation.clone();
         let opened = tokio::task::spawn_blocking(move || {
             let kept = Kept::of(&state, &url, &sources, organisation, token.as_deref());
             match removed {
@@ -389,6 +390,7 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         Arc::new(host),
         args.node_context,
         search,
+        organisation,
     ) {
         Ok(dispatch) => Arc::new(dispatch),
         Err(error) => {

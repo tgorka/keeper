@@ -136,6 +136,35 @@ keeper asks each drive's graph for the nodes when the map is opened, without hol
 A graph with several nodes of one module gives the first in the map's order. A module no fill is called after is a plain list that keeps its
 properties, and so is every module on the web page and in a node's own window, which mount no fill.
 
+### A module that says what is so now
+
+`activity` and `settings` have no text of their own in the graph: `graph.level` makes their three levels when somebody
+reads them ([D-78](decisions.md), [local-api.md](local-api.md#reading-by-level-graphlevel)). Each is the sum of its
+**parts**, and a part answers on the node of its own module too, so `jobs` in `activity` has levels as soon as a drive
+has that node. To give a module below `activity` or `settings` its levels:
+
+1. Write a `LiveReads` (`keeper_graph_api::live`) in the crate that owns the reading, as `keeper-jobs/src/live.rs` does.
+   It gives a `LiveSaid`: `brief`, a few words for the sum's one sentence; `sentence`, which stands alone; and `lines`,
+   what there is to it, what matters most first. The bounds and the levels are made of these for every part alike
+   (`keeper-graph/src/live.rs`).
+2. Name it in a `LivePart` with the module's id and its title, and add that to `Live` in both compositions:
+   `keeper-daemon/src/desktop.rs` and `keeper-cli/src/compose.rs`. Nothing else is edited.
+3. Keep the making of the words in a pure function, and test it over every state.
+
+What a part may say:
+
+- **Only what belongs to the domain and every member of it may read.** An agent on the local socket hears the same as the
+  person, and a part is not told who asks. What is for keeper's own window alone, as this device's figures are, is no part: its
+  stone says it.
+- **No secret and no reference to one, no account, no path outside the drives, nothing of another domain.** Do not pass on
+  an error's own text or a sentence somebody else wrote: both may hold any of these.
+- **What is not known is an error with its reason, never a zero.** A time is written out (`utc_minute`), since the text may
+  be read later.
+- **Nothing is written for a reading, and no server is asked**: no graph event, no row, no file, no subscription.
+
+The map does not ask for these levels. A frame stands while the map is open, so a reading in it would grow old unseen; a
+stone gets its reading from its feed, which follows it.
+
 ### What the map makes of it
 
 The map draws it: flag, stone, strip on its folder, neighbours with named edges. `PlaceVm` is

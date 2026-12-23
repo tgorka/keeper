@@ -1609,3 +1609,21 @@ pub(crate) fn bindings_over(
         })
         .collect()
 }
+
+/// The domains of `sources` as this device holds them, for a reading that asks no
+/// server (D-78): no transfer and no subscription.
+pub(crate) fn bindings_here(state: &Path, url: &str, sources: &[Source]) -> Vec<FilesBinding> {
+    let base = url.trim_end_matches('/');
+    let binding = |source: &Source| {
+        let layout = Layout::under(&state.join(format!("{}.files", source.database)));
+        let (base, held) = (base.to_owned(), source.clone());
+        FilesBinding {
+            server: url.to_owned(),
+            domain: source.database.clone(),
+            open: Arc::new(move || {
+                Files::new(&base, held.clone(), None, &layout).map_err(|error| error.to_string())
+            }),
+        }
+    };
+    sources.iter().map(binding).collect()
+}

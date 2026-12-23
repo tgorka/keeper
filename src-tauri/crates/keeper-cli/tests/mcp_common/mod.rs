@@ -422,6 +422,12 @@ impl Serve {
         self.state.path()
     }
 
+    /// The server takes the replicas' sockets from now on, so a link comes up.
+    pub fn go_online(&self) {
+        let standin = self.standin.as_ref().expect("a stand-in server");
+        standin.take_sockets();
+    }
+
     /// The server is not reached any more: what this device holds answers.
     pub fn go_offline(&mut self) {
         self.standin = None;

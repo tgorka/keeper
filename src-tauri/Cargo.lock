@@ -4796,6 +4796,7 @@ name = "keeper-jobs"
 version = "0.14.4"
 dependencies = [
  "keeper-accounts-api",
+ "keeper-graph-api",
  "keeper-jobs-api",
  "keeper-ports",
  "keeper-runtime-api",
@@ -5060,6 +5061,7 @@ version = "0.14.4"
 dependencies = [
  "hex",
  "keeper-app-api",
+ "keeper-graph-api",
  "keeper-paths",
  "keeper-ports",
  "keeper-replica",

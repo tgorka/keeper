@@ -17,6 +17,11 @@
 //! written one step below a module; further down it is a person's choice, so
 //! its absence is no gap there.
 //!
+//! **A live module is told by what is so now** ([`crate::live`], D-78): the
+//! levels of `activity`, of `settings` and of their parts are made at each
+//! reading, and a description or a summary stored on one is not read. The map's
+//! frame does not say them ([`on_stones`]): it stands while the map is open.
+//!
 //! **One domain.** Every statement is bound to the asked domain's graph and
 //! files. An entry another domain holds, and a summary another node owns, are
 //! as if the node named none.
@@ -27,6 +32,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use keeper_graph_api::live::Live;
 use keeper_graph_api::{
     node_link, EntryText, EntryTexts, GraphLevelMemberVm, GraphLevelNodeVm, GraphLevelState,
     GraphLevelVm, GraphNodeTextVm, Level, LEVEL_LIMITS,
@@ -89,6 +95,8 @@ struct Said {
     /// Generated, and from what people said.
     conversation: bool,
     note: Option<String>,
+    /// Made at this reading: the next page's may be another.
+    live: bool,
 }
 
 impl Said {
@@ -99,7 +107,20 @@ impl Said {
             generated: false,
             conversation: false,
             note: None,
+            live: false,
         }
+    }
+
+    /// What a live module says now, or why that is not known.
+    fn live(told: Result<String, String>) -> Self {
+        let said = match told {
+            Ok(text) => Self::current(text),
+            Err(why) => {
+                let note = format!("What it says now could not be read here: {why}.");
+                Self::without(GraphLevelState::Unreadable, &note)
+            }
+        };
+        Self { live: true, ..said }
     }
 
     /// No text, for the reason `note` gives.
@@ -110,6 +131,7 @@ impl Said {
             generated: false,
             conversation: false,
             note: Some(note.to_owned()),
+            live: false,
         }
     }
 
@@ -133,6 +155,7 @@ impl Said {
             generated,
             conversation: generated && reading.conversation,
             note: note.map(str::to_owned),
+            live: false,
         }
     }
 
@@ -184,7 +207,8 @@ enum File {
     },
 }
 
-/// One page of `input` over `source`; a file's text is read through `texts`.
+/// One page of `input` over `source`; a file's text is read through `texts`, and
+/// what a live module says now through `live`.
 ///
 /// # Errors
 ///
@@ -194,6 +218,7 @@ pub fn level(
     source: &Source,
     input: &Level,
     texts: Option<&dyn EntryTexts>,
+    live: Option<&Live>,
 ) -> Result<GraphLevelVm, OpError> {
     let limits = LEVEL_LIMITS;
     if input.level > 2 {
@@ -221,13 +246,16 @@ pub fn level(
         },
         server: &input.target.server,
         texts,
+        live,
     };
     let revision = source.replica.state().rows.to_string();
     let node = levels.node(input.node.as_deref()).map_err(river_error)?;
-    let said = match input.level {
-        0 => levels.sentence(&node),
-        1 => levels.overview(&node),
-        _ => levels.whole(&node),
+    let said = match (levels.now(&node, input.level), input.level) {
+        (Some(said), 2) => levels.with_notes(&node, said),
+        (Some(said), _) => Ok(said),
+        (None, 0) => levels.sentence(&node),
+        (None, 1) => levels.overview(&node),
+        (None, _) => levels.whole(&node),
     }
     .map_err(river_error)?;
 
@@ -240,11 +268,16 @@ pub fn level(
             let whole = said.text.as_deref().map_or(0, |text| text.chars().count());
             // A text that went since the page before is no wrong cursor: how
             // the level stands now is the answer.
-            if said.text.is_some() && from > 0 && from >= whole {
+            let past = said.text.is_some() && from > 0 && from >= whole;
+            if past && !said.live {
                 return Err(not_ours());
+            }
+            if past {
+                note = Some("What it says has changed since the page before.".to_owned());
             }
             text = said
                 .text
+                .filter(|_| !past)
                 .map(|text| text.chars().skip(from).take(size).collect());
             let end = from.saturating_add(size);
             if end < whole {
@@ -320,6 +353,7 @@ pub(crate) fn on_stones(
         server: "",
         // A collection's texts are rows: no file is opened for them.
         texts: None,
+        live: None,
     };
     // Archived and merged ones too: the Inspector shows those.
     let images: Vec<Row> = levels.nodes(ids, "")?.into_values().collect();
@@ -347,6 +381,7 @@ struct Levels<'a> {
     reader: Reader<'a>,
     server: &'a str,
     texts: Option<&'a dyn EntryTexts>,
+    live: Option<&'a Live>,
 }
 
 impl Levels<'_> {
@@ -361,6 +396,31 @@ impl Levels<'_> {
         self.images(std::slice::from_ref(&id))?
             .remove(&id)
             .ok_or(RiverError::Unknown)
+    }
+
+    /// `level` of a live module as it is now; `None` for any other node.
+    fn now(&self, node: &Row, level: u32) -> Option<Said> {
+        let module = node.get("properties")?.get(MODULE)?.as_str()?;
+        if !collection(node) {
+            return None;
+        }
+        let of = (self.server, self.reader.domain);
+        crate::live::told(self.live?, of, module, level).map(Said::live)
+    }
+
+    /// Level 2 of a live module: after what it says, what a person wrote on it,
+    /// which is there also while the rest cannot be read.
+    fn with_notes(&self, node: &Row, mut said: Said) -> Result<Said, RiverError> {
+        let notes = self.notes(node)?;
+        if notes.is_empty() {
+            return Ok(said);
+        }
+        if let (None, Some(note)) = (&said.text, &mut said.note) {
+            note.push_str(" The text is what a person wrote on it.");
+        }
+        let texts: Vec<String> = said.text.take().into_iter().chain(notes).collect();
+        said.text = Some(texts.join("\n\n"));
+        Ok(said)
     }
 
     /// Level 0. It never opens a file.
@@ -475,7 +535,8 @@ impl Levels<'_> {
         let images: Vec<Row> = ids.iter().filter_map(|id| images.remove(id)).collect();
         let readings = self.readings(&images)?;
         let member = |(node, reading): (&Row, &Reading)| {
-            let said = sentence(node, reading);
+            let said = self.now(node, 0);
+            let said = said.unwrap_or_else(|| sentence(node, reading));
             GraphLevelMemberVm {
                 id: text_of(node, "id"),
                 kind: text_of(node, "kind"),

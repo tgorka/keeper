@@ -439,6 +439,13 @@ async fn what_the_search_leaves_out_is_each_drive_s_own() {
     world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
     let hq = device(&world, &server, Some(hers())).await;
 
+    // Beside a drive stands the organisation, and nothing beside its own (D-78).
+    assert!(hq.organisation_beside("own").expect("here").is_some());
+    assert!(hq
+        .organisation_beside("makidrive")
+        .expect("its own")
+        .is_none());
+
     let listed = || {
         let listed = hq.search_left_out(None, None);
         let said = listed.iter().map(|vm| {

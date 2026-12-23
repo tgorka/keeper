@@ -16,10 +16,12 @@ workspace = true
 [features]
 # `app.home`'s answer (`home::HomeVm::answer`), for the composition roots that
 # serve it.
-module = ["dep:keeper-app-api"]
+module = ["dep:keeper-app-api", "dep:keeper-graph-api"]
 
 [dependencies]
 keeper-app-api = { path = "../keeper-app-api", optional = true }
+# What the settings say at the graph's levels (`live`, D-78): the port alone.
+keeper-graph-api = { path = "../keeper-graph-api", optional = true }
 keeper-settings-api = { path = "../keeper-settings-api" }
 keeper-ports = { path = "../keeper-ports" }
 keeper-paths = { path = "../keeper-paths" }

@@ -30,6 +30,35 @@ pub(crate) fn provider(state: &Path, server: Option<&str>, sources: Vec<Source>)
     Arc::new(move || answer(&state, server.as_deref(), &sources, documents_here))
 }
 
+/// The organisation's replica among `sources`, for what a drive says of its
+/// settings (D-78), by the view kept under `state` as it is at each call: an
+/// organisation this program did not open is said to be missing.
+pub(crate) fn organisation(
+    state: &Path,
+    server: Option<&str>,
+    sources: Vec<Source>,
+) -> keeper_settings::live::Organisation {
+    let (state, server) = (state.to_path_buf(), server.map(str::to_owned));
+    Arc::new(move |domain| {
+        // With no server there is no organisation.
+        let Some(server) = server.as_deref() else {
+            return Ok(None);
+        };
+        let view = keeper_accounts::read_kept_view(&state, server)
+            .map_err(|_| "whether there is an organisation is not known here")?;
+        let mut known = view.domains.iter();
+        let general = known.find(|one| one.kind == DomainKind::General);
+        let Some(general) = general.filter(|general| general.name != domain) else {
+            return Ok(None);
+        };
+        let mut sources = sources.iter();
+        let source = sources.find(|source| source.database == general.name);
+        let away = || "the organisation's list is not open in this program".to_owned();
+        let source = source.ok_or_else(away)?;
+        Ok(Some(Arc::clone(&source.replica)))
+    })
+}
+
 /// Whether the server granted `source`'s directory unit, which holds its
 /// documents, and it was pulled: with no row before that, nothing says what
 /// the documents set.
@@ -244,6 +273,36 @@ mod tests {
     /// With no organisation's domain the answer is keeper's own defaults,
     /// whatever the person's document says; and so is it once the kept view
     /// no longer lists the organisation's, at the next call.
+    /// Beside a drive the organisation's is found where this program opened it,
+    /// and is said to be missing where it did not: it is never "none".
+    #[test]
+    fn the_organisation_beside_a_drive_is_here_missing_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let own = holding(state, "ana", &[]);
+        let org = holding(state, ORG, &[]);
+        let beside = |server: Option<&str>, sources: &[&Source], domain: &str| {
+            let sources = sources.iter().map(|source| (*source).clone()).collect();
+            organisation(state, server, sources)(domain).map(|found| found.is_some())
+        };
+        // No list of the domains was kept yet.
+        assert!(beside(Some(URL), &[&own, &org], "ana").is_err());
+        assert_eq!(beside(None, &[&own], "ana"), Ok(false));
+        keep(state, &[("ana", "Ana", DomainKind::Personal)]);
+        assert_eq!(beside(Some(URL), &[&own], "ana"), Ok(false));
+        keep(
+            state,
+            &[
+                ("ana", "Ana", DomainKind::Personal),
+                (ORG, ORG_NAME, DomainKind::General),
+            ],
+        );
+        assert_eq!(beside(Some(URL), &[&own, &org], "ana"), Ok(true));
+        assert_eq!(beside(Some(URL), &[&own, &org], ORG), Ok(false));
+        let missing = beside(Some(URL), &[&own], "ana").expect_err("not opened");
+        assert!(!missing.contains(ORG), "{missing}");
+    }
+
     #[test]
     fn without_an_organisation_the_answer_is_the_built_in_defaults() {
         let dir = tempfile::tempdir().unwrap();
