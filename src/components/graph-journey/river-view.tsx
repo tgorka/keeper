@@ -198,7 +198,7 @@ import { Stone, type StonePlace } from "./stone";
 import { type Ambience, useAmbience } from "./use-ambience";
 import { type Finder, type FinderHit, useFinder } from "./use-finder";
 import type { Inspector } from "./use-inspector";
-import { type RiverFocus, useRiver } from "./use-river";
+import { domainOf, type RiverFocus, useRiver } from "./use-river";
 import { type SearchAnswer, type SearchState, useCypherHelp, useSearch } from "./use-search";
 
 /** A label is narrower than its boulder: the edges end on the label's near side. */
@@ -1438,7 +1438,7 @@ export default function RiverView({
   const [initial] = useState(() => {
     const { latest, count } = openedLinkStore.getState();
     const opened = !detached && count > followedLinks ? journeyFocusOf(latest) : null;
-    return { focus: focus ?? opened ?? undefined, count };
+    return { focus: focus ?? opened ?? undefined, opened: focus ? null : opened, count };
   });
   const river = useRiver(initial.focus);
   const { frame, shown, status, atlas, error } = river;
@@ -1487,6 +1487,13 @@ export default function RiverView({
    * A watch tick, or a travel started from outside the map, never moves focus.
    */
   const travelFocus = useRef<string | null>(null);
+  /**
+   * What an opened link leads to, until its frame lands: a note is selected there. `failures` is what
+   * the map had counted when it was asked for: once it counts another, the link could not be read.
+   */
+  const openedNode = useRef<(RiverFocus & { failures: number }) | null>(
+    initial.opened && { ...initial.opened, failures: 0 },
+  );
   /** The press under way folded the bar: its click does nothing more. */
   const foldedByPress = useRef(false);
   /** The stone travelled to is to be filtered: its field takes focus instead. */
@@ -2468,7 +2475,7 @@ export default function RiverView({
 
   // Keeper's window follows each journey link opened in it (D1.3's hand-off), once: to that node on
   // that domain. A detached window never does.
-  const { goTo: goToNode } = river;
+  const { goTo: goToNode, failures } = river;
   const { leave: leaveHere } = walk;
   const goTo = useCallback(
     (to: RiverFocus) => {
@@ -2487,12 +2494,66 @@ export default function RiverView({
       const next = journeyFocusOf(state.latest);
       if (next === null) return;
       setSelection(null);
+      openedNode.current = { ...next, failures: failures() };
       goTo(next);
     };
     // A link opened between the first render and this effect.
     follow(openedLinkStore.getState());
     return openedLinkStore.subscribe(follow);
-  }, [detached, goTo, initial.count]);
+  }, [detached, failures, goTo, initial.count]);
+
+  // A row picked, a filter or a search begun after a link was opened is the later choice: the map may
+  // still arrive, but the link's note is not selected over it. What stood there before is not one.
+  useEffect(() => {
+    if (selection !== null) openedNode.current = null;
+  }, [selection]);
+  useEffect(() => {
+    if (pickedId !== null) openedNode.current = null;
+  }, [pickedId]);
+  /** The stone in sight has a filter; under a feature or an answer it waits. */
+  const filtering = mapFilterOpen || finder.searching;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each change of the filter by the person.
+  useEffect(() => {
+    if (filtering) openedNode.current = null;
+  }, [filtering, finder.text, finder.filters]);
+  useEffect(() => {
+    if (search.question.text.trim() !== "") openedNode.current = null;
+  }, [search.question]);
+
+  // An opened link's frame landed: a note is framed in its collection, and its row is selected there.
+  // A collection stands in the river itself (a drive's own folder as the root): no row is.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each frame that lands.
+  useEffect(() => {
+    const opened = openedNode.current;
+    if (opened === null || frame === null || atlas === null) return;
+    // It could not be read, and Retry was not pressed: this is the map read again without it.
+    if (opened.failures !== failures()) {
+      openedNode.current = null;
+      return;
+    }
+    const drive = domainOf(atlas.drives, opened);
+    if (drive === undefined) return;
+    const id = atlas.idOf(drive, opened.node);
+    // Another frame than the link's: that one is still on its way.
+    if (shown.focus !== id) return;
+    openedNode.current = null;
+    const stands = [...atlas.placesOf(frame.focus), ...atlas.foldersOf(frame.focus)];
+    if (stands.some((at) => at.id === opened.node && driveKey(at.drive) === driveKey(drive)))
+      return;
+    // What would hide the row: an answer over the map, or a filter it may not pass.
+    if (searching) search.end();
+    leaveFilter();
+    const node = (frame.selected?.id === id ? frame.selected : null) ?? rowOf(frame, id) ?? null;
+    setSelection({ id, holder: frame.focus, node });
+    setReveal(id);
+    if (node !== null) return;
+    // A merged stone's frame does not hold the note: its own drive says what it is.
+    void places.links.read(nodeLink(drive.domain, opened.node)).then((state) => {
+      if (typeof state === "string" || state.hit.node.id !== id) return;
+      const { node, path } = state.hit;
+      setSelection((now) => (now?.id === id && now.node === null ? { ...now, node, path } : now));
+    });
+  }, [frame]);
 
   // The focus's title, for a detached window's document title.
   const focusNodeTitle = path[path.length - 1]?.title ?? null;
@@ -2848,8 +2909,6 @@ export default function RiverView({
   };
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (frame === null || event.defaultPrevented) return;
-    // The filter of the stone in sight: under a feature or an answer it waits.
-    const filtering = mapFilterOpen || finder.searching;
     if (event.key === "Escape" && current && !standing && placeHere === null && filtering) {
       event.preventDefault();
       closeFilter();
@@ -3123,6 +3182,11 @@ export default function RiverView({
     return () => window.removeEventListener("keydown", hear, true);
   }, []);
 
+  /** Read again what could not be read: an opened link's note is still to be selected there. */
+  const retryRead = () => {
+    if (openedNode.current !== null) openedNode.current.failures = failures();
+    river.retry();
+  };
   /** Read the map, its lists and the inspector again after a change. */
   const refresh = () => {
     river.retry();
@@ -3639,7 +3703,7 @@ export default function RiverView({
         {error !== null && (
           <div role="alert" className="journey-error" inert={modalOpen}>
             <p>{error}</p>
-            <button type="button" className="journey-error-retry" onClick={river.retry}>
+            <button type="button" className="journey-error-retry" onClick={retryRead}>
               Retry
             </button>
           </div>

@@ -138,6 +138,102 @@ async fn a_card_says_what_the_replica_holds() {
     door.close().await;
 }
 
+/// The drive 1 with its main collection 2 of the same title. In 2: 3 holds a
+/// collection of its own title, 4, with the note 5; and 6 repeats the drive's
+/// title once more, with the note 7. 8 is beside the main collection, and
+/// holds one of its own title, 9, with the note 10. No collection of the drive
+/// holds 11, which holds one of its own title, 12, with the note 13.
+fn repeated_titles(domain: &str) -> Vec<RowOp> {
+    let nodes = [
+        (1, "Collection", "Example"),
+        (2, "Collection", "Example"),
+        (3, "Collection", "Session records"),
+        (4, "Collection", "Session records"),
+        (5, "Resource", "First session"),
+        (6, "Collection", "Example"),
+        (7, "Resource", "Second session"),
+        (8, "Collection", "Boats"),
+        (9, "Collection", "Boats"),
+        (10, "Resource", "Tide tables"),
+        (11, "Collection", "Loose"),
+        (12, "Collection", "Loose"),
+        (13, "Resource", "Adrift"),
+    ];
+    let held = [
+        (1, 2),
+        (2, 3),
+        (3, 4),
+        (4, 5),
+        (2, 6),
+        (6, 7),
+        (1, 8),
+        (8, 9),
+        (9, 10),
+        (11, 12),
+        (12, 13),
+    ];
+    let nodes = nodes.into_iter().map(|(n, kind, title)| {
+        let root = json!({"okf:profile_version": 2});
+        let properties = if n == 1 { root } else { json!({}) };
+        node_row(domain, n, kind, title, properties)
+    });
+    let held = (1_000..).zip(held);
+    nodes
+        .chain(held.map(|(edge, (from, to))| contains_row(domain, edge, from, to)))
+        .collect()
+}
+
+/// The path of each of `nodes`, read on one card.
+async fn paths(door: &McpDoor, nodes: &[u32]) -> Vec<Value> {
+    let links: Vec<String> = nodes.iter().map(|n| link(*n)).collect();
+    let card = card(door, &links).await;
+    let stones = card["stones"].as_array().unwrap();
+    stones.iter().map(|stone| stone["path"].clone()).collect()
+}
+
+/// BUG-01 (bug 4.6): a drive and its main collection of one title are one step.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_path_names_a_drive_and_its_main_collection_once() {
+    let serve = Serve::listed(repeated_titles);
+    let door = McpDoor::start(serve.path(), Mode::Discover).await;
+    assert_eq!(
+        paths(&door, &[2, 3, 4]).await,
+        [
+            json!(["Example"]),
+            json!(["Example"]),
+            json!(["Example", "Session records"]),
+        ]
+    );
+    door.close().await;
+}
+
+/// BUG-02 (bug 4.6): two collections of one title further down are two steps,
+/// also when the title is the drive's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_path_keeps_a_title_repeated_further_down() {
+    let serve = Serve::listed(repeated_titles);
+    let door = McpDoor::start(serve.path(), Mode::Discover).await;
+    assert_eq!(
+        paths(&door, &[5, 7, 10]).await,
+        [
+            json!(["Example", "Session records", "Session records"]),
+            json!(["Example", "Example"]),
+            json!(["Example", "Boats", "Boats"]),
+        ]
+    );
+    door.close().await;
+}
+
+/// The accepted exception to BUG-02 (bug 4.6): a frame does not say that its
+/// path starts at no drive's root, so two loose collections are one step too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_path_names_two_loose_collections_of_one_title_once_which_is_accepted() {
+    let serve = Serve::listed(repeated_titles);
+    let door = McpDoor::start(serve.path(), Mode::Discover).await;
+    assert_eq!(paths(&door, &[13]).await, [json!(["Loose"])]);
+    door.close().await;
+}
+
 /// E04-REQ-09: whatever the cause, the same bytes but for the link, and no
 /// link where the agent's string is no node's.
 #[tokio::test(flavor = "multi_thread")]
