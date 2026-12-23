@@ -35,6 +35,7 @@
  * so a session transcribed from here reads the same as one transcribed there. One this Mac
  * tried by itself and gave up on says why in the same place, with the same Try again.
  *
+ * A recording that is of a meeting names it, and the name leads back to it on the map (D-69).
  * A recording another program made also says what it was heard with and where it
  * comes from, as its own document has them, whether its time is uncertain, and that
  * its audio is on the server while it is.
@@ -49,6 +50,7 @@
 import type { LucideIcon } from "lucide-react";
 import {
   AudioLines,
+  CalendarDays,
   CloudCheck,
   Copy,
   Ellipsis,
@@ -114,6 +116,9 @@ export const RECORDINGS_NOT_TRANSCRIBED =
 /** The control that has it tried once more. */
 export const RECORDINGS_TRY_AGAIN_LABEL = "Try again";
 
+/** What the name of a recording's meeting leads to. */
+export const RECORDINGS_MEETING_LABEL = "The meeting it is of";
+
 /** What a session with no start stamp (a pre-21.5 manifest) says instead of a date. */
 export const RECORDINGS_NO_DATE_LABEL = "Date unknown";
 
@@ -137,8 +142,17 @@ const DURABILITY_GLYPH: Record<string, { label: string; Icon: LucideIcon }> = {
   verified: { label: DURABILITY_PUSHED_LABEL, Icon: CloudCheck },
 };
 
+/** The meeting a recording is of, by the name the calendar gives it. */
+export interface RecordingMeeting {
+  title: string;
+  /** Lead to it on the map. */
+  open(): void;
+}
+
 export interface RecordingRowProps {
   hit: RecordingHitVm;
+  /** The meeting it is of, where it is tied to one (D-69). */
+  meeting?: RecordingMeeting;
   /** Whether this platform has a user-visible file manager to reveal into. */
   canReveal: boolean;
   /** Reveal the session's folder (absent when `canReveal` is false). */
@@ -159,6 +173,7 @@ export interface RecordingRowProps {
 
 export function RecordingRow({
   hit,
+  meeting,
   canReveal,
   onReveal,
   onPlay,
@@ -216,6 +231,20 @@ export function RecordingRow({
         <div className="flex min-w-40 flex-1 flex-col gap-1">
           <span className="truncate font-medium text-foreground text-sm">{headline}</span>
           <span className="figures text-muted-foreground text-xs">{meta}</span>
+          {meeting !== undefined && (
+            <Button
+              type="button"
+              variant="link"
+              size="sm"
+              className="h-auto max-w-full justify-start self-start p-0 text-xs"
+              aria-label={`${RECORDINGS_MEETING_LABEL}: ${meeting.title}`}
+              title={`${RECORDINGS_MEETING_LABEL}: ${meeting.title}`}
+              onClick={meeting.open}
+            >
+              <CalendarDays aria-hidden="true" />
+              <span className="truncate">{meeting.title}</span>
+            </Button>
+          )}
           {hit.tags.length > 0 && (
             <div className="flex flex-wrap items-center gap-1">
               {hit.tags.map((tag) => (

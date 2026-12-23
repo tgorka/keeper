@@ -3308,6 +3308,51 @@ drive: some 77 of them, 640 MB together.
 - **Status / owner:** decided and built 2026-12-23; the owner decided words without vectors and the 1 GB, story 11.6 the
   rest.
 
+## D-69 — An event has a node once something is tied to it, and a tie is one change every device makes alike
+
+AD-13 of graph-modules, 2026-12-23: a day leads to its journal page and an event to what came of it, and events are no
+nodes of the graph. E10 S3 fixes what a tie is and who makes one: [calendar.md](calendar.md).
+
+- **One operation of the graph for it.** `keeper-graph` plans a tie as it plans an edit (`ui::ties`): the event's node when it
+  has none, the recording's when it has none, and the relation, in one change over what waits. `calendar.tie` is the way to it;
+  nothing was added to `graph.edit`, and no name to the profile: the relation is `okf:links_to`, the start stands where the
+  map reads a node's date (`okf:extra.date`), and a relation the rule by time made says so in `okf:predicate`.
+- **Ids are derived, and a conflict is planned again.** The server refuses a node that is there, so the slower of two devices
+  gets a conflict. For an ordinary edit its person makes it again; a tie holds nothing to decide again, so what is left of it
+  is planned over what the server has then and sent under a new id, before the conflict is let go of. A change that also edits
+  something that was changed elsewhere stays a conflict.
+- **The relation says that a tie was taken away.** An archived relation of the rule is in the graph of every device, so the
+  rule finds it, also on a device that was never asked or that forgot. A person's tie is another relation between the same
+  two, so they may tie them again; where there is one, or was, the rule makes none. What a device remembers of its
+  recordings (`<replica>.recordings.json`: when each was made, and that the rule was asked) only spares it to ask again.
+- **The rule is a pure function** of one drive's recordings and events (`keeper_calendar::ties::fit`), and asking it is an
+  operation of its own, `calendar.tie_by_time`. The app's window asks as it opens and every five minutes. No feed of the map
+  does, since E03-REQ-07 lets what is drawn, read or refreshed write no graph event, nor does the window ask because the
+  recordings were read anew, which the map may have asked for. The feeds read `calendar.meetings`, which offers what is not
+  tied yet, and read it again when something was. The rule waits while an agenda could not be read: the one event it knows
+  of may not be the only one. The manifest, or another program's `recording.json` (D-66), is read for the times, which the
+  rows do not say (D-61): one small file for each recording, once.
+- **What D-66 says of a recording holds for its ties.** Its document is read by the same rule, and which of two folders
+  counts is asked of the drive's list and not decided again. A time nobody vouches for is offered. The two folders share
+  what was said of them, so a tie by time moves to the folder that counts, and is never made again where it was taken away.
+- **What is left of a tie goes the way of every edit** (D-64). It is kept in the same queue and looked at like the rest before
+  it is sent, in the same pass, because it may hold a marked note that was begun with it. An event's node that a waiting edit
+  would make goes with its last tie, so an edit taken back leaves none (D-71). The page of a day is written from a template,
+  so it takes no mark.
+- **Only a person changes something.** What ties, takes away and writes has the effect `decide`, so no program reaches it;
+  `calendar.event`, `calendar.meetings` and `calendar.page` are reads.
+- **An event stands on the calendar's own stone**, in the place of its days, and a day with its journal among its rows. Both are
+  data in `src/lib/places` (D-57, D-62), so there is no `src/components/calendar`. For the way from a recording a row may lead
+  to a feature's own stone and say first what it should show.
+- **The journal's page is found by what it says, not by where it lies**, and written where *Today's journal* writes, so that
+  both lead to one page. It is written through the drive's files, not into a vault's folder, so a drive that is only on the
+  server has a journal too; offline it is not written. Of two devices the first one's page is the page: the other's is never
+  put over it, and is removed again when the server kept it beside it, since it says no more than the template.
+- **Refused:** a tie for each time an event is opened; an id minted for each device and nodes merged later; the rule asked
+  by whatever lists the recordings, which would make showing them a change of the graph; the rule asked by the server, which
+  reads no agenda; matching events by their title; offering what lies in another drive of the domain.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
 ## D-70 — A module's settings are rows of data on its stone, each with whose value it is
 
 graph-modules E03 S4: the settings of recordings stand on the Recordings stone, and the next module's on its own.

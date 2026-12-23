@@ -20,7 +20,7 @@ pub(crate) struct Range {
     pub(crate) to: NaiveDate,
 }
 
-fn date(field: &'static str, text: &str) -> Result<NaiveDate, OpError> {
+pub(crate) fn date(field: &'static str, text: &str) -> Result<NaiveDate, OpError> {
     // As long as `2026-12-21` and no other spelling of it.
     NaiveDate::parse_from_str(text, "%Y-%m-%d")
         .ok()

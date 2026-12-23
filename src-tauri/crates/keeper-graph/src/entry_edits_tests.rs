@@ -14,8 +14,8 @@ use serde_json::{json, Map, Value};
 use tempfile::tempdir;
 
 use super::{DocumentFacts, DocumentLink, DocumentRules, UNCHANGED};
-use crate::journey_tests::Recording;
-use crate::module::{DomainBinding, GraphConfig, GraphModule, Sender};
+use crate::journey_tests::{Recording, Serve};
+use crate::module::{DomainBinding, GraphConfig, GraphFacade, GraphModule, Sender};
 use crate::protocol::request;
 use crate::protocol::scope::{client_scope, receipt_id};
 use crate::river_tests::{id, open, target, upsert, Seed, DB, SERVER};
@@ -232,6 +232,8 @@ pub(crate) struct World {
     pub(crate) replica: Arc<SyncularReplica>,
     pub(crate) recording: Arc<Recording>,
     pub(crate) d: keeper_runtime::LocalDispatcher,
+    /// Held by the composition alone, which ends with `d`.
+    pub(crate) facade: std::sync::Weak<GraphFacade>,
     sender: Sender,
 }
 
@@ -240,7 +242,7 @@ fn world(link: LinkState, serve: Option<fn(&SyncularReplica, &Value)>) -> World 
     let replica = open(dir.path());
     seeded(&replica);
     let mut recording = Recording::new(Arc::clone(&replica), link);
-    recording.serve = serve;
+    recording.serve = serve.map(|serve| Box::new(serve) as Serve);
     composed(dir, replica, recording, None)
 }
 
@@ -279,7 +281,7 @@ pub(crate) fn composed(
         Some(kinds) => module.editing(kinds),
         None => module,
     };
-    let sender = module.sender();
+    let (sender, facade) = (module.sender(), Arc::downgrade(&module.facade()));
     let info = keeper_runtime::AppInfo {
         version: "test".into(),
         build: "test".into(),
@@ -293,6 +295,7 @@ pub(crate) fn composed(
         replica,
         recording,
         d,
+        facade,
         sender,
     }
 }

@@ -13,7 +13,7 @@ import { resetCoreClientForTest } from "@/lib/core";
 import type { CalendarDaysInput, CalendarDaysVm } from "@/lib/core/gen/operations";
 import { enter, NO_PINS, rig, river, settle, shellWith } from "@/test/river-map-rig";
 import SNAPSHOT from "../../../catalogue/snapshot.json";
-import { calendarDays } from "../../../dev/calendar-fixture";
+import { calendarCall, calendarDays, resetCalendarTies } from "../../../dev/calendar-fixture";
 import { growRiver, RIVER_DOMAIN, RIVER_IDS, TEAM_DOMAIN } from "../../../dev/river-fixture";
 import { placesPort } from "../../../dev/river-places-fixture";
 import {
@@ -25,6 +25,7 @@ import {
   SOON_MS,
 } from "./calendar";
 import type { DriveDays } from "./calendar-days";
+import { openEvent } from "./calendar-open";
 import { ModuleViews } from "./feeds";
 import { drawnStore, publishedPlaces, publishedStore, showPlaces } from "./published";
 
@@ -51,6 +52,8 @@ beforeEach(() => {
   drawnStore.setState({ drawn: false });
   failures.said = [];
   openUrl.mockClear();
+  resetCalendarTies();
+  openEvent(null);
 });
 afterEach(() => {
   cleanup();
@@ -78,6 +81,9 @@ const deeds = () => ({
   show: vi.fn<CalendarGo["show"]>(async () => null),
   again: vi.fn<CalendarGo["again"]>(async () => null),
   open: vi.fn<CalendarGo["open"]>(),
+  event: vi.fn<CalendarGo["event"]>(),
+  follow: vi.fn<CalendarGo["follow"]>(),
+  write: vi.fn<CalendarGo["write"]>(),
 });
 const says = (parts: Partial<CalendarState> = {}): PlaceVm => {
   const shown = parts.shown ?? week();
@@ -245,24 +251,27 @@ describe("what the calendar says", () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 
-  it("opens an event's page, and shows one without a page all the same", () => {
+  it("opens an event here, on the day it was pressed on", () => {
     const go = deeds();
-    const shown = [
-      but(answerOf(MINE), ({ days }) => ({
-        days: days.map((day) => ({
-          ...day,
-          events: day.events.map(({ url: _, ...event }) => event),
-        })),
-      })),
-      answerOf(TEAM),
-    ];
-    const { face } = says({ shown, go });
-    const row = (title: string) => face.rows.find((one) => one.title === title);
-    expect(row("Swimming")?.target).toBeUndefined();
-    const target = row("Planning")?.target;
-    if (target?.to !== "elsewhere") throw new Error("it leads out of keeper");
+    const { face } = says({ go });
+    const rows = face.rows.filter(({ title }) => title === "Trip to the lake");
+    expect(rows).toHaveLength(3);
+    const target = rows[1].target;
+    if (target?.to !== "elsewhere") throw new Error("it leads to the event");
     target.run();
-    expect(go.open).toHaveBeenCalledWith("https://calendar.example/event?eid=plan");
+    const event = { folder: "home", calendar: "primary", id: "trip", on: "2026-12-26" };
+    expect(go.event).toHaveBeenCalledWith({ at: MINE, event });
+    expect(go.open).not.toHaveBeenCalled();
+  });
+
+  it("opens a day by itself, and one that is alone leads nowhere (E10-REQ-12)", () => {
+    const go = deeds();
+    const [monday] = says({ go }).face.rows;
+    if (monday.target?.to !== "elsewhere") throw new Error("a day opens");
+    monday.target.run();
+    expect(go.show).toHaveBeenCalledWith({ from: "2026-12-21" });
+    const alone = says({ shown: [answerOf(MINE, { from: "2026-12-21" })] });
+    expect(alone.face.rows[0].target).toBeUndefined();
   });
 });
 
@@ -276,7 +285,9 @@ function twoDrives(
   const transport = rig({
     domains: [RIVER_DOMAIN, TEAM_DOMAIN],
     answer: (operation, input) =>
-      operation === "calendar.days" ? answer(input as CalendarDaysInput) : undefined,
+      operation === "calendar.days"
+        ? answer(input as CalendarDaysInput)
+        : calendarCall(operation, input),
   });
   growRiver.folder("x-cal", "Dates", RIVER_IDS.root, { module, priority: 1 });
   growRiver.file("x-cal", "xf-about", "About these dates");
@@ -300,6 +311,17 @@ const press = (id: string) =>
         ?.face.acts.find((one) => one.id === id)
         ?.run()),
   );
+
+/** Press a row that leads somewhere of this place. */
+const follow = (row: PlaceVm["face"]["rows"][number] | undefined) =>
+  act(async () => {
+    if (row?.target?.to !== "elsewhere") throw new Error(`${row?.title} leads nowhere here`);
+    row.target.run();
+  });
+const row = (title: string) => place()?.face.rows.find((one) => one.title === title);
+const deed = (of: ReturnType<typeof row>, id: string) =>
+  act(async () => void (await of?.acts?.find((one) => one.id === id)?.run()));
+const told = () => (place()?.face.rows ?? []).map(({ title, detail }) => `${title} | ${detail}`);
 
 describe("the feed", () => {
   it("asks each drive by itself, and joins the answers here (E10-REQ-02)", async () => {
@@ -326,11 +348,23 @@ describe("the feed", () => {
     for (const id of ["later", "earlier", "earlier"]) await press(id);
     act(() => place()?.face.choices?.[0].choose("month"));
     await settle();
+    // Ten events, each opened and left again, and a day with its journal.
+    const events = (place()?.face.rows ?? []).filter(({ id }) => id.startsWith("event:"));
+    expect(events.length).toBeGreaterThan(5);
+    for (const row of [...events, ...events].slice(0, 10)) {
+      const lead = place()?.face.lead;
+      await follow(row);
+      await waitFor(() => expect(place()?.face.lead).not.toBe(lead));
+      await waitFor(() => expect(place()?.face.empty).not.toBe("Reading what belongs to it."));
+      await press("back");
+    }
+    await follow((place()?.face.rows ?? []).find(({ id }) => id.startsWith("day:")));
+    await settle();
     unmount();
     const called = [...new Set(transport.calls.map(({ operation }) => operation))].sort();
-    expect(called).toEqual(["app.domains", "calendar.days"]);
+    expect(called).toEqual(["app.domains", "calendar.days", "calendar.event", "calendar.page"]);
     const effects = SNAPSHOT.operations.filter(({ id }) => called.includes(id));
-    expect(effects.map(({ effect }) => effect)).toEqual(["read", "read"]);
+    expect(new Set(effects.map(({ effect }) => effect))).toEqual(new Set(["read"]));
     expect(place()).toBeUndefined();
   });
 
@@ -443,6 +477,150 @@ describe("the feed", () => {
   });
 });
 
+/** The input of each call of `operation`. */
+const inputs = (transport: ReturnType<typeof twoDrives>["transport"], operation: string) =>
+  transport.calls.filter((call) => call.operation === operation).map(({ input }) => input);
+const PLAN = { folder: "work", calendar: "primary", id: "plan", on: "2026-12-23" };
+
+describe("an event and what came of it", () => {
+  it("shows when it is, what is tied to it and the way there (E10-REQ-13)", async () => {
+    const { transport } = twoDrives();
+    await seenAlone();
+    await follow(row("Planning"));
+    await waitFor(() => expect(row("planning-talk")).toBeDefined());
+    expect(place()?.face.lead).toBe("Planning, Wednesday 23 December, 10:00–10:45, Room 2");
+    expect(inputs(transport, "calendar.event")).toEqual([{ target: TEAM, event: PLAN }]);
+    expect(told()).toEqual(["planning-talk | Recording, tied by time"]);
+    const link = `keeper://d/${TEAM.domain}/node/mt-talk`;
+    expect(row("planning-talk")).toMatchObject({ target: { to: "node", link }, drive: TEAM });
+    await press("open");
+    expect(openUrl).toHaveBeenCalledWith("https://calendar.example/event?eid=plan");
+    // Back to the same days.
+    await press("back");
+    expect(place()?.face.lead).toBe("21 to 27 December 2026");
+  });
+
+  it("takes away what was tied by time, and offers it again (E10-REQ-14)", async () => {
+    const { transport } = twoDrives();
+    await seenAlone();
+    await follow(row("Planning"));
+    await waitFor(() => expect(row("planning-talk")).toBeDefined());
+    expect(row("planning-talk")?.acts?.map(({ label }) => label)).toEqual(["Not this meeting"]);
+    await deed(row("planning-talk"), "untie");
+    expect(inputs(transport, "calendar.untie")).toEqual([{ target: TEAM, edge: "tie-planning" }]);
+    expect(told()).toEqual([
+      "planning-talk | Recording of 10:02–10:41, not of this meeting, you said",
+    ]);
+    // The person may think better of it.
+    await deed(row("planning-talk"), "tie");
+    expect(inputs(transport, "calendar.tie")).toEqual([
+      { target: TEAM, event: PLAN, entry: "recording-planning-talk" },
+    ]);
+    expect(told()).toEqual(["planning-talk | Recording"]);
+    expect(row("planning-talk")?.acts?.map(({ label }) => label)).toEqual(["Take away"]);
+  });
+
+  it("finds a page of its own drive to tie, and Escape takes the question back", async () => {
+    const { transport } = twoDrives();
+    growRiver.file("x-cal", "xf-harbor", "Harbor minutes");
+    await seenAlone();
+    await follow(row("Swimming"));
+    await waitFor(() => expect(row("harbor-walk")).toBeDefined());
+    expect(told()).toEqual(["harbor-walk | Recording of 17:20–18:25, tied to nothing"]);
+    await press("ask");
+    expect(place()?.face.lead).toBe("What belongs to Swimming?");
+    expect(place()?.face.empty).toBe("Write a word of its title.");
+    act(() => place()?.face.cancel?.());
+    expect(place()?.face.fields).toBeUndefined();
+    await press("ask");
+    act(() => place()?.face.fields?.[0].change("harbor min"));
+    await waitFor(() => expect(row("Harbor minutes")).toBeDefined());
+    // The one drive of the event is asked, and no other.
+    expect(inputs(transport, "graph.find")).toEqual([
+      { target: MINE, text: "harbor min", limit: 12 },
+    ]);
+    await deed(row("Harbor minutes"), "tie");
+    const event = { folder: "home", calendar: "primary", id: "swim", on: "2026-12-21" };
+    expect(inputs(transport, "calendar.tie")).toEqual([{ target: MINE, event, node: "xf-harbor" }]);
+    await waitFor(() => expect(place()?.face.fields).toBeUndefined());
+    expect(place()?.face.rows.map(({ id }) => id)).toContain("tied:tie-1-swim");
+  });
+
+  it("says why the graph refused, and what is not known of an event", async () => {
+    twoDrives();
+    await seenAlone();
+    openEvent({ at: MINE, event: { ...PLAN, id: "gone" } });
+    await waitFor(() =>
+      expect(place()?.face.lead).toBe("This event is not in the calendar on that day any more."),
+    );
+    // Nobody can tie anything to what is not there.
+    await waitFor(() => expect(place()?.face.empty).not.toBe("Reading what belongs to it."));
+    expect(place()?.face.acts.map(({ id }) => id)).toEqual(["back"]);
+  });
+});
+
+describe("a day and its journal (E10-REQ-12)", () => {
+  const today = async () => {
+    await seenAlone();
+    await follow(row("Today, Wednesday 23 December"));
+    await waitFor(() => expect(row("Journal")).toBeDefined());
+  };
+
+  it("leads to the page of the drive that has one, and says nothing of one without notes", async () => {
+    const { transport } = twoDrives();
+    await today();
+    expect(place()?.face.lead).toBe("Wednesday 23 December 2026");
+    expect(inputs(transport, "calendar.page")).toEqual([
+      { target: MINE, date: "2026-12-23" },
+      { target: TEAM, date: "2026-12-23" },
+    ]);
+    expect(told().slice(0, 2)).toEqual([
+      "Today, Wednesday 23 December | 2 events",
+      "Journal | The page of this day",
+    ]);
+    const link = `keeper://d/${MINE.domain}/node/m-wiki`;
+    expect(row("Journal")).toMatchObject({ target: { to: "node", link }, drive: MINE });
+  });
+
+  it("offers to write a day that has none, once, and then leads to it", async () => {
+    const { transport } = twoDrives();
+    await seenAlone();
+    await follow(row("Tuesday 22 December"));
+    await waitFor(() => expect(row("Write this day")).toBeDefined());
+    const offer = row("Write this day");
+    await follow(offer);
+    await waitFor(() => expect(row("Journal")).toBeDefined());
+    expect(row("Write this day")).toBeUndefined();
+    expect(inputs(transport, "calendar.write_day")).toEqual([{ target: MINE, date: "2026-12-22" }]);
+  });
+
+  it("opens a page no node stands for by its path, and says why one was not written", () => {
+    const go = deeds();
+    const shown = [answerOf(MINE, { from: "2026-12-22" })];
+    const day = { date: "2026-12-22", name: "Tuesday 22 December", page: null, closed: null };
+    const page = { title: "A quiet day", node: null, path: "wiki/a day.md" };
+    const of = (parts: object) =>
+      says({ shown, go, pages: [{ at: MINE, day, failed: null, writing: false, ...parts }] });
+    const read = of({ day: { ...day, page } }).face.rows[1];
+    expect([read.title, read.detail]).toEqual(["Journal", "A quiet day"]);
+    if (read.target?.to !== "elsewhere") throw new Error("it leads to the file");
+    read.target.run();
+    expect(go.follow).toHaveBeenCalledWith(`keeper://d/${MINE.domain}/path/wiki/a%20day.md`);
+    const away = "The server could not be reached, so the page was not made.";
+    expect(of({ failed: away }).face.rows[1]).toMatchObject({
+      title: "Write this day",
+      detail: away,
+      tone: "warn",
+    });
+    const writing = of({ writing: true }).face.rows[1];
+    expect([writing.detail, writing.target]).toEqual(["Writing its page", undefined]);
+    // Where no drive keeps notes that is said once.
+    const none = of({ day: { ...day, closed: "This drive keeps no notes." } });
+    expect(none.face.rows[1]).toMatchObject({ detail: "This drive keeps no notes." });
+    expect(none.face.rows[1].target).toBeUndefined();
+  });
+});
+
 describe("the calendar on the real map", () => {
   const port = () => ({ ...placesPort([], NO_PINS), feeds: publishedPlaces, showing: showPlaces });
   const open = async () => {
@@ -483,7 +661,7 @@ describe("the calendar on the real map", () => {
     expect(violations).toEqual([]);
   });
 
-  it("is walked by the keyboard, and Enter opens an event's page", async () => {
+  it("is walked by the keyboard, and Enter opens an event with what is tied to it", async () => {
     const { transport } = twoDrives();
     const list = await open();
     const row = (title: string) =>
@@ -495,7 +673,16 @@ describe("the calendar on the real map", () => {
     fireEvent.keyDown(document.activeElement as HTMLElement, { key: "ArrowDown" });
     expect(document.activeElement).toBe(row("Planning"));
     fireEvent.keyDown(row("Planning"), { key: "Enter" });
-    expect(openUrl).toHaveBeenCalledWith("https://calendar.example/event?eid=plan");
+    await within(river()).findByText("planning-talk");
+    expect(
+      within(river()).getByText("Planning, Wednesday 23 December, 10:00–10:45, Room 2"),
+    ).toBeInTheDocument();
+    const { violations } = await axe.run(river(), {
+      rules: { "color-contrast": { enabled: false }, region: { enabled: false } },
+    });
+    expect(violations).toEqual([]);
+    fireEvent.click(within(river()).getByRole("button", { name: "All days" }));
+    await within(river()).findByText("Dinner with Ada");
 
     fireEvent.click(within(river()).getByRole("radio", { name: "Month" }));
     await within(river()).findByText("December 2026");

@@ -1188,13 +1188,18 @@ async fn the_drives_path_locks_a_files_collection() {
 
 // ── E01-REQ-15, E01-REQ-20 ─────────────────────────────────────────────
 
+/// What a server does with a command, and what it answers a question with.
+pub(crate) type Serve = Box<dyn Fn(&SyncularReplica, &Value) + Send + Sync>;
+pub(crate) type Answers = Box<dyn Fn(&str, &Value) -> Vec<Map<String, Value>> + Send + Sync>;
+
 /// The replica a wire test runs over: the real one, with a link said to be
 /// `link`, and every server call recorded instead of made.
 pub(crate) struct Recording {
     inner: Arc<SyncularReplica>,
     pub(crate) link: Mutex<LinkState>,
-    /// What a server does with a command, for a test whose edits are answered.
-    pub(crate) serve: Option<fn(&SyncularReplica, &Value)>,
+    /// For a test whose edits and questions are answered.
+    pub(crate) serve: Option<Serve>,
+    pub(crate) answers: Option<Answers>,
     /// A server with a graph of its own, for a test of who is behind whom.
     pub(crate) hq: Option<Arc<crate::written::tests::Hq>>,
     /// The directories granted beside the replica's own.
@@ -1211,6 +1216,7 @@ impl Recording {
             inner,
             link: Mutex::new(link),
             serve: None,
+            answers: None,
             hq: None,
             directories: Vec::new(),
             graphs: Vec::new(),
@@ -1328,9 +1334,10 @@ impl Replica for Recording {
         params: Value,
     ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
         self.queries.fetch_add(1, Ordering::SeqCst);
-        match &self.hq {
-            Some(hq) => hq.query(operation, &params),
-            None => Ok(Vec::new()),
+        match (&self.hq, &self.answers) {
+            (Some(hq), _) => hq.query(operation, &params),
+            (None, Some(answers)) => Ok(answers(operation, &params)),
+            (None, None) => Ok(Vec::new()),
         }
     }
     fn remote_command(
@@ -1339,7 +1346,7 @@ impl Replica for Recording {
         request_id: &str,
         params: Value,
     ) -> Result<CommandResult, ReplicaError> {
-        if let Some(serve) = self.serve {
+        if let Some(serve) = &self.serve {
             serve(&self.inner, &params);
         }
         self.commands

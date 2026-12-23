@@ -3,7 +3,7 @@
 //! holds a graph and a manifest of its own: a device may be behind it, cut off
 //! from it in the middle, or started again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,6 +20,7 @@ use crate::ui::content_of;
 use crate::ui::entry_edits::tests::{
     begun, composed, holds_item, kinds, ops, receipt, window, World, E,
 };
+use crate::ui::ties::{Stand, Tie, To};
 
 const ITEM: u32 = E + 200;
 const BEGUN: &str = "# Idea\n\n";
@@ -152,6 +153,8 @@ impl Hq {
                     .collect()
             }
             "graph.outcome" => held.receipts.clone(),
+            // This server keeps no relation.
+            "graph.get_edge" => Vec::new(),
             "files.resolve" => {
                 let entry = id(ITEM);
                 let (_, revision) = &held.files[&entry];
@@ -211,6 +214,10 @@ impl Hq {
             let at = op["id"].as_str().unwrap_or_default().to_owned();
             let before = nodes.get(&at).cloned();
             let after = match op["op"].as_str().expect("a name") {
+                "create_node" if before.is_some() => {
+                    outcome = ("conflict", Value::Null);
+                    continue;
+                }
                 "create_node" => obj(json!({
                     "id": at, "kind": op["kind"], "title": op["title"],
                     "description": null, "description_source_id": null,
@@ -602,4 +609,117 @@ async fn a_note_taken_back_unsent_is_forgotten() {
     let queue = marks(&w).queue().expect("a queue").expect("a file");
     let kept = queue.with_queue(|q| q.written()).expect("read");
     assert!(kept.is_empty(), "{kept:?}");
+}
+
+// ── ties (D-69) in the same queue ──────────────────────────────────────
+
+const CALENDAR: u32 = 95;
+
+/// The node of a meeting, as whoever ties something to it first makes it.
+fn planning() -> Stand {
+    Stand {
+        id: id(900),
+        title: "Planning".to_owned(),
+        url: "https://calendar.example/event?eid=planning".to_owned(),
+        date: "2026-12-23T10:00:00+01:00".to_owned(),
+        module: "calendar".to_owned(),
+    }
+}
+
+/// Offline, a note begun here and tied to a meeting: the note's node.
+async fn begun_for_a_meeting(w: &World) -> String {
+    let calendar = obj(json!({
+        "id": id(CALENDAR), "kind": "Collection", "title": "calendar", "description": null,
+        "description_source_id": null, "lifecycle": "active", "merged_into_id": null,
+        "revision": "1", "lifecycle_revision": "1", "properties": {"keeper:module": "calendar"},
+    }));
+    w.replica.mutate(vec![row(&calendar)]).expect("synced");
+    let note = w.edit(begun(ITEM)).await.created_node.expect("a node");
+    let tie = Tie {
+        stand: planning(),
+        to: To::Node(note.clone()),
+        rule: None,
+    };
+    let at = keeper_graph_api::Target {
+        server: SERVER.to_owned(),
+        domain: DB.to_owned(),
+    };
+    let facade = w.facade.upgrade().expect("composed");
+    let answer = facade.tied(&at, tie).await.expect("an answer").0;
+    assert!(answer.kept, "{answer:?}");
+    let all = w.waiting().await;
+    assert_eq!(ops(&all, "create_node").len(), 2, "one change: {all:?}");
+    note
+}
+
+/// A tie joins the edit that makes the note, and what the editor wrote stays beside it: the
+/// note arrives marked, and not where its file holds something else by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tie_joined_to_a_marked_note_keeps_the_marks_rules() {
+    for saved_elsewhere in [false, true] {
+        let hq = Hq::new();
+        let w = linked(&hq, LinkState::Offline);
+        let note = begun_for_a_meeting(&w).await;
+        if saved_elsewhere {
+            hq.saved_elsewhere(OTHER);
+            w.replica.mutate(vec![hq.item()]).expect("synced");
+        }
+        go(&w, LinkState::Connected);
+        send(&w).await;
+        assert_eq!(hq.nodes(), 2, "the note and the meeting");
+        let marked = if saved_elsewhere { vec![] } else { vec![note] };
+        assert_eq!(hq.marked(), marked);
+        assert_eq!(sent_marked(&w), marked.len());
+    }
+}
+
+/// Another device made the meeting's node first, so what is left of the change is kept
+/// anew and goes with the same pass: looked at as any edit is before it is sent. A save
+/// that came in between, of which this device's rows know nothing yet, holds it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_left_of_a_tie_is_looked_at_before_it_is_sent() {
+    for meanwhile in [None, Some(OTHER)] {
+        let hq = Hq::new();
+        let w = linked(&hq, LinkState::Offline);
+        let note = begun_for_a_meeting(&w).await;
+        // The server has the meeting, and what else the change ties the two to.
+        let made = [note.clone()];
+        let ends: BTreeSet<String> = ops(&w.waiting().await, "create_edge")
+            .iter()
+            .flat_map(|op| [&op["from_id"], &op["to_id"]])
+            .map(|id| id.as_str().expect("an id").to_owned())
+            .filter(|id| !made.contains(id))
+            .collect();
+        assert!(ends.contains(&planning().id));
+        let known = ends.len();
+        {
+            let mut held = hq.0.lock().expect("held");
+            held.nodes.extend(ends.into_iter().map(|id| {
+                let node = json!({
+                    "id": id, "kind": "Collection", "title": "there", "description": null,
+                    "description_source_id": null, "properties": {}, "lifecycle": "active",
+                    "merged_into_id": null, "revision": "1", "lifecycle_revision": "1",
+                });
+                (id, obj(node))
+            }));
+            held.meanwhile = meanwhile;
+        }
+        go(&w, LinkState::Connected);
+        send(&w).await;
+        // The first was the change as it was made, which the server refused whole.
+        let after = usize::from(meanwhile.is_none());
+        assert_eq!(sent_marked(&w), 1 + after, "{meanwhile:?}");
+        assert_eq!(hq.marked().len(), after);
+        w.replica.mutate(vec![hq.item()]).expect("synced");
+        send(&w).await;
+        assert_eq!(hq.nodes(), known + 1, "the note arrived all the same");
+        let marked = if meanwhile.is_none() {
+            vec![note]
+        } else {
+            vec![]
+        };
+        assert_eq!(hq.marked(), marked);
+        assert_eq!(sent_marked(&w), 1 + after);
+        assert!(w.waiting().await.is_empty());
+    }
 }

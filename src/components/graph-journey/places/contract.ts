@@ -107,7 +107,8 @@ export type PlaceIcon =
 export type PlaceTarget =
   /** A folder or a file on the map: the map travels there, and Back returns. */
   | { to: "node"; link: string }
-  | { to: "place"; id: string }
+  /** `own`: its own stone, though it lives in a folder. `first` is said to it before that. */
+  | { to: "place"; id: string; own?: boolean; first?(): void }
   | { to: "search"; id: string }
   /** Somewhere the map does not draw: a chat, a settings section, another window. */
   | { to: "elsewhere"; run(): void };

@@ -2176,7 +2176,8 @@ export default function RiverView({
         void goLink(target.link, through);
         return;
       case "place":
-        void goPlace(target.id, { through });
+        target.first?.();
+        void goPlace(target.id, { through, own: target.own });
         return;
       case "search":
         goSearch(target.id, through);

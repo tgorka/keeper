@@ -67,6 +67,7 @@ import {
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { IconHint } from "@/components/ui/tooltip";
 import { useWindowedRows } from "@/components/ui/window-list";
+import { useMeetingsOf } from "@/hooks/use-recording-meetings";
 import { countLabel, SESSIONS } from "@/lib/count-label";
 import { logFailure, sayFailure } from "@/lib/failure";
 import type { IpcError, RecordingFilterVm, RecordingHitVm } from "@/lib/ipc/client";
@@ -311,6 +312,9 @@ export function RecordingsPane() {
     setEndDate(null);
     setDurability(null);
   }, []);
+
+  // Which of them are of a meeting: asked after the list, which waits for none of it.
+  const meetings = useMeetingsOf(hits);
 
   // "Nothing recorded yet" and "nothing matches this filter" are opposite facts
   // about the same empty list, and neither is true until a query has landed.
@@ -563,6 +567,7 @@ export function RecordingsPane() {
                   <li key={hit.sessionId} {...list.rowProps(row)}>
                     <RecordingRow
                       hit={hit}
+                      meeting={meetings.get(hit.sessionId)}
                       canReveal={canReveal}
                       onReveal={(h) => {
                         // The absolute path Rust resolved for this session as it

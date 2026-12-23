@@ -5,9 +5,11 @@
  *
  * Rust reads both; here they are only put together. A recording both know is one, matched by its drive
  * and its folder in it: the index says its title, its length and what plays, the rows whether its files
- * are here.
+ * are here. The calendar's word for which meeting each is of comes after them, and holds up nothing
+ * (D-69).
  */
 import { logFailure } from "@/lib/failure";
+import { spelled } from "@/lib/folder-spelling";
 import {
   listenRecordingRemoved,
   listenRecordingsReconciled,
@@ -19,9 +21,11 @@ import {
   searchRecordings,
 } from "@/lib/ipc/client";
 import type { DriveRecordingVm } from "@/lib/ipc/gen/DriveRecordingVm";
+import { onTied, type RecordingOf, readMeetings, tieTo, untie } from "@/lib/meetings";
 import { AGAIN_MS } from "./drive-folders";
 import { driveName } from "./drive-name";
 import type { RecordingsState, SavedRecording, SavedRecordings } from "./recordings";
+import { type MeetingGo, meetingRows } from "./recordings-meetings";
 
 /** The newest recordings the stone lists, of all drives together. */
 export const ROWS_READ = 50;
@@ -75,13 +79,6 @@ export async function readIndex(profiles: readonly RecordingProfileVm[]): Promis
 }
 
 /**
- * A folder as both sides spell it: a disk may keep a letter and its accent apart, and a role may name
- * its folder in other capitals. A drive has no two folders that differ in these alone.
- */
-const spelled = (path: string) =>
-  path.split("/").filter(Boolean).join("/").normalize("NFC").toLowerCase();
-
-/**
  * The moment a folder's name says, on this device's clock: the name says no zone. What another program's
  * document says has one, and is the moment itself.
  */
@@ -109,6 +106,7 @@ const ofRows = (at: RecordingsInDriveVm, row: DriveRecordingVm): SavedRecording 
   profileId: at.profileId,
   domain: at.domain,
   elsewhere: !row.here,
+  entry: row.folderId,
   outside: row.outside,
 });
 
@@ -185,7 +183,9 @@ export function joined(
         const named = spelled(row.folder);
         // Of two folders the index took its own, and what plays is in that one.
         const here = folder === named || !hit.outside ? row.here : hit.outside.here;
-        add({ ...hit, domain, profileId, elsewhere: !here }, hit.startedTs ?? ms);
+        // The calendar goes by the drive's rows: the folder that counts there is what is tied.
+        const entry = row.folderId;
+        add({ ...hit, domain, profileId, elsewhere: !here, entry }, hit.startedTs ?? ms);
         taken.add(hit);
         found += 1;
         known.delete(folder);
@@ -249,6 +249,27 @@ function bringUp(doubtful: readonly string[]): void {
   recordingsReconcileNow().catch(logFailure("places.recordings.reconcile"));
 }
 
+/** How long the meetings of the same recordings stand: their calendars are read again that often. */
+export const MEETINGS_STAND_MS = 5 * 60_000;
+
+const meetingKey = (domain: string, entry: string) => `${domain}/${entry}`;
+
+/** `saved`, each recording with what `meetings` say of it under it. */
+export function withMeetings(
+  saved: SavedRecordings,
+  meetings: ReadonlyMap<string, RecordingOf>,
+  go: MeetingGo,
+): SavedRecordings {
+  if (meetings.size === 0) return saved;
+  const rows = saved.rows.map((hit) => {
+    const { domain, entry } = hit;
+    if (domain === undefined || entry === undefined) return hit;
+    const of = meetings.get(meetingKey(domain, entry));
+    return of === undefined ? hit : { ...hit, under: meetingRows(of, go) };
+  });
+  return { ...saved, rows };
+}
+
 export interface Following {
   /** Whether somebody can see the list now: only then it is kept fresh. */
   look(seen: boolean): void;
@@ -275,6 +296,46 @@ export function followSaved(sayProfiles: Say<"profiles">, saySaved: Say<"saved">
   let held: { index: Indexed; profiles: readonly RecordingProfileVm[] } | null = null;
   let turn = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  /** The list as it was read, and what the calendars say of it. */
+  let listed: SavedRecordings | null = null;
+  let meetings: ReadonlyMap<string, RecordingOf> = new Map();
+  let askedMeetings = { of: "", atMs: Number.NEGATIVE_INFINITY };
+
+  const say = () => {
+    if (!live || listed === null) return;
+    const saved = withMeetings(listed, meetings, go);
+    // The same list is the same value: nothing is said again for it.
+    saySaved((now) => (JSON.stringify(now) === JSON.stringify(saved) ? now : saved));
+  };
+  const readAgain = async (only?: ReadonlySet<string>) => {
+    try {
+      const said = await readMeetings(only);
+      // What was read of a drive that gives no answer now is still what is known of it.
+      const answered = new Set(said.map(({ at }) => at.domain));
+      const others = [...meetings].filter(([, { at }]) => !answered.has(at.domain));
+      const read = said.flatMap(({ at, recordings }) =>
+        recordings.map((of) => [meetingKey(at.domain, of.entry), of] as const),
+      );
+      meetings = new Map([...others, ...read]);
+      say();
+    } catch (raw) {
+      logFailure("places.recordings.meetings")(raw);
+    }
+  };
+  let asking = Promise.resolve();
+  /**
+   * Ask the calendars of `only` these drives, or of all, whose meetings the recordings are: one after
+   * another, so that what was read last is what was asked last.
+   */
+  const askMeetings = (only?: ReadonlySet<string>) => {
+    asking = asking.then(() => (live ? readAgain(only) : undefined));
+    return asking;
+  };
+  const go: MeetingGo = {
+    tie: async ({ at, entry }, { at: event }) =>
+      event == null ? null : tieTo(at, event, { entry }),
+    untie: ({ at }, edge) => untie(at, edge),
+  };
 
   const next = () => {
     clearTimeout(timer);
@@ -325,8 +386,16 @@ export function followSaved(sayProfiles: Say<"profiles">, saySaved: Say<"saved">
       ]);
       if (!current()) return;
       const { saved, doubtful } = joined(index, drives, profiles);
-      // The same list is the same value: nothing is said again for it.
-      saySaved((now) => (JSON.stringify(now) === JSON.stringify(saved) ? now : saved));
+      listed = saved;
+      say();
+      // A recording that is new here is asked about at once, the others now and then.
+      const of = saved.rows.map(({ entry }) => entry ?? "").join();
+      const due = Date.now() - askedMeetings.atMs >= MEETINGS_STAND_MS;
+      const some = saved.rows.some(({ entry }) => entry !== undefined);
+      if (some && (of !== askedMeetings.of || due)) {
+        askedMeetings = { of, atMs: Date.now() };
+        void askMeetings();
+      }
       whole = held !== null && saved.unread === undefined;
       if (whole) bringUp(doubtful);
     } catch (raw) {
@@ -345,7 +414,8 @@ export function followSaved(sayProfiles: Say<"profiles">, saySaved: Say<"saved">
     return again();
   };
 
-  const stops: (() => void)[] = [];
+  // Tied or taken away here or on the calendar's stone, or by time.
+  const stops: (() => void)[] = [onTied((domain) => askMeetings(new Set([domain])))];
   for (const listening of [listenRecordingsReconciled(anew), listenRecordingRemoved(anew)]) {
     listening.then((stop) => {
       if (live) stops.push(stop);

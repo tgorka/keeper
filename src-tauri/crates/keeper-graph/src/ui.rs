@@ -60,6 +60,8 @@ pub use entry_edits::{DocumentFacts, DocumentLink, DocumentReader, DocumentRules
 #[path = "topic_edits.rs"]
 mod topic_edits;
 pub use topic_edits::PLAIN_TAG;
+#[path = "ties.rs"]
+pub mod ties;
 
 /// The most nodes the structure view draws; beyond it the view says so.
 pub const MAX_STRUCTURE_NODES: usize = 300;
@@ -2792,6 +2794,35 @@ pub fn plan(
             topic_edits::move_page(graph, overlay, node_id, from, to)?
         }
     };
+    planned(graph, overlay, ops, summary, (created_node, written))
+}
+
+/// The change `tie` is, as [`plan`] says an edit's; [`UNCHANGED`] when the two are
+/// tied already.
+pub fn plan_tie(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    tie: &ties::Tie,
+    mint: &mut dyn FnMut() -> String,
+) -> Result<Planned, String> {
+    if let Some(sentence) = &overlay.unreadable {
+        return Err(sentence.clone());
+    }
+    let (ops, summary, created_node) = ties::plan(graph, overlay, tie, mint)?;
+    // A marked node of a waiting edit it joins is kept beside the queue already.
+    planned(graph, overlay, ops, summary, (created_node, Vec::new()))
+}
+
+/// `ops` as one change over the waiting edits it joins; `summary` words it,
+/// `created_node` is the node it makes, when it makes one, and `written` what the
+/// file of that one holds, when it is marked.
+fn planned(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    ops: Vec<ChangeOp>,
+    summary: String,
+    (created_node, written): (Option<String>, Vec<Written>),
+) -> Result<Planned, String> {
     let lifecycle = |id: &str| {
         current(graph, overlay, id)
             .ok()
@@ -3094,7 +3125,13 @@ fn fold(mut ops: Vec<ChangeOp>, later: Vec<ChangeOp>) -> Result<Vec<ChangeOp>, S
                             if ops.iter().any(holds) {
                                 return Err(NOT_JOINED.to_owned());
                             }
+                            let tied = ties::tied_stands(&ops);
                             ops.retain(|op| !says_of(op, &id));
+                            // What was made only to be tied to it is made no more.
+                            let left = ties::tied_stands(&ops);
+                            for alone in tied.difference(&left) {
+                                ops.retain(|op| !says_of(op, alone));
+                            }
                         }
                         _ => return Err(NOT_JOINED.to_owned()),
                     },
