@@ -91,7 +91,10 @@ risk sections.
 
 ## RustSec waivers and maintenance follow-ups
 
-Reviewed **2026-10-25**, and the ends set **2026-12-23**. `src-tauri/deny.toml` lists individual, dated waivers;
+Reviewed **2026-10-25**. The ends were set **2026-12-23**: 2027-01-31 for the updater's
+`zip`, the sign-in's `rsa`, `crypto-bigint` and `curve25519-dalek`, so that somebody looks at them
+again soon, and 2027-03-31 for what is only unmaintained; confirmed by the coordinating agent of the
+companion initiative, the owner told. `src-tauri/deny.toml` lists individual, dated waivers;
 these are accepted limitations, not patched vulnerabilities. Run `bun run check:advisories`
 after changing the dependency graph. New advisory IDs still fail.
 
@@ -108,7 +111,7 @@ after changing the dependency graph. New advisory IDs still fail.
   **RUSTSEC-2026-0545 and -0548 are cleared for `keeper-core` and every crate that links
   it, keeper-hq included.** They are fixed in `zip >= 9.0.0` and `>= 9.0.5`; the same
   Windows-only updater still pulls `zip 4.6.1`, so they are waived with the others
-  (2026-12-23, to be confirmed). The exposure meanwhile:
+  (2026-12-23). The exposure meanwhile:
   RUSTSEC-2026-0545 is in the WinZip AES reader behind zip's `aes-crypto` feature, and the
   updater declares its `zip 4` with `default-features = false` and enables no features, so
   that reader is not compiled in; RUSTSEC-2026-0548 is in `ZipStreamReader`, and the updater
@@ -144,8 +147,8 @@ after changing the dependency graph. New advisory IDs still fail.
     larger than its declared uncompressed size)" rather than the old "decompression
     bomb" wording. keeper's guard stays: it bounds what is read to the per-part cap plus
     one byte whatever the library does.
-- **ZIP / RUSTSEC-2026-0429** (waived 2026-11-11, **expires 2026-12-31**, owner decision
-  2026-11-11): `keeper -> tauri-plugin-updater 2.10.1 -> zip ^4`; the fix is only in
+- **ZIP / RUSTSEC-2026-0429** (waived 2026-11-11 by the owner until 2026-12-31, and on 2026-12-23
+  as said above until **2027-01-31**): `keeper -> tauri-plugin-updater 2.10.1 -> zip ^4`; the fix is only in
   `zip >=9`. The affected `ZipArchive::extract` symlink path is the same exposure as
   above: the document reader never extracts, and the updater extracts on Windows only,
   minisign-verified releases only. Follow-up: the same updater upgrade to `zip >=9`,
@@ -157,7 +160,7 @@ after changing the dependency graph. New advisory IDs still fail.
   so the whole graph (keeper-core, syncular-client, the graph worker) still
   shares one version (`bun run check:one-sqlite`).
 
-- **curve25519-dalek / RUSTSEC-2026-0620** (waived 2026-12-23, to be confirmed): 4.1.3 through
+- **curve25519-dalek / RUSTSEC-2026-0620** (waived 2026-12-23): 4.1.3 through
   `openidconnect -> ed25519-dalek 2`. The fault is in the AVX-512 backend, which 4.x builds on nightly Rust alone.
   Matrix's own is on the mended 5.1. Follow-up: an openidconnect on 5.1.
 
