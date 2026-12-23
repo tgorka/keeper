@@ -17,6 +17,9 @@ pub fn sentence(code: Code, kind: &str) -> &'static str {
 fn specific(code: Code, kind: &str) -> Option<&'static str> {
     Some(match (code, kind) {
         (Code::Refused, "writes_refused") => "this device's wire does not accept changes",
+        (Code::Refused, "group_read_only") => {
+            "a group's domain is only read through this device's wire, never changed"
+        }
         (Code::Refused, "no_proposal_form") => "this change cannot be made as a proposal",
         (Code::Refused, "surfaces_refused") => {
             "this device does not let programs draw surfaces in keeper"

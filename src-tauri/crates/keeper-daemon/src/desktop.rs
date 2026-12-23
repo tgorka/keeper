@@ -409,6 +409,10 @@ fn bind(
             data_dir.to_path_buf(),
             Arc::new(system_now_ms),
         )
+        .with_groups({
+            let kept = data_dir.to_path_buf();
+            move |d: &DomainRef| keeper_accounts::group_listable_now(&kept, &d.server, &d.domain)
+        })
         .with_vaults({
             let relayed = Arc::clone(relayed);
             move || reached_vaults(slot, &relayed, host_vaults.as_ref())
@@ -529,7 +533,8 @@ impl DomainsKey {
 /// it at once.
 const DOMAINS_FALLBACK: Duration = Duration::from_secs(30);
 
-/// Subscribe each domain of `listed` (the reach list, `wire.domains`) on
+/// Subscribe each domain of `listed` (the reach list: `wire.domains` and
+/// `wire.group_domains`) on
 /// the paired server to the graph's units, as the socket's callers read
 /// them.
 fn follow_listed(data_dir: &Path, shell: &Arc<dyn Shell>, listed: &[DomainRef]) {
@@ -631,7 +636,7 @@ impl Core {
         *self.bound_to.lock().unwrap_or_else(PoisonError::into_inner) = Some(key);
         self.settle_if_ready(shell);
         if switched_on(self.state) {
-            follow_listed(data_dir, shell, &policy(self.state).domains);
+            follow_listed(data_dir, shell, &policy(self.state).listed());
         }
         Ok(true)
     }
@@ -796,7 +801,7 @@ impl Core {
             move || switched_on(state),
             move || {
                 if !self.bind_if_changed(&data_dir, &shell)? {
-                    follow_listed(&data_dir, &shell, &policy(self.state).domains);
+                    follow_listed(&data_dir, &shell, &policy(self.state).listed());
                 }
                 Ok(Arc::new(LiveDispatch(Arc::clone(&self))) as Arc<dyn Dispatch>)
             },

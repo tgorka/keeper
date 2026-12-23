@@ -1399,6 +1399,19 @@ pub const KEYS: &[KeySpec] = &[
         example: "",
     },
     KeySpec {
+        key: "wire.group_domains",
+        family: false,
+        scope: Scope::SessionState,
+        travel: TravelClass::Never,
+        settable: Settable::Never(
+            "which group domains keeper's local socket reads is chosen on this device, by you; no file can widen it",
+        ),
+        shape: Shape::Json,
+        default: "[]",
+        summary: "The group domains keeper's local socket reads on this device, as `(server, domain)` pairs like `wire.domains`. Empty: it reads none. Only a group's domain whose directory names you can be listed. A program reads what every member put there and changes nothing, whatever `wire.writes` says.",
+        example: "",
+    },
+    KeySpec {
         key: "wire.writes",
         family: false,
         scope: Scope::SessionState,
@@ -1722,7 +1735,7 @@ is worth a sentence back.
 keeper's core keeps its session state in
 `<data dir>/wire/state.db` (SQLite, mode 0600), not in the `settings` table
 above: the local socket's switches `wire.enabled`, `wire.domains`,
-`wire.writes`, `wire.vaults`, `wire.surfaces` and `wire.web`, the device's
+`wire.group_domains`, `wire.writes`, `wire.vaults`, `wire.surfaces` and `wire.web`, the device's
 `daemon.mode`, and `a2ui.sync_target` and `a2ui.sync_actions`, with the same
 shapes as above. No file sets any of them, none travels, and no operation on
 the local socket reads or changes them: Settings reaches them through

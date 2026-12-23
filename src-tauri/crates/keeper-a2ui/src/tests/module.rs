@@ -55,6 +55,7 @@ impl WireHost for Host {
         WirePolicy {
             listener: Listener::App,
             domains: Vec::new(),
+            group_domains: Vec::new(),
             writes: WriteMode::Refuse,
             surfaces: self.surfaces.load(Ordering::SeqCst),
             web: false,

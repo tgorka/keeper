@@ -36,7 +36,9 @@ pub use contribution::{
     ShellRegistryVm, SlotDecl, SlotFill, ViewContribution,
 };
 pub use error::{ErrorCode, OpError};
-pub use host::{DomainRef, Listener, OpenProposals, ProposalMade, WireHost, WirePolicy, WriteMode};
+pub use host::{
+    DomainRef, Listener, OpenProposals, ProposalMade, Standing, WireHost, WirePolicy, WriteMode,
+};
 pub use module::{
     stream_error, Bindings, BoxFuture, BoxStream, Handler, HandlerFn, Hosted, Manifest, Module,
     Reply, Requirement, StartContext, StreamFn,
