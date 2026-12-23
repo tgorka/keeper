@@ -143,7 +143,6 @@ const deeds = () => ({
   resume: vi.fn(async () => null),
   finish: vi.fn(async () => null),
   dismiss: vi.fn(async () => null),
-  play: vi.fn(),
   reveal: vi.fn(async () => null),
   openAll: vi.fn(() => null),
 });
@@ -597,7 +596,7 @@ describe("what Recordings says", () => {
     expect(start.face.lead).toBe("No microphone.");
   });
 
-  it("opens a recording, names an untitled one by its moment, and marks its drive", () => {
+  it("opens a recording in keeper's viewer, names an untitled one by its moment, and marks its drive (E03-REQ-16)", () => {
     const does = deeds();
     const place = here({
       saved: {
@@ -615,8 +614,9 @@ describe("what Recordings says", () => {
     // The moment alone, and whole: the words before it would be all a narrow stone shows.
     expect(untitled.title).toMatch(/^Dec 22, 2026, \d|^Dec 22, \d/);
     expect(untitled.drive).toEqual({ domain: "tgdrive" });
-    if (untitled.target?.to === "elsewhere") untitled.target.run();
-    expect(does.play).toHaveBeenCalledWith(`${ROOT}/2026/a/audio-0001.m4a`);
+    // Over it the words stand before the moment: there is room for both.
+    const what = { module: "recordings", id: "a", title: `Recording of ${untitled.title}` };
+    expect(untitled.target).toEqual({ to: "open", what });
     untitled.acts?.[0].run();
     expect(does.reveal).toHaveBeenCalledWith(`${ROOT}/2026/a`);
     expect(empty).toMatchObject({ detail: "40 MB", target: undefined });
@@ -636,6 +636,7 @@ describe("what Recordings says", () => {
         absolutePath: "",
         playablePath: null,
         durationMs: null,
+        inDrive: { drive: "main", folder: "media/recordings/c", media: ["sound"] },
       }),
     ];
     const place = here({ saved: { rows, total: 3 }, canReveal: true, do: does });
@@ -644,9 +645,8 @@ describe("what Recordings says", () => {
       ["beta", "On the server · 48 min"],
       ["alpha", "On the server · 40 MB"],
     ]);
-    const [played, far, unknown] = place.face.rows;
-    expect(played.target).toBeDefined();
-    expect([far.target, unknown.target]).toEqual([undefined, undefined]);
+    // One on the server opens by its entry in the drive; where that is not known there is nothing to open.
+    expect(place.face.rows.map(({ target }) => target?.to)).toEqual(["open", undefined, "open"]);
     // The sign to play stands only where something plays.
     expect(place.face.rows.map(({ icon }) => icon)).toEqual(["play", "drive", "drive"]);
     // There is a folder to show only where the index says which.
@@ -680,6 +680,21 @@ describe("what Recordings says", () => {
       ["alpha", "On the server · 48 min · Omi · from omi"],
     ]);
     expect(face.rows.map(({ icon }) => icon)).toEqual(["play", "drive", "drive"]);
+  });
+
+  it("opens by its entry one that is here and that the index does not know (D-77)", () => {
+    const inDrive = { drive: "main", folder: "sessions/b", media: ["sound"] };
+    const rows = [
+      hit("b", {
+        domain: "alpha",
+        elsewhere: false,
+        absolutePath: "",
+        playablePath: null,
+        inDrive,
+      }),
+    ];
+    const [row] = here({ saved: { rows, total: 1 } }).face.rows;
+    expect(row).toMatchObject({ icon: "play", target: { to: "open", what: { id: "b" } } });
   });
 
   it("names a drive that could not be read, and lists the others (E03-REQ-10)", () => {
@@ -734,7 +749,6 @@ const device = vi.hoisted(() => ({
   recordingResume: vi.fn(),
   recordingSessionMeta: vi.fn(),
   recordingDestinationProfiles: vi.fn(),
-  recordingOpenPath: vi.fn(),
   searchRecordings: vi.fn(),
   recordingsInDrives: vi.fn(),
   recordingsReconcileNow: vi.fn(),

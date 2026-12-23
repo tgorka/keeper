@@ -56,6 +56,7 @@ import {
   dictionaryAcceptSuggestion,
   listenTranscriptWritten,
   type MediaClipVm,
+  type MediaRef,
   type MediaWindowVm,
   type TrackOrigin,
   type TranscriptMediaVm,
@@ -307,6 +308,13 @@ export interface TranscriptViewerProps {
   title?: string | null;
   /** What to play, instead of asking for the transcript's own media. */
   media?: TranscriptMediaVm;
+  /** Where its files are served, when not where the player looks by itself. */
+  srcOf?: (ref: MediaRef) => string;
+  /**
+   * The transcript itself, from a host that has read it: `path` then only names it, and nothing can
+   * be changed (`readOnly`).
+   */
+  transcript?: Transcript;
   initialPicture?: Picture;
   initialSound?: Sound;
   /** `false` keeps every `<video>` unmounted; `asleepText` holds the player's place. */
@@ -337,6 +345,8 @@ export function TranscriptViewer({
   window,
   title,
   media: givenMedia,
+  srcOf,
+  transcript: given,
   initialPicture,
   initialSound,
   playerAwake = true,
@@ -408,7 +418,11 @@ export function TranscriptViewer({
     setBusy(false);
     setSuggestions([]);
     void refreshTranscription();
-    void transcriptRead(path)
+    const read =
+      given === undefined
+        ? transcriptRead(path)
+        : Promise.resolve({ path, sourcePath: null, transcript: given, people: [] });
+    void read
       .then((next) => {
         if (generation.current === mine && next.path === path) setVm(next);
       })
@@ -423,7 +437,7 @@ export function TranscriptViewer({
     return () => {
       generation.current += 1;
     };
-  }, [path, reads]);
+  }, [path, reads, given]);
   // A host that knows what to play (a note's block) says so; otherwise the
   // transcript's own media is asked for.
   const ownMedia = givenMedia === undefined;
@@ -901,6 +915,7 @@ export function TranscriptViewer({
                 <TranscriptPlayer
                   ref={player}
                   media={media}
+                  srcOf={srcOf}
                   window={playerWindow}
                   initialPicture={initialPicture}
                   initialSound={initialSound}

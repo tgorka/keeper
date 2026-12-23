@@ -103,6 +103,15 @@ export type PlaceIcon =
   | "warning"
   | "window";
 
+/** A thing that its module opens itself, over the map (`node/open/v1`, D-77). */
+export interface Opened {
+  /** Whose fill opens it. */
+  module: string;
+  /** What that module knows it by: the map only hands it back. */
+  id: string;
+  title: string;
+}
+
 /** Where a row, a link or a tie leads. */
 export type PlaceTarget =
   /** A folder or a file on the map: the map travels there, and Back returns. */
@@ -110,6 +119,8 @@ export type PlaceTarget =
   /** `own`: its own stone, though it lives in a folder. `first` is said to it before that. */
   | { to: "place"; id: string; own?: boolean; first?(): void }
   | { to: "search"; id: string }
+  /** Keeper's own viewer over the map, which stays as it is under it. */
+  | { to: "open"; what: Opened }
   /** Somewhere the map does not draw: a chat, a settings section, another window. */
   | { to: "elsewhere"; run(): void };
 

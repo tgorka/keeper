@@ -216,6 +216,7 @@ export function TranscriptPlayer({
   initialPicture = "both",
   initialSound = "both",
   meta,
+  srcOf = mediaUrl,
   ref,
 }: {
   media: TranscriptMediaVm;
@@ -237,6 +238,8 @@ export function TranscriptPlayer({
   /** What the recording is — its date, length, language, engines — said first
    *  on the one row under the controls, before which part is playing. */
   meta?: string;
+  /** Where a file of `media` is served, for a host that plays one from elsewhere. */
+  srcOf?: (ref: MediaRef) => string;
   ref?: Ref<TranscriptPlayerHandle>;
 }) {
   // A part whose length Rust could not tell (a session nobody transcribed yet)
@@ -266,9 +269,9 @@ export function TranscriptPlayer({
   const part = parts[index];
   // A part that is not here is never handed to a `<video>`: it would fetch a pointer file.
   const here = part?.here !== false;
-  const mainSrc = here && part?.screen ? mediaUrl(part.screen) : null;
+  const mainSrc = here && part?.screen ? srcOf(part.screen) : null;
   const video = part?.screen?.kind === "video";
-  const cameraSrc = here && part?.camera && picture !== "screen" ? mediaUrl(part.camera) : null;
+  const cameraSrc = here && part?.camera && picture !== "screen" ? srcOf(part.camera) : null;
   const [main, attachMain] = useMediaElement<HTMLMediaElement>(mainSrc);
   const [camera, attachCamera] = useMediaElement<HTMLVideoElement>(cameraSrc);
   // A window's start is where the player first lands.

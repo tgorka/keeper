@@ -27,6 +27,8 @@ import { SESSION_TRANSCRIPT_FIXTURE, TRANSCRIPT_FIXTURE } from "./transcription-
 
 /** A two-part session with a camera, transcribed. */
 export const KELLY_SESSION = "01J8MOCKDEVICE0000000000000-01J8KELLYSYNC00000000000000";
+/** The same, by the id the list of recordings has it by. */
+const LISTED_KELLY = "01JREC0000000000000000KELLY";
 /** A session keeper has recorded and nobody has transcribed yet. */
 export const FRESH_SESSION = "01J8MOCKDEVICE0000000000000-01J8FRESH0000000000000000000";
 
@@ -204,6 +206,26 @@ function transcriptFor(keys: Record<string, string>): {
       sessionId: KELLY_SESSION,
     };
   }
+  // What `search_recordings` of the rig lists, which the map opens: one with a transcript, and sounds
+  // without.
+  if (keys.session === LISTED_KELLY) {
+    return {
+      vm: SESSION_TRANSCRIPT_FIXTURE,
+      path: SESSION_TRANSCRIPT_FIXTURE.path,
+      transcribed: true,
+      sessionId: LISTED_KELLY,
+    };
+  }
+  if (keys.session !== undefined && /^(01JREC|outside\.)/.test(keys.session)) {
+    const vm = structuredClone(TRANSCRIPT_FIXTURE);
+    vm.transcript.source.parts[0].file = "audio-0000.m4a";
+    return {
+      vm,
+      path: `${DRIVE}/recordings/${keys.session}/transcript.json`,
+      transcribed: false,
+      sessionId: keys.session,
+    };
+  }
   if (keys.session === FRESH_SESSION) {
     return {
       vm: TRANSCRIPT_FIXTURE,
@@ -239,7 +261,7 @@ function resolve(source: string): MediaBlockVm {
     file: part.file,
     offset: part.offset,
     duration: part.duration,
-    screen: ref(part.file, "video"),
+    screen: ref(part.file, part.file.endsWith(".m4a") ? "audio" : "video"),
     camera: session ? ref(part.file.replace(/^screen-/, "camera-"), "video") : null,
     audioTracks: part.tracks.flatMap((track) =>
       track.track === null ? [] : [{ index: track.track, origin: track.origin }],
@@ -259,7 +281,7 @@ function resolve(source: string): MediaBlockVm {
     media: {
       parts,
       hasCamera: parts.some((part) => part.camera !== null),
-      hasScreen: true,
+      hasScreen: parts.some(({ screen }) => screen.kind === "video"),
     },
     lines: transcribed
       ? vm.transcript.utterances

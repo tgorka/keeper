@@ -149,6 +149,21 @@ describe("the recordings of every drive (E03-REQ-08)", () => {
     expect(total).toBe(1);
   });
 
+  it("says where the drive has each, by which it opens (D-77)", async () => {
+    const name = "2026-12-20 0905 harbor-walk";
+    index = [hit("alpha", name)];
+    drives = [
+      drive("alpha", [row(name, { mediaIds: ["one", "two"] }), row("2026-12-19 0905")], {
+        drive: "papers",
+      }),
+    ];
+    const folder = `${KEPT}/2026`;
+    expect((await read()).rows.map(({ inDrive }) => inDrive)).toEqual([
+      { drive: "papers", folder: `${folder}/${name}`, media: ["one", "two"] },
+      { drive: "papers", folder: `${folder}/2026-12-19 0905`, media: ["sound"] },
+    ]);
+  });
+
   it("keeps two drives' recordings of one name apart", async () => {
     index = [hit("alpha", "2026-12-20 0905")];
     drives = ["alpha", "beta"].map((domain) => drive(domain, [row("2026-12-20 0905")]));

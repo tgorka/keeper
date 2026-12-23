@@ -357,6 +357,10 @@ pub const INBOX_VIEW_FILL: &str = "inbox.view";
 /// value comes from (graph-modules E03 S4); its component id is its own id.
 pub const RECORDINGS_SETTINGS_FILL: &str = "recordings.settings";
 
+/// Fill: a recording in keeper's own player, beside its transcript (graph-modules
+/// E03 S5); its component id is its own id.
+pub const RECORDINGS_OPEN_FILL: &str = "recordings.open";
+
 /// The modules whose slots the app module fills: `files`, the host of
 /// Files' header (story 123.7), optional so a list without it still starts.
 pub static REQUIRES: &[Requirement] = &[Requirement {
@@ -829,7 +833,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         SlotDecl {
             id: NODE_OPEN_SLOT,
             agents: false,
-            order: &[],
+            order: &[RECORDINGS_OPEN_FILL],
         },
     ],
     fills: &[
@@ -878,6 +882,13 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             id: RECORDINGS_SETTINGS_FILL,
             slot: NODE_SETTINGS_SLOT,
             component: RECORDINGS_SETTINGS_FILL,
+            condition: Condition::ALWAYS,
+        },
+        // Always: a recording listed here plays here, or says what is missing.
+        SlotFill {
+            id: RECORDINGS_OPEN_FILL,
+            slot: NODE_OPEN_SLOT,
+            component: RECORDINGS_OPEN_FILL,
             condition: Condition::ALWAYS,
         },
     ],

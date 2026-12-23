@@ -3488,3 +3488,33 @@ starts the job. What a person sees of it is in [transcription.md](transcription.
   itself, it is one file, its tracks mixed, and dated by `recorded_at`.
 - **Not here:** the phone, Linux and Windows, which have no engine, and Ogg Opus, which the engine cannot read.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-77 — A module opens its own things over the map, and a recording plays there
+
+graph-modules E03 S5: `node/open/v1` is asked for by the first module, Recordings. How the next one does it:
+[river.md](river.md), *A module: a feature that stands on a node*.
+
+- **A row says that its module opens it**, `{ to: "open", what }`, with the module, the id the module knows the thing by, and
+  its title. So the map needs no node for it: a recording often has none, and one that is tied to a meeting has a folder's
+  (D-69), which is walked into like any folder. No file's row opens otherwise than before.
+- **The frame is keeper's and alike for all, the rest is the fill's.** It is a dialog over the map, which stays under it
+  as it was; closing it is no step of Back and gives the focus back to the row.
+- **Both come with the press** (`pressed.ts`), before anything is drawn, and the fills are bound beside the frame, so the
+  map's opening code gains only the way to them: Escape takes the press back, and code that did not
+  come is said in a sentence.
+- **A recording the index plays is opened by its session**, as a note's block is (`media_block_resolve`), with the transcript
+  viewer whole. **Any other is opened by the entries of its folder in the drive**, also one that is on this disk in a folder the
+  index does not cover (D-61). Its transcript is read by its entry and cannot be changed there: a correction needs the file in
+  the drive's folder. The player and the viewer got a prop for where a file is served from, and the viewer one for a transcript its host has read.
+- **Sound is fetched when the person says so**, a file after another into keeper's cache, with the size said first. A
+  transcript is small and is fetched as the recording opens.
+- **Whether a sound is in the cache is asked by reading it as a text**: refused as no text it is there, refused as not cached
+  it is not. That needs no new command and fetches nothing.
+- **Stop is between files.** `files_readonly_get` has no way to end a transfer, so the file on its way comes to its end, and
+  keeper says so. A new press waits for that one and does not ask for it twice.
+- **It opens paused**, as a transcript does everywhere in keeper. The system's own player is no longer started from the row;
+  *Reveal* is the way to it.
+- **A node's own window and the web page have none of it**: no feature stands there, and the window gate is as it was.
+- **Refused:** the module a file lies in deciding how the file opens, which would change every file in the recordings folder;
+  the recording's files put into the drive's folder by *Fetch*, which is what a pin is for; sound that starts by itself.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.

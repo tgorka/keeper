@@ -20,6 +20,7 @@ import type { RecordingsInDriveVm } from "@/lib/ipc/gen/RecordingsInDriveVm";
 import { applied } from "@/lib/places/kept";
 import { TALKS, talkDate } from "./calendar-fixture";
 import { DESTINATIONS, RECORDING_MOCK_PROFILES } from "./recording-fixture";
+import { recordingEntries, serveSounds } from "./recording-open-fixture";
 
 const KEPT_KEY = "keeper.mock.journey-places";
 /** Rust's bounds, those a person can meet. */
@@ -185,6 +186,14 @@ function recordingsInDrives(): RecordingsInDriveVm[] {
   ];
 }
 
+/** The files of the recording whose folder is `folder`; those with a title have a transcript. */
+export function filesOfRecording(folder: string) {
+  const one = recordingsInDrives()
+    .flatMap(({ recordings }) => recordings)
+    .find((row) => row.folder === folder);
+  return one && recordingEntries(folder, { ...one, said: one.title !== null });
+}
+
 /** The talk of the second drive as this disk's index has it, for the search of `profileId` or of all. */
 export function talkOnDisk(profileId: string | null): RecordingHitVm[] {
   const { id, recordingsRoot } = RECORDING_MOCK_PROFILES[1];
@@ -217,6 +226,7 @@ export function placesMockHandlers(): Record<
   string,
   (payload: Record<string, unknown>) => unknown
 > {
+  serveSounds();
   /** Tells this page that what is kept changed, once it listens. */
   let changed = () => {};
   // Another tab changed it: `storage` is said in every tab but the one that wrote.

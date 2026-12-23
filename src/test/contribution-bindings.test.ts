@@ -12,6 +12,7 @@ import { icons } from "lucide-react";
 import { describe, expect, it } from "vitest";
 import { FILES_SELECTION_ACTIONS, FILES_SELECTION_ACTIONS_SLOT } from "@/lib/contributions/files";
 import { ICONS } from "@/lib/contributions/icons";
+import { NODE_OPEN_SLOT, NODE_OPENERS } from "@/lib/contributions/node-open";
 import { moduleOf, NODE_SLOTS } from "@/lib/contributions/nodes";
 import {
   HOST_PANEL_KIND,
@@ -80,6 +81,7 @@ describe("the component map binds exactly the registry (124.2-AC8)", () => {
       [PANEL_FILE_ACTIONS_SLOT]: PANEL_FILE_ACTIONS,
       [FILES_SELECTION_ACTIONS_SLOT]: FILES_SELECTION_ACTIONS,
       ...NODE_SLOTS,
+      [NODE_OPEN_SLOT]: NODE_OPENERS,
       // The journey's agent slots host a2ui surfaces, never fills (RJ/AD-7).
       ...Object.fromEntries(A2UI_HOSTED_SLOTS.map((slot) => [slot, {}])),
     };

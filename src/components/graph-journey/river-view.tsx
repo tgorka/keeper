@@ -136,7 +136,7 @@ import {
 } from "./layout";
 import { canOpenWindow, openFileWindow, openNodeWindow } from "./new-window";
 import { Pager } from "./pager";
-import type { Pin, PlaceTarget, PlaceVm, SavedSearch } from "./places/contract";
+import type { Opened, Pin, PlaceTarget, PlaceVm, SavedSearch } from "./places/contract";
 import { type Flag, PinButton, PlaceFlags, ReplaceFlag } from "./places/flags";
 import { FreshSwitch, useFreshHits } from "./places/fresh-hits";
 import { PlaceGlyph } from "./places/icons";
@@ -174,6 +174,7 @@ import {
   came,
   FEATURE_STONE,
   LEAVE_OUT,
+  openerOf,
   RELATION_NOTE,
   RIVER_MENU,
   SEARCH_ANSWER,
@@ -1455,6 +1456,14 @@ export default function RiverView({
     path: readonly GraphRiverNodeVm[];
     returnTo: HTMLElement | null;
   } | null>(null);
+  /** What its module opens itself (D-77), from a row of a feature's stone. */
+  const [opened, setOpened] = useState<Opened | null>(null);
+  const opener = useMemo(() => openerOf(shell, opened), [shell, opened]);
+  const NodeOpen = usePressed(opener, opened !== null, {
+    close: () => setOpened(null),
+    refuse: (sentence) => setRefusal(sentence),
+    until: "press",
+  });
   const [actionDialog, setActionDialog] = useState<JourneyActionRequest | null>(null);
   const [journeyRows, setJourneyRows] = useState<SelectionRow[]>([]);
   const updateJourneyRows = useCallback((rows: SelectionRow[]) => {
@@ -1480,6 +1489,7 @@ export default function RiverView({
   });
   const modalOpen =
     openLeaf !== null ||
+    (opened !== null && NodeOpen !== null) ||
     (actionDialog !== null && ActionDialog !== null) ||
     (topics !== null && topics.act !== "done" && TopicDialog !== null);
   const [contextMenu, setContextMenu] = useState<RiverMenuState | null>(null);
@@ -2190,12 +2200,22 @@ export default function RiverView({
       case "search":
         goSearch(target.id, through);
         return;
+      case "open":
+        setRefusal(null);
+        setOpened(target.what);
+        return;
       case "elsewhere":
         target.run();
     }
   };
   /** The row picked on a feature's stone: what a target there is left through. */
   const placeRow = useRef<string | null>(null);
+  /** Back on the row it was opened from: the list and its filter stood under it all the while. */
+  const closeOpened = () => {
+    setOpened(null);
+    const row = `[data-place-row="${CSS.escape(placeRow.current ?? "")}"]`;
+    focusAfter.current = viewRef.current?.querySelector(row) == null ? RIVER_HOME : row;
+  };
 
   const goFlag = (slot: number, onlyFresh = false) => {
     const pin = places.doc?.pins[slot] ?? null;
@@ -4117,6 +4137,9 @@ export default function RiverView({
               if (!left) refresh();
             }}
           />
+        )}
+        {opened !== null && NodeOpen !== null && (
+          <NodeOpen key={opened.id} opened={opened} onClose={closeOpened} />
         )}
         {openLeaf !== null && atlas !== null && shell !== undefined && (
           <Suspense fallback={null}>
