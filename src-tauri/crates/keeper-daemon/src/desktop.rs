@@ -218,7 +218,7 @@ pub(crate) struct Domains {
     graph: GraphModule,
     accounts: keeper_accounts::module::AccountsConfig,
     jobs: Vec<keeper_jobs::module::JobsBinding>,
-    files: Vec<keeper_files::module::FilesBinding>,
+    files: keeper_files::module::FilesModule,
     notes: keeper_core_adapter::notes::NotesModule,
     hq: Option<(Arc<Hq>, String)>,
 }
@@ -249,10 +249,7 @@ impl Domains {
             Arc::new(self.graph),
             Arc::new(keeper_accounts::module::AccountsModule::new(self.accounts)),
             Arc::new(keeper_jobs::module::JobsModule::new(self.jobs)),
-            Arc::new(
-                keeper_files::module::FilesModule::new(self.files)
-                    .with_evidence(keeper_core::notes::evidence::assemble),
-            ),
+            Arc::new(self.files),
             // Story 123.8: what keeper already holds, by name — the notes of
             // the ticked vaults, and the listed domains' agent sessions over
             // the `Hq` the Agents window reads.
@@ -289,15 +286,17 @@ pub fn graph_parts(
     state: PathBuf,
     sources: Vec<keeper_ports::Source>,
 ) -> (AppInfo, GraphModule) {
-    graph_searching(server, state, sources, None)
+    graph_searching(server, state, sources, None, None)
 }
 
-/// [`graph_parts`], its graph module ranking with `search`.
+/// [`graph_parts`], its graph module ranking with `search` and reading a
+/// file's text through `texts`.
 fn graph_searching(
     server: &str,
     state: PathBuf,
     sources: Vec<keeper_ports::Source>,
     search: Option<Arc<dyn keeper_graph_api::SearchIndex>>,
+    texts: Option<Arc<dyn keeper_graph_api::EntryTexts>>,
 ) -> (AppInfo, GraphModule) {
     let domains: Vec<DomainBinding> = sources
         .into_iter()
@@ -329,7 +328,13 @@ fn graph_searching(
     };
     (
         info,
-        GraphModule::searching(config, domains, Some(crate::document_facts::read), search),
+        GraphModule::composed(
+            config,
+            domains,
+            Some(crate::document_facts::read),
+            search,
+            texts,
+        ),
     )
 }
 
@@ -387,6 +392,8 @@ fn bind(
             open,
         })
         .collect();
+    let files = keeper_files::module::FilesModule::new(files)
+        .with_evidence(keeper_core::notes::evidence::assemble);
     let held = sources
         .iter()
         .map(|source| HeldDomain {
@@ -418,7 +425,7 @@ fn bind(
             move || reached_vaults(slot, &relayed, host_vaults.as_ref())
         }),
     );
-    let (info, graph) = graph_searching(&server, state, sources, Some(search));
+    let (info, graph) = graph_searching(&server, state, sources, Some(search), Some(files.texts()));
     // Story 123.7: the accounts module reads the view keeper-core keeps under
     // the data directory for this device's agents server.
     let accounts = keeper_accounts::module::AccountsConfig {

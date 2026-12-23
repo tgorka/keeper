@@ -30,6 +30,7 @@ use keeper_files_api::evidence::{is_digest, Packet, Request};
 use keeper_files_api::live_view::{PresentInput, SelectionInput};
 use keeper_files_api::memory::{InspectInput, ProposeInput as MemoryProposeInput, ReviewInput};
 use keeper_files_api::wire::{ReviewerRole, Reviewers, RoleReviewers};
+use keeper_graph_api::{EntryText, EntryTexts};
 use keeper_ports::ReplicaError;
 use keeper_runtime_api::{
     Bindings, CallContext, Contributions, Decide, ErrorCode, Manifest, Module, OpError, Read,
@@ -76,6 +77,73 @@ enum Evidence {
     Desktop(Assemble),
 }
 
+/// Reads the text of files of the domains the module holds, for the graph's
+/// levels: over [`Files::get`], so a label, a budget and the cache count as
+/// they do for `files.get`. It sends no queued put and runs no round.
+struct Texts {
+    bindings: Arc<Vec<FilesBinding>>,
+}
+
+impl EntryTexts for Texts {
+    fn text(&self, server: &str, domain: &str, entry: &str, most: u64) -> EntryText {
+        let target = DomainTarget {
+            server: server.to_owned(),
+            domain: domain.to_owned(),
+        };
+        let opened = chosen(&self.bindings, &target)
+            .map_err(|error| error.detail)
+            .and_then(|binding| (binding.open)());
+        match opened {
+            Ok(files) => entry_text(&files, entry, most),
+            Err(why) => EntryText::Unreadable(why),
+        }
+    }
+}
+
+/// Whether a file of `media_type` is known to be no text before it is read:
+/// its bytes are not fetched to find out.
+fn no_text(media_type: &str) -> bool {
+    let (kind, of) = media_type.split_once('/').unwrap_or((media_type, ""));
+    match kind {
+        "image" => of != "svg+xml",
+        "audio" | "video" | "font" => true,
+        "application" => {
+            matches!(
+                of,
+                "pdf" | "zip" | "gzip" | "epub+zip" | "msword" | "x-7z-compressed" | "x-tar"
+            ) || of.starts_with("vnd.")
+        }
+        _ => false,
+    }
+}
+
+/// The text of the live file `entry`, when it is at most `most` bytes. A
+/// larger one, or one that is no text by its type, is not fetched.
+fn entry_text(files: &Files, entry: &str, most: u64) -> EntryText {
+    let target = Target::Entry(entry.to_owned());
+    let found = match files.resolve(&target) {
+        Ok(found) if found.domain == files.at().domain => found,
+        Ok(_) => return EntryText::Unreadable(NOT_HELD.to_owned()),
+        Err(error) => return EntryText::Unreadable(error.to_string()),
+    };
+    if found.media_type.as_deref().is_some_and(no_text) {
+        return EntryText::NotText;
+    }
+    if found.size.is_some_and(|size| size > most) {
+        return EntryText::TooLarge;
+    }
+    let read = files.get(&target, &mut |_| {}).and_then(|fetched| {
+        std::fs::read(&fetched.file).map_err(|error| FilesError::storage("read a file", &error))
+    });
+    match read {
+        // It may have grown since it was looked at.
+        Ok(bytes) if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > most => EntryText::TooLarge,
+        Ok(bytes) if bytes.contains(&0) => EntryText::NotText,
+        Ok(bytes) => String::from_utf8(bytes).map_or(EntryText::NotText, EntryText::Text),
+        Err(error) => EntryText::Unreadable(error.to_string()),
+    }
+}
+
 /// The files module.
 pub struct FilesModule {
     evidence: Evidence,
@@ -90,6 +158,15 @@ impl FilesModule {
             bindings: Arc::new(bindings),
             evidence: Evidence::Off,
         }
+    }
+
+    /// What reads a file's text for the graph's levels, over the same
+    /// domains.
+    #[must_use]
+    pub fn texts(&self) -> Arc<dyn EntryTexts> {
+        Arc::new(Texts {
+            bindings: Arc::clone(&self.bindings),
+        })
     }
 
     #[must_use]

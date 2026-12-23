@@ -421,6 +421,11 @@ impl Serve {
     pub fn path(&self) -> &Path {
         self.state.path()
     }
+
+    /// The server is not reached any more: what this device holds answers.
+    pub fn go_offline(&mut self) {
+        self.standin = None;
+    }
 }
 
 fn row(table: &str, values: Value) -> RowOp {

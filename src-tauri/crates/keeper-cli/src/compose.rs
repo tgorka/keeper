@@ -28,7 +28,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// The modules this binary lists, in order. The accounts module reads the
 /// view kept under the graph's state for `server`; the jobs and files
 /// modules act on the domains `jobs` and `files` opened (story 123.7);
-/// `app.home` answers `home()`; the graph ranks with `search`.
+/// `app.home` answers `home()`; the graph ranks with `search` and reads a
+/// file's text through `files`.
 fn modules(
     config: GraphConfig,
     server: Option<&str>,
@@ -47,7 +48,13 @@ fn modules(
         // `keeper-cli link resolve` (KD/AD-8): over the runtime's bound
         // domains, one per `--database`.
         keeper_runtime::link_module(),
-        Arc::new(GraphModule::searching(config, domains, None, search)),
+        Arc::new(GraphModule::composed(
+            config,
+            domains,
+            None,
+            search,
+            Some(files.texts()),
+        )),
         Arc::new(AccountsModule::new(accounts)),
         Arc::new(JobsModule::new(jobs)),
         Arc::new(files),
@@ -295,8 +302,8 @@ mod tests {
 
     /// AC1: through the dispatcher, `app.modules` lists `app`, `link`,
     /// `graph`, `accounts`, `jobs` and `files` ready; the catalogue holds the
-    /// 1 `link`, 6 `app`, 32 `graph`, 1 `accounts`, 4 `jobs` and 20 `files`
-    /// operations (64) with every field; the eight `decide` operations are `decide`; the snapshot carries
+    /// 1 `link`, 6 `app`, 33 `graph`, 1 `accounts`, 4 `jobs` and 20 `files`
+    /// operations (65) with every field; the eight `decide` operations are `decide`; the snapshot carries
     /// the epic's wire rules.
     #[test]
     fn the_dispatcher_answers_the_catalogue() {
@@ -356,7 +363,7 @@ mod tests {
                 "app.version"
             ]
         );
-        assert_eq!(graph.len(), 32, "{graph:?}");
+        assert_eq!(graph.len(), 33, "{graph:?}");
         // 123.7-AC2 (accounts): one read, addressing a domain at `/target`,
         // with no proposal form and no wire rule of its own.
         let accounts: Vec<&OperationSpec> = catalogue
@@ -521,7 +528,7 @@ mod tests {
                 ("/expires_at_ms", Fixed::ExpiresIn(604_800_000)),
             ]
         );
-        assert_eq!(ids.len(), 64);
+        assert_eq!(ids.len(), 65);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(

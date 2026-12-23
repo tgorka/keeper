@@ -6,7 +6,9 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::{GraphEditVm, GraphRiverLayout, GraphRiverPriority, GraphStoneMode, RIVER_LIMITS};
+use crate::{
+    GraphEditVm, GraphRiverLayout, GraphRiverPriority, GraphStoneMode, LEVEL_LIMITS, RIVER_LIMITS,
+};
 
 /// The domain an operation addresses: the agents server's address and the
 /// database.
@@ -420,6 +422,37 @@ pub struct Cypher {
 #[serde(deny_unknown_fields)]
 pub struct Vocabulary {
     pub target: Target,
+}
+
+fn twenty() -> u32 {
+    20
+}
+
+fn short_text() -> u32 {
+    LEVEL_LIMITS.short
+}
+
+/// `graph.level`: one node at the level its caller names, with its members
+/// beside it, from this device's rows as they are now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Level {
+    pub target: Target,
+    /// The node; the domain's root when absent.
+    #[serde(default)]
+    pub node: Option<String>,
+    /// 0: one sentence, what it is. 1: an overview, what is in it. 2: the
+    /// thing itself, a file's text or the notes written on it.
+    pub level: u32,
+    /// The most members of a page: 0 (none) to 50.
+    #[serde(default = "twenty")]
+    pub limit: u32,
+    /// The page cursor the previous page answered (`next`).
+    #[serde(default)]
+    pub after: Option<String>,
+    /// The most characters of text of a page: 1 to 32000.
+    #[serde(default = "short_text")]
+    pub chars: u32,
 }
 
 /// `graph.watch` (RJ/AD-3, KD/AD-9): a tick after each replica commit that

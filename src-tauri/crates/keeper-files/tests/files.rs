@@ -57,13 +57,8 @@ fn device(world: &World, actor: &str, client: &str) -> Device {
     open_device(world, actor, client, TempDir::new().expect("tempdir"))
 }
 
-fn open_device(world: &World, actor: &str, client: &str, dir: TempDir) -> Device {
-    let replica = FilesReplica::new(Arc::clone(&world.server), actor, client, Role::Editor);
-    for unit in keeper_files::units(DOMAIN, actor, client) {
-        replica.subscribe(unit).expect("subscribe unit");
-    }
-    replica.pull();
-
+/// The way to the store, its plans under `dir`.
+fn transfer(world: &World, dir: &Path) -> Arc<dyn ScopedFileTransfer> {
     let slot = StoreSlot::default();
     slot.set(
         announced_store(
@@ -82,13 +77,22 @@ fn open_device(world: &World, actor: &str, client: &str, dir: TempDir) -> Device
         )
         .expect("http grants"),
     );
-    let mut config = TransferConfig::contract(dir.path().join("plans"));
+    let mut config = TransferConfig::contract(dir.join("plans"));
     config.threshold = PART_BYTES;
     config.part_bytes = PART_BYTES;
-    let transfer: Arc<dyn ScopedFileTransfer> = Arc::new(
+    Arc::new(
         StoreTransfer::new(grants, &world.store.base_url(), slot, config).expect("store transfer"),
-    );
+    )
+}
 
+fn open_device(world: &World, actor: &str, client: &str, dir: TempDir) -> Device {
+    let replica = FilesReplica::new(Arc::clone(&world.server), actor, client, Role::Editor);
+    for unit in keeper_files::units(DOMAIN, actor, client) {
+        replica.subscribe(unit).expect("subscribe unit");
+    }
+    replica.pull();
+
+    let transfer = transfer(world, dir.path());
     let files = Files::new(
         SERVER_URL,
         replica.source(DOMAIN),
@@ -1283,4 +1287,108 @@ fn an_entry_of_another_domain_is_not_served() {
         beta.cached_file("beta", &id),
         Err(FilesError::NotFound(_))
     ));
+}
+
+/// The text the graph's levels read: `files.get`'s own rules, bounded, and
+/// nothing fetched to learn that a file is too large or no text.
+#[cfg(feature = "module")]
+#[test]
+fn an_entry_s_text_is_read_under_the_rules_of_get() {
+    use keeper_files::module::{FilesBinding, FilesModule};
+    use keeper_graph_api::EntryText;
+
+    let world = World::new();
+    let make = |name: &str, body: &[u8]| {
+        let cid = world.store.seed(body);
+        let size = u64::try_from(body.len()).expect("size fits u64");
+        world
+            .server
+            .create_file("owner", &world.docs, name, &cid, size)
+    };
+    let page = make("tides.md", "Przypływ o szóstej.".as_bytes());
+    let bytes = make("tides.dat", &[b'a', 0, b'b']);
+    let latin = make("latin.txt", &[b'a', 0xE9]);
+    let photo = make("pier.jpg", b"never looked at");
+    // Texts whose types are not `text/`.
+    let drawing = make("pier.svg", b"<svg/>");
+    let table = make("tides.json", b"[6, 18]");
+    let secret = make("secret.md", b"for one label only");
+    world.server.label_entry(&secret);
+
+    let dev = Arc::new(device(&world, "ana", "ana.1"));
+    for id in [&page, &bytes, &latin, &drawing, &table] {
+        let target = Target::Entry(id.clone());
+        dev.files.get(&target, &mut |_| {}).expect("cached");
+    }
+    // Opened with no way to the store: what is not cached cannot be had.
+    let held = Arc::clone(&dev);
+    let module = FilesModule::new(vec![FilesBinding {
+        server: SERVER_URL.to_owned(),
+        domain: DOMAIN.to_owned(),
+        open: Arc::new(move || {
+            let layout = Layout::under(held.dir.path());
+            Files::new(SERVER_URL, held.replica.source(DOMAIN), None, &layout)
+                .map_err(|error| error.to_string())
+        }),
+    }]);
+    let texts = module.texts();
+    let read = |entry: &str, most: u64| texts.text(SERVER_URL, DOMAIN, entry, most);
+
+    let text = "Przypływ o szóstej.";
+    let size = u64::try_from(text.len()).expect("size");
+    assert_eq!(read(&page, size), EntryText::Text(text.to_owned()));
+    assert_eq!(read(&page, size - 1), EntryText::TooLarge);
+    assert_eq!(read(&bytes, 100), EntryText::NotText);
+    assert_eq!(read(&latin, 100), EntryText::NotText);
+    assert_eq!(read(&photo, 100), EntryText::NotText, "by its type");
+    assert_eq!(read(&drawing, 100), EntryText::Text("<svg/>".to_owned()));
+    assert_eq!(read(&table, 100), EntryText::Text("[6, 18]".to_owned()));
+    for entry in [secret.as_str(), world.docs.as_str(), "nowhere"] {
+        let answer = read(entry, 100);
+        assert!(matches!(answer, EntryText::Unreadable(_)), "{answer:?}");
+    }
+    let elsewhere = texts.text(SERVER_URL, "quayside", &page, 100);
+    let EntryText::Unreadable(why) = elsewhere else {
+        panic!("another domain's: {elsewhere:?}");
+    };
+    assert!(!why.contains("quayside"), "{why}");
+}
+
+/// A text never fetched is brought from the store once; one that is too large
+/// is not fetched to find that out.
+#[cfg(feature = "module")]
+#[test]
+fn an_entry_s_text_is_fetched_once_and_never_when_too_large() {
+    use keeper_files::module::{FilesBinding, FilesModule};
+    use keeper_graph_api::EntryText;
+
+    let world = World::new();
+    let text = "High water is at six.";
+    let cid = world.store.seed(text.as_bytes());
+    let size = u64::try_from(text.len()).expect("size fits u64");
+    let page = world
+        .server
+        .create_file("owner", &world.docs, "tides.md", &cid, size);
+    let dev = Arc::new(device(&world, "ana", "ana.1"));
+    let route = transfer(&world, dev.dir.path());
+    let held = Arc::clone(&dev);
+    let texts = FilesModule::new(vec![FilesBinding {
+        server: SERVER_URL.to_owned(),
+        domain: DOMAIN.to_owned(),
+        open: Arc::new(move || {
+            let layout = Layout::under(held.dir.path());
+            let source = held.replica.source(DOMAIN);
+            Files::new(SERVER_URL, source, Some(Arc::clone(&route)), &layout)
+                .map_err(|error| error.to_string())
+        }),
+    }])
+    .texts();
+    let read = |most: u64| texts.text(SERVER_URL, DOMAIN, &page, most);
+
+    assert_eq!(read(size - 1), EntryText::TooLarge);
+    assert_eq!(world.store.store_gets(), 0, "not fetched");
+    for _ in 0..2 {
+        assert_eq!(read(size), EntryText::Text(text.to_owned()));
+        assert_eq!(world.store.store_gets(), 1);
+    }
 }

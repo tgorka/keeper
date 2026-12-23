@@ -460,6 +460,15 @@ async fn ac6_serve_follows_the_wire_rule() {
                 "graph.find",
                 json!({"target": {"server": URL, "domain": "d1"}, "collection": "01JF0000000000000000000001"}),
             ),
+            // The levels, of the root and of a node.
+            (
+                "graph.level",
+                json!({"target": {"server": URL, "domain": "d1"}, "level": 1}),
+            ),
+            (
+                "graph.level",
+                json!({"target": {"server": URL, "domain": "d1"}, "level": 0, "node": "01JF0000000000000000000001"}),
+            ),
         ] {
             let err = client
                 .call(id, input, options.clone())
