@@ -3731,6 +3731,24 @@ pub struct HeldReply {
     pub sender_display_name: Option<String>,
     #[serde(default)]
     pub body: String,
+    /// Where the original was when the reply was made, which is where the reply
+    /// goes: by the time it does, the original may be deleted and say nothing.
+    #[serde(default)]
+    pub within: ReplyWithin,
+}
+
+/// Where a message that is answered stands (D-52).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReplyWithin {
+    /// keeper did not see it: a row held before keeper kept this, or a message
+    /// deleted before it was answered. Nothing goes to the room on a guess.
+    #[default]
+    Unknown,
+    /// In the room, in no thread.
+    Room,
+    /// In the thread that begins with this event.
+    Thread(String),
 }
 
 impl HeldReply {
@@ -3741,6 +3759,7 @@ impl HeldReply {
             sender: String::new(),
             sender_display_name: None,
             body: String::new(),
+            within: ReplyWithin::Unknown,
         }
     }
 }
@@ -6068,6 +6087,7 @@ mod tests {
                 sender: "@tola:example.org".to_owned(),
                 sender_display_name: Some("Tola".to_owned()),
                 body: "Which trip first?".to_owned(),
+                within: ReplyWithin::Thread("$root".to_owned()),
             }),
             ..row("reply")
         };

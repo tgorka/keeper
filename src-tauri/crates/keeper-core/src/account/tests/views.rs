@@ -263,7 +263,7 @@ async fn every_act(
         (
             "attach a file",
             manager
-                .send_attachment_path(&platform, ACCOUNT, ROOM, view, &file, None)
+                .send_attachment_path(&platform, ACCOUNT, ROOM, view, &file, None, None)
                 .await
                 .err(),
         ),
@@ -278,6 +278,7 @@ async fn every_act(
                     b"bytes".to_vec(),
                     "a.png",
                     "image/png",
+                    None,
                     None,
                 )
                 .await
@@ -655,6 +656,7 @@ async fn a_reply_to_a_message_not_shown_needs_the_undo_that_gave_it_back() {
         sender: ME.to_owned(),
         sender_display_name: Some("Ana".to_owned()),
         body: "mine before".to_owned(),
+        within: registry::ReplyWithin::Room,
     };
     row.reply_to = Some(quoted.clone());
     registry::insert_held(data_dir, &row).expect("held");

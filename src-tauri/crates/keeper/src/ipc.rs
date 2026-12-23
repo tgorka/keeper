@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Datelike, FixedOffset, Local, TimeZone, Timelike};
-use keeper_core::account::AccountManager;
+use keeper_core::account::{AccountManager, Answers};
 use keeper_core::archive::recordings::{
     fallback_session_id, relative_session_path, DurabilityProbe, RecordingRow, RecordingSegmentRow,
 };
@@ -4819,14 +4819,22 @@ pub async fn send_retry(
         .map_err(to_ipc_error)
 }
 
+/// What a file answers: a message by its key in the view, or by event (D-52).
+fn answers<'a>(key: Option<&'a str>, event: Option<&'a str>) -> Option<Answers<'a>> {
+    event.map(Answers::Event).or(key.map(Answers::Key))
+}
+
 /// Send a media attachment from an OS file path through the single dispatch gate
 /// (FR-13, FR-41, AD-4, AD-13, Story 3.7). The composer attach button and native
 /// drag-drop both deliver a **path** — Rust reads the file itself, so no media
 /// bytes cross IPC. A window other than keeper's main one names only a file it was
-/// given ([`crate::attach_files`]). `caption` is the trimmed composer text (`None` when empty). The
+/// given ([`crate::attach_files`]). `caption` is the trimmed composer text (`None` when empty).
+/// `reply_to_key` or `reply_to_event` is the message the file answers, as for a reply (D-52). The
 /// local echo + every send-state transition arrive back over the existing timeline
 /// subscription (no echo is synthesized). An enqueue-time failure funnels through
 /// [`to_ipc_error`] to `SendFailed`.
+// One argument per fact the page names.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn send_attachment_path(
     webview: tauri::Webview,
@@ -4836,6 +4844,8 @@ pub async fn send_attachment_path(
     view: u64,
     path: String,
     caption: Option<String>,
+    reply_to_key: Option<String>,
+    reply_to_event: Option<String>,
 ) -> Result<(), IpcError> {
     let path = Path::new(&path);
     crate::attach_files::admit(webview.label(), path)?;
@@ -4848,6 +4858,7 @@ pub async fn send_attachment_path(
             view,
             path,
             caption.as_deref(),
+            answers(reply_to_key.as_deref(), reply_to_event.as_deref()),
         )
         .await
         .map_err(to_ipc_error)
@@ -4857,7 +4868,7 @@ pub async fn send_attachment_path(
 /// FR-41, AD-4, AD-13, Story 3.7). The image **bytes** ride as a **raw binary IPC
 /// body** (`InvokeBody::Raw`, ~1× size, never base64/JSON) — the sanctioned
 /// exception for pastes with no OS path — with `accountId`/`roomId`/`view`/`filename`/
-/// `mime`/`caption` carried in **request headers** (filename + caption are
+/// `mime`/`caption` and the message it answers carried in **request headers** (filename + caption are
 /// percent-encoded so non-ASCII survives an ASCII-only header). Rust reads the raw
 /// body, decodes the headers, and enqueues the attachment; the local echo +
 /// send-state transitions arrive over the existing timeline subscription. A missing
@@ -4886,6 +4897,8 @@ pub async fn send_attachment_bytes(
         decode_header(headers, "x-filename").unwrap_or_else(|| "pasted-image".to_owned());
     let mime = required_header(headers, "x-mime")?;
     let caption = decode_header(headers, "x-caption");
+    let reply_to_key = decode_header(headers, "x-reply-to-key");
+    let reply_to_event = decode_header(headers, "x-reply-to-event");
     state
         .accounts
         .send_attachment_bytes(
@@ -4897,6 +4910,7 @@ pub async fn send_attachment_bytes(
             &filename,
             &mime,
             caption.as_deref(),
+            answers(reply_to_key.as_deref(), reply_to_event.as_deref()),
         )
         .await
         .map_err(to_ipc_error)

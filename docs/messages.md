@@ -88,18 +88,24 @@ on a message nobody answered begins one. A bridged Slack channel's threads are M
 - **`thread` is keeper's name for the thread** (`thread-3`), good while keeper runs. The first batch of its view says it. A message's `thread`, a held answer's
   and an undone one's carry the same name, so the page can tell they are one thread; no event id reaches it. A thread opens
   by its name as well.
-- **What is written there lands there.** The composer's one gate sends it with the thread's root, which keeper writes itself
-  (`send.rs`): left to the SDK, an answer after a deleted one can begin a thread of its own. The outbox row keeps the root
-  (`thread_root`), so Undo Send and a restart change nothing. In the room, Reply on a marked message also goes to that
-  message's thread, and keeper says so before it is sent. On a message that is not in a thread, Reply is a plain reply; the
+- **What is written there lands there.** The composer's one gate sends it with the thread's root, which keeper writes itself,
+  for words and files alike (`in_thread` in `send.rs`): left to the SDK, an answer after a deleted one can begin a thread of
+  its own. What answers no message in particular says so (`is_falling_back`) and mentions nobody. The outbox row keeps the
+  root (`thread_root`), so Undo Send and a restart change nothing.
+- **In the room, Reply on a marked message goes to that message's thread**, and keeper says so before it is sent. Files sent
+  under a reply answer the same message, each of them (`replyToKey`, `replyToEvent` of the two attachment commands). A held
+  reply keeps where its original stood (`ReplyWithin`): deleted meanwhile, the reply still goes to the thread, and one whose
+  place nobody can tell stays held rather than go to the room. On a message that is in no thread, Reply is a plain reply; the
   Slack bridge makes a thread of that too, so no word in keeper promises otherwise.
 - **An undone answer goes back to its thread's composer.** While the thread is closed its held answer shows in the room, and
   Undo there opens the thread.
 - **Its unsent text is not the room's draft.** It is neither saved nor mirrored. When the thread closes, in whatever way, the
-  page keeps text and files for its next opening (`keepUnsent` in `src/lib/stores/outbox.ts`); quitting keeper drops them.
+  page keeps text and files for its next opening (`keepUnsent` in `src/lib/stores/outbox.ts`); quitting keeper drops them, and so does
+  signing the account out, for whatever comes back later too.
 - **It loads to its first message.** The SDK streams no paging status for a thread, so the producer in `timeline.rs` says the
   start itself; a page that is refused reads "Couldn't load older messages" with Retry.
-- **It marks nothing read.** Receipts are the room's, and so is who is typing: Matrix says that of a room, not of a thread.
+- **It marks nothing read**, and neither does the room while the thread lies over it (`read` in `conversation-body.tsx`).
+  Receipts are the room's, and so is who is typing: Matrix says that of a room, not of a thread.
   `ThreadingSupport` stays off, as it would change every room's unread counts.
 
 matrix-sdk 0.19 leaves gaps that keeper closes, and some it does not. With two threads in memory it gives a deletion to

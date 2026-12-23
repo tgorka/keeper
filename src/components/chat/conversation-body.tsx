@@ -55,6 +55,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { logFailure, sayFailure } from "@/lib/failure";
 import type {
+  FileAnswers,
   PaginationStatusBatch,
   TimelineBatch,
   TimelineItemVm,
@@ -355,6 +356,12 @@ export function ConversationBody({
   const rootRef = useRef<HTMLDivElement>(null);
   const wholeRef = useRef<HTMLDivElement>(null);
   const covered = useTooNarrow(wholeRef, beside !== null && !phone);
+  // Whether the person can see this conversation, and so whether what arrives in it is
+  // read (D-52). A thread marks nothing: its messages are in its room too. A room under
+  // its thread is not seen. The ref is for a timer, which asks again when it fires.
+  const read = !inThread && !covered && !(phone && beside !== null);
+  const readNow = useRef(read);
+  readNow.current = read;
   // The search deep-link focus target already handled (its `account|room|event`
   // key), so a re-render never spawns a second concurrent landing attempt (Story 5.4).
   const handledFocusRef = useRef<string | null>(null);
@@ -374,8 +381,8 @@ export function ConversationBody({
   // The newest item key already marked read, so the read receipt re-advances at
   // most once per new-content settle (debounced) while the room stays open.
   const lastMarkedKey = useRef<string | null>(null);
-  // What the thread's composer holds, and how many sends of it are under way (D-52):
-  // kept when the thread closes, unless a send took it.
+  // What the composer holds, and how many sends of it are under way (D-52): a thread's
+  // is kept when the thread closes, unless a send took it.
   const unsent = useRef("");
   const underWay = useRef(0);
   const threadName = useRef<string | null>(null);
@@ -583,8 +590,8 @@ export function ConversationBody({
   // Mark the room read once its view is open: a read receipt (best-effort — a
   // rejection is logged) whose type — public `m.read` or private `m.read.private` —
   // the Rust core picks from the effective Incognito policy (Story 8.1); the
-  // frontend never decides it. Opening a thread sends none (D-52): its messages are in
-  // the room's view too, and that one's receipt is the room's.
+  // frontend never decides it. Only while the room is in sight (`read`), and so again
+  // when a thread that lay over it closes.
   useEffect(() => {
     // On a room switch this runs once more with the last room's view, which the
     // switch above has just taken out of the store: that one is not this room's.
@@ -592,13 +599,13 @@ export function ConversationBody({
       accountId === null ||
       roomId === null ||
       view === null ||
-      inThread ||
+      !read ||
       timeline.getState().view !== view
     ) {
       return;
     }
     markRoomRead(accountId, roomId, view).catch(logFailure("conversation.markRead"));
-  }, [accountId, roomId, view, inThread, timeline]);
+  }, [accountId, roomId, view, read, timeline]);
 
   // Refresh the effective Incognito VM into the mirror store on room open (Story 8.1),
   // so the header chip and composer ring reflect the resolved state for this chat.
@@ -627,7 +634,7 @@ export function ConversationBody({
   // the newest item; best-effort (swallow rejections). The mark-on-view above still
   // handles the initial open promptly.
   useEffect(() => {
-    if (accountId === null || roomId === null || view === null || inThread || items.length === 0) {
+    if (accountId === null || roomId === null || view === null || !read || items.length === 0) {
       return;
     }
     const newestKey = items[items.length - 1]?.key ?? null;
@@ -635,11 +642,14 @@ export function ConversationBody({
       return;
     }
     const timer = setTimeout(() => {
+      if (!readNow.current) {
+        return;
+      }
       lastMarkedKey.current = newestKey;
       markRoomRead(accountId, roomId, view).catch(logFailure("conversation.markRead"));
     }, MARK_READ_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [items, accountId, roomId, view, inThread]);
+  }, [items, accountId, roomId, view, read]);
 
   // Native drag-drop ingestion (Story 3.7): while a room is open, a file dropped
   // anywhere on the window yields OS **paths** (Rust reads the files — no bytes
@@ -1061,17 +1071,26 @@ export function ConversationBody({
   // caption (single-attachment only) rides on the first dispatch. Rejects if any
   // enqueue fails so the composer keeps the tray for retry — or, when the person
   // left the room meanwhile and its tray went with it, what was not sent goes back
-  // there and is said: Rust sends nothing from a closed view (D-52).
+  // there and is said: Rust sends nothing from a closed view (D-52). Files sent while
+  // a reply is pending answer that message, each of them, and so go where the banner
+  // over the composer says.
   const sendAttachments = useCallback(
     async (toSend: PendingAttachment[], caption?: string) => {
       if (accountId === null || roomId === null || view === null) {
         return;
       }
       const { thread: name } = timeline.getState();
+      const { pending: target } = composer.getState();
+      const answers: FileAnswers | undefined =
+        target?.mode !== "reply"
+          ? undefined
+          : target.eventId !== undefined
+            ? { eventId: target.eventId }
+            : { key: target.targetKey };
       for (const [at, attachment] of toSend.entries()) {
         try {
           if (attachment.kind === "path") {
-            await sendAttachmentPath(accountId, roomId, view, attachment.path, caption);
+            await sendAttachmentPath(accountId, roomId, view, attachment.path, caption, answers);
           } else {
             await sendAttachmentBytes(
               accountId,
@@ -1081,6 +1100,7 @@ export function ConversationBody({
               attachment.filename,
               attachment.mime,
               caption,
+              answers,
             );
           }
         } catch (raw) {
@@ -1097,8 +1117,14 @@ export function ConversationBody({
         // composer's `clear()` is a harmless no-op.
         tray.getState().remove(attachment.id);
       }
+      // The reply is made, unless the words go after the files on their own: they
+      // answer the same message, and `onSend` clears it then.
+      const wordsFollow = caption === undefined && unsent.current.trim() !== "";
+      if (answers !== undefined && !wordsFollow && composer.getState().pending === target) {
+        composer.getState().clear();
+      }
     },
-    [accountId, roomId, view, inThread, tray, timeline, stores],
+    [accountId, roomId, view, inThread, tray, timeline, composer, stores],
   );
 
   const onSendAttachments = useCallback(
@@ -1766,7 +1792,7 @@ export function ConversationBody({
               accountId={accountId ?? ""}
               roomId={roomId}
               keepsDraft={!inThread}
-              onDraftChange={inThread ? onDraftChange : undefined}
+              onDraftChange={onDraftChange}
               onSend={onSend}
               onSendAttachments={onSendAttachments}
               disabled={!roomLoaded}

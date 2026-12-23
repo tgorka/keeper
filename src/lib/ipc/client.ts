@@ -2685,6 +2685,12 @@ export async function attachmentPick(
 }
 
 /**
+ * The message a file answers (D-52): by its key in the view the file is sent from, or, for a reply
+ * an Undo gave back, by its event. The file goes where a reply to it would.
+ */
+export type FileAnswers = { key: string } | { eventId: string };
+
+/**
  * Send a media attachment from an OS file path (FR-13, AD-4, Story 3.7). The
  * composer attach button and native drag-drop both deliver a **path** — the Rust
  * core reads the file itself, so no media bytes cross IPC; from any window but the
@@ -2700,6 +2706,7 @@ export async function sendAttachmentPath(
   view: number,
   path: string,
   caption?: string,
+  answers?: FileAnswers,
 ): Promise<void> {
   await invoke<void>("send_attachment_path", {
     accountId,
@@ -2707,6 +2714,8 @@ export async function sendAttachmentPath(
     view,
     path,
     caption: caption ?? null,
+    replyToKey: answers !== undefined && "key" in answers ? answers.key : null,
+    replyToEvent: answers !== undefined && "eventId" in answers ? answers.eventId : null,
   });
 }
 
@@ -2729,6 +2738,7 @@ export async function sendAttachmentBytes(
   filename: string,
   mime: string,
   caption?: string,
+  answers?: FileAnswers,
 ): Promise<void> {
   const headers: Record<string, string> = {
     "x-account-id": accountId,
@@ -2741,6 +2751,11 @@ export async function sendAttachmentBytes(
   };
   if (caption != null && caption !== "") {
     headers["x-caption"] = encodeURIComponent(caption);
+  }
+  if (answers !== undefined) {
+    const [name, value] =
+      "key" in answers ? ["x-reply-to-key", answers.key] : ["x-reply-to-event", answers.eventId];
+    headers[name] = encodeURIComponent(value);
   }
   try {
     // Raw-body invoke: the `ArrayBuffer` becomes the `InvokeBody::Raw` payload;

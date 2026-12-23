@@ -11,18 +11,25 @@ import { cn } from "@/lib/utils";
 /** What the mark on an answer says. */
 export const IN_A_THREAD = "In a thread";
 
-/** `3 replies · last from Ben · 14:02`, or as much of it as keeper knows. */
-export function threadWords(thread: Extract<ThreadVm, { kind: "begins" }>): string {
+/**
+ * `3 replies · last from Ben · 14:02`, or as much of it as keeper knows. The name is somebody else's
+ * text beside facts of keeper's: isolated, so that no direction mark in it turns those around.
+ */
+function Answers({ thread }: { thread: Extract<ThreadVm, { kind: "begins" }> }) {
   const { answers, last } = thread;
-  const parts = [answers === 1 ? "1 reply" : `${answers} replies`];
-  if (last !== null) {
-    parts.push(`last from ${last.senderDisplayName ?? last.sender}`);
-    const when = formatRoomTimestamp(last.timestamp);
-    if (when !== "") {
-      parts.push(when);
-    }
-  }
-  return parts.join(" · ");
+  const when = last === null ? "" : formatRoomTimestamp(last.timestamp);
+  return (
+    <>
+      {answers === 1 ? "1 reply" : `${answers} replies`}
+      {last !== null && (
+        <>
+          {" · last from "}
+          <bdi>{last.senderDisplayName ?? last.sender}</bdi>
+        </>
+      )}
+      {when !== "" && ` · ${when}`}
+    </>
+  );
 }
 
 export function ThreadLine({ thread, onOpen }: { thread: ThreadVm; onOpen: () => void }) {
@@ -38,7 +45,7 @@ export function ThreadLine({ thread, onOpen }: { thread: ThreadVm; onOpen: () =>
     >
       <MessagesSquare aria-hidden="true" className="size-3.5 shrink-0" />
       <span className="truncate">
-        {thread.kind === "begins" ? threadWords(thread) : IN_A_THREAD}
+        {thread.kind === "begins" ? <Answers thread={thread} /> : IN_A_THREAD}
       </span>
     </button>
   );

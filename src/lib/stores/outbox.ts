@@ -58,6 +58,12 @@ export interface OutboxState {
    * the other's Undo.
    */
   release: (accountId: string, roomId: string) => void;
+  /**
+   * `accountId` was signed out: its held rows go, and so does what waits for its rooms
+   * and threads — words and files nobody may see any more. Nothing of it is taken in
+   * again: a sign-in makes a new account id.
+   */
+  clearAccount: (accountId: string) => void;
   /** Reset to the empty state. */
   clear: () => void;
 }
@@ -72,6 +78,9 @@ export const outboxStore = createStore<OutboxState>()((set) => ({
     set((state) => {
       const key = roomKey(accountId, roomId);
       const present = state.rooms.get(key);
+      if (signedOut.has(accountId)) {
+        return state;
+      }
       // An empty snapshot removes the room's entry; skip the churn if already absent.
       if (rows.length === 0) {
         if (present === undefined) {
@@ -105,9 +114,22 @@ export const outboxStore = createStore<OutboxState>()((set) => ({
       next.delete(key);
       return { rooms: next };
     }),
+  clearAccount: (accountId) => {
+    signedOut.add(accountId);
+    // Account ids carry no space, so this is exactly the account's places.
+    const its = (key: string) => key.startsWith(`${accountId} `);
+    for (const key of [...waiting.keys()].filter(its)) {
+      waiting.delete(key);
+    }
+    set((state) => {
+      const rooms = new Map([...state.rooms].filter(([key]) => !its(key)));
+      return rooms.size === state.rooms.size ? state : { rooms };
+    });
+  },
   clear: () => {
     holders.clear();
     waiting.clear();
+    signedOut.clear();
     set({ rooms: new Map<string, readonly HeldSendVm[]>() });
   },
 }));
@@ -124,6 +146,9 @@ type RestoreStores = Pick<ConversationStores, "composer" | "timeline" | "attachm
 const waiting = new Map<string, GivenBack[]>();
 /** The place each open conversation shows, by its stores: not state anyone renders. */
 const showing = new Map<RestoreStores, string>();
+/** The accounts signed out since keeper started: what comes back for one is dropped. */
+const signedOut = new Set<string>();
+
 /** Something a place gets back: a line for its composer, and what is not text. */
 interface GivenBack {
   line: string;
@@ -246,6 +271,9 @@ function giveBack(
   stores: RestoreStores,
   given: GivenBack,
 ): void {
+  if (signedOut.has(accountId)) {
+    return;
+  }
   const key = placeKey(accountId, roomId, thread);
   if (showing.get(stores) === key) {
     putBack(accountId, roomId, [given], stores);
@@ -290,7 +318,7 @@ export function keepUnsent(
   text: string,
   files: PendingAttachment[],
 ): void {
-  if (text.trim().length === 0 && files.length === 0) {
+  if (signedOut.has(accountId) || (text.trim().length === 0 && files.length === 0)) {
     return;
   }
   const key = placeKey(accountId, roomId, thread);
