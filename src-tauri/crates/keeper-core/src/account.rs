@@ -86,6 +86,8 @@ mod inbox_owners;
 pub(crate) mod lifetime;
 // Whether a bridge made a room, and who is a stand-in: one answer for all of it.
 pub(crate) mod bridged;
+// Who is in the small rooms, read whoever is looked at.
+pub(crate) mod members;
 // D-53: a room by its address, one room without the inbox, a group and its
 // people, a person's rooms, and a room's threads — each a file of its own, over
 // the accounts here.
@@ -237,7 +239,8 @@ type ActivatedAccount = (
     EventHandlerHandle,
     EventHandlerHandle,
     EventHandlerHandle,
-    EventHandlerHandle,
+    bridged::Teller,
+    members::MemberReader,
     EventHandlerHandle,
     JoinHandle<()>,
     tokio::sync::broadcast::Sender<OutboxChange>,
@@ -307,7 +310,9 @@ struct AccountHandle {
     /// Remembers which rooms a sync told of their bridge (`bridged::mark_told`).
     /// Removed in [`AccountManager::shutdown`] once the sync has stopped, not with
     /// the others: a room told after it is gone would not be told again.
-    bridge_handler: EventHandlerHandle,
+    bridge_teller: bridged::Teller,
+    /// Reads who is in the account's small rooms, in the background (`members`).
+    member_reader: members::MemberReader,
     /// Account-wide post-decryption notify event handler (Story 10.1, AD-18):
     /// registered on the `Client` in [`activate`], it taps each `m.room.message`,
     /// applies the notify rules (skip own/backlog/non-notifying), and posts a native
@@ -750,12 +755,12 @@ fn staging_dir(data_dir: &Path, row: &registry::OutboxRow) -> PathBuf {
     data_dir.join(within).join(&row.id)
 }
 
-/// Remove a staged copy and its row's folder once it is sent. Best-effort: a
+/// Remove a staged copy and its row's folder once it is of no use. Best-effort: a
 /// copy left behind is swept on a later start ([`sweep_staged`]).
 fn unstage(path: &str) {
     if let Some(dir) = Path::new(path).parent() {
         if let Err(error) = std::fs::remove_dir_all(dir) {
-            tracing::warn!(%error, "outbox: a sent attachment's staged copy could not be removed");
+            tracing::warn!(%error, "outbox: a held attachment's staged copy could not be removed");
         }
     }
 }
@@ -790,9 +795,13 @@ fn sweep_staged(data_dir: &Path) {
     }
 }
 
+/// In a staged copy's folder, whose it is: once the person took a send back in a room
+/// no row says so, and the copy stays for the composer.
+const STAGED_FOR: &str = ".keeper-account";
+
 /// Everything held for `account_id`, which is signed out: its rows, for the room, for
-/// threads and taken back, and the files staged for them. No words and no file of an
-/// account stay on this device once it is gone from it.
+/// threads and taken back, the files staged for them, and those no row names any more.
+/// No words and no file of an account stay on this device once it is gone from it.
 pub fn forget_held(data_dir: &Path, account_id: &str) -> Result<(), CoreError> {
     for id in registry::delete_held_of(data_dir, account_id)? {
         for folder in STAGED_IN {
@@ -802,6 +811,15 @@ pub fn forget_held(data_dir: &Path, account_id: &str) -> Result<(), CoreError> {
                     tracing::warn!(account_id = %account_id, %error, "outbox: a staged copy of a signed-out account could not be removed");
                 }
                 _ => {}
+            }
+        }
+    }
+    let folders = STAGED_IN.map(|folder| std::fs::read_dir(data_dir.join(folder)));
+    for left in folders.into_iter().flatten().flatten().flatten() {
+        let whose = std::fs::read_to_string(left.path().join(STAGED_FOR));
+        if whose.is_ok_and(|whose| whose == account_id) {
+            if let Err(error) = std::fs::remove_dir_all(left.path()) {
+                tracing::warn!(account_id = %account_id, %error, "outbox: a staged copy that was taken back could not be removed");
             }
         }
     }
@@ -1212,7 +1230,8 @@ impl AccountManager {
                     archive_handler,
                     redaction_handler,
                     draft_handler,
-                    bridge_handler,
+                    bridge_teller,
+                    member_reader,
                     notify_handler,
                     outbox_scheduler,
                     outbox_tx,
@@ -1238,7 +1257,8 @@ impl AccountManager {
                         archive_handler,
                         redaction_handler,
                         draft_handler,
-                        bridge_handler,
+                        bridge_teller,
+                        member_reader,
                         notify_handler,
                         verification_flow_tx: Arc::new(verification::FlowSlot::default()),
                         login_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -1657,7 +1677,8 @@ impl AccountManager {
                     archive_handler,
                     redaction_handler,
                     draft_handler,
-                    bridge_handler,
+                    bridge_teller,
+                    member_reader,
                     notify_handler,
                     outbox_scheduler,
                     outbox_tx,
@@ -1683,7 +1704,8 @@ impl AccountManager {
                         archive_handler,
                         redaction_handler,
                         draft_handler,
-                        bridge_handler,
+                        bridge_teller,
+                        member_reader,
                         notify_handler,
                         verification_flow_tx: Arc::new(verification::FlowSlot::default()),
                         login_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -1770,7 +1792,8 @@ impl AccountManager {
                     archive_handler,
                     redaction_handler,
                     draft_handler,
-                    bridge_handler,
+                    bridge_teller,
+                    member_reader,
                     notify_handler,
                     outbox_scheduler,
                     outbox_tx,
@@ -1796,7 +1819,8 @@ impl AccountManager {
                         archive_handler,
                         redaction_handler,
                         draft_handler,
-                        bridge_handler,
+                        bridge_teller,
+                        member_reader,
                         notify_handler,
                         verification_flow_tx: Arc::new(verification::FlowSlot::default()),
                         login_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -1948,7 +1972,8 @@ impl AccountManager {
                     archive_handler,
                     redaction_handler,
                     draft_handler,
-                    bridge_handler,
+                    bridge_teller,
+                    member_reader,
                     notify_handler,
                     outbox_scheduler,
                     outbox_tx,
@@ -1974,7 +1999,8 @@ impl AccountManager {
                         archive_handler,
                         redaction_handler,
                         draft_handler,
-                        bridge_handler,
+                        bridge_teller,
+                        member_reader,
                         notify_handler,
                         verification_flow_tx: Arc::new(verification::FlowSlot::default()),
                         login_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -2076,7 +2102,8 @@ impl AccountManager {
                     archive_handler,
                     redaction_handler,
                     draft_handler,
-                    bridge_handler,
+                    bridge_teller,
+                    member_reader,
                     notify_handler,
                     outbox_scheduler,
                     outbox_tx,
@@ -2102,7 +2129,8 @@ impl AccountManager {
                         archive_handler,
                         redaction_handler,
                         draft_handler,
-                        bridge_handler,
+                        bridge_teller,
+                        member_reader,
                         notify_handler,
                         verification_flow_tx: Arc::new(verification::FlowSlot::default()),
                         login_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -2203,7 +2231,8 @@ impl AccountManager {
                     archive_handler,
                     redaction_handler,
                     draft_handler,
-                    bridge_handler,
+                    bridge_teller,
+                    member_reader,
                     notify_handler,
                     outbox_scheduler,
                     outbox_tx,
@@ -2229,7 +2258,8 @@ impl AccountManager {
                         archive_handler,
                         redaction_handler,
                         draft_handler,
-                        bridge_handler,
+                        bridge_teller,
+                        member_reader,
                         notify_handler,
                         verification_flow_tx: Arc::new(verification::FlowSlot::default()),
                         login_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -2374,7 +2404,8 @@ impl AccountManager {
                     archive_handler,
                     redaction_handler,
                     draft_handler,
-                    bridge_handler,
+                    bridge_teller,
+                    member_reader,
                     notify_handler,
                     outbox_scheduler,
                     outbox_tx,
@@ -2400,7 +2431,8 @@ impl AccountManager {
                         archive_handler,
                         redaction_handler,
                         draft_handler,
-                        bridge_handler,
+                        bridge_teller,
+                        member_reader,
                         notify_handler,
                         verification_flow_tx: Arc::new(verification::FlowSlot::default()),
                         login_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -2541,7 +2573,8 @@ impl AccountManager {
                 archive_handler,
                 redaction_handler,
                 draft_handler,
-                bridge_handler,
+                bridge_teller,
+                member_reader,
                 notify_handler,
                 outbox_scheduler,
                 outbox_tx,
@@ -2567,7 +2600,8 @@ impl AccountManager {
                     archive_handler,
                     redaction_handler,
                     draft_handler,
-                    bridge_handler,
+                    bridge_teller,
+                    member_reader,
                     notify_handler,
                     verification_flow_tx: Arc::new(verification::FlowSlot::default()),
                     login_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -3689,7 +3723,8 @@ impl AccountManager {
                     archive_handler,
                     redaction_handler,
                     draft_handler,
-                    bridge_handler,
+                    bridge_teller,
+                    member_reader,
                     notify_handler,
                     outbox_scheduler,
                     outbox_tx,
@@ -3715,7 +3750,8 @@ impl AccountManager {
                         archive_handler,
                         redaction_handler,
                         draft_handler,
-                        bridge_handler,
+                        bridge_teller,
+                        member_reader,
                         notify_handler,
                         verification_flow_tx: Arc::new(verification::FlowSlot::default()),
                         login_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -4651,6 +4687,10 @@ impl AccountManager {
         row.reply_to = reply.cloned();
         let staged = Self::stage(&data_dir, &row, filename, mime.as_ref(), bytes).await?;
         row.attachment = Some(staged);
+        let whose = staging_dir(&data_dir, &row).join(STAGED_FOR);
+        if let Err(error) = tokio::fs::write(whose, account_id).await {
+            tracing::warn!(%error, "outbox: a staged copy does not say whose it is");
+        }
         if let Err(error) = self.hold_row(&data_dir, &row).await {
             let _ = tokio::fs::remove_dir_all(staging_dir(&data_dir, &row)).await;
             return Err(error);
@@ -5982,6 +6022,7 @@ impl AccountManager {
         // full inbox re-subscribe; single-account sign-out must prune here). Idempotent.
         self.palette.lock().await.remove_account(account_id);
         self.restored_replies.forget(account_id);
+        threads::forget(account_id);
         // The account is taken out under the accounts lock every activation
         // holds (R516, review R102L6-02): an activation under way when this
         // began has published it by now, and one that starts later is refused
@@ -6006,7 +6047,8 @@ impl AccountManager {
             // Stop the SyncService first so no further diffs are produced, then
             // abort the reconnect supervisor and any remaining producer tasks.
             handle.sync.stop().await;
-            handle.client.remove_event_handler(handle.bridge_handler);
+            handle.bridge_teller.stop(&handle.client).await;
+            handle.member_reader.stop().await;
             handle.reconnect_supervisor.abort();
             // Abort the Undo-Send outbox scheduler (Story 8.3) so no held send is
             // dispatched after the account goes down, and abort every live outbox
@@ -6348,7 +6390,7 @@ async fn activate(
     // The room list asks for every room's bridge state too (D-39), so whether a
     // bridge made a room is read here and no server is asked about one room. Each
     // room it told of is marked before the sync goes on.
-    let bridge_handler = bridged::mark_told(&client);
+    let bridge_teller = bridged::mark_told(&client);
     let sync = SyncService::builder(client.clone())
         .with_room_list_conn_id(ROOM_LIST_CONNECTION.to_owned())
         .with_offline_mode()
@@ -6363,6 +6405,7 @@ async fn activate(
     client.send_queue().set_enabled(true).await;
 
     let sync = std::sync::Arc::new(sync);
+    let member_reader = members::read_small_rooms(&client, &sync);
     let reconnect_supervisor = tokio::spawn(
         run_reconnect_supervisor(client.clone(), sync.clone(), account_id.to_owned())
             .instrument(tracing::info_span!("reconnect_supervisor", account_id = %account_id)),
@@ -6397,7 +6440,8 @@ async fn activate(
         client.remove_event_handler(draft_handler);
         client.remove_event_handler(notify_handler);
         sync.stop().await;
-        client.remove_event_handler(bridge_handler);
+        bridge_teller.stop(&client).await;
+        member_reader.stop().await;
         reconnect_supervisor.abort();
         outbox_scheduler.abort();
         session_persister.abort();
@@ -6412,7 +6456,8 @@ async fn activate(
         archive_handler,
         redaction_handler,
         draft_handler,
-        bridge_handler,
+        bridge_teller,
+        member_reader,
         notify_handler,
         outbox_scheduler,
         outbox_tx,
@@ -8033,7 +8078,8 @@ pub(crate) mod tests {
             _archive_handler,
             _redaction_handler,
             _draft_handler,
-            _bridge_handler,
+            _bridge_teller,
+            _member_reader,
             _notify_handler,
             outbox_scheduler,
             _outbox_tx,
@@ -9053,6 +9099,50 @@ pub(crate) mod tests {
             std::fs::read(&back.path).expect("still staged"),
             b"PNG bytes"
         );
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// Signing out takes the account's staged files with it, at once: what it still
+    /// holds, and what the person took back, which no row names. Nobody else's.
+    #[tokio::test]
+    async fn a_sign_out_removes_every_staged_file_of_the_account() {
+        let data_dir = outbox_test_dir("staged-sign-out");
+        let platform: Arc<dyn Platform> = Arc::new(FakePlatform::new(data_dir.clone()));
+        registry::set_undo_send_window(&data_dir, 5).expect("set window 5");
+        let manager = AccountManager::new(&FakePlatform::new(data_dir.clone()), &data_dir);
+        let room = "!room:example.org";
+        for (account, name) in [("acctA", "held"), ("acctA", "back"), ("acctB", "other")] {
+            let png = &mime::IMAGE_PNG;
+            let room = room_id(room);
+            manager
+                .hold_attachment(
+                    &platform, account, &room, None, b"it", name, png, None, None,
+                )
+                .await
+                .expect("held");
+        }
+        let path = |account: &str, name: &str| {
+            let rows = registry::list_outbox_rows_for_account(&data_dir, account).expect("rows");
+            let mut files = rows
+                .into_iter()
+                .filter_map(|row| Some((row.id, row.attachment?)));
+            let (id, file) = files.find(|(_, file)| file.filename == name).expect("held");
+            (id, PathBuf::from(file.path))
+        };
+        let ((_, held), (back_id, back)) = (path("acctA", "held"), path("acctA", "back"));
+        let (_, other) = path("acctB", "other");
+        manager
+            .cancel_held_send(&platform, "acctA", room, None, &back_id)
+            .await
+            .expect("taken back");
+        assert!(held.exists() && back.exists());
+
+        let signed_out = manager.sign_out(&platform, "acctA", None).await;
+        signed_out.expect("signed out");
+        let gone = |file: &PathBuf| !file.exists() && !file.parent().expect("its own").exists();
+        assert!(gone(&held), "a held send's");
+        assert!(gone(&back), "one that was taken back");
+        assert!(other.exists(), "another account's");
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 

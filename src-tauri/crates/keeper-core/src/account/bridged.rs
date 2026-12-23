@@ -19,17 +19,20 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState;
 use matrix_sdk::event_handler::EventHandlerHandle;
 use matrix_sdk::ruma::events::room::create::RoomCreateEventContent;
 use matrix_sdk::ruma::events::{StateEventType, SyncStateEvent};
-use matrix_sdk::ruma::{OwnedRoomId, RoomId, UserId};
+use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId};
 use matrix_sdk::sync::{RoomUpdates, State};
 use matrix_sdk::{Client, Room};
 use serde_json::Value;
-use tokio::sync::broadcast::error::TryRecvError;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+use tokio::sync::broadcast::Receiver;
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 
 use crate::bridge;
 use crate::bridges::data::{self, SELF_HOSTED_BOT_PREFIX};
@@ -55,15 +58,33 @@ pub(crate) struct Bridge {
     /// The network's id in keeper's catalogue, or the bridge's own word for one the
     /// catalogue does not hold.
     pub(crate) network: String,
-    /// Whether the bridge said so itself, and is one `bbctl` runs. `None` where the
-    /// state was written by somebody who is not that bridge, or cannot be shown to
-    /// be: whoever may write state in a room can name a bridge there. Then nobody
-    /// in the room is known to be a stand-in.
-    pub(crate) own: Option<SelfHosted>,
+    /// The bridge itself, where it said so itself. `None` where the state was written
+    /// by somebody who is not that bridge, or cannot be shown to be: whoever may
+    /// write state in a room can name a bridge there. Then nobody in the room is
+    /// known to be a stand-in, nor to be a bridge's bot.
+    pub(crate) own: Option<Own>,
 }
 
-/// Whether a bridge is one that `bbctl` runs, whose names all begin with `sh-`.
-pub(crate) type SelfHosted = bool;
+/// A bridge, as it says of itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Own {
+    /// Whether `bbctl` runs it: its names all begin with `sh-` then.
+    pub(crate) self_hosted: bool,
+    /// The one bot it calls its own, on the server its state came from.
+    pub(crate) bot: OwnedUserId,
+}
+
+impl Bridged {
+    /// Whether `user` is the own bot of the bridge that is known to have made this
+    /// room: nobody the person writes to. A name proves nothing without the room:
+    /// where no bridge made it, or that is not known, `@slackbot` is somebody.
+    pub(crate) fn is_own_bot(&self, user: &UserId) -> bool {
+        let Self::By(bridge) = self else {
+            return false;
+        };
+        bridge.own.as_ref().is_some_and(|own| own.bot == user)
+    }
+}
 
 /// Somebody a bridge made: its bot, or who stands for a person of its network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +92,7 @@ pub(crate) struct StandIn<'a> {
     /// The network's id in keeper's catalogue. Never `matrix`: whoever is on Matrix
     /// is there themselves.
     pub(crate) network: &'static str,
-    pub(crate) self_hosted: SelfHosted,
+    pub(crate) self_hosted: bool,
     /// What the network calls the person; `None` for the bridge's bot.
     pub(crate) id: Option<&'a str>,
 }
@@ -81,6 +102,10 @@ pub(crate) struct StandIn<'a> {
 /// id of a network, another name it goes by (`slackgo`) or the name of its bot
 /// (`googlechat`); and each with `sh-` before it. A bridge is of the account's own
 /// server, which keeps these names to it, and the account itself is no stand-in.
+///
+/// That is what they are called, and on a server without that bridge anybody may be
+/// called so: leave nobody out, and refuse nobody, before a room says that the
+/// bridge is there ([`bridged`], [`Bridge::own`]).
 pub(crate) fn stand_in<'a>(user: &'a UserId, me: &UserId) -> Option<StandIn<'a>> {
     const MATRIX: &str = "matrix";
     if user == me || user.server_name() != me.server_name() {
@@ -119,7 +144,11 @@ fn read(event: &Value, me: &UserId) -> Option<Bridge> {
         let bridge = stand_in(&bot, me).filter(|bot| bot.id.is_none())?;
         let said = stand_in(&sender, me)?;
         let itself = (said.network, said.self_hosted) == (bridge.network, bridge.self_hosted);
-        (known == Some(bridge.network) && itself).then_some(bridge.self_hosted)
+        let self_hosted = bridge.self_hosted;
+        (known == Some(bridge.network) && itself).then(|| Own {
+            self_hosted,
+            bot: bot.clone(),
+        })
     };
     Some(Bridge {
         own: own(),
@@ -215,54 +244,143 @@ fn created(updates: &RoomUpdates) -> impl Iterator<Item = &OwnedRoomId> {
     })
 }
 
+/// What is still to be kept in [`Told`], and the syncs that say it.
+struct Telling {
+    /// Every answer of the server since it was last drained.
+    updates: Receiver<RoomUpdates>,
+    /// What was told so far, once it was read.
+    told: Option<Told>,
+    /// Told, and not in the store yet.
+    waiting: HashSet<OwnedRoomId>,
+    /// The store refused what the last answer told, and the sync was held up for it
+    /// long enough.
+    gave_up: bool,
+}
+
+impl Telling {
+    /// Take in every answer there is, and keep none of them.
+    fn drain(&mut self) {
+        loop {
+            match self.updates.try_recv() {
+                Ok(answer) => {
+                    self.waiting.extend(created(&answer).cloned());
+                    self.gave_up = false;
+                }
+                Err(TryRecvError::Lagged(_)) => {}
+                Err(TryRecvError::Empty | TryRecvError::Closed) => return,
+            }
+        }
+    }
+
+    /// Write what waits, all of it at once; `None` while the store refuses it.
+    async fn keep(&mut self, client: &Client) -> Option<()> {
+        if self.waiting.is_empty() {
+            return Some(());
+        }
+        if self.told.is_none() {
+            self.told = Told::read(client).await;
+        }
+        let told = self.told.as_mut()?;
+        let new = self.waiting.iter().filter(|room| !told.holds(room));
+        let new: Vec<OwnedRoomId> = new.cloned().collect();
+        if !new.is_empty() {
+            told.add(client, new).await?;
+        }
+        self.waiting.clear();
+        Some(())
+    }
+}
+
+/// How long a sync is held up for a store that refuses, between one try and the next.
+const TRIES: [Duration; 3] = [
+    Duration::from_millis(50),
+    Duration::from_millis(200),
+    Duration::from_millis(500),
+];
+
+/// What remembers which rooms a sync told of their bridge, for one account.
+pub(crate) struct Teller {
+    handler: EventHandlerHandle,
+    task: JoinHandle<()>,
+    #[cfg(test)]
+    telling: Arc<Mutex<Telling>>,
+}
+
 /// Remember each room whose creation a sync brings: with it came every kind of
-/// state that is asked for. Register it before the account syncs, and remove it
+/// state that is asked for. Begin before the account syncs, and [`Teller::stop`]
 /// after its last sync: what a sync brings with nobody here to remember it is not
 /// sent again.
 ///
-/// The SDK calls this for one room of an answer after another, and says before the
-/// first which rooms the answer is of. So the first call writes for all of them,
-/// and the others find their room told.
-pub(crate) fn mark_told(client: &Client) -> EventHandlerHandle {
-    let updates = client.subscribe_to_all_room_updates();
-    // What was told so far, once it was read.
-    let kept = Arc::new(Mutex::new((updates, None::<Told>)));
-    client.add_event_handler(
+/// The SDK waits for a handler before it keeps its place in the sync, calls it for
+/// one room of an answer after another, and says before the first which rooms the
+/// answer is of. So the first call writes for all of them, and the sync goes on when
+/// that is done. A store that refuses holds the sync up for a moment; then the rooms
+/// wait in memory, and are written with the next answer the store takes them, over
+/// the same connection. Beside that every answer is taken in as it comes, so none
+/// is held until a room is made.
+pub(crate) fn mark_told(client: &Client) -> Teller {
+    let telling = Arc::new(Mutex::new(Telling {
+        updates: client.subscribe_to_all_room_updates(),
+        told: None,
+        waiting: HashSet::new(),
+        gave_up: false,
+    }));
+    let kept = Arc::clone(&telling);
+    let handler = client.add_event_handler(
         move |_: SyncStateEvent<RoomCreateEventContent>, room: Room| {
-            let kept = Arc::clone(&kept);
+            let telling = Arc::clone(&kept);
             async move {
-                let mut kept = kept.lock().await;
-                let (updates, told) = &mut *kept;
-                let mut new = HashSet::from([room.room_id().to_owned()]);
-                loop {
-                    match updates.try_recv() {
-                        Ok(answer) => new.extend(created(&answer).cloned()),
-                        // Older answers went by: they brought no room anew, or this
-                        // would have been called for it.
-                        Err(TryRecvError::Lagged(_)) => {}
-                        Err(TryRecvError::Empty | TryRecvError::Closed) => break,
-                    }
+                let mut telling = telling.lock().await;
+                telling.drain();
+                telling.waiting.insert(room.room_id().to_owned());
+                if telling.gave_up {
+                    return;
                 }
                 let client = room.client();
-                if told.is_none() {
-                    *told = Told::read(&client).await;
-                }
-                let marked = match told {
-                    Some(told) => {
-                        new.retain(|room| !told.holds(room));
-                        if new.is_empty() {
-                            return;
-                        }
-                        told.add(&client, new.into_iter().collect()).await
+                for wait in TRIES {
+                    if telling.keep(&client).await.is_some() {
+                        return;
                     }
-                    None => None,
-                };
-                if marked.is_none() {
-                    tracing::warn!("the rooms told of their bridge could not be kept");
+                    tokio::time::sleep(wait).await;
+                }
+                telling.gave_up = telling.keep(&client).await.is_none();
+                if telling.gave_up {
+                    tracing::warn!("the rooms told of their bridge are not kept yet");
                 }
             }
         },
-    )
+    );
+    let mut answers = client.subscribe_to_all_room_updates();
+    let (kept, client) = (Arc::clone(&telling), client.clone());
+    let task = tokio::spawn(async move {
+        while !matches!(answers.recv().await, Err(RecvError::Closed)) {
+            let mut telling = kept.lock().await;
+            telling.drain();
+            // Refused again, it is tried with the next answer.
+            let _ = telling.keep(&client).await;
+        }
+    });
+    Teller {
+        handler,
+        task,
+        #[cfg(test)]
+        telling,
+    }
+}
+
+impl Teller {
+    /// Remember no more. Nothing of the account's store is held after it.
+    pub(crate) async fn stop(mut self, client: &Client) {
+        client.remove_event_handler(self.handler.clone());
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+}
+
+impl Drop for Teller {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// Where an account's own store keeps that `room` was made here. A key a room, and

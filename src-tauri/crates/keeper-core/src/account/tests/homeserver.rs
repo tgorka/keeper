@@ -155,6 +155,8 @@ struct Kept {
     refused: Vec<(String, u16, String)>,
     /// Whose invitation is refused, by user id, and the answer it gets.
     unwelcome: HashMap<String, (u16, String)>,
+    /// The rooms that have a name.
+    named: HashSet<String>,
     /// Each room's people, by user id: their membership event.
     members: HashMap<String, HashMap<String, Value>>,
     /// Every event the server ever said, by its id.
@@ -181,9 +183,29 @@ impl Kept {
         if event["type"] == "m.room.member" {
             if let Some(user) = event["state_key"].as_str() {
                 let people = self.members.entry(room.to_owned()).or_default();
-                people.insert(user.to_owned(), event.clone());
+                // `/members` names the room of each event, and the SDK skips one that
+                // does not.
+                let mut event = event.clone();
+                event["room_id"] = json!(room);
+                people.insert(user.to_owned(), event);
             }
         }
+        if event["type"] == "m.room.name" {
+            if event["content"]["name"]
+                .as_str()
+                .is_some_and(|name| !name.is_empty())
+            {
+                self.named.insert(room.to_owned());
+            } else {
+                self.named.remove(room);
+            }
+        }
+    }
+
+    /// Whether a sync names the first of `room`'s people (its heroes), as Synapse
+    /// does: only for a room without a name, which is called after them.
+    fn has_heroes(&self, room: &str) -> bool {
+        !self.named.contains(room)
     }
 
     /// `by` changed `user`'s membership of `room` through a request.
@@ -218,7 +240,7 @@ impl Homeserver {
 
     /// Answer the next unanswered `/sync` with `body`; with none queued a sync
     /// brings nothing. The people its rooms' states name are in them from now on.
-    pub(crate) fn queue_sync(&self, body: Value) {
+    pub(crate) fn queue_sync(&self, mut body: Value) {
         let mut kept = self.kept();
         for (room, said) in body["rooms"]["join"].as_object().into_iter().flatten() {
             for part in ["state", "timeline"] {
@@ -227,17 +249,45 @@ impl Homeserver {
                 }
             }
         }
+        let joined = body.pointer_mut("/rooms/join");
+        let joined = joined.and_then(Value::as_object_mut);
+        for (room, said) in joined.into_iter().flatten() {
+            if !kept.has_heroes(room) {
+                let summary = said.get_mut("summary").and_then(Value::as_object_mut);
+                if let Some(summary) = summary {
+                    summary.remove("m.heroes");
+                }
+            }
+        }
         kept.syncs.push_back(body);
     }
 
     /// Have sliding sync, as an account's own sync service uses it, and answer the
     /// room list's next request with `rooms`; those after it bring nothing.
-    pub(crate) fn slide(&self, rooms: Value) {
+    pub(crate) fn slide(&self, mut rooms: Value) {
+        let mut kept = self.kept();
         let count = rooms.as_object().map_or(0, serde_json::Map::len);
-        let slides = &mut self.kept().slides;
+        for (room, said) in rooms.as_object_mut().into_iter().flatten() {
+            for part in ["required_state", "timeline"] {
+                for event in said[part].as_array().into_iter().flatten() {
+                    kept.know(room, event);
+                }
+            }
+            if !kept.has_heroes(room) {
+                if let Some(said) = said.as_object_mut() {
+                    said.remove("heroes");
+                }
+            }
+        }
+        let slides = &mut kept.slides;
         slides.get_or_insert_default().push_back(json!({
             "lists": { "all_rooms": { "count": count } }, "rooms": rooms,
         }));
+    }
+
+    /// `event` is so in `room`, and no sync says it: only who asks hears of it.
+    pub(crate) fn knows(&self, room: &str, event: &Value) {
+        self.kept().know(room, event);
     }
 
     /// Have the room list's sliding syncs bring nothing, or what is due again.

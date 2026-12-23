@@ -48,8 +48,26 @@ export interface SessionsRead<S = SessionHere> {
   unread: readonly string[];
 }
 
-/** Rises when a list was changed here, or turned out to be another: who shows one reads it again. */
-export const sessionLinksStore = createStore<{ round: number }>()(() => ({ round: 0 }));
+/**
+ * `round` rises when a list was changed here, or turned out to be another: who shows one reads it
+ * again. `gone` rises when an account signed out: what was read before may name its rooms, so whoever
+ * keeps it lets go of it at once, and need not be seen to do so.
+ */
+export const sessionLinksStore = createStore<{ round: number; gone: number }>()(() => ({
+  round: 0,
+  gone: 0,
+}));
+accountsStore.subscribe(({ accounts }, before) => {
+  const left = before.accounts.some(
+    ({ accountId }) => !accounts.some((one) => one.accountId === accountId),
+  );
+  // Whose rooms an address leads to is another answer with every account that comes or goes.
+  if (!left && accounts.length === before.accounts.length) return;
+  sessionLinksStore.setState(({ round, gone }) => ({
+    round: round + 1,
+    gone: left ? gone + 1 : gone,
+  }));
+});
 const readAgain = () => sessionLinksStore.setState(({ round }) => ({ round: round + 1 }));
 
 const RECORD = "README.md";
