@@ -42,10 +42,11 @@ pub(crate) fn missing_sentence(held: &HeldDrive, subpath: &str) -> String {
     )
 }
 
-/// Why a file under a session's `workspace/` has no sync mark to wait for
-/// (CO/AD-12, E01-REQ-21).
+/// Why a file under a session's `workspace/` or the drive's `temp` has no sync
+/// mark to wait for (CO/AD-12, E01-REQ-21).
 pub(crate) const SCRATCH_SENTENCE: &str =
-    "This is a session's scratch on this computer. keeper does not send it to the drive.";
+    "This file stays on this computer: it is a session's scratch, or in the drive's temp folder. \
+     keeper does not send it to the drive.";
 
 /// Word one entry's sync mark on a `keeper-files` drive.
 pub(crate) fn entry_mark(status: DriveEntryStatus, failure: Option<&str>) -> FilesEntrySyncVm {

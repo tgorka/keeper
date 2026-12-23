@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keeper_accounts_api::Role;
-use keeper_files::{Dropped, Files, FilesError, Layout, Listing, PutOutcome, Target};
+use keeper_files::{Change, Dropped, Files, FilesError, Layout, Listing, PutOutcome, Target};
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_ports::{Replica, StoreSlot};
 use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
@@ -329,15 +329,22 @@ fn put_uploads_then_commits_and_one_content_is_one_blob() {
 
 #[test]
 fn interrupted_source_to_placement_handoff_recovers_before_opening_the_missing_source() {
-    interrupt_staged_put(false);
+    interrupt_staged_put(false, false);
 }
 
 #[test]
 fn interrupted_final_handoff_checkpoint_recovers_all_held_parts() {
-    interrupt_staged_put(true);
+    interrupt_staged_put(true, false);
 }
 
-fn interrupt_staged_put(block_counter_checkpoint: bool) {
+/// A put whose bytes were already stored when its folder became `temp` is
+/// finished, not dropped: its source may be gone.
+#[test]
+fn a_stored_put_whose_folder_became_temp_is_finished_without_its_source() {
+    interrupt_staged_put(false, true);
+}
+
+fn interrupt_staged_put(block_counter_checkpoint: bool, folder_becomes_temp: bool) {
     let world = World::new();
     let dev = device(&world, "ana", "ana.1");
     let layout = Layout::under(dev.dir.path());
@@ -388,6 +395,12 @@ fn interrupt_staged_put(block_counter_checkpoint: bool) {
         replica,
     } = dev;
     drop((files, replica));
+    if folder_becomes_temp {
+        world
+            .server
+            .move_entry("owner", &world.docs, &world.root, "temp");
+    }
+    let before = world.server.commands();
     let reopened = open_device(&world, "ana", "ana.1", dir);
     let recovered = reopened
         .files
@@ -1283,4 +1296,126 @@ fn an_entry_of_another_domain_is_not_served() {
         beta.cached_file("beta", &id),
         Err(FilesError::NotFound(_))
     ));
+}
+
+/// E01-REQ-08: a put or a proposal into the drive's `temp`, by path or to the
+/// entry of a row there, uploads and queues nothing, online or offline.
+#[test]
+fn a_put_or_a_proposal_into_temp_is_refused_and_sends_nothing() {
+    let world = World::new();
+    let dev = device(&world, "ana", "ana.1");
+    let local = write_local(dev.dir.path(), "payload.txt", b"stays here");
+    // Before the drive holds a `temp` at all.
+    assert!(matches!(
+        dev.files.put(&local, &path_target("temp/x"), &mut |_| {}),
+        Err(FilesError::PathRefused(_))
+    ));
+    let temp = world.server.mkdir("owner", &world.root, "temp");
+    let cid = world.store.seed(b"held");
+    let held = world.server.create_file("owner", &temp, "held", &cid, 4);
+    dev.replica.pull();
+    let row = world.server.entry(&held).expect("row");
+    let received = world.store.store_bytes_received();
+    let commands = world.server.commands();
+
+    for online in [true, false] {
+        dev.replica.set_online(online);
+        for target in [
+            path_target("temp/x"),
+            path_target("Temp/deep/x"),
+            path_target("temp/held"),
+            Target::Entry(held.clone()),
+        ] {
+            let put = dev.files.put(&local, &target, &mut |_| {});
+            let proposal = dev.files.operation(&Change::Put {
+                file: local.clone(),
+                target: target.clone(),
+            });
+            for refused in [put.err(), proposal.err()] {
+                let Some(FilesError::PathRefused(why)) = refused else {
+                    panic!("{target:?} is refused, not {refused:?}");
+                };
+                assert!(why.contains("stay on this device"), "{why}");
+            }
+        }
+    }
+    assert!(dev.files.pending().expect("queue").is_empty());
+    assert_eq!(world.store.store_bytes_received(), received);
+    assert_eq!(world.server.commands(), commands);
+    assert_eq!(world.server.entry(&held).expect("row"), row);
+}
+
+/// E01-REQ-08: puts made offline whose folder became `temp` before their
+/// bytes went up — a new file, new bytes of a held one, and one whose own
+/// folder below it was deleted — are taken out of the queue unsent, with
+/// their sources untouched; the put behind them still goes.
+#[test]
+fn queued_puts_whose_folder_became_temp_are_dropped_and_the_next_one_goes() {
+    let world = World::new();
+    let deep = world.server.mkdir("owner", &world.docs, "deep");
+    world.server.mkdir("owner", &world.root, "Other");
+    let cid = world.store.seed(b"v1");
+    let held = world
+        .server
+        .create_file("owner", &world.docs, "held", &cid, 2);
+    let dev = device(&world, "ana", "ana.1");
+    dev.replica.set_online(false);
+    let offline = Files::new(
+        SERVER_URL,
+        dev.replica.source(DOMAIN),
+        None,
+        &Layout::under(dev.dir.path()),
+    )
+    .expect("open offline files");
+    let puts = [
+        ("new", "Docs/new"),
+        ("held", "Docs/held"),
+        ("lost", "Docs/deep/lost"),
+        ("beside", "Other/beside"),
+    ];
+    for (name, target) in puts {
+        let local = write_local(dev.dir.path(), name, name.as_bytes());
+        let report = offline
+            .put(&local, &path_target(target), &mut |_| {})
+            .expect("queue offline put");
+        assert_eq!(report.outcome, PutOutcome::Queued);
+    }
+    drop(offline);
+    world.server.delete_entry("owner", &deep);
+    world
+        .server
+        .move_entry("owner", &world.docs, &world.root, "temp");
+    let row = world.server.entry(&held).expect("row");
+    let commands = world.server.commands();
+
+    dev.replica.set_online(true);
+    dev.replica.pull();
+    let outcomes: Vec<PutOutcome> = dev
+        .files
+        .flush()
+        .expect("flush")
+        .into_iter()
+        .map(|report| report.outcome)
+        .collect();
+    let dropped = PutOutcome::Dropped(Dropped::StaysHere);
+    assert_eq!(
+        outcomes,
+        [
+            dropped.clone(),
+            dropped.clone(),
+            dropped,
+            PutOutcome::Accepted
+        ]
+    );
+    assert_eq!(Dropped::StaysHere.word(), "stays_here");
+    assert!(dev.files.pending().expect("queue").is_empty());
+    assert_eq!(world.server.commands(), commands + 1, "only the last one");
+    assert_eq!(world.server.entry(&held).expect("row"), row);
+    for name in ["new", "held", "lost"] {
+        assert!(world.store.object(&sha(name.as_bytes())).is_none());
+        assert_eq!(
+            fs::read(dev.dir.path().join(name)).expect("source"),
+            name.as_bytes()
+        );
+    }
 }
