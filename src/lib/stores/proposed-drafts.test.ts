@@ -14,27 +14,28 @@ const said = vi.hoisted(() => vi.fn());
 vi.mock("sonner", () => ({ toast: Object.assign(said, { error: said }) }));
 
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
+import type { HomeVm } from "@/lib/ipc/client";
 import { approveDraft, invoke } from "@/lib/ipc/client";
 import type { AddressedRoomVm } from "@/lib/ipc/gen/AddressedRoomVm";
 import type { InboxRoomVm } from "@/lib/ipc/gen/InboxRoomVm";
 import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
 import { accountsStore } from "@/lib/stores/accounts";
+import { homeStore } from "@/lib/stores/hidden-views";
+import { primaryViewStore } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
 import { draftFixture, draftsFake } from "../../../dev/messenger/drafts";
 import {
   BETWEEN_MS,
-  DRAFTED_NOT_TAKEN,
-  DRAFTED_STILL_WAITS,
   discardDrafted,
   editDrafted,
   followDrafted,
+  openInApprovals,
   proposedDraftsStore,
   RIPE_MS,
   resetDraftedForTest,
   restForTest,
   sendDrafted,
   standingOf,
-  takeDrafted,
 } from "./proposed-drafts";
 
 const ROOM = "matrix:roomid/team:h";
@@ -262,94 +263,129 @@ describe("the rows under the pointer", () => {
     stop();
   });
 
+  const key = (type: "keydown" | "keyup", name: string, repeat = false) =>
+    document.dispatchEvent(new KeyboardEvent(type, { key: name, repeat }));
+  const pointer = (type: string, buttons = 1) =>
+    document.dispatchEvent(Object.assign(new Event(type), { pointerId: 1, buttons }));
+
   it.each([
-    ["pointerdown", "pointerup"],
-    ["keydown", "keyup"],
-  ])("take no press that began before they moved, however long it is held: %s", async (down, up) => {
+    ["a pointer", () => pointer("pointerdown"), () => pointer("pointerup", 0)],
+    ["Enter", () => key("keydown", "Enter"), () => key("keyup", "Enter")],
+    ["Space", () => key("keydown", " "), () => key("keyup", " ")],
+  ])("take no press that began before they moved, however long it is held: %s", async (_, down, up) => {
     const stop = await followed();
-    document.dispatchEvent(new Event(down));
+    down();
     await later(100);
     keeper.leave(draft("d3"));
     await later(BETWEEN_MS);
     // Held until long after the rows came to rest.
     await later(RIPE_MS * 10);
-    document.dispatchEvent(new Event(up));
+    up();
     expect(await pressed()).toBe(false);
     await later(RIPE_MS);
     // The next one was made at what stands there now.
-    document.dispatchEvent(new Event(down));
-    document.dispatchEvent(new Event(up));
+    down();
+    up();
     expect(await pressed()).toBe(true);
     stop();
   });
 
-  const key = (type: "keydown" | "keyup", code: string, repeat = false) =>
-    document.dispatchEvent(new KeyboardEvent(type, { code, repeat }));
-
   it.each([
-    ["Space", "held since before", () => key("keydown", "Space")],
+    [" ", "held since before", () => key("keydown", " ")],
     ["Enter", "held since before", () => key("keydown", "Enter")],
     // It went down in another window.
-    ["Space", "never seen to go down", () => {}],
+    [" ", "never seen to go down", () => {}],
     ["Enter", "never seen to go down", () => {}],
-  ])("take no %s that repeats, %s they moved", async (code, _, down) => {
+  ])("take no %j that repeats, %s they moved", async (name, _, down) => {
     const stop = await followed();
     down();
     await later(100);
     keeper.leave(draft("d3"));
     await later(BETWEEN_MS + RIPE_MS);
-    key("keydown", code, true);
+    key("keydown", name, true);
     expect(await pressed()).toBe(false);
     await later(RIPE_MS);
-    key("keydown", code, true);
+    key("keydown", name, true);
     expect(await pressed()).toBe(false);
-    key("keyup", code);
+    key("keyup", name);
     await later(RIPE_MS);
-    key("keydown", code);
+    key("keydown", name);
     expect(await pressed()).toBe(true);
     stop();
   });
 
   it("take none while anything is held since before they moved, whatever was pressed after it", async () => {
     const stop = await followed();
-    key("keydown", "Enter");
+    pointer("pointerdown");
+    // Still held: it only moves.
+    pointer("pointermove", 1);
     await later(100);
     keeper.leave(draft("d3"));
     await later(BETWEEN_MS + RIPE_MS);
-    key("keydown", "ShiftLeft");
-    document.dispatchEvent(new Event("pointerdown"));
+    key("keydown", "Enter");
     expect(await pressed()).toBe(false);
     stop();
   });
 
-  it.each([
-    ["the window lost the keyboard", () => window.dispatchEvent(new Event("blur"))],
+  /** A press, or what is none, that is never heard to end; and what tells of it. */
+  const unended: [string, () => void][] = [
+    // Some systems tell only every other time.
+    ["Caps Lock", () => key("keydown", "CapsLock")],
+    ["another key", () => key("keydown", "v")],
     [
-      "the page was hidden",
+      "a pointer let go outside the window",
       () => {
+        pointer("pointerdown");
+        pointer("pointermove", 0);
+      },
+    ],
+    [
+      "a pointer that began to drag",
+      () => {
+        pointer("pointerdown");
+        document.dispatchEvent(new Event("dragstart"));
+      },
+    ],
+    [
+      "a pointer that asked for a menu of the system",
+      () => {
+        pointer("pointerdown");
+        document.dispatchEvent(new Event("contextmenu"));
+      },
+    ],
+    [
+      "a key let go in another window",
+      () => {
+        key("keydown", "Enter");
+        window.dispatchEvent(new Event("blur"));
+      },
+    ],
+    [
+      "a key let go while the page was hidden",
+      () => {
+        key("keydown", "Enter");
         const hidden = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
         document.dispatchEvent(new Event("visibilitychange"));
         hidden.mockRestore();
       },
     ],
-    ["a menu of the system opened", () => document.dispatchEvent(new Event("contextmenu"))],
     [
-      "a Mac kept the release to itself",
+      "a key let go while a Mac's ⌘ was held",
       () => {
-        key("keydown", "MetaLeft");
-        key("keyup", "MetaLeft");
+        key("keydown", "Meta");
+        key("keydown", "Enter");
+        key("keyup", "Meta");
       },
     ],
-  ])("take a click nobody pressed for, a screen reader's, though a release was missed: %s", async (_, missed) => {
+  ];
+  it.each(unended)("lock nobody out after %s", async (_, begin) => {
     const stop = await followed();
-    key("keydown", "KeyV");
-    if (_ !== "a Mac kept the release to itself") document.dispatchEvent(new Event("pointerdown"));
-    missed();
-    await later(RIPE_MS);
+    begin();
     keeper.leave(draft("d3"));
     await later(BETWEEN_MS);
     expect(await pressed()).toBe(false);
     await later(RIPE_MS);
+    // Also for a click that nobody pressed for, a screen reader's.
     expect(await pressed()).toBe(true);
     stop();
   });
@@ -540,7 +576,7 @@ describe("a window that stalled", () => {
     stop();
   });
 
-  it("neither sends nor places what it no longer surely holds", async () => {
+  it("does not send what it no longer surely holds", async () => {
     const stop = await followed();
     const settle = keeper.operations["messages.settle"];
     // The yes came, and the window slept before it heard it.
@@ -551,55 +587,46 @@ describe("a window that stalled", () => {
     };
     expect(await sendDrafted("d1", team)).toBe(false);
     expect(approveDraft).not.toHaveBeenCalled();
-    await later(BETWEEN_MS);
-    restForTest();
-    const put = vi.fn(async () => true);
-    await takeDrafted("d1", put);
-    expect(put).not.toHaveBeenCalled();
-    expect(keeper.steps).toEqual(["d1 sending", "d1 failed", "d1 sending", "d1 failed"]);
+    expect(keeper.steps).toEqual(["d1 sending", "d1 failed"]);
     stop();
   });
 });
 
-describe("taking", () => {
-  it("places it only after keeper held it, and is then rid of it", async () => {
-    const stop = await followed();
-    const order: string[] = [];
-    await takeDrafted("d1", async () => {
-      order.push(...keeper.steps, "placed");
-      return true;
-    });
-    expect(order).toEqual(["d1 sending", "placed"]);
-    expect(keeper.steps).toEqual(["d1 sending", "d1 taken"]);
-    expect(ids()).toEqual(["d2"]);
-    expect(said).not.toHaveBeenCalled();
-    stop();
+describe("opening one in Approvals", () => {
+  afterEach(() => {
+    primaryViewStore.getState().setView("inbox");
+    homeStore.getState().reset();
   });
 
-  it("places nothing that is being sent elsewhere, though this window does not know it yet", async () => {
+  it("goes there, and does nothing with it", async () => {
     const stop = await followed();
-    await keeper.operations["messages.settle"]({ draft: "d1", step: "sending" });
-    expect(state().drafts?.[0].state).toBe("waiting");
-    const put = vi.fn(async () => true);
-    await takeDrafted("d1", put);
-    expect(put).not.toHaveBeenCalled();
-    expect(said).toHaveBeenCalledWith(DRAFTED_NOT_TAKEN);
+    openInApprovals("d2");
+    expect(primaryViewStore.getState().view).toBe("approval");
+    expect(state().opened).toBe("d2");
+    expect(keeper.steps).toEqual([]);
     stop();
   });
 
   it.each([
-    ["is not wanted there any more", async () => false],
-    ["could not be placed", () => Promise.reject(new Error("no field"))],
-  ])("lets it wait again, and says where, when it %s", async (_, put) => {
-    const stop = await followed();
-    editDrafted("d1", "my words");
-    await takeDrafted("d1", put);
-    await later(BETWEEN_MS);
-    expect(keeper.steps).toEqual(["d1 sending", "d1 failed"]);
-    expect(state().drafts?.[0]).toMatchObject({ id: "d1", state: "waiting" });
-    expect(state().edits).toEqual({ d1: "my words" });
-    expect(said).toHaveBeenCalledWith(DRAFTED_STILL_WAITS);
-    stop();
+    ["leaves the open chat where only one column is there", true, null],
+    [
+      "keeps the chat open where Approvals takes its place",
+      false,
+      { accountId: "a", roomId: "!team:h" },
+    ],
+  ])("%s", (_, narrow, selected) => {
+    vi.stubGlobal("matchMedia", () => ({ matches: narrow }));
+    roomsStore.getState().selectRoom({ accountId: "a", roomId: "!team:h" });
+    openInApprovals("d2");
+    expect(roomsStore.getState().selected).toEqual(selected);
+    vi.unstubAllGlobals();
+  });
+
+  it("stays, and says why, where Approvals is hidden", () => {
+    homeStore.getState().applyHome({ hiddenViews: ["approval"] } as unknown as HomeVm);
+    openInApprovals("d2");
+    expect([primaryViewStore.getState().view, state().opened]).toEqual(["inbox", null]);
+    expect(said).toHaveBeenCalledTimes(1);
   });
 });
 

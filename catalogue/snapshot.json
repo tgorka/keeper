@@ -17269,7 +17269,7 @@
             ]
           },
           "MessagesDraftState": {
-            "description": "Where a draft stands. One that was sent, discarded or taken is gone.",
+            "description": "Where a draft stands. One that was sent or discarded is gone.",
             "oneOf": [
               {
                 "const": "waiting",
@@ -17420,7 +17420,7 @@
             ]
           },
           "MessagesDraftState": {
-            "description": "Where a draft stands. One that was sent, discarded or taken is gone.",
+            "description": "Where a draft stands. One that was sent or discarded is gone.",
             "oneOf": [
               {
                 "const": "waiting",
@@ -17540,7 +17540,7 @@
             "oneOf": [
               {
                 "const": "sending",
-                "description": "Send or *Use it* was pressed: said before keeper sends or places it. Of two\nthat say it one is refused, and the other gets a hold on the draft.",
+                "description": "Send was pressed: said before keeper sends it. Of two that say it one is\nrefused, and the other gets a hold on the draft.",
                 "type": "string"
               },
               {
@@ -17557,11 +17557,6 @@
                 "const": "discarded",
                 "description": "The person discarded it: the draft is gone.",
                 "type": "string"
-              },
-              {
-                "const": "taken",
-                "description": "The person put it into the composer: it is theirs now, and gone here.",
-                "type": "string"
               }
             ]
           }
@@ -17574,7 +17569,7 @@
             "type": "string"
           },
           "hold": {
-            "description": "What [`MessagesStep::Sending`] answered: who ends a draft with `sent`,\n`failed` or `taken` says with it that they are the one who began, last.",
+            "description": "What [`MessagesStep::Sending`] answered: who ends a draft with `sent` or\n`failed` says with it that they are the one who began, last.",
             "type": [
               "string",
               "null"
@@ -17596,8 +17591,7 @@
           "sending",
           "sent",
           "failed",
-          "discarded",
-          "taken"
+          "discarded"
         ]
       },
       "kind": "command",
@@ -17627,7 +17621,7 @@
       "page": null,
       "proposal": "none",
       "scope": "app",
-      "summary": "record what the person did with a draft: sending, sent, failed, discarded or taken",
+      "summary": "record what the person did with a draft: sending, sent, failed or discarded",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],

@@ -679,7 +679,7 @@ describe("Composer persistent drafts (Story 7.1)", () => {
     expect(textarea.value).toBe("the edit body");
   });
 
-  it("debounces a keystroke persist and marks the draft present at once", async () => {
+  it("debounces a keystroke persist and marks the draft present at once", () => {
     vi.useFakeTimers();
     try {
       render(<Composer accountId={ACCT} roomId={ROOM} onSend={vi.fn()} />);
@@ -691,7 +691,7 @@ describe("Composer persistent drafts (Story 7.1)", () => {
       // The inbox marker flips immediately (no debounce on presence).
       expect(draftsStore.getState().keys.has(`${ACCT} ${ROOM}`)).toBe(true);
 
-      await vi.advanceTimersByTimeAsync(200);
+      vi.advanceTimersByTime(200);
       expect(saveDraft).toHaveBeenCalledWith(ACCT, ROOM, "draft body");
     } finally {
       vi.runOnlyPendingTimers();
@@ -782,7 +782,7 @@ describe("Composer persistent drafts (Story 7.1)", () => {
     }
   });
 
-  it("flushes the pending debounced save on unmount (room switch)", async () => {
+  it("flushes the pending debounced save on unmount (room switch)", () => {
     vi.useFakeTimers();
     try {
       const { unmount } = render(<Composer accountId={ACCT} roomId={ROOM} onSend={vi.fn()} />);
@@ -790,7 +790,6 @@ describe("Composer persistent drafts (Story 7.1)", () => {
       fireEvent.change(textarea, { target: { value: "unsaved on switch" } });
       // Unmount before the debounce fires — the flush must persist the latest body.
       unmount();
-      await vi.advanceTimersByTimeAsync(0);
       expect(saveDraft).toHaveBeenCalledWith(ACCT, ROOM, "unsaved on switch");
     } finally {
       vi.runOnlyPendingTimers();

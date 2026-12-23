@@ -249,17 +249,13 @@ fn a_secret_is_refused_and_nothing_is_kept() {
     assert!(bench.drafts().is_empty());
 }
 
-/// E05-REQ-11: a draft is sent once. Of two that begin one is refused, whether it
-/// would be sent or taken, and a step that does not follow changes nothing.
+/// E05-REQ-11: a draft is sent once. Of two that begin one is refused, and a step
+/// that does not follow changes nothing.
 #[test]
 fn a_draft_is_sent_once() {
     let bench = Bench::new();
     let unknown = Err(Fault::Said(MessagesReason::UnknownDraft));
-    let ends = [
-        MessagesStep::Sent,
-        MessagesStep::Taken,
-        MessagesStep::Failed,
-    ];
+    let ends = [MessagesStep::Sent, MessagesStep::Failed];
     let id = bench.left("go");
     for early in ends {
         for hold in [None, Some("made up")] {
@@ -287,19 +283,15 @@ fn a_draft_is_sent_once() {
     assert_eq!(bench.settle(&id, MessagesStep::Sending), unknown);
 }
 
-/// One the person takes is held first and gone only once they have it; one they
-/// discard goes at once.
+/// One the person discards goes at once, and needs no hold.
 #[test]
-fn a_draft_the_person_took_or_discarded_is_gone() {
+fn a_draft_the_person_discarded_is_gone() {
     let bench = Bench::new();
-    for step in [MessagesStep::Taken, MessagesStep::Discarded] {
-        let id = bench.left("mine now");
-        let hold = (step == MessagesStep::Taken).then(|| bench.begin(&id));
-        let before = bench.messages.drafts().expect("read").revision;
-        let after = bench.settle_as(&id, step, hold.as_deref()).expect("gone");
-        assert!(after.revision > before);
-        assert!(bench.drafts().is_empty(), "{step:?}");
-    }
+    let id = bench.left("not wanted");
+    let before = bench.messages.drafts().expect("read").revision;
+    let after = bench.settle(&id, MessagesStep::Discarded).expect("gone");
+    assert!(after.revision > before);
+    assert!(bench.drafts().is_empty());
 }
 
 /// A page that went away in the middle leaves a draft that may have gone, with no
@@ -342,11 +334,6 @@ fn a_late_word_ends_nothing_of_who_holds_the_draft_now() {
             MessagesStep::Failed,
             Some(MessagesDraftState::MaybeSent),
         ),
-        (
-            MessagesStep::Taken,
-            MessagesStep::Failed,
-            Some(MessagesDraftState::MaybeSent),
-        ),
     ] {
         let bench = Bench::new();
         let id = bench.left("go");
@@ -373,11 +360,7 @@ fn a_late_word_ends_nothing_of_who_holds_the_draft_now() {
 /// did, and does not wait as if nothing had been.
 #[test]
 fn a_late_word_leaves_a_draft_asking() {
-    for late in [
-        MessagesStep::Failed,
-        MessagesStep::Sent,
-        MessagesStep::Taken,
-    ] {
+    for late in [MessagesStep::Failed, MessagesStep::Sent] {
         let bench = Bench::new();
         let id = bench.left("go");
         let hold = bench.begin(&id);

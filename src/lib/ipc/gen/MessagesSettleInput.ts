@@ -6,7 +6,7 @@ import type { MessagesStep } from "./MessagesStep";
  */
 export type MessagesSettleInput = { draft: string, step: MessagesStep, 
 /**
- * What [`MessagesStep::Sending`] answered: who ends a draft with `sent`,
- * `failed` or `taken` says with it that they are the one who began, last.
+ * What [`MessagesStep::Sending`] answered: who ends a draft with `sent` or
+ * `failed` says with it that they are the one who began, last.
  */
 hold?: string, };

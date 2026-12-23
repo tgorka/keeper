@@ -181,7 +181,7 @@ pub enum MessagesDoor {
     Mcp,
 }
 
-/// Where a draft stands. One that was sent, discarded or taken is gone.
+/// Where a draft stands. One that was sent or discarded is gone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
@@ -249,8 +249,8 @@ pub struct MessagesNextInput {
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum MessagesStep {
-    /// Send or *Use it* was pressed: said before keeper sends or places it. Of two
-    /// that say it one is refused, and the other gets a hold on the draft.
+    /// Send was pressed: said before keeper sends it. Of two that say it one is
+    /// refused, and the other gets a hold on the draft.
     Sending,
     /// It went: the draft is gone.
     Sent,
@@ -258,8 +258,6 @@ pub enum MessagesStep {
     Failed,
     /// The person discarded it: the draft is gone.
     Discarded,
-    /// The person put it into the composer: it is theirs now, and gone here.
-    Taken,
 }
 
 /// `messages.settle`'s input.
@@ -269,8 +267,8 @@ pub enum MessagesStep {
 pub struct MessagesSettleInput {
     pub draft: String,
     pub step: MessagesStep,
-    /// What [`MessagesStep::Sending`] answered: who ends a draft with `sent`,
-    /// `failed` or `taken` says with it that they are the one who began, last.
+    /// What [`MessagesStep::Sending`] answered: who ends a draft with `sent` or
+    /// `failed` says with it that they are the one who began, last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub hold: Option<String>,
@@ -363,7 +361,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         SETTLE,
         Kind::Command,
         Effect::Decide,
-        "record what the person did with a draft: sending, sent, failed, discarded or taken",
+        "record what the person did with a draft: sending, sent, failed or discarded",
         schema::<MessagesSettleInput>,
         schema::<MessagesSettledVm>,
         &["messages", "settle"],

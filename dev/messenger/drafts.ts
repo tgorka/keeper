@@ -76,7 +76,7 @@ export function draftsFake(list: MessagesDraftVm[]) {
     waiting = [];
     for (const one of wake) one();
   };
-  /** The hold on each draft somebody began to send or take, and whether it may have gone before. */
+  /** The hold on each draft somebody began to send, and whether it may have gone before. */
   const begun = new Map<string, { hold: string; doubted: boolean }>();
   let holds = 0;
   /** `Messages::settle`, step by step: a step that does not follow meets no such draft. */

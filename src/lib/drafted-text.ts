@@ -75,14 +75,9 @@ export function mentions(text: string): Mentions {
 }
 
 /**
- * `text` as the composer sends it and never runs it: a line that begins with `/` is a command there,
- * and a second `/` before it is the messenger's own way to say that it is not
- * (`keeper_core::chat::commands`). Only one line is ever a command.
+ * Whether a composer would take `text` for a command, were it typed there: one line that begins with
+ * `/` (`keeper_core::chat::commands`).
  */
-export const neverACommand = (text: string): string =>
-  isACommand(text) ? `/${text.trim()}` : text;
-
-/** Whether a composer would take `text` for a command, were it typed there. */
 export function isACommand(text: string): boolean {
   const line = text.trim();
   return line.startsWith("/") && !line.includes("\n");

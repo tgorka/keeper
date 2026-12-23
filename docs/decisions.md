@@ -2699,8 +2699,9 @@ What each part is and where it lives: [messages.md](messages.md).
   main and the messages window; through every door they are an unknown id, and through the browser's so
   is `messages.draft`; what lists operations and modules names them to no door that does not reach them.
   No window may dispatch `messages.draft`, and the detached Atlas none of the four.
-- **A program's draft stays on this device** until the person sends or uses it, apart from the person's
-  own unsent text. It is not written as `dev.keeper.draft` account data, as `send.rs` once foresaw:
+- **A program's draft stays on this device** until the person sends it, apart from the person's own
+  unsent text: a chat says that one waits and leads to it in Approvals, and never writes it into the
+  message field. It is not written as `dev.keeper.draft` account data, as `send.rs` once foresaw:
   that would put it unencrypted on a server and over the person's own draft.
 - **Threads:** an answer in a thread stays in the room's timeline too, marked, so nothing is hidden and
   unread counts and receipts work as before. No view model gains an event id: a thread's root is named

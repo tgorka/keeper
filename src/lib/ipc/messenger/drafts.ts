@@ -21,7 +21,7 @@ export async function nextDrafts(revision: number): Promise<MessagesDraftsVm> {
 
 /**
  * Record what the person did with a draft. It sends nothing. `sending` answers a `hold` on the draft,
- * and `sent`, `taken` and `failed` say which hold they end: one that is over ends nothing.
+ * and `sent` and `failed` say which hold they end: one that is over ends nothing.
  */
 export async function settleDraft(
   draft: string,

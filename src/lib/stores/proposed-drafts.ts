@@ -8,17 +8,18 @@
  *
  * Nothing here sends by itself. {@link sendDrafted} is what a press of Send does: the room is looked up
  * once more and has to be what the person read, keeper is told that it begins, the text goes through the
- * messenger's one gate as any approved draft does, and keeper is told what came of it.
- * {@link takeDrafted}, a press of *Use it*, begins the same way: keeper lets one begin, so nothing is
- * both sent and taken. A stop in between is found again as a draft that may have gone.
+ * messenger's one gate as any approved draft does, and keeper is told what came of it. A stop in
+ * between is found again as a draft that may have gone.
  */
 import { useEffect } from "react";
 import { toast } from "sonner";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
+import { isPhoneTier } from "@/hooks/use-shell-layout";
 import { isCoreError } from "@/lib/core";
 import { isACommand } from "@/lib/drafted-text";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { goToView } from "@/lib/go-to-view";
 import { approveDraft } from "@/lib/ipc/client";
 import type { AddressedRoomVm } from "@/lib/ipc/gen/AddressedRoomVm";
 import type { MessagesDraftState } from "@/lib/ipc/gen/MessagesDraftState";
@@ -52,10 +53,6 @@ export const DRAFTED_NOT_SENT = "Couldn't send this draft. It's still here — t
 const NOT_BEGUN = "keeper couldn't begin to send this draft, so nothing was sent.";
 const NOT_CLEARED = "keeper couldn't take this draft off the list.";
 const NOT_LOOKED = "keeper couldn't look at the room of this draft, so nothing was sent.";
-export const DRAFTED_NOT_TAKEN =
-  "This draft is not here any more: it was sent, used or discarded meanwhile. Your message is as it was.";
-export const DRAFTED_STILL_WAITS =
-  "The draft is not in your message. It still waits, in its chat and in Approvals.";
 
 export interface ProposedDraftsState {
   /** Oldest first; `null` until they were read. */
@@ -68,6 +65,10 @@ export interface ProposedDraftsState {
   edits: Readonly<Record<string, string>>;
   /** The drafts this window is sending now. */
   sending: readonly string[];
+  /** The draft Approvals was opened at, until it shows it. */
+  opened: string | null;
+  /** Whether Approvals is in this window: in keeper's main one alone. */
+  hasApprovals: boolean;
 }
 
 const NOTHING: ProposedDraftsState = {
@@ -76,6 +77,8 @@ const NOTHING: ProposedDraftsState = {
   rooms: {},
   edits: {},
   sending: [],
+  opened: null,
+  hasApprovals: false,
 };
 
 export const proposedDraftsStore = createStore<ProposedDraftsState>()(() => NOTHING);
@@ -85,7 +88,7 @@ let shown = 0;
 let newest = 0;
 /** When a row last came, went or grew. */
 let movedAtMs = 0;
-/** When each press that goes on now began, by its key or pointer; none for a click nobody pressed. */
+/** When what can press a button and is held now went down, by its key or pointer. */
 const presses = new Map<string, number>();
 /** The drafts something is being done with: one thing at a time, however often it is pressed. */
 const acting = new Set<string>();
@@ -243,57 +246,81 @@ function follow(): () => void {
 
 /**
  * Know when a press began, wherever on the page: its click comes only when the button or the key is let
- * go, and the rows may have moved since.
+ * go, and the rows may have moved since. Only what presses a button counts: Enter, Space and a pointer.
+ * A release is not always heard of, so each has more than one end.
  */
 function followPresses(): () => void {
   const over = new Set<ReturnType<typeof setTimeout>>();
-  const nameOf = (event: Event) =>
-    event.type.startsWith("key")
-      ? `key ${(event as KeyboardEvent).code}`
-      : `pointer ${(event as PointerEvent).pointerId}`;
-  const began = (event: Event) => {
-    const name = nameOf(event);
-    if (!(event as KeyboardEvent).repeat) presses.set(name, Date.now());
-    // Held since before anybody looked.
-    else if (!presses.has(name)) presses.set(name, 0);
+  const down = (name: string) => presses.set(name, Date.now());
+  const up = (name: string) => {
+    const atMs = presses.get(name);
+    if (atMs === undefined) return;
+    // Its click may come a moment after, by touch above all.
+    const timer = setTimeout(() => {
+      over.delete(timer);
+      if (presses.get(name) === atMs) presses.delete(name);
+    }, RIPE_MS);
+    over.add(timer);
   };
-  const ended = (event: Event) => {
-    // A Mac says nothing of the keys that were let go while ⌘ was held.
-    const all = /^Meta/.test((event as KeyboardEvent).code ?? "");
-    const names = [...presses.keys()].filter((name) =>
-      all ? name.startsWith("key") : name === nameOf(event),
-    );
-    for (const name of names) {
-      const atMs = presses.get(name);
-      // Its click may come a moment after, by touch above all.
-      const timer = setTimeout(() => {
-        over.delete(timer);
-        if (presses.get(name) === atMs) presses.delete(name);
-      }, RIPE_MS);
-      over.add(timer);
-    }
+  const forget = (what: "key" | "pointer") => {
+    for (const name of [...presses.keys()]) if (name.startsWith(what)) presses.delete(name);
   };
-  // What is let go while the person is elsewhere is not heard of.
-  const away = () => presses.clear();
-  const hidden = () => {
-    if (document.visibilityState === "hidden") away();
+  const forgetAll = () => presses.clear();
+  const pointerOf = (event: Event) => `pointer ${(event as PointerEvent).pointerId}`;
+  const keyOf = (event: Event): string | null => {
+    const { key } = event as KeyboardEvent;
+    return key === "Enter" || key === " " ? `key ${key}` : null;
   };
   const heard: [EventTarget, string, (event: Event) => void][] = [
-    [document, "pointerdown", began],
-    [document, "keydown", began],
-    [document, "pointerup", ended],
-    [document, "pointercancel", ended],
-    [document, "keyup", ended],
-    // The menu of the system takes the release.
-    [document, "contextmenu", away],
-    [document, "visibilitychange", hidden],
-    [window, "blur", away],
+    [document, "pointerdown", (event) => down(pointerOf(event))],
+    [document, "pointerup", (event) => up(pointerOf(event))],
+    [document, "pointercancel", (event) => up(pointerOf(event))],
+    [
+      document,
+      "pointermove",
+      // It was let go outside the window.
+      (event) => {
+        if ((event as PointerEvent).buttons === 0) presses.delete(pointerOf(event));
+      },
+    ],
+    // What is dragged, or asked a menu of the system, is let go there.
+    [document, "dragstart", () => forget("pointer")],
+    [document, "contextmenu", forgetAll],
+    [
+      document,
+      "keydown",
+      (event) => {
+        const name = keyOf(event);
+        if (name === null) return;
+        if (!(event as KeyboardEvent).repeat) down(name);
+        // Held since before anybody looked.
+        else if (!presses.has(name)) presses.set(name, 0);
+      },
+    ],
+    [
+      document,
+      "keyup",
+      (event) => {
+        const name = keyOf(event);
+        if (name !== null) up(name);
+        // A Mac says nothing of a key that was let go while ⌘ was held.
+        else if ((event as KeyboardEvent).key === "Meta") forget("key");
+      },
+    ],
+    [
+      document,
+      "visibilitychange",
+      () => {
+        if (document.visibilityState === "hidden") forgetAll();
+      },
+    ],
+    [window, "blur", forgetAll],
   ];
   for (const [target, name, hear] of heard) target.addEventListener(name, hear, true);
   return () => {
     for (const [target, name, hear] of heard) target.removeEventListener(name, hear, true);
     for (const timer of over) clearTimeout(timer);
-    away();
+    forgetAll();
   };
 }
 
@@ -381,8 +408,7 @@ export function ripe(id: string): MessagesDraftVm | undefined {
 
 /**
  * Whether `text` may go from Approvals. One that begins like a command is only words there, but Undo
- * would give it back to the composer as it is, where it runs: it goes through the composer, which
- * keeps it words both ways (`neverACommand`).
+ * would give it back to the composer as it is, where it runs.
  */
 export const goesFromApprovals = (text: string): boolean => text.trim() !== "" && !isACommand(text);
 
@@ -456,42 +482,20 @@ export async function sendDrafted(id: string, read: AddressedRoomVm): Promise<bo
   }
 }
 
-/**
- * What a press of *Use it* on draft `id` does. keeper holds the draft first, and refuses where it is
- * being sent or is gone; only then does `put` type it, and says whether it is there and kept. Then it
- * is off the list. Else, because the person wrote or went elsewhere by now, it waits again as before.
- */
-export async function takeDrafted(id: string, put: () => Promise<boolean>): Promise<void> {
-  if (ripe(id) === undefined) return;
-  acting.add(id);
-  try {
-    let hold: string | null;
-    try {
-      hold = await begin(id);
-    } catch (raw: unknown) {
-      logFailure("drafted.take")(raw);
-      toast.error(DRAFTED_NOT_TAKEN);
-      return;
-    }
-    const placed =
-      hold !== null &&
-      (await put().catch((raw: unknown) => {
-        logFailure("drafted.put")(raw);
-        return false;
-      }));
-    if (hold === null || !placed) {
-      if (hold !== null) await giveUp(id, hold);
-      toast(DRAFTED_STILL_WAITS);
-      return;
-    }
-    // As with Send: unheard, it asks later.
-    await settleDraft(id, "taken", hold).then(
-      ({ revision }) => gone(id, revision),
-      logFailure("drafted.taken"),
-    );
-  } finally {
-    acting.delete(id);
-  }
+/** Open Approvals at draft `id`. Where Approvals is hidden the person is told and stays. */
+export function openInApprovals(id: string): void {
+  if (!goToView("approval")) return;
+  proposedDraftsStore.setState({ opened: id });
+  // In the one column of a narrow window an open chat stands before every view.
+  if (isPhoneTier()) roomsStore.getState().selectRoom(null);
+}
+
+/** This window has Approvals, while the component is there. */
+export function useHasApprovals(): void {
+  useEffect(() => {
+    proposedDraftsStore.setState({ hasApprovals: true });
+    return () => proposedDraftsStore.setState({ hasApprovals: false });
+  }, []);
 }
 
 /** Take draft `id` off the list: the person does not want it. Whether it is off; why not is said. */

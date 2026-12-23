@@ -62,20 +62,19 @@ window's code invokes nor an unbuilt part's fixture names under `window`.
 
 ## A text that was not sent
 
-A room keeps the person's unsent text in one row, whichever window it was typed in, so each window saves over the
-other. The composer (`src/components/chat/composer.tsx`, `unsent-text.ts`) minds that:
+A room keeps the person's unsent text in one row, whichever window it was written in: one text a room, the last one
+written. The composer (`src/components/chat/composer.tsx`) minds what a second window does to it:
 
-- Before it saves, it sets aside a text it finds in the row and did not write. Once its own is sent or emptied, it puts
-  that back, or leaves what another window wrote since. What was set aside waits for the next composer on the room too,
-  as long as the window is open.
-- When it goes, it puts back what was typed in it and not sent, unless another text stands in the row.
-- What was sent does not come back. A text that the other window read from the row and sent is known by the message that
-  then shows in the room, or waits there for Undo. Where that message reads otherwise the text stays: one too many is
-  better than one lost. The text of an account that signed out does not come back either.
-- What Undo gives back stands before what is being written in the field, and replaces nothing there.
+- **When it goes** and what was written in it was not sent, it saves that again if the row is empty: a message sent from
+  the other window took the row away.
+- **When it sends or is emptied** it takes away only its own text. A row that reads otherwise than it was read or saved
+  here is the other window's, and stays.
+- **What was sent does not come back.** A text that the other window read from the row and sent is known by the message
+  that shows in the room, or waits there for Undo, with the same words and not before they were written here. Sent in
+  other words, the text comes back: one too many is better than one lost.
 
-One row holds one text. Of two that were typed in two windows, and neither sent, the one saved last is there after both
-windows are closed. And Rust writes what Undo gives back into the row itself: a text that stood only there is lost.
+What Undo gives back replaces what stands in the message field of that chat and in the row, also when it is a program's
+text that was sent from Approvals.
 
 ## A room by its address
 
@@ -128,25 +127,20 @@ what it is told, is in [local-api.md](local-api.md#a-draft-of-a-message-messages
   name, its network or how many are in it changed, Send is off until the person says that they looked again. The room is
   looked up again at the press of Send, and Rust sends only while the draft's address leads to that room on that account
   (`send_drafted`): nothing is held for Undo otherwise.
-- **Above the composer** (`src/components/chat/drafted/`). The same in short, while a draft waits for the open room. *Use
-  it* types the text into the composer, where it is the person's, and works only while nothing of theirs is there: no
-  text, no files, no message being edited or answered, no text offered from another device, and none kept for the room
-  from another window. Else the button is off, stays in reach of a screen reader, and says why. The composer says what
-  stands in it (`composer-field.ts`); the row is looked at every two seconds while the line shows. The text goes in with a
-  second `/` when it would be a command.
-- **Sent or taken once.** Send and *Use it* begin alike: the page tells keeper `sending`, and keeper lets one begin. Until
-  it said yes nothing is sent and the message is as it was. Send then calls `approve_draft`, with Undo Send as for every
-  approved draft, and tells `sent` or `failed`. *Use it* looks once more whether the message is empty and the room is the
-  one shown, types the text there and has it saved as every keystroke is, and tells `taken` once it is saved. Otherwise it
-  tells `failed`, the message is empty as it was, the draft waits again, and the person is told where.
+- **Above the composer** (`src/components/chat/drafted/`). While a draft waits for the open room one line says so: whose it
+  is, how it begins and that it may have gone, where that is so. Its one action, *Open in Approvals*, goes to that draft
+  there, which is scrolled to and takes the keyboard. The line does nothing with the draft, and never writes into the
+  message field. The messages window has no Approvals: there the line says that the draft waits in keeper's main window.
+- **Sent once.** The page tells keeper `sending` before it sends, and keeper lets one begin: until it said yes nothing is
+  sent. Then it calls `approve_draft`, with Undo Send as for every approved draft, and tells `sent` or `failed`.
 - **A page or keeper that stopped in between** leaves a draft that nobody ended. After 30 seconds, or at keeper's next
-  start, it is `maybe_sent`: the person is asked to look in the room, and in their message, before it goes again.
-- A text that begins with `/` does not go from Approvals, because Undo would give it back to the composer as a command: it
-  is used in its room.
+  start, it is `maybe_sent`: the person is asked to look in the room before it goes again.
+- A text that begins with `/` does not go before the person changed how it begins, because Undo would give it back to the
+  composer as a command.
 - **Nothing falls on the next one.** For half a second after a row of Approvals came, went, grew or shrank no draft there is
-  sent or discarded, the person's own among them, and none is used above the composer: a press meant for what stood there
-  before would land on it. Nor does one count while a key or a button is held since before that. A click without a press,
-  as a screen reader makes it, counts after the half second.
+  sent or discarded, the person's own among them: a press meant for what stood there before would land on it. Nor does
+  one count while Enter, Space or a pointer is held since before that. A click without a press, as a screen reader makes
+  it, counts after the half second.
 - Notifications has one row for all of them, which leads to Approvals and holds none of their words.
 
 ## People

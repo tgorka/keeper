@@ -1,6 +1,5 @@
 //! The messages module (D-52): the drafts programs on this computer leave for
-//! the person, kept on this device until the person sends, uses or discards
-//! them. The contract, `keeper-messages-api`, says who reaches what.
+//! the person, kept on this device until the person sends or discards them. The contract, `keeper-messages-api`, says who reaches what.
 //!
 //! The module sends nothing and knows no room. [`Messages`] is its state: the
 //! composition root makes one per data directory and hands it to every
@@ -8,18 +7,17 @@
 //! device's domains. It lends it where drafts are kept, the time and keeper's
 //! redactor ([`Lent`]).
 //!
-//! # Sent or taken once
+//! # Sent once
 //!
-//! Whoever sends a draft, or takes its text into a message of the person's, begins
-//! with [`MessagesStep::Sending`]: of two that begin one is refused, so nothing is
-//! done with a draft before the module said yes. Who began gets a hold on it, new
-//! each time, and only the hold that is live ends it: with `Sent` or `Taken`, and it
-//! is gone, or with `Failed`, and it waits again. One that was begun and not ended
-//! may have gone, after a start of keeper's or after [`SENDING_LASTS`]: the hold is
-//! over, the draft asks the person, and is never lost. A word that comes later ends
-//! nothing, and nothing is missed by that: should the message have gone after all,
-//! the draft says already that it may have, and goes on saying so when whoever
-//! begins next does not succeed.
+//! Whoever sends a draft begins with [`MessagesStep::Sending`]: of two that begin
+//! one is refused, so nothing is sent before the module said yes. Who began gets a
+//! hold on it, new each time, and only the hold that is live ends it: with `Sent`,
+//! and it is gone, or with `Failed`, and it waits again. One that was begun and not
+//! ended may have gone, after a start of keeper's or after [`SENDING_LASTS`]: the
+//! hold is over, the draft asks the person, and is never lost. A word that comes
+//! later ends nothing, and nothing is missed by that: should the message have gone
+//! after all, the draft says already that it may have, and goes on saying so when
+//! whoever begins next does not succeed.
 //!
 //! # What a program can learn
 //!
@@ -230,7 +228,7 @@ impl Messages {
                 hold = Some(beginning.hold.clone());
                 begun.insert(id.clone(), beginning);
             }
-            MessagesStep::Sent | MessagesStep::Taken if live(&begun) => {
+            MessagesStep::Sent if live(&begun) => {
                 store.remove(id).map_err(said)?;
                 begun.remove(id);
             }
@@ -248,7 +246,6 @@ impl Messages {
             }
             MessagesStep::Sending
             | MessagesStep::Sent
-            | MessagesStep::Taken
             | MessagesStep::Failed
             | MessagesStep::Discarded => {
                 // A late word that it went needs no note: nobody begins anew but with a

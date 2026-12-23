@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { linkHosts, mentions, neverACommand } from "./drafted-text";
+import { isACommand, linkHosts, mentions } from "./drafted-text";
 
 describe("linkHosts", () => {
   it.each([
@@ -47,17 +47,17 @@ describe("mentions", () => {
   });
 });
 
-describe("neverACommand", () => {
+describe("isACommand", () => {
   it.each([
-    ["/leave", "//leave"],
-    [" /me waves ", "//me waves"],
-    ["//etc", "///etc"],
-    ["/", "//"],
-    // More than one line is never a command, and is not unescaped either.
-    ["/leave\nor stay", "/leave\nor stay"],
-    ["the /leave command", "the /leave command"],
-    ["plain", "plain"],
-  ])("%j", (text, sent) => {
-    expect(neverACommand(text)).toBe(sent);
+    ["/leave", true],
+    [" /me waves ", true],
+    ["//etc", true],
+    ["/", true],
+    // More than one line is never a command.
+    ["/leave\nor stay", false],
+    ["the /leave command", false],
+    ["plain", false],
+  ])("%j", (text, is) => {
+    expect(isACommand(text)).toBe(is);
   });
 });

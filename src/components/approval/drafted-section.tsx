@@ -7,6 +7,7 @@ import { TriangleAlert } from "lucide-react";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { FOCUS_RING } from "@/components/ui/focus-ring";
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Textarea } from "@/components/ui/textarea";
@@ -22,6 +23,7 @@ import {
   discardDrafted,
   editDrafted,
   goesFromApprovals,
+  proposedDraftsStore,
   rowsJustMoved,
   rowsMoved,
   sameRoom,
@@ -30,18 +32,22 @@ import {
   textOf,
   useDrafted,
 } from "@/lib/stores/proposed-drafts";
+import { cn } from "@/lib/utils";
 
 export const DRAFTED_TITLE = "From programs on this computer";
 export const DRAFTED_LEAD =
   "Read each one whole: it goes only when you press Send, and the program never hears what you did. One you leave alone goes after a week.";
 export const NO_SUCH_ROOM = "None of your accounts is in this room, so it cannot be sent.";
 export const LIKE_A_COMMAND =
-  "It begins with /, as a command in a chat does. Open the room and use it there, where it is sent as text, or change how it begins.";
+  "It begins with /, as a command in a chat does, and Undo would give it back there as one. Change how it begins to send it.";
 export const MAYBE_SENT =
-  "keeper stopped while it was sending this, or putting it into your message, so it may have gone. Look in the room before you send it again.";
+  "keeper stopped while it was sending this, so it may have gone. Look in the room before you send it again.";
 export const ACCOUNT_GONE =
   "The account that would have sent this is no longer in its room. Choose who sends it.";
 export const ROOM_CHANGED = "Its room changed while you read this. Look again before you send it.";
+
+/** What stands above a draft that was asked for, so that it is seen where the list was scrolled to. */
+const ABOVE_PX = 16;
 
 /** The section, and nothing at all while no program's draft waits. */
 export function DraftedSection() {
@@ -100,9 +106,25 @@ function DraftedCard({ draft }: { draft: MessagesDraftVm }) {
   const rooms = useDrafted((state) => state.rooms[draft.room]);
   const edits = useDrafted((state) => state.edits);
   const sending = useDrafted((state) => state.sending);
+  const opened = useDrafted((state) => state.opened === draft.id);
   const { phone } = useShellLayout();
   const headingId = useId();
   const [editing, setEditing] = useState(false);
+  const card = useRef<HTMLElement>(null);
+  // Asked for from its room: the person stands before it, and a screen reader begins with it.
+  useEffect(() => {
+    if (!opened) return;
+    const list = card.current?.closest('[data-slot="scroll-area-viewport"]');
+    // Up and down alone: a narrow window's column still slides in, and must not be scrolled aside.
+    if (card.current && list) {
+      const { top } = card.current.getBoundingClientRect();
+      list.scrollTop += top - list.getBoundingClientRect().top - ABOVE_PX;
+    }
+    card.current?.focus({ preventScroll: true });
+    proposedDraftsStore.setState({ opened: null });
+    // The second half of a double click there falls on nothing here.
+    rowsMoved();
+  }, [opened]);
   // The account that sends and its room, as the person read them. Only the person puts another in
   // their place: one that is gone leaves nobody to send.
   const [read, setRead] = useState<AddressedRoomVm | null>(null);
@@ -145,8 +167,13 @@ function DraftedCard({ draft }: { draft: MessagesDraftVm }) {
 
   return (
     <article
+      ref={card}
+      tabIndex={-1}
       aria-labelledby={headingId}
-      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4 text-sm"
+      className={cn(
+        "flex flex-col gap-3 rounded-xl border border-border bg-card p-4 text-sm outline-none focus:border-ring",
+        FOCUS_RING,
+      )}
     >
       <header className="flex items-baseline justify-between gap-3">
         <h3 id={headingId} className="min-w-0 text-title [overflow-wrap:anywhere]">
