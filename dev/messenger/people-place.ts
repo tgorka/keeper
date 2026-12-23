@@ -49,6 +49,8 @@ const HARBOR = [
   // Somebody changed this note: Cy's name stands beside Bo's address.
   person("harbor", "Cy Okafor", ["matrix:u/bo:example.org"]),
   person("harbor", "Dot", []),
+  // The address of somebody else, spelled to look like Ada's.
+  person("harbor", "Eda", ["matrix:u/\u0430da:example.org"]),
   ...["Ewa", "Femi", "Gro", "Hugo", "Ines", "Jun", "Kaya", "Lars"].map((name) =>
     person("harbor", `${name} of the pier`, [`${name.toLowerCase()}@example.org`]),
   ),
