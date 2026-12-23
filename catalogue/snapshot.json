@@ -2101,6 +2101,11 @@
                 "type": "string"
               },
               {
+                "const": "starting",
+                "description": "keeper has not opened a chosen drive yet, as for a while after it\nstarts: what ended meanwhile is kept once it has.",
+                "type": "string"
+              },
+              {
                 "const": "keeping",
                 "description": "Conversations are kept as chosen.",
                 "type": "string"
@@ -2273,6 +2278,11 @@
               {
                 "const": "not_chosen",
                 "description": "The person has not chosen what is kept.",
+                "type": "string"
+              },
+              {
+                "const": "starting",
+                "description": "keeper has not opened a chosen drive yet, as for a while after it\nstarts: what ended meanwhile is kept once it has.",
                 "type": "string"
               },
               {
@@ -2501,6 +2511,11 @@
               {
                 "const": "not_chosen",
                 "description": "The person has not chosen what is kept.",
+                "type": "string"
+              },
+              {
+                "const": "starting",
+                "description": "keeper has not opened a chosen drive yet, as for a while after it\nstarts: what ended meanwhile is kept once it has.",
                 "type": "string"
               },
               {
@@ -3311,6 +3326,11 @@
                 "type": "string"
               },
               {
+                "const": "starting",
+                "description": "keeper has not opened a chosen drive yet, as for a while after it\nstarts: what ended meanwhile is kept once it has.",
+                "type": "string"
+              },
+              {
                 "const": "keeping",
                 "description": "Conversations are kept as chosen.",
                 "type": "string"
@@ -3518,6 +3538,11 @@
               {
                 "const": "not_chosen",
                 "description": "The person has not chosen what is kept.",
+                "type": "string"
+              },
+              {
+                "const": "starting",
+                "description": "keeper has not opened a chosen drive yet, as for a while after it\nstarts: what ended meanwhile is kept once it has.",
                 "type": "string"
               },
               {

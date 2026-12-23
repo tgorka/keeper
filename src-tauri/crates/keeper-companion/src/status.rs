@@ -8,7 +8,7 @@
 //! turned off while it is being answered is `off` too, and nothing more is
 //! asked.
 
-use keeper_companion_api::{CompanionReason, CompanionStatusVm, HistoryState};
+use keeper_companion_api::{CompanionReason, CompanionStatusVm, HistoryState, DRIVES_OPENING};
 use keeper_ports::companion::{CompanionError, Consent, GrantState, ServerFacts};
 
 use crate::{Companion, Fault};
@@ -79,7 +79,12 @@ pub(crate) async fn seen(companion: &Companion) -> Seen {
         connected,
         history,
         reason,
-        sentence: reason.map_or("", CompanionReason::sentence).to_owned(),
+        sentence: match (reason, history) {
+            (Some(reason), _) => reason.sentence(),
+            (None, HistoryState::Starting) => DRIVES_OPENING,
+            (None, _) => "",
+        }
+        .to_owned(),
     };
     if facts.protocol != PROTOCOL {
         return Seen {
@@ -144,6 +149,15 @@ fn history(
         .find_map(|choice| companion.health().of(&choice.drive));
     match stopped {
         Some(why) => (HistoryState::Stopped, choices, Some(why.reason())),
-        None => (HistoryState::Keeping, choices, None),
+        None => {
+            let drives = companion.drives();
+            let opening = choices.iter().any(|choice| drives.opening(&choice.drive));
+            let state = if opening {
+                HistoryState::Starting
+            } else {
+                HistoryState::Keeping
+            };
+            (state, choices, None)
+        }
     }
 }

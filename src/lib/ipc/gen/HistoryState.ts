@@ -3,4 +3,4 @@
 /**
  * What history writing is doing (CO/AD-13).
  */
-export type HistoryState = "not_chosen" | "keeping" | "stopped";
+export type HistoryState = "not_chosen" | "starting" | "keeping" | "stopped";

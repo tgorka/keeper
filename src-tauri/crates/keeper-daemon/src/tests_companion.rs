@@ -712,6 +712,57 @@ fn seed_work(path: &Path) {
     .expect("the root");
 }
 
+/// A drive that is not among them may only be on its way: until this device's
+/// domains were read from its disk, and the server named the drive's own. Of
+/// another server, of a domain not held, or once it is linked, it is not here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drive_is_opening_until_its_domain_is_linked() {
+    let server = crate::test_support::TEST_SERVER;
+    let id = |server: &str, domain: &str| format!("files:{server}/{domain}/tg");
+    let ours = id(server, "tgdrive");
+    let drives = HqDrives::default();
+    assert!(drives.opening(&ours), "nothing is bound yet");
+    assert!(!drives.opening("no drive's name"));
+    let over = |hq: DaemonHq| {
+        let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(Some(hq), ShellLink::new()));
+        *drives.0.write().unwrap() = Some(shell);
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    over(DaemonHq::open(dir.path()));
+    assert!(drives.opening(&ours), "it has not started");
+
+    // Started, its replica open, and no server that answers.
+    let nowhere = Arc::new(keeper_core::hq::routes::HttpRoutes::new());
+    let held = crate::test_support::holding_tgdrive_routed(dir.path(), |_| {}, nowhere).await;
+    over(DaemonHq::started(Arc::clone(&held), dir.path()));
+    assert!(held.domain_link("tgdrive").is_none());
+    assert_eq!(drives.drives(), []);
+    assert!(drives.opening(&ours));
+    assert!(!drives.opening(&id(server, "family")), "not held");
+    assert!(!drives.opening(&id("https://other.example", "tgdrive")));
+
+    let dir = tempfile::tempdir().unwrap();
+    let linked = crate::test_support::holding_linked(dir.path(), "tgdrive", |_| {}).await;
+    over(DaemonHq::started(linked, dir.path()));
+    assert!(!drives.opening(&ours), "it was opened");
+
+    // A server that does not know this device any more names it nothing.
+    let dir = tempfile::tempdir().unwrap();
+    let refuses = crate::test_support::Discovers::open();
+    refuses.remove();
+    let removed = crate::test_support::holding_tgdrive_routed(dir.path(), |_| {}, refuses).await;
+    over(DaemonHq::started(Arc::clone(&removed), dir.path()));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !removed.removed() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the server refused it");
+    assert!(!drives.opening(&ours));
+}
+
 /// The drives as history and Settings meet them: named by their reference,
 /// with everyone in the domain's directory as its readers, people first; and
 /// what this device keeps of one answered for the very file asked about, so a

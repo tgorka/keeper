@@ -453,6 +453,33 @@ impl Drives for HqDrives {
         drives
     }
 
+    /// Asked at every status, so it only looks at what is in memory: until the
+    /// domains this device holds were read from its disk, and then until the
+    /// server named the drive's own, no drive of it can be opened. A device the
+    /// server removed opens none again.
+    fn opening(&self, id: &str) -> bool {
+        let Some(drive) = FilesRef::parse(id) else {
+            return false;
+        };
+        let bound = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(shell) = bound.as_ref().filter(|shell| shell.hq_ready()) else {
+            return true;
+        };
+        let Some(hq) = shell.hq() else {
+            return false;
+        };
+        let server = hq.status().borrow().server.clone();
+        let ours = server.is_some_and(|server| {
+            FilesRef::new(&server, &drive.domain, &drive.drive).server == drive.server
+        });
+        ours && !hq.removed()
+            && hq
+                .sources()
+                .iter()
+                .any(|source| source.database == drive.domain)
+            && hq.domain_link(&drive.domain).is_none()
+    }
+
     fn keeps_path(&self, id: &str, path: &str) -> Result<bool, DriveError> {
         let drive =
             FilesRef::parse(id).ok_or_else(|| DriveError(format!("{id} does not name a drive")))?;
