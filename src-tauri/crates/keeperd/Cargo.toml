@@ -51,5 +51,10 @@ keeper-core = { path = "../keeper-core" }
 keeper-ports = { path = "../keeper-ports" }
 keeper-replica = { path = "../keeper-replica" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "macros", "time"] }
+# `examples/messages_e2e` (`scripts/messages-e2e.sh`): an account as a client left it
+# that kept keeper's store and never asked for a bridge's state.
+matrix-sdk = { workspace = true }
+# The same: what a person's keeper.log holds is what its own filter lets through.
+keeper-logfile = { path = "../keeper-logfile" }
 # epic-daemon-pure-client S5: the real-server run's host, parsed before a token is sent.
 url = { workspace = true }

@@ -266,9 +266,15 @@ the timings (`report.json`) stay in `src-tauri/target/messages-e2e/`. It is no p
 | 3 | A thread by the events the server holds: an answer, a reply to one from the room, a file under a reply, an edit, a deletion of the newest answer. Each carries `m.thread` with its root and the fallback a bridge reads, and nothing goes to the room |
 | 4 | Undo Send; a held reply over keeper's sudden end; held replies whose original was deleted meanwhile |
 | 5 | A new name, a topic and a removal seen by the others; an act without the right to it refused with no request; the next message sealed with a key the removed one never had |
+| 6 | A bridge's room, made up by its bot's own state: *not known yet* while only invited, then the network, by a sync and no other request; every act on it refused; a thread of it as a bridge reads one. A person's note opened again and again asks the server nothing. A room synced before keeper asked for bridges, known once a sync came |
+| 7 | No receipt in the whole run before one is asked for: not for an open room, not for its thread. Then one, of the newest message, and a private one in Incognito. That only a window in front asks is the page's part, and its tests' |
+| 9 | After signing out: no secret, no store, no draft, no held message, not even as bytes `keeper.db` forgot. A late Undo or Send writes nothing back. Signed in again, the recovery key opens all that was said |
+| Logs | `keeper.log` as a person has it, and at `keeper_core=trace`: no message, no name or topic of a room, no person's or file's name, no password, token or recovery key. Ids of accounts, rooms and events are there |
 
-A line `KNOWN FAULT` says what this page promises and keeper does not do yet, with the events, and what will mend it. It
-does not end the run; anything else that is not so does.
+Step 8, a program's draft sent by the person, comes with the drafts.
+
+A line `KNOWN FAULT` says what keeper should do and does not yet, with the events, and what will mend it. It does not end
+the run; anything else that is not so does.
 
 ## For whoever builds a part
 

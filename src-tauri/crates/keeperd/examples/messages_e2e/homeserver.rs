@@ -36,6 +36,37 @@ impl Asked {
         let path = self.path.split('?').next().unwrap_or_default();
         path.ends_with("/sync")
     }
+
+    /// The room whose list of people this reads.
+    fn members_of(&self) -> Option<&str> {
+        let path = self.path.split('?').next().unwrap_or_default();
+        let room = path.split_once("/rooms/")?.1.strip_suffix("/members")?;
+        (self.method == "GET").then_some(room)
+    }
+}
+
+/// `asked` without the lists of people: keeper reads those by itself, once a room and
+/// whoever the person looks at. A second reading of one room is left in. And the rooms
+/// that were read.
+pub fn but_members(asked: Vec<Asked>) -> (Vec<Asked>, Vec<String>) {
+    let mut rooms: Vec<String> = Vec::new();
+    let mut rest = Vec::new();
+    for asked in asked {
+        match asked.members_of().map(|room| room.replace("%21", "!")) {
+            Some(room) if !rooms.contains(&room) => rooms.push(room),
+            _ => rest.push(asked),
+        }
+    }
+    (rest, rooms)
+}
+
+/// That somebody read up to a message, as the server was told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    /// `m.read`, which everybody in the room sees, or `m.read.private`.
+    pub kind: String,
+    pub user: String,
+    pub event: String,
 }
 
 pub struct Homeserver {
@@ -303,6 +334,33 @@ impl Homeserver {
         )
     }
 
+    /// Every receipt anybody sent, from the server's own database: no request of its
+    /// administrator's answers that.
+    pub fn receipts(&self) -> Vec<Receipt> {
+        let database = rusqlite::Connection::open_with_flags(
+            self.folder.join("homeserver.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("the server's database");
+        database
+            .busy_timeout(Duration::from_secs(10))
+            .expect("a database that is in use");
+        let mut receipts = database
+            .prepare(
+                "SELECT receipt_type, user_id, event_id FROM receipts_linearized \
+                 ORDER BY stream_id",
+            )
+            .expect("its receipts");
+        let receipts = receipts.query_map([], |row| {
+            Ok(Receipt {
+                kind: row.get(0)?,
+                user: row.get(1)?,
+                event: row.get(2)?,
+            })
+        });
+        receipts.expect("its receipts").flatten().collect()
+    }
+
     /// Give the account `user` a name to show.
     pub fn call(&self, user: &str, name: &str) {
         self.ask(
@@ -336,6 +394,22 @@ impl Homeserver {
         // A line is written once its request is answered.
         std::thread::sleep(Duration::from_millis(300));
         self.log().len()
+    }
+
+    /// [`Self::mark`], once `user`'s keeper has asked nothing for a while: it sees to
+    /// its keys after every change of a room, whatever the person does.
+    pub fn mark_when_quiet(&self, user: &str) -> usize {
+        let mut mark = self.mark();
+        let quiet = || {
+            std::thread::sleep(Duration::from_millis(1_200));
+            let asked = self.asked(mark, user);
+            mark = self.mark();
+            asked.is_empty().then_some(())
+        };
+        until("keeper asks nothing for a while", quiet, || {
+            "it goes on".to_owned()
+        });
+        mark
     }
 
     fn log(&self) -> String {
@@ -374,7 +448,9 @@ impl Drop for Homeserver {
 fn read_line(line: &str) -> Asked {
     let read = || {
         let mut quoted = line.split('"');
-        let status = quoted.next()?.split_whitespace().last()?.parse().ok()?;
+        // `499!`: whoever asked was gone before the answer.
+        let status = quoted.next()?.split_whitespace().last()?;
+        let status = status.trim_end_matches('!').parse().ok()?;
         let mut request = quoted.next()?.split(' ');
         Some(Asked {
             method: request.next()?.to_owned(),
@@ -438,6 +514,7 @@ impl Hand {
     }
 
     pub fn put_state(&self, server: &Homeserver, room: &str, kind: &str, key: &str, said: &Value) {
+        let key = key.replace('/', "%2F");
         let path = format!("/rooms/{room}/state/{kind}/{key}");
         self.ask(server, "PUT", &path, said);
     }

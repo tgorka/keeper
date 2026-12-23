@@ -17,10 +17,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // The steps after the fifth use the rest of it.
 mod homeserver;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // The same.
 mod person;
 #[cfg(target_os = "linux")]
 mod steps;

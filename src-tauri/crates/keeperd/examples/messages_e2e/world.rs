@@ -93,9 +93,10 @@ impl World {
                 .with_filter(EnvFilter::new(filter))
                 .boxed()
         };
+        let own = keeper_logfile::default_filter("info");
         let logs = tracing_subscriber::registry().with(vec![
-            written(file(KEEPER_LOG)?, "info"),
-            written(file(TRACE_LOG)?, "info,keeper_core=trace"),
+            written(file(KEEPER_LOG)?, &own),
+            written(file(TRACE_LOG)?, &format!("{own},keeper_core=trace")),
         ]);
         tracing::subscriber::set_global_default(logs)
             .map_err(|error| std::io::Error::other(error.to_string()))
@@ -202,6 +203,12 @@ impl Report {
         if let Some(step) = self.steps.last_mut() {
             step.checks += 1;
         }
+    }
+
+    /// [`Self::holds`] for what is looked at many times: only a wrong one is said.
+    #[track_caller]
+    pub fn quietly(&mut self, what: &str, held: bool, seen: impl std::fmt::Debug) {
+        assert!(held, "WRONG: {what}\n  seen: {seen:#?}");
     }
 
     /// `seen` is `wanted`, or the run ends here.

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use keeper_core::account::rooms::{RoomActError, RoomPeopleVm};
 use keeper_core::account::{AccountManager, Answers};
 use keeper_core::error::CoreError;
 use keeper_core::platform::Platform;
@@ -401,6 +402,66 @@ impl Person {
         .unwrap_or_else(|error| panic!("{} could not delete it: {error}", self.id));
     }
 
+    /// The details of `room`: its people and what this person may change there. With
+    /// `ask` the server is asked for whoever this device does not know.
+    #[track_caller]
+    pub fn people(&self, room: &str, ask: bool) -> RoomPeopleVm {
+        self.wait(self.manager().room_people(&self.account, room, None, ask))
+            .unwrap_or_else(|error| panic!("{} cannot read the details: {error}", self.id))
+    }
+
+    /// Each act the details of a room can offer, asked for all the same: inviting
+    /// `guest`, removing `member`, another name, another topic.
+    pub fn every_act(
+        &self,
+        room: &str,
+        guest: &str,
+        member: &str,
+    ) -> [(&'static str, Result<(), RoomActError>); 4] {
+        let (manager, account) = (self.manager(), &self.account);
+        [
+            (
+                "an invitation",
+                self.wait(manager.room_invite(account, room, guest)),
+            ),
+            (
+                "a removal",
+                self.wait(manager.remove_person(account, room, member)),
+            ),
+            (
+                "a new name",
+                self.wait(manager.rename_room(account, room, "mine")),
+            ),
+            (
+                "a topic",
+                self.wait(manager.room_set_topic(account, room, "mine")),
+            ),
+        ]
+    }
+
+    /// Sync this account once as a client that keeps the same store and never asked
+    /// for a bridge's state: what an older keeper left behind.
+    pub fn sync_as_before(&self, address: &str) {
+        let sdk = self.data.join("accounts").join(&self.account).join("sdk");
+        let session = self
+            .platform()
+            .keychain_get(&auth::session_keychain_key(&self.account));
+        let session = session.expect("secrets").expect("a session");
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        runtime.block_on(async {
+            let client = matrix_sdk::Client::builder()
+                .homeserver_url(address)
+                .sqlite_store(&sdk, None)
+                .build()
+                .await
+                .expect("a client");
+            let session = auth::StoredSession::from_json(&session).expect("a session");
+            session.restore_into(&client).await.expect("signed in");
+            let settings = matrix_sdk::config::SyncSettings::default().timeout(Duration::ZERO);
+            client.sync_once(settings).await.expect("a sync");
+        });
+    }
+
     /// For how many seconds keeper holds what is sent, for Undo.
     pub fn holds_for(&self, seconds: u16) {
         registry::set_undo_send_window(&self.data, seconds).expect("the setting");
@@ -485,13 +546,6 @@ impl View {
             }
         }
         items
-    }
-
-    /// What keeper calls the thread this view shows.
-    #[track_caller]
-    pub fn thread(&self) -> String {
-        let name = || self.drawn.lock().expect("drawn").first()?.thread.clone();
-        until("the thread's name", name, || "none".to_owned()).0
     }
 
     /// The messages, a line each: whose, what they say and what became of them.
