@@ -3,6 +3,8 @@
  * fixture's features publish: what is said, what a pointer and the keys do, acts that refuse,
  * reject or never settle, and what assistive technology hears.
  */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -179,6 +181,20 @@ describe("New and All", () => {
     expect(screen.getByText("Ferry office")).toBeInTheDocument();
   });
 
+  it("calls the newest of many what they are, and only all of them all", () => {
+    const shown = () =>
+      within(screen.getByRole("radiogroup", { name: "Show" }))
+        .getAllByRole("radio")
+        .map((one) => one.textContent);
+    const { rows } = place("messages").face;
+    const { redraw } = stone(place("messages", { total: 147 }));
+    expect(shown()).toEqual(["New 3", `Newest ${rows.length}`]);
+    redraw(place("messages", { total: rows.length }));
+    expect(shown()).toEqual(["New 3", `All ${rows.length}`]);
+    redraw(place("messages"));
+    expect(shown()).toEqual(["New 3", `All ${rows.length}`]);
+  });
+
   it("shows everything once nothing is new, though new alone was asked", () => {
     const rows = place("messages").face.rows.map((one) => ({ ...one, fresh: false }));
     stone(place("messages", { rows }), { onlyFresh: true });
@@ -188,6 +204,17 @@ describe("New and All", () => {
 });
 
 describe("a row", () => {
+  it("keeps a short detail whole beside its title, which gives way", () => {
+    // No layout here: the rule itself, which the measured rig holds to.
+    const css = readFileSync(resolve(__dirname, "places.css"), "utf8");
+    const rule = /\.place-rows\[data-lines="1"\] \.place-row-detail \{([^}]*)\}/.exec(css)?.[1];
+    expect(rule).toContain("flex: none;");
+    const line = /\.journey-face-line \{([^}]*)\}/.exec(
+      readFileSync(resolve(__dirname, "../river.css"), "utf8"),
+    )?.[1];
+    expect(line).toContain("min-width: 0;");
+  });
+
   it("is chosen by a click and opened by Enter, a double click and its arrow", () => {
     const { onRow, onTarget } = stone(place("notifications"));
     fireEvent.click(row("sync:conflict"));

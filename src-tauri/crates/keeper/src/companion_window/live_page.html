@@ -9,8 +9,8 @@
   #all > * {
     display: block;
     width: 260px;
-    height: 34px;
-    margin: 4px;
+    height: 26px;
+    margin: 3px;
     border: 1px solid;
   }
 </style>
@@ -95,6 +95,10 @@
       setTimeout(() => {
         late.location.href = "http://late.invalid/";
       }, 11000);
+    };
+    make("button", "slow").onclick = async () => {
+      await fetch("/slow");
+      window.open(`${ELSE}/slow`, "_blank");
     };
     make("button", "both").onclick = () => {
       window.both = [window.open("", "_blank"), window.open("", "_blank")];

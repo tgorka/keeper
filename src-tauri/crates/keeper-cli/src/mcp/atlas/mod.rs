@@ -27,8 +27,9 @@ use super::{invalid, required};
 pub const SHOW_ATLAS: &str = "show_atlas";
 /// The card's tool: open one of its stones in keeper.
 pub const OPEN_IN_ATLAS: &str = "open_in_atlas";
-/// The operations both tools read with; a listener that does not offer both
-/// to this door has no card.
+/// The operations both tools read with, `link.resolve` for the reach and
+/// `graph.river` for the node; a listener that does not offer both to this
+/// door has no card.
 pub const NEEDS: [&str; 2] = [keeper_link_api::RESOLVE, "graph.river"];
 
 /// The page's address, and the only one this door serves.
@@ -52,9 +53,14 @@ pub const MEMBERS: usize = 8;
 pub const TITLE_CHARS: usize = 120;
 /// The most characters a path step has; a kind and a date too.
 pub const LABEL_CHARS: usize = 60;
-/// The latest time a card holds: the page's numbers are exact up to here.
-pub const LATEST_MS: u64 = (1 << 53) - 1;
-/// The most bytes an answer has, as compact JSON.
+/// The latest time a card holds, in milliseconds since 1970: the last one a
+/// page's `Date` can show.
+pub const LATEST_MS: u64 = 8_640_000_000_000_000;
+/// The most bytes an answer has, as compact JSON. A card over it is made
+/// shorter, never a stone fewer: first paths, then members, then titles, then
+/// dates and kinds are cut; last, dates are left out and kinds are empty.
+/// Twelve of the longest links with their counts still fit then, and nothing
+/// before that step is sure to (`card.vectors.json` holds both).
 pub const ANSWER_BYTES: usize = 7_000;
 /// The most bytes the page has: a host keeps a copy with every card.
 pub const PAGE_BYTES: usize = 64 * 1024;
@@ -90,6 +96,7 @@ pub enum Stone {
 #[serde(deny_unknown_fields)]
 pub struct Shown {
     pub link: String,
+    /// Empty only where [`ANSWER_BYTES`] left no room.
     pub kind: String,
     pub title: String,
     /// The titles from the domain's root to the stone, itself not included.
@@ -451,6 +458,7 @@ mod tests {
                 "title_chars": TITLE_CHARS,
                 "label_chars": LABEL_CHARS,
                 "answer_bytes": ANSWER_BYTES,
+                "latest_ms": LATEST_MS,
                 "page_bytes": PAGE_BYTES,
             })
         );

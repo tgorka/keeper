@@ -32,8 +32,13 @@ export const LIMITS = {
   title_chars: 120,
   /** Characters of a path step; of a kind and a date too. */
   label_chars: 60,
-  /** Bytes of an answer, as compact JSON. */
+  /**
+   * Bytes of an answer, as compact JSON. keeper cuts paths, members, titles, dates and kinds to fit,
+   * in that order, and at last leaves dates out and kinds empty; it never drops a stone.
+   */
   answer_bytes: 7_000,
+  /** Milliseconds since 1970 of the latest time: the last one a `Date` can show. */
+  latest_ms: 8_640_000_000_000_000,
   /** Bytes of the built page. */
   page_bytes: 64 * 1024,
 } as const;
@@ -49,6 +54,7 @@ export interface CardMember {
 export interface ShownStone {
   state: "shown";
   link: string;
+  /** Empty only where the answer's bytes left no room. */
   kind: string;
   title: string;
   /** The titles from the domain's root to the stone, itself not included. */
@@ -177,7 +183,7 @@ function isStone(value: unknown, alone: boolean): value is CardStone {
 export function readCard(value: unknown): AtlasCard | null {
   if (!isFields(value) || !hasOnly(value, ["v", "as_of_ms", "stones"])) return null;
   const { v, as_of_ms, stones } = value;
-  if (v !== CARD_VERSION || !isWhole(as_of_ms, Number.MAX_SAFE_INTEGER) || !Array.isArray(stones))
+  if (v !== CARD_VERSION || !isWhole(as_of_ms, LIMITS.latest_ms) || !Array.isArray(stones))
     return null;
   if (stones.length === 0 || stones.length > LIMITS.links) return null;
   if (!stones.every((stone) => isStone(stone, stones.length === 1))) return null;

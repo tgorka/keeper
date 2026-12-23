@@ -32,7 +32,7 @@ let ticks: Map<string, () => void>;
 let stopped: number;
 let seen: readonly DriveFolder[];
 function Heard() {
-  seen = useDriveFolders(findRecordingsFolders);
+  seen = useDriveFolders(findRecordingsFolders).folders;
   return null;
 }
 const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
@@ -43,9 +43,9 @@ beforeEach(() => {
   ticks = new Map();
   stopped = 0;
   files.filesReadonlyRoots.mockReset().mockResolvedValue([
-    { domain: "tgdrive", drive: "tgdrive" },
-    { domain: "neuradrive", drive: "Projects" },
-    { domain: "makidrive", drive: "makidrive" },
+    { domain: "tgdrive", drive: "main" },
+    { domain: "neuradrive", drive: "main" },
+    { domain: "makidrive", drive: "main" },
   ]);
   files.filesRoles.mockReset().mockImplementation(async (domain: string) => {
     if (domain === "tgdrive") return { notes: "", recordings: "40-media/recordings" };
@@ -90,7 +90,7 @@ describe("a feature's folders", () => {
     expect(seen).toEqual([
       {
         domain: "tgdrive",
-        drive: "tgdrive",
+        drive: "main",
         path: "40-media/recordings",
         link: "keeper://d/tgdrive/node/r1",
         profileId: "files-tg",

@@ -207,7 +207,7 @@ import {
 } from "./mock-desktop";
 import { graphMockHandlers } from "./mock-graph";
 import { mockWindowOpened, placesMockHandlers } from "./mock-places";
-import { RECORDING_MOCK_PROFILES, recordingMockHandlers } from "./recording-fixture";
+import { MOCK_OWN_NAME, RECORDING_MOCK_PROFILES, recordingMockHandlers } from "./recording-fixture";
 import { stopped } from "./river-cypher-fixture";
 import { RIVER_DOMAIN, RIVER_DRIVES, riverLeafText } from "./river-fixture";
 import { growSearch } from "./river-search-fixture";
@@ -8727,7 +8727,7 @@ function mockDrivesSync(): DrivesSyncVm {
         error: null,
         drives: [
           {
-            drive: "tgdrive",
+            drive: MOCK_OWN_NAME,
             folderLine: "/Users/ana/Drives/tgdrive",
             hasFolder: true,
             holdingsSentence: "12 files on this device (3.4 MB) · 2 pinned",
@@ -8741,10 +8741,10 @@ function mockDrivesSync(): DrivesSyncVm {
               sentence: "Uploading.",
             },
             card: {
-              ...mockDriveCard("tgdrive", "tgdrive", "/Users/ana/Drives/tgdrive"),
+              ...mockDriveCard("tgdrive", MOCK_OWN_NAME, "/Users/ana/Drives/tgdrive"),
               writeBack: {
                 domain: "tgdrive",
-                drive: "tgdrive",
+                drive: MOCK_OWN_NAME,
                 warning: null,
                 error: null,
                 problems: [],
@@ -8777,7 +8777,7 @@ function mockDrivesSync(): DrivesSyncVm {
           items: [
             {
               requestId: "01JQUEUED0000000000000000",
-              drive: "research",
+              drive: MOCK_OWN_NAME,
               name: "scan-0142.pdf",
               size: "2.4 MB",
               refused: false,
@@ -8789,7 +8789,7 @@ function mockDrivesSync(): DrivesSyncVm {
         error: null,
         drives: [
           {
-            drive: "research",
+            drive: MOCK_OWN_NAME,
             folderLine: "No folder on this device.",
             hasFolder: false,
             holdingsSentence: "0 files on this device (0 B) · 0 pinned",
@@ -8797,7 +8797,7 @@ function mockDrivesSync(): DrivesSyncVm {
             arriving: "Still arriving from the server.",
             upload: null,
             card: {
-              ...mockDriveCard("neuradrive", "research", null),
+              ...mockDriveCard("neuradrive", MOCK_OWN_NAME, null),
               materialized: 0,
               materializedBytes: 0,
               pinned: 0,
@@ -9091,7 +9091,7 @@ function mockReadOnlyRoot(): ReadOnlyRootVm {
           : { asOfMs: Date.now() - 6 * 3_600_000, state: "current", sentence: null };
   return {
     domain: "tgdrive",
-    drive: "tgdrive",
+    drive: MOCK_OWN_NAME,
     label: MOCK_READ_ONLY_LABEL,
     rootId: "ro-root",
     write: MOCK_READ_ONLY_WRITE,
@@ -9099,12 +9099,12 @@ function mockReadOnlyRoot(): ReadOnlyRootVm {
   };
 }
 
-// An open drive (`files_writes: open`): neuradrive's "Projects", writable, with a folder on this
+// An open drive (`files_writes: open`): neuradrive's, writable, with a folder on this
 // device unless `?openfolder=none`. The tree, the queue and every sentence below are copies of
 // `keeper_files::organise`'s for viewing; Rust decides them in the app. What the picker hands
 // back (`plugin:dialog|open` with `multiple`) is one collision (`notes.md`), one refusal (a link)
 // and one file that waits for the network (`report.pdf`).
-const MOCK_OPEN = { domain: "neuradrive", drive: "Projects" } as const;
+const MOCK_OPEN = { domain: "neuradrive", drive: MOCK_OWN_NAME } as const;
 const MOCK_OPEN_FOLDER = {
   folder:
     new URLSearchParams(window.location.search).get("openfolder") === "none"
@@ -11663,7 +11663,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // different fact from the file that cannot be.
   // A drive root of every held domain (story 118.4): tgdrive is `shadow` in
   // the domains fixture, so it is a read-only copy; neuradrive is `open`, so
-  // its "Projects" drive is writable — unless `?domains=` empties the list
+  // its drive is writable — unless `?domains=` empties the list
   // (a person in no domain sees no root, AC9). `?readonly=stale|failed|never`
   // shows Rust's other freshness states. The sentences are copies of
   // `keeper_files::readonly`'s, for viewing only.
@@ -11678,7 +11678,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     const entries = mockReadOnlyEntries(path);
     return {
       domain: "tgdrive",
-      drive: "tgdrive",
+      drive: MOCK_OWN_NAME,
       label: MOCK_READ_ONLY_LABEL,
       path,
       entries,
@@ -11695,7 +11695,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       collection: path === "" ? "Household papers" : null,
       card: {
         domain: "tgdrive",
-        drive: "tgdrive",
+        drive: MOCK_OWN_NAME,
         folder: MOCK_FILES_LOCAL.folder,
         mode: null,
         modeSentence: null,
@@ -11707,7 +11707,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
         // Write-back's card lines (119.2), as the shell fills them in.
         writeBack: {
           domain: "tgdrive",
-          drive: "tgdrive",
+          drive: MOCK_OWN_NAME,
           warning: null,
           error: null,
           problems: [

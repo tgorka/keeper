@@ -448,6 +448,19 @@ describe("on a phone", () => {
   });
 });
 
+describe("a flag's glow", () => {
+  it("is its button's to light: rock, growth and name come after it", () => {
+    const { container } = up();
+    const css = readFileSync(resolve(__dirname, "places.css"), "utf8");
+    const lit = [...css.matchAll(/^\.place-go:is\(:hover, :focus-visible\)( ~ [^{]+?) \{/gm)];
+    expect(lit).toHaveLength(2);
+    // Four grounds have growth, the near bank's has none.
+    expect(
+      lit.map(([, after]) => container.querySelectorAll(`.place-go${after}`).length).sort(),
+    ).toEqual([5, 9]);
+  });
+});
+
 describe("motion", () => {
   it("is on the group for the cloths and the dot, and nothing moves without it", () => {
     const { container } = up();
@@ -457,6 +470,22 @@ describe("motion", () => {
     const moving = [...flags.matchAll(/([^{}]+)\{[^{}]*\banimation(?:-duration)?:[^{}]*\}/g)];
     expect(moving.length).toBeGreaterThan(2);
     for (const [, selector] of moving) expect(selector).toContain('[data-motion="on"]');
+  });
+
+  it("stirs one cloth at a time, and lets it hang still for the most of it", () => {
+    const { container } = up();
+    const slots = [...container.querySelectorAll<HTMLElement>(".place-flag")].map((flag) =>
+      Number(flag.style.getPropertyValue("--slot")),
+    );
+    expect(slots).toEqual([0, 1, 2, 3, 4]);
+    const css = readFileSync(resolve(__dirname, "places.css"), "utf8");
+    const [, round, turn] = (
+      /place-breeze (\d+)s ease-in-out calc\(\ds \+ var\(--slot\) \* (\d+)s\) infinite/.exec(css) ??
+      []
+    ).map(Number);
+    const still = Number(/@keyframes place-breeze \{\s*0%,\s*(\d+)%,\s*100% \{/.exec(css)?.[1]);
+    expect((still / 100) * round).toBeLessThanOrEqual(turn);
+    expect(turn * slots.length).toBeLessThanOrEqual(round);
   });
 });
 

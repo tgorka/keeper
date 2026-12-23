@@ -200,6 +200,9 @@
   width: 100%;
   height: 100%;
   object-fit: fill;
+  /* As far as the glow below reaches, with nothing in it: where a filter shrinks as the pointer goes,
+   * WebKit paints the smaller box again and leaves a line of the glow beside it. */
+  box-shadow: 0 0 0 42px transparent;
   filter: brightness(0.86) saturate(0.88);
 }
 
@@ -224,7 +227,9 @@
   transform-origin: 14% 96%;
 }
 
-.place-flag:has(.place-go:is(:hover, :focus-visible)) :is(.place-rock, .place-floor) img {
+/* By the button's own state, so what it lights comes after it: WebKit leaves a rule on
+ * `:has(:hover)` in force when the pointer has gone. */
+.place-go:is(:hover, :focus-visible) ~ :is(.place-rock, .place-floor) img {
   filter: drop-shadow(0 0 3px var(--river-edge-contains))
     drop-shadow(0 0 11px color-mix(in srgb, var(--river-lantern) 64%, transparent)) brightness(0.98);
 }
@@ -353,7 +358,8 @@
   color: var(--place-warn);
 }
 
-:is(.place-reading:hover, .place-timed:has(> .place-reading:hover)) .place-text {
+/* Beside a clock too: of that line only its button takes the pointer. */
+:is(.place-reading, .place-timed):hover .place-text {
   text-decoration: underline;
   text-decoration-thickness: 1px;
   text-underline-offset: 0.22em;
@@ -616,7 +622,7 @@
   background: var(--river-lantern);
 }
 
-.place-flag:has(.place-go:is(:hover, :focus-visible)) .place-name {
+.place-go:is(:hover, :focus-visible) ~ .place-words .place-name {
   color: var(--river-lantern);
 }
 
@@ -719,31 +725,35 @@
   animation: place-raise 320ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
+/* A breeze goes round the banks: one cloth stirs at a time, and hangs as with Motion off the rest. */
 .place-flags[data-motion="on"] .place-cloth-sway {
   transform-origin: 15% 14%;
-  animation: place-sway 5.2s ease-in-out infinite alternate;
-}
-
-.place-flags[data-motion="on"] .place-flag:nth-of-type(2n) .place-cloth-sway {
-  animation-duration: 6.1s;
-  animation-delay: -2.3s;
+  animation: place-breeze 30s ease-in-out calc(2s + var(--slot) * 6s) infinite;
 }
 
 .place-flags[data-motion="on"] .place-dot {
   animation: place-breathe 1.8s ease-in-out infinite alternate;
 }
 
-/* Hidden or unfocused, they hold where they are, as every ambient motion here (INV-16). */
+/* They hold where they are when every ambient motion here does (`AmbientState`, INV-16). */
 .journey-view[data-ambient]:not([data-ambient="running"]) :is(.place-cloth-sway, .place-dot) {
   animation-play-state: paused;
 }
 
-@keyframes place-sway {
-  from {
+@keyframes place-breeze {
+  0%,
+  20%,
+  100% {
+    transform: none;
+  }
+  4% {
     transform: rotate(-0.8deg) skewX(0.9deg);
   }
-  to {
+  11% {
     transform: rotate(0.7deg) skewX(-1.3deg);
+  }
+  17% {
+    transform: rotate(-0.3deg) skewX(0.4deg);
   }
 }
 
@@ -1349,9 +1359,11 @@
   gap: 0.8em;
 }
 
+/* `57 sec` is short and says all or nothing: the title gives way to it, never the other way round.
+ * What is too long for that stands under the title (`rowLines`). */
 .place-rows[data-lines="1"] .place-row-detail {
-  flex: 0 1 auto;
-  max-width: 55%;
+  flex: none;
+  max-width: 80%;
   margin-left: auto;
 }
 
@@ -1707,7 +1719,8 @@
   transition: transform 140ms ease-out;
 }
 
-/* Hidden or unfocused, it holds where it is, as the river's own do. */
-.journey-view[data-ambient="paused"] .place-stone-state .place-stone-state-dot {
+/* It holds where it is when the river's own do. */
+.journey-view[data-ambient]:not([data-ambient="running"]) .place-stone-state
+  .place-stone-state-dot {
   animation-play-state: paused;
 }

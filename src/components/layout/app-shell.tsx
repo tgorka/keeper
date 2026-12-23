@@ -15,6 +15,7 @@ import { SearchOverlay } from "@/components/search/search-overlay";
 import { DeviceVerificationDialog } from "@/components/settings/device-verification-dialog";
 import { KeyBackupDialog } from "@/components/settings/key-backup-dialog";
 import { TranscribeAFileHost } from "@/components/transcription/transcribe-a-file";
+import { readCookies } from "@/components/ui/cookie-writer";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useAccountStatuses } from "@/hooks/use-account-statuses";
@@ -142,7 +143,7 @@ export function AppShell() {
     if (phone) {
       return;
     }
-    hydratePanels(document.cookie);
+    hydratePanels(readCookies());
   }, [phone]);
   // Restore the fold from the last run (Story 45.20, FR-198), in the same place
   // and for the same reason: the drawer is unmounted on the phone tier and can
@@ -152,7 +153,7 @@ export function AppShell() {
     if (phone) {
       return;
     }
-    hydrateSidebarFold(document.cookie);
+    hydrateSidebarFold(readCookies());
   }, [phone]);
   // Restore which folders the Files tree had open (Story 46.3), for the third
   // time and the same reason: `FilesPane` is unmounted by every surface switch,
@@ -162,7 +163,7 @@ export function AppShell() {
     if (phone) {
       return;
     }
-    hydrateFilesTree(document.cookie);
+    hydrateFilesTree(readCookies());
   }, [phone]);
   // Restore which surface COLUMNS were folded (Story 48.1), for the fourth time
   // and the same reason, doubled: the notes rail, the note list, the Files tree
@@ -174,7 +175,7 @@ export function AppShell() {
     if (phone) {
       return;
     }
-    hydrateColumnFold(document.cookie);
+    hydrateColumnFold(readCookies());
   }, [phone]);
   // The user's fold, and how it composes with the viewport's.
   //

@@ -211,6 +211,8 @@ export interface PlaceFace {
   /** How loud it is now, 0 to 1, beside the running clock; absent when nobody can say. */
   level?: number | null;
   rows: PlaceRow[];
+  /** How many there are, where `rows` may be only the newest of them. */
+  total?: number;
   /** What stands where the rows would when there are none. */
   empty: string;
   links: PlaceLink[];

@@ -533,6 +533,45 @@ async fn a_first_window_opens_whatever_is_there() {
     assert!(shell.web_data() != old);
 }
 
+/// What is removed is the window's own and nothing a link leads to: a link in
+/// the place of the web data, or of the folder it is in, stops keeper there,
+/// when it starts, when a window opens and when the person disconnects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_outside_is_removed_through_a_link() {
+    for linked in ["companion/window", "companion"] {
+        let shell = Shell::new(STANDS_IN);
+        let outside = shell.dir.path().join("outside");
+        let held = [
+            "window/theirs/file",
+            "window/00000000000000000000000000000001/file",
+            "window.current",
+            "theirs/file",
+        ];
+        for file in held {
+            let file = outside.join(file);
+            std::fs::create_dir_all(file.parent().expect("in")).expect("made");
+            std::fs::write(&file, "theirs").expect("written");
+        }
+        let link = shell.data().join(linked);
+        std::fs::create_dir_all(link.parent().expect("in")).expect("made");
+        std::os::unix::fs::symlink(&outside, &link).expect("linked");
+        let windows = windows();
+        windows.tidy(&shell).await;
+        assert_eq!(open_first(&windows, &shell).await, Err("window_failed"));
+        let error = windows.disconnected(&shell).await.expect_err("not there");
+        assert_eq!(error.reason, "window_data_left");
+        for file in held {
+            let file = outside.join(file);
+            assert_eq!(
+                std::fs::read_to_string(&file).ok().as_deref(),
+                Some("theirs"),
+                "{linked}: {file:?}"
+            );
+        }
+        assert!(link.is_symlink());
+    }
+}
+
 /// However much the window says while the person is asked something, only the
 /// last word of where it stands and how is kept, and a few addresses.
 #[test]

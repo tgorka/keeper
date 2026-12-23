@@ -1466,6 +1466,125 @@ async fn e04_the_cards_arguments_are_closed() {
     door.close().await;
 }
 
+/// What stories 2 and 4 read a real replica with: a node of the listed domain
+/// is found, one nobody has is not, though its link resolves; and a domain that
+/// is held, as full, and not listed answers as one that is not there.
+#[tokio::test(flavor = "multi_thread")]
+async fn e04_a_listed_domain_answers_for_its_nodes_and_no_other() {
+    let serve = Serve::listed(|domain| {
+        let root = json!({"okf:profile_version": 2});
+        vec![
+            node_row(domain, 1, "Collection", domain, root),
+            node_row(domain, 2, "Resource", "Tide tables", json!({})),
+            contains_row(domain, 10, 1, 2),
+        ]
+    });
+    let door = McpDoor::start(serve.path(), Mode::Discover).await;
+    assert_eq!(names(&door.tools().await)[5..], CARD);
+    let ask = async |operation: &str, arguments: Value| {
+        let args = json!({"operation": operation, "arguments": arguments, "detail": "full"});
+        door.call("call_operation", args).await
+    };
+    let river = |domain: &str, node: String| {
+        json!({"target": {"server": serve.url, "domain": domain},
+            "focus": node, "selected": node, "budget": 1})
+    };
+    let resolve =
+        |domain: &str, n: u32| json!({"link": keeper_link_api::node_link(domain, &node_id(n))});
+
+    let target = structured(&ask("link.resolve", resolve(LISTED, 2)).await);
+    assert_eq!(target["result"]["server"], serve.url);
+    assert_eq!(target["result"]["node"], node_id(2));
+    let frame = structured(&ask("graph.river", river(LISTED, node_id(2))).await);
+    assert_eq!(frame["result"]["selected"]["title"], "Tide tables");
+
+    assert!(!is_error(&ask("link.resolve", resolve(LISTED, 3)).await));
+    let unknown = text(&ask("graph.river", river(LISTED, node_id(3))).await);
+    assert!(unknown.starts_with("NOT_FOUND: "), "{unknown}");
+    for (operation, arguments) in [
+        ("link.resolve", resolve(UNLISTED, 2)),
+        ("graph.river", river(UNLISTED, node_id(2))),
+        ("graph.river", river("nowhere", node_id(2))),
+    ] {
+        assert_eq!(
+            text(&ask(operation, arguments).await),
+            unknown,
+            "{operation}"
+        );
+    }
+    door.close().await;
+}
+
+/// The rule story 4 opens under, as the shared assertion holds a run to it:
+/// each step left out, or made for another node, is caught.
+#[test]
+fn e04_an_opening_needs_both_reads_and_the_node_itself() {
+    let node = "01JH0000000000000000000001";
+    let called = |door, operation: &str, input: Value| Called {
+        door,
+        operation: operation.to_owned(),
+        input,
+    };
+    let target = json!({"kind": "node", "server": URL, "domain": "harbor", "node": node});
+    let resolve = (
+        called(RtDoor::Mcp, "link.resolve", json!({"link": NODE})),
+        Some(target),
+    );
+    let river = |focus: &str, frame: Option<Value>| {
+        let input = json!({"target": {"server": URL, "domain": "harbor"},
+            "focus": focus, "selected": focus, "budget": 1});
+        (called(RtDoor::Mcp, "graph.river", input), frame)
+    };
+    let selected = json!({"selected": {"id": node}, "path": []});
+    let stepped = json!({"selected": null, "path": [{"id": "x"}, {"id": node}]});
+    let other = json!({"selected": {"id": "x"}, "path": [{"id": format!("{node}0")}]});
+    let at = |link: &str| vec![Some(keeper_link_api::view_link("journey", Some(link)))];
+    let good = [resolve.clone(), river(node, Some(selected.clone()))];
+
+    assert_eq!(check_opening(NODE, &good, &at(NODE)), Ok(()));
+    let path = [resolve.clone(), river(node, Some(stepped))];
+    assert_eq!(check_opening(NODE, &path, &at(NODE)), Ok(()));
+    assert_eq!(check_opening(NODE, &[], &[]), Ok(()));
+
+    let door = called(RtDoor::Cli, "link.resolve", json!({"link": NODE}));
+    let further = called(RtDoor::Mcp, "graph.find", json!({}));
+    for (what, calls, opened) in [
+        ("no read", vec![], at(NODE)),
+        ("the reach alone", vec![resolve.clone()], at(NODE)),
+        (
+            "a frame without the node",
+            vec![resolve.clone(), river(node, Some(other))],
+            at(NODE),
+        ),
+        (
+            "a frame that failed",
+            vec![resolve.clone(), river(node, None)],
+            at(NODE),
+        ),
+        (
+            "a frame of another node",
+            vec![resolve.clone(), river("x", Some(selected))],
+            at(NODE),
+        ),
+        (
+            "the node's bare link",
+            good.to_vec(),
+            vec![Some(NODE.to_owned())],
+        ),
+        (
+            "another node",
+            good.to_vec(),
+            at("keeper://d/harbor/node/x"),
+        ),
+        ("no address", good.to_vec(), vec![None]),
+        ("twice", good.to_vec(), [at(NODE), at(NODE)].concat()),
+        ("another door", vec![(door, None)], vec![]),
+        ("another operation", vec![(further, None)], vec![]),
+    ] {
+        assert!(check_opening(NODE, &calls, &opened).is_err(), "{what}");
+    }
+}
+
 /// An answer keeps the contract's shape, and goes both ways a result goes:
 /// structured and as text, marked untrusted. A string that is no node link
 /// is not repeated.

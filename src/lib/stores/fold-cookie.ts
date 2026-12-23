@@ -32,6 +32,8 @@
  * use for.
  */
 
+import { writeCookie } from "@/components/ui/cookie-writer";
+
 /** A year, matching the panel list and the column widths. A menu that unfolds
  *  itself every Monday is a menu nobody bothers to fold. */
 export const FOLD_MAX_AGE = 60 * 60 * 24 * 365;
@@ -121,8 +123,7 @@ export function persistFold(assignment: string): void {
     return;
   }
   try {
-    // biome-ignore lint/suspicious/noDocumentCookie: chrome state read before React mounts, following `panels.ts` and `column-widths.ts`; CookieStore is async and unavailable there
-    document.cookie = assignment;
+    writeCookie(assignment);
   } catch {
     // A jar that will not take a write is not a reason to refuse the fold.
   }

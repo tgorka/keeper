@@ -360,7 +360,7 @@ export function CompanionPlace() {
   );
   const seen = useSeen(ID);
   const here = companionHere({ on, status, active });
-  const folders = useDriveFolders(here ? findSessionsFolders : null);
+  const { folders } = useDriveFolders(here ? findSessionsFolders : null);
   const nowMs = useNow(here && seen && active?.live !== true);
 
   // Coming to the map is asking whether there is a place; so is connecting in Settings over it.

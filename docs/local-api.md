@@ -634,7 +634,12 @@ the stones and keeper says what they are.
   `{link, state: "unavailable"}` and nothing else; its `link` is empty when the string was no node
   link.
 - Every text is keeper's, read through the MCP door, so what is closed to that door is unavailable
-  here. A title has at most 120 characters; a path step, a kind and a date 60; an answer 7,000 bytes.
+  here. A title has at most 120 characters; a path step, a kind and a date 60; an answer 7,000
+  bytes. To fit, paths, members, titles, dates and kinds are cut, in that order; at last dates are
+  left out and kinds are empty. No stone is dropped.
+- Before `open_in_atlas` opens anything, the door reads the link (`link.resolve`) and the node itself
+  (`graph.river`), and it asks for the window on the same connection: a wire switched off in between
+  opens nothing.
 - Another argument is refused by name: there is no field for a text of the agent's.
 - The page is `ui://keeper/atlas/v1` (`text/html;profile=mcp-app`), the one resource this program
   serves; any other address is not found. It is built into the program, holds no data, and names no

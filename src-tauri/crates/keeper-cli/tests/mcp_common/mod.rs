@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use keeper_ports::{Replica as _, ReplicaSpec, RowOp};
+use keeper_replica::SyncularReplica;
 use keeper_runtime_api::{Door as RtDoor, ErrorCode, Kind, OpError, Reply};
 use keeper_wire::{Dispatch, Hooks, Launcher, Limits, Server, Stream};
 use keeper_wire_api::{DataLock, Detail, OperationEntry, OperationPage};
@@ -35,6 +37,8 @@ use tokio::process::{Child, Command};
 
 #[path = "../reaped/mod.rs"]
 pub mod reaped;
+#[path = "../standin/mod.rs"]
+pub mod standin;
 use reaped::Reaped;
 
 /// The server address `keeper-cli serve` is started for; nothing listens.
@@ -335,32 +339,67 @@ pub fn private_dir() -> tempfile::TempDir {
 pub struct Serve {
     pub _child: Reaped,
     pub state: tempfile::TempDir,
+    /// The server address the domains are held at, as a target names it.
+    pub url: String,
+    standin: Option<standin::StandInServer>,
 }
 
+/// The domain [`Serve::listed`] reaches.
+pub const LISTED: &str = "harbor";
+/// The domain it holds, as full as the other, and does not list.
+pub const UNLISTED: &str = "quayside";
+
 impl Serve {
+    /// The domain `d1` on a fresh state, held and not listed: no call
+    /// reaches a domain here, whatever its replica has.
     pub fn start(writes: &str) -> Self {
-        Self::over(private_dir(), "d1", writes)
+        let args = ["--database", "d1", "--writes", writes];
+        Self::spawn(private_dir(), URL, &args, "t")
     }
 
-    /// Serve `state`, whose replica a test may have filled, for the domain
-    /// `database` of [`URL`]. A link names a domain of three letters or more,
-    /// so `d1` has none.
-    pub fn over(state: tempfile::TempDir, database: &str, writes: &str) -> Self {
+    /// [`LISTED`] and [`UNLISTED`], each replica holding `rows` of its own
+    /// name, the first alone on the reach list: a node of the one is read, and
+    /// a refusal of the other is the reach's, not an empty replica's.
+    pub fn listed(rows: impl Fn(&str) -> Vec<RowOp>) -> Self {
+        let state = private_dir();
+        for database in [LISTED, UNLISTED] {
+            let replica = SyncularReplica::open(ReplicaSpec {
+                database: database.to_owned(),
+                path: state.path().join(format!("{database}.sqlite")),
+                client_id: Some("c1".to_owned()),
+                link: None,
+                units: Vec::new(),
+                watch_presence: None,
+            })
+            .expect("opens");
+            replica.mutate(rows(database)).expect("seeded");
+            replica.close();
+            assert!(replica.join(), "the seeding replica let go of its file");
+        }
+        let standin = standin::StandInServer::start(&[
+            (LISTED, "personal", &["a1"]),
+            (UNLISTED, "personal", &["a1"]),
+        ]);
+        let args = [
+            "--database",
+            LISTED,
+            "--database",
+            UNLISTED,
+            "--domain",
+            LISTED,
+        ];
+        let mut serve = Self::spawn(state, &standin.url(), &args, standin::STANDIN_TOKEN);
+        serve.standin = Some(standin);
+        serve
+    }
+
+    fn spawn(state: tempfile::TempDir, url: &str, args: &[&str], token: &str) -> Self {
         let child = std::process::Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
             .args(["--json", "serve", "--state"])
             .arg(state.path())
-            .args([
-                "--url",
-                URL,
-                "--database",
-                database,
-                "--actor",
-                "a1",
-                "--client",
-                "c1",
-            ])
-            .args(["--writes", writes])
-            .env("KEEPER_GRAPH_TOKEN", "t")
+            .args(["--url", url, "--actor", "a1", "--client", "c1"])
+            .args(args)
+            .env("KEEPER_GRAPH_TOKEN", token)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -374,12 +413,111 @@ impl Serve {
         Self {
             _child: child,
             state,
+            url: url.to_owned(),
+            standin: None,
         }
     }
 
     pub fn path(&self) -> &Path {
         self.state.path()
     }
+}
+
+fn row(table: &str, values: Value) -> RowOp {
+    let Value::Object(values) = values else {
+        panic!("a row is an object");
+    };
+    RowOp::Upsert {
+        table: table.to_owned(),
+        values,
+        base_version: None,
+    }
+}
+
+/// The node id of number `n`.
+pub fn node_id(n: u32) -> String {
+    format!("01JH{n:022}")
+}
+
+/// A graph node of `domain`; a root Collection has the property
+/// `okf:profile_version`.
+pub fn node_row(domain: &str, n: u32, kind: &str, title: &str, properties: Value) -> RowOp {
+    row(
+        "kg_nodes",
+        json!({
+            "graph": domain, "author_actor": "server", "author_client": "server",
+            "id": node_id(n), "kind": kind, "title": title, "description": null,
+            "description_source_id": null, "properties": properties.to_string(),
+            "lifecycle": "active", "merged_into_id": null, "revision": "1",
+            "lifecycle_revision": "1", "created_event_id": "e", "updated_event_id": "e",
+        }),
+    )
+}
+
+/// The edge numbered `n` that puts `to` into the collection `from`.
+pub fn contains_row(domain: &str, n: u32, from: u32, to: u32) -> RowOp {
+    row(
+        "kg_edges",
+        json!({
+            "graph": domain, "author_actor": "server", "author_client": "server",
+            "id": node_id(n), "from_id": node_id(from), "to_id": node_id(to),
+            "type": "contains", "properties": "{}", "lifecycle": "active", "revision": "1",
+            "created_event_id": "e", "updated_event_id": "e",
+        }),
+    )
+}
+
+/// Holds one `open_in_atlas` of `link` to the rule (E04-REQ-10, S4):
+/// `calls` are what keeper's dispatcher got, with the answers it gave, and
+/// `opened` what its window was asked. Only the two reads are allowed, as the
+/// MCP door. A window is asked at most once, and only after `link.resolve` of
+/// that link and `graph.river` focused on its node both answered, with the
+/// node itself in the frame's `selected` or `path`; the address is the River's
+/// at that node.
+pub fn check_opening(
+    link: &str,
+    calls: &[(Called, Option<Value>)],
+    opened: &[Option<String>],
+) -> Result<(), String> {
+    for (call, _) in calls {
+        if call.door != RtDoor::Mcp {
+            return Err(format!("{} came through {:?}", call.operation, call.door));
+        }
+        if !["link.resolve", "graph.river"].contains(&call.operation.as_str()) {
+            return Err(format!("{} is no read of an opening", call.operation));
+        }
+    }
+    let address = match opened {
+        [] => return Ok(()),
+        [Some(address)] => address,
+        _ => return Err(format!("the window was asked {opened:?}")),
+    };
+    let [(resolve, Some(target)), (river, Some(frame))] = calls else {
+        return Err("the window was asked without both reads' answers".to_owned());
+    };
+    if resolve.operation != "link.resolve" || resolve.input["link"] != link {
+        return Err("the first read is not link.resolve of the card's link".to_owned());
+    }
+    let (Some(domain), Some(node)) = (target["domain"].as_str(), target["node"].as_str()) else {
+        return Err("the link resolved to no node".to_owned());
+    };
+    let asked = &river.input;
+    if river.operation != "graph.river"
+        || asked["target"] != json!({"server": target["server"], "domain": domain})
+        || asked["focus"] != node
+        || asked["selected"] != node
+    {
+        return Err("the second read is not graph.river on that node".to_owned());
+    }
+    let steps = frame["path"].as_array().map_or(&[][..], Vec::as_slice);
+    if frame["selected"]["id"] != node && !steps.iter().any(|step| step["id"] == node) {
+        return Err("the frame does not hold the node".to_owned());
+    }
+    let own = keeper_link_api::node_link(domain, node);
+    if *address != keeper_link_api::view_link("journey", Some(&own)) {
+        return Err(format!("{address} is not the River at the node"));
+    }
+    Ok(())
 }
 
 /// The app's runtime in its test composition (SR-14), its wire on; killed

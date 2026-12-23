@@ -219,15 +219,18 @@ export const fades = ({ top, height, extent }: Scrolled) =>
 const INSETS = 20;
 /** How long after it stands a stone may still be finding its size: its fonts, its neighbours. */
 const LAYING_OUT_MS = 500;
-/** Details as short as these stand beside the title, one line a row. */
-const SHORT_DETAIL = 24;
+/**
+ * Details as short as these stand beside the title, one line a row. Beside it a detail is never cut,
+ * so it may take no more than about half of what a stone `width` wide leaves for words.
+ */
+const shortDetail = (width: number) => Math.min(24, width * 0.04);
 
 const within = (least: number, value: number, most: number) =>
   Math.round(Math.max(least, Math.min(most, value)));
 
-/** A stone's rows are alike: one line each when every detail is short, else two. */
-export const rowLines = (rows: readonly PlaceRow[]): 1 | 2 =>
-  rows.some((row) => (row.detail?.length ?? 0) > SHORT_DETAIL) ? 2 : 1;
+/** A stone's rows are alike: one line each when every detail is short for its width, else two. */
+export const rowLines = (rows: readonly PlaceRow[], width: number): 1 | 2 =>
+  rows.some((row) => (row.detail?.length ?? 0) > shortDetail(width)) ? 2 : 1;
 
 /** A row's height, in whole pixels, on a stone `width` wide. */
 export const rowHeight = (lines: 1 | 2, width: number) =>
@@ -266,7 +269,7 @@ export function PlaceRows({
   const startAt = useRef(openAt);
   const [view, read] = useScrolled(scroller);
   const now = useNow(rows.some((r) => r.atMs != null) ? MINUTE / 2 : null);
-  const lines = rowLines(rows);
+  const lines = rowLines(rows, width);
   const ideal = rowHeight(lines, width);
   const whole = rows.length * ideal + INSETS;
   const usable = Math.max(0, view.height - INSETS);

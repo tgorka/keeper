@@ -7,6 +7,10 @@
 //! its connection's first is given a new one ([`make`]), so what an earlier
 //! connection left, wherever its removal failed, is never met again. The ones
 //! no longer in use ([`old`]) are removed whenever that can be done.
+//!
+//! Nothing here goes through a link: the folder all of it is in, and the one
+//! the web data is in, are the person's own directories, or nothing is read,
+//! written or removed there ([`own`]).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,6 +21,8 @@ use crate::companion_process::messages::Geometry;
 /// (`keeper_daemon::manifest` lists it as the shell's): its own, never
 /// keeper's.
 const STORES: &str = "companion/window";
+/// The folder all of it is in.
+const FOLDER: &str = "companion";
 /// The name of the one in use.
 const CURRENT: &str = "companion/window.current";
 /// How the window stood last.
@@ -46,17 +52,45 @@ impl Store {
     }
 }
 
-/// `at` is a directory, no link to one, of mode 0700 from here on.
+/// Whether `at` is there; an error when it is anything but a directory of the
+/// person's own, a link to one among them.
+fn own(at: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let found = match std::fs::symlink_metadata(at) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        found => found?,
+    };
+    if !found.is_dir() || found.uid() != rustix::process::geteuid().as_raw() {
+        return Err(io::Error::other("not a directory of the person's own"));
+    }
+    Ok(true)
+}
+
+/// Whether the folder all of it is in is there.
+fn folder(data_dir: &Path) -> io::Result<bool> {
+    own(&data_dir.join(FOLDER))
+}
+
+/// Where every connection's web data is, when it is there.
+fn stores(data_dir: &Path) -> io::Result<Option<PathBuf>> {
+    let at = data_dir.join(STORES);
+    Ok((folder(data_dir)? && own(&at)?).then_some(at))
+}
+
+/// `at` is a directory of the person's own, of mode 0700 from here on.
 fn private(at: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
-    if !std::fs::symlink_metadata(at)?.is_dir() {
-        return Err(io::Error::other("the window's web data is not a directory"));
+    if !own(at)? {
+        return Err(io::ErrorKind::NotFound.into());
     }
     std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o700))
 }
 
 /// The web data in use, private; `None` when there is none.
 pub(crate) fn current(data_dir: &Path) -> io::Result<Option<Store>> {
+    if stores(data_dir)?.is_none() {
+        return Ok(None);
+    }
     let name = match std::fs::read_to_string(data_dir.join(CURRENT)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         name => name?,
@@ -75,12 +109,16 @@ pub(crate) fn make(data_dir: &Path) -> io::Result<Store> {
     use std::os::unix::fs::DirBuilderExt as _;
     let mut private_dir = std::fs::DirBuilder::new();
     private_dir.mode(0o700);
-    let stores = data_dir.join(STORES);
-    std::fs::create_dir_all(stores.parent().unwrap_or(data_dir))?;
-    match private_dir.create(&stores) {
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => private(&stores)?,
-        done => done?,
+    for part in [FOLDER, STORES] {
+        let at = data_dir.join(part);
+        match private_dir.create(&at) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                own(&at)?;
+            }
+            done => done?,
+        }
     }
+    private(&data_dir.join(STORES))?;
     let store = Store(ulid::Ulid::new().0);
     private_dir.create(store.at(data_dir))?;
     whole(&data_dir.join(CURRENT), store.name().as_bytes())?;
@@ -89,6 +127,9 @@ pub(crate) fn make(data_dir: &Path) -> io::Result<Store> {
 
 /// No web data is in use from here on.
 pub(crate) fn let_go(data_dir: &Path) -> io::Result<()> {
+    if !folder(data_dir)? {
+        return Ok(());
+    }
     gone(std::fs::remove_file(data_dir.join(CURRENT)))
 }
 
@@ -97,12 +138,11 @@ pub(crate) fn old(
     data_dir: &Path,
     kept: Option<Store>,
 ) -> io::Result<Vec<(PathBuf, Option<Store>)>> {
-    let entries = match std::fs::read_dir(data_dir.join(STORES)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        entries => entries?,
+    let Some(stores) = stores(data_dir)? else {
+        return Ok(Vec::new());
     };
     let mut old = Vec::new();
-    for entry in entries {
+    for entry in std::fs::read_dir(stores)? {
         let entry = entry?;
         let store = entry.file_name().to_str().and_then(Store::named);
         if store.is_none() || store != kept {
@@ -112,9 +152,12 @@ pub(crate) fn old(
     Ok(old)
 }
 
-/// Remove `at` whole; nothing there is as good. A link is removed itself,
-/// never followed.
-pub(crate) fn remove(at: &Path) -> io::Result<()> {
+/// Remove `at`, one of [`old`]'s, whole; nothing there is as good. A link is
+/// removed itself, never followed, and the way to it is looked at again.
+pub(crate) fn remove(data_dir: &Path, at: &Path) -> io::Result<()> {
+    if stores(data_dir)?.as_deref() != at.parent() {
+        return Err(io::Error::other("no web data of the window's"));
+    }
     match std::fs::symlink_metadata(at) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -138,14 +181,20 @@ pub(crate) fn geometry(data_dir: &Path) -> Option<Geometry> {
 
 /// Remember how the window stands.
 pub(crate) fn remember(data_dir: &Path, geometry: &Geometry) -> io::Result<()> {
+    if !folder(data_dir)? {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     whole(&data_dir.join(GEOMETRY), &serde_json::to_vec(geometry)?)
 }
 
 /// `text` at `to`: whole, or what was there.
 fn whole(to: &Path, text: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
     let mut new = to.as_os_str().to_owned();
     new.push(".new");
-    std::fs::write(&new, text)?;
+    // What an earlier one left, or a link in its place, is not written to.
+    gone(std::fs::remove_file(&new))?;
+    std::fs::File::create_new(&new)?.write_all(text)?;
     std::fs::rename(&new, to)
 }
 
@@ -196,13 +245,15 @@ mod tests {
         std::os::unix::fs::symlink(&elsewhere, store.at(dir.path())).expect("linked");
         assert!(current(dir.path()).is_err());
 
-        remove(&store.at(dir.path())).expect("the link goes");
+        remove(dir.path(), &store.at(dir.path())).expect("the link goes");
         std::fs::remove_dir(dir.path().join(STORES)).expect("gone");
         std::os::unix::fs::symlink(&elsewhere, dir.path().join(STORES)).expect("linked");
         assert!(make(dir.path()).is_err());
         assert_eq!(mode(&elsewhere), 0o755);
         assert_eq!(std::fs::read_dir(&elsewhere).expect("read").count(), 0);
 
+        std::fs::remove_file(dir.path().join(STORES)).expect("gone");
+        make(dir.path()).expect("made");
         for name in ["", "../../elsewhere", "0", &"F".repeat(32)] {
             std::fs::write(dir.path().join(CURRENT), name).expect("written");
             assert_eq!(current(dir.path()).expect("read"), None, "{name}");
@@ -235,9 +286,13 @@ mod tests {
         expected.sort();
         assert_eq!(found, expected);
         for (at, _) in found {
-            remove(&at).expect("removed");
-            remove(&at).expect("twice is once");
+            remove(dir.path(), &at).expect("removed");
+            remove(dir.path(), &at).expect("twice is once");
         }
+        assert!(
+            remove(dir.path(), &beside).is_err(),
+            "nothing beside them goes"
+        );
         assert_eq!(old(dir.path(), Some(second)).expect("read"), []);
         assert!(second.at(dir.path()).exists() && beside.exists());
     }
