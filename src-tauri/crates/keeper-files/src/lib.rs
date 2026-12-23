@@ -54,6 +54,7 @@ mod fetch;
 mod folder;
 pub mod graph;
 mod keep;
+mod live_tree;
 pub mod local;
 pub mod log;
 /// The module of keeper's runtime (story 123.7), behind the `module` feature.

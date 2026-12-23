@@ -1407,3 +1407,258 @@ fn m724_1_a_held_original_is_not_copied_out() {
     );
     nothing_left_in(folder.path());
 }
+
+/// The creates, puts, moves and deletes sent since event `since`, by name.
+fn sent_since(world: &World, since: usize) -> Vec<(String, String)> {
+    let events = world.server.events();
+    let ops = events[since..].iter().flat_map(|(_, ops)| ops.iter());
+    let mut sent: Vec<(String, String)> = ops
+        .map(|op| {
+            let entry = world.server.entry(&op.entity_id).expect("entry");
+            (format!("{:?}", op.operation), entry.name)
+        })
+        .collect();
+    sent.sort();
+    sent
+}
+
+/// What the drive held when a pass began is what the disk is compared with
+/// (5.11): a file another device moves, renames or deletes while the pass looks
+/// at the disk still lies here under its old name, and is no file the person
+/// made.
+#[test]
+fn what_changes_elsewhere_during_a_pass_is_not_made_again() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let mut dev = device(&world, folder.path());
+    let sub = world.server.mkdir("owner", &world.root, "sub");
+    let deep = world.server.mkdir("owner", &sub, "deep");
+    let place = |parent: &str, name: &str| {
+        let cid = world.store.seed(name.as_bytes());
+        let size = u64::try_from(name.len()).expect("size");
+        world.server.create_file("owner", parent, name, &cid, size)
+    };
+    let moved = place(&deep, "moved.txt");
+    let renamed = place(&sub, "renamed.txt");
+    let deleted = place(&world.root, "deleted.txt");
+    dev._replica.pull();
+    for path in ["sub/deep/moved.txt", "sub/renamed.txt", "deleted.txt"] {
+        dev.files.materialize(&at(path), &mut |_| {}).expect("here");
+    }
+    let _ = dev.files.write_back(&mut wb()).expect("pass");
+
+    let (server, replica) = (Arc::clone(&world.server), Arc::clone(&dev._replica));
+    let root = world.root.clone();
+    dev.files.seam.after_check = Some(once(move |_| {
+        server.move_entry("owner", &moved, &root, "elsewhere.txt");
+        server.move_entry("owner", &renamed, &sub, "other name.txt");
+        server.delete_entry("owner", &deleted);
+        replica.pull();
+    }));
+    let events = world.server.events().len();
+    let _ = dev.files.write_back(&mut wb()).expect("pass");
+    assert_eq!(
+        sent_since(&world, events + 3),
+        Vec::new(),
+        "nothing but what the other device did"
+    );
+    // And the next pass follows it.
+    let _ = dev.files.write_back(&mut wb()).expect("pass");
+    assert_eq!(sent_since(&world, events + 3), Vec::new());
+    assert!(folder.path().join("elsewhere.txt").is_file());
+    assert!(folder.path().join("sub/other name.txt").is_file());
+    assert!(!folder.path().join("deleted.txt").exists());
+}
+
+/// A drive with something of everything a pass decides about, one pass after it
+/// was recorded: a file and a folder the person made, one of each they deleted
+/// and renamed, and files deleted and moved elsewhere.
+fn a_lot_to_do() -> (World, Device, TempDir) {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dev = device(&world, folder.path());
+    let mut ids = std::collections::HashMap::new();
+    let dirs = ["kept", "gone", "renamed", "far"];
+    for dir in dirs {
+        ids.insert(dir, world.server.mkdir("owner", &world.root, dir));
+    }
+    let mut files = std::collections::HashMap::new();
+    for (dir, name) in [
+        ("kept", "stays.txt"),
+        ("kept", "deleted.txt"),
+        ("kept", "renamed.txt"),
+        ("kept", "deleted elsewhere.txt"),
+        ("kept", "moved elsewhere.txt"),
+        ("gone", "one.txt"),
+        ("gone", "two.txt"),
+        ("renamed", "three.txt"),
+        ("far", "never here.txt"),
+    ] {
+        let cid = world.store.seed(name.as_bytes());
+        let size = u64::try_from(name.len()).expect("size");
+        let id = world
+            .server
+            .create_file("owner", &ids[dir], name, &cid, size);
+        files.insert(name, (dir, id));
+    }
+    dev._replica.pull();
+    for (name, (dir, _)) in &files {
+        if *dir != "far" {
+            let path = format!("{dir}/{name}");
+            dev.files
+                .materialize(&at(&path), &mut |_| {})
+                .expect("here");
+        }
+    }
+    let _ = dev.files.write_back(&mut wb()).expect("pass");
+    let on = |rel: &str| folder.path().join(rel);
+    fs::write(on("kept/made.txt"), b"made").expect("made");
+    fs::create_dir(on("made")).expect("made");
+    fs::write(on("made/inside.txt"), b"inside").expect("inside");
+    fs::remove_file(on("kept/deleted.txt")).expect("deleted");
+    fs::rename(on("kept/renamed.txt"), on("kept/its new name.txt")).expect("renamed");
+    fs::remove_dir_all(on("gone")).expect("gone");
+    fs::rename(on("renamed"), on("under a new name")).expect("renamed");
+    let id = |name: &str| files[name].1.clone();
+    world
+        .server
+        .delete_entry("owner", &id("deleted elsewhere.txt"));
+    world
+        .server
+        .move_entry("owner", &id("moved elsewhere.txt"), &ids["far"], "far.txt");
+    dev._replica.pull();
+    (world, dev, folder)
+}
+
+/// The passes until nothing more is sent; whether each came to its end.
+fn four_passes(dev: &Device, wb: &mut WriteBack) -> Vec<bool> {
+    (0..4)
+        .map(|_| {
+            let ended = dev.files.write_back(wb).is_ok();
+            dev._replica.pull();
+            ended
+        })
+        .collect()
+}
+
+/// Whichever question to the replica fails, in whichever part of a pass, the
+/// pass sends nothing that a healthy one would not, and the next ones make up
+/// for it: a failure is never read as "not in the drive" or "not in this
+/// folder" (5.11).
+#[test]
+fn a_question_that_fails_makes_and_deletes_nothing() {
+    let (world, dev, folder) = a_lot_to_do();
+    let events = world.server.events().len();
+    assert_eq!(four_passes(&dev, &mut wb()), [true; 4]);
+    let healthy = sent_since(&world, events);
+    let listing = |folder: &Path| {
+        let mut found = Vec::new();
+        let mut stack = vec![folder.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for item in fs::read_dir(dir).expect("list") {
+                let path = item.expect("item").path();
+                let rel = path.strip_prefix(folder).expect("below").to_owned();
+                if rel.starts_with(keeper_folder::volume::MARKER_DIR) {
+                    continue;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                }
+                found.push(rel);
+            }
+        }
+        found.sort();
+        found
+    };
+    let disk = listing(folder.path());
+    let names: Vec<&str> = healthy.iter().map(|(_, name)| name.as_str()).collect();
+    for name in [
+        "made.txt",
+        "inside.txt",
+        "deleted.txt",
+        "its new name.txt",
+        "under a new name",
+    ] {
+        assert!(names.contains(&name), "{name}: {healthy:?}");
+    }
+
+    // Every question of the first pass, one a time.
+    let (_, dev, _folder) = a_lot_to_do();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    dev._replica.listen(move |_, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    let _ = dev.files.write_back(&mut wb()).expect("pass");
+    let questions = asked.load(Ordering::SeqCst);
+    assert!(questions > 60, "{questions}");
+    let next = std::sync::atomic::AtomicUsize::new(1);
+    let ended_early = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| loop {
+                let fail = next.fetch_add(1, Ordering::SeqCst);
+                if fail > questions {
+                    break;
+                }
+                let (world, dev, folder) = a_lot_to_do();
+                let events = world.server.events().len();
+                let asked = std::sync::atomic::AtomicUsize::new(0);
+                dev._replica.listen(move |_, _| {
+                    if asked.fetch_add(1, Ordering::SeqCst) + 1 == fail {
+                        return Err(keeper_ports::ReplicaError::Client("it fails".to_owned()));
+                    }
+                    Ok(())
+                });
+                let ended = four_passes(&dev, &mut wb());
+                ended_early.fetch_add(usize::from(!ended[0]), Ordering::SeqCst);
+                assert_eq!(sent_since(&world, events), healthy, "question {fail}");
+                assert_eq!(listing(folder.path()), disk, "question {fail}");
+            });
+        }
+    });
+    let ended_early = ended_early.load(Ordering::SeqCst);
+    assert!(ended_early > questions / 2, "{ended_early} of {questions}");
+}
+
+/// A round and a pass ask about the folders that are here, however many the
+/// drive has besides (5.11).
+#[test]
+fn a_round_and_a_pass_cost_what_is_here() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dev = device(&world, folder.path());
+    let notes = world.server.mkdir("owner", &world.root, "10-notes");
+    let far = world.server.mkdir("owner", &world.root, "20-far");
+    for n in 0..300 {
+        let dir = world.server.mkdir("owner", &far, &format!("folder {n}"));
+        let cid = world.store.seed(b"far");
+        world.server.create_file("owner", &dir, "far.txt", &cid, 3);
+    }
+    for (parent, name) in [(&notes, "a.md"), (&far, "_drive.toml")] {
+        let cid = world.store.seed(name.as_bytes());
+        let size = u64::try_from(name.len()).expect("size");
+        world.server.create_file("owner", parent, name, &cid, size);
+    }
+    dev._replica.pull();
+    let rules = ["10-notes/**", "_drive.toml"].map(str::to_owned);
+    dev.files.set_pin_rules(DRIVE, &rules).expect("rules");
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    dev._replica.listen(move |sql, _| {
+        count.fetch_add(usize::from(sql.contains("files_entries")), Ordering::SeqCst);
+        Ok(())
+    });
+    dev.files.on_round().expect("round");
+    assert!(folder.path().join("10-notes/a.md").is_file());
+    assert!(folder.path().join("20-far/_drive.toml").is_file());
+    assert!(!folder.path().join("20-far/folder 7").exists());
+    let _ = dev.files.write_back(&mut wb()).expect("pass");
+    asked.store(0, Ordering::SeqCst);
+    dev.files.on_round().expect("round");
+    let round = asked.swap(0, Ordering::SeqCst);
+    let _ = dev.files.write_back(&mut wb()).expect("pass");
+    let pass = asked.load(Ordering::SeqCst);
+    assert!(round < 40 && pass < 40, "{round} and {pass} for two files");
+}

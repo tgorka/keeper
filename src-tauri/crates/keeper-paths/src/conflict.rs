@@ -3,6 +3,10 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+/// What the name of every conflict copy holds, and of no other file
+/// [`originals_of`] answers for.
+pub const MARK: &str = ".sync-conflict-";
+
 /// Filesystems cap a component at ~255 bytes; the stem, the marker and the
 /// extension all have to fit beside the label, so it gets a hard budget.
 const DEVICE_LABEL_CAP: usize = 32;
@@ -85,7 +89,6 @@ fn build_name(path: &Path, marker: &str) -> OsString {
 /// is `a` copied on `my.box` or `a.box` copied on `my`. A caller looks for
 /// both, and a path that never existed simply is not found.
 pub fn originals_of(rel: &str) -> Vec<String> {
-    const MARK: &str = ".sync-conflict-";
     let (dir, name) = rel
         .rsplit_once('/')
         .map_or(("", rel), |(dir, name)| (dir, name));

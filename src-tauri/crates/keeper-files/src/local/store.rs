@@ -307,12 +307,14 @@ impl LocalStore {
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn seen(&self, entry_id: &str) -> Result<Option<Seen>, FilesError> {
         let conn = self.conn();
-        conn.query_row(
+        // Asked of every file here, each round.
+        conn.prepare_cached(
             "SELECT entry_id, drive, path, content_id, size_bytes, mtime_ns, inode FROM seen \
              WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
-            params![&self.server, &self.domain, entry_id],
-            map_seen,
         )
+        .and_then(|mut stmt| {
+            stmt.query_row(params![&self.server, &self.domain, entry_id], map_seen)
+        })
         .optional()
         .map_err(db_err)
     }
@@ -938,12 +940,14 @@ impl LocalStore {
     /// Returns [`FilesError::Storage`] on SQLite query failure.
     pub fn drive(&self, drive: &str) -> Result<Option<DriveRow>, FilesError> {
         let conn = self.conn();
-        conn.query_row(
+        // Asked for the folder of every pinned file, each round.
+        conn.prepare_cached(
             "SELECT drive, folder, release_setting, release_ttl_ms, cursor, last_scheduled_ms \
              FROM drives WHERE server = ?1 AND domain = ?2 AND drive = ?3",
-            params![&self.server, &self.domain, drive],
-            map_drive_row,
         )
+        .and_then(|mut stmt| {
+            stmt.query_row(params![&self.server, &self.domain, drive], map_drive_row)
+        })
         .optional()
         .map_err(db_err)
     }
@@ -1065,13 +1069,13 @@ impl LocalStore {
     /// Returns [`FilesError::Storage`] on SQLite query failure.
     pub fn row(&self, entry_id: &str) -> Result<Option<Row>, FilesError> {
         let conn = self.conn();
-        conn.query_row(
+        // Asked of every file here, each round.
+        conn.prepare_cached(
             "SELECT entry_id, drive, content_id, revision, at_ms, last_used_ms, synced_at_ms, \
                     local_origin, pinned, release_at_ms, size_bytes, fetch_tmp, fetch_done \
              FROM materialized WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
-            params![&self.server, &self.domain, entry_id],
-            map_row,
         )
+        .and_then(|mut stmt| stmt.query_row(params![&self.server, &self.domain, entry_id], map_row))
         .optional()
         .map_err(db_err)
     }

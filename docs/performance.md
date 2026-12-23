@@ -269,6 +269,32 @@ The model was suspected first and is not the cause: 1,200 passages of every leng
 more than when it was read. Nothing of this is needed on macOS, whose allocator has no such arenas; it was not
 measured there. keeper's window without keeperd, which does the rounds itself, does not get the settings.
 
+## What a round reads (story 5.11)
+
+Since 5.11 a round and a write-back pass read the folders of a drive they ask about, and no longer its whole
+list of files. What they decide is the same.
+
+- **A write-back pass** compares the drive's folder here with the drive. It reads the folders the disk has and
+  those of the files this device had, each once and before the disk is listed there
+  (`keeper-files/src/live_tree.rs`). One question goes over all entries: the conflict copies, by their name.
+- **Pin rules** are looked for in the folders a rule can match below (`10-notes/**`), and by name where a rule
+  gives one (`_drive.toml`). A rule with a wildcard in its first folder or its name alone, and a size floor, still
+  go through every folder: on a large drive, write rules that begin with a folder.
+- **A release** asks each file's clock before what pins it.
+
+Over a copy of a real drive of 175,000 entries in 18,000 folders with 1,533 files here, a release build on Linux,
+2026-12-22, no network. The reports, the records and the files of both were the same, also after some thirty changes
+to the folder.
+
+| Once | Before | Now |
+| --- | --- | --- |
+| A round | 4.7 s of the processor | 0.2 s |
+| A write-back pass | 4.8 s | 0.2 s |
+| `RssAnon` of the process | 217 MB | 15 MB |
+
+This was the cause of the memory in the section before. The allocator's settings stay: other questions read much at
+once too.
+
 ## keeperd at idle on macOS (story E03 S2, E03-REQ-14)
 
 keeper's background service under its per-user LaunchAgent, idle for 10 minutes with the wire on
