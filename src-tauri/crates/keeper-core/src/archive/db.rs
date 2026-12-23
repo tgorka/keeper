@@ -53,6 +53,8 @@ pub fn open_archive_db(data_dir: &Path) -> Result<Connection, ArchiveError> {
     // WAL for crash resilience (epic 5 crash-safety requirement).
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|e| ArchiveError::Sqlite(format!("could not set WAL mode: {e}")))?;
+    crate::registry::overwrites_what_it_deletes(&conn)
+        .map_err(|e| ArchiveError::Sqlite(format!("could not set secure_delete: {e}")))?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS events(\
             account_id TEXT NOT NULL, \
@@ -497,6 +499,8 @@ pub fn mark_redacted(
 /// never-indexed row (which would itself corrupt the index). `COALESCE(body, '')`
 /// supplies the indexed content (`body` is never mutated in place). Never
 /// `'rebuild'`s (that would re-index every account). Rolls back on any error.
+///
+/// Then nothing of the account is in the file any more ([`forget_purged`]).
 pub fn delete_account_archive(conn: &Connection, account_id: &str) -> Result<(), ArchiveError> {
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| ArchiveError::Sqlite(format!("could not begin account purge: {e}")))?;
@@ -519,12 +523,29 @@ pub fn delete_account_archive(conn: &Connection, account_id: &str) -> Result<(),
     match purge {
         Ok(()) => conn
             .execute_batch("COMMIT")
-            .map_err(|e| ArchiveError::Sqlite(format!("could not commit account purge: {e}"))),
+            .map_err(|e| ArchiveError::Sqlite(format!("could not commit account purge: {e}")))
+            .and_then(|()| forget_purged(conn)),
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK");
             Err(e)
         }
     }
+}
+
+/// Take what [`delete_account_archive`] deleted out of the search index and of the
+/// write-ahead log. The index only notes that an entry is gone, and keeps its letters
+/// until its parts are merged: `'optimize'` merges them all. That takes as long as
+/// the whole archive is large: 1.3 s of 120,000 messages, 12 s of a million (650 MB),
+/// with the writer waiting. FTS5's own `secure-delete` instead made the purge itself
+/// last 147 s of 120,000. It is done when somebody deletes an archive and never else.
+fn forget_purged(conn: &Connection) -> Result<(), ArchiveError> {
+    let failed = |e| ArchiveError::Sqlite(format!("could not overwrite a purged account: {e}"));
+    conn.execute("INSERT INTO events_fts(events_fts) VALUES('optimize')", [])
+        .map_err(failed)?;
+    // The log holds the pages as they were. A reader may keep part of it for a while:
+    // it is emptied then when the writer comes round to it.
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .map_err(failed)
 }
 
 /// The archive slice an export covers (Story 5.5). A plain keeper-core domain
@@ -844,6 +865,42 @@ mod tests {
             rusqlite::params![account_id, event_id, body],
         )
         .expect("insert base row");
+    }
+
+    /// A purged account's words are in no file any more, while the writer's connection
+    /// is still open: not in the rows, nor in the log, nor in the search index, which
+    /// by itself only notes that an entry is gone.
+    #[test]
+    fn a_purged_archive_is_overwritten() {
+        let dir = temp_dir();
+        let conn = open_archive_db(&dir).expect("open");
+        // Three letters no other word has: whole, as the index keeps them.
+        let (letters, words) = ("\u{a66e}\u{a66f}\u{a66e}", "said by nobody else");
+        for n in 0..400 {
+            let mine = n == 200;
+            let body = if mine {
+                format!("{letters} {words}")
+            } else {
+                format!("message number {n} of the other account")
+            };
+            let account = if mine { "acctA" } else { "acctB" };
+            insert_base_row(&conn, account, &format!("$e{n}"), Some(&body));
+            fts::index_body(&conn, conn.last_insert_rowid(), &body).expect("indexed");
+        }
+        let held = |word: &str| {
+            let files = std::fs::read_dir(&dir).expect("the folder").flatten();
+            files.into_iter().any(|file| {
+                let bytes = std::fs::read(file.path()).expect("a file");
+                bytes.windows(word.len()).any(|at| at == word.as_bytes())
+            })
+        };
+        assert!(held(words) && held(letters));
+        delete_account_archive(&conn, "acctA").expect("purged");
+        assert!(!held(words), "the message itself");
+        assert!(!held(letters), "its entry in the search index");
+        assert_eq!(fts_match_count(&conn, "other account"), 399);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Purge scoping across two accounts, including empty/NULL-body rows populated

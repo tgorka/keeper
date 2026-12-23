@@ -187,6 +187,8 @@ impl StateStore {
             OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(sqlite)?;
+        // A program's draft is in here, and it may be one the person discarded.
+        keeper_core::registry::overwrites_what_it_deletes(&conn).map_err(sqlite)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);",

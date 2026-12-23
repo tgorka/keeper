@@ -93,6 +93,8 @@ fn open(data_dir: &Path) -> Result<Connection, CoreError> {
         .map_err(|e| CoreError::Internal(format!("could not set busy timeout: {e}")))?;
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|e| CoreError::Internal(format!("could not set WAL mode: {e}")))?;
+    crate::registry::overwrites_what_it_deletes(&conn)
+        .map_err(|e| CoreError::Internal(format!("could not set secure_delete: {e}")))?;
     // One row per conversation (Story 61.4, FR-378). `archived` is an integer
     // flag rather than a nullable timestamp because Story 61.6 makes archiving
     // reversible and a reversal has no honest "unarchived at" to write.
@@ -1203,6 +1205,22 @@ mod tests {
             partial: false,
             created_ms: 1_700_000_000_000,
         }
+    }
+
+    /// A deleted conversation is in no file any more, not even as bytes.
+    #[test]
+    fn a_deleted_session_is_overwritten() {
+        let dir = temp_dir();
+        insert_session(&dir, &session("s1", 1)).expect("insert");
+        let words = "asked of a bot once";
+        append_message(&dir, &message("m1", "s1", "user", words)).expect("append");
+        delete_session(&dir, "s1", 2).expect("deleted");
+        for file in std::fs::read_dir(&dir).expect("the folder").flatten() {
+            let held = std::fs::read(file.path()).expect("a file");
+            let held = String::from_utf8_lossy(&held);
+            assert!(!held.contains(words), "{:?}", file.path());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The schema is created on first touch and creating it again is a no-op,

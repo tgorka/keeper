@@ -62,6 +62,15 @@ fn cap_draft_body(body: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(capped)
 }
 
+/// What is deleted through `conn` is overwritten in its file. SQLite by itself only
+/// forgets where it stands, and a draft, a held message or a conversation would be
+/// read from the file for long after it was deleted. Every connection that writes
+/// what a person or a program wrote is opened with it: it holds for one connection
+/// and not for the file (`every_writer_of_words_overwrites_them`).
+pub fn overwrites_what_it_deletes(conn: &Connection) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "secure_delete", "ON")
+}
+
 /// Open `keeper.db` in WAL mode, ensuring the data dir and `accounts` schema
 /// exist. Every call is idempotent (`CREATE TABLE IF NOT EXISTS`).
 ///
@@ -85,10 +94,7 @@ fn open(data_dir: &Path) -> Result<Connection, CoreError> {
     // WAL for crash resilience (NFR-8). `pragma_update` runs the PRAGMA.
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|e| CoreError::Internal(format!("could not set WAL mode: {e}")))?;
-    // What is deleted here is overwritten: SQLite by itself only forgets where it
-    // stands, and a draft or a held message would be read from the file for long
-    // after it was sent, or its account signed out.
-    conn.pragma_update(None, "secure_delete", "ON")
+    overwrites_what_it_deletes(&conn)
         .map_err(|e| CoreError::Internal(format!("could not set secure_delete: {e}")))?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS accounts(\
@@ -4824,6 +4830,29 @@ mod tests {
             )
             .expect("account");
         }
+    }
+
+    /// Each file of keeper-core that opens a database to write it has what it deletes
+    /// overwritten, but for those that hold no word a person or a program wrote for
+    /// somebody: they are named here, with what they hold.
+    #[test]
+    fn every_writer_of_words_overwrites_them() {
+        const OTHERS: [&str; 2] = [
+            "agents/index.rs",       // an index made of a zone's own files
+            "notes/search_index.rs", // an index made of a drive's own notes
+        ];
+        let mut writers = 0;
+        for (name, code) in crate::forges::testing::sources() {
+            if !code.contains("Connection::open(") || OTHERS.contains(&&*name) {
+                continue;
+            }
+            writers += 1;
+            assert!(
+                code.contains("overwrites_what_it_deletes("),
+                "{name} opens a database and does not overwrite what it deletes"
+            );
+        }
+        assert!(writers >= 6, "the scan still finds them: {writers}");
     }
 
     /// What was deleted is in no file of the folder any more, not even as bytes

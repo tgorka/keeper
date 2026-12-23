@@ -83,6 +83,8 @@ fn open(data_dir: &Path) -> Result<Connection, CoreError> {
         .map_err(|e| CoreError::Internal(format!("could not set busy timeout: {e}")))?;
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|e| CoreError::Internal(format!("could not set WAL mode: {e}")))?;
+    crate::registry::overwrites_what_it_deletes(&conn)
+        .map_err(|e| CoreError::Internal(format!("could not set secure_delete: {e}")))?;
     // One row per tool call (Story 61.10, FR-388, NFR-47). Every column is a
     // scalar (AD-139): the reader filters by session, by tool, by verdict and
     // by outcome, and a serialized call record would make all four

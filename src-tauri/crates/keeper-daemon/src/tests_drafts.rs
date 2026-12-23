@@ -167,6 +167,33 @@ async fn a_program_learns_neither_the_room_nor_the_fate() {
     drop(headless.stop().await);
 }
 
+/// A draft the person discarded, or sent, is in no file of keeper's any more, while
+/// keeperd still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_that_is_gone_is_overwritten() {
+    let (dir, headless) = start(&[("wire.writes", "propose")]);
+    let wire = client(dir.path()).await;
+    let words = ["never to be said", "said once"];
+    for text in words {
+        let left = call(&wire, Door::Cli, DRAFT, draft_of(text)).await;
+        left.expect("kept");
+    }
+    let held = |word: &str| {
+        let files = std::fs::read_dir(dir.path().join("wire")).expect("the folder");
+        files.flatten().any(|file| {
+            let held = std::fs::read(file.path()).unwrap_or_default();
+            String::from_utf8_lossy(&held).contains(word)
+        })
+    };
+    assert!(words.into_iter().all(held));
+    let drafts = waiting(&headless).await;
+    settle(&headless, &drafts[0].id, "discarded", &Value::Null).await;
+    let hold = settle(&headless, &drafts[1].id, "sending", &Value::Null).await;
+    settle(&headless, &drafts[1].id, "sent", &hold).await;
+    assert!(!words.into_iter().any(held));
+    drop(headless.stop().await);
+}
+
 /// E05-REQ-03, INV-4: what is refused is said, about the input and the limits and
 /// nothing else, and is not kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

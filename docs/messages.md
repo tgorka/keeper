@@ -254,6 +254,13 @@ it without a server): the key of what the person said last may be on that device
 *Restore* takes that key on another device. A message the device cannot read then has its key fetched from the backup when
 it is met (`settings` in `backup.rs`), one after another; the SDK by itself fetches none.
 
+## What is deleted is gone
+
+Every database keeper writes words into overwrites what is deleted from it (`overwrites_what_it_deletes` in `registry.rs`):
+`keeper.db`, `archive.db` and `wire/state.db`. Deleting an account's archive also merges its search index and empties its
+log, for the index alone only notes that an entry is gone. That takes 1.3 s of 120,000 messages and 12 s of a million; no
+other deletion does it. The SDK's own store is deleted whole at a sign-out.
+
 ## Drafts from other programs
 
 A program on this computer may leave the text of a message; only the person sends it. How a program calls it, and
