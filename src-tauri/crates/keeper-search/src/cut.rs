@@ -54,12 +54,6 @@ struct Block {
     heading: Option<(usize, String)>,
 }
 
-/// Whether `count` passages somebody else cut `text` into are no more than
-/// its own could be.
-pub fn bearable(text: &str, count: usize) -> bool {
-    count.saturating_mul(PASSAGE) <= text.len().saturating_mul(BESIDE) + ALLOWED
-}
-
 pub fn pieces(
     text: &str,
     kind: Kind,

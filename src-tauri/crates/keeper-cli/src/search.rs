@@ -328,7 +328,7 @@ impl Texts for HeldTexts {
         if let Some(snapshot) = &self.snapshot {
             use keeper_core::hq::kce::Held;
             match snapshot.read(&entry.id, &entry.content_id) {
-                Held::Here(document) => return embedded(document, self.bytes(entry).is_some()),
+                Held::Here(document) => return text_of(document, self.bytes(entry).is_some()),
                 Held::Soon => return Read::NotYet,
                 Held::No => {}
             }
@@ -365,22 +365,14 @@ impl Texts for HeldTexts {
     }
 }
 
-/// `document` with the vectors it brought: lent, unless its bytes are on this
-/// device `anyway`.
+/// The text of `document`: lent, unless its bytes are on this device `anyway`.
+/// The vectors that came with it are left: they say nothing of where the file
+/// is and what it is, and the index holds none such (`keeper_search`).
 #[cfg(feature = "native-kce")]
-fn embedded(document: keeper_core::hq::kce::Document, anyway: bool) -> Read {
-    let passages = document.passages.into_iter();
-    let passages = passages
-        .map(|passage| keeper_search::Passage {
-            start: passage.start,
-            end: passage.end,
-            vector: Some(passage.vector),
-        })
-        .collect();
-    let text = document.text;
+fn text_of(document: keeper_core::hq::kce::Document, anyway: bool) -> Read {
     match anyway {
-        true => Read::Text { text, passages },
-        false => Read::Lent { text, passages },
+        true => Read::Text(document.text),
+        false => Read::Lent(document.text),
     }
 }
 

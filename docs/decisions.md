@@ -2730,3 +2730,34 @@ reading, one by one, on one device.
   them is keeper-hq's to decide first.
 - **What it amends.** D-43's reach, for reading alone. The rest of D-43 stands.
 - **Status / owner.** Decided and built 2026-12-22; the owner.
+
+## D-54 — The search embeds a text under where it is and what it is, and EmbeddingGemma 2 is the next model to try
+
+The owner wants the best model for Polish and English, EmbeddingGemma 2 or an equal, and a change of
+model only after a comparison on questions in both languages.
+
+- **What a passage carries.** Its file's folders, tags, title (or name) and description, then its
+  headings and its words. Never an overview (`okf:summary`). The words that are shown, marked and
+  matched stay the text's own.
+- **Every vector is made on the device.** Those the context engine lends carry none of that, and vectors
+  with and without it are never in one index, so its texts are taken and its vectors left.
+- **What it costs, stated so it is chosen.** A first build embeds every passage, some 70 ms each. A
+  renamed folder has all that is under it embedded again; the old vectors answer meanwhile.
+- **What was measured.** The table is in [search.md](search.md#which-model-reads-the-meanings).
+  EmbeddingGemma 2 finds more within a language (first in Polish 89 against 76 of 156, in English 111
+  against 104) and for an English question with a Polish answer (67 against 33). For a Polish question
+  with an English answer it finds fewer (32 against 52). Its file of 4 bits finds nearly as many.
+- **Why that last number is not the model's last word.** keeper takes off today's model's vectors what
+  only tells one language from the other, by constants made for that model. EmbeddingGemma 2 has none
+  yet and was compared as it is. A calculation outside the index, over the same questions and documents
+  but without what stands before a passage, took the same off its vectors: a Polish question then had its
+  English answer first 81 times instead of 33, an English one its Polish answer 85 instead of 52, and
+  within a language it lost a few (81 instead of 86, 104 instead of 106). The constants were made of the
+  very documents that were searched, so this is a hint and no result.
+- **What it would cost.** A question took 72 ms against 20 and a passage 647 ms against 80, on a busy
+  machine. The unquantised model is 1.1 GB, the one of 4 bits 174 MB, today's 470 MB.
+- **Decision.** The installed model stays. EmbeddingGemma 2 is the candidate, its file of 4 bits first.
+  It is installed only once it has constants of its own made of other public texts
+  (`what_a_model_takes_for_granted` makes them for today's model), the table is made again with them,
+  its time is measured on a quiet computer and its terms are checked.
+- **Status / owner.** Measured and proposed 2026-12-23; the owner decides on the change of model.

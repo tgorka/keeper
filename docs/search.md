@@ -76,8 +76,80 @@ While keeper reads the files for the first time the stone says how far it is (`R
 The meanings are read after the words. Until they are, the stone says `Meanings are still being read, so
 more may be found soon.`; it says so for a moment after keeper starts too, while the model wakes up.
 
+**What a file means is read from its text and from what stands around it.** Each passage of a text is
+given to the model under a few lines: the folders the file is in, its tags, its title (or its name,
+when it is not on the map) and its description. So a file is found by what those mean too. The result
+shows, and marks words in, the text alone. A folder, and anything else on the map with a description,
+is found by that. A longer overview of a file, where there is one, is never read for the search. A text
+of fewer than four words is found by its words alone: neither it nor what stands around it is read for
+its meaning.
+
+keeper makes every meaning itself, on this device; none comes with the context engine's copy of a
+drive. That is once for every passage, some 70 ms each on a quiet computer, in the background and
+behind every question. After a change:
+
+| What changed | What is read again for its meaning |
+| --- | --- |
+| a passage | that passage |
+| a file's folder, its tags on the map, or its name when it is not on the map | every passage of that file |
+| a file's title or description on the map | every passage of that file, and the description itself |
+| a folder's name or place | every passage of every file under it |
+
+The name of a file on the map is no part of its meaning, since its title stands there: renaming it has
+nothing read again. After any other change around a text, the old meaning of its passages answers until
+the new one is there; when keeper is restarted in between, those passages are found by their words until
+it is. An edited text, and a changed description itself, is found by its
+words until it is read again.
+
 **Meaning** needs keeper's embedding model on this device, and the background service `keeperd`,
 which reads with it. Without either the search goes by words and says so in one sentence.
+
+### Which model reads the meanings
+
+keeper reads with `multilingual-e5-small` (`kce-e5-small-384-v1`). On 23 December 2026 it was measured
+beside EmbeddingGemma 2: `gemma2/model` is its unquantised ONNX file, and `gemma2/model_q4` the one of
+4 bits, in a second run in which today's model found exactly the same. 120 questions of FiQA, each in
+Polish and in English, were asked by meaning through keeper's own index over 700 of its documents. Each
+document is in the index in one language, half of them in each, and then the other way round. `pl-en` is
+a question in Polish whose answer is in English; the numbers are how many had a right answer first,
+among the first 5 and among the first 30.
+
+| model | question, answer | asked | first | in 5 | in 30 |
+|---|---|---|---|---|---|
+| kce-e5-small-384-v1 | pl-pl | 156 | 76 | 111 | 133 |
+| kce-e5-small-384-v1 | en-en | 156 | 104 | 127 | 145 |
+| kce-e5-small-384-v1 | pl-en | 156 | 52 | 90 | 120 |
+| kce-e5-small-384-v1 | en-pl | 156 | 33 | 60 | 109 |
+| gemma2/model | pl-pl | 156 | 89 | 121 | 144 |
+| gemma2/model | en-en | 156 | 111 | 133 | 148 |
+| gemma2/model | pl-en | 156 | 32 | 53 | 93 |
+| gemma2/model | en-pl | 156 | 67 | 111 | 133 |
+| gemma2/model_q4 | pl-pl | 156 | 87 | 120 | 145 |
+| gemma2/model_q4 | en-en | 156 | 108 | 131 | 147 |
+| gemma2/model_q4 | pl-en | 156 | 31 | 53 | 87 |
+| gemma2/model_q4 | en-pl | 156 | 66 | 106 | 136 |
+
+What it led to is [D-54](decisions.md). What was measured, all from Hugging Face:
+
+| What | Repository | Revision | Files |
+| --- | --- | --- | --- |
+| EmbeddingGemma 2 | [onnx-community/embeddinggemma-2-ONNX](https://huggingface.co/onnx-community/embeddinggemma-2-ONNX) | `daa72c51243991dfcaf9f9137d2c573d8f7790c0` | `tokenizer.json`, `config_sentence_transformers.json`, and `onnx/model.onnx` or `onnx/model_q4.onnx`, each with its `.onnx_data` |
+| FiQA in English | [mteb/fiqa](https://huggingface.co/datasets/mteb/fiqa) | `5e59eeb3a7df6b85882112b747008547c21587ea` | `corpus.jsonl`, `queries.jsonl`, `qrels/test.tsv` |
+| FiQA in Polish | [clarin-knext/fiqa-pl](https://huggingface.co/datasets/clarin-knext/fiqa-pl) | `2e535829717f8bf9dc829b7f911cc5bbd4e6608e` | the corpus and the queries |
+
+To make the table again, or to measure another model, with Python's `numpy`, `onnxruntime` and
+`tokenizers`:
+
+```sh
+python3 scripts/bilingual-questions.py ~/fiqa ~/fiqa/questions.json   # --help says what ~/fiqa holds
+KEEPER_CONTEXT_DIR=~/.local/share/keeper-native KEEPER_QUESTIONS=~/fiqa/questions.json \
+KEEPER_OTHER_MODEL="python3 $PWD/scripts/embedding-model.py $HOME/gemma2" \
+  cargo nextest run --release --manifest-path src-tauri/Cargo.toml -p keeper-search \
+  --run-ignored only --no-capture two_models
+```
+
+For the file of 4 bits, `--onnx onnx/model_q4.onnx` stands after `$HOME/gemma2`. A run takes from half
+an hour up. The questions are other people's texts and stay out of the repository.
 
 ### Where the index is, and how to drop it
 

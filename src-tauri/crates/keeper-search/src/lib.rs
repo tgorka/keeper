@@ -30,6 +30,7 @@ mod follow;
 mod html;
 mod kind;
 mod later;
+mod lead;
 mod lists;
 mod meaning;
 mod question;
@@ -156,22 +157,13 @@ pub enum Lease {
 }
 
 /// What a file's text is.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Read {
-    Text {
-        text: String,
-        /// The passages someone already embedded, over `text`'s bytes, their
-        /// vectors of the domain's [`Embedder::profile`]. With none the index
-        /// cuts its own and has them embedded.
-        passages: Vec<Passage>,
-    },
+    Text(String),
     /// A text whose bytes are on this device only as long as somebody lends
     /// them ([`Texts::lease`]). It answers, and stays in the index, no longer
     /// than that; the file's name does.
-    Lent {
-        text: String,
-        passages: Vec<Passage>,
-    },
+    Lent(String),
     /// Its bytes are not on this device. It is asked for again when they came
     /// ([`Texts::poll_news`]) or its own row changes, a few times in the minute
     /// after either; else once an hour.
@@ -188,19 +180,8 @@ impl Read {
     /// UTF-8, is no text; a few letters of an older encoding are, with those
     /// letters lost.
     pub fn of(bytes: Vec<u8>) -> Self {
-        write::decoded(bytes).map_or(Self::NotText, |text| Self::Text {
-            text,
-            passages: Vec::new(),
-        })
+        write::decoded(bytes).map_or(Self::NotText, Self::Text)
     }
-}
-
-/// A range of a text, in bytes, and its vector when it has one.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Passage {
-    pub start: usize,
-    pub end: usize,
-    pub vector: Option<Vec<f32>>,
 }
 
 /// What turns words into vectors, on this device alone.
@@ -219,8 +200,9 @@ pub trait Embedder: Send + Sync {
     /// `None` when it cannot now: asked again shortly, then less and less
     /// often. To tell that from a passage it can never take, a few plain
     /// words are asked for as well; one it refuses five times while it takes
-    /// those is given up, until another profile comes. At most some 5 000
-    /// characters, headings included, and under 20 KiB.
+    /// those is given up, until another profile comes. At most some 5 100
+    /// characters, headings and what stands before them (where the file is, its
+    /// tags, title and description) included, and under 20 KiB.
     fn passage(&self, text: &str) -> Option<Vec<f32>>;
 }
 
