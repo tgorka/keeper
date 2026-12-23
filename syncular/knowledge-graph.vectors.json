@@ -26839,6 +26839,36 @@
       "refusal": "invalid_change"
     },
     {
+      "id": "program-refused-applescript",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"applescript:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-ms-officecmd",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ms-officecmd:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-ms-appinstaller",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"ms-appinstaller:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-search",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"search:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-chrome-extension",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"chrome-extension:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "program-refused-moz-extension",
+      "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"moz-extension:a\",\"selector\":null,\"version\":null,\"format\":null}",
+      "refusal": "invalid_change"
+    },
+    {
       "id": "program-refused-search-ms",
       "json": "{\"kind\":\"program\",\"management\":\"external\",\"locator\":\"search-ms:a\",\"selector\":null,\"version\":null,\"format\":null}",
       "refusal": "invalid_change"
@@ -27107,6 +27137,12 @@
     "powershell",
     "ms-settings",
     "ms-msdt",
+    "applescript",
+    "ms-officecmd",
+    "ms-appinstaller",
+    "search",
+    "chrome-extension",
+    "moz-extension",
     "search-ms",
     "x-apple.systempreferences",
     "tel",

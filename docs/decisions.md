@@ -3737,6 +3737,8 @@ with one is no longer refused by keeper itself but by the server, which knows no
 - **`files` is on the list too.** The story's list had `keeper` and not `files`, but `files:<domain>/<id>` is the text of
   an `internal` locator and names a file of a domain. Under `program` it would have been a second way to name one, past
   the rule that a node names no other domain (INV-1).
+- **Six more were added when it was joined:** `applescript`, `ms-officecmd` and `ms-appinstaller` run or install what their text
+  says, `search` is the other spelling of `search-ms`, and `chrome-extension` and `moz-extension` reach into a browser's own parts.
 - **No secret, wherever it stands.** The rule on the keys of a query holds for the whole text, because a program may read
   `app:token=1` as another reads `app://a?token=1`. An `@` is refused everywhere: `sip:name:word@host` has a password and
   no `//`. An apostrophe is refused with the quotation mark. All of them can be written as escapes, and story 7.5 has to

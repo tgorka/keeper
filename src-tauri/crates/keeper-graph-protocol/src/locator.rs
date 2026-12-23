@@ -125,7 +125,7 @@ pub const URL_SCHEMES: [&str; 8] = [
 /// the other kinds ([`URL_SCHEMES`], and `files` and `keeper` of an
 /// `internal` text). The list stands in the vectors
 /// (`program_refused_schemes`); a test holds this copy to it.
-pub const REFUSED_SCHEMES: [&str; 35] = [
+pub const REFUSED_SCHEMES: [&str; 41] = [
     "javascript",
     "data",
     "vbscript",
@@ -150,6 +150,12 @@ pub const REFUSED_SCHEMES: [&str; 35] = [
     "powershell",
     "ms-settings",
     "ms-msdt",
+    "applescript",
+    "ms-officecmd",
+    "ms-appinstaller",
+    "search",
+    "chrome-extension",
+    "moz-extension",
     "search-ms",
     "x-apple.systempreferences",
     "tel",
