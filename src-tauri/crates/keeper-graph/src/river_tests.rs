@@ -1492,7 +1492,7 @@ fn row(table: &str, values: Map<String, Value>) -> RowOp {
 }
 
 /// MED 2: model text (the profile's `modelText`: summary, generated title
-/// and all five provenance keys) is derived; the profile tool's markers are
+/// and all six provenance keys) is derived; the profile tool's markers are
 /// the server's; both lists are the protocol's, checked against the profile.
 #[tokio::test(flavor = "current_thread")]
 async fn model_text_and_profile_markers_are_locked_from_the_profile() {

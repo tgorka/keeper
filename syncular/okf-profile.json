@@ -47,6 +47,10 @@
     "property": "keeper:status",
     "values": ["open", "doing", "done", "dropped"]
   },
+  "sourceKind": {
+    "property": "keeper:source_kind",
+    "values": ["conversation"]
+  },
   "tag": {
     "property": "keeper:tag",
     "maxLevels": 2
@@ -307,19 +311,34 @@
       "from": ["Resource"],
       "to": ["Resource"],
       "meaning": "A parallel version of a file, kept beside the main file it leads to."
+    },
+    {
+      "name": "keeper:source_kind",
+      "of": "property",
+      "on": "node",
+      "kinds": ["Resource", "Collection"],
+      "reservedFor": "model_text",
+      "meaning": "Provenance: what a generated text was written from when it is no document of the domain's own: conversation, a recording's own transcript, in which other people speak."
     }
   ],
   "modelText": {
     "summary": "okf:summary",
     "title": "okf:generated_title",
-    "provenance": ["okf:plan", "okf:model", "okf:prompt", "okf:generator", "okf:source_content_id"],
+    "provenance": [
+      "okf:plan",
+      "okf:model",
+      "okf:prompt",
+      "okf:generator",
+      "okf:source_content_id",
+      "keeper:source_kind"
+    ],
     "noteProperty": null,
     "note": "A node's note is a content the node owns whose generated_by is null and that neither a reserved property nor its description_source_id references; the profile reserves no property for it.",
     "rules": [
       "Generated text is proposed, never applied, lands only by a reviewer's approval of an okf-describe proposal, and stays marked generated.",
       "It is tied to the exact node revision or manifest content id it was made from, and is stale when that moves.",
       "One domain's text goes only to that domain's configured provider, a local one for a local_only drive.",
-      "Nothing is taken from outside content (the drive's untrusted globs) or from a labelled file.",
+      "Nothing is taken from outside content (the drive's untrusted globs) or from a labelled file, with one exception: a recording's description and summary, never its title, may be made from its own unlabelled transcript outside the inbox, and then carry keeper:source_kind conversation; the transcript itself stays outside content, also outside the untrusted globs, and is no source for any other node.",
       "The not-instructions sentence comes before the content, and no tool is offered."
     ]
   }

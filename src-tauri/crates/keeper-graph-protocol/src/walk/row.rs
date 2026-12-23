@@ -115,6 +115,10 @@ pub struct Generated {
     /// Whether the entry's revision is no longer the one in
     /// `okf:source_content_id`.
     pub stale: bool,
+    /// Whether the texts were made from a conversation
+    /// (`keeper:source_kind`); absent when they were not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conversation: bool,
 }
 
 /// Node projection carried on a walking-read row.
@@ -525,6 +529,11 @@ mod tests {
             resource_row(Some(json!({
                 "fields": ["description", "summary", "title"],
                 "stale": true
+            }))),
+            resource_row(Some(json!({
+                "fields": ["description", "summary"],
+                "stale": false,
+                "conversation": true
             }))),
             row_map(json!({
                 "depth": 1,
