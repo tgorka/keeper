@@ -598,6 +598,36 @@ folder is made there either. A folder that is not the drive's now (its volume is
 another took its place) keeps nothing. In a drive nobody made a session in yet, the first
 conversation makes the sessions folder.
 
+**Its rooms and its people.** Beside the project, a session's `README.md` may name the rooms
+where the project is talked about and the people in it, so that each leads to the others:
+
+```yaml
+t3_projects: ["<environment>/<project>"]
+rooms: ["matrix:roomid/abc:example.org"]
+people: ["20-people/ana.md"]
+```
+
+`rooms` holds rooms by their address, as a Matrix URI; `people` holds paths from the drive's
+root to people's notes (`type: person`). The person writes both, in keeper's main window or by
+hand. keeper adds one entry or takes one out, and every other byte of the file stays: a list in
+brackets stays one, a list of `- item` lines stays one, a new key goes in last, in brackets. A
+list it cannot change that way (over several lines in brackets, a map, the key written twice,
+letters written as escapes) it leaves alone and says so. When the file changed since keeper read
+it, nothing is written and the person is asked again.
+
+The lists **grant nothing**. They are text anyone who may write to the drive can change, an
+agent too: a wrong entry is a wrong link, shown with its address or its path beside the name,
+and opened only when the person presses it. A room that none of the person's accounts is in,
+and a note that is not there, are shown as such and stay in the list. A path that would leave
+the drive is shown and not followed, and nothing is matched across drives. keeper links nothing
+by itself, not by a name, a topic or a message.
+
+On the map the Companion place names the sessions of its conversations' projects (every active
+one that binds the project, else the last archived one), and under a project's first
+conversation the rooms and people they list. An open room names the sessions that list it
+(`docs/messages.md`), whether the companion is on or not. The lists are read from the graph on
+this device, so what another device wrote shows after the drive's next import.
+
 When the person archives the session, the folder moves to `archive/<year>/<same name>/`, and
 the conversation goes on in the same file there (the archive must be kept on this device as
 well), and again in `active/` when they bring it back. When the session folder is removed, the

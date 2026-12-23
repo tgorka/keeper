@@ -3,15 +3,19 @@
  * their coding agents, a shelf of them at a time. Choosing one opens the companion window there; the
  * map holds none of it.
  *
+ * A project's conversations are worked on in its sessions (`docs/sessions.md`): those are the place's
+ * neighbours, and the rooms and people they list stand under the project's first conversation (D-52).
+ *
  * {@link companionVm} is the whole of what the place says, over plain values. {@link CompanionPlace}
  * reads the store (`stores/companion.ts`), which waits for changes only while a person can see the
  * place. While the companion is switched off it asks nothing and publishes nothing.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { useStore } from "zustand";
 import type {
   PlaceAct,
+  PlaceLink,
   PlaceReading,
   PlaceRow,
   PlaceVm,
@@ -24,7 +28,22 @@ import type { OrganizeChange } from "@/lib/ipc/gen/OrganizeChange";
 import type { Shelf } from "@/lib/ipc/gen/Shelf";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import type { ThreadState } from "@/lib/ipc/gen/ThreadState";
+import { nodeLink } from "@/lib/links/keeper-link";
 import { openKeeperLink } from "@/lib/links/open-link";
+import { openRoom } from "@/lib/open-room";
+import type { RoomRef } from "@/lib/people/contract";
+import {
+  asWritten,
+  type PersonLink,
+  type ProjectLinks,
+  projectLinks,
+  type RoomLink,
+  type SessionHere,
+  takeOut,
+  unreadSentence,
+} from "@/lib/people/sessions";
+import { useSessionsRead } from "@/lib/people/use-sessions";
+import { accountsStore } from "@/lib/stores/accounts";
 import {
   type CompanionState,
   chooseShelf,
@@ -57,7 +76,21 @@ export interface CompanionGo {
   settings(): null;
 }
 
+/** The sessions of the rows' projects, and what a person does with what they list. */
+export interface CompanionSessions {
+  /** By the project's key, never its id: another environment may have that id too. */
+  of: Readonly<Record<string, ProjectLinks>>;
+  /** The drives whose sessions could not be read. */
+  unread: readonly string[];
+  /** Who the person is in a room, by account: said where two of their accounts are in one. */
+  account(accountId: string): string;
+  room(room: RoomRef): void;
+  takeOut: typeof takeOut;
+}
+
 export interface CompanionPlaceState extends Omit<CompanionState, "wanted" | "told"> {
+  /** Absent until they were read. */
+  sessions?: CompanionSessions | null;
   /** The drives' sessions folders. */
   folders: readonly DriveFolder[];
   /** What Messages says now; `null` while it is not on the map. */
@@ -157,6 +190,108 @@ function actsOf(
   return acts;
 }
 
+const joined = (...parts: (string | null)[]) => parts.filter(Boolean).join(" · ");
+
+/** What a list's entry can do, whether it leads anywhere or not. */
+const outAct = (
+  { session, written }: RoomLink | PersonLink,
+  key: "rooms" | "people",
+  leads: boolean,
+  go: CompanionSessions,
+): PlaceAct[] => [
+  { id: "out", label: "Take out", run: () => go.takeOut(session, key, written, leads) },
+];
+
+/** A room a session lists: once for each account of the person's that is in it. */
+function roomRows(link: RoomLink, id: string, go: CompanionSessions): PlaceRow[] {
+  const { session, written, at } = link;
+  const address = asWritten(at?.uri ?? written);
+  const row = {
+    inset: true,
+    icon: "mail" as const,
+    drive: { domain: session.domain },
+  };
+  if (at === null || at.rooms.length === 0) {
+    const why =
+      at === null
+        ? "keeper could not look this room up now"
+        : at.uri === null
+          ? "This is no room's address"
+          : "In none of your accounts";
+    return [{ ...row, id, title: address, detail: why, acts: outAct(link, "rooms", false, go) }];
+  }
+  return at.rooms.map(({ accountId, roomId, name, network }) => ({
+    ...row,
+    id: `${id}:${accountId}`,
+    title: name,
+    // A name is what the room says; the address is what the README says.
+    detail: joined(network, at.rooms.length > 1 ? go.account(accountId) : null, address),
+    target: { to: "elsewhere", run: () => go.room({ accountId, roomId }) },
+    acts: outAct(link, "rooms", true, go),
+  }));
+}
+
+function personRow(link: PersonLink, id: string, go: CompanionSessions): PlaceRow {
+  const { session, written } = link;
+  const path = asWritten(written);
+  const leads = link.state === "here";
+  const row = {
+    id,
+    inset: true,
+    icon: "person" as const,
+    drive: { domain: session.domain },
+    acts: outAct(link, "people", leads, go),
+  };
+  if (link.state !== "here") {
+    const why = {
+      gone: `Not found in ${session.domain}`,
+      outside: `Not followed: this is no path inside ${session.domain}`,
+      unread: `keeper could not look in ${session.domain} now`,
+    }[link.state];
+    return { ...row, title: path, detail: why };
+  }
+  return {
+    ...row,
+    title: link.name,
+    detail: joined(path, link.link === null ? "Not on the map yet" : null),
+    target: link.link === null ? undefined : { to: "node", link: link.link },
+  };
+}
+
+/** What the sessions of project `key` list, as rows of the conversation above them. */
+function linkRows(key: string, links: ProjectLinks, go: CompanionSessions): PlaceRow[] {
+  const id = (list: string, session: SessionHere, at: number) =>
+    `session:${key}:${list}:${session.node}:${at}`;
+  const rows = [
+    ...links.rooms.flatMap((link, at) => roomRows(link, id("rooms", link.session, at), go)),
+    ...links.people.map((link, at) => personRow(link, id("people", link.session, at), go)),
+  ];
+  if (links.more === 0) return rows;
+  const [{ domain, node }] = links.sessions;
+  return [
+    ...rows,
+    {
+      id: `session:${key}:more`,
+      inset: true,
+      icon: "file",
+      title: `${links.more.toLocaleString()} more in the README`,
+      target: { to: "node", link: nodeLink(domain, node) },
+    },
+  ];
+}
+
+/** What the place's stone says of a session, and the edge that joins them. */
+const WORKS_IN = "Works in";
+const sessionLink = ({ domain, node, title, folder, active, stone }: SessionHere): PlaceLink => ({
+  id: `session:${domain}:${node}`,
+  verb: WORKS_IN,
+  title,
+  detail: joined(active ? null : "Archived", folder === title ? null : folder) || null,
+  icon: "folder",
+  drive: { domain },
+  target: { to: "node", link: stone },
+});
+
 /** Whether there is a place: the companion is connected, or was until it stopped. */
 function companionHere({
   on,
@@ -201,10 +336,17 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
   const page = shelf === "active" ? active : other?.shelf === shelf ? other.page : null;
   const failed = shelf === "active" || other?.shelf !== shelf ? null : other.failed;
   const saves = history !== "not_chosen";
-  const rows = (page?.rows ?? []).map((row): PlaceRow => {
+  const threads = page?.rows ?? [];
+  const sessions = state.sessions ?? null;
+  /** The projects whose first conversation was met: what their sessions list stands under that one. */
+  const met = new Set<string>();
+  const rows = threads.flatMap((row): PlaceRow[] => {
+    const { key } = row.project;
+    const links = met.has(key) ? undefined : sessions?.of[key];
+    met.add(key);
     const folder = row.project.title.trim() || row.project.folder;
     const detail = [says(row, nowMs), folder, row.pinned ? "Pinned" : null];
-    return {
+    const thread: PlaceRow = {
       id: `thread:${row.id}`,
       title: row.title.trim() || "Untitled conversation",
       detail: detail.filter(Boolean).join(" · ") || null,
@@ -215,7 +357,17 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
       target: up ? { to: "elsewhere", run: () => go.open(row.id) } : undefined,
       acts: actsOf(row, up, saves, acting.includes(row.id), go),
     };
+    return links === undefined || sessions === null
+      ? [thread]
+      : [thread, ...linkRows(key, links, sessions)];
   });
+  const workedIn = [
+    ...new Map(
+      [...met]
+        .flatMap((key) => sessions?.of[key]?.sessions ?? [])
+        .map((session) => [session.stone, session]),
+    ).values(),
+  ];
 
   const acts: PlaceAct[] = [];
   const stopped = connected && reason !== null && NOT_SAVING.includes(reason);
@@ -237,9 +389,10 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
     // The rows stand though they could not be read again, or no further.
     rows.length > 0 ? failed : null,
     active !== null && !up ? `This list was read ${formatDraftAge(active.asOfMs, nowMs)}.` : null,
-    page !== null && rows.length > 0 && held > rows.length
-      ? `The first ${rows.length.toLocaleString()} of ${held.toLocaleString()}.`
+    page !== null && threads.length > 0 && held > threads.length
+      ? `The first ${threads.length.toLocaleString()} of ${held.toLocaleString()}.`
       : null,
+    sessions !== null && sessions.unread.length > 0 ? unreadSentence(sessions.unread) : null,
   ].filter((part) => part !== null);
 
   return {
@@ -279,8 +432,8 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
             : shelf === "settled"
               ? "Nothing is settled yet."
               : "Nothing is archived yet."),
-      links:
-        state.messages === null
+      links: [
+        ...(state.messages === null
           ? []
           : [
               {
@@ -288,13 +441,15 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
                 verb: "People write in",
                 title: "Messages",
                 detail: state.messages,
-                icon: "mail",
-                target: { to: "place", id: MESSAGES },
+                icon: "mail" as const,
+                target: { to: "place" as const, id: MESSAGES },
               },
-            ],
+            ]),
+        ...workedIn.map(sessionLink),
+      ],
       note: note.length === 0 ? null : note.join(" "),
     },
-    ties: [],
+    ties: workedIn.map(({ stone }) => ({ link: stone, verb: WORKS_IN })),
   };
 }
 
@@ -326,6 +481,32 @@ const go: CompanionGo = {
     return null;
   },
 };
+
+const linksDone = {
+  account: (accountId: string) =>
+    accountsStore.getState().accounts.find((one) => one.accountId === accountId)?.userId ??
+    accountId,
+  room: openRoom,
+  takeOut,
+} satisfies Omit<CompanionSessions, "of" | "unread">;
+
+/**
+ * What the sessions of `keys` lead to, read while a person can see the place: when it comes in sight,
+ * and when `moved` says that a drive's graph did.
+ */
+function useProjectSessions(
+  keys: readonly string[],
+  seen: boolean,
+  moved: number,
+): CompanionSessions | null {
+  const asked = keys.join("\n");
+  const read = useMemo(
+    () => (seen && moved > 0 && asked !== "" ? () => projectLinks(asked.split("\n")) : null),
+    [asked, seen, moved],
+  );
+  const { found } = useSessionsRead(read);
+  return useMemo(() => found && { ...found, ...linksDone }, [found]);
+}
 
 /** How often an age is said anew. */
 const AGE_EVERY_MS = 30_000;
@@ -360,7 +541,19 @@ export function CompanionPlace() {
   );
   const seen = useSeen(ID);
   const here = companionHere({ on, status, active });
-  const { folders } = useDriveFolders(here ? findSessionsFolders : null);
+  // The drives' folders are found again whenever a drive's graph moved, and so are the sessions.
+  const [moved, setMoved] = useState(0);
+  const findFolders = useCallback(async () => {
+    const found = await findSessionsFolders();
+    setMoved((n) => n + 1);
+    return found;
+  }, []);
+  const { folders } = useDriveFolders(here ? findFolders : null);
+  const keys = useMemo(() => {
+    const rows = [...(active?.rows ?? []), ...(other?.page?.rows ?? [])];
+    return [...new Set(rows.map(({ project }) => project.key))].sort();
+  }, [active, other]);
+  const sessions = useProjectSessions(keys, here && seen, moved);
   const nowMs = useNow(here && seen && active?.live !== true);
 
   // Coming to the map is asking whether there is a place; so is connecting in Settings over it.
@@ -401,11 +594,12 @@ export function CompanionPlace() {
         archived,
         acting,
         folders,
+        sessions,
         messages,
         nowMs,
         go,
       }),
-    [on, status, active, shelf, other, archived, acting, folders, messages, nowMs],
+    [on, status, active, shelf, other, archived, acting, folders, sessions, messages, nowMs],
   );
   useEffect(() => publishPlace(ID, vm), [vm]);
   useEffect(() => () => publishPlace(ID, null), []);

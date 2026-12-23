@@ -17,11 +17,15 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   companionOpen: vi.fn(async () => true),
   filesReadonlyList: vi.fn(),
   filesReadonlyRoots: vi.fn(async () => []),
+  filesReadonlyGet: vi.fn(async () => undefined),
+  filesReadonlyText: vi.fn(),
   filesRoles: vi.fn(),
   frontendErrorReport: vi.fn(async () => undefined),
   wireSettingsGet: vi.fn(),
   wireSettingsSet: vi.fn(),
 }));
+vi.mock("@/lib/ipc/messenger/addresses", () => ({ roomsAt: vi.fn() }));
+vi.mock("@/lib/ipc/messenger/session-links", () => ({ sessionLinksEdit: vi.fn() }));
 
 import { toast } from "sonner";
 import { CompanionSection } from "@/components/companion/companion-section";
@@ -32,15 +36,27 @@ import {
   companionOpen,
   filesReadonlyList,
   filesReadonlyRoots,
+  filesReadonlyText,
   filesRoles,
+  type InboxRoomVm,
   wireSettingsGet,
   wireSettingsSet,
 } from "@/lib/ipc/client";
 import type { CompanionReason } from "@/lib/ipc/gen/CompanionReason";
+import { roomsAt } from "@/lib/ipc/messenger/addresses";
+import { sessionLinksEdit } from "@/lib/ipc/messenger/session-links";
 import { openKeeperLink } from "@/lib/links/open-link";
+import {
+  type PersonLink,
+  type ProjectLinks,
+  type RoomLink,
+  resetSessionLinksForTest,
+  type SessionHere,
+} from "@/lib/people/sessions";
 import { resetCompanionForTest } from "@/lib/stores/companion";
 import { homeStore } from "@/lib/stores/hidden-views";
 import { primaryViewStore } from "@/lib/stores/primary-view";
+import { roomsStore } from "@/lib/stores/rooms";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { homeVm } from "@/test/home-vm";
 import {
@@ -51,10 +67,18 @@ import {
   companionStatus,
   companionThread,
 } from "../../../dev/companion-fixture";
+import { roomsAtFake } from "../../../dev/messenger/addresses";
+import {
+  editFake,
+  type FakeDocument,
+  sessionDrives,
+  sessionReadme,
+} from "../../../dev/messenger/session-links";
 import {
   type CompanionGo,
   CompanionPlace,
   type CompanionPlaceState,
+  type CompanionSessions,
   companionVm,
   LOOK_AGAIN_MS,
 } from "./companion";
@@ -257,6 +281,164 @@ describe("what Companion says", () => {
   });
 });
 
+describe("what a conversation's session leads to", () => {
+  const session: SessionHere = {
+    domain: "harbor",
+    drive: "harbor",
+    node: "n-readme",
+    title: "Harbor plan",
+    active: true,
+    rooms: [],
+    people: [],
+    projects: ["env-fixture/harbor"],
+    folder: "2026-12-20-harbor",
+    stone: "keeper://d/harbor/node/n-harbor",
+  };
+  const at = (written: string, rooms: number, uri: string | null = written): RoomLink => ({
+    session,
+    written,
+    at: {
+      address: written,
+      uri,
+      rooms: Array.from({ length: rooms }, (_, index) => ({
+        accountId: `acct${index}`,
+        roomId: "!pier:h",
+        name: "Pier",
+        network: "Slack",
+        members: 3,
+      })),
+    },
+  });
+  const linked = (parts: Partial<ProjectLinks>, more: Partial<CompanionSessions> = {}) => ({
+    of: {
+      "env-fixture/harbor": { sessions: [session], rooms: [], people: [], more: 0, ...parts },
+    },
+    unread: [],
+    account: (id: string) => `@${id}:h`,
+    room: vi.fn(),
+    takeOut: vi.fn(async () => null),
+    ...more,
+  });
+  const words = (place: PlaceVm) =>
+    place.face.rows.map(({ title, detail, inset }) => [inset === true, title, detail]);
+
+  it("lists three rooms under it, says which one is unknown, and opens the others", () => {
+    const sessions = linked({
+      rooms: [
+        at("matrix:roomid/pier:h", 1),
+        at("matrix:roomid/away:h", 0),
+        at("matrix:roomid/two:h", 2),
+      ],
+    });
+    const place = here({ active: companionPage([companionThread("a")]), sessions });
+    expect(words(place)).toEqual([
+      [false, "a", "Harbor plan"],
+      [true, "Pier", "Slack · matrix:roomid/pier:h"],
+      [true, "matrix:roomid/away:h", "In none of your accounts"],
+      [true, "Pier", "Slack · @acct0:h · matrix:roomid/two:h"],
+      [true, "Pier", "Slack · @acct1:h · matrix:roomid/two:h"],
+    ]);
+    const [, known, unknown] = place.face.rows;
+    expect(unknown.target).toBeUndefined();
+    // Nothing opened by itself.
+    expect(sessions.room).not.toHaveBeenCalled();
+    if (known.target?.to === "elsewhere") known.target.run();
+    expect(sessions.room).toHaveBeenCalledWith({ accountId: "acct0", roomId: "!pier:h" });
+    void unknown.acts?.[0].run();
+    expect(sessions.takeOut).toHaveBeenCalledWith(session, "rooms", "matrix:roomid/away:h", false);
+  });
+
+  it("shows a hostile address as it stands, and leads to none", () => {
+    const sessions = linked({
+      rooms: [at("#pier\u202E:h", 0, null), { session, written: "matrix:roomid/x:h", at: null }],
+    });
+    const place = here({ active: companionPage([companionThread("a")]), sessions });
+    expect(words(place).slice(1)).toEqual([
+      [true, "#pier⟨U+202E⟩:h", "This is no room's address"],
+      [true, "matrix:roomid/x:h", "keeper could not look this room up now"],
+    ]);
+    expect(place.face.rows.slice(1).map(({ target }) => target)).toEqual([undefined, undefined]);
+  });
+
+  it("leads to a person's note in the session's drive, and follows no path out of it", () => {
+    const person = (written: string, state: "gone" | "outside" | "unread"): PersonLink => ({
+      session,
+      written,
+      state,
+    });
+    const ana = { session, written: "20-people/ana.md", state: "here", name: "Ana" } as const;
+    const place = here({
+      active: companionPage([companionThread("a")]),
+      sessions: linked({
+        people: [
+          { ...ana, link: "keeper://d/harbor/node/n-ana" },
+          { ...ana, link: null },
+          person("20-people/bo.md", "gone"),
+          person("../family/20-people/ana.md", "outside"),
+          person("20-people/cy.md", "unread"),
+        ],
+        more: 7,
+      }),
+    });
+    expect(words(place).slice(1)).toEqual([
+      [true, "Ana", "20-people/ana.md"],
+      [true, "Ana", "20-people/ana.md · Not on the map yet"],
+      [true, "20-people/bo.md", "Not found in harbor"],
+      [true, "../family/20-people/ana.md", "Not followed: this is no path inside harbor"],
+      [true, "20-people/cy.md", "keeper could not look in harbor now"],
+      [true, "7 more in the README", undefined],
+    ]);
+    expect(place.face.rows.slice(1).map(({ target }) => target)).toEqual([
+      { to: "node", link: "keeper://d/harbor/node/n-ana" },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { to: "node", link: "keeper://d/harbor/node/n-readme" },
+    ]);
+  });
+
+  it("stands under the project's first conversation, by the project's key and never its id", () => {
+    const far = { ...companionProject("harbor", "Harbor plan", "harbor"), key: "env-far/harbor" };
+    const rows = [
+      companionThread("far", { project: far }),
+      companionThread("a"),
+      companionThread("b"),
+    ];
+    const counts = { active: 5, settled: 0, archived: 0 };
+    const place = here({
+      active: companionPage(rows, { counts }),
+      sessions: linked({ rooms: [at("matrix:roomid/pier:h", 1)] }, { unread: ["family"] }),
+    });
+    expect(place.face.rows.map(({ title }) => title)).toEqual(["far", "a", "Pier", "b"]);
+    // What is counted is conversations.
+    expect(place.face.note).toBe(
+      "The first 3 of 5. keeper could not read every session of family.",
+    );
+  });
+
+  it("joins the place and each session of its rows by an edge", () => {
+    const sessions = linked({});
+    const place = here({
+      active: companionPage([companionThread("a"), companionThread("b")]),
+      messages: "All quiet",
+      sessions,
+    });
+    expect(place.face.links.map(({ id }) => id)).toEqual(["messages", "session:harbor:n-readme"]);
+    expect(place.face.links[1]).toMatchObject({
+      verb: "Works in",
+      title: "Harbor plan",
+      detail: "2026-12-20-harbor",
+      drive: { domain: "harbor" },
+      target: { to: "node", link: session.stone },
+    });
+    expect(place.ties).toEqual([{ link: session.stone, verb: "Works in" }]);
+    // No conversation of its project is in sight: no edge.
+    const ferry = companionThread("c", { project: companionProject("ferry", "Ferry", "ferry") });
+    expect(here({ active: companionPage([ferry]), sessions }).ties).toEqual([]);
+  });
+});
+
 describe("Companion's stone", () => {
   const stone = (place: PlaceVm) =>
     render(
@@ -354,6 +536,7 @@ describe("the Companion feed", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     calls = [];
+    vi.mocked(roomsAt).mockReset();
     resetCompanionForTest();
     vi.mocked(companionOpen).mockClear().mockResolvedValue(true);
     vi.mocked(filesReadonlyRoots).mockResolvedValue([]);
@@ -422,6 +605,94 @@ describe("the Companion feed", () => {
     ]);
     // After Messages, and before what is keeper's own.
     expect(publishedStore.getState().places.map(({ id }) => id)).toEqual(["messages", "companion"]);
+  });
+
+  /** The drives of `documents` beside the companion of `scene`. */
+  const connectOver = (scene: string, ...documents: FakeDocument[]) => {
+    const companion = connect(scene);
+    const drives = sessionDrives(documents);
+    let moved = () => {};
+    resetCoreClientForTest({
+      call: (operation: string, input: unknown) => {
+        if (operation.startsWith("companion.")) return companion.call(operation, input);
+        return drives.call(operation, input);
+      },
+      watch: (_operation: string, _input: unknown, { onEvent }: { onEvent(): void }) => {
+        moved = onEvent;
+        return { started: Promise.resolve(), stop() {} };
+      },
+    } as unknown as CoreClient);
+    vi.mocked(filesReadonlyText).mockImplementation(drives.text);
+    vi.mocked(filesReadonlyList).mockResolvedValue({
+      queued: null,
+      entries: [],
+    } as unknown as Awaited<ReturnType<typeof filesReadonlyList>>);
+    vi.mocked(sessionLinksEdit).mockImplementation(async (...edit) => editFake(...edit));
+    vi.mocked(roomsAt).mockImplementation(async (addresses) =>
+      roomsAtFake(
+        [
+          { accountId: "acct", roomId: "!pier:h", displayName: "Pier", network: null },
+        ] as InboxRoomVm[],
+        addresses,
+      ),
+    );
+    resetSessionLinksForTest();
+    return { drives, move: () => moved() };
+  };
+  const HARBOR = "60-sessions/active/2026-12-20-harbor/README.md";
+  const readme = (rooms: string[]) =>
+    sessionReadme("harbor", "active/2026-12-20-harbor", {
+      t3_projects: ["env-fixture/harbor"],
+      rooms,
+    });
+  const inset = () => place()?.face.rows.flatMap((row) => (row.inset ? [row.title] : [])) ?? [];
+
+  it("reads the sessions of its rows while somebody looks, and again when a drive moved", async () => {
+    vi.mocked(filesReadonlyRoots).mockResolvedValue([
+      { domain: "harbor", drive: "harbor" },
+    ] as Awaited<ReturnType<typeof filesReadonlyRoots>>);
+    vi.mocked(filesRoles).mockResolvedValue({});
+    const { drives, move } = connectOver("on", readme(["matrix:roomid/pier:h"]));
+    render(<CompanionPlace />);
+    await later(60_000);
+    expect(inset()).toEqual([]);
+    expect(drives.calls.some(({ operation }) => operation === "graph.cypher")).toBe(false);
+    act(() => showPlaces(["companion"]));
+    await later();
+    expect(inset()).toEqual(["Pier"]);
+    expect(place()?.ties).toHaveLength(1);
+
+    const [row] = place()?.face.rows.filter((one) => one.inset) ?? [];
+    if (row.target?.to === "elsewhere") row.target.run();
+    expect(roomsStore.getState().selected).toEqual({ accountId: "acct", roomId: "!pier:h" });
+    primaryViewStore.getState().setView("graph");
+
+    // The person takes it out: one key changes, and the row goes.
+    await act(async () => {
+      expect(await row.acts?.[0].run()).toBeNull();
+    });
+    await later();
+    expect(drives.at(HARBOR)).toContain("rooms: []");
+    expect(inset()).toEqual([]);
+
+    // Another device adds one, and the graph says so.
+    await drives.call("graph.edit", {
+      target: { domain: "harbor" },
+      edit: { node_id: `n:harbor:${HARBOR}`, text: readme(["matrix:roomid/away:h"]).text },
+    });
+    act(move);
+    await later(10_000);
+    expect(inset()).toEqual(["matrix:roomid/away:h"]);
+  });
+
+  it("asks nothing of the sessions while the companion is off", async () => {
+    const { drives } = connectOver("off", readme(["matrix:roomid/pier:h"]));
+    render(<CompanionPlace />);
+    act(() => showPlaces(["companion"]));
+    await later(120_000);
+    expect(place()).toBeUndefined();
+    expect(drives.calls).toEqual([]);
+    expect(roomsAt).not.toHaveBeenCalled();
   });
 
   it("opens the companion window at a row and at a new conversation, and says when it did not", async () => {
