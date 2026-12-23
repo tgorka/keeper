@@ -23,6 +23,8 @@
 //!   here can read is then downloaded as it is met ([`settings`]), so 3.1's streams
 //!   re-render UTD rows for free.
 
+use std::time::Duration;
+
 use futures_util::StreamExt;
 use matrix_sdk::encryption::recovery::{RecoveryError, RecoveryState};
 use matrix_sdk::encryption::secret_storage::{DecryptionError, SecretStorageError};
@@ -122,6 +124,24 @@ pub(crate) fn settings() -> EncryptionSettings {
     }
 }
 
+/// The longest a sign-out waits for [`last_keys`].
+const LAST_KEYS: Duration = Duration::from_secs(5);
+
+/// Give the backup the keys it does not have yet, before a sign-out deletes them
+/// here. The SDK sends them on when a sync brings something for the encryption, so the
+/// key of what the person said last may be on this device alone. Best effort and
+/// bounded: signing out works without a server too.
+pub(crate) async fn last_keys(client: &Client, account_id: &str) {
+    let backups = client.encryption().backups();
+    if !backups.are_enabled().await {
+        return;
+    }
+    let sent = tokio::time::timeout(LAST_KEYS, backups.wait_for_steady_state()).await;
+    if !matches!(sent, Ok(Ok(()))) {
+        tracing::warn!(account_id = %account_id, "the last keys did not reach the backup before the sign-out");
+    }
+}
+
 /// Enable server-side key backup + secret storage, returning the base58 recovery
 /// key *once* (Story 3.3, FR-14). This is the deliberate boundary exception: the
 /// returned key is meant for the human to save and is shown once in `mono`.
@@ -180,10 +200,11 @@ mod tests {
     use serde_json::{json, Value};
 
     use matrix_sdk::config::SyncSettings;
+    use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 
     use super::*;
     use crate::account::tests::homeserver::{
-        message, restore as sign_in, room_state, sync, BEN, ME,
+        message, restore as sign_in, room_state, state, sync, BEN, ME,
     };
     use crate::forges::testing::{self, Reply};
 
@@ -200,7 +221,8 @@ mod tests {
     }
 
     /// A server that keeps an account's data and one identity for it, `held` from
-    /// the start when given, and no backup yet. Its one room holds [`sealed`].
+    /// the start when given, and no backup yet. Its one room is encrypted and holds
+    /// [`sealed`].
     fn server(held: Option<Value>) -> testing::Fake {
         let data: Mutex<HashMap<String, String>> = Mutex::default();
         let identity = Mutex::new(held);
@@ -237,8 +259,20 @@ mod tests {
                     }
                 }
                 ("GET", None) if path.ends_with("/sync") => {
-                    let state = room_state(BEN);
-                    return ok(sync(1, "!r:h", state, vec![sealed()], false));
+                    let mut held = room_state(BEN);
+                    let sealing = json!({ "algorithm": "m.megolm.v1.aes-sha2" });
+                    held.push(state("m.room.encryption", "", BEN, sealing, 5));
+                    return ok(sync(1, "!r:h", held, vec![sealed()], false));
+                }
+                ("GET", None) if path.ends_with("/members") => {
+                    let people = room_state(BEN).split_off(1);
+                    return ok(json!({ "chunk": people }));
+                }
+                ("PUT", None) if path.contains("/send/") => {
+                    return ok(json!({ "event_id": "$sent:h" }));
+                }
+                ("PUT", None) if path.ends_with("/room_keys/keys") => {
+                    return ok(json!({ "count": 1, "etag": "1" }));
                 }
                 ("POST", None) if path.ends_with("/keys/upload") => {
                     return ok(json!({ "one_time_key_counts": { "signed_curve25519": 50 } }));
@@ -303,7 +337,7 @@ mod tests {
 
         let client = signed_in(&server).await;
         client.event_cache().subscribe().expect("the event cache");
-        let settings = SyncSettings::default().timeout(std::time::Duration::ZERO);
+        let settings = SyncSettings::default().timeout(Duration::ZERO);
         client.sync_once(settings).await.expect("sync");
         let room = client.joined_rooms().remove(0);
         let (_cache, _handles) = room.event_cache().await.expect("the room's");
@@ -315,11 +349,35 @@ mod tests {
         assert!(!asked(), "no backup is open yet");
 
         restore(&client, &key).await.expect("restored");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while !asked() {
             assert!(std::time::Instant::now() < deadline, "no key was asked for");
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// What the person said last is sealed with a key only this device has; it is in
+    /// the backup before the account is signed out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_key_of_the_last_message_reaches_the_backup() {
+        let server = server(None);
+        let client = signed_in(&server).await;
+        last_keys(&client, "acct").await;
+        enable(&client).await.expect("enabled");
+        let settings = SyncSettings::default().timeout(Duration::ZERO);
+        client.sync_once(settings).await.expect("sync");
+        let room = client.joined_rooms().remove(0);
+        let last = RoomMessageEventContent::text_plain("goodbye");
+        room.send(last).await.expect("sent");
+        let kept = || {
+            let mut seen = server.requests();
+            seen.retain(|seen| seen.method == "PUT" && seen.path.ends_with("/room_keys/keys"));
+            seen.iter()
+                .any(|seen| seen.json()["rooms"]["!r:h"].is_object())
+        };
+        assert!(!kept(), "nothing had it sent on yet");
+        last_keys(&client, "acct").await;
+        assert!(kept());
     }
 
     /// An account that has an identity, made by another device of the person's,

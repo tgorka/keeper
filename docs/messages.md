@@ -243,6 +243,9 @@ key it shows once. An account nobody used in another client has no signing ident
 incomplete and asks for the very key it gave. So that identity is made here, with the backup and not at sign-in; an account
 that has one keeps it. A server that wants the password again for it says so in the log, and the backup is made without.
 
+Signing out gives the backup the keys it lacks before they are deleted here (`last_keys`, at most five seconds, and none of
+it without a server): the key of what the person said last may be on that device alone.
+
 *Restore* takes that key on another device. A message the device cannot read then has its key fetched from the backup when
 it is met (`settings` in `backup.rs`), one after another; the SDK by itself fetches none.
 

@@ -5961,6 +5961,10 @@ impl AccountManager {
     /// a pusher, like everything the homeserver stores, are the homeserver's
     /// to keep.
     ///
+    /// With a key backup on, the keys it lacks go to it first
+    /// ([`backup::last_keys`]): they are deleted here, and what the person said last
+    /// could be read nowhere again.
+    ///
     /// `shutdown` runs *first* among the teardown so the SDK's SQLite handles
     /// are released before the store dir is removed, and it is a no-op when
     /// the account was never activated (restored-but-never-subscribed).
@@ -5987,6 +5991,13 @@ impl AccountManager {
                     "push: this phone's pusher could not be removed before signing out"
                 );
             }
+        }
+        let live = {
+            let accounts = self.accounts.lock().await;
+            accounts.get(account_id).map(|held| held.client.clone())
+        };
+        if let Some(client) = live {
+            backup::last_keys(&client, account_id).await;
         }
         // The sign-out's teardown begins (R516, review R102L6-01): every
         // lifetime of the account ends now, and none opens until it is over —
