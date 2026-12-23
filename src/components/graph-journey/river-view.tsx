@@ -32,6 +32,7 @@ import "./river.css";
 import "./river-controls.css";
 import "./river-search.css";
 import "./places/places.css";
+import "./places/keep-search.css";
 import {
   AppWindow,
   BookOpen,
@@ -98,7 +99,6 @@ import { ALL_DRIVES, type Atlas, driveKey, type Place, type SearchHit } from "./
 import { Breadcrumb, pathLabel } from "./breadcrumb";
 import {
   menuPoint,
-  RiverContextMenu,
   type RiverMenuEntry,
   type RiverMenuState,
   wantsNativeContextMenu,
@@ -134,7 +134,6 @@ import { type Flag, PinButton, PlaceFlags, ReplaceFlag } from "./places/flags";
 import { FreshSwitch, useFreshHits } from "./places/fresh-hits";
 import { PlaceGlyph } from "./places/icons";
 import { useInspectorHeight } from "./places/inspector-height";
-import { KeepSearch } from "./places/keep-search";
 import {
   askedFor,
   type KeptAnswer,
@@ -168,6 +167,8 @@ import {
   came,
   FEATURE_STONE,
   RELATION_NOTE,
+  RIVER_MENU,
+  SEARCH_ANSWER,
   usePressed,
   WATER_INSPECTOR,
 } from "./pressed";
@@ -181,19 +182,11 @@ import {
 } from "./river-edges";
 import { type KeptTops, NO_TOPS, RiverStoneFace } from "./river-stone-face";
 import { SearchBar, type SearchBarHandle } from "./search-bar";
+import { answerTitle, foundIn, hitTitle, SEARCH_STONE, SEARCH_STONE_VM } from "./search-found";
 import type { SearchQuestion } from "./search-question";
 import { useBarRoom } from "./search-room";
-import {
-  answerTitle,
-  FileInspector,
-  foundIn,
-  hitTitle,
-  SEARCH_STONE,
-  SEARCH_STONE_VM,
-  SearchStone,
-} from "./search-stone";
 import type { JourneyShell } from "./shell-port";
-import { Spike } from "./spike.tsx";
+import { LaterSpike } from "./spike-later";
 import { Stone, type StonePlace } from "./stone";
 import { type Ambience, useAmbience } from "./use-ambience";
 import { type Finder, type FinderHit, useFinder } from "./use-finder";
@@ -305,6 +298,8 @@ function syntheticChildStone(
 
 /** What the map needs to stand an answer in the river. */
 interface FoundProps {
+  /** What an answer stands on, once something was asked. */
+  answerStone: ReturnType<typeof SEARCH_ANSWER.get>;
   /** The answer that stands; `null` leaves the current stone in the river. */
   found: SearchAnswer | null;
   search: SearchState;
@@ -449,7 +444,7 @@ function JourneyMap(
     onBankShown,
     cameFrom,
   } = props;
-  const { feature } = props;
+  const { answerStone, feature } = props;
   /** An answer stands before a feature's stone, as it does before the current one. */
   const place = found === null && feature !== null ? props.place : null;
   const depth = Math.max(frame.path.length, 1);
@@ -1000,8 +995,8 @@ function JourneyMap(
         {ambience.motion && riverBounds && <RiverRipples bounds={riverBounds} />}
         <ul className="journey-stones" aria-label="Stones">
           {placed.map(({ stone, place: at, slot }) =>
-            at === "river" && found !== null ? (
-              <SearchStone
+            at === "river" && found !== null && answerStone !== null ? (
+              <answerStone.SearchStone
                 key={stone.node.id}
                 answer={found}
                 waiting={search.waiting}
@@ -1230,7 +1225,7 @@ function JourneyMap(
             </div>
           )}
         {size.width > 630 && (
-          <Spike
+          <LaterSpike
             scene={id}
             focus={frame.focus}
             width={size.width}
@@ -1472,6 +1467,11 @@ export default function RiverView({
   });
   const modalOpen = openLeaf !== null || (actionDialog !== null && ActionDialog !== null);
   const [contextMenu, setContextMenu] = useState<RiverMenuState | null>(null);
+  const RiverMenu = usePressed(RIVER_MENU, contextMenu !== null, {
+    close: () => setContextMenu(null),
+    refuse: (sentence) => setRefusal(sentence),
+    until: "press",
+  });
   const viewRef = useRef<HTMLElement>(null);
   const mapRef = useRef<HTMLElement>(null);
   /**
@@ -1508,7 +1508,15 @@ export default function RiverView({
   const readFrom = Object.keys(frame?.revisions ?? {})
     .sort()
     .join("\n");
-  const search = useSearch(atlas, shown.hidden, river.tick, readFrom);
+  const stoneCame = SEARCH_ANSWER.get() !== null;
+  const search = useSearch(atlas, shown.hidden, river.tick, readFrom, stoneCame);
+  const answerStone = usePressed(SEARCH_ANSWER, search.waiting, {
+    refuse: (sentence) => {
+      setRefusal(sentence);
+      // What they wrote stays in the bar: Enter asks it again.
+      if (sentence !== null) search.stop();
+    },
+  });
   // Light, water, lanterns and the calico (journey E02 S5). Motion off — reduced motion at start,
   // or the person's toggle — is K0 → K2 at once too (EXPERIENCE.md › Keyframes): the CSS reads
   // `data-motion`.
@@ -2279,8 +2287,9 @@ export default function RiverView({
       onCancel={pinning.cancel}
     />
   );
-  const keepControl = found !== null && port !== undefined && places.doc !== null && (
-    <KeepSearch
+  const canKeep = port !== undefined && places.doc !== null;
+  const keepControl = found !== null && answerStone !== null && canKeep && (
+    <answerStone.KeepSearch
       question={found.question}
       kept={keptHere}
       pinned={keptHere !== null && places.slotOf({ kind: "search", id: keptHere.id }) >= 0}
@@ -3859,6 +3868,7 @@ export default function RiverView({
                   }
                   onFlagMenu={openFlagMenu}
                   place={placeHere}
+                  answerStone={answerStone}
                   feature={feature}
                   onlyFresh={walk.standing?.onlyFresh ?? false}
                   onOnlyFresh={walk.setOnlyFresh}
@@ -3951,8 +3961,8 @@ export default function RiverView({
                 />
               )}
             </nav>
-            {inspectorOpen && picked !== null && picked.placed === null && (
-              <FileInspector
+            {answerStone !== null && inspectorOpen && picked !== null && picked.placed === null && (
+              <answerStone.FileInspector
                 hit={picked}
                 canOpen={canOpenFound(picked)}
                 onOpen={() => openFound(picked)}
@@ -4013,7 +4023,9 @@ export default function RiverView({
               )}
           </div>
         </div>
-        <RiverContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
+        {RiverMenu !== null && (
+          <RiverMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
+        )}
         {/* Outside the map: a key or a press on the note is the note's. */}
         {related !== null && RelationNote !== null && (
           <RelationNote

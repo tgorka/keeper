@@ -19,12 +19,13 @@
  *   which says on the map what keeper's features do. Minus every chunk an entry loads statically, and
  *   what both bring counted once. Until `src/components/graph-journey/` exists (journey E02 S2) it
  *   prints "no journey chunk yet"; once it exists, either chunk missing fails;
- * - what only a press loads (the Cypher panel, the inspector, a file's viewer): every other dynamic
- *   chunk of that folder, each by name with what it brings beside the river, against 30 KB. A person
- *   who never writes a query does not wait for the panel, and it cannot grow unseen;
- * - what comes by itself once the map has drawn (`AFTER_MAP`: a place's feed behind `laterFeed`, and what
- *   finds the modules' nodes), each by name with what it brings beside the river, against 30 KB: it does
- *   not hold the map up, and it cannot grow unseen either;
+ * - what only a press loads (the Cypher panel, the inspector, a menu, the stone of an answer, a file's
+ *   viewer): every other dynamic chunk of that folder, each by name with what it brings beside the
+ *   river, against 30 KB. A person who never writes a query does not wait for the panel, and it cannot
+ *   grow unseen;
+ * - what comes by itself once the map has drawn (`AFTER_MAP`: a place's feed behind `laterFeed`, what
+ *   finds the modules' nodes, and Spike), each by name with what it brings beside the river, against
+ *   30 KB: it does not hold the map up, and it cannot grow unseen either;
  * - what such a chunk loads by an `import()` of its own from elsewhere, a library or another part of
  *   keeper: each by name and size, and only what `ELSEWHERE` below allows, with its reason. Anything
  *   else fails, so no weight leaves the count by moving out of the folder;
@@ -34,9 +35,10 @@
  *
  * What it cannot see: when an `import()` runs. It reads which chunk asks for which, so one the river
  * made by itself as it opens would be taken for a press's. There is none but those `AFTER_MAP` names,
- * whose tests (`later.test.tsx` and `module-nodes.test.tsx` in `src/lib/places`) hold them to come after
- * the map: whatever else the river loads without a press belongs in its own chunk, where it is counted.
- * A press's parts are loaded through `pressed.ts`, whose tests hold it to that.
+ * whose tests (`later.test.tsx` and `module-nodes.test.tsx` in `src/lib/places`, `spike-later.test.tsx`
+ * beside the river) hold them to come after the map: whatever else the river loads without a press
+ * belongs in its own chunk, where it is counted. A press's parts are loaded through `pressed.ts`, whose
+ * tests hold it to that.
  *
  * Run: bun run check:journey-chunks
  */
@@ -93,11 +95,12 @@ export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string 
   },
 ];
 
-/** What comes once the map has drawn, by the module `feeds.tsx` or what it holds asks for. */
+/** What comes once the map has drawn, by the module `feeds.tsx`, what it holds, or the river asks for. */
 export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
   { name: "Companion", module: /\/src\/lib\/places\/companion\.tsx$/ },
   { name: "People", module: /\/src\/lib\/places\/people\.tsx$/ },
   { name: "Modules' nodes", module: /\/src\/lib\/places\/follow-nodes\.ts$/ },
+  { name: "Spike", module: /\/src\/components\/graph-journey\/spike\.tsx$/ },
 ];
 
 const KB = 1024;
@@ -212,7 +215,10 @@ export function analyseJourneyChunks(
   }
 
   // What the river imports statically is in its own count, whatever its name.
-  const parts = chunks.filter((chunk) => !lazy.has(chunk.fileName) && holds(chunk, JOURNEY_FACADE));
+  const isLater = (chunk: ChunkFacts) => AFTER_MAP.some(({ module }) => holds(chunk, module));
+  const parts = chunks.filter(
+    (chunk) => !lazy.has(chunk.fileName) && holds(chunk, JOURNEY_FACADE) && !isLater(chunk),
+  );
   const pressed = parts
     .map((chunk) => {
       const gzipBytes = gzipped(brought([chunk], lazy).values());

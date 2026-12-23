@@ -6,7 +6,7 @@
  * drive change, the search chord, the debounce, row-edge anchoring and deselect.
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import type {
   GraphEditInput,
@@ -31,9 +31,13 @@ import {
   type RiverTransportOptions,
   riverTransport,
 } from "../../../dev/river-transport";
+import { RIVER_MENU } from "./pressed";
 import RiverView from "./river-view";
 
 const TARGET = { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain };
+
+// A menu comes with its press (`pressed.test.tsx`): here it is there at once.
+beforeAll(() => RIVER_MENU.load());
 
 function rig(options: RiverTransportOptions = {}): RiverTransport {
   const transport = riverTransport(options);

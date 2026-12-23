@@ -1,7 +1,7 @@
 /**
  * What only a press opens is loaded by that press (RJ/AD-13; `check:journey-chunks`): a feature's
- * stone, the inspector, the dialog that creates, renames and deletes, and the note about a
- * relationship. Nobody who only walks the river waits for them, and nothing loads them ahead of the
+ * stone, the inspector, the dialog that creates, renames and deletes, the note about a relationship,
+ * a menu, and the stone a search is answered on. Nobody who only walks the river waits for them, and nothing loads them ahead of the
  * press.
  *
  * Not `React.lazy`: what opens such a part has the rest of the view to answer to. The view renders
@@ -61,6 +61,14 @@ export const RELATION_NOTE = pressedPart("the note on this relationship", () =>
 
 /** A feature's own stone, its neighbours on the bank, and its strip on its folder's stone. */
 export const FEATURE_STONE = pressedPart("this feature", () => import("./places/place-stone"));
+
+/** The menu of whatever on the map was pressed for one. */
+export const RIVER_MENU = pressedPart("the menu", () =>
+  import("./river-menu").then((module) => module.RiverContextMenu),
+);
+
+/** The stone a search is answered on, and what can be done there: the first question loads it. */
+export const SEARCH_ANSWER = pressedPart("the answer", () => import("./search-stone"));
 
 const logPart = logFailure("journey.pressedPart");
 
