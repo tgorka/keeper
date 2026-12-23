@@ -145,6 +145,12 @@ impl Files {
             }
             Err(error) => error,
         };
+        // What came of it in part goes as the body would. A body that is here all
+        // the same is somebody's: a labelled file's never counts as held.
+        let there = self.cache().path(sought.content_id)?.is_file();
+        if there {
+            self.now_theirs(sought.content_id);
+        }
         // Its path is the person's: never in a log.
         tracing::debug!(entry = %sought.entry, "files: a file was not fetched");
         Ok(match after(&error, link()) {
@@ -217,20 +223,24 @@ impl Files {
         Ok(gone)
     }
 
-    /// Whether the cached body `content_id` is no more here.
+    /// Whether the cached body `content_id`, and what came of it in part, is no
+    /// more here.
     fn delete_body(&self, content_id: &str) -> bool {
-        let deleted = self.cache().path(content_id).map(std::fs::remove_file);
-        match deleted {
-            Ok(Ok(())) => true,
-            // It never came, or somebody emptied the cache.
-            Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Ok(Err(error)) => {
-                // It is tried again the next time, and holds up no other.
-                tracing::warn!(%error, "files: a body nothing needs is still here");
-                false
+        let Ok(body) = self.cache().path(content_id) else {
+            return true;
+        };
+        [body.with_extension("part"), body].iter().all(|file| {
+            match std::fs::remove_file(file) {
+                Ok(()) => true,
+                // It never came, or somebody emptied the cache.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(error) => {
+                    // It is tried again the next time, and holds up no other.
+                    tracing::warn!(%error, "files: a body nothing needs is still here");
+                    false
+                }
             }
-            Err(_) => true,
-        }
+        })
     }
 
     /// Whether a live file of the domain has the bytes `content_id`.

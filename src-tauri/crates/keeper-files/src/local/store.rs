@@ -1537,7 +1537,7 @@ impl LocalStore {
 
     /// The body `content_id` is somebody's from now on, not one that was brought
     /// for nobody. Once this has returned, [`LocalStore::let_go`] deletes it no
-    /// more; it may have before.
+    /// more, unless it is brought anew; it may have before.
     ///
     /// # Errors
     ///

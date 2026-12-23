@@ -190,18 +190,25 @@ impl World {
 
     /// `row` as the server brings it.
     fn write(&self, row: Value) {
-        let Value::Object(values) = row else {
-            unreachable!()
-        };
-        let op = RowOp::Upsert {
-            table: "files_entries".to_owned(),
-            values,
-            base_version: None,
-        };
+        self.write_all(vec![("files_entries", row)]);
+    }
+
+    /// Rows of several tables, in one commit.
+    fn write_all(&self, rows: Vec<(&str, Value)>) {
+        let ops = rows.into_iter().map(|(table, row)| {
+            let Value::Object(values) = row else {
+                unreachable!()
+            };
+            RowOp::Upsert {
+                table: table.to_owned(),
+                values,
+                base_version: None,
+            }
+        });
         self.hq.sources()[0]
             .replica
-            .mutate(vec![op])
-            .expect("a row");
+            .mutate(ops.collect())
+            .expect("the rows");
     }
 }
 
@@ -346,6 +353,56 @@ async fn an_old_version_of_a_fetched_note_goes_an_hour_later() {
     w.until(&core, IN_LEASE, "The flat").await;
     assert_eq!(w.grants().len(), fetched + 1, "nothing is fetched twice");
     core.stop_search();
+}
+
+/// A note the server refuses brings nothing, so what is here of its bytes is
+/// somebody's, who opened another note that has them; and of a transfer that was
+/// cut nothing stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_note_takes_nobody_s_body_and_a_cut_one_leaves_nothing() {
+    const TEXT: &str = "Wspólna latarnia.";
+    let notes = [
+        ("opened", "a.rs", TEXT),
+        ("cut", "b.md", "Ucięta latarnia."),
+    ];
+    let w = World::new(&notes, |_| {}).await;
+    let (core, ports) = w.core();
+    w.until(&core, IN_LOOSE, LOOSE.2).await;
+    assert!(eventually(|| !core.search.fetches()).await, "it ends");
+    let theirs = ports.open_files_to_fetch(&w.hq, "tgdrive").expect("opens");
+    let seen = keeper_files::Target::Entry("opened".to_owned());
+    let got = tokio::task::spawn_blocking(move || theirs.get(&seen, &mut |_| {}));
+    let body = got.await.unwrap().expect("opened").file;
+
+    w.server.label(&blob_id(TEXT.as_bytes()));
+    let labelled = entry("labelled", "root1", "c.md", Some(TEXT));
+    w.write_all(vec![
+        ("files_entries", labelled),
+        (
+            "files_entry_sources",
+            json!({"id": "labelled", "domain": "tgdrive", "revision": "1",
+                   "sources": "[\"payroll\"]", "author_actor": "server",
+                   "author_client": "server"}),
+        ),
+    ]);
+    core.stop_search();
+    let (core, _ports) = w.core();
+    w.until_built(&core).await;
+    assert!(eventually(|| !core.search.fetches()).await, "it ends");
+    core.stop_search();
+    let part = ahead(&w, 0)
+        .cache()
+        .path(&blob_id("Ucięta latarnia.".as_bytes()))
+        .unwrap();
+    std::fs::write(part.with_extension("part"), "Ucię").expect("cut");
+    for (id, name) in [("opened", "a.rs"), ("labelled", "c.md"), ("cut", "b.md")] {
+        let mut row = entry(id, "root1", name, Some("Nowa latarnia."));
+        row["revision"] = json!("2");
+        w.write(row);
+    }
+    assert_eq!((tidy(&w, 0), tidy(&w, 61)), (0, 1));
+    assert!(body.exists(), "somebody opened it");
+    assert!(!part.exists() && !part.with_extension("part").exists());
 }
 
 /// What a person or an agent writes while the server is away waits in the same
