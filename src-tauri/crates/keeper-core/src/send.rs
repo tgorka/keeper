@@ -429,20 +429,21 @@ async fn join_if_invited(room: &Room) -> Result<(), SendError> {
 /// ([`sealed`]). A reaction and a deletion hold no words, and go unencrypted into any
 /// room, as Matrix has them.
 async fn may_send(room: &Room) -> Result<(), SendError> {
-    join_if_invited(room).await?;
-    sealed::check(room).await
+    // First, so that nothing is waited for between the join and the queue: a message that
+    // waited for the same join must not overtake the one before it.
+    sealed::check(room).await?;
+    join_if_invited(room).await
 }
 
 /// Join `room`; a sync that says meanwhile that the person is in it has done it.
 async fn join(room: &Room) -> Result<(), SendError> {
+    // Before, for the SDK's store drops the invitation with the join.
+    let invited_as = sealed::was_told(room).await;
     match room.join().await {
         Err(e) if room.state() != RoomState::Joined => Err(SendError::Dispatch(format!(
             "could not join the room you were invited to: {e}"
         ))),
-        _ => {
-            sealed::joined_anew(room).await;
-            Ok(())
-        }
+        _ => sealed::joined_anew(room, invited_as == Some(true)).await,
     }
 }
 
