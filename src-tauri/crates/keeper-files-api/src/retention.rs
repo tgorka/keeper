@@ -8,9 +8,9 @@
 //! know keeps the version. A caller that cannot read a fact leaves it out, and
 //! never guesses it.
 //!
-//! The days of a version run from the moment its file came under the rule, or
-//! later: a file that is moved, renamed or restored, and a setting that comes to
-//! cover more, never have a version go that was not listed for all its days.
+//! The days of a version run from the moment its file came under the rule and the
+//! server began to list it: whatever a file, a setting or a name does, no version
+//! goes that was not listed for all its days.
 //!
 //! The removal waits for the domain's owner, who starts it for the setting they
 //! were shown ([`start`]); a setting that covers more afterwards ends the start
@@ -195,7 +195,8 @@ impl Setting {
     }
 }
 
-/// A setting a domain went by, and since when, as the server wrote it down.
+/// A setting a domain went by, and since when: the server's own time as it wrote
+/// it down, never the document's, and later than the one before.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InForce {
     pub from_ms: i64,
@@ -283,8 +284,8 @@ pub struct Step {
     pub after_content_id: Option<String>,
     pub recorded_at_ms: i64,
     pub origin_class: OriginClass,
-    /// The kind of the tool identity the event's `actor_id` names; `None` for
-    /// one that is not known any more, and for any other sender.
+    /// The kind that the tool identity the event's `actor_id` names had then;
+    /// `None` where that is not known any more, and for any other sender.
     pub tool_kind: Option<String>,
 }
 
@@ -334,19 +335,26 @@ pub struct Past {
 /// Only an operation that gives the file other bytes ends a version: a move, a
 /// deletion, a restore and a `replace` with the same content (another mode, say)
 /// are revisions within it. A version is its first operation's, whoever ended
-/// it. `None` when something is missing, or the file is a folder.
+/// it, and brought only while the file lies where the runner put it. `None` when
+/// something is missing, no folder above it included (its drive's root is one),
+/// when an event is older than the one before it, or when the file is a folder.
 #[must_use]
 pub fn past(steps: &[Step], above: &[Option<i64>]) -> Option<Past> {
     let (made, later) = steps.split_first()?;
-    if made.operation != Operation::Create {
+    if made.operation != Operation::Create || above.is_empty() {
         return None;
     }
+    let placed = steps.iter().filter(|step| step.places());
+    let placed = placed.map(|step| Some(step.recorded_at_ms));
+    let placed: Vec<i64> = placed.chain(above.iter().copied()).collect::<Option<_>>()?;
+    let placed_at_ms = placed.into_iter().max()?;
     let mut versions = Vec::new();
     let mut content = made.after_content_id.as_ref()?;
     let (mut first, mut last) = (made, made);
     for step in later {
         if step.before_revision.as_ref() != Some(&last.after_revision)
             || step.before_content_id.as_ref() != Some(content)
+            || step.recorded_at_ms < last.recorded_at_ms
         {
             return None;
         }
@@ -359,17 +367,16 @@ pub fn past(steps: &[Step], above: &[Option<i64>]) -> Option<Past> {
                     last: last.after_revision.clone(),
                 },
                 replaced_at_ms: step.recorded_at_ms,
-                brought: first.is_a_runners(),
+                brought: first
+                    .is_a_runners()
+                    .map(|runners| runners && first.recorded_at_ms >= placed_at_ms),
             });
             (content, first) = (after, step);
         }
         last = step;
     }
-    let placed = steps.iter().filter(|step| step.places());
-    let placed = placed.map(|step| Some(step.recorded_at_ms));
-    let placed: Vec<i64> = placed.chain(above.iter().copied()).collect::<Option<_>>()?;
     Some(Past {
-        placed_at_ms: placed.into_iter().max()?,
+        placed_at_ms,
         versions,
     })
 }
@@ -394,8 +401,8 @@ pub struct Version {
     /// time it was made, moved or restored, or a folder above it was changed
     /// ([`past`]).
     pub placed_at_ms: Option<i64>,
-    /// Whether a connection's runner brought its bytes. Needed only in a folder
-    /// with days of its own.
+    /// Whether a connection's runner brought its bytes to where the file lies
+    /// now. Needed only in a folder with days of its own.
     pub brought: Option<bool>,
     /// The revisions named by `keeper:versions` of every node that names the
     /// file, whatever the node's lifecycle; `None` when one of those lists
@@ -418,6 +425,9 @@ pub struct Content {
     /// When it was removed; `Some(None)` while it is there. A time before a
     /// version was replaced is an old record: its bytes came again since.
     pub removed_at_ms: Option<Option<i64>>,
+    /// Since when the server lists it, as it wrote down: since then nothing but
+    /// its days kept it. `None` while it has not written that down.
+    pub listed_at_ms: Option<i64>,
     /// Every version in the domain that has it, whichever drive its file is in;
     /// `None` when one of them cannot be read.
     pub versions: Option<Vec<Version>>,
@@ -446,6 +456,7 @@ impl From<Map<String, Value>> for Content {
             held: fact(&of, "held"),
             proposed: fact(&of, "proposed"),
             removed_at_ms: fact(&of, "removed_at_ms"),
+            listed_at_ms: fact(&of, "listed_at_ms"),
             versions: fact(&of, "versions"),
         }
     }
@@ -480,7 +491,7 @@ pub fn judge(settings: &[InForce], content: &Content, now_ms: i64) -> Answer {
     };
     if !versions.is_empty() && removed_at.is_some_and(gone) {
         Answer::Removed
-    } else if due_at_ms(settings, content).is_some_and(|at| now_ms > at) {
+    } else if due_at_ms(settings, content, now_ms).is_some_and(|at| now_ms > at) {
         Answer::Due
     } else {
         Answer::Kept
@@ -490,22 +501,24 @@ pub fn judge(settings: &[InForce], content: &Content, now_ms: i64) -> Answer {
 /// The last moment `content` stays for its days alone, those of the version that
 /// stays longest: it is due after it. `None` when another line of the keep list
 /// holds, when no day ends it, and when a fact is missing. A content that has
-/// such a moment is listed until then.
+/// such a moment is listed until then, and its server writes down since when: a
+/// content with no such note has all its days from `now_ms` on.
 #[must_use]
-pub fn due_at_ms(settings: &[InForce], content: &Content) -> Option<i64> {
+pub fn due_at_ms(settings: &[InForce], content: &Content, now_ms: i64) -> Option<i64> {
     if content.held? || content.proposed? || content.removed_at_ms.is_none() {
         return None;
     }
+    let listed_at = content.listed_at_ms.and_then(time).unwrap_or(now_ms);
     let versions = content.versions.as_deref()?.iter();
     let ends: Vec<i64> = versions
-        .map(|version| ends_at_ms(settings, version))
+        .map(|version| ends_at_ms(settings, version, listed_at))
         .collect::<Option<_>>()?;
     ends.into_iter().max()
 }
 
-/// The last moment of `version`'s days; `None` where something else of its own
-/// keeps it, or a fact is missing.
-fn ends_at_ms(settings: &[InForce], version: &Version) -> Option<i64> {
+/// The last moment of `version`'s days, which begin at `listed_at` or later;
+/// `None` where something else of its own keeps it, or a fact is missing.
+fn ends_at_ms(settings: &[InForce], version: &Version, listed_at: i64) -> Option<i64> {
     let drive = version.drive.as_deref().filter(|name| !name.is_empty())?;
     let path = version.path.as_deref().filter(|path| is_path(path))?;
     let media = is_media(version.media_type.as_deref()?)?;
@@ -530,7 +543,8 @@ fn ends_at_ms(settings: &[InForce], version: &Version) -> Option<i64> {
     let days = of(setting)?;
     let since = time(version.replaced_at_ms?)?
         .max(time(version.placed_at_ms?)?)
-        .max(covered_since(settings, days, of)?);
+        .max(covered_since(settings, days, of)?)
+        .max(listed_at);
     since.checked_add(i64::from(days) * DAY_MS)
 }
 

@@ -1,5 +1,5 @@
 {
-  "about": "Which old versions of a file may go (syncular/README.md, Which old versions may go; D-76). `base` holds the facts of a content that is due: at `now_ms`, 400 days after it was replaced, by `settings`, those the domain went by and since when, the present one last. A case is `base` with the members of `with` put in the place of its own, whole, the members of `version` in the place of those of its one version, and those named in `without` and `version_without` left out; `settings` and `now_ms` stand in the place of the file's, and `setting` in the place of the last one's. `answer` is `kept`, `due` or `removed`; `line` is the line of the keep list that keeps it; `due_at_ms` is the last moment that its days alone keep it, and left out where there is none. `histories[]`: every operation on one file in the order of its revisions, with its sender's class and the kind of its tool, and the time of the last change of each folder above it; `past` is what they tell, the versions the oldest first (null: they cannot be told). `starts[]`: what is left of the owner's start for `started` (null: none) after the setting became each of `then` in turn (null: none, or one that cannot be read). `start_removal[]`: the command, `present` being the domain's setting, with the refusal's `code` and `detail` where it is refused. `old_versions_params[]` and `old_versions_answers[]`: the read. `refusals[]`: when a refused content was removed, as its refusal says. Hand-written, never generated; every implementation reproduces each entry (keeper's in keeper-files-api, `retention`).",
+  "about": "Which old versions of a file may go (syncular/README.md, Which old versions may go; D-76). `base` holds the facts of a content that is due: at `now_ms`, 400 days after it was replaced, by `settings`, those the domain went by and since when, the present one last. A case is `base` with the members of `with` put in the place of its own, whole, the members of `version` in the place of those of its one version, and those named in `without` and `version_without` left out; `settings` and `now_ms` stand in the place of the file's, and `setting` in the place of the last one's. `answer` is `kept`, `due` or `removed`; `line` is the line of the keep list that keeps it; `due_at_ms` is the last moment that its days alone keep it, and left out where there is none. `histories[]`: every operation on one file in the order of its revisions, with its sender's class and the kind of its tool, and the time of the last change of each folder above it, its drive's root among them; `past` is what they tell, the versions the oldest first (null: they cannot be told). `starts[]`: what is left of the owner's start for `started` (null: none) after the setting became each of `then` in turn (null: none, or one that cannot be read). `start_removal[]`: the command, `present` being the domain's setting, with the refusal's `code` and `detail` where it is refused. `old_versions_params[]` and `old_versions_answers[]`: the read. `refusals[]`: when a refused content was removed, as its refusal says. Hand-written, never generated; every implementation reproduces each entry (keeper's in keeper-files-api, `retention`).",
   "keep_days": [0, 30, 90, 180, 365],
   "scopes": ["media", "all"],
   "offered": {
@@ -22,6 +22,7 @@
     "held": false,
     "proposed": false,
     "removed_at_ms": null,
+    "listed_at_ms": 1790000000000,
     "versions": [
       {
         "drive": "notes",
@@ -1596,6 +1597,89 @@
       "due_at_ms": 1797776000000
     },
     {
+      "why": "listed since 20 days ago: a name, a proposal or a change that waited for a review kept it until then",
+      "line": 1,
+      "with": {
+        "listed_at_ms": 1822832000000
+      },
+      "answer": "kept",
+      "due_at_ms": 1830608000000
+    },
+    {
+      "why": "90 days exactly after it was first listed",
+      "line": 1,
+      "now_ms": 1830608000000,
+      "with": {
+        "listed_at_ms": 1822832000000
+      },
+      "answer": "kept",
+      "due_at_ms": 1830608000000
+    },
+    {
+      "why": "90 days and one millisecond after it was first listed",
+      "now_ms": 1830608000001,
+      "with": {
+        "listed_at_ms": 1822832000000
+      },
+      "answer": "due",
+      "due_at_ms": 1830608000000
+    },
+    {
+      "why": "not listed yet: it has all its days from now on",
+      "line": 1,
+      "without": ["listed_at_ms"],
+      "answer": "kept",
+      "due_at_ms": 1832336000000
+    },
+    {
+      "why": "since when it is listed is null",
+      "line": 1,
+      "with": {
+        "listed_at_ms": null
+      },
+      "answer": "kept",
+      "due_at_ms": 1832336000000
+    },
+    {
+      "why": "since when it is listed is a time that was never set",
+      "line": 1,
+      "with": {
+        "listed_at_ms": 0
+      },
+      "answer": "kept",
+      "due_at_ms": 1832336000000
+    },
+    {
+      "why": "not listed yet, and a name keeps it",
+      "line": 3,
+      "version": {
+        "named": ["2"]
+      },
+      "without": ["listed_at_ms"],
+      "answer": "kept"
+    },
+    {
+      "why": "two settings with one time",
+      "line": 10,
+      "settings": [
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "all"
+          }
+        },
+        {
+          "from_ms": 1781360000000,
+          "setting": {
+            "keep_days": 90,
+            "scope": "media"
+          }
+        }
+      ],
+      "answer": "kept"
+    },
+    {
       "why": "nothing is written down of the settings",
       "line": 10,
       "settings": [],
@@ -2507,7 +2591,7 @@
           "tool_kind": null
         }
       ],
-      "above": [],
+      "above": [1782224000000],
       "past": {
         "placed_at_ms": 1790000000000,
         "versions": []
@@ -2537,7 +2621,7 @@
           "tool_kind": null
         }
       ],
-      "above": [],
+      "above": [1782224000000],
       "past": {
         "placed_at_ms": 1790000000000,
         "versions": [
@@ -2587,7 +2671,7 @@
           "tool_kind": null
         }
       ],
-      "above": [],
+      "above": [1782224000000],
       "past": {
         "placed_at_ms": 1790086400000,
         "versions": [
@@ -2647,7 +2731,7 @@
           "tool_kind": null
         }
       ],
-      "above": [],
+      "above": [1782224000000],
       "past": {
         "placed_at_ms": 1790172800000,
         "versions": [
@@ -2697,7 +2781,7 @@
           "tool_kind": null
         }
       ],
-      "above": [],
+      "above": [1782224000000],
       "past": {
         "placed_at_ms": 1790000000000,
         "versions": [
@@ -2757,7 +2841,7 @@
           "tool_kind": null
         }
       ],
-      "above": [],
+      "above": [1782224000000],
       "past": {
         "placed_at_ms": 1790000000000,
         "versions": [
@@ -2825,7 +2909,7 @@
           "tool_kind": null
         }
       ],
-      "above": [],
+      "above": [1782224000000],
       "past": {
         "placed_at_ms": 1790000000000,
         "versions": [
@@ -2894,7 +2978,7 @@
           "tool_kind": null
         }
       ],
-      "above": [],
+      "above": [1782224000000],
       "past": {
         "placed_at_ms": 1790777600000,
         "versions": [
@@ -3061,7 +3145,7 @@
           "tool_kind": null
         }
       ],
-      "above": [],
+      "above": [1782224000000],
       "past": {
         "placed_at_ms": 1790000000000,
         "versions": [
@@ -3101,7 +3185,7 @@
           "tool_kind": "connection"
         }
       ],
-      "above": [],
+      "above": [1782224000000],
       "past": {
         "placed_at_ms": 1790000000000,
         "versions": [
@@ -3151,7 +3235,7 @@
           "tool_kind": "connection"
         }
       ],
-      "above": [],
+      "above": [1782224000000],
       "past": {
         "placed_at_ms": 1790000000000,
         "versions": [
@@ -3211,7 +3295,7 @@
           "tool_kind": "connection"
         }
       ],
-      "above": [],
+      "above": [1782224000000],
       "past": {
         "placed_at_ms": 1790000000000,
         "versions": [
@@ -3299,7 +3383,7 @@
           "tool_kind": null
         }
       ],
-      "above": [],
+      "above": [1782224000000],
       "past": {
         "placed_at_ms": 1790000000000,
         "versions": [
@@ -3366,7 +3450,7 @@
           "tool_kind": null
         }
       ],
-      "above": [],
+      "above": [1782224000000],
       "past": {
         "placed_at_ms": 1790000000000,
         "versions": [
@@ -3378,6 +3462,359 @@
             },
             "replaced_at_ms": 1790432000000,
             "brought": null
+          }
+        ]
+      }
+    },
+    {
+      "why": "a runner brought it, and later the file was moved: it is no more where the runner put it",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        },
+        {
+          "operation": "move",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790086400000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790086400000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "2"
+            },
+            "replaced_at_ms": 1790432000000,
+            "brought": false
+          }
+        ]
+      }
+    },
+    {
+      "why": "a runner brought it, and later a folder above it was moved",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000, 1790172800000],
+      "past": {
+        "placed_at_ms": 1790172800000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790432000000,
+            "brought": false
+          }
+        ]
+      }
+    },
+    {
+      "why": "a runner brought another content after the move",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        },
+        {
+          "operation": "move",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790086400000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790172800000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        },
+        {
+          "operation": "replace",
+          "before_revision": "3",
+          "after_revision": "4",
+          "before_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "after_content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790086400000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "2"
+            },
+            "replaced_at_ms": 1790172800000,
+            "brought": false
+          },
+          {
+            "content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "revisions": {
+              "first": "3",
+              "last": "3"
+            },
+            "replaced_at_ms": 1790432000000,
+            "brought": true
+          }
+        ]
+      }
+    },
+    {
+      "why": "a runner made its folder in the same event",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "tool",
+          "tool_kind": "connection"
+        }
+      ],
+      "above": [1782224000000, 1790000000000],
+      "past": {
+        "placed_at_ms": 1790000000000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790432000000,
+            "brought": true
+          }
+        ]
+      }
+    },
+    {
+      "why": "a tool whose identity is not known any more, and the file was moved since",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "tool",
+          "tool_kind": null
+        },
+        {
+          "operation": "move",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790086400000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790086400000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "2"
+            },
+            "replaced_at_ms": 1790432000000,
+            "brought": null
+          }
+        ]
+      }
+    },
+    {
+      "why": "no folder above it was found: every file lies at least in its drive's root",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [],
+      "past": null
+    },
+    {
+      "why": "an event is older than the one before it: a clock was wrong",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1789222400000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "2",
+          "after_revision": "3",
+          "before_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "after_content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "recorded_at_ms": 1790432000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": null
+    },
+    {
+      "why": "two operations in one millisecond",
+      "steps": [
+        {
+          "operation": "create",
+          "before_revision": null,
+          "after_revision": "1",
+          "before_content_id": null,
+          "after_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        },
+        {
+          "operation": "replace",
+          "before_revision": "1",
+          "after_revision": "2",
+          "before_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "after_content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "recorded_at_ms": 1790000000000,
+          "origin_class": "human",
+          "tool_kind": null
+        }
+      ],
+      "above": [1782224000000],
+      "past": {
+        "placed_at_ms": 1790000000000,
+        "versions": [
+          {
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revisions": {
+              "first": "1",
+              "last": "1"
+            },
+            "replaced_at_ms": 1790000000000,
+            "brought": false
           }
         ]
       }
@@ -3406,7 +3843,7 @@
           "tool_kind": null
         }
       ],
-      "above": [],
+      "above": [1782224000000],
       "past": null
     },
     {
@@ -3433,7 +3870,7 @@
           "tool_kind": null
         }
       ],
-      "above": [],
+      "above": [1782224000000],
       "past": null
     },
     {
@@ -3450,7 +3887,7 @@
           "tool_kind": null
         }
       ],
-      "above": [],
+      "above": [1782224000000],
       "past": null
     },
     {
@@ -3467,13 +3904,13 @@
           "tool_kind": null
         }
       ],
-      "above": [],
+      "above": [1782224000000],
       "past": null
     },
     {
       "why": "no operation at all",
       "steps": [],
-      "above": [],
+      "above": [1782224000000],
       "past": null
     }
   ],

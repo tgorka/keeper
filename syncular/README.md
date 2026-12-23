@@ -333,7 +333,9 @@ travel data, generated from the key registry (`keeper-settings-api`) and never e
   "revision"}]}`, `document` being the text as stored; any other credential gets there what an unknown
   route answers. `keep_days` is the days a replaced version under `target` stays that the runner brought
   (0 keeps all; for `github` 7 when absent, else the drive's own rule), the deepest `target` deciding;
-  what a person or an agent wrote there goes by the drive's own rule (*Which old versions may go*). And a
+  what a person or an agent wrote there goes by the drive's own rule (*Which old versions may go*). A runner
+  signs in as a tool identity of the kind `connection`, which is made as one and stays one: no identity of
+  another kind is turned into a runner, since what it wrote before would count as brought. And a
   file under a `target` whose document does not say `trusted = true` is outside content.
 
 On a revision conflict the syncing device writes its pending value again over the newer one, so
@@ -1549,6 +1551,12 @@ characters, counted as Unicode code points, with no white space at its ends and 
 names that differ in case alone are one, each character put in lower case by itself as a tag's is. A named version
 is never removed (*Which old versions may go*), so whoever writes the list keeps the entries it does not change.
 
+`keeper-graph-protocol::okf` implements them (`Profile::check_node`, `Profile::check_edge`) for whoever
+judges a change, and `nodes[]` and `edges[]` in `okf-profile.vectors.json` pin them. A domain whose root
+holds `okf:profile_version` 2 lacks the names and reads as before, one that holds 3 lacks `keeper:written`,
+and one that holds 4 the three names of version 5 (*What a page says*); an upgrade adds what is missing and
+changes no earlier definition but for its `schema.version`.
+
 *Who may take a version's name away.* A person alone. An event takes a name away when an entry of `keeper:versions`,
 its revision and its name, is in the node's image before it and not after it: the name is gone, was given to another
 revision, or another name stands in its place; and also when the node with its names points at another file, or when a
@@ -1558,12 +1566,9 @@ their approval of what an agent, a tool or a job proposed. In a personal domain 
 other sender is refused `forbidden`, an agent whose call a person approved among them: it proposes. A reversal is judged
 as any other event, and a tool that writes a node whole keeps the names in it. Giving a name is anyone's who may
 change the node, and an archived node's names hold. `keeper-graph-protocol::okf::admits_names` is
-the rule and `versionNames.changes[]` pins it.
-`keeper-graph-protocol::okf` implements them (`Profile::check_node`, `Profile::check_edge`) for whoever
-judges a change, and `nodes[]` and `edges[]` in `okf-profile.vectors.json` pin them. A domain whose root
-holds `okf:profile_version` 2 lacks the names and reads as before, one that holds 3 lacks `keeper:written`,
-and one that holds 4 the three names of version 5 (*What a page says*); an upgrade adds what is missing and
-changes no earlier definition but for its `schema.version`.
+the rule and `versionNames.changes[]` pins it. What the server cannot see, a device keeps to: a program that asks
+keeper for a change never takes a name away, unless the person decides that change in keeper's own window
+(`okf::takes_name`).
 
 *Who may set the mark `keeper:written`.* Only keeper's own editor sets it, at the person's hand, so an
 event may set it only as a person's own direct change: `origin_class` `human`, basis `direct`, and in a
@@ -2316,7 +2321,7 @@ scope = "media"     # audio and video; "all" is every file
   folder once by its fold. Of several folders that hold a file the deepest decides. 0 keeps everything there, and
   `null`, from a connection that says none, leaves the folder to the drive's own days and scope. Folders count only
   beside a document whose `keep_days` is not 0.
-- **A folder's days are for what its connection brought**, every kind of file, because the source has the history.
+- **A folder's days are for what its connection brought there**, every kind of file, because the source has the history.
   A version that a person or an agent wrote there goes by the drive's own days and scope, like any other file, but
   never sooner than the folder's days: a folder that keeps more keeps theirs too. Where nobody can tell who wrote a
   version in such a folder, it is kept.
@@ -2327,8 +2332,8 @@ scope = "media"     # audio and video; "all" is every file
 **The keep list.** A version is **kept** when any line holds, **due** when none does, and **removed** when its
 content is gone.
 
-1. Its days are not over. They run from the latest of the three moments below, and it is due a millisecond after
-   the last of them: at 90 times 24 hours exactly it stays.
+1. Its days are not over. They run from the latest of the four moments below. At 90 times 24 hours after it exactly
+   the version stays, and a millisecond later it is due.
 2. Its file is outside `scope`: with `media`, every file whose media type is not `audio/…` or `video/…` now. This line
    does not hold for what a connection brought into a folder with days of its own.
 3. A name in `keeper:versions` (*Modules and priorities*) points at a revision from its `first` to its `last`. Names
@@ -2336,7 +2341,7 @@ content is gone.
    `kg_file_refs` leads to one of them alone.
 4. An entry of the domain holds the same content now, live or deleted, in whichever drive.
 5. A proposal that is open, or ended less than the sweep's grace ago, names the content. So does an upload that was
-   answered `{present: true}` for it less than that ago (*Objects in parts*): its sender counts on it.
+   completed, or answered `{present: true}`, less than that ago (*Objects in parts*): its sender counts on it.
 6. Another version in the domain that is kept has the same content.
 7. The file lies now under `files/legal` or `files/records`, or under `20-legal` or `20-records`, as a drive calls
    them until it is reshaped: folders at the top of the drive, names compared by their fold. A folder with days of
@@ -2347,9 +2352,9 @@ content is gone.
 11. `files.unreviewed` lists an event on the file, or on a folder it lies in. What an agent, a tool or a job did can
     be taken back until a person accepts it, and that needs the version.
 
-**When the days begin.** A file that comes under the rule late, because it is moved into its scope, gets a name of a
-type in it, is restored, or because the setting is widened, has all its days from then on, and its versions are
-listed for all of them. So the days of a version run from the latest of these moments, each a server's
+**When the days begin.** No version goes that was not listed for all its days. A file that comes under the rule late,
+because it is moved into its scope, gets a name of a type in it, is restored, or because the setting is widened, has
+all its days from then on. The days of a version run from the latest of these moments, each a server's
 `recorded_at_ms` or its own clock, never `event_time_ms` or `mtime_ms`:
 
 - **`replaced_at_ms`**, the event that ended the version.
@@ -2357,17 +2362,29 @@ listed for all of them. So the days of a version run from the latest of these mo
   of the file's own `create`, `move` and `restore` operations in `files_event_ops`, and of the event that
   `updated_event_id` names on each folder above it, up to the drive's root: an operation on a folder is a change of
   its place, its name or its life, and none on a file in it touches the folder's row. Any move counts, also one from
-  a place in the scope to another, since what a file was before a move is not judged.
+  a place in the scope to another, since what a file was before a move is not judged. A file lies at least under its
+  drive's root, so where no folder was found the moment is not known; nor is it where an event of the file is older
+  than the one before it, because a clock was wrong.
 - **Since when the setting covers the version as far as it does now.** `config_values` holds only the last write of a
   document, and nothing of one that was taken away, so the server writes down, in a table of its own, each setting the
   domain went by and since when: `settings`, `[{from_ms, setting}…]`, the present one last. The moment is the
   `from_ms` of the first setting of the unbroken run, up to the present one, in which each keeps such a version (at
   that path, of that type, brought or not) as many days as the present one or fewer. More days, or a change that
   concerns other files, begin nothing again; fewer days, a wider scope, a first setting and one that was away for a
-  while do. The server writes a change down before it lists or removes anything by it. A document that it only fails
-  to read for the moment is no change: nothing is removed then, and nothing is written down.
+  while do.
+  - `from_ms` is the server's clock as it writes a setting down, before it lists or removes anything by it, never the
+    time of a document, and always later than the one before.
+  - A document that cannot be followed is written down at once, as a null `setting`, and so is one that could not be
+    read for a day. One that the server only fails to read for the moment is no change: nothing is removed then, and
+    nothing is written down.
+- **`listed_at_ms`**, since when the server lists the content: it is a fact of the content. When nothing but its days
+  keeps a content, the server writes down since when, in a table of its own, and takes that back as soon as another
+  line holds. So a version that a name, a proposal, a change nobody had accepted or a closed graph kept for long has
+  all its days once that ends. A fact that cannot be read keeps the version and takes its note back only after a day,
+  so an hour in which the graph was closed begins nothing again. Without a note the days begin now: such a content is
+  listed, and never due. Every sweep brings the notes up to date before it removes anything.
 
-One of the three that cannot be read is a missing fact, and the version is kept.
+One of the first three that cannot be read is a missing fact, and the version is kept.
 
 The rule judges a content with every version of the domain that has it, because one that is kept keeps the bytes
 for all. Its facts, beside `settings`:
@@ -2377,12 +2394,13 @@ for all. Its facts, beside `settings`:
 | `held` | whether an entry of the domain holds the content now, live or deleted |
 | `proposed` | whether line 5 holds |
 | `removed_at_ms` | when the content was removed; null while it is there. The only fact whose null is an answer. A time before one of the versions ended is an old record: the bytes came again since |
+| `listed_at_ms` | the last of the moments above; null where there is no note |
 | `versions` | every version in the domain that has the content, each with the facts below; null when one cannot be read |
 | `drive`, `path` | where the file lies now, the path in its drive with no `/` before it; null unless it was read up to the drive's root |
 | `media_type`, `lifecycle` | the entry's, now |
 | `revisions` | `{first, last}` |
-| `replaced_at_ms`, `placed_at_ms` | the two moments above |
-| `brought` | whether a connection's runner wrote the version's bytes: the event of its `first` has `origin_class` `tool`, and its `actor_id` is a tool identity of the kind `connection`. False for any other sender, a person who reversed the runner's change among them; null when that event cannot be read or the identity is not known any more. Needed only in a folder with days of its own |
+| `replaced_at_ms`, `placed_at_ms` | the first two of the moments above |
+| `brought` | whether a connection's runner brought the version to where its file lies now: the event of its `first` has `origin_class` `tool`, its `actor_id` is a tool identity of the kind `connection` (*Settings*), and it is no older than `placed_at_ms`. False for any other sender, a person who reversed the runner's change among them, and once the file was moved: another connection's folder may be the one it came to. Null when that event cannot be read or the identity's kind is not known. Needed only in a folder with days of its own |
 | `named` | the revisions named by every node of line 3; null when one of their lists cannot be read or has another shape, and while the domain's graph is closed |
 | `unreviewed` | whether line 11 holds |
 
@@ -2402,7 +2420,8 @@ rise and later fall again are listed again.
   of contents, not once for a sweep, so `keep_days` 0 stops a removal that is under way.
 - Each domain is started by its own owner, for its own drives. keeper sends the start only at that person's press in
   its own window, never for a program that asks, and never keeps it to send later.
-- A database that was restored from a backup has no start: names given after the backup are not in it.
+- A database that was restored from a backup has no start and no note of what was listed, and writes its setting down
+  anew: names given after the backup are not in it.
 
 **The two calls.**
 
@@ -2436,8 +2455,6 @@ there again. What a backup holds lives as long as the backup does.
 
 *Known limits.*
 
-- The other lines are judged as they are at the moment. When a person takes the name of a version away, or accepts the
-  last change on its file that waited for a review, and its days are over by then, it goes at the next sweep.
 - A name given on a device that is not connected keeps nothing until the server has it, and a node that is pointed at
   another file takes its names with it.
 - A reversal is whole or not at all, so an event of many files cannot be reversed once the content of one of them is

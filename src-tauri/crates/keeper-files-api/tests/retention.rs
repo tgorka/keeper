@@ -158,7 +158,7 @@ fn every_case_is_answered_as_the_vectors_say() {
             assert_eq!(answer, Answer::Kept, "{}", case.why);
             lines.insert(line.as_u64().expect("line"));
         }
-        let due_at = due_at_ms(&case.settings, &read::<Content>(&case.facts));
+        let due_at = due_at_ms(&case.settings, &read(&case.facts), case.now_ms);
         if answer != Answer::Removed {
             assert_eq!(json!(due_at), case.of["due_at_ms"], "{}", case.why);
         }
@@ -173,16 +173,24 @@ fn whatever_is_due_was_listed_for_all_its_days() {
     let there = |case: &Case| case.answer != Answer::Removed;
     for case in cases().into_iter().filter(there) {
         let content: Content = read(&case.facts);
-        let Some(due_at) = due_at_ms(&case.settings, &content) else {
+        let Some(due_at) = due_at_ms(&case.settings, &content, case.now_ms) else {
             continue;
         };
         let at = |ms| judge(&case.settings, &content, ms);
         assert_eq!(at(due_at), Answer::Kept, "{}", case.why);
+        let Some(listed_at) = content.listed_at_ms.filter(|ms| *ms > 0) else {
+            assert_eq!(at(due_at + 1), Answer::Kept, "{}", case.why);
+            continue;
+        };
         assert_eq!(at(due_at + 1), Answer::Due, "{}", case.why);
+        let setting = present(&case.settings).expect("a setting");
+        let own = setting.folders().iter().filter_map(|own| own.keep_days);
+        let fewest = own.chain([setting.keep_days()]).filter(|days| *days > 0);
+        let fewest = i64::from(fewest.min().expect("days")) * 86_400_000;
+        assert!(due_at - listed_at >= fewest, "{}", case.why);
         for version in content.versions.expect("versions") {
             for since in [version.replaced_at_ms, version.placed_at_ms] {
-                let days = (due_at - since.expect("a time")) / 86_400_000;
-                assert!(days >= 7, "{}: {days} days", case.why);
+                assert!(due_at - since.expect("a time") >= fewest, "{}", case.why);
             }
         }
     }
@@ -200,7 +208,8 @@ fn without_days_nothing_is_due() {
         for settings in never {
             let answer = judge(&settings, &content, i64::MAX);
             assert_ne!(answer, Answer::Due, "{} {settings:?}", case.why);
-            assert_eq!(due_at_ms(&settings, &content), None, "{}", case.why);
+            let due_at = due_at_ms(&settings, &content, case.now_ms);
+            assert_eq!(due_at, None, "{}", case.why);
         }
     }
 }
