@@ -303,6 +303,8 @@ pub struct TestHost {
     pub held: Vec<DomainRef>,
     /// Held domains that no longer pass the eligibility rule.
     pub ineligible: Mutex<BTreeSet<DomainRef>>,
+    /// Held domains that are a group's: never the person's own.
+    pub groups: Mutex<BTreeSet<DomainRef>>,
     /// How many times the eligibility rule was asked.
     pub eligible_calls: AtomicUsize,
     pub clock: AtomicU64,
@@ -328,6 +330,7 @@ impl TestHost {
             policy: Mutex::new(WirePolicy {
                 listener,
                 domains: vec![on(LISTED), on(INELIGIBLE), on(UNHELD)],
+                group_domains: Vec::new(),
                 writes,
                 surfaces: false,
                 // The matrix's browser door is open (E04 S1); a test shuts
@@ -341,6 +344,7 @@ impl TestHost {
                 DomainRef::new(OTHER_SERVER, LISTED),
             ],
             ineligible: Mutex::new([on(INELIGIBLE)].into_iter().collect()),
+            groups: Mutex::default(),
             eligible_calls: AtomicUsize::new(0),
             clock: AtomicU64::new(1_000_000),
             open: Mutex::new(OpenProposals::default()),
@@ -376,10 +380,19 @@ impl WireHost for TestHost {
     }
     fn eligible(&self, domain: &DomainRef) -> Result<(), String> {
         self.eligible_calls.fetch_add(1, Ordering::SeqCst);
-        if self.ineligible.lock().unwrap().contains(domain) {
+        if self.ineligible.lock().unwrap().contains(domain)
+            || self.groups.lock().unwrap().contains(domain)
+        {
             Err("another person is a member of this domain".into())
         } else {
             Ok(())
+        }
+    }
+    fn group_eligible(&self, domain: &DomainRef) -> Result<(), String> {
+        if self.groups.lock().unwrap().contains(domain) {
+            Ok(())
+        } else {
+            Err("not a group's".into())
         }
     }
     fn facts(&self, _: &DomainRef) -> Box<dyn Facts + Send + '_> {

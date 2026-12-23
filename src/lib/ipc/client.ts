@@ -1615,9 +1615,17 @@ export async function listPendingDrafts(): Promise<ApprovalDraftVm[]> {
  * 7.3). Resolves once enqueued; the local echo arrives over the existing timeline
  * subscription. Rejects with the {@link IpcError} envelope on an enqueue failure —
  * callers MUST retain the draft on rejection so a failed send never loses text.
+ *
+ * `address` is the room's as a program's draft names it (D-53): Rust then refuses unless it leads to
+ * `roomId` on `accountId` still. The person's own draft has none.
  */
-export async function approveDraft(accountId: string, roomId: string, body: string): Promise<void> {
-  await invoke<void>("approve_draft", { accountId, roomId, body });
+export async function approveDraft(
+  accountId: string,
+  roomId: string,
+  body: string,
+  address: string | null = null,
+): Promise<void> {
+  await invoke<void>("approve_draft", { accountId, roomId, body, address });
 }
 
 /**
@@ -1985,7 +1993,7 @@ export async function unsubscribeBridgeHealth(id: number): Promise<void> {
  * forwards each {@link TimelineBatch} to `onBatch` in arrival order (a `Reset`
  * snapshot before any diff), and resolves with the subscription id: the **view**.
  *
- * Every act of an open room names the view it was made in (D-52): a message's
+ * Every act of an open room names the view it was made in (D-53): a message's
  * `key` counts up in each view on its own, so the same key in another view of the
  * room would be another message. An act of a closed view, or with a key that view
  * does not show, is refused and changes nothing. Rejects with the {@link IpcError}
@@ -2480,7 +2488,7 @@ export async function recordingRevealFolder(): Promise<void> {
  * already-dispatched/absent row is an idempotent no-op resolving with an empty line.
  * `view` is the view the Undo was pressed in, `null` while none is open there: a held
  * reply comes back with the key its original has in it. A view that is closed, or a row
- * held for another room, is refused and the message stays held (D-52).
+ * held for another room, is refused and the message stays held (D-53).
  */
 export async function cancelHeldSend(
   accountId: string,
@@ -2543,7 +2551,7 @@ export async function sendReply(
  * a reply an Undo gave back, whose original may be outside the loaded timeline,
  * so it is named by event rather than by a render key. Held for the room kind's
  * Undo-Send window like any reply; rejects as {@link sendReply} does, and for an event
- * that is neither in the view nor given back by an Undo in this room (D-52).
+ * that is neither in the view nor given back by an Undo in this room (D-53).
  */
 export async function sendReplyToEvent(
   accountId: string,
@@ -2674,7 +2682,7 @@ export async function roomNetworkLabel(accountId: string, roomId: string): Promi
  * Choose files to attach to a message: Rust opens the native file dialog over this window
  * and answers the paths chosen, or `null` when it was cancelled. A window other than
  * keeper's main one may attach only what was chosen here, dropped on it or given back by
- * an Undo ({@link sendAttachmentPath}, D-52), so the composer asks here and never through
+ * an Undo ({@link sendAttachmentPath}, D-53), so the composer asks here and never through
  * the dialog plugin. Rejects with the {@link IpcError} envelope (`code: "unsupported"`)
  * while a dialog is open over the window already.
  */
@@ -2685,7 +2693,7 @@ export async function attachmentPick(
 }
 
 /**
- * The message a file answers (D-52): by its key in the view the file is sent from, or, for a reply
+ * The message a file answers (D-53): by its key in the view the file is sent from, or, for a reply
  * an Undo gave back, by its event. The file goes where a reply to it would. `more` says that another
  * file or the words of the same send answer it after this one: the last uses up what Undo gave back.
  */
@@ -2695,7 +2703,7 @@ export type FileAnswers = { key: string } | { eventId: string; more: boolean };
  * Send a media attachment from an OS file path (FR-13, AD-4, Story 3.7). The
  * composer attach button and native drag-drop both deliver a **path** — the Rust
  * core reads the file itself, so no media bytes cross IPC; from any window but the
- * main one, only a file that window was given (D-52). `caption` is the trimmed
+ * main one, only a file that window was given (D-53). `caption` is the trimmed
  * composer text (omit when empty). The local echo + every send-state transition
  * arrive back over the room's existing timeline subscription (no echo is
  * synthesized here). Resolves on successful enqueue; rejects with the
@@ -4716,6 +4724,7 @@ export async function wireSettingsSet(change: {
   enabled?: boolean;
   writes?: string;
   domains?: Array<{ server: string; domain: string }>;
+  groupDomains?: Array<{ server: string; domain: string }>;
   /** The ticked notes vaults, by id (`wire.vaults`, story 123.8). */
   vaults?: string[];
   /** Whether agents may draw panels in keeper (`wire.surfaces`, A2UI/AD-8). */

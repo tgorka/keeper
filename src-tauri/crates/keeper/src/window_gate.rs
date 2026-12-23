@@ -24,7 +24,7 @@
 //!     [`CAPTURE_COMMANDS`], the capture flow only;
 //!   - the messages window (`messages_window::LABEL`): [`MESSAGES_COMMANDS`],
 //!     what an open chat does, [`MESSAGES_SENDS`] of a main-only family among
-//!     them (D-52);
+//!     them (D-53);
 //!   - any other label: nothing.
 //!
 //! Each list must be a subset of what that window's page can invoke —
@@ -109,9 +109,10 @@ pub(crate) const CAPTURE_COMMANDS: &[&str] = &[
     "notes_vaults",
 ];
 
-/// The commands the messages window (`messages.html`) invokes (D-52): what an
-/// open chat does — read, write, send, mark read, its threads and its people — a
-/// session's stone on the map, the messages operations by name
+/// The commands the messages window (`messages.html`) invokes (D-53): what an
+/// open chat does — read, write, send, mark read, its threads and its people, and
+/// whether its account is connected, which says "Queued" there — a session's stone
+/// on the map, the messages operations by name
 /// ([`MESSAGES_OPERATIONS`]) and the error report. Not among them: the inbox and
 /// the bridges' health (Rust keeps one subscription of each, the main window's),
 /// every account's drafts on other devices (`draft_mirror_subscribe`: it hears its
@@ -129,6 +130,8 @@ pub(crate) const MESSAGES_COMMANDS: &[&str] = &[
     "chat_command_preview",
     "chat_inline_preview",
     "clear_draft_mirror",
+    "connection_status_subscribe",
+    "connection_status_unsubscribe",
     "conversation_room",
     "core_call",
     "coupling_caveats",
@@ -144,6 +147,10 @@ pub(crate) const MESSAGES_COMMANDS: &[&str] = &[
     "load_earlier_messages",
     "load_remote_draft",
     "mark_room_read",
+    "messages_close",
+    "messages_close_heard",
+    "messages_leaving",
+    "messages_ready",
     "mirror_draft",
     "paginate_backwards",
     "palette_query",
@@ -179,7 +186,7 @@ pub(crate) const MESSAGES_COMMANDS: &[&str] = &[
 ];
 
 /// The one main-only command another window invokes: the messages window is
-/// keeper's own messenger, where the person writes and presses Send (D-52).
+/// keeper's own messenger, where the person writes and presses Send (D-53).
 /// Every other window stays refused.
 pub(crate) const MESSAGES_SENDS: &str = "send_text";
 
@@ -312,7 +319,7 @@ pub(crate) const COMPANION_NATIVE: &[&str] = &["companion.window", "companion.wi
 pub(crate) const COMPANION_ATLAS: &[&str] = &[];
 
 /// The messages module's id and its person's operations as the gate names them
-/// (D-52), as the companion's above.
+/// (D-53), as the companion's above.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use keeper_messages_api::{MODULE as MESSAGES, PERSONS_WINDOWS as MESSAGES_PERSONS};
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -325,11 +332,15 @@ pub(crate) const MESSAGES_PERSONS: &[&str] = &[];
 pub(crate) const MESSAGES_OPERATIONS: &[&str] =
     &["app.domains", "files.ls", "graph.cypher", "graph.view_node"];
 
-/// Whether the messages window may dispatch `id` listed as `effect` (D-52): what
-/// waits for the person and what they did with it, by name whatever the effect,
-/// and [`MESSAGES_OPERATIONS`] while the catalogue lists them as reads.
+/// What records what the person did with a program's draft: Approvals', and so
+/// keeper's main window's alone.
+const MESSAGES_SETTLE: &str = "messages.settle";
+
+/// Whether the messages window may dispatch `id` listed as `effect` (D-53): what
+/// waits for the person, which an open chat says, by name whatever the effect, and
+/// [`MESSAGES_OPERATIONS`] while the catalogue lists them as reads.
 fn messages_window_dispatches(id: &str, effect: Option<Effect>) -> bool {
-    MESSAGES_PERSONS.contains(&id)
+    (MESSAGES_PERSONS.contains(&id) && id != MESSAGES_SETTLE)
         || (effect == Some(Effect::Read) && MESSAGES_OPERATIONS.contains(&id))
 }
 
@@ -396,11 +407,11 @@ pub(crate) fn admit_input(
 /// (`DETACHED_ATLAS`: status, threads, next, organize, save), whatever their
 /// effect, and no other.
 ///
-/// So are the messages (D-52): a program's own operation, `messages.draft`, is
+/// So are the messages (D-53): a program's own operation, `messages.draft`, is
 /// refused to every window, `main` included — a page that could leave a draft
-/// could forge a program's — the other three are the main and the messages
-/// window's, and a journey window dispatches none. The messages window dispatches
-/// those three and [`MESSAGES_OPERATIONS`], and nothing else.
+/// could forge a program's — the other three are the main window's, and a journey
+/// window dispatches none. The messages window dispatches the two of them that only
+/// read ([`MESSAGES_SETTLE`] is not) and [`MESSAGES_OPERATIONS`], and nothing else.
 pub(crate) fn admit_effect(label: &str, id: &str, effect: Option<Effect>) -> Result<(), CoreError> {
     let module = id.split_once('.').map_or(id, |(module, _)| module);
     if never_a_webviews(id) || (module == MESSAGES && !MESSAGES_PERSONS.contains(&id)) {

@@ -1,10 +1,11 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatRow } from "@/components/chat/chat-row";
-import type { BridgeHealth, InboxBatch, InboxRoomVm } from "@/lib/ipc/client";
+import type { BridgeHealth, InboxBatch, InboxRoomVm, PlatformDisclosureVm } from "@/lib/ipc/client";
 import { bridgeHealthStore } from "@/lib/stores/bridge-health";
 import { draftsStore } from "@/lib/stores/drafts";
 import { favoritesRoomsStore } from "@/lib/stores/favorites-rooms";
+import { platformStore } from "@/lib/stores/platform";
 import { roomsStore } from "@/lib/stores/rooms";
 
 // The row round-trips read/unread through the typed IPC client wrappers; mock them
@@ -24,6 +25,9 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     chatNotifyModeSet: vi.fn(async () => {}),
   };
 });
+
+const messagesOpen = vi.hoisted(() => vi.fn(async (..._room: string[]) => true));
+vi.mock("@/lib/ipc/messenger/window", () => ({ messagesOpen }));
 
 import {
   archiveRoom,
@@ -323,6 +327,29 @@ describe("ChatRow", () => {
     expect(
       screen.getByRole("button", { name: "Conversation with Alice Smith" }),
     ).toBeInTheDocument();
+  });
+
+  it("context menu opens the chat in its own window, and selects nothing here", async () => {
+    const onSelect = vi.fn();
+    render(<ChatRow room={room()} onSelect={onSelect} />);
+    fireEvent.contextMenu(screen.getByRole("button"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Open in its own window" }));
+    await waitFor(() =>
+      expect(messagesOpen).toHaveBeenCalledExactlyOnceWith(room().accountId, room().roomId),
+    );
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("offers no window of its own on a phone", async () => {
+    platformStore.setState({ disclosure: {} as PlatformDisclosureVm });
+    try {
+      render(<ChatRow room={room()} />);
+      fireEvent.contextMenu(screen.getByRole("button"));
+      expect(await screen.findByText("Archive")).toBeInTheDocument();
+      expect(screen.queryByText("Open in its own window")).not.toBeInTheDocument();
+    } finally {
+      platformStore.setState({ disclosure: null });
+    }
   });
 
   it("context menu on a non-archived row shows Archive and invokes archiveRoom", async () => {

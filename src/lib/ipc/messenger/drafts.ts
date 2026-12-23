@@ -1,8 +1,8 @@
 /**
- * The drafts other programs left for the person (D-52; Companion E05 S5): the three operations
- * keeper's main and messages windows may dispatch. What a program calls, `messages.draft`, is refused
- * to every window. Each rejects with the `CoreError` (`reason: "drafts_unavailable"`) and its sentence
- * while drafts are not built.
+ * The drafts other programs left for the person (D-53; Companion E05 S5): the three operations
+ * keeper's main window may dispatch, of which the messages window has the two that read. What a
+ * program calls, `messages.draft`, is refused to every window. Each rejects with the `CoreError`
+ * (`reason: "drafts_unavailable"`) and its sentence while drafts are not built.
  */
 import { coreClient } from "@/lib/core";
 import type { MessagesDraftsVm } from "@/lib/ipc/gen/MessagesDraftsVm";
@@ -19,7 +19,16 @@ export async function nextDrafts(revision: number): Promise<MessagesDraftsVm> {
   return await coreClient().call("messages.next", { revision });
 }
 
-/** Record what the person did with a draft. It sends nothing. */
-export async function settleDraft(draft: string, step: MessagesStep): Promise<MessagesSettledVm> {
-  return await coreClient().call("messages.settle", { draft, step });
+/**
+ * Record what the person did with a draft. It sends nothing. `sending` answers a `hold` on the draft,
+ * and `sent` and `failed` say which hold they end: one that is over ends nothing.
+ */
+export async function settleDraft(
+  draft: string,
+  step: MessagesStep,
+  hold?: string,
+): Promise<MessagesSettledVm> {
+  const input = hold === undefined ? { draft, step } : { draft, step, hold };
+  const { revision, hold: given = null } = await coreClient().call("messages.settle", input);
+  return { revision, hold: given };
 }

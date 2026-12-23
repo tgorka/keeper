@@ -243,7 +243,7 @@ describe("undoHeldSend (shared undo effect, Story 8.4)", () => {
     expect(composerStore.getState().restoreBody).toBeNull();
   });
 
-  it("says a refused cancel, whose message still goes, and restores nothing (D-52)", async () => {
+  it("says a refused cancel, whose message still goes, and restores nothing (D-53)", async () => {
     const said = vi.spyOn(toast, "error");
     mockCancel.mockRejectedValue({ message: "no open timeline for this room" });
     await expect(undoHeldSend("acctA", "!r1", "id1", STORES)).resolves.toBeUndefined();
@@ -253,7 +253,7 @@ describe("undoHeldSend (shared undo effect, Story 8.4)", () => {
   });
 });
 
-describe("what waits when an account is signed out (D-52)", () => {
+describe("what waits when an account is signed out (D-53)", () => {
   const file = { id: "f", kind: "path" as const, path: "/files/f", filename: "f" };
   const thread = () => createConversationStores({ inThread: true });
 

@@ -1,4 +1,4 @@
-/** Adding the open room to an active session (D-52): the person picks which; nothing is suggested. */
+/** Adding the open room to an active session (D-53): the person picks which; nothing is suggested. */
 import { Plus } from "lucide-react";
 import { useCallback, useRef, useState } from "react";
 import { toast } from "sonner";

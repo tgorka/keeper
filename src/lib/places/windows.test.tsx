@@ -56,6 +56,7 @@ describe("windowsVm", () => {
       MAIN,
       windowOf("a"),
       windowOf("b"),
+      windowOf("messages", { kind: "messages", title: "Team", link: null }),
       windowOf("note", { kind: "note", link: null }),
     ];
     const vm = windowsVm({ value: windows, failed: null });
@@ -67,6 +68,7 @@ describe("windowsVm", () => {
       "This window",
       "File",
       "File",
+      "Messages",
       "Note",
     ]);
   });

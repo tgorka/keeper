@@ -1,5 +1,5 @@
 /**
- * A session's rooms and people (D-52; Companion E05 S7), over drives in memory
+ * A session's rooms and people (D-53; Companion E05 S7), over drives in memory
  * (`dev/messenger/session-links.ts`): which sessions list a room or a note, where a list leads and
  * what is not followed, and the one write there is.
  */

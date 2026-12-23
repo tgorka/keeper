@@ -9,7 +9,7 @@
  * a text message renders its body. A reply shows the quoted original inline
  * (clickable → jump to original) and an edited message shows an "Edited" caption
  * (Story 3.4); a hover/focus action bar offers Reply and Edit (own). Where threads
- * open, a {@link ThreadLine} under the bubble says what the message is to one (D-52).
+ * open, a {@link ThreadLine} under the bubble says what the message is to one (D-53).
  */
 
 import { BUBBLE_SHAPE, OWN_BUBBLE } from "@/components/chat/bubble";
@@ -39,7 +39,7 @@ export type MessageVm = Extract<TimelineItemVm, { kind: "message" }>;
 
 /**
  * What Reply on an answer is called in the room: the message goes into that answer's
- * thread, which the person must know before they write it (D-52).
+ * thread, which the person must know before they write it (D-53).
  */
 export const REPLY_IN_ITS_THREAD = "Reply to this, in its thread";
 
@@ -92,7 +92,7 @@ interface MessageBubbleProps {
   /** Begin a reply to this message (Story 3.4). Mounts the action bar's Reply. */
   onReply?: (key: string) => void;
   /**
-   * Open the thread this message begins, belongs to or would begin (D-52). Wired in a
+   * Open the thread this message begins, belongs to or would begin (D-53). Wired in a
    * room; absent in a thread, whose messages then say nothing of it.
    */
   onOpenThread?: (key: string) => void;

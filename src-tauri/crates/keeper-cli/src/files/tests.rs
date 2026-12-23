@@ -1650,6 +1650,7 @@ impl Socket {
             move || WirePolicy {
                 listener: Listener::App,
                 domains: vec![DomainRef::new(SERVER_URL, DOMAIN)],
+                group_domains: Vec::new(),
                 writes: *mode.lock().expect("mode"),
                 surfaces: false,
                 web: false,

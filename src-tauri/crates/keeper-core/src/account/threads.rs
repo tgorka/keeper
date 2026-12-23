@@ -1,4 +1,4 @@
-//! A room's threads (D-52). A thread's view is a view like the room's own, made
+//! A room's threads (D-53). A thread's view is a view like the room's own, made
 //! by [`AccountManager::open_view`] with [`crate::timeline::Shows::Thread`]: its
 //! acts name it, and an act made in no view never borrows it.
 //!

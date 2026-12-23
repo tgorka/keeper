@@ -27,7 +27,7 @@ function applyOp(items: TimelineItemVm[], op: TimelineOp): TimelineItemVm[] {
   return applyDiffOp(items, op);
 }
 
-/** A thread open beside a room (D-52; Companion E05 S3). */
+/** A thread open beside a room (D-53; Companion E05 S3). */
 export interface OpenThread {
   /** The room's view it was opened from. */
   view: number;
@@ -42,7 +42,7 @@ export interface TimelineState {
   items: TimelineItemVm[];
   /**
    * The view these items are drawn in: its timeline subscription's id, which every
-   * act on them names (D-52), or `null` while none is open.
+   * act on them names (D-53), or `null` while none is open.
    */
   view: number | null;
   /** What keeper calls the thread this view shows; `null` for a room's, and until its first batch. */

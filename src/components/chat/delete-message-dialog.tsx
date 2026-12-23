@@ -48,7 +48,7 @@ export function DeleteMessageDialog({
   onClose,
 }: DeleteMessageDialogProps) {
   const open = itemKey !== null;
-  // The view `itemKey` is a key of: the conversation this dialog is drawn in (D-52).
+  // The view `itemKey` is a key of: the conversation this dialog is drawn in (D-53).
   const view = useConversationTimeline((s) => s.view);
   // The resolved bridged Network name, or `null` for a native Matrix Room. Starts
   // `null` and is filled by the on-open probe; a probe failure leaves it `null`

@@ -1,5 +1,5 @@
 /**
- * A thread beside its room (D-52; Companion E05 S3): its first message and the answers, oldest first,
+ * A thread beside its room (D-53; Companion E05 S3): its first message and the answers, oldest first,
  * over a composer whose messages land in it. It is a conversation like the room's, drawn by the same
  * {@link ConversationBody} over stores of its own, so what it offers on a message is what the room
  * offers, and each act names the thread's view.

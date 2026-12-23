@@ -4,7 +4,7 @@
  * map holds none of it.
  *
  * A project's conversations are worked on in its sessions (`docs/sessions.md`): those are the place's
- * neighbours, and the rooms and people they list stand under the project's first conversation (D-52).
+ * neighbours, and the rooms and people they list stand under the project's first conversation (D-53).
  *
  * {@link companionVm} is the whole of what the place says, over plain values. {@link CompanionPlace}
  * reads the store (`stores/companion.ts`), which waits for changes only while a person can see the

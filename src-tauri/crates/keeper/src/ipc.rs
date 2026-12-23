@@ -2704,18 +2704,32 @@ pub async fn list_pending_drafts(
 /// the existing timeline subscription (no echo is synthesized). An enqueue-time
 /// failure funnels through [`to_ipc_error`] to `SendFailed`; the frontend retains
 /// the draft on error so a failed send never loses unsent text.
+///
+/// `address` is the room's as a program's draft names it (D-53), `None` for the
+/// person's own: the send is refused unless the address still leads to that room on
+/// that account ([`send_drafted`](keeper_core::account::AccountManager::send_drafted)).
 #[tauri::command]
 pub async fn approve_draft(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
     body: String,
+    address: Option<String>,
 ) -> Result<(), IpcError> {
-    state
-        .accounts
-        .send_approval(&state.platform, &account_id, &room_id, &body)
-        .await
-        .map_err(to_ipc_error)
+    let (accounts, platform) = (&state.accounts, &state.platform);
+    let sent = match address {
+        Some(address) => {
+            accounts
+                .send_drafted(platform, &address, &account_id, &room_id, &body)
+                .await
+        }
+        None => {
+            accounts
+                .send_approval(platform, &account_id, &room_id, &body)
+                .await
+        }
+    };
+    sent.map_err(to_ipc_error)
 }
 
 /// Search the Local Archive with full-text search (Story 5.3, FR-34, AD-12).
@@ -3554,7 +3568,7 @@ pub async fn timeline_unsubscribe(
 /// enqueue-time failure funnels through [`to_ipc_error`] to `SendFailed`.
 ///
 /// `view` is the view the message was written in: its timeline subscription's
-/// id, which every act of an open room names (D-52). A closed view is refused.
+/// id, which every act of an open room names (D-53). A closed view is refused.
 ///
 /// `line` is the composer line the person typed when it differs from `body` —
 /// `//etc` sent as `/etc`, `/plain …` (Story 100.5): a held send keeps it so
@@ -4819,7 +4833,7 @@ pub async fn send_retry(
         .map_err(to_ipc_error)
 }
 
-/// What a file answers: a message by its key in the view, or by event (D-52).
+/// What a file answers: a message by its key in the view, or by event (D-53).
 /// `more`: something else of the same send answers it after this file.
 fn answers<'a>(key: Option<&'a str>, event: Option<&'a str>, more: bool) -> Option<Answers<'a>> {
     let event = event.map(|event| Answers::Event { event, more });
@@ -4831,7 +4845,7 @@ fn answers<'a>(key: Option<&'a str>, event: Option<&'a str>, more: bool) -> Opti
 /// drag-drop both deliver a **path** — Rust reads the file itself, so no media
 /// bytes cross IPC. A window other than keeper's main one names only a file it was
 /// given ([`crate::attach_files`]). `caption` is the trimmed composer text (`None` when empty).
-/// `reply_to_key` or `reply_to_event` is the message the file answers, as for a reply (D-52). The
+/// `reply_to_key` or `reply_to_event` is the message the file answers, as for a reply (D-53). The
 /// local echo + every send-state transition arrive back over the existing timeline
 /// subscription (no echo is synthesized). An enqueue-time failure funnels through
 /// [`to_ipc_error`] to `SendFailed`.
@@ -4953,7 +4967,7 @@ pub async fn cancel_send(
 /// the receipt/typing signals seam — other Matrix clients observe the advance — and
 /// clears any manual `m.marked_unread` flag. Works for any inbox row whether or not
 /// its timeline is open: a row names no `view`, an open room its own, refused once
-/// it is closed (D-52). Best-effort: a dispatch failure is logged and swallowed in
+/// it is closed (D-53). Best-effort: a dispatch failure is logged and swallowed in
 /// the core (no UI error), so this resolves `Ok` even then. A room-not-found /
 /// inactive account funnels through [`to_ipc_error`] to `TimelineUnavailable`.
 #[tauri::command]
@@ -12666,11 +12680,13 @@ pub async fn sign_out(state: State<'_, AppState>, account_id: String) -> Result<
         .and_then(|dir| crate::push_android::pusher_ids(&dir));
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let pusher = None;
-    state
+    let signed_out = state
         .accounts
         .sign_out(&state.platform, &account_id, pusher)
-        .await
-        .map_err(to_ipc_error)?;
+        .await;
+    // Its rooms are gone here whether or not all of its files could be removed.
+    crate::messages_window::account_ended(&account_id);
+    signed_out.map_err(to_ipc_error)?;
     // The account leaves the person's `matrix.toml` for this device.
     crate::account_ipc::note_local_change();
     Ok(())

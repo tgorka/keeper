@@ -29,6 +29,7 @@ import {
 import { usePendingDraftCount } from "@/lib/stores/drafts";
 import { hiddenViews, useHiddenViews } from "@/lib/stores/home";
 import { type PrimaryView, primaryViewStore, usePrimaryView } from "@/lib/stores/primary-view";
+import { useDraftedCount } from "@/lib/stores/proposed-drafts";
 import { presentViews, shellRegistryStore, useShellRegistry } from "@/lib/stores/shell-registry";
 import { cn } from "@/lib/utils";
 
@@ -188,9 +189,10 @@ export function SidebarPane({ collapsed, onToggleFold }: SidebarPaneProps) {
   // every monitored bridge session, rolled up from the Rust-authoritative
   // bridge-health store. `null` when nothing is monitored (no dot).
   const bridgeHealth = useWorstBridgeHealth();
-  // The count of chats with a pending draft across all accounts (Story 7.3). Drives
-  // the amber "Approvals" count badge — shown only when at least one draft is held.
-  const pendingDraftCount = usePendingDraftCount();
+  // The count of chats with a pending draft across all accounts (Story 7.3), and of what
+  // programs on this computer drafted (D-53). Drives the amber "Approvals" count badge —
+  // shown only when at least one draft is held.
+  const pendingDraftCount = usePendingDraftCount() + useDraftedCount();
   const capabilityState = useCapabilitiesStore((s) => s);
   const capabilities = capabilityState.capabilities;
   const shellRegistry = useShellRegistry((s) => s.registry);
@@ -333,7 +335,7 @@ export function SidebarPane({ collapsed, onToggleFold }: SidebarPaneProps) {
                   />
                 ) : null;
               // The "Approvals" entry carries an amber count badge (Story 7.3): the
-              // number of chats with a pending draft, shown only when > 0 ("written,
+              // number of drafts that wait there, shown only when > 0 ("written,
               // not sent"). Amber (`--held`) marks the badge — nothing else.
               const showApprovalBadge = view.view === "approval" && pendingDraftCount > 0;
               const approvalBadge = showApprovalBadge ? (

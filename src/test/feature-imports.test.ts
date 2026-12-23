@@ -64,9 +64,9 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
   "chat/bubble": "a chat message's bubble, shared by every timeline",
   "chat/RoomAvatar": "a room's avatar, shared by every list that names a room",
   "chat/room-links/room-links":
-    "the sessions of the open room (D-52): the slot under the head every window that shows a room has",
+    "the sessions of the open room (D-53): the slot under the head every window that shows a room has",
   "chat/room-people/room-people":
-    "the people of the open room (D-52): the slot in the details beside every window's conversation",
+    "the people of the open room (D-53): the slot in the details beside every window's conversation",
   "notes/note-editor":
     "the one editor: quick capture mounts it so there are not two (G2 §4.6); its title rule with it",
   "graph/entry-node-button":

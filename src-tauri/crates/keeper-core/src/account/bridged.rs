@@ -1,4 +1,4 @@
-//! Whether a bridge made a room, and who in it is a bridge's stand-in (D-52): the
+//! Whether a bridge made a room, and who in it is a bridge's stand-in (D-53): the
 //! one place that says either, from what this device holds. No server is asked:
 //! that would tell it which room, and so whom, the person looks at.
 //!

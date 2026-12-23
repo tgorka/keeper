@@ -14,7 +14,7 @@
  * an inline "Not found on {Network}" keeping the input for correction — never a late
  * failure, never a dismissed dialog.
  *
- * Its second mode, *Group*, makes a Matrix room for several ({@link NewGroup}, D-52). The dialog does
+ * Its second mode, *Group*, makes a Matrix room for several ({@link NewGroup}, D-53). The dialog does
  * not close while a group is being made: whom the server would not invite is said here.
  */
 import { useEffect, useMemo, useState } from "react";

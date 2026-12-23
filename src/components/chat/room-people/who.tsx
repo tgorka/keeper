@@ -1,5 +1,5 @@
 /**
- * How somebody in a room is drawn (D-52). Whoever they are chose their name, and it may hide letters
+ * How somebody in a room is drawn (D-53). Whoever they are chose their name, and it may hide letters
  * or turn the ones after it around: it is cleaned by the one rule there is ({@link plain}), kept to
  * itself, and never stands without the address, which alone says who it is and is spelled so that no
  * two look alike ({@link spelling}).

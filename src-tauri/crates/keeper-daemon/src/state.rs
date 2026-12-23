@@ -57,6 +57,10 @@ pub const AGENT_KEYS: [&str; 5] = [
     "device.name",
     "ui.default_agent_chooser_dismissed",
 ];
+/// The group domains the socket reads (D-52): kept here beside
+/// `wire.domains`, set by the same `wire.settings_set`, and never copied from
+/// `keeper.db`, which never held it.
+pub const GROUP_DOMAINS: &str = "wire.group_domains";
 /// The companion's device switch (CO/AD-2, story companion E01 S1): kept
 /// here, like `wire.enabled`, set by the same `wire.settings_set`, and never
 /// copied from `keeper.db` (no file and no home document sets it, so
@@ -524,6 +528,7 @@ impl StateStore {
         parse_policy(
             listener,
             self.read("wire.domains").as_deref(),
+            self.read(GROUP_DOMAINS).as_deref(),
             self.read("wire.writes").as_deref(),
             self.read("wire.surfaces").as_deref(),
             self.read("wire.web").as_deref(),

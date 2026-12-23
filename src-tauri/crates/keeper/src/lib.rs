@@ -257,7 +257,7 @@ mod journey_window;
 mod companion_ipc;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod companion_window;
-// The messenger beside the companion (D-52): its window, a room's threads, a
+// The messenger beside the companion (D-53): its window, a room's threads, a
 // group's people, a person's rooms and a session's links, on every target; the
 // window's own command answers that there is none where there cannot be.
 mod addresses_ipc;
@@ -1302,10 +1302,14 @@ pub fn run_with(mode: Mode) {
                 // target, `UNSUPPORTED` where keeper hosts no companion; it
                 // answers a `bool`, never an address.
                 companion_ipc::companion_open,
-                // D-52: the messenger beside the companion.
+                // D-53: the messenger beside the companion.
                 addresses_ipc::rooms_at,
                 addresses_ipc::room_uris,
                 messages_window::messages_open,
+                messages_window::messages_ready,
+                messages_window::messages_close_heard,
+                messages_window::messages_leaving,
+                messages_window::messages_close,
                 messages_window::conversation_room,
                 messages_window::room_drafts_subscribe,
                 attach_files::attachment_pick,
@@ -2000,7 +2004,7 @@ pub fn run_with(mode: Mode) {
     // Desktop-only: on iOS the OS owns app lifecycle — there is no window close.
     #[cfg(desktop)]
     let builder = builder.on_window_event(|window, event| {
-        // Any window: a file dropped on it is one it may attach (D-52).
+        // Any window: a file dropped on it is one it may attach (D-53).
         attach_files::heard(window.label(), event);
         // Any window: its Core API watches end with it (KD/AD-2).
         if matches!(event, WindowEvent::Destroyed) {
@@ -2076,7 +2080,7 @@ pub fn run_with(mode: Mode) {
     });
     #[cfg(not(desktop))]
     let builder = builder.on_window_event(|window, event| {
-        // Any window: a file dropped on it is one it may attach (D-52).
+        // Any window: a file dropped on it is one it may attach (D-53).
         attach_files::heard(window.label(), event);
         // Any window: its Core API watches end with it (KD/AD-2).
         if matches!(event, tauri::WindowEvent::Destroyed) {

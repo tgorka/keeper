@@ -1,4 +1,4 @@
-//! Which files of this device a window may attach to a message (D-52).
+//! Which files of this device a window may attach to a message (D-53).
 //!
 //! A page names a file by its path and Rust reads it. keeper's main window may
 //! name any, as it always did; every other window that sends messages may name
@@ -154,7 +154,7 @@ mod tests {
         }
     }
 
-    /// D-52: the messages window attaches what was dropped on it, chosen in
+    /// D-53: the messages window attaches what was dropped on it, chosen in
     /// keeper's dialog or given back by an Undo, by exactly that path; any other
     /// path is refused before it is read, and closing the window ends it all. The
     /// main window names what it likes, as before.

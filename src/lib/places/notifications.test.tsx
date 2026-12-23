@@ -22,6 +22,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 
 import type { PlacesChange } from "@/components/graph-journey/places/contract";
 import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
+import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import {
   type AgentApprovalVm,
   agentApprovalsSubscribe,
@@ -31,6 +32,7 @@ import {
   recordingStatus,
   wireProposalsSubscribe,
 } from "@/lib/ipc/client";
+import { resetDraftedForTest } from "@/lib/stores/proposed-drafts";
 import { domainFixture, overviewFixture } from "@/test/drives-sync-fixture";
 import { docFixture, placesPort } from "../../../dev/river-places-fixture";
 import { NotificationsPlace, SEEN_NOTE } from "./notifications";
@@ -50,6 +52,13 @@ const approval = (id: string, sessionId: string) =>
     summary: `ask ${id}`,
     createdAtMs: Date.now(),
   }) as AgentApprovalVm;
+
+/** What programs on this computer drafted: read once, and nothing after it. */
+const drafted = (answer: () => Promise<unknown>) =>
+  resetCoreClientForTest({
+    call: (operation: string) =>
+      operation === "messages.drafts" ? answer() : new Promise(() => {}),
+  } as unknown as CoreClient);
 
 /** The approvals keeper streams now; the test says what they are next. */
 let approve: (rows: AgentApprovalVm[]) => void;
@@ -77,9 +86,13 @@ beforeEach(() => {
     .mockResolvedValue(overviewFixture(domainFixture("neuradrive")));
   vi.mocked(recordingStatus).mockReset().mockResolvedValue(IDLE_RECORDING_STATUS);
   vi.mocked(recordingSessionMeta).mockReset();
+  resetDraftedForTest();
+  drafted(async () => ({ revision: 1, drafts: [] }));
   showPlaces(["notifications"]);
 });
 afterEach(() => {
+  resetDraftedForTest();
+  resetCoreClientForTest();
   vi.useRealTimers();
 });
 
@@ -153,6 +166,23 @@ describe("NotificationsPlace", () => {
     expect(place()?.reading).toMatchObject({ tone: "warn", text: "Not checked" });
     expect(place()?.face.note).toBe(`${SEEN_NOTE} Not checked now: sync, agents.`);
     expect(place()?.face.empty).toBe("Nothing that was read needs you.");
+  });
+
+  it("tells of the messages that wait for Send, and says when it could not read them", async () => {
+    drafted(async () => ({ revision: 1, drafts: [{ id: "d1", atMs: 5, room: "x" }] }));
+    const { unmount } = render(<NotificationsPlace kept={placesPort([], docFixture())} />);
+    await later(0);
+    act(() => approve([]));
+    expect(rows()).toEqual([["1 message waits for you to send", true]]);
+    unmount();
+    resetDraftedForTest();
+    drafted(async () => {
+      throw { code: "UNAVAILABLE", reason: "x", message: "Not attached.", retryable: true };
+    });
+    render(<NotificationsPlace kept={placesPort([], docFixture())} />);
+    await later(0);
+    act(() => approve([]));
+    expect(place()?.face.note).toBe(`${SEEN_NOTE} Not checked now: drafted messages.`);
   });
 
   it("shares one read of the drives with the Sync place", async () => {

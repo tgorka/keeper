@@ -32,6 +32,7 @@ vi.mock("@/lib/ipc/messenger/drive-readers", () => ({
   driveReadersAgree: vi.fn(async () => true),
 }));
 vi.mock("@/lib/ipc/messenger/session-links", () => ({ sessionLinksEdit: vi.fn() }));
+vi.mock("@/lib/ipc/messenger/window", () => ({ messagesOpen: vi.fn(async () => true) }));
 
 import { toast } from "sonner";
 import { CompanionSection } from "@/components/companion/companion-section";
@@ -52,6 +53,7 @@ import {
 import type { CompanionReason } from "@/lib/ipc/gen/CompanionReason";
 import { roomsAt } from "@/lib/ipc/messenger/addresses";
 import { sessionLinksEdit } from "@/lib/ipc/messenger/session-links";
+import { messagesOpen } from "@/lib/ipc/messenger/window";
 import { openKeeperLink } from "@/lib/links/open-link";
 import {
   type PersonLink,
@@ -63,7 +65,6 @@ import {
 import { companionSwitched, lookAtCompanion, resetCompanionForTest } from "@/lib/stores/companion";
 import { homeStore } from "@/lib/stores/hidden-views";
 import { primaryViewStore } from "@/lib/stores/primary-view";
-import { roomsStore } from "@/lib/stores/rooms";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { homeVm } from "@/test/home-vm";
 import {
@@ -688,8 +689,9 @@ describe("the Companion feed", () => {
 
     const [row] = place()?.face.rows.filter((one) => one.inset) ?? [];
     if (row.target?.to === "elsewhere") row.target.run();
-    expect(roomsStore.getState().selected).toEqual({ accountId: "acct", roomId: "!pier:h" });
-    primaryViewStore.getState().setView("graph");
+    // In the messages window, beside the map.
+    expect(messagesOpen).toHaveBeenCalledWith("acct", "!pier:h");
+    expect(primaryViewStore.getState().view).toBe("graph");
 
     // The person takes it out: one key changes, and the row goes.
     await act(async () => {

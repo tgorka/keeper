@@ -1,6 +1,6 @@
 /**
  * The sessions that list a room or a person, where a session's lists lead, and the person's act of
- * adding to one or taking out of it (D-52). The People place, the Companion place and an open room ask
+ * adding to one or taking out of it (D-53). The People place, the Companion place and an open room ask
  * here; nothing else reads a session's lists.
  *
  * The lists are the frontmatter of a session's `README.md` (`docs/sessions.md`), read from the graph

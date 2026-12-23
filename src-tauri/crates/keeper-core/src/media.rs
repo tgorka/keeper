@@ -85,7 +85,7 @@ pub struct MediaHandle {
     /// The Matrix room id the media message lives in.
     pub room_id: String,
     /// The view (its timeline subscription id) the message is shown in: a render
-    /// key names a message in one view only (D-52).
+    /// key names a message in one view only (D-53).
     pub view: u64,
     /// The opaque render key (`unique_id`) of the media timeline item.
     pub item_key: String,
@@ -685,7 +685,7 @@ mod tests {
     fn parse_media_url_rejects_wrong_arity() {
         // Too few segments.
         assert_eq!(parse_media_url("keeper-media://media/a/r/1/full"), None);
-        // An address without its view, as keeper wrote it before D-52.
+        // An address without its view, as keeper wrote it before D-53.
         assert_eq!(parse_media_url("keeper-media://media/a/r/k/full"), None);
         // Too many segments.
         assert_eq!(

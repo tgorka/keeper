@@ -10,7 +10,7 @@
  *
  * It feeds the amber "Held" bubble at the timeline tail and the floating undo-send
  * pill(s) above the composer, both scoped to the open Chat — and there to the thread
- * a message was written in (D-52): {@link useHeldSends}.
+ * a message was written in (D-53): {@link useHeldSends}.
  */
 import { useEffect, useMemo } from "react";
 import { useStore } from "zustand";
@@ -155,6 +155,25 @@ interface GivenBack {
   rest?: (stores: RestoreStores) => void;
 }
 
+/** Each open thread's word whether something stands there that is not sent. */
+const threads = new Set<() => boolean>();
+
+/** `unsent` answers for an open thread until the answer is called: its text is no draft of the room's. */
+export function answersForThread(unsent: () => boolean): () => void {
+  threads.add(unsent);
+  return () => {
+    threads.delete(unsent);
+  };
+}
+
+/**
+ * Whether something not sent is in this page alone, in an open thread or waiting for a place to be shown
+ * again: it goes with the page (D-53).
+ */
+export function waitsHere(): boolean {
+  return waiting.size > 0 || [...threads].some((unsent) => unsent());
+}
+
 /** Each shown conversation's take of the restores waiting for its room. */
 const drains = new Set<() => void>();
 
@@ -217,7 +236,7 @@ function putBackRest(restored: HeldRestoreVm, stores: RestoreStores): void {
  * lands in the room now open, so the next Send there carries nothing of it.
  *
  * What was written in a thread goes back to that thread's composer, never the room's
- * (D-52): undone in the room, where it shows while its thread is closed, it opens the
+ * (D-53): undone in the room, where it shows while its thread is closed, it opens the
  * thread.
  *
  * `cancelHeldSend` is idempotent in Rust — an already-dispatched (window-elapsed) row
@@ -287,7 +306,7 @@ function giveBack(
 
 /**
  * Put `files`, which were not sent, back into the tray of the room they were
- * attached in (D-52): the person left it while the ones before them were going out,
+ * attached in (D-53): the person left it while the ones before them were going out,
  * its view closed, and keeper sends nothing from a closed view. They wait there for
  * the person's Send, and never land in the room now open. Files attached in `thread`
  * wait for that thread.
@@ -306,7 +325,7 @@ export function giveBackFiles(
 }
 
 /**
- * Keep what was written in `thread` and not sent, when it closes (D-52): the room's
+ * Keep what was written in `thread` and not sent, when it closes (D-53): the room's
  * draft is saved by its composer, a thread's is not, and a thread closes in many ways
  * that do not look like throwing words away. It waits, while keeper runs, for the
  * thread to be opened again.
@@ -370,7 +389,7 @@ export function useHeldRestores(
  * React selector hook: the held sends for `(accountId, roomId)` that the conversation
  * it is called in shows, oldest-first, or a stable empty array when it has none. A
  * thread shows what was written in it; the room shows everything else, a thread's too
- * while that thread is not open beside it, so an answer can always be undone (D-52).
+ * while that thread is not open beside it, so an answer can always be undone (D-53).
  * Subscribes to just that one key's rows so an unrelated room's held-send change never
  * re-renders this Chat.
  */

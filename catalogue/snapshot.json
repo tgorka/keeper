@@ -17276,7 +17276,7 @@
             ]
           },
           "MessagesDraftState": {
-            "description": "Where a draft stands. One that was sent, discarded or taken is gone.",
+            "description": "Where a draft stands. One that was sent or discarded is gone.",
             "oneOf": [
               {
                 "const": "waiting",
@@ -17427,7 +17427,7 @@
             ]
           },
           "MessagesDraftState": {
-            "description": "Where a draft stands. One that was sent, discarded or taken is gone.",
+            "description": "Where a draft stands. One that was sent or discarded is gone.",
             "oneOf": [
               {
                 "const": "waiting",
@@ -17547,7 +17547,7 @@
             "oneOf": [
               {
                 "const": "sending",
-                "description": "Send was pressed: said before keeper sends.",
+                "description": "Send was pressed: said before keeper sends it. Of two that say it one is\nrefused, and the other gets a hold on the draft.",
                 "type": "string"
               },
               {
@@ -17564,11 +17564,6 @@
                 "const": "discarded",
                 "description": "The person discarded it: the draft is gone.",
                 "type": "string"
-              },
-              {
-                "const": "taken",
-                "description": "The person put it into the composer: it is theirs now, and gone here.",
-                "type": "string"
               }
             ]
           }
@@ -17579,6 +17574,13 @@
         "properties": {
           "draft": {
             "type": "string"
+          },
+          "hold": {
+            "description": "What [`MessagesStep::Sending`] answered: who ends a draft with `sent` or\n`failed` says with it that they are the one who began, last.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "step": {
             "$ref": "#/$defs/MessagesStep"
@@ -17596,8 +17598,7 @@
           "sending",
           "sent",
           "failed",
-          "discarded",
-          "taken"
+          "discarded"
         ]
       },
       "kind": "command",
@@ -17605,6 +17606,13 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "`messages.settle`'s answer: the list's revision after it.",
         "properties": {
+          "hold": {
+            "description": "The hold on the draft that [`MessagesStep::Sending`] gives, new each time and\ngood for 30 seconds; `null` after any other step.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "revision": {
             "format": "uint64",
             "minimum": 0,
@@ -17620,7 +17628,7 @@
       "page": null,
       "proposal": "none",
       "scope": "app",
-      "summary": "record what the person did with a draft: sending, sent, failed, discarded or taken",
+      "summary": "record what the person did with a draft: sending, sent, failed or discarded",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
@@ -20958,11 +20966,16 @@
               },
               "eligible": {
                 "default": null,
-                "description": "Why it may not join the reach list now; `None` when it may.",
+                "description": "Why it may not join its list now; `None` when it may.",
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "group": {
+                "default": false,
+                "description": "Its list is the group domains' (`group_domains`), not the person's own\n(`domains`).",
+                "type": "boolean"
               },
               "server": {
                 "type": "string"
@@ -21033,6 +21046,14 @@
           "enabled": {
             "description": "The local socket serves the catalogue.",
             "type": "boolean"
+          },
+          "group_domains": {
+            "default": [],
+            "description": "The group domains the socket reaches, for reading only.",
+            "items": {
+              "$ref": "#/$defs/WirePair"
+            },
+            "type": "array"
           },
           "held": {
             "default": [],
@@ -21179,6 +21200,15 @@
               "null"
             ]
           },
+          "group_domains": {
+            "items": {
+              "$ref": "#/$defs/WirePair"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "surfaces": {
             "type": [
               "boolean",
@@ -21245,11 +21275,16 @@
               },
               "eligible": {
                 "default": null,
-                "description": "Why it may not join the reach list now; `None` when it may.",
+                "description": "Why it may not join its list now; `None` when it may.",
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "group": {
+                "default": false,
+                "description": "Its list is the group domains' (`group_domains`), not the person's own\n(`domains`).",
+                "type": "boolean"
               },
               "server": {
                 "type": "string"
@@ -21320,6 +21355,14 @@
           "enabled": {
             "description": "The local socket serves the catalogue.",
             "type": "boolean"
+          },
+          "group_domains": {
+            "default": [],
+            "description": "The group domains the socket reaches, for reading only.",
+            "items": {
+              "$ref": "#/$defs/WirePair"
+            },
+            "type": "array"
           },
           "held": {
             "default": [],

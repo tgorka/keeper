@@ -1,4 +1,4 @@
-//! The rooms a person's addresses lead to (D-52). A person is a note of
+//! The rooms a person's addresses lead to (D-53). A person is a note of
 //! `type: person` in a drive; its `handles` are read here and nowhere in the
 //! page: `matrix:u/ana:example.org`, `mailto:ana@example.org`,
 //! `slack:<team>/<user>`, `discord:<user>`, or a bare Matrix id or mail address.

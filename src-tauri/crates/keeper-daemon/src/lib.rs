@@ -177,7 +177,7 @@ type Domains = std::convert::Infallible;
 /// (the start, and every phone) `files` with no binding, else the bound
 /// modules (`graph`, `accounts`, `jobs`, `files`, `notes`, and with an `Hq`
 /// `sessions`, `agents`, `hq`); then `a2ui`, `companion` and `messages` (macOS
-/// and Linux, CO/AD-3, D-52) and `wire` when this process lists them (`extra`).
+/// and Linux, CO/AD-3, D-53) and `wire` when this process lists them (`extra`).
 fn modules(domains: Option<Domains>, extra: Vec<Arc<dyn Module>>) -> Vec<Arc<dyn Module>> {
     let mut modules: Vec<Arc<dyn Module>> =
         vec![app_module(domains.as_ref()), keeper_runtime::link_module()];
@@ -274,6 +274,9 @@ impl WireHost for LiveHost {
     }
     fn eligible(&self, domain: &DomainRef) -> Result<(), String> {
         self.now().eligible(domain)
+    }
+    fn group_eligible(&self, domain: &DomainRef) -> Result<(), String> {
+        self.now().group_eligible(domain)
     }
     fn facts(&self, domain: &DomainRef) -> Box<dyn Facts + Send + '_> {
         Box::new(LiveFacts {

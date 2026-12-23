@@ -1,5 +1,5 @@
 /**
- * What the people of the drives, their rooms and their sessions are to each other (D-52): the types
+ * What the people of the drives, their rooms and their sessions are to each other (D-53): the types
  * the People place, the Companion place and an open room share. Types only.
  */
 import type { HandleRoomsVm } from "@/lib/ipc/gen/HandleRoomsVm";

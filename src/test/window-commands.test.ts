@@ -8,12 +8,12 @@
  * - print and voice: the list is exactly what the page can invoke;
  * - quick capture and a journey window: the list is an explicit subset of what the page can reach
  *   — the shared note editor and viewers reach more, and those are refused there by design;
- * - the messages window (D-52): each command in the list is one its code invokes or, until the part
+ * - the messages window (D-53): each command in the list is one its code invokes or, until the part
  *   that will is built, one that part's fixture in `dev/messenger/` names;
  * - no list holds a main-only family (`window_gate::main_only`, mirrored below), but for the messages
  *   window's one named exception, sending text.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { Unbuilt } from "../../dev/messenger/shape";
@@ -93,6 +93,7 @@ describe("the walk", () => {
       "src/voice-main.tsx",
       "src/capture-main.tsx",
       "src/journey-main.tsx",
+      "src/messages-main.tsx",
     ]) {
       expect(windowCommands(entry).unresolved, entry).toEqual([]);
     }
@@ -127,28 +128,6 @@ describe("each window's allowlist", () => {
     }
   });
 
-  /**
-   * What the messages window's code can invoke: its page's, once `src/messages-main.tsx` is there, and
-   * until then that of the two panes the page shows, an open chat and its details.
-   */
-  function messagesWindow() {
-    const page = "src/messages-main.tsx";
-    if (existsSync(resolve(ROOT, page))) return windowCommands(page);
-    const probe = resolve(ROOT, "src/__messages_window_probe.ts");
-    writeFileSync(
-      probe,
-      [
-        'import "@/components/layout/conversation-pane";',
-        'import "@/components/layout/detail-panel";\n',
-      ].join("\n"),
-    );
-    try {
-      return windowCommands("src/__messages_window_probe.ts");
-    } finally {
-      rmSync(probe, { force: true });
-    }
-  }
-
   /** What each part that is not built yet will have the messages window invoke, by its fixture's name. */
   const awaited = Object.entries(
     import.meta.glob<{ unbuilt?: readonly Unbuilt[] }>("../../dev/messenger/*.ts", { eager: true }),
@@ -157,7 +136,7 @@ describe("each window's allowlist", () => {
   );
 
   it("the messages window: every command is one its code invokes, or a part not built yet will", () => {
-    const code = messagesWindow();
+    const code = windowCommands("src/messages-main.tsx");
     expect(code.unresolved).toEqual([]);
     const granted = list("MESSAGES_COMMANDS");
     expect(granted).toEqual([...new Set(granted)].sort());

@@ -1,4 +1,4 @@
-//! D-52 (Companion E05 S6): whether a bridge made a room is said from this device
+//! D-53 (Companion E05 S6): whether a bridge made a room is said from this device
 //! alone, in three answers, and one rule says who is a bridge's stand-in.
 
 use std::time::{Duration, Instant};

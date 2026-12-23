@@ -477,6 +477,12 @@
     {
       "class": "never",
       "family": false,
+      "key": "wire.group_domains",
+      "settable": "never"
+    },
+    {
+      "class": "never",
+      "family": false,
       "key": "wire.writes",
       "settable": "never"
     },

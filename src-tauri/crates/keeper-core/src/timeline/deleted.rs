@@ -1,4 +1,4 @@
-//! Deletions the SDK does not bring to a thread, or to its count (D-52).
+//! Deletions the SDK does not bring to a thread, or to its count (D-53).
 //!
 //! With more than one thread of a room in memory, matrix-sdk 0.19 gives a deletion
 //! to whichever it finds first (`event_cache/caches/aggregator.rs`): the thread it

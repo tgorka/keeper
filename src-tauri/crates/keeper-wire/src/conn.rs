@@ -909,7 +909,7 @@ impl Reader {
         };
         // The door's reach, before the frame's kind is checked: a browser
         // asking for an `a2ui.*` or a `messages.*` operation with either frame
-        // gets the same answer, logged as step 11 logs it (KD/AD-6, D-52).
+        // gets the same answer, logged as step 11 logs it (KD/AD-6, D-53).
         if let Err(error) = dispatch.door_reach(rt_door, &operation) {
             tracing::info!(
                 target: "keeper::wire",

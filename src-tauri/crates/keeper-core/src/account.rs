@@ -85,7 +85,7 @@ mod inbox_owners;
 pub(crate) mod lifetime;
 // Whether a bridge made a room, and who is a stand-in: one answer for all of it.
 pub(crate) mod bridged;
-// D-52: a room by its address, one room without the inbox, a group and its
+// D-53: a room by its address, one room without the inbox, a group and its
 // people, a person's rooms, and a room's threads — each a file of its own, over
 // the accounts here.
 pub mod addresses;
@@ -155,7 +155,7 @@ use open_views::OpenView;
 /// Registry of an account's live open room timelines, keyed by the *timeline*
 /// subscription id → its room, the exact `Arc<Timeline>` that produced the
 /// subscribed items (AD-19) and the asks of its producer. An act of a view looks
-/// it up by that id (D-52); teardown drops the entry; its rooms are the ones the
+/// it up by that id (D-53); teardown drops the entry; its rooms are the ones the
 /// account's sliding sync subscribes (102.6, R468).
 type OpenTimelines = open_views::Views<OpenView>;
 
@@ -501,7 +501,7 @@ async fn run_outbox_scheduler(
                 continue;
             };
             // A row of a thread, or a reply to a message of one, goes to that thread,
-            // never to the room in its place (D-52). While keeper cannot tell, the row
+            // never to the room in its place (D-53). While keeper cannot tell, the row
             // stays held, to be undone.
             let place = goes_to(&client, &parsed_room, &row).await;
             let stuck = match &place {
@@ -762,6 +762,18 @@ fn sweep_staged(data_dir: &Path) {
     }
 }
 
+/// `line`, which Undo gives back, before `theirs`, the draft kept in its chat, as the
+/// composer puts them together; `theirs` alone where it begins with that line already.
+fn given_back(line: &str, theirs: &str) -> String {
+    if theirs.is_empty() {
+        return line.to_owned();
+    }
+    if theirs == line || theirs.starts_with(&format!("{line}\n\n")) {
+        return theirs.to_owned();
+    }
+    format!("{line}\n\n{theirs}")
+}
+
 /// How long the outbox waits after a held send's `failures`-th failed dispatch:
 /// 250 ms doubled per failure, at most a minute.
 fn outbox_retry_delay_ms(failures: u32) -> i64 {
@@ -817,7 +829,7 @@ struct BridgeHealthHandle {
     monitors: HashMap<String, HealthMonitor>,
 }
 
-/// The message something new answers, as the page names it (D-52): by its key in the
+/// The message something new answers, as the page names it (D-53): by its key in the
 /// view it is written in, or, for a reply an Undo gave back, by its event. `more` says
 /// that something else of the same send answers it after this: only the last of them
 /// uses up what Undo gave back.
@@ -925,7 +937,7 @@ pub struct AccountManager {
     /// and which inbox subscription is the newest (story 102.5, R519).
     inbox_owners: InboxOwners,
     /// The replies Undo gave back: what a reply may name though its view does
-    /// not show it (D-52).
+    /// not show it (D-53).
     restored_replies: restored_replies::RestoredReplies,
 }
 
@@ -1670,7 +1682,7 @@ impl AccountManager {
     /// already live (reusing the same `Client`/`SyncService` as the room list —
     /// never a second one). Spawns a supervised producer that emits a `Reset`
     /// snapshot first, then diff batches, into `sink`. Returns the new
-    /// subscription id: the view, which every act of it names (D-52).
+    /// subscription id: the view, which every act of it names (D-53).
     pub async fn subscribe_timeline(
         &self,
         platform: &Arc<dyn Platform>,
@@ -3246,7 +3258,7 @@ impl AccountManager {
     /// one rebuilt from the body (R393). For prose it is the body itself.
     ///
     /// `view` is the view it was written in (its timeline subscription id): the
-    /// message goes out through that view's timeline and no other (D-52).
+    /// message goes out through that view's timeline and no other (D-53).
     ///
     /// Errors: an unparsable/unknown room id → [`SendError::RoomNotFound`]; a
     /// view that is closed → [`SendError::NoOpenTimeline`], and nothing is held; an
@@ -3343,7 +3355,7 @@ impl AccountManager {
     /// logged. An insert failure surfaces to the caller as a send error (the held
     /// message is never silently dropped). `line` is what the person typed, kept
     /// for Undo (R393), and `thread` the root of the thread it was written in, kept
-    /// so it lands there after a restart too (D-52).
+    /// so it lands there after a restart too (D-53).
     // One argument per fact of the held message and where it was written.
     #[allow(clippy::too_many_arguments)]
     async fn hold_text(
@@ -3443,13 +3455,13 @@ impl AccountManager {
     }
 
     /// Cancel a held send by its `id` (Story 8.3): delete the `outbox` row, persist its
-    /// body as the Chat's Draft ([`registry::set_draft`]) so the composer can restore
-    /// it, notify the outbox broadcast, and return the restored body. Performs **zero**
+    /// body as the Chat's Draft ([`registry::set_draft`]), before what is kept there, so
+    /// the composer can restore it, notify the outbox broadcast, and return the restored body. Performs **zero**
     /// network dispatch. Cancel of an already-dispatched or absent row is an idempotent
     /// no-op that returns an empty body. The body is never logged.
     ///
     /// `view` is the view Undo was pressed in, `None` where none is open yet. The
-    /// row and the draft change only once both the view and the room fit (D-52): a
+    /// row and the draft change only once both the view and the room fit (D-53): a
     /// view that is closed → [`SendError::NoOpenTimeline`]; a row held for another
     /// room than `room_id` → [`SendError::TargetNotFound`]. The message then stays
     /// held.
@@ -3494,11 +3506,15 @@ impl AccountManager {
         // keeps its escape, an alias stays the alias (R393).
         let restored = row.typed_line().to_owned();
         // An answer goes back to its thread's composer, whose text is not the room's
-        // draft and must not replace it (D-52).
+        // draft and must not replace it (D-53).
         if row.thread_root.is_none() {
-            if let Err(e) =
-                registry::set_draft(&data_dir, account_id, &row.room_id, &restored, now_ms())
-            {
+            // What the person writes in that chat stays, after it (D-53): in whichever
+            // window, or in none.
+            let kept = registry::get_draft(&data_dir, account_id, &row.room_id)
+                .map(|theirs| given_back(&restored, theirs.as_deref().unwrap_or_default()));
+            if let Err(e) = kept.and_then(|kept| {
+                registry::set_draft(&data_dir, account_id, &row.room_id, &kept, now_ms())
+            }) {
                 tracing::warn!(account_id = %account_id, error = %e, "cancel: could not persist restored draft; returning body for live restore");
             }
         }
@@ -3829,7 +3845,7 @@ impl AccountManager {
 
         // Acquire the dispatch `Timeline`. Reuse an already-open view of the whole
         // room when present — never a thread's, whose sends land in the thread
-        // (D-52); otherwise build a transient one — the Approval Pane opens no
+        // (D-53); otherwise build a transient one — the Approval Pane opens no
         // conversation, so this is the normal path (mirrors `mark_room_read`).
         let timeline = match self.whole_view_of(account_id, &room_id).await {
             Some(timeline) => timeline,
@@ -3899,7 +3915,7 @@ impl AccountManager {
     /// through [`send::submit_reply_to`], the sole `Timeline::send_reply` call.
     ///
     /// The event is one the view shows, or that of a reply an Undo gave back in
-    /// this room and no send used since ([`restored_replies`], D-52): the page's
+    /// this room and no send used since ([`restored_replies`], D-53): the page's
     /// word alone names no message.
     ///
     /// Errors: an unparsable event id, or an event that is neither →
@@ -5727,7 +5743,7 @@ impl AccountManager {
             let handle = accounts.get(account_id).ok_or(MediaError::NotFound)?;
             let timelines = handle.timelines.lock().await;
             // The view the address names, never another one of the room: a render
-            // key names a message in one view only (D-52).
+            // key names a message in one view only (D-53).
             let timeline = open_views::named(&timelines, view, &room_id)
                 .map(|open| open.timeline.clone())
                 .ok_or(MediaError::NotFound)?;
@@ -5748,7 +5764,7 @@ impl AccountManager {
     /// The exact open `Arc<Timeline>` of view `view` on `room_id`, for an act
     /// made in that view, or a typed [`SendError::NoOpenTimeline`] if the account
     /// isn't live or the view is closed or shows another room. Never another view
-    /// of the room: a render key names a message in one view only (D-52).
+    /// of the room: a render key names a message in one view only (D-53).
     async fn view_of(
         &self,
         account_id: &str,
@@ -5763,7 +5779,7 @@ impl AccountManager {
     }
 
     /// [`Self::view_of`] for something new written in `view`, with the root of the
-    /// thread it shows when it shows one: what is sent, or held, goes there (D-52).
+    /// thread it shows when it shows one: what is sent, or held, goes there (D-53).
     async fn view_to_send(
         &self,
         account_id: &str,
@@ -5783,7 +5799,7 @@ impl AccountManager {
 
     /// The timeline of the newest view that shows the whole of `room_id`, for an
     /// act made in no view (Approvals, a chat row's *Mark read*), or `None`. A
-    /// thread's view is never borrowed (D-52).
+    /// thread's view is never borrowed (D-53).
     async fn whole_view_of(&self, account_id: &str, room_id: &RoomId) -> Option<Arc<Timeline>> {
         let accounts = self.accounts.lock().await;
         let timelines = accounts.get(account_id)?.timelines.lock().await;
@@ -7504,10 +7520,12 @@ pub(crate) mod tests {
     pub(crate) mod homeserver;
     // What it answers beside what the tests of rooms prove of it.
     mod server;
-    // D-52: an act meets the message of the view it was made in.
+    // D-53: an act meets the message of the view it was made in.
     mod views;
     // Companion E05 S3: a room's threads, read and answered.
     mod threads;
+    // D-53: what a program drafted goes as it was approved, word for word.
+    mod drafted;
     // R516, R519: the inbox producers against a sign-out, a shutdown and a
     // newer subscription, over a loopback homeserver, in their own file.
     mod inbox_lifetime;
@@ -8467,14 +8485,16 @@ pub(crate) mod tests {
         registry::set_draft(&data_dir, "acctA", "!room1:example.org", "held text", 42)
             .expect("set draft with account");
         // A draft whose account is absent from the registry → identity/hue fallback.
-        registry::set_draft(
-            &data_dir,
-            "acctGhost",
-            "!room2:example.org",
-            "orphan text",
-            7,
-        )
-        .expect("set draft without account");
+        // None is written any more, but an older keeper left some.
+        rusqlite::Connection::open(data_dir.join("keeper.db"))
+            .and_then(|db| {
+                db.execute(
+                    "INSERT INTO drafts(account_id, room_id, body, updated_ts) \
+                     VALUES ('acctGhost', '!room2:example.org', 'orphan text', 7)",
+                    [],
+                )
+            })
+            .expect("a draft without account");
 
         let mut rows = manager
             .list_pending_drafts(&platform)
@@ -8812,6 +8832,18 @@ pub(crate) mod tests {
     async fn cancel_held_send_deletes_row_and_writes_draft() {
         let data_dir = outbox_test_dir("cancel");
         let platform: Arc<dyn Platform> = Arc::new(FakePlatform::new(data_dir.clone()));
+        // An undone send becomes a draft, which only an account that is there keeps.
+        registry::insert_account(
+            &data_dir,
+            "acctA",
+            "@alice:example.org",
+            "https://example.org",
+            "DEV1",
+            10,
+            3,
+            "password",
+        )
+        .expect("insert account");
         registry::set_undo_send_window(&data_dir, 30).expect("set window 30");
         let manager = AccountManager::new(&FakePlatform::new(data_dir.clone()), &data_dir);
 
@@ -8951,6 +8983,18 @@ pub(crate) mod tests {
     async fn an_undone_send_restores_exactly_the_line_that_was_typed() {
         let data_dir = outbox_test_dir("undo-line");
         let platform: Arc<dyn Platform> = Arc::new(FakePlatform::new(data_dir.clone()));
+        // An undone send becomes a draft, which only an account that is there keeps.
+        registry::insert_account(
+            &data_dir,
+            "acctA",
+            "@alice:example.org",
+            "https://example.org",
+            "DEV1",
+            10,
+            3,
+            "password",
+        )
+        .expect("insert account");
         registry::set_undo_send_window(&data_dir, 30).expect("set window 30");
         let manager = AccountManager::new(&FakePlatform::new(data_dir.clone()), &data_dir);
         let room = "!room:example.org";
@@ -8963,6 +9007,7 @@ pub(crate) mod tests {
             ("/m waves", "waves", MessageKind::Emote),
         ];
         for (line, body, kind) in typed {
+            registry::delete_draft(&data_dir, "acctA", room).expect("the field emptied");
             manager
                 .hold_text(&platform, "acctA", &room_id(room), None, body, kind, line)
                 .await

@@ -230,6 +230,7 @@ impl Host {
             policy: Mutex::new(WirePolicy {
                 listener,
                 domains: Vec::new(),
+                group_domains: Vec::new(),
                 writes,
                 surfaces,
                 web: false,
