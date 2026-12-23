@@ -106,7 +106,7 @@ static RESOLVER: std::sync::OnceLock<OauthResolver> = std::sync::OnceLock::new()
 /// nothing happens.
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux")),
-    allow(dead_code, reason = "only a desktop's socket takes a launcher's link")
+    allow(dead_code, reason = "only a desktop takes a program's link")
 )]
 pub(crate) fn deliver_link(app: &AppHandle, link: &str) {
     let Ok(url) = url::Url::parse(link) else {
