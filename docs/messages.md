@@ -95,8 +95,27 @@ Not built yet (Companion E05 S5). `crates/keeper-messages-api` (the contract), `
 
 ## People
 
-Not built yet (Companion E05 S6). `keeper-core/src/account/people.rs`, `crates/keeper/src/people_ipc.rs`,
-`src/lib/people/people.ts` and `store.ts`, `src/lib/places/people.tsx`, `src/lib/ipc/messenger/people.ts`.
+A person is a note of `type: person` in a drive, and the People place of the map (`docs/river.md`) shows where they are
+met. Its `handles`, one or a list, are read in Rust alone (`keeper-core/src/account/people.rs`):
+
+| Written | Leads to |
+| --- | --- |
+| `matrix:u/ana:example.org`, or `@ana:example.org` | the direct chats with that id and the rooms it is in |
+| `slack:<team>/<user>`, `discord:<user>` | the same for the bridge's stand-in: a member of this account's server whose name ends with the id, in a room that network's bridge made. The bridge's own bot has to say so, by a name of `known-bots.json`, or one of its stand-ins under the usual `slack_…`, `discord_…`: a bridge with other names finds no room |
+| `mailto:ana@example.org`, or the bare address | nothing: it is shown and can be copied |
+| anything else | nothing: it is shown as written, and the place says that keeper does not read it |
+
+- `people_rooms {handles}` answers for each handle its kind, its address and its rooms, in the order given. A direct
+  chat is one the person's own account lists so (`m.direct`); `direct` says that nobody else is in it now. Any other
+  room counts only with at most 20 people in it; a larger one is left out by its count, before a member of it is read.
+- It asks a server only what no sync brought: who is in a small room this device knows in part, and which bridge made a
+  room with somebody called as the stand-in is, for a sliding sync brings no `m.bridge`. When that fails, or no account
+  is up yet, the whole answer is refused: "no room" is said only of rooms that were read.
+- An account that is not up is not looked through. The page names it, by the accounts' own status.
+- A note may lie, so its name never stands without the address (`src/lib/places/people.tsx`), and what is invisible in a
+  name or an address is drawn. At most 1,000 people of a drive and 20 handles of a note are read, and the place says so.
+- People are read from the graph on this device (`src/lib/people/people.ts`), each drive on its own; a person's sessions
+  and conversations are of their note's drive. Failures are logged by their code alone (`logCode`).
 
 ## A session's rooms and people
 

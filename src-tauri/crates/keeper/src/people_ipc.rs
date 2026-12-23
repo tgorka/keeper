@@ -16,7 +16,7 @@ pub async fn people_rooms(
 ) -> Result<Vec<HandleRoomsVm>, IpcError> {
     state
         .accounts
-        .people_rooms(&handles)
+        .people_rooms(&state.platform, &handles)
         .await
         .map_err(to_ipc_error)
 }
