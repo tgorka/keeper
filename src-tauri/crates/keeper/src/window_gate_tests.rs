@@ -158,7 +158,11 @@ fn a_journey_window_invokes_only_its_allowlist() {
 #[test]
 fn a_journey_window_has_the_flags_and_not_the_device() {
     let journey = crate::journey_window::journey_label("keeper://d/tgdrive/node/n");
-    for name in ["journey_places_get", "journey_places_change"] {
+    for name in [
+        "journey_places_get",
+        "journey_places_change",
+        "journey_places_watch",
+    ] {
         assert!(admits("main", name), "{name}");
         assert!(admits(&journey, name), "{name}");
         assert!(!admits("quick-capture", name), "{name}");

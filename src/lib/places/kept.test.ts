@@ -11,7 +11,7 @@ import type { JourneyPlacesVm } from "@/lib/ipc/gen/JourneyPlacesVm";
 vi.mock("@/lib/ipc/client", () => ({
   journeyPlacesGet: vi.fn(),
   journeyPlacesChange: vi.fn(),
-  listenJourneyPlacesChanged: vi.fn(),
+  journeyPlacesWatch: vi.fn(),
   frontendErrorReport: vi.fn(() => Promise.resolve()),
 }));
 
@@ -19,7 +19,7 @@ import {
   frontendErrorReport,
   journeyPlacesChange,
   journeyPlacesGet,
-  listenJourneyPlacesChanged,
+  journeyPlacesWatch,
 } from "@/lib/ipc/client";
 import { applied, keepPlaces } from "./kept";
 
@@ -63,9 +63,8 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(frontendErrorReport).mockResolvedValue(undefined);
   vi.mocked(journeyPlacesGet).mockResolvedValue(FIRST);
-  vi.mocked(listenJourneyPlacesChanged).mockImplementation(async (changed) => {
+  vi.mocked(journeyPlacesWatch).mockImplementation(async (changed) => {
     said = changed;
-    return () => {};
   });
 });
 

@@ -1015,8 +1015,8 @@ mod tests {
 
     /// The silent failure Story 45.15 could most easily have shipped: a second
     /// capture window whose label the capability does not cover renders
-    /// normally and can invoke no window permission at all — it cannot hide,
-    /// cannot close, cannot be dragged and cannot follow a link.
+    /// normally and can invoke no plugin permission at all — it hears nothing,
+    /// cannot be dragged and cannot follow a link.
     ///
     /// Mirrored in `src/test/capture-capability.test.ts`, which runs on every
     /// machine; this half runs only where the shell compiles.

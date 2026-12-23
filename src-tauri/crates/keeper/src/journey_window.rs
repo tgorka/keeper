@@ -21,10 +21,14 @@
 //!   so a file's standalone window never collides with a river map window.
 //! - **What it may reach.** Exactly what keeper's app window reaches through
 //!   `core_*` (`core_ipc::is_core_window` admits [`is_journey_label`]) and the
-//!   registry read; its capability file (`capabilities/journey.json`) grants
-//!   `core:default`, web links in the system's opener and `destroy`, which
-//!   ends a close the page held back for unsaved changes. It never listens for opened links
-//!   (`link_ipc`, main only) and never follows the registry.
+//!   registry read. Of Tauri it may ask only that a web link opens in the browser
+//!   (`capabilities/journey.json`): the core's commands take the label of any window,
+//!   so a page could close keeper's app window or listen for it. It never listens for
+//!   opened links (`link_ipc`, main only) and never follows the registry.
+//! - **Closing.** The system closes it, and nothing asks its page, but while a file in
+//!   it holds unsaved changes: the page then holds the close ([`journey_hold_close`]),
+//!   is told of it, asks the person, and closes the window that it is in and no other
+//!   ([`journey_close`]).
 //! - **Title.** The webview's word for the node (it read the frame), with
 //!   control characters removed and at most [`TITLE_MAX`] characters:
 //!   `keeper · <title>`, or `keeper` when nothing is left. A wrong title
@@ -51,6 +55,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use keeper_link_api::{LinkKind, LinkTargetVm};
 use keeper_runtime_api::{ErrorCode, OpError};
 use sha2::{Digest as _, Sha256};
+use tauri::ipc::{Channel, JavaScriptChannelId};
 
 use crate::core_ipc::CoreError;
 
@@ -195,6 +200,46 @@ pub(crate) fn shown(label: &str) -> Option<Shown> {
 fn remember(label: &str, shown: Shown) {
     registry().insert(label.to_owned(), shown);
 }
+
+/// How a page is told something; `false` when it is gone.
+type Hears = Box<dyn Fn() -> bool + Send>;
+
+/// The pages that listen for one thing, by their windows' labels. A page gives a channel
+/// for itself, so it hears nothing of another window's.
+pub(crate) struct Listening(Mutex<BTreeMap<String, Hears>>);
+
+impl Listening {
+    pub(crate) const fn new() -> Self {
+        Self(Mutex::new(BTreeMap::new()))
+    }
+
+    fn pages(&self) -> MutexGuard<'_, BTreeMap<String, Hears>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The page of window `label` listens; one that did before does not any more.
+    pub(crate) fn listens(&self, label: &str, hears: Hears) {
+        self.pages().insert(label.to_owned(), hears);
+    }
+
+    /// Nobody in window `label` listens any more.
+    pub(crate) fn ends(&self, label: &str) {
+        self.pages().remove(label);
+    }
+
+    /// Tell the page of window `label`: whether one was told.
+    fn say_to(&self, label: &str) -> bool {
+        self.pages().get(label).is_some_and(|hears| hears())
+    }
+
+    /// Tell every page, and forget those that are gone.
+    pub(crate) fn say_to_all(&self) {
+        self.pages().retain(|_, hears| hears());
+    }
+}
+
+/// The map windows whose pages hold their close, and are told of one instead.
+static HOLDING: Listening = Listening::new();
 
 fn not_a_journey_link() -> CoreError {
     CoreError::from(&OpError::new(
@@ -401,13 +446,19 @@ impl Windows for AppWindows<'_> {
         // Before the window is there: the main thread says it is as soon as it is, and whoever
         // asks then already finds its node.
         remember(label, self.node.clone());
-        builder
+        let window = builder
             .on_navigation(move |to| {
                 let allowed = navigation_allowed(to, APP_ORIGIN, dev.as_ref());
                 if !allowed {
                     tracing::warn!("journey: a navigation away from the window's document refused");
                 }
                 allowed
+            })
+            .on_page_load(|window, page| {
+                // A page that loads again holds nothing yet.
+                if page.event() == tauri::webview::PageLoadEvent::Started {
+                    HOLDING.ends(window.label());
+                }
             })
             .title(title)
             // `http://tauri.localhost` on Windows and Android, as `APP_ORIGIN` and
@@ -416,7 +467,19 @@ impl Windows for AppWindows<'_> {
             .inner_size(size.0, size.1)
             .min_inner_size(min_size.0, min_size.1)
             .build()
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        let label = label.to_owned();
+        window.on_window_event(move |event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } if HOLDING.say_to(&label) => {
+                api.prevent_close();
+            }
+            tauri::WindowEvent::Destroyed => {
+                HOLDING.ends(&label);
+                crate::journey_places::forget(&label);
+            }
+            _ => {}
+        });
+        Ok(window)
     }
 }
 
@@ -481,6 +544,49 @@ pub async fn journey_open_window(
         tracing::debug!(outcome = opened.as_str(), "journey: window");
         Ok(opened.as_str())
     }
+}
+
+/// Whether webview `label` is a map window, which alone closes itself or holds its
+/// close: keeper's app window has its own way.
+fn itself(label: &str) -> Result<(), CoreError> {
+    if is_journey_label(label) {
+        Ok(())
+    } else {
+        Err(crate::core_ipc::window_refused())
+    }
+}
+
+/// The map window that asks is not closed by the system from here on: its page hears of a
+/// close on `channel`, and finishes it by [`journey_close`]. Without a channel it is closed
+/// as any other again. A page that is gone holds nothing.
+#[tauri::command]
+pub fn journey_hold_close(
+    webview: tauri::Webview,
+    channel: Option<JavaScriptChannelId>,
+) -> Result<(), CoreError> {
+    itself(webview.label())?;
+    let label = webview.label().to_owned();
+    match channel {
+        Some(id) => {
+            let channel: Channel<()> = id.channel_on(webview);
+            HOLDING.listens(&label, Box::new(move || channel.send(()).is_ok()));
+        }
+        None => HOLDING.ends(&label),
+    }
+    Ok(())
+}
+
+/// Close the map window that asks, past its own hold. It names no window, so it closes no
+/// other.
+#[tauri::command]
+pub async fn journey_close(webview: tauri::Webview) -> Result<(), CoreError> {
+    itself(webview.label())?;
+    #[cfg(desktop)]
+    webview.window().destroy().map_err(|error| {
+        tracing::warn!(%error, "journey: a window was not closed");
+        window_failed()
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]

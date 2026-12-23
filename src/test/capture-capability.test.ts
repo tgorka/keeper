@@ -222,20 +222,22 @@ describe("the quick-capture capability", () => {
 
   it("grants exactly the window permissions this story's chrome needs", () => {
     // Each of these is a control the user can see. A missing grant is a button
-    // that renders and does nothing, which is the whole hazard.
+    // that renders and does nothing, which is the whole hazard. Nothing here calls
+    // them by name: Tauri's drag script does, for `data-tauri-drag-region`.
     for (const permission of [
-      // Escape, unchanged since AD-60.
-      "core:window:allow-hide",
-      // The close button (FR-191) — Escape being the only way out is a way out
-      // nobody discovers.
-      "core:window:allow-close",
-      // The Linux compositor race `keeper://notes-capture-shown` recovers from.
-      "core:window:allow-set-focus",
       // The unlocked window's drag (FR-192). An undecorated window has no title
       // bar, so this IS the lock icon's mechanism.
       "core:window:allow-start-dragging",
+      // A double click on the same place.
+      "core:window:allow-internal-toggle-maximize",
     ]) {
       expect(capability.permissions).toContain(permission);
+    }
+    // Escape and the close button are Rust's commands, which act on capture windows
+    // alone; the window plugin's take the label of any window.
+    for (const command of ["notes_capture_hide", "notes_capture_close"]) {
+      expect(CLIENT_TS).toContain(`"${command}"`);
+      expect(LIB_RS).toContain(`::${command},`);
     }
   });
 
@@ -273,6 +275,9 @@ describe("the quick-capture capability", () => {
       "core:window:allow-set-position",
       "core:window:allow-set-size",
       "core:window:allow-set-always-on-top",
+      "core:window:allow-hide",
+      "core:window:allow-close",
+      "core:window:allow-set-focus",
       "deep-link:default",
       "global-shortcut:default",
     ]) {
@@ -287,7 +292,6 @@ describe("the quick-capture capability", () => {
     // stated in a comment and enforced nowhere.
     for (const [permission, word] of [
       ["opener:allow-open-url", "opener"],
-      ["core:window:allow-close", "close"],
       ["core:window:allow-start-dragging", "drag"],
     ] as const) {
       const granted = capability.permissions.some((p) =>
