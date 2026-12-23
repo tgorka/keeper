@@ -5,6 +5,10 @@
 //! file is still wanted as its row is now, what a failure means for the files
 //! after it, which files were refused already, and the end of the domain while
 //! one was on its way.
+//!
+//! Nobody opened what it brings, so nobody misses it: once no file has those
+//! bytes any more, as when the note was written anew, [`Files::tidy`] lets them
+//! go. What a person or an agent opened is theirs and stays.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -13,6 +17,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use keeper_files_api::local::LocalRefusal;
 use keeper_files_api::rows::{Entry, Lifecycle};
 use keeper_ports::{LinkState, ReplicaError, CREDENTIAL_REFUSED};
+use serde_json::json;
 
 use crate::{Files, FilesError, Target};
 
@@ -22,6 +27,10 @@ type Key = (String, String);
 /// So often a file may come to nothing by what may be its own fault, before it
 /// is taken for refused.
 const DOUBTS: u8 = 5;
+
+/// How long a body stays that no file has any more: the rows may come back in a
+/// moment, as when the replica is filled anew.
+const UNNAMED: i64 = 60 * 60 * 1000;
 
 /// The files a server refused, each by itself: they are not asked for again
 /// until their row changes. It is the memory of whoever keeps it, and of the
@@ -120,8 +129,12 @@ impl Files {
             return Ok(Outcome::Left);
         }
         let error = match got {
-            Ok(_) => {
+            Ok(got) => {
                 refusals.of(token).doubts.remove(&key);
+                // Else somebody else fetched it in the same moment: it is theirs.
+                if got.fetched {
+                    self.local_store().set_brought(sought.content_id)?;
+                }
                 return Ok(Outcome::Fetched);
             }
             Err(error) => error,
@@ -147,6 +160,62 @@ impl Files {
             After::Away => Outcome::Away,
             After::Over => Outcome::Left,
         })
+    }
+
+    /// Deletes the bodies [`Files::bring`] put into the cache that no live file
+    /// of the domain has had for an hour, unless somebody opened one meanwhile;
+    /// how many. To be asked now and then: a body is only marked the first time.
+    /// Whoever is reading one reads on. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// This device's own rows cannot be read. Nothing is deleted that they were
+    /// not asked about.
+    pub fn tidy(&self) -> Result<usize, FilesError> {
+        if !self.is_there() {
+            return Ok(0);
+        }
+        let (local, now) = (self.local_store(), self.now());
+        let mut gone = 0;
+        for (content_id, since) in local.brought()? {
+            let body = self.cache().path(&content_id)?;
+            if !body.is_file() {
+                local.forget_brought(&content_id)?;
+                continue;
+            }
+            if self.is_named(&content_id)? {
+                if since.is_some() {
+                    local.set_unnamed_since(&content_id, None)?;
+                }
+                continue;
+            }
+            // A clock that was set back counts from now.
+            let Some(since) = since.filter(|since| *since <= now) else {
+                local.set_unnamed_since(&content_id, Some(now))?;
+                continue;
+            };
+            if now - since < UNNAMED {
+                continue;
+            }
+            if let Err(error) = std::fs::remove_file(&body) {
+                // It is tried again the next time, and holds up no other.
+                tracing::warn!(%error, "files: a body nothing needs is still here");
+                continue;
+            }
+            gone += 1;
+            local.forget_brought(&content_id)?;
+        }
+        Ok(gone)
+    }
+
+    /// Whether a live file of the domain has the bytes `content_id`.
+    fn is_named(&self, content_id: &str) -> Result<bool, FilesError> {
+        let named = self.source.replica.query(
+            "SELECT id FROM files_entries WHERE domain = ? AND content_id = ? \
+             AND lifecycle = 'live' LIMIT 1",
+            &[json!(self.at().domain), json!(content_id)],
+        )?;
+        Ok(!named.is_empty())
     }
 
     /// Whether the domain's files state is the one that was opened, and the

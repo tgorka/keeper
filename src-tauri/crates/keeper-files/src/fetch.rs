@@ -186,7 +186,20 @@ impl Files {
     /// empty body is the one exception: the store does not hold it, so the
     /// server's not-found answer is its grant (no byte to keep from anyone;
     /// the row that names it is already here).
+    ///
+    /// A body that is let out is that caller's from then on: whatever it was
+    /// brought for ([`Files::bring`]), it is not let go by itself any more.
     pub(crate) fn may_hand_out(
+        &self,
+        content_id: &str,
+        reference: DownloadReference<'_>,
+        path: &str,
+    ) -> Result<(), FilesError> {
+        self.let_out(content_id, reference, path)?;
+        self.local.forget_brought(content_id)
+    }
+
+    fn let_out(
         &self,
         content_id: &str,
         reference: DownloadReference<'_>,

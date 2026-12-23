@@ -252,6 +252,130 @@ async fn notes_that_are_only_on_the_server_are_found_by_their_text() {
     drop(keeperd.stop().await);
 }
 
+/// The files state of the world, with a clock that is so many minutes ahead.
+fn ahead(w: &World, minutes: i64) -> keeper_files::Files {
+    let probes = keeper_files::local::Probes::default();
+    let now = Arc::clone(&probes.clock);
+    crate::ports::open_files_here(&w.hq, "tgdrive")
+        .expect("opens")
+        .with_probes(keeper_files::local::Probes {
+            clock: Arc::new(move || now() + minutes * 60_000),
+            ..probes
+        })
+}
+
+/// E05-REQ-22: a version of a fetched note that no file has any more goes an
+/// hour later. One that a twin still has, one that came back and one that
+/// somebody opened stay, and so does every version of today.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_version_of_a_fetched_note_goes_an_hour_later() {
+    const OLD: &str = "Pierwsza latarnia.";
+    const SEEN: &str = "Pokazana latarnia.";
+    let notes = [
+        ("draft", "a.md", OLD),
+        ("twin", "b.md", OLD),
+        ("seen", "c.md", SEEN),
+        ("gone", "d.md", "Zbędna latarnia."),
+    ];
+    let w = World::new(&notes, |_| {}).await;
+    let (core, ports) = w.core();
+    assert!(eventually(|| w.bodies().len() == 5).await, "all are here");
+    assert!(eventually(|| !core.search.fetches()).await, "it ends");
+    let at = |text: &str| {
+        ahead(&w, 0)
+            .cache()
+            .path(&blob_id(text.as_bytes()))
+            .unwrap()
+    };
+    let mut revision = 1;
+    let mut revised = |id: &str, name: &str, text: &str| {
+        w.server.seed(text.as_bytes());
+        let mut row = entry(id, "root1", name, Some(text));
+        revision += 1;
+        row["revision"] = json!(revision.to_string());
+        w.write(row);
+    };
+    let tidy = |minutes| ahead(&w, minutes).tidy().expect("tidies");
+
+    // Somebody opens one: it is theirs, and its next version is not.
+    let theirs = ports.open_files_to_fetch(&w.hq, "tgdrive").expect("opens");
+    let seen = keeper_files::Target::Entry("seen".to_owned());
+    let got = tokio::task::spawn_blocking(move || theirs.get(&seen, &mut |_| {}));
+    assert!(!got.await.unwrap().expect("opened").fetched);
+
+    revised("draft", "a.md", "Druga latarnia.");
+    revised("seen", "c.md", "Druga pokazana latarnia.");
+    let mut row = entry("gone", "root1", "d.md", Some(notes[3].2));
+    row["lifecycle"] = json!("deleted");
+    w.write(row);
+    w.until(&core, "\"druga latarnia\"", "a.md").await;
+    w.until(&core, "\"druga pokazana\"", "c.md").await;
+    let fetched = w.grants().len();
+
+    // The deleted one is only marked at first. The twin still has the draft's.
+    assert_eq!((tidy(0), tidy(59)), (0, 0));
+    assert!(at(notes[3].2).exists());
+    assert_eq!((tidy(61), tidy(600)), (1, 0));
+    assert!(!at(notes[3].2).exists() && at(OLD).exists());
+
+    // It came back before the hour was over, and the hour begins anew.
+    revised("twin", "b.md", "Trzecia latarnia.");
+    w.until(&core, "\"trzecia latarnia\"", "b.md").await;
+    assert_eq!(tidy(600), 0);
+    revised("twin", "b.md", OLD);
+    w.until(&core, "\"pierwsza latarnia\"", "b.md").await;
+    assert_eq!(tidy(630), 0);
+    revised("twin", "b.md", "Trzecia latarnia.");
+    w.until(&core, "\"trzecia latarnia\"", "b.md").await;
+    assert_eq!((tidy(661), tidy(720)), (0, 0));
+
+    assert_eq!(tidy(722), 1);
+    assert!(!at(OLD).exists() && at(SEEN).exists());
+    // LEASE, LOOSE, the three of today and the one that was opened.
+    assert_eq!(w.bodies().len(), 6);
+    w.until(&core, IN_LEASE, "The flat").await;
+    assert_eq!(w.grants().len(), fetched + 1, "nothing is fetched twice");
+    core.stop_search();
+}
+
+/// The index has them let go by itself, each time it begins too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_index_lets_go_of_old_versions_by_itself() {
+    let w = World::new(&[], |_| {}).await;
+    let (first, _ports) = w.core();
+    w.until(&first, IN_LOOSE, LOOSE.2).await;
+    assert!(eventually(|| w.bodies().len() == 2).await, "both are here");
+    first.stop_search();
+    let files = ahead(&w, 0);
+    let old = blob_id(LOOSE.3.as_bytes());
+    let since = |of: &str| {
+        let brought = files.local_store().brought().expect("reads");
+        brought.into_iter().find(|(id, _)| id == of)
+    };
+    assert_eq!(since(&old), Some((old.clone(), None)));
+
+    let new = "Kaucja jest już na koncie.";
+    w.server.seed(new.as_bytes());
+    w.write(entry(LOOSE.0, "root1", LOOSE.2, Some(new)));
+    let (second, _ports) = w.core();
+    w.until(&second, "\"jest już na koncie\"", LOOSE.2).await;
+    assert!(
+        eventually(|| since(&old).is_some_and(|(_, since)| since.is_some())).await,
+        "it is marked"
+    );
+    second.stop_search();
+
+    files
+        .local_store()
+        .set_unnamed_since(&old, Some(0))
+        .unwrap();
+    let (third, _ports) = w.core();
+    assert!(eventually(|| since(&old).is_none()).await, "it went");
+    assert!(!files.cache().path(&old).unwrap().exists());
+    assert_eq!(w.bodies().len(), 2);
+    third.stop_search();
+}
+
 /// A server that does not answer is asked for one file a round, half a minute
 /// after the first and then twice as late, while the names answer. Once it does
 /// all of them come.

@@ -64,6 +64,20 @@ fn every_change_reaches_the_answers_without_a_restart() {
     assert_eq!(asked.index().total, 1);
 }
 
+/// Once at its first rest, and not again for every change.
+#[test]
+fn what_was_brought_for_it_and_is_needed_no_more_is_let_go_of() {
+    let world = World::new();
+    world.file(10, ROOT, "umowa.md", "Latarnia i umowa.");
+    let asked = world.built(None);
+    let tidied = || world.bytes.tidied.load(Ordering::SeqCst);
+    until("it is asked", || tidied() == 1);
+    world.file(10, ROOT, "umowa.md", "Wiatrak i umowa.");
+    asked.until_words("wiatrak", &["umowa.md"]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(tidied(), 1);
+}
+
 #[test]
 fn a_grant_taken_back_takes_everything_with_it() {
     let world = World::new();

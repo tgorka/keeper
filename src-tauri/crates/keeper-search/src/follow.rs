@@ -78,6 +78,9 @@ const SWEEP_REST: Duration = Duration::from_secs(60 * 60);
 /// moved is whole again well before.
 const FORGET: Duration = Duration::from_secs(10 * 60);
 
+/// How often the texts let go of what they brought here and need no more.
+const TIDY: Duration = Duration::from_secs(60 * 60);
+
 /// When a text that took too long is tried again, all others read; then twice
 /// as late.
 const SLOW_FIRST: Duration = Duration::from_secs(60);
@@ -218,6 +221,7 @@ struct Writer<'a> {
     failed_passages: Later,
     /// Vectors may be left of passages that are gone.
     forget_at: Option<Instant>,
+    tidy_at: Instant,
     /// The log may hold what was deleted.
     log: Later,
     /// The word index may: when it is swept, and whether that has begun.
@@ -263,6 +267,7 @@ impl<'a> Writer<'a> {
             refused: Later::new(REFUSED_FIRST, REFUSED_LAST),
             failed_passages: Later::new(FAILED_PASSAGE_FIRST, FAILED_PASSAGE_LAST),
             forget_at: Some(Instant::now() + FORGET),
+            tidy_at: Instant::now(),
             log: Later::new(Duration::from_secs(1), Duration::from_secs(60)),
             sweep_at: None,
             sweeping: false,
@@ -583,6 +588,10 @@ impl<'a> Writer<'a> {
                 false => Some(Instant::now() + FORGET),
             };
         }
+        if self.tidy_at <= Instant::now() {
+            drive.texts.tidy();
+            self.tidy_at = Instant::now() + TIDY;
+        }
         if self.sweep_at.is_some_and(|at| at <= Instant::now()) {
             self.sweeping = !write::sweep(db, !self.sweeping, self.sweep_again)?;
             if !self.sweeping {
@@ -602,6 +611,7 @@ impl<'a> Writer<'a> {
             self.refused.at.filter(|_| self.refused.ahead()),
             self.failed_passages.at.filter(|_| self.room()),
             self.forget_at,
+            Some(self.tidy_at),
             self.log.at,
             self.sweep_at,
             lent.then_some(self.lease_at),

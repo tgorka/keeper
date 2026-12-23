@@ -93,6 +93,13 @@ CREATE TABLE IF NOT EXISTS drive_roles (
     folder TEXT NOT NULL,
     PRIMARY KEY (server, domain, drive, role)
 );
+CREATE TABLE IF NOT EXISTS brought (
+    server TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    content_id TEXT NOT NULL,
+    unnamed_since_ms INTEGER,
+    PRIMARY KEY (server, domain, content_id)
+);
 ";
 
 /// One `seen` row (119.2): the file in a drive's folder whose bytes this
@@ -249,7 +256,7 @@ impl LocalStore {
     }
 
     /// In one transaction: delete this server and domain's rows of `materialized`,
-    /// `pins`, `pin_rules`, and `pending`, and set `meta` key `left` to `domain`.
+    /// `pins`, `pin_rules`, `pending`, `seen`, and `brought`, and set `meta` key `left` to `domain`.
     ///
     /// # Errors
     ///
@@ -272,7 +279,7 @@ impl LocalStore {
             params![&self.server, &self.domain],
         )
         .map_err(db_err)?;
-        for table in ["pending", "seen"] {
+        for table in ["pending", "seen", "brought"] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE server = ?1 AND domain = ?2"),
                 params![&self.server, &self.domain],
@@ -1469,6 +1476,81 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Writes down that the cached body `content_id` was brought for this
+    /// device's own reading, and that a file has it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_brought(&self, content_id: &str) -> Result<(), FilesError> {
+        self.conn()
+            .execute(
+                "INSERT INTO brought (server, domain, content_id) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT DO UPDATE SET unnamed_since_ms = NULL",
+                params![&self.server, &self.domain, content_id],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// The bodies [`LocalStore::set_brought`] wrote down, each with when it was
+    /// first seen that no file has it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn brought(&self) -> Result<Vec<(String, Option<i64>)>, FilesError> {
+        let conn = self.conn();
+        let mut rows = conn
+            .prepare(
+                "SELECT content_id, unnamed_since_ms FROM brought \
+                 WHERE server = ?1 AND domain = ?2 ORDER BY content_id",
+            )
+            .map_err(db_err)?;
+        let rows = rows
+            .query_map(params![&self.server, &self.domain], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)
+    }
+
+    /// Since when no file has the brought body `content_id`; `None`, that one has.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_unnamed_since(
+        &self,
+        content_id: &str,
+        at_ms: Option<i64>,
+    ) -> Result<(), FilesError> {
+        self.conn()
+            .execute(
+                "UPDATE brought SET unnamed_since_ms = ?1 \
+                 WHERE server = ?2 AND domain = ?3 AND content_id = ?4",
+                params![at_ms, &self.server, &self.domain, content_id],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// The body `content_id` is gone, or somebody opened it: it is not one that
+    /// was brought any more.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn forget_brought(&self, content_id: &str) -> Result<(), FilesError> {
+        self.conn()
+            .execute(
+                "DELETE FROM brought WHERE server = ?1 AND domain = ?2 AND content_id = ?3",
+                params![&self.server, &self.domain, content_id],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     fn conn(&self) -> MutexGuard<'_, rusqlite::Connection> {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1693,6 +1775,8 @@ mod tests {
             .set_pin_rules("work", &["*.pdf".to_owned()])
             .expect("local store");
         store_a.upsert_pending(&pending_a).expect("local store");
+        store_a.set_brought("cid-1").expect("local store");
+        store_b.set_brought("cid-1").expect("local store");
 
         store_b
             .upsert(&sample_row("e-2", "work"))
@@ -1714,7 +1798,12 @@ mod tests {
         assert!(store_a.pins("work").expect("local store").is_empty());
         assert!(store_a.pin_rules("work").expect("local store").is_empty());
         assert!(store_a.pending_rows().expect("local store").is_empty());
+        assert!(store_a.brought().expect("local store").is_empty());
 
+        assert_eq!(
+            store_b.brought().expect("local store"),
+            vec![("cid-1".to_owned(), None)]
+        );
         assert_eq!(store_b.rows("work").expect("local store").len(), 1);
         assert_eq!(
             store_b.pins("work").expect("local store"),

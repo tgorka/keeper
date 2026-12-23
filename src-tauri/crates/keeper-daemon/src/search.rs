@@ -526,6 +526,19 @@ impl Texts for HeldTexts {
         }
         news.map_or(Poll::Pending, Poll::Ready)
     }
+
+    fn tidy(&self) {
+        let domain = &self.domain;
+        match self.with_files(|files| Some(files.tidy())) {
+            None | Some(Ok(0)) => {}
+            Some(Ok(gone)) => {
+                tracing::debug!(%domain, gone, "search: old versions of fetched notes went");
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%domain, %error, "search: old versions of fetched notes are still here");
+            }
+        }
+    }
 }
 
 /// The text of `document`: lent, unless its bytes are on this device `anyway`.

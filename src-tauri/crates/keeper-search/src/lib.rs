@@ -115,6 +115,10 @@ pub trait Texts: Send + Sync {
         let _ = cx;
         Poll::Pending
     }
+
+    /// Lets go of what was brought for the index and is no file's any more. Asked
+    /// once an hour, when nothing else is to be done.
+    fn tidy(&self) {}
 }
 
 /// What a [`Texts`] tells of by itself.
