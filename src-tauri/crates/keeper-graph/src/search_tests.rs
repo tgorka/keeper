@@ -89,7 +89,7 @@ fn harbour() -> Vec<RowOp> {
             TIDES,
             "Resource",
             "Tide table",
-            json!({"okf:importance": 90, "okf:status": "draft"}),
+            json!({"keeper:priority": 10, "okf:status": "draft"}),
         ),
         node(PILOT, "Resource", "Pilot station", json!({})),
         with_life(node(OLD, "Resource", "Old chart", json!({})), "archived"),

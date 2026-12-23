@@ -1,0 +1,1063 @@
+{
+  "$comment": "The connections contract's shared vectors (README, Settings). keeper-settings-api::connections and keeper-hq's server read the same file. Every document is TOML text; `refused` is the key a refusal names. Times are milliseconds.",
+  "credentialPatterns": [
+    {
+      "name": "github_token",
+      "pattern": "\\bgh[pousr]_[A-Za-z0-9]{16,}"
+    },
+    {
+      "name": "onepassword_token",
+      "pattern": "\\bops_[A-Za-z0-9+/=_\\-]{16,}"
+    },
+    {
+      "name": "google_token",
+      "pattern": "\\bya29\\.[A-Za-z0-9_\\-]{16,}"
+    },
+    {
+      "name": "google_refresh_token",
+      "pattern": "\\b1//[A-Za-z0-9_\\-]{20,}"
+    },
+    {
+      "name": "google_client_secret",
+      "pattern": "\\bGOCSPX-[A-Za-z0-9_\\-]{16,}"
+    },
+    {
+      "name": "omi_key",
+      "pattern": "\\bomi_(?:mcp|dev)_[A-Za-z0-9]{16,}"
+    }
+  ],
+  "documents": [
+    {
+      "name": "github-with-its-defaults",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "document": {
+        "version": 1,
+        "provider": "github",
+        "account": "ada",
+        "secret": null,
+        "include": ["ada/*"],
+        "branch": "default",
+        "direction": "in",
+        "every": "1d",
+        "runner": "runner-1",
+        "target": "files/code",
+        "keep_days": 7,
+        "trusted": false
+      }
+    },
+    {
+      "name": "github-with-every-key",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\", \"ada/app\", \"byte-works/web.site@release/2\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nbranch = \"main\"\ndirection = \"in\"\nevery = \"15m\"\nkeep_days = 30\ntrusted = true\n",
+      "document": {
+        "version": 1,
+        "provider": "github",
+        "account": "ada",
+        "secret": null,
+        "include": ["ada/*", "ada/app", "byte-works/web.site@release/2"],
+        "branch": "main",
+        "direction": "in",
+        "every": "15m",
+        "runner": "runner-1",
+        "target": "files/code",
+        "keep_days": 30,
+        "trusted": true
+      }
+    },
+    {
+      "name": "google-both-ways-with-its-secret",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"file:1aB_c-D\", \"folder:0xyz\", \"contacts\", \"calendar:primary\", \"calendar:en.uk#holiday@group.v.calendar.example\"]\nrunner = \"runner-1\"\ntarget = \"files/google\"\nsecret = \"op://runners/ada google\"\ndirection = \"both\"\nevery = \"1h\"\n",
+      "document": {
+        "version": 1,
+        "provider": "google",
+        "account": "ada",
+        "secret": "op://runners/ada google",
+        "include": [
+          "file:1aB_c-D",
+          "folder:0xyz",
+          "contacts",
+          "calendar:primary",
+          "calendar:en.uk#holiday@group.v.calendar.example"
+        ],
+        "branch": null,
+        "direction": "both",
+        "every": "1h",
+        "runner": "runner-1",
+        "target": "files/google",
+        "keep_days": null,
+        "trusted": false
+      }
+    },
+    {
+      "name": "omi-by-hand-keeping-everything",
+      "connection": "omi",
+      "text": "version = 1\nprovider = \"omi\"\naccount = \"ada\"\ninclude = [\"*\"]\nrunner = \"runner-1\"\ntarget = \"media/recordings\"\nevery = \"manual\"\nkeep_days = 0\n",
+      "document": {
+        "version": 1,
+        "provider": "omi",
+        "account": "ada",
+        "secret": null,
+        "include": ["*"],
+        "branch": null,
+        "direction": "in",
+        "every": "manual",
+        "runner": "runner-1",
+        "target": "media/recordings",
+        "keep_days": 0,
+        "trusted": false
+      }
+    },
+    {
+      "name": "the-longest-name-and-keep-days",
+      "connection": "abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\"\ntarget = \"files/code\"\nkeep_days = 3650\n",
+      "document": {
+        "version": 1,
+        "provider": "github",
+        "account": "ada",
+        "secret": null,
+        "include": ["ada/*"],
+        "branch": "default",
+        "direction": "in",
+        "every": "1d",
+        "runner": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+        "target": "files/code",
+        "keep_days": 3650,
+        "trusted": false
+      }
+    },
+    {
+      "name": "a-comment-and-another-order",
+      "connection": "github",
+      "text": "# ours\ntarget = \"Pliki/kod źródłowy\"\nrunner = 'runner-1'\ninclude = [\n  \"ada/*\", # all\n]\naccount = \"Zażółć\"\nprovider = \"github\"\nversion = 1\n",
+      "document": {
+        "version": 1,
+        "provider": "github",
+        "account": "Zażółć",
+        "secret": null,
+        "include": ["ada/*"],
+        "branch": "default",
+        "direction": "in",
+        "every": "1d",
+        "runner": "runner-1",
+        "target": "Pliki/kod źródłowy",
+        "keep_days": 7,
+        "trusted": false
+      }
+    },
+    {
+      "name": "an-empty-name",
+      "connection": "",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "name"
+    },
+    {
+      "name": "a-name-in-capitals",
+      "connection": "GitHub",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "name"
+    },
+    {
+      "name": "a-name-that-begins-with-a-digit",
+      "connection": "1st",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "name"
+    },
+    {
+      "name": "a-name-too-long",
+      "connection": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "name"
+    },
+    {
+      "name": "a-name-with-a-slash",
+      "connection": "a/b",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "name"
+    },
+    {
+      "name": "not-toml",
+      "connection": "github",
+      "text": "version = \n",
+      "refused": "document"
+    },
+    {
+      "name": "the-same-key-twice",
+      "connection": "github",
+      "text": "version = 1\nversion = 1\n",
+      "refused": "document"
+    },
+    {
+      "name": "nested-too-deep",
+      "connection": "github",
+      "text": "include = [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]\n",
+      "refused": "document"
+    },
+    {
+      "name": "an-unknown-key",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\ntoken = \"x\"\n",
+      "refused": "token"
+    },
+    {
+      "name": "the-first-unknown-key-in-byte-order",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nzone = \"x\"\nBranch = \"x\"\nschedule = \"1d\"\n",
+      "refused": "Branch"
+    },
+    {
+      "name": "a-token-where-a-key-stands",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA = \"x\"\n",
+      "refused": "document"
+    },
+    {
+      "name": "a-table",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n\n[github]\napp = \"x\"\n",
+      "refused": "github"
+    },
+    {
+      "name": "its-own-name-inside",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nname = \"github\"\n",
+      "refused": "name"
+    },
+    {
+      "name": "no-version",
+      "connection": "github",
+      "text": "provider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "version"
+    },
+    {
+      "name": "another-version",
+      "connection": "github",
+      "text": "version = 2\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "version"
+    },
+    {
+      "name": "a-version-in-quotes",
+      "connection": "github",
+      "text": "version = \"1\"\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "version"
+    },
+    {
+      "name": "no-provider",
+      "connection": "github",
+      "text": "version = 1\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "provider"
+    },
+    {
+      "name": "another-provider",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"gitlab\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "provider"
+    },
+    {
+      "name": "a-provider-in-capitals",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"GitHub\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "provider"
+    },
+    {
+      "name": "no-account",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "account"
+    },
+    {
+      "name": "an-empty-account",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"  \"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "account"
+    },
+    {
+      "name": "an-account-too-long",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "account"
+    },
+    {
+      "name": "an-account-of-two-lines",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"a\\nb\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "account"
+    },
+    {
+      "name": "an-account-of-64-letters",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\\u017c\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "document": {
+        "version": 1,
+        "provider": "github",
+        "account": "żżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżżż",
+        "secret": null,
+        "include": ["ada/*"],
+        "branch": "default",
+        "direction": "in",
+        "every": "1d",
+        "runner": "runner-1",
+        "target": "files/code",
+        "keep_days": 7,
+        "trusted": false
+      }
+    },
+    {
+      "name": "a-secret-that-is-no-reference",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nsecret = \"hunter2\"\n",
+      "refused": "secret"
+    },
+    {
+      "name": "a-secret-with-a-field",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nsecret = \"op://runners/ada/token\"\n",
+      "refused": "secret"
+    },
+    {
+      "name": "a-secret-with-no-item",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nsecret = \"op://runners/\"\n",
+      "refused": "secret"
+    },
+    {
+      "name": "a-secret-with-a-query",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nsecret = \"op://runners/ada?attribute=otp\"\n",
+      "refused": "secret"
+    },
+    {
+      "name": "github-with-a-secret",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nsecret = \"op://runners/ada\"\n",
+      "refused": "secret"
+    },
+    {
+      "name": "a-github-token-as-the-secret",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nsecret = \"ghs_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n",
+      "refused": "secret"
+    },
+    {
+      "name": "a-service-account-token-as-the-secret",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nsecret = \"ops_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n",
+      "refused": "secret"
+    },
+    {
+      "name": "a-token-in-the-account",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "account"
+    },
+    {
+      "name": "a-token-among-what-is-read",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\", \"ghu_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "include"
+    },
+    {
+      "name": "a-google-token-in-the-branch",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nbranch = \"ya29.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n",
+      "refused": "branch"
+    },
+    {
+      "name": "a-token-is-named-before-another-fault",
+      "connection": "github",
+      "text": "version = 2\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nsecret = \"ops_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n",
+      "refused": "secret"
+    },
+    {
+      "name": "nothing-to-read",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "include"
+    },
+    {
+      "name": "an-empty-list",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = []\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "include"
+    },
+    {
+      "name": "a-text-for-the-list",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = \"ada/*\"\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "include"
+    },
+    {
+      "name": "too-many-lines",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/r0\", \"ada/r1\", \"ada/r2\", \"ada/r3\", \"ada/r4\", \"ada/r5\", \"ada/r6\", \"ada/r7\", \"ada/r8\", \"ada/r9\", \"ada/r10\", \"ada/r11\", \"ada/r12\", \"ada/r13\", \"ada/r14\", \"ada/r15\", \"ada/r16\", \"ada/r17\", \"ada/r18\", \"ada/r19\", \"ada/r20\", \"ada/r21\", \"ada/r22\", \"ada/r23\", \"ada/r24\", \"ada/r25\", \"ada/r26\", \"ada/r27\", \"ada/r28\", \"ada/r29\", \"ada/r30\", \"ada/r31\", \"ada/r32\", \"ada/r33\", \"ada/r34\", \"ada/r35\", \"ada/r36\", \"ada/r37\", \"ada/r38\", \"ada/r39\", \"ada/r40\", \"ada/r41\", \"ada/r42\", \"ada/r43\", \"ada/r44\", \"ada/r45\", \"ada/r46\", \"ada/r47\", \"ada/r48\", \"ada/r49\", \"ada/r50\", \"ada/r51\", \"ada/r52\", \"ada/r53\", \"ada/r54\", \"ada/r55\", \"ada/r56\", \"ada/r57\", \"ada/r58\", \"ada/r59\", \"ada/r60\", \"ada/r61\", \"ada/r62\", \"ada/r63\", \"ada/r64\", \"ada/r65\", \"ada/r66\", \"ada/r67\", \"ada/r68\", \"ada/r69\", \"ada/r70\", \"ada/r71\", \"ada/r72\", \"ada/r73\", \"ada/r74\", \"ada/r75\", \"ada/r76\", \"ada/r77\", \"ada/r78\", \"ada/r79\", \"ada/r80\", \"ada/r81\", \"ada/r82\", \"ada/r83\", \"ada/r84\", \"ada/r85\", \"ada/r86\", \"ada/r87\", \"ada/r88\", \"ada/r89\", \"ada/r90\", \"ada/r91\", \"ada/r92\", \"ada/r93\", \"ada/r94\", \"ada/r95\", \"ada/r96\", \"ada/r97\", \"ada/r98\", \"ada/r99\", \"ada/r100\", \"ada/r101\", \"ada/r102\", \"ada/r103\", \"ada/r104\", \"ada/r105\", \"ada/r106\", \"ada/r107\", \"ada/r108\", \"ada/r109\", \"ada/r110\", \"ada/r111\", \"ada/r112\", \"ada/r113\", \"ada/r114\", \"ada/r115\", \"ada/r116\", \"ada/r117\", \"ada/r118\", \"ada/r119\", \"ada/r120\", \"ada/r121\", \"ada/r122\", \"ada/r123\", \"ada/r124\", \"ada/r125\", \"ada/r126\", \"ada/r127\", \"ada/r128\", \"ada/r129\", \"ada/r130\", \"ada/r131\", \"ada/r132\", \"ada/r133\", \"ada/r134\", \"ada/r135\", \"ada/r136\", \"ada/r137\", \"ada/r138\", \"ada/r139\", \"ada/r140\", \"ada/r141\", \"ada/r142\", \"ada/r143\", \"ada/r144\", \"ada/r145\", \"ada/r146\", \"ada/r147\", \"ada/r148\", \"ada/r149\", \"ada/r150\", \"ada/r151\", \"ada/r152\", \"ada/r153\", \"ada/r154\", \"ada/r155\", \"ada/r156\", \"ada/r157\", \"ada/r158\", \"ada/r159\", \"ada/r160\", \"ada/r161\", \"ada/r162\", \"ada/r163\", \"ada/r164\", \"ada/r165\", \"ada/r166\", \"ada/r167\", \"ada/r168\", \"ada/r169\", \"ada/r170\", \"ada/r171\", \"ada/r172\", \"ada/r173\", \"ada/r174\", \"ada/r175\", \"ada/r176\", \"ada/r177\", \"ada/r178\", \"ada/r179\", \"ada/r180\", \"ada/r181\", \"ada/r182\", \"ada/r183\", \"ada/r184\", \"ada/r185\", \"ada/r186\", \"ada/r187\", \"ada/r188\", \"ada/r189\", \"ada/r190\", \"ada/r191\", \"ada/r192\", \"ada/r193\", \"ada/r194\", \"ada/r195\", \"ada/r196\", \"ada/r197\", \"ada/r198\", \"ada/r199\", \"ada/r200\", \"ada/r201\", \"ada/r202\", \"ada/r203\", \"ada/r204\", \"ada/r205\", \"ada/r206\", \"ada/r207\", \"ada/r208\", \"ada/r209\", \"ada/r210\", \"ada/r211\", \"ada/r212\", \"ada/r213\", \"ada/r214\", \"ada/r215\", \"ada/r216\", \"ada/r217\", \"ada/r218\", \"ada/r219\", \"ada/r220\", \"ada/r221\", \"ada/r222\", \"ada/r223\", \"ada/r224\", \"ada/r225\", \"ada/r226\", \"ada/r227\", \"ada/r228\", \"ada/r229\", \"ada/r230\", \"ada/r231\", \"ada/r232\", \"ada/r233\", \"ada/r234\", \"ada/r235\", \"ada/r236\", \"ada/r237\", \"ada/r238\", \"ada/r239\", \"ada/r240\", \"ada/r241\", \"ada/r242\", \"ada/r243\", \"ada/r244\", \"ada/r245\", \"ada/r246\", \"ada/r247\", \"ada/r248\", \"ada/r249\", \"ada/r250\", \"ada/r251\", \"ada/r252\", \"ada/r253\", \"ada/r254\", \"ada/r255\", \"ada/r256\", \"ada/r257\", \"ada/r258\", \"ada/r259\", \"ada/r260\", \"ada/r261\", \"ada/r262\", \"ada/r263\", \"ada/r264\", \"ada/r265\", \"ada/r266\", \"ada/r267\", \"ada/r268\", \"ada/r269\", \"ada/r270\", \"ada/r271\", \"ada/r272\", \"ada/r273\", \"ada/r274\", \"ada/r275\", \"ada/r276\", \"ada/r277\", \"ada/r278\", \"ada/r279\", \"ada/r280\", \"ada/r281\", \"ada/r282\", \"ada/r283\", \"ada/r284\", \"ada/r285\", \"ada/r286\", \"ada/r287\", \"ada/r288\", \"ada/r289\", \"ada/r290\", \"ada/r291\", \"ada/r292\", \"ada/r293\", \"ada/r294\", \"ada/r295\", \"ada/r296\", \"ada/r297\", \"ada/r298\", \"ada/r299\", \"ada/r300\", \"ada/r301\", \"ada/r302\", \"ada/r303\", \"ada/r304\", \"ada/r305\", \"ada/r306\", \"ada/r307\", \"ada/r308\", \"ada/r309\", \"ada/r310\", \"ada/r311\", \"ada/r312\", \"ada/r313\", \"ada/r314\", \"ada/r315\", \"ada/r316\", \"ada/r317\", \"ada/r318\", \"ada/r319\", \"ada/r320\", \"ada/r321\", \"ada/r322\", \"ada/r323\", \"ada/r324\", \"ada/r325\", \"ada/r326\", \"ada/r327\", \"ada/r328\", \"ada/r329\", \"ada/r330\", \"ada/r331\", \"ada/r332\", \"ada/r333\", \"ada/r334\", \"ada/r335\", \"ada/r336\", \"ada/r337\", \"ada/r338\", \"ada/r339\", \"ada/r340\", \"ada/r341\", \"ada/r342\", \"ada/r343\", \"ada/r344\", \"ada/r345\", \"ada/r346\", \"ada/r347\", \"ada/r348\", \"ada/r349\", \"ada/r350\", \"ada/r351\", \"ada/r352\", \"ada/r353\", \"ada/r354\", \"ada/r355\", \"ada/r356\", \"ada/r357\", \"ada/r358\", \"ada/r359\", \"ada/r360\", \"ada/r361\", \"ada/r362\", \"ada/r363\", \"ada/r364\", \"ada/r365\", \"ada/r366\", \"ada/r367\", \"ada/r368\", \"ada/r369\", \"ada/r370\", \"ada/r371\", \"ada/r372\", \"ada/r373\", \"ada/r374\", \"ada/r375\", \"ada/r376\", \"ada/r377\", \"ada/r378\", \"ada/r379\", \"ada/r380\", \"ada/r381\", \"ada/r382\", \"ada/r383\", \"ada/r384\", \"ada/r385\", \"ada/r386\", \"ada/r387\", \"ada/r388\", \"ada/r389\", \"ada/r390\", \"ada/r391\", \"ada/r392\", \"ada/r393\", \"ada/r394\", \"ada/r395\", \"ada/r396\", \"ada/r397\", \"ada/r398\", \"ada/r399\", \"ada/r400\", \"ada/r401\", \"ada/r402\", \"ada/r403\", \"ada/r404\", \"ada/r405\", \"ada/r406\", \"ada/r407\", \"ada/r408\", \"ada/r409\", \"ada/r410\", \"ada/r411\", \"ada/r412\", \"ada/r413\", \"ada/r414\", \"ada/r415\", \"ada/r416\", \"ada/r417\", \"ada/r418\", \"ada/r419\", \"ada/r420\", \"ada/r421\", \"ada/r422\", \"ada/r423\", \"ada/r424\", \"ada/r425\", \"ada/r426\", \"ada/r427\", \"ada/r428\", \"ada/r429\", \"ada/r430\", \"ada/r431\", \"ada/r432\", \"ada/r433\", \"ada/r434\", \"ada/r435\", \"ada/r436\", \"ada/r437\", \"ada/r438\", \"ada/r439\", \"ada/r440\", \"ada/r441\", \"ada/r442\", \"ada/r443\", \"ada/r444\", \"ada/r445\", \"ada/r446\", \"ada/r447\", \"ada/r448\", \"ada/r449\", \"ada/r450\", \"ada/r451\", \"ada/r452\", \"ada/r453\", \"ada/r454\", \"ada/r455\", \"ada/r456\", \"ada/r457\", \"ada/r458\", \"ada/r459\", \"ada/r460\", \"ada/r461\", \"ada/r462\", \"ada/r463\", \"ada/r464\", \"ada/r465\", \"ada/r466\", \"ada/r467\", \"ada/r468\", \"ada/r469\", \"ada/r470\", \"ada/r471\", \"ada/r472\", \"ada/r473\", \"ada/r474\", \"ada/r475\", \"ada/r476\", \"ada/r477\", \"ada/r478\", \"ada/r479\", \"ada/r480\", \"ada/r481\", \"ada/r482\", \"ada/r483\", \"ada/r484\", \"ada/r485\", \"ada/r486\", \"ada/r487\", \"ada/r488\", \"ada/r489\", \"ada/r490\", \"ada/r491\", \"ada/r492\", \"ada/r493\", \"ada/r494\", \"ada/r495\", \"ada/r496\", \"ada/r497\", \"ada/r498\", \"ada/r499\", \"ada/r500\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "include"
+    },
+    {
+      "name": "a-number-in-the-list",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\", 1]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "include"
+    },
+    {
+      "name": "github-everything",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "include"
+    },
+    {
+      "name": "github-an-owner-alone",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "include"
+    },
+    {
+      "name": "github-three-names",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/app/src\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "include"
+    },
+    {
+      "name": "github-a-branch-of-everything",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*@main\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "include"
+    },
+    {
+      "name": "github-dots",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/..\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "include"
+    },
+    {
+      "name": "github-a-broken-branch",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/app@a..b\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "include"
+    },
+    {
+      "name": "github-an-address",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"https://github.com/ada/app\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "include"
+    },
+    {
+      "name": "google-an-unknown-kind",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"mail:all\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "include"
+    },
+    {
+      "name": "google-no-id",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"file:\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "include"
+    },
+    {
+      "name": "google-a-path",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"folder:a/b\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "include"
+    },
+    {
+      "name": "google-contacts-with-an-id",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts:x\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "include"
+    },
+    {
+      "name": "omi-a-name",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"omi\"\naccount = \"ada\"\ninclude = [\"all\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "refused": "include"
+    },
+    {
+      "name": "a-branch-with-a-space",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nbranch = \"my branch\"\n",
+      "refused": "branch"
+    },
+    {
+      "name": "a-branch-that-ends-in-lock",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nbranch = \"a.lock\"\n",
+      "refused": "branch"
+    },
+    {
+      "name": "a-branch-of-google",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nbranch = \"main\"\n",
+      "refused": "branch"
+    },
+    {
+      "name": "github-both-ways",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\ndirection = \"both\"\n",
+      "refused": "direction"
+    },
+    {
+      "name": "omi-both-ways",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"omi\"\naccount = \"ada\"\ninclude = [\"*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\ndirection = \"both\"\n",
+      "refused": "direction"
+    },
+    {
+      "name": "only-out",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\ndirection = \"out\"\n",
+      "refused": "direction"
+    },
+    {
+      "name": "every-two-hours",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nevery = \"2h\"\n",
+      "refused": "every"
+    },
+    {
+      "name": "every-as-a-number",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nevery = 60\n",
+      "refused": "every"
+    },
+    {
+      "name": "no-runner",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\ntarget = \"files/code\"\n",
+      "refused": "runner"
+    },
+    {
+      "name": "a-runner-with-a-dot",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner.local\"\ntarget = \"files/code\"\n",
+      "refused": "runner"
+    },
+    {
+      "name": "two-runners",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = [\"a\", \"b\"]\ntarget = \"files/code\"\n",
+      "refused": "runner"
+    },
+    {
+      "name": "a-runner-too-long",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\"\ntarget = \"files/code\"\n",
+      "refused": "runner"
+    },
+    {
+      "name": "no-target",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\n",
+      "refused": "target"
+    },
+    {
+      "name": "the-whole-drive",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"\"\n",
+      "refused": "target"
+    },
+    {
+      "name": "an-absolute-target",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"/files/code\"\n",
+      "refused": "target"
+    },
+    {
+      "name": "a-target-above",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/../../code\"\n",
+      "refused": "target"
+    },
+    {
+      "name": "a-target-with-a-trailing-slash",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code/\"\n",
+      "refused": "target"
+    },
+    {
+      "name": "a-target-of-an-unspellable-name",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/\\ufffd\"\n",
+      "refused": "target"
+    },
+    {
+      "name": "a-target-name-too-long",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n",
+      "refused": "target"
+    },
+    {
+      "name": "keep-days-below-zero",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nkeep_days = -1\n",
+      "refused": "keep_days"
+    },
+    {
+      "name": "keep-days-past-ten-years",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nkeep_days = 3651\n",
+      "refused": "keep_days"
+    },
+    {
+      "name": "keep-days-in-words",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nkeep_days = \"7\"\n",
+      "refused": "keep_days"
+    },
+    {
+      "name": "trusted-in-words",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\ntrusted = \"yes\"\n",
+      "refused": "trusted"
+    }
+  ],
+  "writes": [
+    {
+      "name": "beside-another-folder",
+      "connection": "google",
+      "text": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/google\"\n",
+      "others": {
+        "github": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n"
+      },
+      "refused": null
+    },
+    {
+      "name": "the-same-folder",
+      "connection": "second",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"bob\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "others": {
+        "github": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n"
+      },
+      "refused": "target"
+    },
+    {
+      "name": "the-same-folder-in-another-case",
+      "connection": "second",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"Files/CODE\"\n",
+      "others": {
+        "github": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n"
+      },
+      "refused": "target"
+    },
+    {
+      "name": "itself-again",
+      "connection": "github",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nevery = \"1h\"\n",
+      "others": {
+        "github": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n"
+      },
+      "refused": null
+    },
+    {
+      "name": "beside-one-that-does-not-read",
+      "connection": "second",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+      "others": {
+        "github": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\ntoken = \"x\"\n"
+      },
+      "refused": null
+    },
+    {
+      "name": "below-another",
+      "connection": "second",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code/app\"\n",
+      "others": {
+        "github": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n"
+      },
+      "refused": null
+    },
+    {
+      "name": "its-own-fault-first",
+      "connection": "second",
+      "text": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nevery = \"2h\"\n",
+      "others": {
+        "github": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n"
+      },
+      "refused": "every"
+    }
+  ],
+  "sets": [
+    {
+      "name": "the-first-by-name-keeps-the-folder",
+      "documents": {
+        "b": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+        "a": "version = 1\nprovider = \"github\"\naccount = \"bob\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+        "c": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/google\"\n"
+      },
+      "refused": {
+        "b": "target"
+      }
+    },
+    {
+      "name": "one-that-does-not-read-takes-no-folder",
+      "documents": {
+        "a": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\nevery = \"2h\"\n",
+        "b": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n"
+      },
+      "refused": {
+        "a": "every"
+      }
+    },
+    {
+      "name": "none",
+      "documents": {},
+      "refused": {}
+    }
+  ],
+  "keep_days": [
+    {
+      "name": "a-file-of-github",
+      "documents": {
+        "github": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+        "google": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/google\"\n",
+        "archive": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code/old\"\nkeep_days = 0\ntrusted = true\n"
+      },
+      "path": "files/code/app/main.rs",
+      "days": 7
+    },
+    {
+      "name": "the-folder-itself",
+      "documents": {
+        "github": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+        "google": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/google\"\n",
+        "archive": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code/old\"\nkeep_days = 0\ntrusted = true\n"
+      },
+      "path": "files/code",
+      "days": 7
+    },
+    {
+      "name": "in-another-case",
+      "documents": {
+        "github": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+        "google": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/google\"\n",
+        "archive": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code/old\"\nkeep_days = 0\ntrusted = true\n"
+      },
+      "path": "Files/Code/app/main.rs",
+      "days": 7
+    },
+    {
+      "name": "a-file-of-google",
+      "documents": {
+        "github": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+        "google": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/google\"\n",
+        "archive": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code/old\"\nkeep_days = 0\ntrusted = true\n"
+      },
+      "path": "files/google/a.md",
+      "days": null
+    },
+    {
+      "name": "beside-both",
+      "documents": {
+        "github": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+        "google": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/google\"\n",
+        "archive": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code/old\"\nkeep_days = 0\ntrusted = true\n"
+      },
+      "path": "files/codes/a",
+      "days": null
+    },
+    {
+      "name": "the-deepest-folder-says",
+      "documents": {
+        "github": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+        "google": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/google\"\n",
+        "archive": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code/old\"\nkeep_days = 0\ntrusted = true\n"
+      },
+      "path": "files/code/old/a.rs",
+      "days": 0
+    },
+    {
+      "name": "the-root",
+      "documents": {
+        "github": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+        "google": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/google\"\n",
+        "archive": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code/old\"\nkeep_days = 0\ntrusted = true\n"
+      },
+      "path": "notes.md",
+      "days": null
+    }
+  ],
+  "untrusted": [
+    {
+      "name": "a-file-of-github",
+      "documents": {
+        "github": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+        "google": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/google\"\n",
+        "archive": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code/old\"\nkeep_days = 0\ntrusted = true\n"
+      },
+      "path": "files/code/app/main.rs",
+      "untrusted": true
+    },
+    {
+      "name": "a-file-of-google",
+      "documents": {
+        "github": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+        "google": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/google\"\n",
+        "archive": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code/old\"\nkeep_days = 0\ntrusted = true\n"
+      },
+      "path": "files/google/a.md",
+      "untrusted": true
+    },
+    {
+      "name": "beside-both",
+      "documents": {
+        "github": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+        "google": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/google\"\n",
+        "archive": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code/old\"\nkeep_days = 0\ntrusted = true\n"
+      },
+      "path": "files/codes/a",
+      "untrusted": false
+    },
+    {
+      "name": "a-trusted-folder-inside-one-that-is-not",
+      "documents": {
+        "github": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\n",
+        "google": "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"contacts\"]\nrunner = \"runner-1\"\ntarget = \"files/google\"\n",
+        "archive": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code/old\"\nkeep_days = 0\ntrusted = true\n"
+      },
+      "path": "files/code/old/a.rs",
+      "untrusted": true
+    },
+    {
+      "name": "a-trusted-connection",
+      "documents": {
+        "github": "version = 1\nprovider = \"github\"\naccount = \"ada\"\ninclude = [\"ada/*\"]\nrunner = \"runner-1\"\ntarget = \"files/code\"\ntrusted = true\n"
+      },
+      "path": "files/code/app/main.rs",
+      "untrusted": false
+    }
+  ],
+  "schedule": [
+    {
+      "name": "an-hour-less-a-minute",
+      "every": "1h",
+      "runs": {
+        "last_ended_ms": 1789996460000,
+        "open": null
+      },
+      "written_ms": null,
+      "now_ms": 1790000000000,
+      "due": false,
+      "due_ms": 1790000060000,
+      "late_since_ms": null
+    },
+    {
+      "name": "an-hour-and-a-minute",
+      "every": "1h",
+      "runs": {
+        "last_ended_ms": 1789996340000,
+        "open": null
+      },
+      "written_ms": null,
+      "now_ms": 1790000000000,
+      "due": true,
+      "due_ms": 1789999940000,
+      "late_since_ms": null
+    },
+    {
+      "name": "exactly-an-hour",
+      "every": "1h",
+      "runs": {
+        "last_ended_ms": 1789996400000,
+        "open": null
+      },
+      "written_ms": null,
+      "now_ms": 1790000000000,
+      "due": true,
+      "due_ms": 1790000000000,
+      "late_since_ms": null
+    },
+    {
+      "name": "a-quarter",
+      "every": "15m",
+      "runs": {
+        "last_ended_ms": 1789999040000,
+        "open": null
+      },
+      "written_ms": null,
+      "now_ms": 1790000000000,
+      "due": true,
+      "due_ms": 1789999940000,
+      "late_since_ms": null
+    },
+    {
+      "name": "a-day-not-yet",
+      "every": "1d",
+      "runs": {
+        "last_ended_ms": 1789917200000,
+        "open": null
+      },
+      "written_ms": null,
+      "now_ms": 1790000000000,
+      "due": false,
+      "due_ms": 1790003600000,
+      "late_since_ms": null
+    },
+    {
+      "name": "by-hand-is-never-due",
+      "every": "manual",
+      "runs": {
+        "last_ended_ms": 1755440000000,
+        "open": null
+      },
+      "written_ms": null,
+      "now_ms": 1790000000000,
+      "due": false,
+      "due_ms": null,
+      "late_since_ms": null
+    },
+    {
+      "name": "by-hand-and-never-run",
+      "every": "manual",
+      "runs": {
+        "last_ended_ms": null,
+        "open": null
+      },
+      "written_ms": 1789913600000,
+      "now_ms": 1790000000000,
+      "due": false,
+      "due_ms": null,
+      "late_since_ms": null
+    },
+    {
+      "name": "an-open-run-is-under-way",
+      "every": "1h",
+      "runs": {
+        "last_ended_ms": 1789996340000,
+        "open": {
+          "state": "running"
+        }
+      },
+      "written_ms": null,
+      "now_ms": 1790000000000,
+      "due": false,
+      "due_ms": null,
+      "late_since_ms": null
+    },
+    {
+      "name": "an-open-run-waits",
+      "every": "1h",
+      "runs": {
+        "last_ended_ms": 1789996340000,
+        "open": {
+          "state": "waiting",
+          "since_ms": 1789999880000
+        }
+      },
+      "written_ms": null,
+      "now_ms": 1790000000000,
+      "due": false,
+      "due_ms": 1789999880000,
+      "late_since_ms": null
+    },
+    {
+      "name": "never-run",
+      "every": "1d",
+      "runs": {
+        "last_ended_ms": null,
+        "open": null
+      },
+      "written_ms": 1789999940000,
+      "now_ms": 1790000000000,
+      "due": true,
+      "due_ms": 1789999940000,
+      "late_since_ms": null
+    },
+    {
+      "name": "never-run-and-nobody-knows-since-when",
+      "every": "1d",
+      "runs": {
+        "last_ended_ms": null,
+        "open": null
+      },
+      "written_ms": null,
+      "now_ms": 1790000000000,
+      "due": true,
+      "due_ms": 0,
+      "late_since_ms": null
+    },
+    {
+      "name": "due-for-exactly-a-day-is-not-late",
+      "every": "1d",
+      "runs": {
+        "last_ended_ms": 1789827200000,
+        "open": null
+      },
+      "written_ms": null,
+      "now_ms": 1790000000000,
+      "due": true,
+      "due_ms": 1789913600000,
+      "late_since_ms": null
+    },
+    {
+      "name": "due-for-longer-than-a-day",
+      "every": "1d",
+      "runs": {
+        "last_ended_ms": 1789820000000,
+        "open": null
+      },
+      "written_ms": null,
+      "now_ms": 1790000000000,
+      "due": true,
+      "due_ms": 1789906400000,
+      "late_since_ms": 1789992800000
+    },
+    {
+      "name": "a-run-that-waits-for-too-long",
+      "every": "1h",
+      "runs": {
+        "last_ended_ms": 1789985600000,
+        "open": {
+          "state": "waiting",
+          "since_ms": 1789989200000
+        }
+      },
+      "written_ms": null,
+      "now_ms": 1790000000000,
+      "due": false,
+      "due_ms": 1789989200000,
+      "late_since_ms": 1789992800000
+    },
+    {
+      "name": "never-run-and-late",
+      "every": "1h",
+      "runs": {
+        "last_ended_ms": null,
+        "open": null
+      },
+      "written_ms": 1789989200000,
+      "now_ms": 1790000000000,
+      "due": true,
+      "due_ms": 1789989200000,
+      "late_since_ms": 1789992800000
+    },
+    {
+      "name": "asked-by-hand-and-never-late",
+      "every": "manual",
+      "runs": {
+        "last_ended_ms": null,
+        "open": {
+          "state": "waiting",
+          "since_ms": 1789222400000
+        }
+      },
+      "written_ms": null,
+      "now_ms": 1790000000000,
+      "due": false,
+      "due_ms": 1789222400000,
+      "late_since_ms": null
+    },
+    {
+      "name": "a-clock-behind-the-server",
+      "every": "1h",
+      "runs": {
+        "last_ended_ms": 1790003600000,
+        "open": null
+      },
+      "written_ms": null,
+      "now_ms": 1790000000000,
+      "due": false,
+      "due_ms": 1790007200000,
+      "late_since_ms": null
+    }
+  ]
+}

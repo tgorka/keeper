@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "7e18b3ceb793550bd0ebcc637040c5741ad4210c51168fe26061d3cc67dbe04d";
+export const CATALOGUE_DIGEST = "baae6433d4effff001b1515b6a8f92d0eda2c18afda5f3c3aacd0ce33cdb635b";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -1628,7 +1628,7 @@ export type GraphFindInput = {
   after?: string | null;
   /**
    * Search under this collection only (its members, theirs and so on);
-   * without `text`, its own members in its order.
+   * without `text`, its own members.
    */
   collection?: string | null;
   /**
@@ -1666,9 +1666,9 @@ export type GraphFindInput = {
    */
   properties?: Array<string>;
   /**
-   * `order` (the drive's own order; the default when listing), `title`
-   * (the default when searching), `date` (newest first) or a property
-   * key (ascending), within each priority band.
+   * `title` (the default), `order` (the drive's own order), `date` (newest
+   * first) or a property key (ascending), always after priority: lower
+   * first, and what has none last.
    */
   sort?: string | null;
   /**
@@ -2025,7 +2025,8 @@ export type GraphRiverInput = {
    */
   selected?: string | null;
   /**
-   * A sort for every stone: `order`, `title`, `date` or a property key.
+   * A sort for every stone, after priority: `title`, `order`, `date` or a
+   * property key.
    */
   sort?: string | null;
   target: GraphEditTarget;
@@ -2050,7 +2051,9 @@ export type GraphRiverNodeVm = {
   importance?: number | null;
   kind: string;
   link: string;
+  module?: string | null;
   priority: GraphRiverPriority;
+  priority_number?: number | null;
   title: string;
 };
 

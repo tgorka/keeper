@@ -17,6 +17,8 @@
 //!   the receipt says so and until its row is here, and `refused` with the
 //!   server's sentence. A command the server did not hear stays queued and
 //!   is sent again under the same request id ([`Jobs::flush`]).
+//! - **A worker's commands stand beside them.** A client that runs jobs claims,
+//!   renews and ends them through [`worker`].
 //! - **No kind is named here.** A kind reaches this crate only as data
 //!   (122.1-AC4).
 //!
@@ -28,6 +30,7 @@
 pub mod module;
 pub mod queue;
 pub mod vm;
+pub mod worker;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -74,6 +77,14 @@ pub enum JobsError {
     /// The replica answered with an error.
     #[error(transparent)]
     Replica(#[from] ReplicaError),
+    /// The server refused a command that is not queued ([`worker`]): the
+    /// contract's code, and the server's sentence.
+    #[error("{code}: {sentence}")]
+    Refused { code: String, sentence: String },
+    /// A command that is not queued was not heard, or its effect is not here
+    /// yet.
+    #[error("the server did not answer")]
+    Unheard,
 }
 
 /// The domains a discovery answer says this credential opens, in its order:
@@ -280,7 +291,15 @@ impl Jobs {
     /// Queue a `jobs.submit` of `request` and send what the queue holds.
     /// A request the contract refuses is refused here and never queued.
     pub fn submit(&self, request: SubmitRequest, now_ms: u64) -> Result<Sent, JobsError> {
-        let job_id = ulid::Ulid::new().to_string();
+        self.submit_job(ulid::Ulid::new().to_string(), request, now_ms)
+    }
+
+    fn submit_job(
+        &self,
+        job_id: String,
+        request: SubmitRequest,
+        now_ms: u64,
+    ) -> Result<Sent, JobsError> {
         let mut payload = Map::new();
         payload.insert("job_id".to_owned(), json!(job_id));
         payload.insert("kind".to_owned(), json!(request.kind));

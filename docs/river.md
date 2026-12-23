@@ -21,6 +21,11 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 | Windows | a stone of its own | how many are open | keeper's windows; pressing one brings it forward |
 | Searches | a stone of its own | (each kept search has its own flag) | kept searches, and the last ones asked |
 
+- **What matters most comes first.** Folders and files are listed by their priority, 00 to 99, lower first, and then
+  by title; what has none comes last. 00 to 33 is high, 67 to 99 low, and low folders wait behind Reveal. The Inspector
+  shows the number and sets high, normal or low (20, 50, 80); a stone's Sort says what follows the priority.
+- **One module is one stone.** Folders that say they are the same module (`keeper:module`) stand as one, whatever each
+  drive calls them; so do folders of one name. The stone has the first drive's title and the lowest number.
 - **Pin** what stands in the river with the control at its head or `P`, a file from its menu. Five flags fit. A slot keeps
   its place when another empties; right click a flag to move it or take it down.
 - **Back and Forward** are the arrows before the path, `Alt ←` and `Alt →`, `[` and `]`, or the mouse's own buttons. They

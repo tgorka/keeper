@@ -10,6 +10,7 @@
 pub mod adoption;
 pub mod blob;
 pub mod config;
+pub mod connections;
 pub mod credential;
 pub mod home;
 pub mod keys;

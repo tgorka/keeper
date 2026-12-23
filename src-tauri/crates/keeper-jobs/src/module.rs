@@ -78,6 +78,8 @@ fn code_of(error: &JobsError) -> (String, String) {
         JobsError::UnknownJob => ("unknown_job".to_owned(), UNKNOWN_JOB.to_owned()),
         JobsError::Storage(message) => ("storage".to_owned(), message.clone()),
         JobsError::Replica(replica) => ("replica".to_owned(), replica.to_string()),
+        JobsError::Refused { code, sentence } => (code.clone(), sentence.clone()),
+        JobsError::Unheard => ("offline".to_owned(), error.to_string()),
     }
 }
 
@@ -85,7 +87,10 @@ fn op_error(error: &JobsError) -> OpError {
     let code = match error {
         JobsError::Invalid(_) => ErrorCode::InvalidArgument,
         JobsError::UnknownJob => ErrorCode::NotFound,
-        JobsError::Storage(_) | JobsError::Replica(_) => ErrorCode::Unavailable,
+        JobsError::Storage(_) | JobsError::Replica(_) | JobsError::Unheard => {
+            ErrorCode::Unavailable
+        }
+        JobsError::Refused { .. } => ErrorCode::Refused,
     };
     let (reason, detail) = code_of(error);
     OpError::new(code, reason, detail)

@@ -31,6 +31,7 @@ use serde_json::{json, Map, Value};
 use crate::cypher::SEARCHES;
 use crate::find::extension_of;
 use crate::module::river_error;
+use crate::protocol::okf::PRIORITY;
 use crate::river::{self, len, text, RiverError, ACTIVE};
 use crate::ui::{Graph, ReadError};
 
@@ -303,11 +304,7 @@ fn date(properties: &Map<String, Value>) -> Option<Value> {
 
 /// A node's band as a query compares it.
 fn band(properties: &Map<String, Value>) -> &'static str {
-    let importance = properties
-        .get("okf:importance")
-        .and_then(Value::as_u64)
-        .and_then(|importance| u8::try_from(importance).ok());
-    match river::priority(importance) {
+    match river::priority(properties.get(PRIORITY).and_then(river::number)) {
         GraphRiverPriority::High => "high",
         GraphRiverPriority::Normal => "normal",
         GraphRiverPriority::Low => "low",

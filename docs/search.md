@@ -175,7 +175,7 @@ have, such as `Concept`, and one `Tag` for each tag in use. A file that is not o
 | `description` | when it has one |
 | `extension` | a file's, in small letters: `'md'` |
 | `date` | as text: `'2026-12-18'` |
-| `priority` | `'high'`, `'normal'` or `'low'` |
+| `priority` | `'high'`, `'normal'` or `'low'`: 0–33, 34–66 or 67–99 of its `keeper:priority`, and `'normal'` without one. The number itself is `` n.`keeper:priority` `` |
 | `tags` | a list of texts, empty when there are none |
 | `id`, `kind` | its id, and its kind as the drive stores it |
 

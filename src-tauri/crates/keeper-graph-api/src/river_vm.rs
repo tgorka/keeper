@@ -77,9 +77,9 @@ pub enum GraphRiverLayout {
     Chart,
 }
 
-/// A node's priority (RJ/AD-4): its `okf:importance` read as a band —
-/// high at 67 or more, low at 33 or less, normal otherwise, absent or not a
-/// valid importance.
+/// A node's priority (D-54): its `keeper:priority` read as a band — high at
+/// 33 or less, low at 67 or more, normal otherwise, absent or not a valid
+/// priority.
 #[derive(
     Clone,
     Copy,
@@ -159,8 +159,13 @@ pub struct GraphRiverNodeVm {
     /// `keeper://d/<domain>/node/<id>` (KD/AD-8), from [`node_link`].
     pub link: String,
     pub priority: GraphRiverPriority,
-    /// Its `okf:importance`, when that is a valid importance (0 to 100).
+    /// Its `keeper:priority`, lower first, when that is valid (0 to 99).
+    pub priority_number: Option<u8>,
+    /// Always null: `keeper:priority` replaced `okf:importance` (D-54). An
+    /// answer keeps its members (XR-6).
     pub importance: Option<u8>,
+    /// A collection's `keeper:module`, when that is a valid module id.
+    pub module: Option<String>,
     /// Its `okf:extra.date`, as written.
     pub date: Option<String>,
 }
@@ -173,8 +178,8 @@ pub struct GraphStoneViewVm {
     pub mode: GraphStoneMode,
     /// 1 to [`RiverLimits::max_rows`].
     pub rows: u32,
-    /// `order` (the drive's own order), `title`, `date` (newest first) or a
-    /// property key (ascending).
+    /// `title`, `order` (the drive's own order), `date` (newest first) or a
+    /// property key (ascending), always after the members' priority.
     pub sort: String,
     /// Whether the node carries a view of its own (`okf:extra.keeper.view`
     /// is an object).

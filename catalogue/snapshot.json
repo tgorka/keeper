@@ -10063,8 +10063,20 @@
               "link": {
                 "type": "string"
               },
+              "module": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "priority": {
                 "$ref": "#/$defs/GraphRiverPriority"
+              },
+              "priority_number": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "title": {
                 "type": "string"
@@ -11691,7 +11703,7 @@
             ]
           },
           "collection": {
-            "description": "Search under this collection only (its members, theirs and so on);\nwithout `text`, its own members in its order.",
+            "description": "Search under this collection only (its members, theirs and so on);\nwithout `text`, its own members.",
             "type": [
               "string",
               "null"
@@ -11753,7 +11765,7 @@
             "x-cli-flag": "property"
           },
           "sort": {
-            "description": "`order` (the drive's own order; the default when listing), `title`\n(the default when searching), `date` (newest first) or a property\nkey (ascending), within each priority band.",
+            "description": "`title` (the default), `order` (the drive's own order), `date` (newest\nfirst) or a property key (ascending), always after priority: lower\nfirst, and what has none last.",
             "type": [
               "string",
               "null"
@@ -11869,8 +11881,20 @@
               "link": {
                 "type": "string"
               },
+              "module": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "priority": {
                 "$ref": "#/$defs/GraphRiverPriority"
+              },
+              "priority_number": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "title": {
                 "type": "string"
@@ -14135,7 +14159,7 @@
             ]
           },
           "sort": {
-            "description": "A sort for every stone: `order`, `title`, `date` or a property key.",
+            "description": "A sort for every stone, after priority: `title`, `order`, `date` or a\nproperty key.",
             "type": [
               "string",
               "null"
@@ -14277,8 +14301,20 @@
               "link": {
                 "type": "string"
               },
+              "module": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "priority": {
                 "$ref": "#/$defs/GraphRiverPriority"
+              },
+              "priority_number": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "title": {
                 "type": "string"
@@ -14724,8 +14760,20 @@
               "link": {
                 "type": "string"
               },
+              "module": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "priority": {
                 "$ref": "#/$defs/GraphRiverPriority"
+              },
+              "priority_number": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "title": {
                 "type": "string"
@@ -15394,8 +15442,20 @@
               "link": {
                 "type": "string"
               },
+              "module": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "priority": {
                 "$ref": "#/$defs/GraphRiverPriority"
+              },
+              "priority_number": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "title": {
                 "type": "string"
