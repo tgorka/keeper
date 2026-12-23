@@ -444,6 +444,17 @@ describe("where topics cannot be", () => {
       await new Promise((over) => setTimeout(over, 40));
     });
 
+  it("says of a folder that only has a topic's name that it is none", async () => {
+    // One stone by its name; in beta it is a folder with some tag.
+    growRiver.folder("b-study", "Study", "b-wiki", { tags: ["ideas"] });
+    await map(["wiki", "Study"]);
+    fireEvent.click(await topicItem(await menuOf(), "New topic in Study…"));
+    const it = await dialog();
+    const beta = it.getByRole("radio", { name: /^beta/ });
+    expect(beta).toBeDisabled();
+    expect(beta.closest("label")).toHaveTextContent("In this drive “Study” is no topic.");
+  });
+
   it("lists a drive that could not be read, and has the act for the other", async () => {
     let fails = false;
     await map(["wiki"], {

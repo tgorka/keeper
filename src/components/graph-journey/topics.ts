@@ -141,17 +141,19 @@ async function leavesOf(
 /** The wiki; in a drive with no modules yet, the folder of its name. */
 const isWiki = ({ module, title }: GraphRiverNodeVm) =>
   module === WIKI || (module == null && nameKey(title) === WIKI);
-/** What one drive says of the thing pressed: what can be done with it there, and why not. */
-interface Read extends Omit<Offer, "why"> {
+
+/** What one drive says of the thing pressed: what it is there for, and why that cannot be done. */
+interface Read extends Offer {
   act: TopicAct | null;
-  why: string | null;
+  /** Why nothing can be done there, whatever is asked. */
+  off: string | null;
 }
 
 async function readIn(client: Client, { drive, id }: Place): Promise<Read> {
   const view = await client.call("graph.view_node", { target: targetOf(drive), node: id });
   const { node, parent = null, tags_removing = [] } = view;
   const tags = view.tags.filter((tag) => !tags_removing.includes(tag));
-  const read = { drive, id, node, parent, tags, leaves: [], act: null, why: null };
+  const read = { drive, id, node, parent, tags, leaves: [], act: null, why: null, off: null };
   // What has nothing to do with topics is asked nothing more.
   if (!isWiki(node) && node.tag == null && tags.length === 0 && parent?.tag == null) return read;
   const [version, leaves] = await Promise.all([
@@ -165,17 +167,20 @@ async function readIn(client: Client, { drive, id }: Place): Promise<Read> {
       : leaves.length > 0 || parent?.tag != null
         ? "move"
         : null;
-  const why = () => {
-    if (old) {
-      return `Topics need version ${SINCE} of the graph's profile, and this drive has ${version === null ? "none" : `version ${version}`}.`;
-    }
-    if (!view.editable) return view.read_only_reason ?? "It cannot be changed here.";
-    if (act === "new") return node.tag != null && levels(node.tag) > 1 ? PLAIN_TAG : null;
-    return leaves.length > 0
+  const off = old
+    ? `Topics need version ${SINCE} of the graph's profile, and this drive has ${version === null ? "none" : `version ${version}`}.`
+    : view.editable
       ? null
-      : `It is in “${parent?.title}” because it lies in that folder. A move changes a page's tag and no folder, and it has no topic's tag.`;
-  };
-  return { ...read, leaves, act, why: why() };
+      : (view.read_only_reason ?? "It cannot be changed here.");
+  const why =
+    act === "new"
+      ? node.tag != null && levels(node.tag) > 1
+        ? PLAIN_TAG
+        : null
+      : leaves.length > 0
+        ? null
+        : `It is in “${parent?.title}” because it lies in that folder. A move changes a page's tag and no folder, and it has no topic's tag.`;
+  return { ...read, leaves, act, why, off };
 }
 
 /**
@@ -193,20 +198,21 @@ export async function offersOf(
       readIn(client, place).catch((raw: unknown): Read => {
         logTopics(raw);
         const act = isWiki(node) || node.tag != null ? "new" : null;
-        const why = "keeper could not read this drive now.";
-        return { ...place, node, parent: null, tags: [], leaves: [], act, why };
+        const off = "keeper could not read this drive now.";
+        return { ...place, node, parent: null, tags: [], leaves: [], act, why: null, off };
       }),
     ),
   );
   const acts = (["new", "move"] as const).filter((act) => read.some((one) => one.act === act));
   return acts.map((act) => ({
     act,
-    offers: read.map(({ act: own, why, ...offer }) => ({
+    offers: read.map(({ act: own, why, off, ...offer }) => ({
       ...offer,
       why:
-        own === act || why !== null
+        off ??
+        (own === act
           ? why
-          : `In this drive “${offer.node.title}” is no ${act === "new" ? "topic" : "page of one"}.`,
+          : `In this drive “${offer.node.title}” is no ${act === "new" ? "topic" : "page of one"}.`),
     })),
   }));
 }
