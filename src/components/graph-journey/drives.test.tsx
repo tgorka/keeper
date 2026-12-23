@@ -8,6 +8,7 @@ import axe from "axe-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphEditInput, ViewNode } from "@/lib/core/gen/operations";
+import { openedLinkStore } from "@/lib/links/open-link";
 import {
   HOME_DOMAIN,
   HOME_IDS,
@@ -31,7 +32,7 @@ import {
   resetDriveIconsForTest,
 } from "./drive-icons";
 import { driveLetters } from "./drive-marks";
-import RiverView from "./river-view";
+import RiverView, { resetFollowedLinksForTest } from "./river-view";
 import type { JourneyShell } from "./shell-port";
 import { FIRST_WAIT_MS } from "./use-river";
 
@@ -79,6 +80,8 @@ beforeEach(() => resetDriveIconsForTest());
 afterEach(() => {
   resetCoreClientForTest();
   vi.restoreAllMocks();
+  openedLinkStore.setState({ latest: null, count: 0, held: null });
+  resetFollowedLinksForTest();
 });
 
 describe("one map of every drive", () => {
@@ -144,6 +147,48 @@ describe("one map of every drive", () => {
     await waitFor(() =>
       expect(listed("wiki")).toEqual(["Start here", "Harbor notes", "journal", "product", "study"]),
     );
+  });
+
+  // BUG-03, BUG-06 (bug 4.6): the frame of a merged stone does not say which note was asked for.
+  it("selects the note a link opens in a merged stone, and no row for the drive's folder", async () => {
+    rig({
+      answer: (operation) =>
+        operation === "link.resolve"
+          ? {
+              kind: "node",
+              server: TEAM_DOMAIN.server,
+              domain: TEAM_DOMAIN.domain,
+              node: TEAM_IDS.standup,
+            }
+          : undefined,
+    });
+    await opened();
+    const open = (node: string) =>
+      act(() =>
+        openedLinkStore.getState().keep({
+          kind: "view",
+          view: "journey",
+          focus: {
+            kind: "node",
+            server: TEAM_DOMAIN.server,
+            domain: TEAM_DOMAIN.domain,
+            node,
+          },
+        }),
+      );
+    const marked = () =>
+      [...current().querySelectorAll<HTMLElement>('[data-row][aria-current="true"]')].map(
+        (row) => row.dataset.row,
+      );
+    open(TEAM_IDS.standup);
+    await waitFor(() => expect(marked()).toEqual([TEAM_IDS.standup]));
+    expect(title()).toBe("Session records");
+    // Its node is known too, so the breadcrumb ends with it.
+    const crumbs = screen.getByRole("navigation", { name: "Breadcrumb" });
+    await within(crumbs).findByText("Standup");
+    open(TEAM_IDS.folder);
+    await screen.findByRole("list", { name: "All drives entries" });
+    expect(marked()).toEqual([]);
   });
 
   it("follows a change in any of the drives", async () => {
