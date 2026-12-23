@@ -2559,6 +2559,8 @@ w jednym kamieniu".
   command line and MCP are unchanged.
 - **Writes name one drive.** Something new in a stone of several drives, a rename and a delete ask
   which drive, and go to that one alone.
+- **Amended 2026-12-23 by D-54:** folders of one module are one stone whatever their names. Those of
+  one name still are, unless each says that it is another module.
 - **A drive can be taken off the map** from the root, from an open filter or from Options. That hides
   it, and protects nothing.
 - **The drives' pictures are the drives'.** keeper ships none: it draws `<drive>-icon.svg` from a
@@ -2804,3 +2806,32 @@ What each part is and where it lives: [messages.md](messages.md).
   are read from the graph on this device: no new index and no change of a contract.
 - **Status / owner:** decided 2026-12-22 for the companion initiative; the owner. The contract is built;
   each part says that it is not available until its own story lands.
+
+## D-54 — One priority orders the map, a module is one stone, and `n.priority` stays a word
+
+Owner, 2026-12-23: one priority from 00 to 99 replaces `okf:importance`, and a module of several drives is
+one node of the map. Story 1.2 of `epic-graph-shape` (keeper-hq's planning tree) built it on profile version 3.
+
+- **One order.** Members are listed by `keeper:priority`, lower first, then by title, folders and files
+  alike; what has none comes after everything that has one, also after 99. A stone may be sorted by date,
+  by a property or in the drive's own order (`order_key`) instead of by title, and the priority still goes
+  first. No sort chosen used to mean the drive's own order; it now means by title.
+- **The bands follow the number:** 0–33 high, 34–66 normal, 67–99 low, and none is normal. So a low
+  member is hidden until Reveal, and then stands before those without a priority.
+- **`okf:importance` is read and written no more.** keeper neither turns it into a priority nor removes
+  it: it is a property like any other. Setting a band writes 20, 50 or 80, and leaves a number that is in
+  that band already: a module's 00 does not become 20. The answers of `graph.river`, `graph.find`,
+  `graph.view_node`, `graph.search` and `graph.cypher` say the number as `priority_number` and the module
+  as `module`; their member `importance` stays, always null, because an answer loses no member.
+- **One stone a module.** Collections of one `keeper:module` at one place in several drives are one stone,
+  under the title the first of the drives gives it and with the lowest of their numbers. A folder that is
+  no module still joins the one that has its name; two modules never join by name, nor do two folders of
+  one drive. The window does this, as D-47 says: no operation sees two domains.
+- **In a query, `n.priority` is the band's word** — `'high'`, `'normal'` or `'low'` — as before, now of
+  `keeper:priority`. So every query written with it, kept ones too, still runs and still means "what
+  matters". The number is the stored property, asked for by its whole name: `` n.`keeper:priority` ``,
+  which sorts lower first with none last. Like every `keeper:` name it is known once a row holds it, and
+  it takes the short name from nothing, for a node's own field wins. The other way, `n.priority` as the
+  number, was refused: `n.priority = 'high'` would silently find nothing.
+- **Status / owner:** decided and built 2026-12-23; the owner decided the priority, its order and the
+  modules, story 1.2 what `n.priority` means.

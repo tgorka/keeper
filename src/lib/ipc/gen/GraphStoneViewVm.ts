@@ -11,8 +11,8 @@ export type GraphStoneViewVm = { mode: GraphStoneMode,
  */
 rows: number, 
 /**
- * `order` (the drive's own order), `title`, `date` (newest first) or a
- * property key (ascending).
+ * `title`, `order` (the drive's own order), `date` (newest first) or a
+ * property key (ascending), always after the members' priority.
  */
 sort: string, 
 /**

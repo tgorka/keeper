@@ -130,7 +130,7 @@ fn seeded(replica: &SyncularReplica) {
         NOTES,
         "Collection",
         "Notes",
-        json!({"okf:importance": 90}),
+        json!({"keeper:priority": 10}),
     );
     member(&mut s, NOTES, JOURNAL, "Collection", "Journal", json!({}));
     member(&mut s, JOURNAL, Y2026, "Collection", "2026", json!({}));
@@ -183,7 +183,7 @@ fn seeded(replica: &SyncularReplica) {
         HARBOR,
         "Resource",
         "Harbor walk",
-        json!({"okf:importance": 80, "okf:status": "draft", "flag": true,
+        json!({"keeper:priority": 20, "okf:status": "draft", "flag": true,
                "okf:extra": {"date": "2026-12-18"}}),
     );
     member(
@@ -200,7 +200,7 @@ fn seeded(replica: &SyncularReplica) {
         PILOT,
         "Resource",
         "Pilot station",
-        json!({"okf:importance": 20}),
+        json!({"keeper:priority": 80}),
     );
     // Found by its description.
     if let Some(RowOp::Upsert { values, .. }) = s.ops.iter_mut().rev().nth(1) {
@@ -511,14 +511,14 @@ async fn a_search_with_every_filter_finds_exactly_its_entries() {
 
 /// E01-REQ-08: the text alone matches titles, descriptions and text
 /// properties, case-insensitively, active nodes only; hits are grouped by
-/// collection in the order of their first hit, band first, then title.
+/// collection in the order of their first hit, priority first, then title.
 #[tokio::test(flavor = "current_thread")]
 async fn text_matches_titles_descriptions_and_text_properties() {
     let w = world();
     let page = w.found(json!({"text": "  HARBOR "})).await;
     assert_eq!(
         hits(&page),
-        ids(&[HARBOR, LIGHTS, JETTY, PILOT, CONCEPT]),
+        ids(&[HARBOR, PILOT, LIGHTS, JETTY, CONCEPT]),
         "{page:?}"
     );
     assert_eq!(page.count, 5);
@@ -533,7 +533,7 @@ async fn text_matches_titles_descriptions_and_text_properties() {
     let under = w
         .found(json!({"text": "harbor", "collection": id(NOTES)}))
         .await;
-    assert_eq!(hits(&under), ids(&[HARBOR, LIGHTS, JETTY, PILOT]));
+    assert_eq!(hits(&under), ids(&[HARBOR, PILOT, LIGHTS, JETTY]));
     // `direct: true` restricts a text search to depth-1 children of the collection (0.14.2).
     let direct_notes = w
         .found(json!({"text": "harbor", "collection": id(NOTES), "direct": true}))
@@ -543,7 +543,7 @@ async fn text_matches_titles_descriptions_and_text_properties() {
     let direct_y2026 = w
         .found(json!({"text": "harbor", "collection": id(Y2026), "direct": true}))
         .await;
-    assert_eq!(hits(&direct_y2026), ids(&[HARBOR, LIGHTS, JETTY, PILOT]));
+    assert_eq!(hits(&direct_y2026), ids(&[HARBOR, PILOT, LIGHTS, JETTY]));
     assert_eq!(direct_y2026.count, 4);
     // `direct: false` searches descendants even for chip-only filters without `text` (0.14.2).
     let subtree_tag = w
@@ -641,10 +641,25 @@ async fn a_collection_lists_its_entries_newest_first() {
     assert_eq!(dates.len(), 97);
     assert_eq!(dates, newest_first);
     assert_eq!(dates[0], day(96));
-    // The default when listing is the drive's own order.
-    let ordered = w.found(json!({"collection": id(Y2026)})).await;
-    assert_eq!(ordered.groups.len(), 1);
-    assert_eq!(ordered.groups[0].hits[0].node.id, id(HARBOR), "high first");
+    // The default is priority, lower first and none last, then title.
+    let listed = w.found(json!({"collection": id(Y2026)})).await;
+    assert_eq!(listed.groups.len(), 1);
+    let titles: Vec<&str> = listed.groups[0]
+        .hits
+        .iter()
+        .map(|h| h.node.title.as_str())
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            "Harbor walk",
+            "Pilot station",
+            "Harbor lights",
+            "Jetty repairs",
+            "Tide table",
+            "Winter light"
+        ]
+    );
 }
 
 /// E01-REQ-09: pages of 40, 40 and 17 through `after`, none repeated; the
@@ -1032,15 +1047,15 @@ async fn a_view_refuses_what_it_cannot_write() {
 
 // ── E01-REQ-21 ─────────────────────────────────────────────────────────
 
-/// E01-REQ-21: a priority writes `okf:importance` 80, 50 or 20; the value
-/// it already has is refused.
+/// E01-REQ-21 as amended by D-54: a band writes `keeper:priority` 20, 50 or
+/// 80 and no importance; a node whose number is in the band already keeps it.
 #[tokio::test(flavor = "current_thread")]
-async fn a_priority_writes_its_importance() {
+async fn a_priority_writes_its_number() {
     let w = world();
     for (n, priority, value) in [
-        (LIGHTS, "high", 80),
+        (LIGHTS, "high", 20),
         (HARBOR, "normal", 50),
-        (WINTER, "low", 20),
+        (WINTER, "low", 80),
     ] {
         let answer = w
             .edit(json!({"kind": "set_priority", "node_id": id(n), "priority": priority}))
@@ -1054,17 +1069,19 @@ async fn a_priority_writes_its_importance() {
             .and_then(|q| q.1.clone())
             .expect("payload");
         assert_eq!(
-            payload["ops"][0]["set_properties"]["okf:importance"],
-            json!(value),
+            payload["ops"][0]["set_properties"],
+            json!({"keeper:priority": value}),
             "{priority}"
         );
     }
-    // Pilot station's importance is 20 already.
-    let refused = w
-        .edit(json!({"kind": "set_priority", "node_id": id(PILOT), "priority": "low"}))
-        .await;
-    assert!(!refused.ok && !refused.kept, "{refused:?}");
-    assert_eq!(refused.sentence, "It already has that priority.");
+    // Pilot station is low already, and Notes, at 10, high.
+    for (n, priority) in [(PILOT, "low"), (NOTES, "high")] {
+        let refused = w
+            .edit(json!({"kind": "set_priority", "node_id": id(n), "priority": priority}))
+            .await;
+        assert!(!refused.ok && !refused.kept, "{refused:?}");
+        assert_eq!(refused.sentence, "It already has that priority.");
+    }
     assert_eq!(w.queued().len(), 3);
 }
 

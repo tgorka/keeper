@@ -4,7 +4,7 @@
  * over it, answered as `keeper-graph` answers them:
  *
  * - `graph.river` ({@link riverFrame}): the path from the root, the parent, one page of child
- *   collections by priority band (Journey) or the children and unfolded banks within the budget
+ *   collections by priority (Journey) or the children and unfolded banks within the budget
  *   (Chart), each stone's rows by its display mode, the hidden counts, the `contains` edges between
  *   drawn stones, and — with `selected` — the selected row kept in the current stone, up to three
  *   source stones for its incoming `okf:links_to` links and those links between drawn rows
@@ -76,7 +76,10 @@ interface FixtureNode {
   id: string;
   title: string;
   collection: boolean;
-  importance?: number;
+  /** `keeper:priority`, lower first. */
+  priority?: number;
+  /** `keeper:module`. */
+  module?: string;
   date?: string;
   view?: FixtureView;
   members: string[];
@@ -136,8 +139,8 @@ function file(
 /** Grow the fixture for one test; the next {@link resetRiverFixture} forgets it. */
 export const growRiver = { folder: add, file };
 
-const HIGH = 80;
-const LOW = 20;
+const HIGH = 20;
+const LOW = 80;
 
 export const RIVER_IDS = {
   root: "n-root",
@@ -202,18 +205,18 @@ export function resetRiverFixture(): void {
   add(RIVER_IDS.root, "tgdrive", null);
   // The root: twelve collections, four of them low; three root files.
   add(RIVER_IDS.notes, "Notes", RIVER_IDS.root, {
-    importance: 90,
+    priority: 10,
     properties: { "okf:directory": "10-notes" },
   });
-  add(RIVER_IDS.sessions, "Session records", RIVER_IDS.root, { importance: HIGH });
-  add("n-inbox", "Inbox", RIVER_IDS.root, { importance: HIGH });
-  add(RIVER_IDS.agents, "Agents", RIVER_IDS.root, { importance: 70 });
+  add(RIVER_IDS.sessions, "Session records", RIVER_IDS.root, { priority: 15 });
+  add("n-inbox", "Inbox", RIVER_IDS.root, { priority: HIGH });
+  add(RIVER_IDS.agents, "Agents", RIVER_IDS.root, { priority: 30 });
   add("n-own-media", "Own media", RIVER_IDS.root);
   add("n-tasks", "Tasks", RIVER_IDS.root);
   add("n-consumed", "Consumed media", RIVER_IDS.root);
   add("n-output", "Professional output", RIVER_IDS.root);
   for (let i = 0; i < 4; i += 1)
-    add(`n-root-old-${i}`, `Archive ${i}`, RIVER_IDS.root, { importance: LOW });
+    add(`n-root-old-${i}`, `Archive ${i}`, RIVER_IDS.root, { priority: LOW });
   file(RIVER_IDS.root, "f-readme", "README", "2026-12-01");
   file(RIVER_IDS.root, "f-todo", "Todo", "2026-12-10");
   file(RIVER_IDS.root, "f-keys", "Keys", "2026-11-02");
@@ -223,17 +226,17 @@ export function resetRiverFixture(): void {
 
   // Notes: eleven collections, four low.
   add(RIVER_IDS.journal, "Journal", RIVER_IDS.notes, {
-    importance: HIGH,
+    priority: HIGH,
     properties: { "okf:directory": "10-notes/journal" },
   });
-  add(RIVER_IDS.work, "Work", RIVER_IDS.notes, { importance: 90 });
+  add(RIVER_IDS.work, "Work", RIVER_IDS.notes, { priority: 25 });
   add("n-study", "Study", RIVER_IDS.notes);
   add(RIVER_IDS.events, "Events", RIVER_IDS.notes);
   add("n-recipes", "Recipes", RIVER_IDS.notes);
   add("n-travel", "Travel", RIVER_IDS.notes);
   add("n-notes-inbox", "Inbox", RIVER_IDS.notes);
   for (let i = 0; i < 4; i += 1)
-    add(`n-notes-old-${i}`, `Old ${i}`, RIVER_IDS.notes, { importance: LOW });
+    add(`n-notes-old-${i}`, `Old ${i}`, RIVER_IDS.notes, { priority: LOW });
   // Default names mode with more folders than preview rows. No preview is a leaf.
   const notes = [
     ["Reading list", "md"],
@@ -257,7 +260,7 @@ export function resetRiverFixture(): void {
     });
   });
   file(RIVER_IDS.work, RIVER_IDS.pierSchedule, "Pier schedule", "2026-12-04", {
-    importance: HIGH,
+    priority: HIGH,
   });
   file(RIVER_IDS.work, "f-survey", "Survey brief", "2026-11-28");
   file("n-travel", "f-harbor-repairs", "Harbor repairs");
@@ -270,8 +273,8 @@ export function resetRiverFixture(): void {
   // Journal: five years.
   for (const year of ["2026", "2025", "2024", "2023", "2022"]) {
     add(`n-${year}`, year, RIVER_IDS.journal, {
-      importance: year === "2026" ? HIGH : undefined,
-      view: year === "2026" ? { mode: "records", rows: 4 } : undefined,
+      priority: year === "2026" ? HIGH : undefined,
+      view: { sort: "date", ...(year === "2026" ? { mode: "records", rows: 4 } : {}) },
       properties: { "okf:directory": `10-notes/journal/${year}` },
     });
   }
@@ -297,7 +300,7 @@ export function resetRiverFixture(): void {
   file(RIVER_IDS.y2026, "f-2026-31", "Harbor lights", "2026-09-09");
   const walk = NODES.get(RIVER_IDS.harborWalk);
   if (walk !== undefined) {
-    walk.importance = HIGH;
+    walk.priority = HIGH;
     walk.tags = ["harbor"];
     walk.description = "Fog over the pier; the pilot boat out at dawn.";
     walk.properties = {
@@ -329,7 +332,7 @@ export function resetRiverFixture(): void {
   // The group's drive: three folders of names tgdrive has too, one of them with a subfolder of one.
   add(TEAM_IDS.root, "neuradrive", null);
   add(TEAM_IDS.folder, "neuradrive", TEAM_IDS.root);
-  add(TEAM_IDS.sessions, "Session records", TEAM_IDS.folder, { importance: HIGH });
+  add(TEAM_IDS.sessions, "Session records", TEAM_IDS.folder, { priority: HIGH });
   add(TEAM_IDS.wiki, "Company wiki", TEAM_IDS.folder);
   add(TEAM_IDS.agents, "agents", TEAM_IDS.folder);
   add(TEAM_IDS.settings, "settings", TEAM_IDS.folder);
@@ -353,21 +356,75 @@ export function resetRiverFixture(): void {
   ];
 }
 
+export const MODULE_IDS = {
+  wiki: "m-wiki",
+  teamWiki: "mt-wiki",
+  media: "m-media",
+  teamMedia: "mt-media",
+  recordings: "m-recordings",
+  calls: "mt-calls",
+} as const;
+
+/**
+ * The drives shaped by modules instead (`?river=modules`): a module has the title each drive gives
+ * it, so only its `keeper:module` says that two are one, and only the numbers say their order.
+ */
+export function shapeRiver(): void {
+  resetRiverFixture();
+  NODES = new Map();
+  PARENT = new Map();
+  LINKS = [];
+  const module = (id: string, title: string, parent: string, name: string, priority: number) =>
+    add(id, title, parent, { module: name, priority });
+
+  const mine = add(RIVER_IDS.root, "tgdrive", null);
+  // As a drive may hold them: in no order of their numbers.
+  add("m-loose", "a loose folder", mine);
+  module("m-temp", "temp", mine, "temp", 99);
+  module("m-settings", "settings", mine, "settings", 80);
+  module(MODULE_IDS.media, "media", mine, "media", 40);
+  module(MODULE_IDS.wiki, "wiki", mine, "wiki", 30);
+  module("m-tasks", "tasks", mine, "tasks", 20);
+  module("m-calendar", "calendar", mine, "calendar", 10);
+  module("m-inbox", "inbox", mine, "inbox", 0);
+  add("m-journal", "journal", MODULE_IDS.wiki);
+  add("m-study", "study", MODULE_IDS.wiki);
+  file(MODULE_IDS.wiki, "mf-harbor", "Harbor notes", "2026-12-18");
+  module(MODULE_IDS.recordings, "recordings", MODULE_IDS.media, "recordings", 10);
+  file(MODULE_IDS.recordings, "mf-walk", "Harbor walk", "2026-12-17");
+
+  add(TEAM_IDS.root, "neuradrive", null);
+  const team = add(TEAM_IDS.folder, "neuradrive", TEAM_IDS.root);
+  module(MODULE_IDS.teamMedia, "Brand and sound", team, "media", 40);
+  module(MODULE_IDS.teamWiki, "Handbook", team, "wiki", 30);
+  module("mt-inbox", "Handed in", team, "inbox", 0);
+  add("mt-journal", "journal", MODULE_IDS.teamWiki);
+  add("mt-product", "product", MODULE_IDS.teamWiki);
+  // Numbered by hand: before every page and folder that is not.
+  file(MODULE_IDS.teamWiki, "mtf-start", "Start here", "2026-11-30", { priority: 5 });
+  module(MODULE_IDS.calls, "Calls", MODULE_IDS.teamMedia, "recordings", 10);
+  file(MODULE_IDS.calls, "mtf-review", "Weekly review", "2026-12-16");
+
+  add(HOME_IDS.root, "makidrive", null);
+  add(HOME_IDS.folder, "makidrive (dysk)", HOME_IDS.root);
+  module(HOME_IDS.settings, "settings", HOME_IDS.folder, "settings", 80);
+}
+
 resetRiverFixture();
 
-/** `okf:importance` read in bands (RJ/AD-4): high ≥ 67, low ≤ 33, absent normal. */
+/** `keeper:priority` read in bands (D-54): high ≤ 33, low ≥ 67, absent normal. */
 function band(node: FixtureNode): GraphRiverPriority {
-  const value = node.importance;
+  const value = node.priority;
   if (value === undefined) return "normal";
-  if (value >= 67) return "high";
-  if (value <= 33) return "low";
+  if (value <= 33) return "high";
+  if (value >= 67) return "low";
   return "normal";
 }
 
 const RANK: Record<GraphRiverPriority, number> = { high: 2, normal: 1, low: 0 };
 
-/** The `okf:importance` setting a priority writes (RJ/AD-4). */
-const WRITES: Record<GraphRiverPriority, number> = { high: 80, normal: 50, low: 20 };
+/** The `keeper:priority` a band writes (D-54). */
+const WRITES: Record<GraphRiverPriority, number> = { high: 20, normal: 50, low: 80 };
 
 function nodeVm(node: FixtureNode): GraphRiverNodeVm {
   return {
@@ -376,7 +433,9 @@ function nodeVm(node: FixtureNode): GraphRiverNodeVm {
     kind: node.collection ? "Collection" : "Resource",
     link: `keeper://d/${driveOf(node.id)}/node/${node.id}`,
     priority: band(node),
-    importance: node.importance ?? null,
+    priority_number: node.priority ?? null,
+    importance: null,
+    module: node.module ?? null,
     date: node.date ?? null,
   };
 }
@@ -408,32 +467,39 @@ function invalid(member: string, message: string): never {
   throw { code: "INVALID_ARGUMENT", reason: member, message, retryable: false };
 }
 
-/** Band (high first), then `compare`, then title, then id: `river.rs`' order. */
-function ordered(nodes: FixtureNode[], compare: (a: FixtureNode, b: FixtureNode) => number) {
+type Compare = (a: FixtureNode, b: FixtureNode) => number;
+
+/** By code point, as SQLite compares texts. */
+const byText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+/** Lower first, and what has no priority after what has one. */
+const byNumber: Compare = (a, b) => (a.priority ?? 100) - (b.priority ?? 100);
+
+/** Priority, then `compare`, then title, then id: `river.rs`' order. */
+function ordered(nodes: FixtureNode[], compare: Compare) {
   return [...nodes].sort(
-    (a, b) =>
-      RANK[band(b)] - RANK[band(a)] ||
-      compare(a, b) ||
-      a.title.localeCompare(b.title) ||
-      a.id.localeCompare(b.id),
+    (a, b) => byNumber(a, b) || compare(a, b) || byText(a.title, b.title) || byText(a.id, b.id),
   );
 }
 
-/** Newest first, undated last. */
-const byDate = (a: FixtureNode, b: FixtureNode) => (b.date ?? "").localeCompare(a.date ?? "");
-
-/** A collection's member collections by band (stable within one). */
-function memberCollections(node: FixtureNode): FixtureNode[] {
-  return node.members
-    .map(get)
-    .filter((member) => member.collection)
-    .sort((a, b) => RANK[band(b)] - RANK[band(a)]);
+/** How `sort` compares two of `nodes`, which stand in the drive's order. */
+function comparing(sort: string, nodes: readonly FixtureNode[]): Compare {
+  const at = new Map(nodes.map((node, index) => [node.id, index]));
+  if (sort === "order") return (a, b) => (at.get(a.id) ?? 0) - (at.get(b.id) ?? 0);
+  if (sort === "title") return () => 0;
+  // Newest first, undated last.
+  if (sort === "date") return (a, b) => byText(b.date ?? "", a.date ?? "");
+  return (a, b) => {
+    const [x, y] = [propertiesOf(a)[sort], propertiesOf(b)[sort]];
+    if (x === undefined || y === undefined) return x === y ? 0 : x === undefined ? 1 : -1;
+    return byText(String(x), String(y));
+  };
 }
 
-/** A collection's entries by band, then its sort (`title`, else newest first). */
-function entries(node: FixtureNode): FixtureNode[] {
-  const files = node.members.map(get).filter((member) => !member.collection);
-  return ordered(files, node.view?.sort === "title" ? () => 0 : byDate);
+/** A collection's members in its own order: priority, then its view's sort. */
+function membersOf(node: FixtureNode): FixtureNode[] {
+  const members = node.members.map(get);
+  return ordered(members, comparing(node.view?.sort ?? "title", members));
 }
 
 /** The links of `relation` ending on `id`, sources ordered as `river.rs` reads them. */
@@ -442,7 +508,7 @@ function linksTo(id: string): FixtureLink[] {
   return LINKS.filter((link) => link.to === id).sort((a, b) => {
     const [x, y] = [sources.get(a.id), sources.get(b.id)];
     if (x === undefined || y === undefined) return 0;
-    return RANK[band(y)] - RANK[band(x)] || x.title.localeCompare(y.title);
+    return byNumber(x, y) || byText(x.title, y.title);
   });
 }
 
@@ -475,10 +541,12 @@ function viewOf(node: FixtureNode, layout: "journey" | "chart" = "journey"): Gra
   return {
     mode: node.view?.mode ?? (layout === "chart" ? "title" : "names"),
     rows: node.view?.rows ?? 2,
-    sort: node.view?.sort ?? "order",
+    sort: node.view?.sort ?? "title",
     stored: node.view !== undefined,
   };
 }
+
+const collectionsOf = (node: FixtureNode) => membersOf(node).filter((member) => member.collection);
 
 /** One frame of the fixture drive, as `graph.river` answers it. */
 export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
@@ -536,16 +604,12 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
     const stored = viewOf(node, layout);
     const mode: GraphStoneMode = input.mode ?? stored.mode;
     const rows = input.rows_per_stone ?? stored.rows;
-    const collections = memberCollections(node);
-    const files = entries(node);
-    const listed =
-      mode === "records"
-        ? files
-        : mode === "names"
-          ? [...collections, ...files]
-          : ([] as FixtureNode[]);
+    const members = membersOf(node);
+    const collections = members.filter((member) => member.collection);
+    const files = members.filter((member) => !member.collection);
+    const listed = mode === "records" ? files : mode === "names" ? members : ([] as FixtureNode[]);
     rowNodes.set(node.id, listed.slice(0, rows));
-    const below = [...collections, ...files].filter((member) => !shown(member)).length;
+    const below = members.filter((member) => !shown(member)).length;
     const stone: GraphRiverStoneVm = {
       node: nodeVm(node),
       role,
@@ -579,7 +643,7 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
   }
 
   const bankFor = (owner: FixtureNode, drawn: FixtureNode[], first: number): GraphRiverBankVm => {
-    const all = memberCollections(owner);
+    const all = collectionsOf(owner);
     const below = all.filter((member) => !shown(member)).length;
     const drawnBelow = drawn.filter((member) => !shown(member)).length;
     return {
@@ -595,7 +659,7 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
 
   if (layout === "journey") {
     const size = Math.min(input.page_size ?? 4, Math.max(room, 0));
-    const reachable = memberCollections(focus).filter(shown);
+    const reachable = collectionsOf(focus).filter(shown);
     const drawn = reachable.slice(page * size, page * size + size);
     for (const child of drawn) {
       stoneOf(child, "child", focus.id);
@@ -604,8 +668,8 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
     banks.push(bankFor(focus, drawn, page * size));
   } else {
     // The children bank and each unfolded child's bank, filled round-robin within the room.
-    const owners = [focus, ...memberCollections(focus).filter((c) => unfold.has(c.id))];
-    const queues = owners.map((owner) => memberCollections(owner).filter(shown));
+    const owners = [focus, ...collectionsOf(focus).filter((c) => unfold.has(c.id))];
+    const queues = owners.map((owner) => collectionsOf(owner).filter(shown));
     const drawn: FixtureNode[][] = owners.map(() => []);
     let progressed = true;
     while (room > 0 && progressed) {
@@ -767,10 +831,11 @@ function locatorOf(
 
 // ── graph.view_node ──────────────────────────────────────────────────────────────────────────
 
-/** A node's properties as its row holds them: importance and `okf:extra` folded back in. */
+/** A node's properties as its row holds them: `keeper:` names and `okf:extra` folded back in. */
 function propertiesOf(node: FixtureNode): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  if (node.importance !== undefined) out["okf:importance"] = node.importance;
+  if (node.priority !== undefined) out["keeper:priority"] = node.priority;
+  if (node.module !== undefined) out["keeper:module"] = node.module;
   const extra: Record<string, unknown> = {};
   if (node.date !== undefined) extra.date = node.date;
   if (node.view !== undefined) extra.keeper = { view: { ...node.view } };
@@ -780,8 +845,14 @@ function propertiesOf(node: FixtureNode): Record<string, unknown> {
 
 /** The other way: a property map written back onto `node`. */
 function writeProperties(node: FixtureNode, properties: Record<string, unknown>): void {
-  const { "okf:importance": importance, "okf:extra": extra, ...rest } = properties;
-  node.importance = typeof importance === "number" ? importance : undefined;
+  const {
+    "keeper:priority": priority,
+    "keeper:module": module,
+    "okf:extra": extra,
+    ...rest
+  } = properties;
+  node.priority = typeof priority === "number" ? priority : undefined;
+  node.module = typeof module === "string" ? module : undefined;
   const object =
     typeof extra === "object" && extra !== null ? (extra as Record<string, unknown>) : {};
   node.date = typeof object.date === "string" ? object.date : undefined;
@@ -945,7 +1016,6 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
     invalid("/text", "Search for words, or list a collection.");
   }
   const direct = scope !== null && (input.direct ?? text === null);
-  const listing = scope !== null && text === null && direct;
   const limit = Math.min(Math.max(input.limit ?? 100, 1), 100);
   const offset = input.after == null ? 0 : Number(input.after);
   if (!Number.isInteger(offset) || offset < 0) invalid("/after", "Not a page of this search.");
@@ -957,7 +1027,6 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
       : [...NODES.values()].filter(
           (node) => node.id !== rootOf(input.target) && driveOf(node.id) === input.target.domain,
         );
-  const order = new Map(pool.map((node, index) => [node.id, index]));
   const hits = pool.filter((node) => {
     if (text !== null && !matches(node, text)) return false;
     if (input.kind != null && nodeVm(node).kind !== input.kind) return false;
@@ -977,16 +1046,7 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
     }
     return true;
   });
-  const sort = input.sort ?? (listing ? "order" : "title");
-  const compare = (a: FixtureNode, b: FixtureNode): number => {
-    if (sort === "order") return (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0);
-    if (sort === "title") return 0;
-    if (sort === "date") return byDate(a, b);
-    const [x, y] = [propertiesOf(a)[sort], propertiesOf(b)[sort]];
-    if (x === undefined || y === undefined) return x === y ? 0 : x === undefined ? 1 : -1;
-    return String(x).localeCompare(String(y));
-  };
-  const sorted = ordered(hits, compare);
+  const sorted = ordered(hits, comparing(input.sort ?? "title", pool));
   const page = sorted.slice(offset, offset + limit);
   const groups: GraphFindGroupVm[] = [];
   for (const hit of page) {
@@ -1073,9 +1133,12 @@ export function editNode(
   let change: (waiting: Pending) => void;
   switch (edit.kind) {
     case "set_priority":
+      if (node.priority !== undefined && band(node) === edit.priority) {
+        return refused("It already has that priority.");
+      }
       change = (w) => {
-        w.remove.delete("okf:importance");
-        w.set.set("okf:importance", WRITES[edit.priority]);
+        w.remove.delete("keeper:priority");
+        w.set.set("keeper:priority", WRITES[edit.priority]);
       };
       break;
     case "set_property": {

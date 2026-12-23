@@ -365,8 +365,8 @@ pub enum GraphEditVm {
         entry_id: String,
         title: String,
     },
-    /// A node's priority (RJ/AD-4): its `okf:importance` written as 80, 50
-    /// or 20.
+    /// A node's priority (D-54): its `keeper:priority` written as 20 (high),
+    /// 50 (normal) or 80 (low). A number already in that band stays.
     SetPriority {
         node_id: String,
         priority: GraphRiverPriority,

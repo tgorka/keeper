@@ -23,7 +23,7 @@ import {
   settle,
   shellWith,
 } from "@/test/river-map-rig";
-import { RIVER_IDS } from "../../../../dev/river-fixture";
+import { MODULE_IDS, RIVER_IDS, shapeRiver } from "../../../../dev/river-fixture";
 import { docFixture, placesFixture } from "../../../../dev/river-places-fixture";
 import RiverView from "../river-view";
 import type { PlaceVm } from "./contract";
@@ -116,6 +116,29 @@ describe("a feature on its folder's stone (E06-REQ-10)", () => {
     await screen.findByRole("heading", { name: "Recordings" });
     fireEvent.click(back());
     await screen.findByRole("list", { name: "Notes entries" });
+  });
+
+  it("leads to one module of two drives, whatever each calls it (D-54)", async () => {
+    rig();
+    shapeRiver();
+    const folders = [
+      nodeLink("tgdrive", MODULE_IDS.recordings),
+      nodeLink("neuradrive", MODULE_IDS.calls),
+    ];
+    await opened({
+      places: placesFixture(0).map((place) =>
+        place.id === "recordings" ? { ...place, folders } : place,
+      ),
+    });
+    await act(async () => {});
+    goTo("Recordings");
+    const list = await screen.findByRole("list", { name: "recordings entries" });
+    expect(crumbs()).toEqual(["All drives", "media", "recordings"]);
+    await waitFor(() =>
+      expect(
+        [...list.querySelectorAll(".journey-face-name")].map((name) => name.textContent),
+      ).toEqual(["Harbor walk", "Weekly review"]),
+    );
   });
 });
 

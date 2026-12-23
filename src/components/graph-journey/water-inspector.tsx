@@ -109,6 +109,20 @@ function LockMark({ reason }: { reason: string }) {
   );
 }
 
+/** The band shown, with the priority's number as long as it is that band's: an edit has none yet. */
+function PriorityValue({ node, band }: { node: GraphRiverNodeVm; band: GraphRiverPriority }) {
+  const number = node.priority === band ? node.priority_number : null;
+  return (
+    <>
+      <span className="journey-dot" data-band={band} aria-hidden />
+      {PRIORITY_LABEL[band]}
+      {number != null && (
+        <span className="journey-water-quiet">{` ${String(number).padStart(2, "0")}`}</span>
+      )}
+    </>
+  );
+}
+
 function ProposedChip() {
   return <span className="journey-proposed">Proposed</span>;
 }
@@ -743,8 +757,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                     <div className="journey-water-fact">
                       <span className="journey-water-label">Priority</span>
                       <span className="journey-water-fact-val">
-                        <span className="journey-dot" data-band={shown.priority} aria-hidden />
-                        {PRIORITY_LABEL[shown.priority]}
+                        <PriorityValue node={model.node} band={shown.priority} />
                       </span>
                     </div>
                   )}
@@ -809,14 +822,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                         </span>
                         <span className="journey-water-fact-val">
                           {isUntrusted || shown.status !== "" ? (
-                            <>
-                              <span
-                                className="journey-dot"
-                                data-band={shown.priority}
-                                aria-hidden
-                              />
-                              {PRIORITY_LABEL[shown.priority]}
-                            </>
+                            <PriorityValue node={model.node} band={shown.priority} />
                           ) : (
                             <span className="journey-water-quiet">None</span>
                           )}
@@ -893,8 +899,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                       </select>
                     ) : (
                       <span className="journey-value">
-                        <span className="journey-dot" data-band={shown.priority} aria-hidden />
-                        {PRIORITY_LABEL[shown.priority]}
+                        <PriorityValue node={model.node} band={shown.priority} />
                       </span>
                     )}
                   </WaterField>
@@ -1033,9 +1038,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                         >
                           {SORTS.map((sort) => (
                             <option key={sort.id} value={sort.id}>
-                              {sort.id === "order"
-                                ? sort.label
-                                : `Priority, then ${sort.label.toLowerCase()}`}
+                              {`Priority, then ${sort.label.toLowerCase()}`}
                             </option>
                           ))}
                           {!SORTS.some((sort) => sort.id === shown.view?.sort) && (

@@ -99,7 +99,7 @@ fn seeded_state() -> PathBuf {
                 WALK,
                 "Resource",
                 "Harbor walk",
-                json!({"okf:status": "draft", "okf:importance": 90,
+                json!({"okf:status": "draft", "keeper:priority": 10,
                        "okf:extra": {"date": "2026-12-18"}}),
             ),
             node(
@@ -208,19 +208,20 @@ fn vocabulary_prints_the_replicas_names_with_no_server() {
         ("date", "date", 1, json!([["Resource"], []]), json!([])),
         ("tags", "list", 1, json!([["Resource"], []]), json!([])),
         ("text", "text", 1, json!([["Tag"], []]), json!(["'sea'"])),
+        // Beside the band, which keeps the short name.
+        (
+            "`keeper:priority`",
+            "number",
+            1,
+            json!([["Resource"], []]),
+            json!(["10"]),
+        ),
         (
             "extra",
             "map",
             1,
             json!([["Resource"], []]),
             json!(["{date: '2026-12-18'}"]),
-        ),
-        (
-            "importance",
-            "number",
-            1,
-            json!([["Resource"], []]),
-            json!(["90"]),
         ),
         (
             "profile_version",
@@ -239,7 +240,8 @@ fn vocabulary_prints_the_replicas_names_with_no_server() {
     ]
     .map(|(key, value, count, owners, samples)| {
         json!({
-            "key": key, "label": key.replace('_', " "), "value": value, "count": count,
+            "key": key, "label": key.trim_matches('`').trim_start_matches("keeper:").replace('_', " "),
+            "value": value, "count": count,
             "kinds": owners[0], "relations": owners[1], "samples": samples,
         })
     });

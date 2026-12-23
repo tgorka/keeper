@@ -37,10 +37,10 @@ import type { RiverTick } from "./use-river";
 
 /** The keys the inspector shows as its fixed rows, never again among the other properties. */
 export const STATUS_KEY = "okf:status";
-export const IMPORTANCE_KEY = "okf:importance";
+export const PRIORITY_KEY = "keeper:priority";
 export const EXTRA_KEY = "okf:extra";
 export const LOCATOR_KEY = "$locator";
-const FIXED = new Set([STATUS_KEY, IMPORTANCE_KEY, EXTRA_KEY, LOCATOR_KEY]);
+const FIXED = new Set([STATUS_KEY, PRIORITY_KEY, EXTRA_KEY, LOCATOR_KEY]);
 
 export interface ViewDraft {
   mode: GraphStoneMode;
@@ -200,7 +200,7 @@ function editableField(model: GraphViewNodeOutput, field: FieldId): boolean {
 export function pendingKey(field: FieldId): string | null {
   switch (field) {
     case "priority":
-      return IMPORTANCE_KEY;
+      return PRIORITY_KEY;
     case "status":
       return STATUS_KEY;
     case "view":

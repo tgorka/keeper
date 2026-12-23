@@ -211,7 +211,13 @@ import { graphMockHandlers } from "./mock-graph";
 import { mockWindowOpened, placesMockHandlers } from "./mock-places";
 import { MOCK_OWN_NAME, RECORDING_MOCK_PROFILES, recordingMockHandlers } from "./recording-fixture";
 import { stopped } from "./river-cypher-fixture";
-import { RIVER_DOMAIN, RIVER_DRIVES, riverLeafText } from "./river-fixture";
+import {
+  RIVER_DOMAIN,
+  RIVER_DRIVES,
+  riverLeafText,
+  shapeRiver,
+  TEAM_DOMAIN,
+} from "./river-fixture";
 import { growSearch } from "./river-search-fixture";
 import { riverTransport } from "./river-transport";
 import { transcriptionMockHandlers } from "./transcription-fixture";
@@ -10286,7 +10292,8 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  * the Vite dev server walks Flows A–E with no Rust: `app.domains`, `graph.river`,
  * `graph.view_node`, `graph.find`, `graph.edit` and the `graph.watch` stream. An edit kept in the
  * queue is accepted 1.5 s later with a watch tick, as the server's answer would land.
- * `?river=drives` holds its three drives, one map of them; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
+ * `?river=drives` holds its three drives, one map of them; `?river=modules` two drives of modules
+ * that each name in their own way; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
  * this device does; `?door=web` answers every edit as a proposal (E02-REQ-31).
  *
  * The search bar's `graph.search` answers over it too (`dev/river-search-fixture.ts`):
@@ -10330,9 +10337,16 @@ const riverFake = riverTransport({
   door: new URLSearchParams(window.location.search).get("door") === "web" ? "web" : "local",
   acceptAfterMs: 1500,
   domains:
-    riverParam === "none" ? [] : riverParam === "drives" ? [...RIVER_DRIVES] : [RIVER_DOMAIN],
+    riverParam === "none"
+      ? []
+      : riverParam === "drives"
+        ? [...RIVER_DRIVES]
+        : riverParam === "modules"
+          ? [RIVER_DOMAIN, TEAM_DOMAIN]
+          : [RIVER_DOMAIN],
 });
-growSearch();
+if (riverParam === "modules") shapeRiver();
+else growSearch();
 function riverCall(operation: string, input: unknown): Promise<unknown> {
   if (operation === "link.resolve") {
     // `link.resolve` stands in for the Rust grammar here: the TypeScript twin of it, plus the

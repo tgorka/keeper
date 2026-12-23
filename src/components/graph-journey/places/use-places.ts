@@ -5,7 +5,7 @@
  */
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { CoreClient } from "@/lib/core";
-import { type Atlas, nameKey } from "../atlas";
+import { type Atlas, sameFolder } from "../atlas";
 import type { RiverTick } from "../use-river";
 import type { Live, Pin, PlacesChange, PlacesDoc, PlacesPort, PlaceVm } from "./contract";
 import { NO_DOC, PIN_SLOTS } from "./contract";
@@ -60,15 +60,18 @@ export interface Places {
   /** The feature that lives in the folder in the river. */
   inFolder: PlaceVm | null;
   /**
-   * The one stone all of a feature's folders are, when they are one on this map: folders of the same
-   * path in several drives. `null` when they are not, or none is here.
+   * The one stone all of a feature's folders are, when they are one on this map: folders of several
+   * drives that are the same at every step from the root. `null` when they are not, or none is here.
    */
   folderOf(place: PlaceVm): Promise<Located | null>;
   change(change: PlacesChange): Promise<string | null>;
 }
 
-const pathKey = ({ hit }: Located): string =>
-  [...hit.path.slice(1), hit.node].map(({ title }) => nameKey(title)).join("/");
+const steps = ({ hit }: Located) => [...hit.path.slice(1), hit.node];
+const sameStone = (a: Located, b: Located): boolean => {
+  const [mine, other] = [steps(a), steps(b)];
+  return mine.length === other.length && mine.every((node, at) => sameFolder(node, other[at]));
+};
 
 /** What to say when keeper would not keep a change. */
 function refusal(error: unknown): string {
@@ -143,7 +146,7 @@ export function usePlaces(ask: PlacesAsk): Places {
       );
       const [first, ...rest] = found;
       if (first === undefined) return null;
-      return rest.every((one) => pathKey(one) === pathKey(first)) ? first : null;
+      return rest.every((one) => sameStone(one, first)) ? first : null;
     },
     [links],
   );

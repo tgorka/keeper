@@ -102,13 +102,14 @@ fn harbour() -> Vec<RowOp> {
         "Harbour",
         json!({"okf:profile_version": 2}),
     );
-    s.node(NOTES, folder, "Notes", json!({"okf:importance": 90}));
+    s.node(NOTES, folder, "Notes", json!({"keeper:priority": 10}));
     s.node(ASIDE, folder, "Aside", json!({}));
     s.node(
         TIDES,
         document,
         "Tide table",
         json!({"okf:type": "note", "okf:status": "draft", "okf:importance": 10,
+               "keeper:priority": 90,
                "okf:extra": {"date": "2026-12-18", "mood": "calm"},
                "path": "stored", "$locator": {"kind": "internal", "locator": "files:tgdrive/x"}}),
     );
@@ -432,6 +433,12 @@ async fn a_node_has_its_fields_its_properties_and_what_the_river_shows() {
         ("MATCH (n {title: 'Tide table'}) RETURN n.path, n.type, n.kind, n.name",
          json!([["Notes/Tide table", "note", "Resource", "Tide table"]])),
         ("MATCH ()-[r:about]->() RETURN r.type AS t, id(r) = r.id AS i", json!([["okf:about", true]])),
+        // The band is a word, the number the stored priority's; no importance
+        // is either, and a name's own spelling finds it beside the field.
+        ("MATCH (n:File|Folder) RETURN n.title, n.priority, n.`keeper:priority` ORDER BY n.`keeper:priority`, n.title LIMIT 3",
+         json!([["Notes", "high", 10], ["Tide table", "low", 90], ["Aside", "normal", null]])),
+        ("MATCH (n:File) WHERE n.priority = 'low' AND n.importance < 34 RETURN n.title", json!([["Tide table"]])),
+        ("MATCH (n {priority: 'high'}) RETURN n.title", json!([["Notes"]])),
         ("MATCH (n {title: 'Tide table'}) RETURN n.priority, n.importance, n.date, n.extension, n.description, n.extra.mood",
          json!([["low", 10, "2026-12-18", "md", "When the water turns.", "calm"]])),
         ("MATCH (n {title: 'Jetty repairs'}) RETURN keys(n) AS k, n.lifecycle AS l, n.revision AS r",

@@ -176,6 +176,17 @@ describe("one vocabulary", () => {
     expect(a.read).not.toHaveBeenCalled();
   });
 
+  it("keeps `priority` the band's name beside a drive's `keeper:priority` (D-54)", async () => {
+    const number = property("`keeper:priority`", { value: "number", count: 2 });
+    const a = drive({ properties: [property("priority", { count: 5 }), number] });
+    const b = drive({ properties: [property("priority", { count: 4 })] }, ["priority", "title"]);
+    const all = await oneVocabulary([a, b]);
+    expect(all.properties.map(({ key, value, count }) => [key, value, count])).toEqual([
+      ["priority", "text", 9],
+      ["`keeper:priority`", "number", 2],
+    ]);
+  });
+
   it("leaves a name short that no drive can say in full", async () => {
     const other = drive({ kinds: [named("`my:Berth`"), named("`yr:Berth`")] });
     // It has none of the two, or did not answer, or the name has no namespace.

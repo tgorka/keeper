@@ -15,6 +15,7 @@ import {
   RIVER_DRIVES,
   RIVER_IDS,
   riverFrame,
+  shapeRiver,
   TEAM_DOMAIN,
   TEAM_IDS,
 } from "../../../dev/river-fixture";
@@ -105,7 +106,7 @@ describe("one map of every drive", () => {
     rig();
     await opened();
     await enter("Agents");
-    expect(bank()[0]).toEqual(["Workflows", ["tgdrive", "neuradrive"]]);
+    expect(bank()[2]).toEqual(["Workflows", ["tgdrive", "neuradrive"]]);
     const crumbs = screen.getByRole("navigation", { name: "Breadcrumb" });
     expect(
       within(crumbs)
@@ -114,6 +115,35 @@ describe("one map of every drive", () => {
     ).toEqual(["All drives", "Agents"]);
     fireEvent.click(within(crumbs).getByRole("button", { name: "All drives" }));
     await screen.findByRole("list", { name: "All drives entries" });
+  });
+
+  it("draws one module of two drives as one stone, above a module of a higher number", async () => {
+    rig();
+    shapeRiver();
+    await opened();
+    const both = ["tgdrive", "neuradrive"];
+    expect(bank()).toEqual([
+      ["inbox", both],
+      ["calendar", ["tgdrive"]],
+      ["tasks", ["tgdrive"]],
+      // Called "Handbook" in the second drive.
+      ["wiki", both],
+    ]);
+    const listed = (stone: string) =>
+      [
+        ...screen
+          .getByRole("list", { name: `${stone} entries` })
+          .querySelectorAll(".journey-face-name"),
+      ].map((name) => name.textContent);
+    // Without a word of the title it has in the other drive.
+    const shown = listed("All drives");
+    expect(shown.slice(0, 5)).toEqual(["inbox", "calendar", "tasks", "wiki", "media"]);
+    expect(shown).not.toContain("Handbook");
+    await enter("wiki");
+    // A page with a number, then what has none, by title.
+    await waitFor(() =>
+      expect(listed("wiki")).toEqual(["Start here", "Harbor notes", "journal", "product", "study"]),
+    );
   });
 
   it("follows a change in any of the drives", async () => {
@@ -279,8 +309,8 @@ describe("a drive taken off the map", () => {
     await waitFor(() => expect(toggle("tgdrive")).toHaveAttribute("aria-pressed", "false"));
     expect(bank()).toEqual([
       ["Session records", ["neuradrive"]],
-      ["agents", ["neuradrive"]],
       ["Company wiki", ["neuradrive"]],
+      ["agents", ["neuradrive"]],
       ["settings", ["neuradrive", "makidrive"]],
     ]);
     fireEvent.click(entry(/^neuradrive/));
@@ -322,7 +352,7 @@ describe("a drive taken off the map", () => {
     });
     await opened();
     fireEvent.click(toggle("tgdrive"));
-    await waitFor(() => expect(bank()[1]).toEqual(["agents", ["neuradrive"]]));
+    await waitFor(() => expect(bank()[2]).toEqual(["agents", ["neuradrive"]]));
     await enter("agents");
     fireEvent.contextMenu(current(), { clientX: 200, clientY: 200 });
     fireEvent.click(await screen.findByRole("menuitem", { name: "Delete…" }));

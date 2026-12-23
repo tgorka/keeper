@@ -44,6 +44,7 @@ use crate::annotation::resource_node;
 use crate::protocol::change::{Change, ChangeOp, NodeFields};
 use crate::protocol::file_ref::{self, EntryKind, SUMMARY};
 use crate::protocol::generated::{read_node, revision_text, GENERATED_TITLE};
+use crate::protocol::okf::PRIORITY;
 use crate::protocol::scope::GRAPH_VARIABLE;
 use crate::protocol::tag::normalise;
 use crate::protocol::value::{property_key, RESERVED_MEMBERS};
@@ -2670,13 +2671,16 @@ pub fn plan(
         GraphEditVm::SetPriority { node_id, priority } => {
             let now = current(graph, overlay, node_id)?;
             editable(&now)?;
-            let value = json!(crate::river::importance_of(*priority));
-            if now.node.properties.get(IMPORTANCE) == Some(&value) {
+            // A number inside the band is a place someone gave it: kept.
+            let number = now.node.properties.get(PRIORITY);
+            let number = number.and_then(crate::river::number);
+            if number.is_some() && crate::river::priority(number) == *priority {
                 return Err("It already has that priority.".to_owned());
             }
+            let value = json!(crate::river::number_of(*priority));
             let mut op = update(&now);
             if let ChangeOp::UpdateNode { set_properties, .. } = &mut op {
-                set_properties.insert(IMPORTANCE.to_owned(), value);
+                set_properties.insert(PRIORITY.to_owned(), value);
             }
             let band = match priority {
                 GraphRiverPriority::High => "high",
@@ -2787,8 +2791,6 @@ fn collection_node(id: &str, domain: &str, entry_id: &str, title: &str) -> Chang
 
 /// The relation a collection holds its members by.
 const CONTAINS: &str = "contains";
-/// A node's priority (RJ/AD-4).
-const IMPORTANCE: &str = "okf:importance";
 /// Where a collection's view lives: `okf:extra.keeper.view` (RJ/AD-5).
 const EXTRA: &str = "okf:extra";
 
