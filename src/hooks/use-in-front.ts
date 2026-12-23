@@ -28,8 +28,13 @@ if (typeof window !== "undefined") {
   // The focus can come back without an event of it, and a window that was in front before this loaded
   // gets none. Whoever presses something in it uses it, whatever the page makes of the press: it is
   // heard before the page can stop it.
+  const used = says(true);
+  const pressed = (event: Event) => {
+    // One a script made up is nobody's.
+    if (event.isTrusted) used();
+  };
   for (const press of ["pointerdown", "keydown"]) {
-    window.addEventListener(press, says(true), { capture: true, passive: true });
+    window.addEventListener(press, pressed, { capture: true, passive: true });
   }
 }
 

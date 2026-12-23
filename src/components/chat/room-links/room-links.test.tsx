@@ -19,7 +19,11 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   frontendErrorReport: vi.fn(async () => undefined),
   journeyOpenWindow: vi.fn(async () => "opened"),
 }));
-vi.mock("@/lib/ipc/messenger/addresses", () => ({ roomsAt: vi.fn() }));
+vi.mock("@/lib/ipc/messenger/addresses", () => ({ roomsAt: vi.fn(), roomUris: vi.fn() }));
+vi.mock("@/lib/ipc/messenger/drive-readers", () => ({
+  driveReaders: vi.fn(async () => ({ readers: [], agreed: true })),
+  driveReadersAgree: vi.fn(async () => true),
+}));
 vi.mock("@/lib/ipc/messenger/session-links", () => ({ sessionLinksEdit: vi.fn() }));
 
 import { toast } from "sonner";
@@ -32,17 +36,19 @@ import {
   journeyOpenWindow,
   type ReadOnlyRootVm,
 } from "@/lib/ipc/client";
-import { roomsAt } from "@/lib/ipc/messenger/addresses";
+import { roomsAt, roomUris } from "@/lib/ipc/messenger/addresses";
+import { driveReaders } from "@/lib/ipc/messenger/drive-readers";
 import { sessionLinksEdit } from "@/lib/ipc/messenger/session-links";
 import { openKeeperLink } from "@/lib/links/open-link";
 import { resetSessionLinksForTest } from "@/lib/people/sessions";
-import { roomsAtFake } from "../../../../dev/messenger/addresses";
+import { roomUrisFake } from "../../../../dev/messenger/addresses";
 import {
   editFake,
   type FakeDocument,
   sessionDrives,
   sessionReadme,
 } from "../../../../dev/messenger/session-links";
+import { ReadersQuestion } from "./readers-question";
 import { RoomLinks } from "./room-links";
 
 const PIER = "matrix:roomid/pier:h";
@@ -78,7 +84,8 @@ beforeEach(() => {
   vi.mocked(filesReadonlyRoots).mockClear();
   vi.mocked(filesRoles).mockClear().mockResolvedValue({ sessions: "60-sessions" });
   vi.mocked(toast.error).mockClear();
-  vi.mocked(roomsAt).mockImplementation(async (addresses) => roomsAtFake([], addresses));
+  vi.mocked(roomsAt).mockClear();
+  vi.mocked(roomUris).mockImplementation(async (addresses) => roomUrisFake(addresses));
   vi.mocked(sessionLinksEdit)
     .mockClear()
     .mockImplementation(async (...edit) => editFake(...edit));
@@ -138,6 +145,23 @@ describe("the open room's sessions", () => {
     expect([...asked].sort()).toEqual(["app.domains", "files.ls", "graph.cypher"]);
   });
 
+  it("reads the drive's lists once for ten chats opened in a row", async () => {
+    const rooms = Array.from({ length: 10 }, (_, at) => `r${at}:h`);
+    const fake = drives(
+      ...rooms.map((id, at) =>
+        sessionReadme("harbor", `active/2026-12-2${at}-x`, { rooms: [`matrix:roomid/${id}`] }),
+      ),
+    );
+    const { rerender } = render(<RoomLinks accountId="acct" roomId="!none:h" />);
+    for (const [at, id] of rooms.entries()) {
+      rerender(<RoomLinks accountId="acct" roomId={`!${id}`} />);
+      const shown = await screen.findAllByRole("listitem");
+      expect(shown.map((one) => one.textContent)).toEqual([`2026-12-2${at}-xharbor`]);
+    }
+    expect(fake.lists()).toBe(1);
+    expect(roomsAt).not.toHaveBeenCalled();
+  });
+
   it("is nothing where no drive keeps sessions", async () => {
     drives({ domain: "harbor", path: "10-notes/a.md" });
     vi.mocked(filesRoles).mockResolvedValue({});
@@ -187,6 +211,54 @@ describe("in keeper's main window", () => {
     );
     expect(fake.at(README)).toContain(`rooms: ["${PIER}"]`);
     expect(screen.queryByRole("option")).toBeNull();
+  });
+
+  it("asks before others can read it, and the choice stays open on a no", async () => {
+    const fake = harbor([]);
+    const readers = [
+      { id: "a1", name: "Ana", agent: false },
+      { id: "g1", name: "Scribe", agent: true },
+    ];
+    vi.mocked(driveReaders).mockResolvedValueOnce({ readers, agreed: false });
+    vi.mocked(driveReaders).mockResolvedValueOnce({ readers, agreed: false });
+    render(<ReadersQuestion />);
+    await show();
+    fireEvent.click(await screen.findByRole("button", { name: "Add to a session" }));
+    fireEvent.click(await screen.findByRole("option", { name: "2026-12-20-harbor" }));
+    let asks = await screen.findByRole("alertdialog", {
+      name: "Add this room to “2026-12-20-harbor”?",
+    });
+    expect(asks).toHaveTextContent("Who can read harbor: Ana and Scribe (agent).");
+    expect(asks).toHaveTextContent(/ordinary file there: they, and every agent of theirs/);
+    expect(asks).toHaveTextContent(PIER);
+    // Nothing is chosen for the person.
+    expect(within(asks).getByRole("button", { name: "Cancel" })).toHaveFocus();
+    const { violations } = await axe.run(asks);
+    expect(violations.map(({ id }) => id)).toEqual([]);
+    fireEvent.click(within(asks).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(fake.at(README)).toContain("rooms: []");
+    expect(toast.error).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("option", { name: "2026-12-20-harbor" }));
+    asks = await screen.findByRole("alertdialog");
+    fireEvent.click(within(asks).getByRole("button", { name: "Add the room" }));
+    await waitFor(() => expect(fake.at(README)).toContain(`rooms: ["${PIER}"]`));
+    await waitFor(() => expect(screen.queryByRole("option")).toBeNull());
+  });
+
+  it("says that it does not know who reads the drive", async () => {
+    harbor([]);
+    vi.mocked(driveReaders).mockRejectedValueOnce(new Error("away"));
+    render(<ReadersQuestion />);
+    await show();
+    fireEvent.click(await screen.findByRole("button", { name: "Add to a session" }));
+    fireEvent.click(await screen.findByRole("option", { name: "2026-12-20-harbor" }));
+    const asks = await screen.findByRole("alertdialog");
+    expect(asks).toHaveTextContent("keeper could not read who can read harbor.");
+    expect(within(asks).getByRole("button", { name: "Add the room anyway" })).toBeVisible();
+    await act(async () => {});
+    fireEvent.keyDown(document.activeElement ?? asks, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
   });
 
   it("keeps the choice open and says why when the README changed meanwhile", async () => {

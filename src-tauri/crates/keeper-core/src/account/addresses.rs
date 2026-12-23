@@ -65,10 +65,17 @@ fn uri_of(room: &RoomId) -> String {
     room.matrix_uri(false).to_string()
 }
 
+/// `address` as keeper writes a room's, or `None` when it names no room by its id. Two
+/// addresses are of one room when these are the same; no room is looked up for it.
+#[must_use]
+pub fn uri_at(address: &str) -> Option<String> {
+    room_at(address).as_deref().map(uri_of)
+}
+
 /// Whether `address` is a room's address as keeper writes it: the one spelling that
 /// goes into a file, and leads back to its room.
 pub fn is_as_written(address: &str) -> bool {
-    room_at(address).is_some_and(|room| uri_of(&room) == address)
+    uri_at(address).as_deref() == Some(address)
 }
 
 impl AccountManager {
@@ -149,6 +156,8 @@ mod tests {
             "matrix:roomid/abc:example.org?via=one.example",
         ] {
             assert_eq!(room_at(address).as_ref(), Some(&room), "{address}");
+            let uri = uri_at(address);
+            assert_eq!(uri.as_deref(), Some("matrix:roomid/abc:example.org"));
         }
         assert_eq!(uri_of(&room), "matrix:roomid/abc:example.org");
         for address in [
@@ -162,6 +171,7 @@ mod tests {
             "keeper://d/work/node/n",
         ] {
             assert_eq!(room_at(address), None, "{address}");
+            assert_eq!(uri_at(address), None, "{address}");
         }
     }
 

@@ -20,12 +20,10 @@ use keeper_files::readers::HeldDriveRow;
 use keeper_files_api::roles::{FilesRef, SESSIONS};
 use keeper_ports::companion::{
     BoxFuture, Clock, CompanionServer, Consent, ConsentScope, DriveError, DriveFacts, Drives,
-    History, Reader, Redacted, Redactor, SecretError, Secrets, SessionFile, StoreError, Switch,
-    Written,
+    History, Redacted, Redactor, SecretError, Secrets, SessionFile, StoreError, Switch, Written,
 };
 use keeper_runtime_api::Module;
 use rusqlite::{params, OptionalExtension as _, Row};
-use serde_json::Value;
 
 use crate::desktop::Shell;
 use crate::state::StateStore;
@@ -516,7 +514,7 @@ fn of_domain(
         .into_iter()
         .map(|row| (row.drive.clone(), row))
         .collect();
-    let readers = readers(source);
+    let readers = crate::drive_readers::readers(source);
     files
         .drives()
         .map_err(words)?
@@ -535,38 +533,6 @@ fn of_domain(
             })
         })
         .collect()
-}
-
-/// Everyone in the domain's directory, people first: who reads its drives, a
-/// drive being its domain's (AD-433). `None` while the directory has not
-/// arrived or does not read.
-fn readers(source: &keeper_ports::Source) -> Option<Vec<Reader>> {
-    let rows = source
-        .replica
-        .query(
-            "SELECT id, kind, display_name FROM actors WHERE dir = ?1",
-            &[Value::from(source.database.as_str())],
-        )
-        .map_err(|error| {
-            tracing::debug!(domain = %source.database, %error, "companion: a domain's readers were not read");
-        })
-        .ok()?;
-    let text = |row: &serde_json::Map<String, Value>, column: &str| {
-        row.get(column).and_then(Value::as_str).map(str::to_owned)
-    };
-    let mut readers: Vec<Reader> = rows
-        .iter()
-        .filter_map(|row| {
-            let id = text(row, "id")?;
-            Some(Reader {
-                name: text(row, "display_name").unwrap_or_else(|| id.clone()),
-                agent: text(row, "kind").as_deref() != Some("person"),
-                id,
-            })
-        })
-        .collect();
-    readers.sort_by(|a, b| (a.agent, &a.name, &a.id).cmp(&(b.agent, &b.name, &b.id)));
-    (!readers.is_empty()).then_some(readers)
 }
 
 impl crate::Core {

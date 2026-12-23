@@ -534,6 +534,18 @@ pub struct CompanionDriveVm {
     pub sessions_kept: bool,
 }
 
+/// Who reads a drive, before the person writes a room or a person into a session
+/// there (D-52): not of the companion's own, and answered whether it is on or off.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DriveReadersVm {
+    /// Who reads it, people first; `null` while keeper does not know.
+    pub readers: Option<Vec<CompanionReaderVm>>,
+    /// Whether this person said yes to exactly these readers of this drive.
+    pub agreed: bool,
+}
+
 /// Someone who reads a drive.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]

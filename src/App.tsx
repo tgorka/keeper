@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { AccountSetupSheet } from "@/components/account/account-setup-sheet";
 import { KeeperAccountDialog } from "@/components/account/keeper-account-dialog";
 import { LoginScreen } from "@/components/auth/login-screen";
+import { ReadersQuestion } from "@/components/chat/room-links/readers-question";
 import { AppShell } from "@/components/layout/app-shell";
 import { AtRestEncryptionChoice } from "@/components/settings/at-rest-encryption-choice";
 import { NoBackgroundSyncDisclosure } from "@/components/settings/no-background-sync-disclosure";
@@ -318,6 +319,9 @@ function App() {
           submitting a link there hands over to the sheet. */}
       <AccountSetupSheet />
       <KeeperAccountDialog />
+      {/* Who reads a drive, asked before a room or a person is written into a session there (D-52):
+          from a chat and from the map alike. */}
+      <ReadersQuestion />
       {content}
     </>
   );

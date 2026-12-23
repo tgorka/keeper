@@ -45,11 +45,13 @@ pub const LOG_GENERATIONS: u32 = 2;
 /// `warn` — it emits an `INFO` per pruned directory on a walk that visits
 /// 155 626 entries. `rmcp`, the MCP client, is off: at every level it may
 /// write a message an MCP server sent, whole and unredacted, and keeper's
-/// own lines say what a person needs of each server, redacted. Keeper's own
-/// targets are untouched, and `RUST_LOG`, when set, replaces the rest of
+/// own lines say what a person needs of each server, redacted.
+/// `matrix_sdk::client` is held to `warn`: at `INFO` it writes, for each room
+/// joined by an invitation, the whole of who invited, their name among it.
+/// Keeper's own targets are untouched, and `RUST_LOG`, when set, replaces the rest of
 /// the string ([`filter`]): a person debugging gix wants gix.
 pub const LOG_TARGET_DIRECTIVES: &str =
-    "gix_attributes=error,gix_worktree_state=error,gix_dir=warn,rmcp=off";
+    "gix_attributes=error,gix_worktree_state=error,gix_dir=warn,matrix_sdk::client=warn,rmcp=off";
 
 /// What `rmcp` is held to whatever a person asks for.
 const RMCP_OFF: &str = "rmcp=off";
@@ -470,6 +472,10 @@ mod tests {
         assert!(!enabled("keeper_sync::engine", tracing::Level::DEBUG));
         // An MCP server's message, as rmcp would log it, reaches no log.
         assert!(!enabled("rmcp::service", tracing::Level::ERROR));
+        // Nor does the name of whoever invites somebody, as the SDK logs a join.
+        assert!(!enabled("matrix_sdk::client", tracing::Level::INFO));
+        assert!(enabled("matrix_sdk::client", tracing::Level::WARN));
+        assert!(enabled("matrix_sdk::encryption", tracing::Level::INFO));
     }
 
     /// The targets of the two `INFO` events `directives` let through, both
