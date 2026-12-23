@@ -152,17 +152,26 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
   });
 
   it("marks a description a model wrote, folded and whole, and none a person wrote (D-72)", async () => {
-    rig();
-    await inspectHarborWalk();
-    const description = () => within(panel()).getByRole("region", { name: "Description" });
-    expect(description()).toHaveTextContent("Fog over the pier");
-    expect(description().querySelector(".journey-said-mark")).toBeNull();
-    cleanup();
-
-    rig();
-    growRiver.say(RIVER_IDS.harborWalk, { model: { state: "stale" } });
-    await inspectHarborWalk();
-    expect(description()).toHaveTextContent(/Written by a model\. Out of date.*Fog over the pier/);
+    const marks = () => panel().querySelectorAll(".journey-water-prose .journey-said-mark").length;
+    for (const [model, count] of [
+      [undefined, 0],
+      [{ state: "stale" as const }, 1],
+    ] as const) {
+      rig();
+      growRiver.say(RIVER_IDS.harborWalk, { model });
+      await at2026();
+      fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+      fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
+      await waitFor(() => expect(panel()).toHaveTextContent("Fog over the pier"));
+      expect(panel().dataset.expanded).not.toBe("true");
+      expect(marks()).toBe(count);
+      await allProperties();
+      const whole = within(panel()).getByRole("region", { name: "Description" });
+      expect(whole).toHaveTextContent("Fog over the pier");
+      expect(marks()).toBe(count);
+      if (count > 0) expect(whole).toHaveTextContent(/Written by a model\. Out of date/);
+      cleanup();
+    }
   });
 
   it("inspects the focus collection from the current stone, or I with no row, with its View", async () => {

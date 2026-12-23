@@ -1858,7 +1858,7 @@ pub fn view_node(
         .map(|p| (p.key.clone(), p.value.clone()))
         .collect();
     let parent_lock = ui::parent_locked(&keys).then(|| ui::PARENT_LOCK.to_owned());
-    // The rows' own text: what a waiting edit wrote is another, and a person's.
+    // A commit may have landed since the description was read.
     let sentence = level::on_stones(&reader, std::slice::from_ref(&node.id), None)?
         .sentences
         .remove(&node.id)

@@ -141,6 +141,14 @@ export function sentenceLines(box: Rect | undefined, scale: number, more: number
   return Math.max(more === 0 ? 1 : 0, Math.min(SENTENCE_LINES, Math.floor(free)));
 }
 
+/**
+ * How many lines of its overview an opened stone of `height` folds to: fewer on a low map, and none
+ * where they would leave its list no row.
+ */
+export function overviewLines(height: number): number {
+  return height >= 360 ? 3 : height >= 300 ? 2 : height >= 250 ? 1 : 0;
+}
+
 /** Where a stone sits in Journey, and as what. */
 export interface PlacedStone {
   stone: GraphRiverStoneVm;

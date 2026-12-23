@@ -50,7 +50,12 @@ export function Said({ said, lines, hover, drive, id }: SaidProps) {
       data-cut={lines === undefined ? undefined : ""}
       title={hover ? said.text : undefined}
     >
-      {drive !== undefined && <DriveMark drive={drive} />}
+      {drive !== undefined && (
+        <>
+          <DriveMark drive={drive} />
+          <span className="sr-only">{drive.domain}: </span>
+        </>
+      )}
       <SaidMark said={said} />
       {said.text}
     </p>

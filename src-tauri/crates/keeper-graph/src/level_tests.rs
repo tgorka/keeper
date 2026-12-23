@@ -855,3 +855,44 @@ async fn a_text_a_model_wrote_is_marked_on_the_stone_and_in_the_inspector() {
     assert_eq!(told(&person), Some(rest));
     assert_eq!(w.viewed(DEEP).await.sentence, None);
 }
+
+/// INV-3: an archived node's description is shown by the inspector, so it says
+/// there too that a model wrote it.
+#[tokio::test]
+async fn an_archived_nodes_description_keeps_its_mark() {
+    let w = world();
+    let made = summed(PIER, json!({}), Some((&file(SHORT), "3")));
+    let mut pier = node(DB, PIER, "Resource", Some("The pier."), made);
+    if let RowOp::Upsert { values, .. } = &mut pier {
+        values.insert("lifecycle".into(), json!("archived"));
+    }
+    let text = content(DB, summary(PIER), PIER, "More of it.", Some(GENERATOR));
+    w.replica.mutate(vec![pier, text]).expect("archived");
+    let viewed = w.viewed(PIER).await;
+    assert_eq!(viewed.lifecycle, "archived");
+    let says = ("The pier.", State::Current, true, false);
+    assert_eq!(told(&viewed.sentence), Some(says));
+}
+
+/// A text goes out of date by a commit of its file alone, which touches no
+/// graph row: the watch names the nodes whose texts were made from that file,
+/// and an open map reads them again. Any other file is no tick.
+#[tokio::test]
+async fn a_new_revision_of_a_texts_file_is_a_tick_of_its_node() {
+    let w = world();
+    let mut stream = w.d.watch("graph.watch", json!({"target": target()}));
+    let moved = |of: &str| {
+        let mut row = entry(DB, of, &id(4_000), Some(4_100), "text/markdown");
+        if let RowOp::Upsert { values, .. } = &mut row {
+            values.insert("revision".into(), json!("4"));
+        }
+        w.replica.mutate(vec![row]).expect("a new revision");
+    };
+    moved(&file(LONG));
+    moved(&file(SHORT));
+    let tick = std::future::poll_fn(|cx| futures_core::Stream::poll_next(stream.as_mut(), cx));
+    let tick = tokio::time::timeout(std::time::Duration::from_secs(20), tick).await;
+    let event = tick.expect("in time").expect("a tick").expect("ok");
+    // Nothing was made from the first file.
+    assert_eq!(event["changed"], json!([id(PIER), id(LIGHT)]));
+}

@@ -40,7 +40,7 @@ import { ALL_DRIVES, type Atlas, type Overview } from "./atlas";
 import { DriveToggles, NodeDrives } from "./drive-marks";
 import { MAX_TEXT } from "./find-rules";
 import { Filters, Highlighted } from "./finder";
-import { type Rect, shortDate } from "./layout";
+import { overviewLines, type Rect, shortDate } from "./layout";
 import { STONE_OVERVIEW, TOPIC_LIST, usePressed } from "./pressed";
 import { Said } from "./said";
 import { LocationFlag } from "./stone";
@@ -62,8 +62,6 @@ const SEARCH_SORT_OPTIONS = [
 /** Rows of the stone's own list, and of what its filter finds (a result says where it is). */
 const ENTRY_PITCH: Pitch = { share: 0.077, least: 34, most: 49 };
 const MATCH_PITCH: Pitch = { share: 0.096, least: 44, most: 58 };
-/** On a stone lower than this an overview has two lines, not three. */
-const LOW_STONE = 360;
 const PAGER = { next: "Next files", first: "Back to first file" };
 
 const idOf = (hit: FinderHit) => hit.node.id;
@@ -170,7 +168,8 @@ export function RiverStoneFace({
   const TopicList = usePressed(TOPIC_LIST, topic && refusal === null, { refuse: setRefusal });
   const coming = topic && TopicList === null && refusal === null;
   // While the stone is filtered its room is the results'.
-  const [overview] = showFilterBar ? [] : overviews;
+  const lines = showFilterBar ? 0 : overviewLines(bounds.height);
+  const overview = lines === 0 ? undefined : overviews[0];
   /** Why what unfolds it is not here. */
   const [folded, setFolded] = useState<string | null>(null);
   const Unfolding = usePressed(STONE_OVERVIEW, overview !== undefined && folded === null, {
@@ -202,11 +201,7 @@ export function RiverStoneFace({
         : `In ${stone.node.title}`;
 
   const lead = overview !== undefined && (
-    <Said
-      said={overview.said}
-      lines={bounds.height < LOW_STONE ? 2 : 3}
-      drive={shared ? overview.drive : undefined}
-    />
+    <Said said={overview.said} lines={lines} drive={shared ? overview.drive : undefined} />
   );
 
   const cycleScope = () => {
@@ -344,10 +339,10 @@ export function RiverStoneFace({
         </div>
 
         {lead === false ? (
-          !showFilterBar &&
+          lines > 0 &&
           stone.sentence != null && (
             <div className="journey-overview">
-              <Said said={stone.sentence} lines={2} hover />
+              <Said said={stone.sentence} lines={Math.min(lines, 2)} hover />
             </div>
           )
         ) : Unfolding === null ? (

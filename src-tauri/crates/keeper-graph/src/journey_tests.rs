@@ -869,26 +869,25 @@ async fn unknown_is_unknown_for_find_and_watch() {
 
 // ── E01-REQ-14 ─────────────────────────────────────────────────────────
 
-/// D-72: a description a waiting edit of this device wrote is shown without the
-/// mark of the text it replaces, which the rows still hold.
+/// D-72: while an edit of a description waits the inspector shows the accepted
+/// text, and that text's mark with it.
 #[tokio::test(flavor = "current_thread")]
-async fn a_description_waiting_to_sync_is_not_said_to_be_the_rows_text() {
+async fn a_description_keeps_its_mark_while_an_edit_of_it_waits() {
     let w = world();
-    let described =
-        |text: &str| json!({"kind": "set_description", "node_id": id(PILOT), "description": text});
     let viewed = || async {
         let input = json!({"target": target(), "node": id(PILOT)});
         let node = w.d.call("graph.view_node", input).await.expect("a node");
-        (
-            node["description"].clone(),
-            node["sentence"]["text"].clone(),
-        )
+        (node["description"].clone(), node["sentence"].clone())
     };
-    let (before, said) = viewed().await;
-    assert_eq!(before, said);
-    assert!(before.is_string(), "{before}");
-    assert!(w.edit(described("My own words.")).await.kept);
-    assert_eq!(viewed().await, (json!("My own words."), Value::Null));
+    let (description, sentence) = viewed().await;
+    assert_eq!(description, "Near the HARBOR mouth");
+    let mark = json!({"text": "Near the HARBOR mouth", "state": "current",
+                      "generated": false, "conversation": false});
+    assert_eq!(sentence, mark);
+    let edit = json!({"kind": "set_description", "node_id": id(PILOT),
+                      "description": "My own words."});
+    assert!(w.edit(edit).await.kept);
+    assert_eq!(viewed().await, (description, mark));
 }
 
 /// E01-REQ-14: a person's edit is planned and kept in the queue (the

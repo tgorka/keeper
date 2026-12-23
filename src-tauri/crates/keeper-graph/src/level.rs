@@ -316,7 +316,8 @@ pub(crate) fn on_stones(
         // A collection's texts are rows: no file is opened for them.
         texts: None,
     };
-    let images: Vec<Row> = levels.images(ids)?.into_values().collect();
+    // Archived and merged ones too: the Inspector shows those.
+    let images: Vec<Row> = levels.nodes(ids, "")?.into_values().collect();
     let readings = levels.readings(&images)?;
     let said = images.iter().zip(&readings).filter_map(|(node, reading)| {
         let text = sentence(node, reading).shown()?;
@@ -507,11 +508,16 @@ impl Levels<'_> {
 
     /// The images of those of `ids` that are active nodes, by id.
     fn images(&self, ids: &[String]) -> Result<HashMap<String, Row>, ReadError> {
+        self.nodes(ids, &format!("AND {ACTIVE}"))
+    }
+
+    /// The images of those of `ids` that are nodes `n` of which `only` holds.
+    fn nodes(&self, ids: &[String], only: &str) -> Result<HashMap<String, Row>, ReadError> {
         let sql = format!(
             "SELECT n.id AS id, n.kind AS kind, n.title AS title, \
                n.description AS description, n.description_source_id AS description_source_id, \
                n.properties AS properties FROM kg_nodes n \
-             WHERE n.graph = ?1 AND {ACTIVE} AND n.id IN (SELECT value FROM json_each(?2))"
+             WHERE n.graph = ?1 {only} AND n.id IN (SELECT value FROM json_each(?2))"
         );
         let rows = self.rows(&sql, ids)?.into_iter();
         Ok(rows

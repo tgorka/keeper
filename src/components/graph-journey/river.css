@@ -664,7 +664,7 @@
   white-space: nowrap;
 }
 
-/* A text of the graph (`said.tsx`): a stone's sentence, cut at a word after its last line. */
+/* A text of the graph (`said.tsx`): a stone's sentence, cut with an ellipsis on its last line. */
 .journey-said {
   margin: 0.2em 0 0;
   overflow-wrap: anywhere;

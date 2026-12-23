@@ -142,6 +142,9 @@ interface Group {
   root: boolean;
 }
 
+/** Whether `group` is the root of several drives, which is no node of any. */
+const isEvery = ({ root, members }: Group): boolean => root && members.length > 1;
+
 /** The top of a drive's graph. */
 interface Trunk {
   root: GraphRiverNodeVm;
@@ -400,6 +403,15 @@ const partKey = ({ drive, input }: Part<{ collection?: string | null }>): string
 interface Asking extends AtlasAsk {
   failed: Set<string>;
 }
+
+/** One drive's part of a stone. */
+interface StonePart {
+  drive: DomainVm;
+  stone: GraphRiverStoneVm;
+}
+
+/** A frame as it is drawn, before it says what was read for it. */
+type Drawn = GraphRiverOutput & Pick<AtlasFrame, "overviews">;
 
 export const logPart = logFailure("journey.atlas");
 
@@ -983,27 +995,32 @@ export class Atlas {
     group: Group,
     ask: Pick<Asking, "failed" | "hidden" | "minPriority">,
     sort?: string,
-  ): Promise<{ drive: DomainVm; stone: GraphRiverStoneVm }[]> {
+  ): Promise<StonePart[]> {
     return each(this.feetOf(group, ask.hidden), ask.failed, async (foot) => ({
       drive: foot.drive,
       stone: await this.stoneOf(foot.drive, foot.id, ask.minPriority, sort),
     }));
   }
 
-  /** `group` as one stone of the frame: its drives' stones added up. */
+  /** `group` as one stone of the frame: its drives' stones, `read` of them, added up. */
   private async stone(
     group: Group,
     role: GraphRiverStoneVm["role"],
     bank: string | null,
     ask: Pick<Asking, "failed" | "hidden" | "minPriority">,
+    read = this.partsOf(group, ask),
   ): Promise<GraphRiverStoneVm> {
-    let parts = await this.partsOf(group, ask);
+    let parts = await read;
     const [first] = parts;
     const node = this.nodeOf(group, ask.hidden);
     const tagged = group.members.every(({ topic }) => topic !== undefined);
+    // As its title: the first drive's that has one. "All drives" is no node.
+    const sentence = isEvery(group)
+      ? undefined
+      : parts.find(({ stone }) => stone.sentence != null)?.stone.sentence;
     if (parts.length === 1) {
       const rows = this.rowsOf(first.drive, first.stone.rows);
-      return { ...first.stone, node, role, bank, tagged, rows };
+      return { ...first.stone, node, role, bank, tagged, sentence, rows };
     }
     const view: GraphStoneViewVm = group.root
       ? { mode: "names", rows: 2, sort: BY_TITLE, stored: false }
@@ -1022,14 +1039,12 @@ export class Atlas {
     );
     const rows = view.mode === "title" ? [] : listed.slice(0, view.rows);
     const total = view.mode === "title" ? 0 : entries + (view.mode === "names" ? under.length : 0);
-    // As its title: the first drive's that has one. The root of several drives is no node.
-    const one = !group.root || parts.every(({ drive }) => drive === first.drive);
     return {
       node,
       role,
       bank,
       tagged,
-      sentence: one ? parts.find(({ stone }) => stone.sentence != null)?.stone.sentence : undefined,
+      sentence,
       view,
       collections: under.length,
       entries,
@@ -1071,33 +1086,15 @@ export class Atlas {
     const failed = new Set<string>();
     const frame = await this.frame({ ...ask, failed });
     this.path = frame.path;
-    const overviews = await this.overviewsOf(frame, { ...ask, failed });
     for (const drive of this.drives) if (this.unreadable(drive)) failed.add(drive.domain);
     return {
       ...frame,
-      overviews,
       revisions: { ...this.revisions(), ...before },
       failed: [...failed],
     };
   }
 
-  /** What each drive of `frame`'s current stone says is in it. The root of several is no node. */
-  private async overviewsOf(frame: GraphRiverOutput, ask: Asking): Promise<Overview[]> {
-    const group = this.stones.get(frame.focus);
-    const said = frame.stones.find(({ node }) => node.id === frame.focus)?.overview;
-    if (group === undefined || group.members.length === 1) {
-      const [at] = this.placesOf(frame.focus);
-      return said == null || at === undefined ? [] : [{ drive: at.drive, said }];
-    }
-    if (group.root) return [];
-    // As `stone` read them for this frame.
-    const parts = await this.partsOf(group, ask);
-    return parts.flatMap(({ drive, stone: { overview } }) =>
-      overview == null ? [] : [{ drive, said: overview }],
-    );
-  }
-
-  private async frame(ask: Asking): Promise<GraphRiverOutput> {
+  private async frame(ask: Asking): Promise<Drawn> {
     const asked = ask.focus === null ? [] : this.placesOf(ask.focus);
     const seen = asked.filter(({ drive }) => !ask.hidden.includes(driveKey(drive)));
     const [at] = seen;
@@ -1124,7 +1121,7 @@ export class Atlas {
     }
     const path = await this.locate(drive, lead.path, ask.failed);
     const focus = path[path.length - 1];
-    if (focus === undefined) return lead;
+    if (focus === undefined) return { ...lead, overviews: [] };
     if (focus.root) {
       const trunk = this.several ? await this.trunkOf(drive) : await this.topOf(drive, lead);
       if (trunk.rest) return this.across(path, ask);
@@ -1157,7 +1154,7 @@ export class Atlas {
     frame: GraphRiverOutput,
     path: readonly Group[],
     ask: Asking,
-  ): Promise<GraphRiverOutput> {
+  ): Promise<Drawn> {
     const focus = path[path.length - 1];
     const parent = path[path.length - 2] ?? null;
     const tagged = new Set(frame.stones.flatMap((one) => (one.tagged ? one.node.id : [])));
@@ -1190,8 +1187,10 @@ export class Atlas {
           };
         }),
     );
+    const said = frame.stones.find(({ role }) => role === "current")?.overview;
     return {
       ...frame,
+      overviews: said == null ? [] : [{ drive, said }],
       path: path.map((group) => this.nodeOf(group, ask.hidden)),
       focus: focus.id,
       parent: parent?.id ?? null,
@@ -1215,11 +1214,12 @@ export class Atlas {
   }
 
   /** A frame whose current stone is in several drives. */
-  private async across(path: readonly Group[], ask: Asking): Promise<GraphRiverOutput> {
+  private async across(path: readonly Group[], ask: Asking): Promise<Drawn> {
     const focus = path[path.length - 1];
     const parent = path[path.length - 2] ?? null;
+    const parts = this.partsOf(focus, ask);
     const [current, above] = await Promise.all([
-      this.stone(focus, "current", null, ask),
+      this.stone(focus, "current", null, ask, parts),
       parent === null ? null : this.stone(parent, "parent", null, ask),
     ]);
     const all = await this.seen(focus, current.view, ask);
@@ -1242,6 +1242,11 @@ export class Atlas {
     const stones = [current, ...(above === null ? [] : [above]), ...children];
     const links = await this.links(focus, stones, ask);
     return {
+      overviews: isEvery(focus)
+        ? []
+        : (await parts).flatMap(({ drive, stone: { overview: said } }) =>
+            said == null ? [] : [{ drive, said }],
+          ),
       ok: true,
       domain: focus.members[0].drive.domain,
       revision: focus.members

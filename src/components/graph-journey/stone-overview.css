@@ -4,8 +4,12 @@
   display: flex;
   flex: 0 1 auto;
   min-height: 0;
-  /* The list below keeps rows enough to be one. */
   max-height: 52%;
+}
+
+/* A row of the list keeps its place under it. */
+.journey-overview[data-open] ~ .journey-face-list {
+  min-height: 56px;
 }
 
 .journey-overview-whole {

@@ -219,6 +219,7 @@ describe("the whole overview", () => {
     await map(both, "wiki", "journal");
     const folded = said(river()) as HTMLElement;
     expect(folded.querySelector("[data-drive]")).toHaveAttribute("data-drive", "tgdrive");
+    expect(folded).toHaveTextContent(/tgdrive: ?Written by a model/);
     fireEvent.click(await screen.findByRole("button", { name: "Whole overview" }));
     const whole = screen.getByRole("region", { name: "Overview" });
     const drives = within(whole).getAllByRole("heading");
@@ -242,22 +243,24 @@ describe("the whole overview", () => {
   });
 
   it("moves nothing when what unfolds it comes later", async () => {
-    let come = () => {};
-    const held = new Promise<void>((resolve) => {
-      come = resolve;
-    });
+    measured(200, 60);
+    await STONE_OVERVIEW.load();
     const part = STONE_OVERVIEW.get();
+    expect(part).not.toBeNull();
     const get = vi.spyOn(STONE_OVERVIEW, "get").mockReturnValue(null);
-    vi.spyOn(STONE_OVERVIEW, "load").mockReturnValue(held);
-    await map(mine, "wiki", "journal");
-    const before = river().querySelector(".journey-overview")?.innerHTML;
+    vi.spyOn(STONE_OVERVIEW, "load").mockReturnValue(new Promise(() => {}));
+    const { transport } = await map(mine, "wiki", "journal");
+    const box = () => river().querySelector(".journey-overview") as HTMLElement;
+    const before = box().innerHTML;
     expect(before).toContain("The journal has a page");
+    expect(more()).toBeNull();
     get.mockReturnValue(part);
-    await act(async () => come());
-    // The stone is drawn again with the part there: the same box and the same text in it.
-    fireEvent.click(screen.getByRole("button", { name: "Filter in journal" }));
-    fireEvent.click(screen.getByRole("button", { name: "Close filters" }));
-    expect(river().querySelector(".journey-overview")?.innerHTML).toBe(before);
+    // The stone is drawn again, now with the part.
+    act(() => transport.emit(["m-journal"]));
+    await waitFor(() => expect(more()).not.toBeNull());
+    // The same box with the same text, and the control on top of them.
+    expect(box().innerHTML).toBe(before + more()?.outerHTML);
+    expect(box().className).toBe("journey-overview");
   });
 
   it("stays folded and says so when what unfolds it does not come, and is asked for again", async () => {

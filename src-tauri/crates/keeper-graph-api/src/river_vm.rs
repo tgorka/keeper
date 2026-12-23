@@ -378,7 +378,7 @@ pub struct GraphViewNodeVm {
     pub node: GraphRiverNodeVm,
     pub description: Option<String>,
     /// The description as its stone says it: whose text it is, and whether it
-    /// still holds. None for one a waiting edit of this device wrote.
+    /// still holds. None on a node only an edit waiting to sync creates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub sentence: Option<GraphNodeTextVm>,

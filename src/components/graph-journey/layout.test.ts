@@ -22,6 +22,7 @@ import {
   LABEL_MAX_WIDTH,
   LANDSCAPES,
   landscapeFor,
+  overviewLines,
   pagerCopy,
   pageSizeFor,
   pathTo,
@@ -167,6 +168,10 @@ describe("the lines a stone has for its sentence (D-72)", () => {
     expect(sentenceLines(box(218, 105), 17, 0)).toBe(2);
     expect(sentenceLines(box(184, 88), 17, 0)).toBe(2);
     expect(sentenceLines(box(300, 77), 17, 0)).toBe(1);
+  });
+
+  it("are fewer for an overview as the opened stone is lower, and none on the lowest", () => {
+    expect([540, 360, 359, 299, 249].map(overviewLines)).toEqual([3, 3, 2, 1, 0]);
   });
 
   it("are fewer beside a row, and none where only the name has room", () => {

@@ -17,7 +17,7 @@ export type GraphViewNodeVm = {
 ok: boolean, domain: string, revision: string, node: GraphRiverNodeVm, description: string | null, 
 /**
  * The description as its stone says it: whose text it is, and whether it
- * still holds. None for one a waiting edit of this device wrote.
+ * still holds. None on a node only an edit waiting to sync creates.
  */
 sentence?: GraphNodeTextVm, 
 /**
