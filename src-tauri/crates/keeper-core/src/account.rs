@@ -7538,6 +7538,8 @@ pub(crate) mod tests {
     mod views;
     // Companion E05 S3: a room's threads, read and answered.
     mod threads;
+    // Companion E05: a message into a room the person is invited to joins them.
+    mod invitations;
     // D-53: what a program drafted goes as it was approved, word for word.
     mod drafted;
     // R516, R519: the inbox producers against a sign-out, a shutdown and a

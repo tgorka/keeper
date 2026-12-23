@@ -149,6 +149,12 @@ struct Kept {
     /// while it is held and is then refused, keeping its page for the next;
     /// one for [`NEWEST`] waits and is then answered.
     held: HashSet<String>,
+    /// The requests held unanswered, by a part of their path; each is answered once
+    /// it is let go.
+    stopped: HashSet<String>,
+    /// Whether a question for somebody's devices is answered with none of theirs,
+    /// not with nobody: the SDK waits five seconds for whoever is not in an answer.
+    names_everybody: bool,
     /// What is refused: a part of the path, and the answer it gets.
     refused: Vec<(String, u16, String)>,
     /// Whose invitation is refused, by user id, and the answer it gets.
@@ -266,6 +272,21 @@ impl Homeserver {
         self.kept.1.notify_all();
     }
 
+    /// Say of each person asked about that they have no device.
+    pub(crate) fn name_everybody(&self) {
+        self.kept().names_everybody = true;
+    }
+
+    /// Hold every request whose path holds `part` unanswered, or answer them.
+    pub(crate) fn stop(&self, part: &str, stopped: bool) {
+        if stopped {
+            self.kept().stopped.insert(part.to_owned());
+        } else {
+            self.kept().stopped.remove(part);
+        }
+        self.kept.1.notify_all();
+    }
+
     /// Refuse every request whose path holds `part`, until [`Self::allow`].
     pub(crate) fn refuse(&self, part: &str, status: u16, errcode: &str, error: &str) {
         let said = json!({ "errcode": errcode, "error": error }).to_string();
@@ -363,6 +384,7 @@ impl Drop for Homeserver {
         // A held page never outlives its test.
         if let Ok(mut kept) = self.kept.0.lock() {
             kept.held.clear();
+            kept.stopped.clear();
         }
         self.kept.1.notify_all();
     }
@@ -420,6 +442,9 @@ fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
     if let Some((_, status, said)) = kept.refused.iter().find(|(part, ..)| path.contains(part)) {
         return Reply::json(*status, said);
     }
+    while kept.stopped.iter().any(|part| path.contains(part)) {
+        kept = wake.wait(kept).expect("homeserver");
+    }
     if path.ends_with("/sync") {
         let next = kept.syncs.pop_front();
         return ok(&next.unwrap_or_else(|| json!({ "next_batch": "idle" })));
@@ -429,6 +454,13 @@ fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
     }
     if path.ends_with("/keys/upload") {
         return Reply::json(200, r#"{"one_time_key_counts":{"signed_curve25519":50}}"#);
+    }
+    if path.ends_with("/keys/query") && kept.names_everybody {
+        let asked = seen.json()["device_keys"].as_object().cloned();
+        let users = asked.unwrap_or_default().into_iter();
+        let none: serde_json::Map<String, Value> =
+            users.map(|(user, _)| (user, json!({}))).collect();
+        return ok(&json!({ "device_keys": none, "failures": {} }));
     }
     if path.ends_with("/keys/query") {
         return Reply::json(200, r#"{"device_keys":{},"failures":{}}"#);
@@ -535,6 +567,10 @@ fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
         ("PUT", ["redact", ..]) => ok(&json!({ "event_id": "$redaction:h" })),
         ("PUT", ["state", ..]) => ok(&json!({ "event_id": "$state:h" })),
         ("PUT", ["typing", _]) | ("POST", ["receipt", ..] | ["read_markers"]) => ok(&json!({})),
+        ("POST", ["join"]) => {
+            kept.move_member(&room, ME, ME, "join");
+            ok(&json!({ "room_id": room }))
+        }
         ("POST", ["invite"]) => {
             let user = seen.json()["user_id"]
                 .as_str()

@@ -70,6 +70,10 @@
 //! nor a token ever reaches `tracing` — logs carry the opaque room id only, via
 //! the caller. This module itself logs nothing secret.
 
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::time::Duration;
+
 use matrix_sdk::attachment::AttachmentConfig;
 use matrix_sdk::config::RequestConfig;
 use matrix_sdk::room::edit::EditedContent;
@@ -80,11 +84,13 @@ use matrix_sdk::ruma::events::room::message::{
     TextMessageEventContent,
 };
 use matrix_sdk::ruma::events::{AnyMessageLikeEventContent, AnySyncTimelineEvent, Mentions};
-use matrix_sdk::ruma::{EventId, OwnedEventId};
+use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId};
 use matrix_sdk::send_queue::SendHandle;
+use matrix_sdk::sync::RoomUpdate;
 use matrix_sdk::{Room, RoomState};
 use matrix_sdk_ui::timeline::{EventTimelineItem, Timeline};
 use mime::Mime;
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::error::SendError;
 
@@ -356,6 +362,13 @@ async fn mentions(timeline: &Timeline, event: &EventId) -> Option<Mentions> {
     (sender != timeline.room().own_user_id()).then(|| Mentions::with_user_ids([sender]))
 }
 
+/// A join under way, by whose account and which room it is.
+type Joins = HashMap<(OwnedUserId, OwnedRoomId), Weak<tokio::sync::Mutex<()>>>;
+static JOINING: LazyLock<Mutex<Joins>> = LazyLock::new(Mutex::default);
+
+/// How long a message waits for the sync that tells of the join it needed.
+const JOIN_TOLD: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+
 /// A person's send into a room they are only invited to is their acceptance of
 /// the invite: join it first.
 ///
@@ -365,15 +378,59 @@ async fn mentions(timeline: &Timeline, event: &EventId) -> Option<Mentions> {
 /// the joined state, and the outbox would retry that refusal forever. Joining is
 /// what the person asked for by writing there. Any other state is the queue's
 /// to refuse.
+///
+/// The server's answer to the join decides, but nothing is sent on it at once: a sync
+/// the server answered before the join says once more that the person is invited, and
+/// the queue would then refuse the message for good, though they are in. So it waits
+/// for the sync that says they joined, and so does the next message into that room.
 async fn join_if_invited(room: &Room) -> Result<(), SendError> {
+    let of = (room.own_user_id().to_owned(), room.room_id().to_owned());
+    let turn = {
+        let mut joining = JOINING.lock().unwrap_or_else(PoisonError::into_inner);
+        let under_way = joining.get(&of).and_then(Weak::upgrade);
+        if under_way.is_none() && room.state() != RoomState::Invited {
+            return Ok(());
+        }
+        under_way.unwrap_or_else(|| {
+            let begun = Arc::default();
+            joining.retain(|_, join| join.strong_count() > 0);
+            joining.insert(of, Arc::downgrade(&begun));
+            begun
+        })
+    };
+    let _turn = turn.lock().await;
     if room.state() != RoomState::Invited {
         return Ok(());
     }
-    room.join().await.map_err(|e| {
-        SendError::Dispatch(format!("could not join the room you were invited to: {e}"))
-    })?;
+    let mut syncs = room.subscribe_to_updates();
+    join(room).await?;
     tracing::info!("joined an invited room to send into it");
+    let told = async {
+        loop {
+            match syncs.recv().await {
+                Ok(RoomUpdate::Joined { .. }) | Err(RecvError::Closed) => return,
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+            }
+        }
+    };
+    if tokio::time::timeout(JOIN_TOLD, told).await.is_err() {
+        tracing::warn!("no sync told of the join; the message goes by the server's answer to it");
+    }
+    if room.state() == RoomState::Invited {
+        // The late sync was the last: asked again, the server answers the same.
+        join(room).await?;
+    }
     Ok(())
+}
+
+/// Join `room`; a sync that says meanwhile that the person is in it has done it.
+async fn join(room: &Room) -> Result<(), SendError> {
+    match room.join().await {
+        Err(e) if room.state() != RoomState::Joined => Err(SendError::Dispatch(format!(
+            "could not join the room you were invited to: {e}"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Dispatch a plain-text reply to the message addressed by `in_reply_to_key`

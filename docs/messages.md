@@ -231,6 +231,9 @@ operation for any of it.
 - **A bridge's room** shows the same people and offers no change; a removal or a new name is refused in
   Rust too, naming the network where it is done. Whose room it is has three answers, read from this device alone (`account/bridged.rs`): a
   network's, Matrix's own, or not known yet. What is not known is not changed: the details offer nothing, say why (`settled`) and can be read again. A group made here is known at once.
+- **Writing into a room one is only invited to joins it.** The server's answer to the join decides, and the message waits for
+  the sync that says so, ten seconds at most (`join_if_invited` in `send.rs`): a sync answered before the join says *invited*
+  once more, and the SDK's queue would refuse the message for good.
 - **Inviting and the topic** go the same way whether they are asked for in the details, by `/invite` and `/topic`, or by
   another try after a group was made (`room_invite`, `room_set_topic`): the same checks, the same bound, Rust's sentence.
 - **A name is its owner's to choose.** `who.tsx` draws it cleaned by `plain`, kept to itself, and never without the
