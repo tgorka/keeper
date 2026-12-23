@@ -58,7 +58,8 @@ pub struct Script {
     /// Projects only the archive names.
     pub archived_projects: Vec<ProjectRecord>,
     pub archived: Vec<ThreadRecord>,
-    /// Each conversation's transcript, page by page.
+    /// Each conversation's transcript, page by page; a page that names no
+    /// conversation is answered as the one asked for.
     pub transcripts: BTreeMap<String, Vec<Transcript>>,
     /// Each transcript's last page gives the cursor of its second again, for
     /// ever.
@@ -529,9 +530,13 @@ impl CompanionServer for FakeCompanionServer {
             } else {
                 script.transcripts_loop.then_some(1)
             };
+            let mut page = page.clone();
+            if page.thread_id.is_empty() {
+                page.thread_id = thread_id;
+            }
             Ok(Transcript {
                 next: next.map(|at| Cursor::new(at.to_string())),
-                ..page.clone()
+                ..page
             })
         })
     }
@@ -776,6 +781,22 @@ impl History for MemoryHistory {
         Ok(())
     }
 
+    fn name_project(
+        &self,
+        environment: &str,
+        project: &str,
+        title: &str,
+    ) -> Result<(), StoreError> {
+        let scope = ConsentScope::Project(project.to_owned());
+        if let Some(consent) = lock(&self.0)
+            .consents
+            .get_mut(&(environment.to_owned(), scope))
+        {
+            consent.project_title = Some(title.to_owned());
+        }
+        Ok(())
+    }
+
     fn remove_consent(&self, environment: &str, scope: &ConsentScope) -> Result<bool, StoreError> {
         Ok(lock(&self.0)
             .consents
@@ -826,6 +847,7 @@ impl History for MemoryHistory {
 pub struct FixedDrives {
     drives: Mutex<Vec<DriveFacts>>,
     kept: Mutex<Vec<(String, String)>>,
+    unread: AtomicBool,
 }
 
 impl FixedDrives {
@@ -837,6 +859,12 @@ impl FixedDrives {
     /// This device keeps what is under `folder` of the drive `id`.
     pub fn keep(&self, id: &str, folder: &str) {
         lock(&self.kept).push((id.to_owned(), folder.to_owned()));
+    }
+
+    /// From now on whether a file is kept is not known (`true`): the error
+    /// names it, as a real one may.
+    pub fn unread(&self, unread: bool) {
+        self.unread.store(unread, Ordering::SeqCst);
     }
 
     /// This device keeps nothing of the drive `id` any more.
@@ -853,6 +881,9 @@ impl Drives for FixedDrives {
     fn keeps_path(&self, id: &str, path: &str) -> Result<bool, DriveError> {
         if self.drive(id).is_none() {
             return Err(DriveError(format!("no drive {id} here")));
+        }
+        if self.unread.load(Ordering::SeqCst) {
+            return Err(DriveError(format!("path refused: {path}")));
         }
         Ok(lock(&self.kept)
             .iter()

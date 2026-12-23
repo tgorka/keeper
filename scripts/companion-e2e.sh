@@ -4,8 +4,10 @@
 # server with a stand-in agent, the real keeperd as systemd starts it with a
 # drive it may write, and the person's part of it through the dispatch
 # keeper's window uses. It proves, in this order: off; found and connected;
-# a conversation followed and organised; saved in its session; T3 and keeperd
-# each restarted; the doors; the companion window; given back; nothing left.
+# a conversation followed and organised; saved in its session; what agents begin
+# (ids of `mcp:launch:…`, and with a `%` in them) the same; T3 and keeperd each
+# restarted; the doors; the companion window; given back; nothing left, and no
+# title, project or folder in keeperd's logs at trace.
 #
 #   scripts/companion-e2e.sh --server /path/to/t3 [--port 3792]
 #                            [--no-window | --keeper /path/to/keeper]

@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 /// The longest line either side reads: a new conversation's text travels in
 /// an address, percent-encoded.
 pub(crate) const LINE_MAX: usize = 64 * 1024;
-/// The longest path told: no conversation's is near it, and a page may give
-/// itself any.
-const PATH_MAX: usize = 1024;
+/// The longest path told: longer than any conversation's, whose id may be 512
+/// characters and each of them twelve in an address. A page may give itself any.
+const PATH_MAX: usize = 8 * 1024;
 
 /// Which appearance the window follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +234,10 @@ mod tests {
             path: path.to_owned(),
         };
         assert_eq!(FromWindow::at("/thread/t1"), at("/thread/t1"));
+        // The longest id a conversation can have, each character of it twelve
+        // in an address.
+        let longest = format!("/{}/{}", "e".repeat(128), "%F0%9F%9A%A2".repeat(512));
+        assert_eq!(FromWindow::at(&longest), at(&longest));
         assert_eq!(
             FromWindow::at(&format!("/{}", "x".repeat(200_000))),
             at("/")

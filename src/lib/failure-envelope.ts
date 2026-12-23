@@ -10,6 +10,11 @@
  * closed `code`. Its `message` is logged only for the codes whose message is
  * keeper's own fixed sentence; everywhere else it may carry a homeserver's or
  * identity provider's words, which stay out of the log.
+ *
+ * The Core API's refusal (`CoreError`) has a `reason` beside its `code`, both
+ * keeper's own words from closed lists: they classify it, and are the line. Its
+ * `message` is for the person, may be another program's sentence, and is never
+ * logged.
  */
 
 /** IPC codes whose message is keeper's own fixed sentence, never provider text. */
@@ -65,6 +70,20 @@ function isEnvelope(raw: unknown): raw is { code: string; message: string; retri
   );
 }
 
+/** `CoreError` (`@/lib/core`), whose own guard would link the app's client here. */
+function isRefusal(raw: unknown): raw is { code: string; reason: string; retryable: boolean } {
+  if (typeof raw !== "object" || raw === null) {
+    return false;
+  }
+  const candidate = raw as Record<string, unknown>;
+  return (
+    typeof candidate.code === "string" &&
+    typeof candidate.reason === "string" &&
+    typeof candidate.message === "string" &&
+    typeof candidate.retryable === "boolean"
+  );
+}
+
 /**
  * How `raw`, whatever a catch received, is written to `keeper.log` — bounded
  * to `max`, which the export path raises to {@link FAILURE_TRANSPORT_MAX}.
@@ -80,6 +99,13 @@ export function describeFailure(raw: unknown, max: number = FAILURE_MESSAGE_MAX)
     return {
       classification: `ipc:${code}`,
       message: KEEPER_WORDED[raw.code] === true ? `${head}: ${clean(raw.message, max)}` : head,
+    };
+  }
+  if (isRefusal(raw)) {
+    const what = clean(`${raw.code} ${raw.reason}`, max);
+    return {
+      classification: `core:${what}`,
+      message: `CoreError ${what}${raw.retryable ? " (retryable)" : ""}`,
     };
   }
   if (typeof raw === "string") {

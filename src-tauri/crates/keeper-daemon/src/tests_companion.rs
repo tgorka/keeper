@@ -56,6 +56,7 @@ fn written(n: u32) -> Written {
 fn choice(scope: ConsentScope, readers: &[&str]) -> Consent {
     Consent {
         scope,
+        project_title: None,
         drive: "files:https://hq.example/work/files".to_owned(),
         readers: readers.iter().map(|&r| r.to_owned()).collect(),
         since_ms: 1_766_400_000_000,
@@ -131,6 +132,53 @@ fn history_remembers_across_restarts() {
     assert_eq!(history.consents(ENV).unwrap().len(), 1);
     assert!(history.remove_consent("env-2", &project()).unwrap());
     assert_eq!(history.homes().unwrap(), [ENV], "with a choice that stands");
+}
+
+/// A store an earlier keeper made has no name for a chosen project: it takes
+/// one, the choice itself as it was; and a name makes no choice, nor is one
+/// every project's.
+#[test]
+fn a_chosen_project_is_named_in_an_earlier_keepers_store_too() {
+    let dir = tempfile::tempdir().unwrap();
+    keeper_wire_api::place::prepare_wire_dir(dir.path()).unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("wire/state.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE companion_consents(
+            environment TEXT NOT NULL, project TEXT NOT NULL, drive TEXT NOT NULL,
+            readers TEXT NOT NULL, since_ms INTEGER NOT NULL,
+            PRIMARY KEY (environment, project)) WITHOUT ROWID;
+         INSERT INTO companion_consents VALUES
+            ('env-1', 'mcp:1', 'files:https://hq.example/work/files', '[\"ana\"]', 1766400000000),
+            ('env-1', '', 'files:https://hq.example/work/files', '[\"ana\"]', 1766400000000);",
+    )
+    .unwrap();
+    drop(conn);
+    let one = || choice(ConsentScope::Project("mcp:1".to_owned()), &["ana"]);
+    let all = || choice(ConsentScope::All, &["ana"]);
+    let named = |title: &str| Consent {
+        project_title: Some(title.to_owned()),
+        ..one()
+    };
+    {
+        let slot = slot();
+        let (_store, _lock) = fill(slot, dir.path());
+        let history = StateHistory(Some(slot));
+        assert_eq!(history.consents(ENV).unwrap(), [one(), all()]);
+        history.name_project(ENV, "mcp:1", "Harbor plan").unwrap();
+        history.name_project(ENV, "gone", "Nobody's").unwrap();
+        assert!(history.name_project(ENV, "", "Every").is_err());
+        assert_eq!(
+            history.consents(ENV).unwrap(),
+            [named("Harbor plan"), all()]
+        );
+    }
+    // Opened again, the table is as it is; and a new yes says its own name.
+    let slot = slot();
+    let (_store, _lock) = fill(slot, dir.path());
+    let history = StateHistory(Some(slot));
+    assert_eq!(history.consents(ENV).unwrap()[0], named("Harbor plan"));
+    history.set_consent(ENV, &named("Harbor")).unwrap();
+    assert_eq!(history.consents(ENV).unwrap()[0], named("Harbor"));
 }
 
 /// The person who reads that T3's command line is not found is told the
@@ -524,7 +572,15 @@ async fn a_new_binding_keeps_the_companions_state() {
     let slot = slot();
     let (store, _lock) = fill(slot, dir.path());
     store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
-    let server = FakeCompanionServer::new(Script::connected());
+    let row = ThreadRecord {
+        id: "t1".to_owned(),
+        ..ThreadRecord::default()
+    };
+    // The follower lists the server once it is bound: the same row.
+    let server = FakeCompanionServer::new(Script {
+        threads: vec![row.clone()],
+        ..Script::connected()
+    });
     let core = Arc::new(
         Core::start(Start {
             build: "test-build".to_owned(),
@@ -542,10 +598,7 @@ async fn a_new_binding_keeps_the_companions_state() {
         listing.replace(
             Snapshot {
                 sequence: 3,
-                threads: vec![ThreadRecord {
-                    id: "t1".to_owned(),
-                    ..ThreadRecord::default()
-                }],
+                threads: vec![row],
                 ..Snapshot::default()
             },
             1,
@@ -565,7 +618,8 @@ async fn a_new_binding_keeps_the_companions_state() {
     assert_eq!(heard.next().await, Notice::DrivesChanged);
     let same = core.companion.companion();
     assert!(Arc::ptr_eq(same, &companion));
-    assert_eq!(same.notices().revision(), 1);
+    // Never less than before: the follower, begun by the binding, adds its own.
+    assert!(same.notices().revision() >= 1);
     assert_eq!(same.listing(|l| l.threads().count()), 1);
     // The new binding's own dispatcher answers from it.
     let status = core
@@ -576,6 +630,10 @@ async fn a_new_binding_keeps_the_companions_state() {
     assert_eq!(status["connected"], true, "{status}");
     assert_eq!(same.environment().as_deref(), Some("env-fake"));
 
+    // Told to stop before it began, it would have nothing to forget.
+    tokio::time::timeout(Duration::from_secs(30), same.notices().passes(1))
+        .await
+        .expect("it follows the server");
     quit.send_replace(true);
     tokio::time::timeout(Duration::from_secs(5), following)
         .await

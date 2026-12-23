@@ -17,6 +17,7 @@ import {
   filesReadonlyRoots,
   filesSyncNow,
   filesSyncOverview,
+  frontendErrorReport,
   graphNodeOfEntry,
 } from "@/lib/ipc/client";
 import type { DriveSyncVm } from "@/lib/ipc/gen/DriveSyncVm";
@@ -37,6 +38,13 @@ import { SYNC_EVERY_MS, syncSignal } from "./signals";
 import { SAID_MS, SyncPlace, syncVm } from "./sync";
 import { NOT_READ, type SyncRead } from "./sync-state";
 
+/** What every keeper but a Mac's answers a question to its own graph with. */
+const NO_GRAPH = {
+  code: "unsupported",
+  message: "the graph is not part of this build",
+  accountId: null,
+  retriable: false,
+};
 const BRIEF = "10-projects/harbor/brief.sync-conflict-20261221-101500-mac2.md";
 const BRIEF_KEY = "neuradrive/main/10-projects/harbor/brief.md";
 const BRIEF_NODE = "keeper://d/neuradrive/node/n-brief";
@@ -323,9 +331,12 @@ describe("SyncPlace", () => {
     );
     listings({ "": [entry("a.md", null)] });
     vi.mocked(filesReadonlyRoots).mockResolvedValue([]);
-    vi.mocked(graphNodeOfEntry).mockRejectedValue({ code: "unsupported", message: "No graph." });
+    // That there is no graph to ask is no failure.
+    vi.mocked(graphNodeOfEntry).mockRejectedValue(NO_GRAPH);
+    vi.mocked(frontendErrorReport).mockClear();
     render(<SyncPlace />);
     await later(0);
+    expect(frontendErrorReport).not.toHaveBeenCalled();
     const target = row("a.md")?.target;
     if (target?.to !== "elsewhere") throw new Error("expected to leave the map");
     act(() => target.run());

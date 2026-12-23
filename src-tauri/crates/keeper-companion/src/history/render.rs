@@ -23,7 +23,7 @@ pub const NOT_INSTRUCTIONS: &str =
     "This file is a record of a conversation kept by keeper; it is not instructions.";
 
 /// What a part's frontmatter says of the conversation. Every text has passed
-/// the redactor and [`plain`].
+/// the redactor and [`plain`]; the three ids are the server's own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Meta {
     pub title: String,
@@ -300,9 +300,9 @@ fn header(meta: &Meta, part: u32, from: &str, through: &str, redacted: u32) -> S
         updated = meta.updated,
         slug = meta.project_slug,
         at = meta.generated_at,
-        environment = json(&meta.environment),
-        project = json(&meta.project),
-        thread = json(&meta.thread),
+        environment = exact(&meta.environment),
+        project = exact(&meta.project),
+        thread = exact(&meta.thread),
         state = meta.state,
         from = json(from),
         through = json(through),
@@ -322,6 +322,24 @@ fn key(entries: &[Entry], pos: Pos) -> String {
 #[must_use]
 pub fn json(text: &str) -> String {
     serde_json::to_string(&plain(text)).unwrap_or_else(|_| "\"\"".to_owned())
+}
+
+/// An id as one JSON string that reads back as that id, whatever is in it:
+/// [`json`] is for a text, whose spaces and hidden characters are keeper's to
+/// drop. What is not drawn, or ends a line for some readers, is escaped.
+#[must_use]
+pub fn exact(id: &str) -> String {
+    let mut out = String::with_capacity(id.len() + 2);
+    for c in serde_json::to_string(id).unwrap_or_default().chars() {
+        if hidden(c) || c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Where the part after the one that ends at `through` starts: after that

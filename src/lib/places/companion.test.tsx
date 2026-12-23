@@ -7,7 +7,9 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import axe from "axe-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("sonner", () => ({ toast: Object.assign(vi.fn(), { error: vi.fn() }) }));
+vi.mock("sonner", () => ({
+  toast: Object.assign(vi.fn(), { error: vi.fn(), dismiss: vi.fn() }),
+}));
 vi.mock("@/lib/links/open-link", async (original) => ({
   ...(await original<typeof import("@/lib/links/open-link")>()),
   openKeeperLink: vi.fn(async () => true),
@@ -306,7 +308,7 @@ describe("Companion's stone", () => {
     expect(settle).toHaveAccessibleDescription("Berths");
     fireEvent.click(settle);
     await act(async () => {});
-    expect(go.organize).toHaveBeenCalledWith("a", "settle");
+    expect(go.organize).toHaveBeenCalledWith(expect.objectContaining({ id: "a" }), "settle");
     fireEvent.keyDown(within(face).getByRole("link", { name: /Berths/ }), { key: "Enter" });
     expect(go.open).toHaveBeenCalledWith("a");
     const shelf = within(face).getByRole("radio", { name: "Active 2" });

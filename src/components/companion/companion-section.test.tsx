@@ -357,6 +357,7 @@ describe("what is saved where", () => {
     const choice = {
       scope: "all" as const,
       projectId: null,
+      projectTitle: null,
       drive: "d-family",
       readersSeen: ["ada"],
       sinceMs: 0,
@@ -400,6 +401,50 @@ describe("what is saved where", () => {
     expect(named("companion.keep")).toEqual([{ scope: "all", drive: null, readersSeen: [] }]);
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByRole("list", { name: "Saved conversations" })).toBeNull();
+  });
+
+  it("calls a chosen project by its name while nothing is heard of T3 Code", async () => {
+    const chosen = (projectId: string, projectTitle: string | null) => ({
+      scope: "project" as const,
+      projectId,
+      projectTitle,
+      drive: "d-harbor",
+      readersSeen: ["ada", "bo", "scout"],
+      sinceMs: 0,
+      stopped: null,
+    });
+    const choices = [
+      chosen("mcp:1", "Harbor plan"),
+      chosen("mcp:2", "Ferry"),
+      chosen("mcp:3", null),
+    ];
+    changed = { choices, projects: [] };
+    await section("down");
+    const list = () => screen.getByRole("list", { name: "Saved conversations" });
+    const heard = () =>
+      within(list())
+        .getAllByRole("listitem")
+        .map((one) => one.textContent);
+    expect(heard()).toEqual([
+      "Harbor plan: chosen for harbor.Stop saving",
+      "Ferry: chosen for harbor.Stop saving",
+      "One project: chosen for harbor.Stop saving",
+    ]);
+    fireEvent.click(screen.getByRole("switch"));
+    await act(async () => {});
+    expect(buttons()).toEqual([
+      "Stop saving Harbor plan",
+      "Stop saving Ferry",
+      "Stop saving One project",
+    ]);
+    cleanup();
+
+    // T3 Code lists its projects, and one chosen is not among them.
+    changed = { choices: choices.slice(1) };
+    resetCompanionForTest();
+    await section("on");
+    expect(list()).toHaveTextContent(/Ferry, a project that is gone: saved in harbor/);
+    expect(list()).toHaveTextContent(/A project that is gone: saved in harbor/);
   });
 
   it("takes the question away with the connection", async () => {

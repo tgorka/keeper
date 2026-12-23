@@ -91,8 +91,12 @@ export function CompanionKeep({ settings, connected, busy, act }: KeepProps) {
     if (scope === "all") return KEEP_ALL;
     const project = projects.find((one) => one.id === scope.projectId);
     if (project !== undefined) return projectName(project);
+    const { projectTitle = null } = choices.find((one) => one.projectId === scope.projectId) ?? {};
     // Before the list was read nobody knows whether it is still there.
-    return projects.length === 0 ? "One project" : "A project that is gone";
+    if (projects.length === 0) return projectTitle ?? "One project";
+    return projectTitle === null
+      ? "A project that is gone"
+      : `${projectTitle}, a project that is gone`;
   };
   const free = projects.filter(({ id }) => !choices.some(({ projectId }) => projectId === id));
   const first: Scope | null = !choices.some(({ scope }) => scope === "all")

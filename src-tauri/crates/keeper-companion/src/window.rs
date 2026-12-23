@@ -10,14 +10,12 @@
 use keeper_companion_api::{
     CompanionReason, WindowInput, WindowPlaceVm, WindowSignInInput, WindowSignInVm,
 };
-use keeper_ports::companion::{GrantState, WindowSession, WindowTarget};
+use keeper_ports::companion::{GrantState, WindowSession, WindowTarget, THREAD_ID_MAX};
 
 use crate::{Companion, Fault};
 
 /// The most bytes of a new conversation's text: it travels in an address.
 pub const PROMPT_MAX: usize = 8_000;
-/// The most bytes of a conversation's id.
-const ID_MAX: usize = 256;
 
 fn target(input: WindowInput) -> Result<WindowTarget, Fault> {
     let invalid = |field, detail: &str| {
@@ -31,7 +29,7 @@ fn target(input: WindowInput) -> Result<WindowTarget, Fault> {
             "threadId",
             "open the companion at a conversation or with a new one's text, not both",
         ),
-        (Some(id), None) if id.trim().is_empty() || id.len() > ID_MAX => {
+        (Some(id), None) if id.trim().is_empty() || id.chars().count() > THREAD_ID_MAX => {
             invalid("threadId", "not a conversation's id")
         }
         (Some(id), None) => Ok(WindowTarget::Thread(id)),

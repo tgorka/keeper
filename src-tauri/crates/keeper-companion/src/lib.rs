@@ -81,6 +81,21 @@ pub enum Fault {
     Invalid { field: &'static str, detail: String },
 }
 
+impl Fault {
+    /// What a log may hold of it: which one it is, in keeper's own word, never
+    /// the server's sentence, which may name a conversation.
+    #[must_use]
+    pub fn word(&self) -> &'static str {
+        match self {
+            Self::Unavailable(reason) => reason.as_str(),
+            Self::Refused(_) => keeper_companion_api::SERVER_REFUSED,
+            Self::AskFirst => keeper_companion_api::ASK_FIRST,
+            Self::UnknownThread => keeper_companion_api::UNKNOWN_THREAD,
+            Self::Invalid { field, .. } => field,
+        }
+    }
+}
+
 /// The module's state, one per data directory.
 pub struct Companion {
     lent: Lent,

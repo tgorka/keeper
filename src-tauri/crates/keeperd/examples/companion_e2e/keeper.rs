@@ -23,9 +23,9 @@ use crate::world::{private, within, World};
 /// command line is not there.
 const SYSTEMD_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/bin:/bin";
 
-/// keeperd's log at its most talkative about what must hold no credential.
-const TALKATIVE: &str = "info,keeper_companion=trace,keeper_t3=trace,keeper_daemon=debug,\
-                         keeper_wire=debug,hyper=trace,hyper_util=trace";
+/// keeperd's log at its most talkative, as a person who looks for a fault asks
+/// for it: no credential is in it, and nothing they or T3 call things.
+const TALKATIVE: &str = "trace";
 
 /// The time an ISO 8601 text names.
 pub fn time(text: &str) -> Option<SystemTime> {
@@ -151,10 +151,6 @@ impl<'a> Keeper<'a> {
         )
         .expect("the window's start");
         make_program(&window);
-        // At trace the socket's library writes down every message whole, a
-        // conversation's title with what the person put in it: from the third
-        // start on, once no planted key was found in the logs before it.
-        let socket = if self.runs > 2 { "trace" } else { "debug" };
         let mut command = self
             .world
             .command(&self.world.bin.join("keeperd"), SYSTEMD_PATH);
@@ -167,7 +163,7 @@ impl<'a> Keeper<'a> {
             .env("KEEPER_TEST_SECRETS", &self.world.secrets)
             .env("KEEPER_SHELL_BIN", &window)
             .env(crate::window::SOCKET, self.window_socket())
-            .env("RUST_LOG", format!("{TALKATIVE},tungstenite={socket}"))
+            .env("RUST_LOG", TALKATIVE)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log).expect("keeperd's log"));

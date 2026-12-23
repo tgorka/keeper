@@ -335,9 +335,12 @@ async function findInFolder(
   }
 }
 
-/** The file is still shown in its folder, or in Files. */
+/**
+ * The file is still shown in its folder, or in Files. A build with no graph of its own to ask says
+ * so, and that is no failure: the listing's marks are all there is.
+ */
 const noAnswer = (raw: unknown): null => {
-  logFailure("places.nodeOfEntry")(raw);
+  if (!isIpcError(raw) || raw.code !== "unsupported") logFailure("places.nodeOfEntry")(raw);
   return null;
 };
 

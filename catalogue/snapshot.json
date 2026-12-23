@@ -3052,6 +3052,13 @@
                   "null"
                 ]
               },
+              "projectTitle": {
+                "description": "What that project was called when the server last said so, for while it\nsays nothing; `null` for every project, and where nobody said it yet.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "readersSeen": {
                 "description": "The ids of the readers the person saw when they chose.",
                 "items": {

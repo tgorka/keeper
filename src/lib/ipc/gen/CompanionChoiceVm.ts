@@ -11,6 +11,11 @@ export type CompanionChoiceVm = { scope: KeepScope,
  */
 projectId: string | null, 
 /**
+ * What that project was called when the server last said so, for while it
+ * says nothing; `null` for every project, and where nobody said it yet.
+ */
+projectTitle: string | null, 
+/**
  * The drive's id ([`CompanionDriveVm`]).
  */
 drive: string, 

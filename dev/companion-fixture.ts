@@ -252,6 +252,7 @@ export function companionFake(scene: string, now = Date.now()) {
       {
         scope: "all",
         projectId: null,
+        projectTitle: null,
         drive: "d-harbor",
         readersSeen: reason === "readers_changed" ? ["ada", "scout"] : ["ada", "bo", "scout"],
         sinceMs: now - 3 * 24 * 60 * MINUTE,
@@ -289,7 +290,7 @@ export function companionFake(scene: string, now = Date.now()) {
       live: !down,
     };
   };
-  const organize = ({ threadId, change }: OrganizeInput) => {
+  const organize = ({ threadId, change, snoozedUntilMs }: OrganizeInput) => {
     need();
     const row = rows.find(({ id }) => id === threadId);
     if (row === undefined) {
@@ -305,12 +306,21 @@ export function companionFake(scene: string, now = Date.now()) {
       unarchive: "idle",
       snooze: "snoozed",
       unsnooze: "idle",
-      pin: row.state,
+      // T3 takes a pinned one out of the settled, and a settled one's pin and snooze away.
+      pin: row.state === "settled" ? "idle" : row.state,
       unpin: row.state,
     } as const satisfies Record<OrganizeInput["change"], ThreadRowVm["state"]>;
-    const pinned = change === "pin" || (change !== "unpin" && row.pinned);
+    const pinned = change === "pin" || (change !== "unpin" && change !== "settle" && row.pinned);
+    const until =
+      change === "snooze"
+        ? (snoozedUntilMs ?? null)
+        : change === "settle" || change === "pin" || change === "unsnooze"
+          ? null
+          : row.snoozedUntilMs;
     rows = rows.map((one) =>
-      one === row ? { ...row, state: state[change], needs: null, pinned } : one,
+      one === row
+        ? { ...row, state: state[change], needs: null, pinned, snoozedUntilMs: until }
+        : one,
     );
     moved();
     return { revision };
@@ -375,7 +385,10 @@ export function companionFake(scene: string, now = Date.now()) {
         if (drive !== null) {
           const stopped = drive === "d-family" ? ("zone_not_kept" as const) : null;
           const sinceMs = Date.now();
-          choices = [...choices, { scope, projectId, drive, readersSeen, sinceMs, stopped }];
+          const known = companionSettings(companionStatus(null)).projects;
+          const projectTitle = known.find(({ id }) => id === projectId)?.title ?? null;
+          const choice = { scope, projectId, projectTitle, drive, readersSeen, sinceMs, stopped };
+          choices = [...choices, choice];
         }
         if (status().connected) {
           reason = choices.length === 0 ? "no_consent" : (choices[0].stopped ?? null);

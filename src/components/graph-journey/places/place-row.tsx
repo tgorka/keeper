@@ -2,12 +2,14 @@
  * What stands on a feature's stone (epic-journey-places, E06-REQ-10, E06-REQ-12): its rows in the
  * river's windowed list, and the acts of a row or of the stone.
  *
- * A click selects a row; Enter, a double click and its arrow open it. An act is pressed once until
- * it is settled, and what it refused is one sentence for the stone to say.
+ * A click selects a row; Enter, a double click and its arrow open it. A row's acts come over its words
+ * under the pointer, so a press there is the row's until the pointer went to an act ({@link useAim}).
+ * An act is pressed once until it is settled, and what it refused is one sentence for the stone to say.
  */
 import { ArrowRight, LoaderCircle } from "lucide-react";
 import {
   type MouseEvent,
+  type PointerEvent,
   type RefObject,
   useCallback,
   useEffect,
@@ -175,6 +177,77 @@ export function ActButton({ act, id, acts, of, className }: ActButtonProps) {
       )}
     </>
   );
+}
+
+/** How long the pointer is on an act before a press is that act's. */
+const STAYED_MS = 300;
+/** How far the pointer goes from where it was as the acts were drawn, to have gone to one. */
+const WENT_PX = 8;
+
+/**
+ * Whose a press over a row's acts is. They are drawn over the row's words once the pointer is on it, so
+ * a press meant for the row can land on one: it is an act's only when the pointer went to that act once
+ * it was there, and stayed a moment. Any other the row takes, as on its words. The keyboard, a finger
+ * and a pen that does not hover find the acts where they are, and press them as ever.
+ */
+function useAim(take: (row: HTMLElement, opens: boolean) => void) {
+  /**
+   * Where the pointer was as the acts came to be drawn, or as the row took a press of it; `null` when
+   * they were drawn before it came, for the focus in the row.
+   */
+  const from = useRef<{ x: number; y: number } | null>(null);
+  const on = useRef<{ act: Element; sinceMs: number } | null>(null);
+  /** The pointer was over the row before it pressed: a mouse is always, a pen when it hovers. */
+  const hovers = useRef(false);
+  const rows = useRef(false);
+  const taken = (opens: boolean) => (event: MouseEvent<HTMLElement>) => {
+    // A key's press has no count.
+    if (!rows.current || event.detail === 0) return;
+    event.stopPropagation();
+    const row = event.currentTarget.closest<HTMLElement>(".place-row");
+    if (row !== null) take(row, opens);
+  };
+  return {
+    row: {
+      onPointerEnter: ({ currentTarget, clientX: x, clientY: y }: PointerEvent) => {
+        from.current = currentTarget.contains(document.activeElement) ? null : { x, y };
+        on.current = null;
+        hovers.current = false;
+      },
+      onPointerMove: ({ buttons }: PointerEvent) => {
+        if (buttons === 0) hovers.current = true;
+      },
+    },
+    acts: {
+      onPointerOut: ({ relatedTarget }: PointerEvent) => {
+        if (!on.current?.act.contains(relatedTarget as Node | null)) on.current = null;
+      },
+      onPointerMove: ({ target, clientX, clientY }: PointerEvent) => {
+        const act = (target as Element).closest("[data-act]");
+        if (on.current !== null && on.current.act === act) return;
+        const { x, y } = from.current ?? { x: Number.NEGATIVE_INFINITY, y: 0 };
+        const went = Math.hypot(clientX - x, clientY - y) >= WENT_PX;
+        on.current = act !== null && went ? { act, sinceMs: performance.now() } : null;
+      },
+      onPointerDownCapture: ({ pointerType, target, clientX: x, clientY: y }: PointerEvent) => {
+        const at = on.current;
+        const its =
+          at?.act.contains(target as Element) && performance.now() - at.sinceMs >= STAYED_MS;
+        const over = pointerType === "mouse" || (pointerType === "pen" && hovers.current);
+        rows.current = over && !its;
+        if (!rows.current) return;
+        // The second press of a double click is the row's too.
+        from.current = { x, y };
+        on.current = null;
+      },
+      onMouseDownCapture: (event: MouseEvent) => {
+        // The act does not get the focus: the next key is the row's as well.
+        if (rows.current) event.preventDefault();
+      },
+      onClickCapture: taken(false),
+      onDoubleClickCapture: taken(true),
+    },
+  };
 }
 
 // ── Scrolling ────────────────────────────────────────────────────────────────────────────────
@@ -364,6 +437,11 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
     event.stopPropagation();
     does?.();
   };
+  const aim = useAim((el, opens) => {
+    el.querySelector<HTMLElement>("[data-place-row]")?.focus();
+    if (opens) open();
+    else select();
+  });
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: the whole row takes the pointer; its first button is the control, and takes the keys.
     // biome-ignore lint/a11y/useKeyWithClickEvents: as above.
@@ -375,6 +453,7 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
       data-inset={row.inset ? "" : undefined}
       onClick={select}
       onDoubleClick={open}
+      {...aim.row}
     >
       <button
         type="button"
@@ -420,7 +499,7 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
       </button>
       {row.acts !== undefined && row.acts.length > 0 && (
         <span className="place-row-acts">
-          <span className="place-row-acts-over">
+          <span className="place-row-acts-over" {...aim.acts}>
             {row.acts.map((act) => (
               <ActButton
                 key={act.id}

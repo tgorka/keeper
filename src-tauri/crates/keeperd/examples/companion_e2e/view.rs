@@ -21,8 +21,19 @@ use crate::world::{private, World};
 /// The label T3 lists the window's sessions under.
 pub const LABEL: &str = "keeper window";
 
-/// How long a page stays where it was sent before it is taken to be there.
+/// How long a page stays where it was sent before it is taken to be there: T3's
+/// client leaves for its first page when its server holds no conversation of the
+/// id it read.
 const STAYS: Duration = Duration::from_secs(4);
+
+/// The id the page at `path` stands at, as T3's client reads it: the last
+/// segment, unescaped once.
+fn stands_at(path: &str) -> String {
+    let segment = path.rsplit('/').next().unwrap_or_default();
+    // No id here holds what a form reads otherwise (`+`, `&`, `=`).
+    let mut read = url::form_urlencoded::parse(segment.as_bytes());
+    read.next().map_or(String::new(), |(id, _)| id.into_owned())
+}
 
 pub struct View {
     child: Child,
@@ -136,7 +147,7 @@ impl View {
                 continue;
             }
             let path = said["path"].as_str().unwrap_or_default();
-            there = path.ends_with(thread).then(Instant::now);
+            there = (stands_at(path) == thread).then(Instant::now);
             if path != "/pair" && std::mem::take(&mut signed) {
                 self.go(place);
                 continue;
@@ -161,6 +172,29 @@ impl View {
             self.go(&code);
             signed = true;
         }
+    }
+
+    /// Whether the page, sent to `url`, leaves it by itself: T3 holds nothing
+    /// there.
+    pub fn leaves(&mut self, url: &str) -> bool {
+        self.go(&json!({ "url": url }));
+        let sent = url.rsplit('/').next().unwrap_or_default().to_owned();
+        let mut was_there = false;
+        let until = Instant::now() + Duration::from_secs(30);
+        while let Ok(said) = self
+            .heard
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+        {
+            let Some(path) = said["path"].as_str() else {
+                continue;
+            };
+            if path.ends_with(&sent) {
+                was_there = true;
+            } else if was_there {
+                return true;
+            }
+        }
+        false
     }
 
     /// Close it as keeper does, and wait until it is over.

@@ -1,7 +1,8 @@
 //! Where a conversation goes (CO/AD-12, CO/AD-13): the session that binds
 //! its project (`t3_projects` in an active session's `README.md`, the newest
 //! folder first), else a new flat session made from keeper's template; the
-//! file `conversations/<date>-<HHMM>-<slug>-<id8>.md`, and its parts.
+//! file `conversations/<date>-<HHMM>-<slug>-<id8>.md` ([`short_id`]), and its
+//! parts.
 //!
 //! [`write`] is the whole of one write, blocking: it asks the drives whether
 //! this device keeps the very file before each one, and before it makes a
@@ -42,25 +43,26 @@ pub fn slug(text: &str, fallback: &str) -> String {
     }
 }
 
-/// A conversation's id as a name's part: its first `n` characters, those a
-/// name may hold.
+/// Whether a name may hold `c` of an id.
+fn held(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
+}
+
+/// Whether a name may hold `id` as it is.
+fn plain_name(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(held)
+}
+
+/// The eight characters of a conversation's id that tell it from others in a
+/// name: a UUID's first. The ids agents make (`mcp:launch:…`,
+/// `thread:delegated-task:…`) all begin alike and hold what a name cannot: of
+/// such an id it is the digest's first.
 #[must_use]
-pub fn id_part(id: &str, n: usize) -> String {
-    let safe: String = id
-        .chars()
-        .take(n)
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    if safe.is_empty() {
-        "thread".to_owned()
+pub fn short_id(id: &str) -> String {
+    if plain_name(id) {
+        id.chars().take(8).collect()
     } else {
-        safe
+        sha(id.as_bytes())[..8].to_owned()
     }
 }
 
@@ -68,15 +70,16 @@ pub fn id_part(id: &str, n: usize) -> String {
 const ID_MAX: usize = 64;
 
 /// A conversation's whole id as a name's part, for when another
-/// conversation's file holds the name with its first characters: a longer one
-/// than a name can take is its beginning and its digest.
+/// conversation's file holds the name with [`short_id`]: one a name cannot
+/// hold, or a longer one than it can take, is its beginning and its digest.
 #[must_use]
 pub fn whole_id(id: &str) -> String {
-    if id.chars().count() <= ID_MAX {
-        id_part(id, ID_MAX)
-    } else {
-        format!("{}-{}", id_part(id, 16), &sha(id.as_bytes())[..32])
+    if plain_name(id) && id.len() <= ID_MAX {
+        return id.to_owned();
     }
+    let begins = id.chars().take(16);
+    let begins: String = begins.map(|c| if held(c) { c } else { '-' }).collect();
+    format!("{begins}-{}", &sha(id.as_bytes())[..32])
 }
 
 /// Part `k`'s file name of the conversation named `base`.
@@ -127,6 +130,10 @@ pub fn binds(readme: &str, key: &str) -> bool {
             continue;
         };
         let value = value.trim();
+        // As keeper writes it, whatever is in an id: a comma parts none.
+        if let Ok(keys) = serde_json::from_str::<Vec<String>>(value) {
+            return keys.iter().any(|bound| bound == key);
+        }
         if let Some(inner) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
             return inner.split(',').any(|item| unquote(item) == key);
         }
@@ -144,7 +151,7 @@ pub fn binds(readme: &str, key: &str) -> bool {
 /// `readme` with `t3_projects: ["<key>"]` in its frontmatter.
 #[must_use]
 pub fn with_binding(readme: &str, key: &str) -> String {
-    let line = format!("t3_projects: [{}]", render::json(key));
+    let line = format!("t3_projects: [{}]", render::exact(key));
     match frontmatter(readme) {
         Some((_, end)) => format!("{}\n{line}{}", &readme[..end], &readme[end..]),
         None => format!("---\n{line}\n---\n{readme}"),
@@ -189,8 +196,14 @@ pub enum Outcome {
     Unchanged,
 }
 
+/// An error's own words may be a file's name, which is a conversation's title:
+/// a log holds only what kind it is.
 fn disk(error: &std::io::Error) -> Stopped {
-    tracing::warn!(%error, "companion: a conversation could not be written");
+    tracing::warn!(
+        kind = %error.kind(),
+        os = error.raw_os_error(),
+        "companion: a conversation could not be written"
+    );
     Stopped::Disk
 }
 
@@ -201,8 +214,9 @@ impl Job {
         match self.drives.keeps_path(&self.drive.id, relative) {
             Ok(true) => Ok(()),
             Ok(false) => Err(Stopped::ZoneNotKept),
-            Err(error) => {
-                tracing::debug!(%error, "companion: whether a file is kept here was not read");
+            // The drive's words may be the file's name.
+            Err(_) => {
+                tracing::debug!("companion: whether a file is kept here was not read");
                 Err(Stopped::ZoneNotKept)
             }
         }
@@ -693,7 +707,7 @@ fn made(job: &Job, root: &Folder, zone: &str, file: &str) -> Result<Folder, Stop
             // Half a session binds nothing and would only push the next one's
             // name on: it goes.
             if let Err(error) = active.remove_tree(&name) {
-                tracing::warn!(%error, "companion: a half-made session could not be removed");
+                tracing::warn!(kind = %error.kind(), "companion: a half-made session could not be removed");
             }
             return Err(why);
         }
@@ -712,8 +726,6 @@ mod tests {
         assert_eq!(slug("Żółw ćma", "x"), "w-ma");
         assert_eq!(slug("…", "conversation"), "conversation");
         assert_eq!(slug(&"a ".repeat(60), "x").len(), SLUG_MAX - 1);
-        assert_eq!(id_part("0123456789abcdef", 8), "01234567");
-        assert_eq!(id_part("a/b.c", 8), "a-b-c");
         assert_eq!(whole_id("abcdefgh-0001"), "abcdefgh-0001");
         let (one, two) = ("a".repeat(400), "a".repeat(401));
         assert!(whole_id(&one).len() <= ID_MAX);
@@ -722,6 +734,39 @@ mod tests {
         assert_eq!(part_name("b", 3), "b-3.md");
         assert_eq!(base_of("conversations/b-3.md", 3), "b");
         assert_eq!(base_of("b-3.md", 1), "b-3");
+    }
+
+    /// A UUID gives its first eight characters, as ever; the ids agents make
+    /// begin alike, and what a name cannot hold tells them apart all the same.
+    #[test]
+    fn eight_characters_tell_one_id_from_another() {
+        let uuid = "20000000-0000-4000-8000-000000000002";
+        assert_eq!(
+            (short_id(uuid).as_str(), whole_id(uuid)),
+            ("20000000", uuid.to_owned())
+        );
+        assert_eq!(short_id("0123456789abcdef"), "01234567");
+        let ids = [
+            format!("mcp:{uuid}"),
+            format!("mcp:launch:{}", "9f2c".repeat(16)),
+            format!("mcp:launch:{}", "9f2d".repeat(16)),
+            format!("thread:delegated-task:command%3Amcp%3A{uuid}"),
+            "thread:delegated-task:command%3Amcp%3A20000000-0000-4000-8000-000000000003".to_owned(),
+            "a:b".to_owned(),
+            "a/b".to_owned(),
+            "a-b ".to_owned(),
+            "..".to_owned(),
+        ];
+        let mut names = std::collections::BTreeSet::new();
+        for id in &ids {
+            let (short, whole) = (short_id(id), whole_id(id));
+            assert_eq!(short.len(), 8, "{id}: {short}");
+            assert!(whole.len() <= ID_MAX, "{id}: {whole}");
+            for name in [short, whole] {
+                assert!(plain_name(&name), "{id}: {name}");
+                assert!(names.insert(name.clone()), "{id}: {name} is another's too");
+            }
+        }
     }
 
     #[test]
@@ -746,5 +791,29 @@ mod tests {
         assert!(binds(&bound, key));
         let bare = with_binding("# x\n", key);
         assert!(binds(&bare, key), "{bare}");
+    }
+
+    /// T3's project ids are any text: what keeper wrote it finds again, and
+    /// takes no id for a list of others.
+    #[test]
+    fn a_record_binds_any_project_id_of_t3s() {
+        for id in [
+            "mcp:20000000-0000-4000-8000-000000000002",
+            "a, b",
+            "[a]",
+            "it's \"one\"",
+            "two  spaces",
+            "a\u{200b}b",
+            "100% # ü",
+        ] {
+            let key = format!("env/{id}");
+            let bound = with_binding("---\ntags: [about]\n---\n# x\n", &key);
+            assert!(binds(&bound, &key), "{bound}");
+            let line = bound.lines().nth(2).expect("the binding");
+            assert!(line.starts_with("t3_projects: [\"env/"), "{line}");
+            assert!(!line.contains('\u{200b}'), "what is not drawn is escaped");
+        }
+        let two = with_binding("# x\n", "env/a, env/b");
+        assert!(!binds(&two, "env/b"), "{two}");
     }
 }
