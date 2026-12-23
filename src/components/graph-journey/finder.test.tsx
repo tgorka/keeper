@@ -311,7 +311,6 @@ describe("Entries (E02-REQ-29)", () => {
       collection: RIVER_IDS.y2023,
       direct: true,
       limit: 100,
-      sort: "date",
     });
     await waitFor(() => expect(within(list).getAllByRole("listitem").length).toBeGreaterThan(0));
     const entries = within(list).getAllByRole("listitem");

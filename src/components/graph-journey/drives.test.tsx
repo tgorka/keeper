@@ -109,7 +109,7 @@ describe("one map of every drive", () => {
     rig();
     await opened();
     await enter("Agents");
-    expect(bank()[2]).toEqual(["Workflows", ["tgdrive", "neuradrive"]]);
+    expect(bank()[0]).toEqual(["Workflows", ["tgdrive", "neuradrive"]]);
     const crumbs = screen.getByRole("navigation", { name: "Breadcrumb" });
     expect(
       within(crumbs)
@@ -143,9 +143,9 @@ describe("one map of every drive", () => {
     expect(shown.slice(0, 5)).toEqual(["inbox", "calendar", "tasks", "wiki", "media"]);
     expect(shown).not.toContain("Handbook");
     await enter("wiki");
-    // A page with a number, then what has none, by title.
+    // A page with a number, then what has none: the first drive's in its own order.
     await waitFor(() =>
-      expect(listed("wiki")).toEqual(["Start here", "Harbor notes", "journal", "product", "study"]),
+      expect(listed("wiki")).toEqual(["Start here", "journal", "study", "product", "Harbor notes"]),
     );
   });
 

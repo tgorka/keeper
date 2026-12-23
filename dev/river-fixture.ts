@@ -368,8 +368,9 @@ export const MODULE_IDS = {
 /**
  * The drives shaped by modules instead (`?river=modules`): a module has the title each drive gives
  * it, so only its `keeper:module` says that two are one, and only the numbers say their order.
+ * Without `numbered` (`?river=unnumbered`) nothing has one, and each drive stands in its own order.
  */
-export function shapeRiver(): void {
+export function shapeRiver(numbered = true): void {
   resetRiverFixture();
   NODES = new Map();
   PARENT = new Map();
@@ -408,6 +409,7 @@ export function shapeRiver(): void {
   add(HOME_IDS.root, "makidrive", null);
   add(HOME_IDS.folder, "makidrive (dysk)", HOME_IDS.root);
   module(HOME_IDS.settings, "settings", HOME_IDS.folder, "settings", 80);
+  if (!numbered) for (const node of NODES.values()) node.priority = undefined;
 }
 
 resetRiverFixture();
@@ -496,10 +498,18 @@ function comparing(sort: string, nodes: readonly FixtureNode[]): Compare {
   };
 }
 
+/** The sort of `node`'s members where nobody chose, as `Reader::unchosen` in `river.rs` says it. */
+function unchosen(node: FixtureNode): string {
+  const members = node.members.map(get);
+  return members.length > 0 && members.every((member) => member.priority === undefined)
+    ? "order"
+    : "title";
+}
+
 /** A collection's members in its own order: priority, then its view's sort. */
 function membersOf(node: FixtureNode): FixtureNode[] {
   const members = node.members.map(get);
-  return ordered(members, comparing(node.view?.sort ?? "title", members));
+  return ordered(members, comparing(node.view?.sort ?? unchosen(node), members));
 }
 
 /** The links of `relation` ending on `id`, sources ordered as `river.rs` reads them. */
@@ -541,7 +551,8 @@ function viewOf(node: FixtureNode, layout: "journey" | "chart" = "journey"): Gra
   return {
     mode: node.view?.mode ?? (layout === "chart" ? "title" : "names"),
     rows: node.view?.rows ?? 2,
-    sort: node.view?.sort ?? "title",
+    sort: node.view?.sort ?? unchosen(node),
+    sort_chosen: node.view?.sort !== undefined,
     stored: node.view !== undefined,
   };
 }
@@ -608,7 +619,7 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
     const collections = members.filter((member) => member.collection);
     const files = members.filter((member) => !member.collection);
     const listed = mode === "records" ? files : mode === "names" ? members : ([] as FixtureNode[]);
-    rowNodes.set(node.id, listed.slice(0, rows));
+    rowNodes.set(node.id, listed.filter(shown).slice(0, rows));
     const below = members.filter((member) => !shown(member)).length;
     const stone: GraphRiverStoneVm = {
       node: nodeVm(node),
@@ -1046,7 +1057,9 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
     }
     return true;
   });
-  const sorted = ordered(hits, comparing(input.sort ?? "title", pool));
+  const unasked =
+    scope !== null && direct && text === null ? (scope.view?.sort ?? unchosen(scope)) : "title";
+  const sorted = ordered(hits, comparing(input.sort ?? unasked, pool));
   const page = sorted.slice(offset, offset + limit);
   const groups: GraphFindGroupVm[] = [];
   for (const hit of page) {

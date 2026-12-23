@@ -241,11 +241,11 @@ describe("a folder of one name in several drives", () => {
     expect(titles(frame.path)).toEqual([ALL_DRIVES, "Agents"]);
     expect(frame.parent).toBe(frame.path[0].id);
     const drawn = frame.stones.filter((stone) => stone.role === "child");
-    expect(titles(drawn.map((stone) => stone.node))).toEqual(["Nixi", "Templates", "Workflows"]);
-    expect(domains(atlas, drawn[2].node.id)).toEqual(["tgdrive", "neuradrive"]);
+    expect(titles(drawn.map((stone) => stone.node))).toEqual(["Workflows", "Nixi", "Templates"]);
+    expect(domains(atlas, drawn[0].node.id)).toEqual(["tgdrive", "neuradrive"]);
     expect(domains(atlas, drawn[1].node.id)).toEqual(["tgdrive"]);
     const contains = frame.edges.map((edge) => [edge.from_stone, edge.to_stone]);
-    expect(contains).toContainEqual([frame.focus, drawn[2].node.id]);
+    expect(contains).toContainEqual([frame.focus, drawn[0].node.id]);
     expect(contains).toContainEqual([frame.parent, frame.focus]);
   });
 
@@ -338,6 +338,103 @@ describe("the order of what a stone holds (D-54)", () => {
     // A low one is hidden until it is asked for, and a stone without a priority is not low.
     const usual = await children(atlas, { focus: frame.focus });
     expect(titles(usual)).toEqual(["early", "mid", "any"]);
+  });
+
+  /**
+   * A stone of two drives with 130 files each and two folders, whose titles run against the drives'
+   * own orders; `a` and `b` are the priorities of each drive's last file, past every first page.
+   */
+  function pile(a?: number, b?: number, view?: { mode?: "names"; rows?: number; sort?: string }) {
+    growRiver.folder("a-pile", "Pile", RIVER_IDS.root, view === undefined ? {} : { view });
+    growRiver.folder("b-pile", "Pile", TEAM_IDS.folder);
+    for (const [drive, priority] of [
+      ["a", a],
+      ["b", b],
+    ] as const) {
+      growRiver.folder(`${drive}-z`, `${drive} zulu`, `${drive}-pile`);
+      growRiver.folder(`${drive}-y`, "yankee", `${drive}-pile`);
+      for (let i = 0; i < 130; i += 1)
+        growRiver.file(`${drive}-pile`, `${drive}-${i}`, `${drive} ${129 - i + 100}`, undefined, {
+          priority: i === 129 ? priority : undefined,
+        });
+    }
+  }
+  const run = (drive: string, from: number, to: number) =>
+    Array.from(
+      { length: Math.abs(to - from) + 1 },
+      (_, i) => `${drive} ${from + Math.sign(to - from) * i}`,
+    );
+  /** All of the stone in pages, its first rows, and its folders on the bank, each read by itself. */
+  async function piled() {
+    const reads = async (what: (atlas: Atlas, focus: string) => Promise<string[]>) => {
+      const { atlas } = open([RIVER_DOMAIN, TEAM_DOMAIN]);
+      const { focus } = await atlas.river(ASK);
+      const pile = (await atlas.search({ collection: focus, direct: true })).hits.find(
+        ({ node }) => node.title === "Pile",
+      );
+      return what(atlas, pile?.node.id ?? "");
+    };
+    return {
+      list: await reads(
+        async (atlas, id) =>
+          (await everyHit(atlas, { collection: id, direct: true, limit: 100 })).titles,
+      ),
+      rows: await reads(async (atlas, id) => {
+        const { stones } = await atlas.river({ ...ASK, focus: id });
+        return titles(stones[0].rows.map(({ node }) => node));
+      }),
+      bank: await reads(async (atlas, id) => titles(await children(atlas, { focus: id }))),
+    };
+  }
+
+  it("is each drive's own while none of its members there has a priority", async () => {
+    pile();
+    const folders = ["a zulu", "b zulu", "yankee"];
+    expect(await piled()).toEqual({
+      list: [...folders, ...run("a", 229, 100), ...run("b", 229, 100)],
+      rows: folders.slice(0, 2),
+      bank: folders,
+    });
+  });
+
+  it("keeps the own order of a drive without one beside a drive that has one", async () => {
+    // The second drive's last file is numbered: it goes by that, and then by title.
+    pile(undefined, 40);
+    const folders = ["a zulu", "b zulu", "yankee"];
+    expect(await piled()).toEqual({
+      list: ["b 100", ...folders, ...run("a", 229, 100), ...run("b", 101, 229)],
+      rows: ["b 100", "a zulu"],
+      bank: folders,
+    });
+  });
+
+  it("is by title over both drives once each has a priority, low as it may be", async () => {
+    pile(99, 40);
+    const all = [...run("a", 101, 229), "a zulu", ...run("b", 101, 229), "b zulu", "yankee"];
+    expect(await piled()).toEqual({
+      list: ["b 100", "a 100", ...all],
+      rows: ["b 100", "a 101"],
+      bank: ["a zulu", "b zulu", "yankee"],
+    });
+  });
+
+  it("stays a sort that was saved, and not one that a saved view does not name", async () => {
+    pile(undefined, undefined, { rows: 2, sort: "title" });
+    const all = [...run("a", 100, 229), "a zulu", ...run("b", 100, 229), "b zulu", "yankee"];
+    expect((await piled()).list).toEqual(all);
+    resetRiverFixture();
+    pile(5, 40, { sort: "order" });
+    expect((await piled()).list.slice(0, 6)).toEqual([
+      "a 100",
+      "b 100",
+      "a zulu",
+      "b zulu",
+      "yankee",
+      "a 229",
+    ]);
+    resetRiverFixture();
+    pile(undefined, undefined, { rows: 2 });
+    expect((await piled()).list.slice(0, 4)).toEqual(["a zulu", "b zulu", "yankee", "a 229"]);
   });
 
   it("follows a date over folders and files of every drive, and a property in each drive", async () => {
@@ -451,12 +548,13 @@ describe("a module of several drives (D-54)", () => {
       expect(titles(frame.path)).toEqual([ALL_DRIVES, "wiki"]);
       expect(domains(atlas, frame.focus)).toEqual(["tgdrive", "neuradrive"]);
       const page = await atlas.search({ collection: frame.focus, direct: true, limit: 100 });
+      // Only the second drive has a number there, so the first keeps its own order.
       expect(titles(page.hits.map((hit) => hit.node))).toEqual([
         "Start here",
-        "Harbor notes",
         "journal",
-        "product",
         "study",
+        "product",
+        "Harbor notes",
       ]);
       expect(page.count).toBe(5);
     }
@@ -583,7 +681,12 @@ describe("a module of several drives (D-54)", () => {
       ...ASK,
       focus: atlas.idOf(RIVER_DOMAIN, MODULE_IDS.wiki),
     });
-    const listed = await everyHit(atlas, { collection: focus, direct: true, limit: 60 });
+    const listed = await everyHit(atlas, {
+      collection: focus,
+      direct: true,
+      limit: 60,
+      sort: "title",
+    });
     expect([listed.ids.length, new Set(listed.ids).size, listed.count]).toEqual([266, 266, 266]);
     // The first drive's title is the stone's, and its place in the list.
     expect(listed.titles[265]).toBe("zebra");

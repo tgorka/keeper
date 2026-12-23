@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "baae6433d4effff001b1515b6a8f92d0eda2c18afda5f3c3aacd0ce33cdb635b";
+export const CATALOGUE_DIGEST = "d19bea682fcd95018b2e22fdbf9c9ff8fb2bf25fb0f54c93f559e9d992d73f88";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -1666,9 +1666,11 @@ export type GraphFindInput = {
    */
   properties?: Array<string>;
   /**
-   * `title` (the default), `order` (the drive's own order), `date` (newest
-   * first) or a property key (ascending), always after priority: lower
-   * first, and what has none last.
+   * `title`, `order` (the drive's own order), `date` (newest first) or a
+   * property key (ascending), always after priority: lower first, and what
+   * has none last. When absent, `title` in a search; a collection's own
+   * members stand as `graph.river` lists them: by the sort saved on it,
+   * else `title`, but `order` while none of them has a priority.
    */
   sort?: string | null;
   /**
@@ -2204,6 +2206,7 @@ export type GraphStoneViewVm = {
   mode: GraphStoneMode;
   rows: number;
   sort: string;
+  sort_chosen?: boolean;
   stored: boolean;
 };
 

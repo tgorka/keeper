@@ -11765,7 +11765,7 @@
             "x-cli-flag": "property"
           },
           "sort": {
-            "description": "`title` (the default), `order` (the drive's own order), `date` (newest\nfirst) or a property key (ascending), always after priority: lower\nfirst, and what has none last.",
+            "description": "`title`, `order` (the drive's own order), `date` (newest first) or a\nproperty key (ascending), always after priority: lower first, and what\nhas none last. When absent, `title` in a search; a collection's own\nmembers stand as `graph.river` lists them: by the sort saved on it,\nelse `title`, but `order` while none of them has a priority.",
             "type": [
               "string",
               "null"
@@ -14440,6 +14440,10 @@
               "sort": {
                 "type": "string"
               },
+              "sort_chosen": {
+                "default": false,
+                "type": "boolean"
+              },
               "stored": {
                 "type": "boolean"
               }
@@ -15496,6 +15500,10 @@
               },
               "sort": {
                 "type": "string"
+              },
+              "sort_chosen": {
+                "default": false,
+                "type": "boolean"
               },
               "stored": {
                 "type": "boolean"

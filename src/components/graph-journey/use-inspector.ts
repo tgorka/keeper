@@ -249,7 +249,16 @@ function editsFor(
           .map((tag): GraphEditVm => ({ kind: "remove_tag", node_id: node, tag })),
       ];
     case "view":
-      return to.view === null ? [] : [{ kind: "set_view", node_id: node, ...to.view }];
+      if (to.view === null) return [];
+      // A sort nobody touched is not chosen: it goes on following the members' priorities.
+      return [
+        {
+          kind: "set_view",
+          node_id: node,
+          ...to.view,
+          sort: to.view.sort === from.view?.sort ? undefined : to.view.sort,
+        },
+      ];
     default: {
       const key = field.slice(PROPERTY.length);
       const value = to.properties.get(key);

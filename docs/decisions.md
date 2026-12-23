@@ -2820,6 +2820,13 @@ one node of the map. Story 1.2 of `epic-graph-shape` (keeper-hq's planning tree)
   first. What no window can compare across drives, a property and the drive's own order, stays drive by
   drive within one priority. No sort chosen used to mean the drive's own order; it now means by title. A
   stone whose view was saved keeps the sort it was saved with.
+- **Until a collection has a priority, it stands as it did.** Where nobody chose a sort and no member of a
+  collection has a priority in a drive, that drive's members keep the drive's own order; one number, on any
+  of them, and they are listed as above. keeper says it from the whole collection, so every page, frame and
+  level agrees (`Reader::unchosen`), and `graph.find` without a sort lists a collection by the sort saved on
+  it. In a stone of several drives a drive without numbers keeps its own order in the woven list, behind
+  what is numbered; by title it is only once every drive of it goes by that. Changing how many rows a stone
+  shows saves no sort.
 - **The bands follow the number:** 0–33 high, 34–66 normal, 67–99 low, and none is normal. So a low
   member is hidden until Reveal, and then stands before those without a priority.
 - **`okf:importance` is read and written no more.** keeper neither turns it into a priority nor removes

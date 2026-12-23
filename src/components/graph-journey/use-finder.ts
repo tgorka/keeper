@@ -15,7 +15,7 @@
 import { useMemo, useRef, useState } from "react";
 import type { GraphRiverPriority, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import { type Atlas, type AtlasQuestion, BY_TITLE, type FinderHit } from "./atlas";
+import type { Atlas, AtlasQuestion, FinderHit } from "./atlas";
 import { type Added, characters, MAX_TEXT, withNamedProperty, withTag } from "./find-rules";
 import { LINKS_TO } from "./river-edges";
 import { type Results, usePages } from "./use-pages";
@@ -115,12 +115,14 @@ export function useFinder(
   const [picked, setScope] = useState<SearchScope | null>(null);
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
   const [searchSort, setSearchSort] = useState("title");
-  const [order, setOrder] = useState({ key: "", value: BY_TITLE });
+  /** The sort picked for a stone's entries, by {@link orderKey}: another stone's is forgotten. */
+  const [order, setOrder] = useState<Record<string, string | undefined>>({});
   const [notice, setNotice] = useState<string | null>(null);
   const latest = useRef(filters.properties);
   latest.current = filters.properties;
   const orderKey = JSON.stringify([stone?.node.id, stone?.view.sort]);
-  const entriesSort = order.key === orderKey ? order.value : (stone?.view.sort ?? BY_TITLE);
+  // Until one is picked here, the stone's: its drives list their members by it.
+  const chosen = order[orderKey];
   const root = stone === null || atlas === null || atlas.isRoot(stone.node.id);
   const scope = picked ?? (root ? "drive" : "collection");
   const trimmed = text.trim();
@@ -133,7 +135,7 @@ export function useFinder(
   // filtering cover the whole collection uniformly.
   const list: AtlasQuestion | null =
     stone !== null && stone.entries + stone.collections > 0
-      ? { collection: stone.node.id, direct: true, limit: FIND_PAGE, sort: entriesSort, hidden }
+      ? { collection: stone.node.id, direct: true, limit: FIND_PAGE, sort: chosen, hidden }
       : null;
   const question: AtlasQuestion | null =
     stone !== null && searching && !tooLong ? { limit: FIND_PAGE, sort: searchSort, hidden } : null;
@@ -164,7 +166,7 @@ export function useFinder(
     text,
     scope,
     filters,
-    sort: mode === "entries" ? entriesSort : searchSort,
+    sort: mode === "entries" ? (chosen ?? stone?.view.sort ?? "") : searchSort,
     searching,
     ...(mode === "entries" ? files : matches),
     notice: tooLong && mode === "search" ? `Search for at most ${MAX_TEXT} characters.` : notice,
@@ -191,8 +193,7 @@ export function useFinder(
       const added = withNamedProperty(() => latest.current, raw, called);
       return added instanceof Promise ? added.then(take) : take(added);
     },
-    setSort: (sort) =>
-      mode === "entries" ? setOrder({ key: orderKey, value: sort }) : setSearchSort(sort),
+    setSort: (sort) => (mode === "entries" ? setOrder({ [orderKey]: sort }) : setSearchSort(sort)),
     reset: () => {
       setNotice(null);
       setFilters(NO_FILTERS);
