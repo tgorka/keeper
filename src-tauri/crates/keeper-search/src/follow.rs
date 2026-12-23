@@ -78,8 +78,12 @@ const SWEEP_REST: Duration = Duration::from_secs(60 * 60);
 /// moved is whole again well before.
 const FORGET: Duration = Duration::from_secs(10 * 60);
 
-/// How often the texts let go of what they brought here and need no more.
-const TIDY: Duration = Duration::from_secs(60 * 60);
+/// How often the texts let go of what they brought here and need no more. Not at
+/// a start, when the replica may still be filled.
+#[cfg(not(test))]
+const TIDY: Duration = Duration::from_secs(15 * 60);
+#[cfg(test)]
+const TIDY: Duration = Duration::from_millis(200);
 
 /// When a text that took too long is tried again, all others read; then twice
 /// as late.
@@ -267,7 +271,7 @@ impl<'a> Writer<'a> {
             refused: Later::new(REFUSED_FIRST, REFUSED_LAST),
             failed_passages: Later::new(FAILED_PASSAGE_FIRST, FAILED_PASSAGE_LAST),
             forget_at: Some(Instant::now() + FORGET),
-            tidy_at: Instant::now(),
+            tidy_at: Instant::now() + TIDY,
             log: Later::new(Duration::from_secs(1), Duration::from_secs(60)),
             sweep_at: None,
             sweeping: false,
@@ -589,7 +593,7 @@ impl<'a> Writer<'a> {
             };
         }
         if self.tidy_at <= Instant::now() {
-            drive.texts.tidy();
+            drive.texts.tidy(&|| stopping().is_ok());
             self.tidy_at = Instant::now() + TIDY;
         }
         if self.sweep_at.is_some_and(|at| at <= Instant::now()) {

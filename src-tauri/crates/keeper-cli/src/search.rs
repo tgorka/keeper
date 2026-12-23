@@ -460,9 +460,9 @@ impl Texts for HeldTexts {
         news.map_or(Poll::Pending, Poll::Ready)
     }
 
-    fn tidy(&self) {
+    fn tidy(&self, goes_on: &dyn Fn() -> bool) {
         let domain = &self.source.database;
-        match self.with_files(Files::tidy) {
+        match self.with_files(|files| files.tidy(goes_on)) {
             None | Some(Ok(0)) => {}
             Some(Ok(gone)) => {
                 tracing::debug!(%domain, gone, "search: old versions of fetched notes went");

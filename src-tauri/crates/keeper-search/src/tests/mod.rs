@@ -126,7 +126,7 @@ impl Texts for Bytes {
         }
     }
 
-    fn tidy(&self) {
+    fn tidy(&self, _: &dyn Fn() -> bool) {
         self.tidied.fetch_add(1, Ordering::SeqCst);
     }
 }

@@ -70,8 +70,8 @@ reStructuredText and plain text files this device does not have, from your keepe
 fetches a file you open, and keeps them in the drive's file cache, never in the drive's folder. It does
 so by itself, one file at a time and out of your way, and begins again by itself after you were
 offline. It fetches nothing while less than 1 GB is free on the disk, and nothing the server does not
-let you read. When a note is written anew or deleted, its old text goes from the cache an hour later,
-unless you or an agent opened it. **Everything else stays where it is**: a web page, a table, a
+let you read. When a note is written anew or deleted, its old text goes from the cache an hour or so
+later, unless you or an agent opened it. **Everything else stays where it is**: a web page, a table, a
 settings file, a log or source code that is only on the server is found by its name, until you open it.
 
 While keeper reads the files for the first time the stone says how far it is (`Reading the files:
