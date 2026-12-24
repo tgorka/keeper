@@ -333,7 +333,7 @@ def functions(module, code, blocks):
     return out
 
 
-def imports(code):
+def imports(code, parent=None):
     """Names a file takes from another of the crate's modules: name → (module, name)."""
     names = {}
     for m in re.finditer(r"\buse\s+crate::([\w:]+?)::(\{[^;]*\}|\w+(?:\s+as\s+\w+)?)\s*;", code):
@@ -348,13 +348,48 @@ def imports(code):
                 names[item] = (module, item)
     for m in re.finditer(r"\buse\s+crate::(\w+)\s*;", code):
         names.setdefault(m.group(1), (m.group(1), None))
+    if parent:
+        for m in re.finditer(r"\buse\s+super::((?:[\w]+::)*)(\{[^;]*\}|\w+(?:\s+as\s+\w+)?)\s*;", code):
+            prefix, rest = m.groups()
+            segs = [s for s in prefix.split("::") if s]
+            module = segs[-1] if segs else parent
+            items = rest.strip("{}").split(",") if rest.startswith("{") else [rest]
+            for item in items:
+                item = item.strip()
+                if m2 := re.fullmatch(r"(\w+)\s+as\s+(\w+)", item):
+                    names[m2.group(2)] = (module, m2.group(1))
+                elif re.fullmatch(r"\w+", item):
+                    names[item] = (module, item)
     return names
+
+
+def reexports(code):
+    """`pub use sub::*;` / `pub use sub::{a, b as c};` in a module facade."""
+    explicit, wildcards = {}, []
+    for m in re.finditer(
+        r"\bpub(?:\([^)]*\))?\s+use\s+(?:self::)?(\w+)::(\*|\{[^;]*\}|\w+(?:\s+as\s+\w+)?)\s*;",
+        code,
+    ):
+        submod, rest = m.groups()
+        if rest == "*":
+            if submod not in wildcards:
+                wildcards.append(submod)
+            continue
+        items = rest.strip("{}").split(",") if rest.startswith("{") else [rest]
+        for item in items:
+            item = item.strip()
+            if m2 := re.fullmatch(r"(\w+)\s+as\s+(\w+)", item):
+                explicit[m2.group(2)] = (submod, m2.group(1))
+            elif re.fullmatch(r"\w+", item):
+                explicit[item] = (submod, item)
+    return explicit, wildcards
 
 
 class Crate:
     def __init__(self, target="linux-x86_64-debug", src=None):
         self.target, self.src = target, src or SRC
         self.fns, self.imports, self.code, self.nested, self.external = {}, {}, {}, {}, {}
+        self.parent, self.reexports = {}, {}
         self.fields = {}  # (module, type) → its field list
         self.types = {}  # type name → modules defining it
         self.methods = {}  # (defining module or None, type) → method keys
@@ -363,8 +398,9 @@ class Crate:
             rel = path.relative_to(self.src).with_suffix("")
             parts = [p for p in rel.parts if p != "mod"]
             module = parts[-1] if parts else "lib"
-            if module.endswith("_tests") or module == "tests":
+            if any(p == "tests" or p.endswith("_tests") for p in parts):
                 continue
+            parent = parts[-2] if len(parts) >= 2 else ("lib" if module != "lib" else None)
             raw = path.read_text()
             code = strip(raw)
             # A daemon branch that says its answer is owed (`owed (D-5)`) keeps a token,
@@ -378,7 +414,9 @@ class Crate:
             if module in self.code:
                 raise ValueError(f"two files read as module {module}: {path}")
             self.code[module] = code
-            self.imports[module] = imports(code)
+            self.parent[module] = parent
+            self.imports[module] = imports(code, parent=parent)
+            self.reexports[module] = reexports(code)
             self.external[module] = external_names(code)
             self.nested[module] = set(re.findall(r"\bmod\s+([a-z_]\w*)\s*\{", code))
             for m in TYPE_DEF.finditer(code):
@@ -432,11 +470,29 @@ class Crate:
                 home = self.type_home(f.module, f.owner, f.owner_module)
                 self.methods.setdefault((home, f.owner), []).append(f.key)
 
+    def resolve_type_module(self, module, ty, _seen=None):
+        """Follow `pub use` re-exports from `module` to the module that defines `ty`."""
+        seen = set() if _seen is None else _seen
+        if module in seen or module not in self.modules:
+            return None
+        seen.add(module)
+        if module in self.types.get(ty, set()):
+            return module
+        explicit, wildcards = self.reexports.get(module, ({}, []))
+        if ty in explicit:
+            submod, orig = explicit[ty]
+            if found := self.resolve_type_module(submod, orig, seen):
+                return found
+        for submod in wildcards:
+            if found := self.resolve_type_module(submod, ty, seen):
+                return found
+        return None
+
     def type_home(self, module, ty, qualified=None):
         """The module that defines `ty` as `module` names it, or None when the reading
         cannot tell (then every crate type of that name is meant)."""
         if qualified in self.modules:
-            return qualified
+            return self.resolve_type_module(qualified, ty) or qualified
         homes = self.types.get(ty, set())
         if module not in homes and ty in self.external.get(module, set()) \
                 and ty not in self.imports.get(module, {}):
@@ -444,8 +500,11 @@ class Crate:
         if module in homes:
             return module
         imported = self.imports.get(module, {}).get(ty)
-        if imported and imported[0] in homes:
-            return imported[0]
+        if imported:
+            if imported[0] in homes:
+                return imported[0]
+            if found := self.resolve_type_module(imported[0], imported[1] or ty):
+                return found
         return next(iter(homes)) if len(homes) == 1 else None
 
     def methods_of(self, module, ty, qualified=None):
@@ -459,9 +518,40 @@ class Crate:
                     keys.extend(ms)
         return keys
 
-    def free(self, module, name):
+    def free(self, module, name, _seen=None):
+        seen = set() if _seen is None else _seen
+        if module in seen:
+            return None
+        seen.add(module)
         key = f"{module}::{name}"
-        return key if key in self.fns and not self.fns[key].owner else None
+        if key in self.fns and not self.fns[key].owner:
+            return key
+        explicit, wildcards = self.reexports.get(module, ({}, []))
+        if name in explicit:
+            submod, orig = explicit[name]
+            if found := self.free(submod, orig, seen):
+                return found
+        for submod in wildcards:
+            if found := self.free(submod, name, seen):
+                return found
+        return None
+
+    def static_key(self, module, name, _seen=None):
+        seen = set() if _seen is None else _seen
+        if module in seen or module is None:
+            return None
+        seen.add(module)
+        if (module, name) in self.statics:
+            return self.statics[(module, name)]
+        explicit, wildcards = self.reexports.get(module, ({}, []))
+        if name in explicit:
+            submod, orig = explicit[name]
+            if found := self.static_key(submod, orig, seen):
+                return found
+        for submod in wildcards:
+            if found := self.static_key(submod, name, seen):
+                return found
+        return None
 
     def calls(self, f, text):
         """Every crate function `text` of `f` may run."""
@@ -488,6 +578,10 @@ class Crate:
                     add([self.free(target, name)])
                 elif target in self.nested[module]:
                     add([self.free(module, name)])
+                continue
+            if raw_segments and raw_segments[-1] == "super":
+                if parent := self.parent.get(module):
+                    add([self.free(parent, name)])
                 continue
             if not paren:
                 continue
@@ -545,7 +639,7 @@ class Crate:
                 home = module if (module, name) in self.statics else None
             if home is None and (imp := self.imports[module].get(name)):
                 home = imp[0]
-            add([self.statics.get((home, name))])
+            add([self.static_key(home, name)])
         return found
 
 
@@ -868,10 +962,10 @@ def registered(crate):
     for text in sources:
         for m in pattern.finditer(text):
             key = f"{m.group(1)}::{m.group(2)}"
-            if key in names:
-                continue
-            if key in crate.fns:
-                names.append(key)
+            resolved = crate.free(m.group(1), m.group(2))
+            if resolved:
+                if resolved not in names:
+                    names.append(resolved)
             else:
                 missing.append(key)
     if missing:
