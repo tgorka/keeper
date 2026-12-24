@@ -453,8 +453,9 @@ function useConversationAudience(
             });
           }
         }
-      } catch {
+      } catch (raw: unknown) {
         // Leave projectId/saved unknown; resolver will never falsely claim privacy if ambiguous.
+        if (live) logFailure("companion.chat.threads")(raw);
       }
     })();
     return () => {
