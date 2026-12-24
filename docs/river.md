@@ -69,8 +69,9 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   people they are kept and shown, and no agent follows them yet.
 - **Export as a bundle…** in a stone's menu writes the place and everything below it into an empty folder you choose, outside your
   drives: a copy for others that any reader of OKF 0.3 understands. Each note is a page with the title, tags and dates the map
-  shows and with its text as it is, every other file is copied, and each folder gets a listing. Your rules for agents and pages
-  tagged `private` are in it too, and the dialog says how many of those there are. It names everything that is not in it, with
+  shows and with its text as it is, every other file is copied, and each folder gets a listing. Your rules for agents are in it
+  too. Does the place hold what is `private`, by a tag of its own or of its folder, the dialog says how much and asks whether that goes
+  along, before anything is written; it stays behind unless you say so. It names everything else that is not in it, with
   the reason. Nothing in the drive changes. It is in keeper's app window alone, and no program can ask for it.
 - **Leave out of the search…** in a stone's menu says how its folder is searched: in full, by its words or by its name.
   It deletes nothing; what it means is in [search.md](search.md#what-is-left-out).
@@ -335,6 +336,7 @@ writer of `keeper-ported` (`okf/write.rs` knows how a page, a listing and a log 
 | `overview.md`, `type: Overview` | a folder's overview, its tags and its relations |
 | `Rules of ….md`, `type: Guidance` | the rules of a place |
 | `index.md` | a folder's listing: folders, pages, files, by priority and title. The root's says `okf_version: "0.3"` and is written last |
+| nothing private | unless the person says so ([D-99](decisions.md)): a page or a file tagged `private`, or below that tag, and all that lies in a folder that is |
 | `log.md` | at the root: the days on which its pages changed, by the events this device holds; none, no file |
 
 | A key of keeper's | Says |
@@ -346,6 +348,7 @@ writer of `keeper-ported` (`okf/write.rs` knows how a page, a listing and a log 
 | `x-keeper-generated` | who wrote the title, the sentence or the overview of a page whose text is somebody else's; `x-keeper-of` in it, and in `generated`, says which of them |
 | `x-keeper-file-<key>` | what the file has under a key of OKF in a shape its reader makes nothing of |
 | `x-keeper-verified` | what the file says of checks that do not hold, or that the graph does not know |
+| `x-keeper-left-out` | in the root's `index.md`: how many private pages and files are not in the bundle |
 | `x-keeper-overview`, `x-keeper-notes` | a longer text of the node, and what people wrote on it |
 
 A path keeper writes into the block starts with `/`, the root of the bundle. One the file has stays while it leads where it led, and

@@ -262,6 +262,13 @@ reason = "write: one file given the content of an older version of its own (the 
 sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
 
 [[classified]]
+id = "files.text"
+change = "added"
+reviewer = "graph-modules, Opus 5.6 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read (D-98): the text of one live file of a held domain, at most 2 MiB, in pages of at most 32,000 characters; only in a domain that is its person's own, a personal one that names them and nobody else, and refused with that reason in any other; the bytes come under the entry's own download grant, as files.get's do, so a label, the budget and the cache count; the devices' logs are not found (D-94); says in a field and in words whether the text is outside content by the contract's one rule (D-59) and by the connections' trust, and what cannot be judged here is; sends no queued put, runs no round and writes nothing but the cache; a wire caller names one listed domain at /target; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
 id = "files.unreviewed"
 change = "added"
 reviewer = "123.7 files-propose rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"

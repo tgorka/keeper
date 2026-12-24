@@ -27,6 +27,13 @@ fn specific(code: Code, kind: &str) -> Option<&'static str> {
         (Code::Conflict, "waits_in_inbox") => {
             "a file waits there in the inbox by now: ask again in a moment, and it becomes a proposal"
         }
+        // A file's text, in pages (D-98).
+        (Code::Refused, "not_your_own") => {
+            "a file's text is read only in a drive that is its person's own, with nobody else in it"
+        }
+        (Code::Conflict, "file_changed") => {
+            "the file has changed since the page before: read it from the start again, without `after`"
+        }
         (Code::Refused, "no_review_folder") => "there is no inbox/review folder to put it in",
         (Code::Refused, "no_places") => {
             "this domain does not know yet where an item is meant to go: hand it in without a place"

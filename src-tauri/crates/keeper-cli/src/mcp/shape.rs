@@ -35,9 +35,19 @@ pub const FULL_BYTES: usize = 38_000;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "m", rename_all = "snake_case")]
 pub enum Position {
-    Items { p: String, o: usize },
-    Text { p: String, o: usize },
-    Op { c: Value },
+    Items {
+        p: String,
+        o: usize,
+    },
+    /// `d` is the digest of the whole string, so that no page is of another one.
+    Text {
+        p: String,
+        o: usize,
+        d: String,
+    },
+    Op {
+        c: Value,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -254,7 +264,7 @@ pub fn page(answer: Value, detail: Detail, at: Option<&Position>) -> Option<Page
         });
     }
     let (pointer, offset) = match at {
-        Some(Position::Text { p, o }) => (p.clone(), *o),
+        Some(Position::Text { p, o, .. }) => (p.clone(), *o),
         _ => {
             if size(&answer) <= budget {
                 return Some(Page {
@@ -276,6 +286,10 @@ pub fn page(answer: Value, detail: Detail, at: Option<&Position>) -> Option<Page
         }
     };
     let text = answer.pointer(&pointer)?.as_str()?;
+    let digest = call_key(&[text]);
+    if matches!(at, Some(Position::Text { d, .. }) if *d != digest) {
+        return None;
+    }
     if !text.is_char_boundary(offset) || (at.is_some() && offset >= text.len()) {
         return None;
     }
@@ -292,9 +306,30 @@ pub fn page(answer: Value, detail: Detail, at: Option<&Position>) -> Option<Page
     let next = (offset + n < text.len()).then(|| Position::Text {
         p: pointer.clone(),
         o: offset + n,
+        d: digest,
     });
     Some(Page {
         result: with_text(&answer, &pointer, &rest[..n]),
         next,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A string cut in pages is one string: where it became another one meanwhile,
+    /// the cursor of the page before leads nowhere.
+    #[test]
+    fn a_page_of_a_text_is_of_the_text_the_page_before_was_of() {
+        let answer = |of: &str| json!({"text": of.repeat(FULL_BYTES)});
+        let first = page(answer("a"), Detail::Concise, None).expect("a page");
+        let next = first.next.expect("more");
+        let second = page(answer("a"), Detail::Concise, Some(&next)).expect("a page");
+        assert!(second.result["text"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()));
+        assert_eq!(page(answer("b"), Detail::Concise, Some(&next)), None);
+    }
 }

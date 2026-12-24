@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use keeper_accounts_api::DomainKind;
 use keeper_ports::server::ServerUrl;
+use keeper_ports::Source;
 
 use crate::view::DomainsVm;
 
@@ -190,6 +191,27 @@ pub fn takes_programs_now(data_dir: &Path, server: &str, domain: &str) -> bool {
     })
 }
 
+/// Whether the domain of `source` on `server` is its person's own (D-86): by its
+/// kind in the view kept under `data_dir` and by its directory in the replica,
+/// both read now. While either has not come here, it is not known to be.
+#[must_use]
+pub fn own_now(data_dir: &Path, server: &str, source: &Source) -> bool {
+    let (replica, name) = (source.replica.as_ref(), source.database.as_str());
+    let here = replica.granted("actors", "dir");
+    if !here.is_ok_and(|dirs| dirs.iter().any(|dir| dir == name)) {
+        return false;
+    }
+    let mut domains = read_kept_view(data_dir, server)
+        .unwrap_or_default()
+        .domains
+        .into_iter();
+    domains.find(|one| one.name == name).is_some_and(|mut one| {
+        // Whom the kept view names was so when it was kept.
+        one.members = crate::members(replica, name, &source.actor);
+        one.is_own()
+    })
+}
+
 /// Whether `domain` may be listed as the person's own: it is in `view` and
 /// its kind is `personal`. Whether its directory names this device's person
 /// is the replica's half of the rule, checked beside this one.
@@ -294,6 +316,58 @@ mod tests {
             delegated_keys: None,
             program_locators: false,
         }
+    }
+
+    /// D-86, D-98: the person's own domain is a personal one whose directory, here
+    /// whole, names them and nobody else, as both are now.
+    #[test]
+    fn only_a_personal_domain_of_theirs_alone_is_their_own() {
+        use keeper_ports::{Opener as _, ReplicaSpec};
+        use keeper_testkit::{scripted::Scripted, FakeOpener};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("keeper-own-{}", std::process::id()));
+        let url = "https://hq.example.org";
+        let server = ServerUrl::parse(url).ok().flatten().expect("an address");
+        let inner = FakeOpener::default().open(ReplicaSpec {
+            database: "mine".to_owned(),
+            path: dir.join("mine.sqlite"),
+            client_id: None,
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        });
+        let inner = inner.expect("opens");
+        let own = |kind: Option<DomainKind>, here: &[&str], people: &[&str]| {
+            let mut view = DomainsVm::default();
+            let listed: Vec<_> = kind.map(|kind| entry("mine", kind)).into_iter().collect();
+            view.discovered(&listed, 1);
+            keep_view(&dir, &server, &view).expect("kept");
+            let replica = Scripted::new(Arc::clone(&inner));
+            replica.set_granted(here);
+            let row = |id: &&str| {
+                let person = serde_json::json!({"id": id, "kind": "person", "dir": "mine"});
+                person.as_object().cloned().expect("a row")
+            };
+            replica.set_rows("SELECT id, kind", people.iter().map(row).collect());
+            let source = Source {
+                database: "mine".to_owned(),
+                replica: Arc::new(replica),
+                actor: "ana".to_owned(),
+                client: "ana.1".to_owned(),
+            };
+            assert!(!own_now(&dir, "https://elsewhere.example.org", &source));
+            own_now(&dir, url, &source)
+        };
+        let personal = Some(DomainKind::Personal);
+        assert!(own(personal, &["mine"], &["ana"]));
+        assert!(!own(personal, &["mine"], &["ana", "ben"]), "somebody else");
+        assert!(!own(personal, &["mine"], &["ben"]), "somebody else's");
+        assert!(!own(personal, &["mine"], &[]), "nobody known");
+        assert!(!own(personal, &[], &["ana"]), "not whole yet");
+        assert!(!own(Some(DomainKind::Group), &["mine"], &["ana"]));
+        assert!(!own(None, &["mine"], &["ana"]), "of no known kind");
+        std::fs::remove_dir_all(&dir).expect("cleaned");
     }
 
     /// 123.7-AC7 (accounts): for tgorka, tgdrive (personal) is listable;

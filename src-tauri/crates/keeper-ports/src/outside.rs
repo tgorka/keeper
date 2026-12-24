@@ -68,18 +68,31 @@ pub fn folders(
     replica: &dyn Replica,
     both: fn(&[(String, String)]) -> Vec<String>,
 ) -> Result<Vec<String>, ReplicaError> {
-    let sql =
-        format!("SELECT key, value, value_blob FROM config_values WHERE key LIKE '{CONNECTIONS}%'");
-    let found = rows(replica, &sql, &[])?;
-    let documents: Vec<(String, String)> = found
-        .iter()
-        .filter(|row| text(row, "key").starts_with(CONNECTIONS))
-        .filter_map(|row| Some((text(row, "key").to_owned(), document(replica, row)?)))
+    let documents: Vec<(String, String)> = documents(replica)?
+        .into_iter()
+        .filter_map(|(key, text)| Some((key, text?)))
         .collect();
     Ok(match documents.is_empty() {
         true => Vec::new(),
         false => both(&documents),
     })
+}
+
+/// The document of every connection of the domain, by its key; without its text
+/// where that is not on this device.
+///
+/// # Errors
+///
+/// The replica does not read.
+pub fn documents(replica: &dyn Replica) -> Result<Vec<(String, Option<String>)>, ReplicaError> {
+    let sql =
+        format!("SELECT key, value, value_blob FROM config_values WHERE key LIKE '{CONNECTIONS}%'");
+    let found = rows(replica, &sql, &[])?;
+    Ok(found
+        .iter()
+        .filter(|row| text(row, "key").starts_with(CONNECTIONS))
+        .map(|row| (text(row, "key").to_owned(), document(replica, row)))
+        .collect())
 }
 
 /// The text of a document's row; `None` where it is not on this device.

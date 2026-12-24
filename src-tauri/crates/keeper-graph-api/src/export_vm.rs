@@ -22,6 +22,13 @@ pub struct Export {
     /// Where it goes: the whole path of a folder that is there, is empty and
     /// lies in no drive.
     pub folder: String,
+    /// What is private goes along: a page or a file tagged so, and all that lies in
+    /// a folder that is. Without it these are left out and counted.
+    #[serde(default)]
+    pub private: bool,
+    /// Only say how many private ones there are, and write nothing.
+    #[serde(default)]
+    pub look: bool,
     /// The `run` of an answer that was still at work: how far it is now. Left
     /// out, an export is started.
     #[serde(default)]
@@ -48,8 +55,14 @@ pub struct GraphExportVm {
     pub assets: u32,
     /// How many of both there will be, once that is known.
     pub of: u32,
-    /// How many of the pages are tagged private.
+    /// How many of both are private.
     pub private: u32,
+    /// How many private ones were left out; how many there are, where it only
+    /// looked.
+    pub private_left: u32,
+    /// It looked as it was asked to, and wrote nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub looked: bool,
     /// How many relations lead to something outside the collection. The bundle
     /// does not name what they lead to.
     pub ties_left: u32,
