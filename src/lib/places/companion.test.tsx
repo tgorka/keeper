@@ -1156,4 +1156,35 @@ describe("the Companion feed", () => {
     void unpinAct?.run();
     expect(unpinQuick).toHaveBeenCalledOnce();
   });
+
+  it("shows immediate Opening… feedback on the clicked conversation row until companion_open settles", async () => {
+    connect("on");
+    let finishOpen: ((opened: boolean) => void) | undefined;
+    vi.mocked(companionOpen).mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          finishOpen = resolve;
+        }),
+    );
+    render(<CompanionPlace />);
+    await later();
+
+    const beforeRow = place()?.face.rows.find((one) => one.id === "thread:t-berths");
+    expect(beforeRow?.detail).not.toContain("Opening…");
+
+    act(() => {
+      if (beforeRow?.target?.to === "elsewhere") beforeRow.target.run();
+    });
+
+    const openingRow = place()?.face.rows.find((one) => one.id === "thread:t-berths");
+    expect(openingRow?.detail).toMatch(/^Opening…/);
+    expect(openingRow?.tone).toBe("live");
+
+    await act(async () => {
+      finishOpen?.(true);
+    });
+
+    const settledRow = place()?.face.rows.find((one) => one.id === "thread:t-berths");
+    expect(settledRow?.detail).not.toContain("Opening…");
+  });
 });

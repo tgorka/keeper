@@ -19,17 +19,43 @@ command -v Xvfb >/dev/null || { echo "error: Xvfb is required" >&2; exit 1; }
 command -v dbus-run-session >/dev/null || { echo "error: dbus-run-session is required" >&2; exit 1; }
 
 WORK="$(mktemp -d)"
-DISPLAY_NUM=":$((90 + RANDOM % 9))"
-Xvfb "$DISPLAY_NUM" -screen 0 1280x720x24 -nolisten tcp >"$WORK/xvfb.log" 2>&1 &
-XVFB=$!
 APP=""
+XVFB=""
 cleanup() {
   [ -n "$APP" ] && kill "$APP" 2>/dev/null || true
-  kill "$XVFB" 2>/dev/null || true
+  [ -n "$XVFB" ] && kill "$XVFB" 2>/dev/null || true
   wait 2>/dev/null || true
+  rm -rf "$WORK" 2>/dev/null || true
 }
 trap cleanup EXIT
-sleep 1
+
+DISPLAY_FILE="$WORK/display"
+: >"$DISPLAY_FILE"
+exec 3>"$DISPLAY_FILE"
+Xvfb -displayfd 3 -screen 0 1280x720x24 -nolisten tcp >"$WORK/xvfb.log" 2>&1 &
+XVFB=$!
+exec 3>&-
+
+RAW_DISPLAY=""
+for _ in $(seq 1 50); do
+  if [ -s "$DISPLAY_FILE" ]; then
+    IFS= read -r RAW_DISPLAY <"$DISPLAY_FILE" || true
+    RAW_DISPLAY="${RAW_DISPLAY//$'\r'/}"
+    if [ -n "$RAW_DISPLAY" ]; then
+      break
+    fi
+  fi
+  if ! kill -0 "$XVFB" 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+done
+if [ -z "$RAW_DISPLAY" ]; then
+  echo "error: Xvfb failed to report an allocated display via -displayfd" >&2
+  cat "$WORK/xvfb.log" >&2 || true
+  exit 1
+fi
+DISPLAY_NUM=":${RAW_DISPLAY#:}"
 
 export HOME="$WORK/home" XDG_DATA_HOME="$WORK/home/.local/share" \
   XDG_CONFIG_HOME="$WORK/home/.config" XDG_CACHE_HOME="$WORK/home/.cache" \

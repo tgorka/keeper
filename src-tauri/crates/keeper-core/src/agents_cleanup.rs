@@ -33,6 +33,10 @@ use crate::error::CoreError;
 use crate::platform::Platform;
 use crate::registry;
 
+/// The `settings` row that records [`run`] completed on this install, so
+/// subsequent launches skip re-scanning `keeper.db` and `<data_dir>/agents/`.
+pub const CLEANED_MARKER_KEY: &str = "upgrade.agents_matrix_cleaned";
+
 /// The `keeper.db` tables only the agents' Matrix path wrote.
 pub const TABLES: [&str; 12] = [
     "agent_mcp_servers",
@@ -67,9 +71,27 @@ pub struct Cleaned {
 
 /// Remove everything the agents' Matrix path left in `data_dir` and in
 /// `platform`'s keychain. Never fails: each step that cannot finish is
-/// logged and tried again at the next launch.
+/// logged and tried again at the next launch. Once every step completes,
+/// [`CLEANED_MARKER_KEY`] is recorded so subsequent launches skip re-scanning.
 pub fn run(platform: &dyn Platform, data_dir: &Path) -> Cleaned {
+    let db_exists = data_dir.join("keeper.db").exists();
+    let agents_dir_exists = data_dir.join("agents").exists();
+    if !db_exists && !agents_dir_exists {
+        return Cleaned::default();
+    }
+    if db_exists && !agents_dir_exists {
+        if let Ok(settings) = registry::stored_settings(data_dir, &[CLEANED_MARKER_KEY]) {
+            if settings
+                .get(CLEANED_MARKER_KEY)
+                .is_some_and(|value| value == "1")
+            {
+                return Cleaned::default();
+            }
+        }
+    }
+
     let mut cleaned = Cleaned::default();
+    let mut all_ok = true;
     let warn = |what: &str, error: &dyn std::fmt::Display| {
         tracing::warn!(%error, "agents cleanup: {what}");
     };
@@ -78,25 +100,37 @@ pub fn run(platform: &dyn Platform, data_dir: &Path) -> Cleaned {
             cleaned.tables = tables;
             cleaned.keychain_items += tokens;
         }
-        Err(error) => warn("the old agent tables could not be dropped", &error),
+        Err(error) => {
+            all_ok = false;
+            warn("the old agent tables could not be dropped", &error);
+        }
     }
     match remove_copies(platform, data_dir) {
         Ok((items, stores)) => {
             cleaned.keychain_items += items;
             cleaned.stores = stores;
         }
-        Err(error) => warn(
-            "the agent copies' sessions and stores could not be removed",
-            &error,
-        ),
+        Err(error) => {
+            all_ok = false;
+            warn(
+                "the agent copies' sessions and stores could not be removed",
+                &error,
+            );
+        }
     }
     match registry::remove_agents_claims_lease(data_dir) {
         Ok(removed) => cleaned.claims_lease = removed,
-        Err(error) => warn("agents.claims_lease could not be removed", &error),
+        Err(error) => {
+            all_ok = false;
+            warn("agents.claims_lease could not be removed", &error);
+        }
     }
     match registry::clear_old_voice_target(data_dir) {
         Ok(cleared) => cleaned.voice_target = cleared,
-        Err(error) => warn("an old Speak to choice could not be cleared", &error),
+        Err(error) => {
+            all_ok = false;
+            warn("an old Speak to choice could not be cleared", &error);
+        }
     }
     if cleaned != Cleaned::default() {
         tracing::info!(
@@ -107,6 +141,13 @@ pub fn run(platform: &dyn Platform, data_dir: &Path) -> Cleaned {
             voice_target = cleaned.voice_target,
             "agents cleanup: what the agents' Matrix path left is removed"
         );
+    }
+    if all_ok && data_dir.join("keeper.db").exists() {
+        if let Err(error) = registry::with_observer_suppressed(|| {
+            registry::set_setting(data_dir, CLEANED_MARKER_KEY, "1")
+        }) {
+            warn("the cleanup completion marker could not be saved", &error);
+        }
     }
     cleaned
 }
@@ -403,12 +444,44 @@ mod tests {
     fn a_fresh_install_has_nothing_to_remove() {
         let dir = tempfile::tempdir().expect("tempdir");
         let platform = FakePlatform::default();
+        assert_eq!(run(&platform, dir.path()), Cleaned::default());
+        assert!(!dir.path().join("keeper.db").exists());
         let cleaned = drop_tables(&platform, dir.path()).expect("nothing");
         assert_eq!(cleaned, (Vec::new(), 0));
         assert!(!dir.path().join("keeper.db").exists());
         assert_eq!(
             remove_copies(&platform, dir.path()).expect("nothing"),
             (0, false)
+        );
+    }
+
+    #[test]
+    fn once_cleaned_the_marker_skips_rescanning_on_later_launches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let platform = FakePlatform::default();
+        upgraded(dir.path());
+
+        let first = run(&platform, dir.path());
+        assert!(!first.tables.is_empty());
+        assert_eq!(
+            registry::stored_settings(dir.path(), &[CLEANED_MARKER_KEY])
+                .expect("read marker")
+                .get(CLEANED_MARKER_KEY)
+                .map(String::as_str),
+            Some("1")
+        );
+
+        // Recreate one of the retired tables behind the marker: a subsequent
+        // launch honors the marker and skips the 12-table scan altogether.
+        let conn = Connection::open(dir.path().join("keeper.db")).expect("open");
+        conn.execute_batch("CREATE TABLE agent_pins(drive TEXT PRIMARY KEY, agent TEXT);")
+            .expect("seed sentinel table");
+        drop(conn);
+
+        assert_eq!(run(&platform, dir.path()), Cleaned::default());
+        assert!(
+            tables(dir.path()).iter().any(|t| t == "agent_pins"),
+            "marker prevented redundant table scan on second boot"
         );
     }
 }

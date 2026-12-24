@@ -93,7 +93,15 @@ describe("viewerComponentFor is total", () => {
   it("yields a row and a component for every kind and every shape of name", () => {
     vi.spyOn(console, "info").mockImplementation(() => undefined);
     for (const kind of kinds) {
-      for (const name of ["", ".", "notes.md", "clip.mov", "x.constructor", "Makefile"]) {
+      for (const name of [
+        "",
+        ".",
+        "notes.md",
+        "clip.mov",
+        "standup.transcript.json",
+        "x.constructor",
+        "Makefile",
+      ]) {
         const resolved = viewerComponentFor(file({ name, kind }));
         expect(resolved.entry).toBeDefined();
         expect(resolved.Component).toBeTypeOf("function");

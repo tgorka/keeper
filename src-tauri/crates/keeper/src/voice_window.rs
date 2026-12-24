@@ -74,6 +74,7 @@
 //! directly and the voice lock is never taken; and the pill's own visibility
 //! is tracked in [`PILL`] rather than asked of the window.
 
+use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -114,10 +115,19 @@ const ARMED_GLANCE: Duration = Duration::from_secs(2);
 /// a sentence, not a fixture.
 const FAILURE_LINGER: Duration = Duration::from_secs(6);
 
-/// The app handle, set once by [`install`] and only when the window was
-/// created. Unset means no pill — an unsupported port — and every
-/// [`observe`] is a no-op.
+/// The app handle, set once by [`install`]. Unset before boot (such as unit
+/// tests) means no pill, and every [`observe`] is a no-op.
 static APP: OnceLock<AppHandle> = OnceLock::new();
+
+/// Whether to prewarm the hidden voice pill window at boot rather than
+/// building it lazily on the first non-idle voice snapshot.
+///
+/// Saves 35–55 MB of idle WebView RSS whenever neither the wake phrase nor an
+/// OS-global voice hotkey is configured at launch.
+#[must_use]
+pub fn should_prewarm_at_boot(wake_enabled: bool, voice_hotkey: &str) -> bool {
+    wake_enabled || crate::hotkey::voice_shortcut(voice_hotkey).is_some()
+}
 
 /// What the pill is doing, per the module doc.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,27 +226,103 @@ struct Pill {
     /// Bumped on every step that is not [`Step::Keep`]; a glance's timer
     /// hides the pill only if this has not moved since it was armed.
     generation: u64,
+    /// Snapshots queued in arrival order while the window is building or
+    /// dispatched to the main thread.
+    queue: VecDeque<VoiceStateVm>,
+    /// Most recent snapshot seen, replayed when a lazily created webview
+    /// finishes loading `voice.html` so the first turn never renders blank.
+    last_snapshot: Option<VoiceStateVm>,
+    /// Whether a background reach probe + main-thread window build is running.
+    building: bool,
+    /// Latched when [`crate::voice_reach::present`] answers `false` so later
+    /// snapshots short-circuit without re-probing.
+    unsupported: bool,
 }
 
 static PILL: Mutex<Pill> = Mutex::new(Pill {
     face: Face::Hidden,
     visible: false,
     generation: 0,
+    queue: VecDeque::new(),
+    last_snapshot: None,
+    building: false,
+    unsupported: false,
 });
 
 fn pill() -> std::sync::MutexGuard<'static, Pill> {
     PILL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Create the pill hidden at boot, when voice is a real answer here.
+/// Install the voice pill manager at boot without blocking `setup()`.
 ///
-/// Called once from `lib.rs`'s `setup`, after the locale is loaded and the
-/// hotkey installed — the same gate they read. A refusal from the builder is
-/// logged and leaves no window, which is the same absence as an unsupported
-/// port: the turn still runs, the pane still shows it, and nothing floats.
+/// Records the app handle immediately, then checks off-thread whether wake
+/// listening or a global voice shortcut is configured at boot: only then is
+/// [`crate::voice_reach::present`] probed and the hidden WebView prewarmed.
+/// Otherwise no WebView is created at idle (saving 35–55 MB WebView RSS), and
+/// [`observe`] builds and shows the pill on demand on the first active turn.
 pub fn install(app: &AppHandle) {
+    let _ = APP.set(app.clone());
+    let handle = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("keeper-voice-pill".to_owned())
+        .spawn(move || {
+            let (wake_enabled, voice_hotkey) =
+                match handle.state::<crate::ipc::AppState>().platform.data_dir() {
+                    Ok(dir) => (
+                        keeper_core::registry::get_voice_wake_enabled(&dir).unwrap_or(false),
+                        keeper_core::registry::get_voice_hotkey(&dir).unwrap_or_default(),
+                    ),
+                    Err(_) => (false, String::new()),
+                };
+            if !should_prewarm_at_boot(wake_enabled, &voice_hotkey) {
+                tracing::debug!(
+                    "voice pill: wake and voice hotkey off at boot; deferring window until first use"
+                );
+                return;
+            }
+            let should_probe = {
+                let mut p = pill();
+                if p.building || p.unsupported {
+                    false
+                } else {
+                    p.building = true;
+                    true
+                }
+            };
+            if should_probe {
+                probe_and_build(handle);
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "voice pill: could not spawn boot prewarm check");
+    }
+}
+
+/// Probe [`crate::voice_reach::present`] off the main thread, then build the
+/// hidden pill window on the main thread and drain any queued snapshots.
+fn probe_and_build(app: AppHandle) {
     if !crate::voice_reach::present() {
         tracing::debug!("voice pill: voice unsupported here; no window created");
+        let mut p = pill();
+        p.unsupported = true;
+        p.building = false;
+        p.queue.clear();
+        return;
+    }
+    let inner = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || {
+        create_hidden_window(&inner);
+        pill().building = false;
+        drain_queue(&inner);
+    }) {
+        pill().building = false;
+        tracing::warn!(%error, "voice pill: could not reach the main thread");
+    }
+}
+
+/// Create the hidden pill window on the main thread if it does not yet exist.
+fn create_hidden_window(app: &AppHandle) {
+    if window(app).is_some() {
         return;
     }
     let built = WebviewWindowBuilder::new(
@@ -258,6 +344,11 @@ pub fn install(app: &AppHandle) {
     .skip_taskbar(true)
     .resizable(false)
     .visible(false)
+    .on_page_load(|webview, payload| {
+        if payload.event() == tauri::webview::PageLoadEvent::Finished {
+            replay_last_snapshot(webview.app_handle().clone());
+        }
+    })
     .build();
     let window = match built {
         Ok(window) => window,
@@ -272,24 +363,85 @@ pub fn install(app: &AppHandle) {
     if let Err(error) = window.set_ignore_cursor_events(true) {
         tracing::warn!(%error, "voice pill: could not make the window click-through");
     }
-    let _ = APP.set(app.clone());
     tracing::info!("voice pill: window created hidden");
+}
+
+/// Re-emit the latest snapshot once a lazily created `voice.html` finishes
+/// loading (and once more after its React `useEffect` registers `listen`).
+fn replay_last_snapshot(app: AppHandle) {
+    if let Some(snapshot) = pill().last_snapshot.clone() {
+        let _ = app.emit_to(VOICE_WINDOW_LABEL, VOICE_STATE_EVENT, &snapshot);
+    }
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        if let Some(snapshot) = pill().last_snapshot.clone() {
+            let _ = app.emit_to(VOICE_WINDOW_LABEL, VOICE_STATE_EVENT, &snapshot);
+        }
+    });
 }
 
 /// Hand one snapshot to the pill (`voice_ipc::push`'s fan-out).
 ///
 /// Never touches the window on the caller's thread — see the module doc's
-/// rule about threads. The order of snapshots is kept: `run_on_main_thread`
-/// queues onto the event loop in FIFO order, and the caller holds the voice
-/// lock while it queues, so two pushes cannot interleave.
+/// rule about threads. When the window was deferred at boot, idle-unarmed
+/// snapshots do not build it; the first non-hidden snapshot probes reach
+/// off-thread, builds the window on the main thread, and drains queued
+/// transitions in exact FIFO order.
 pub fn observe(state: &VoiceStateVm) {
     let Some(app) = APP.get() else {
         return;
     };
+    let exists = window(app).is_some();
+    let spawn_probe = {
+        let mut p = pill();
+        if p.unsupported {
+            return;
+        }
+        p.last_snapshot = Some(state.clone());
+        if !exists
+            && face(state) == Face::Hidden
+            && p.face == Face::Hidden
+            && !p.visible
+            && !p.building
+            && p.queue.is_empty()
+        {
+            return;
+        }
+        p.queue.push_back(state.clone());
+        if !exists {
+            if p.building {
+                return;
+            }
+            p.building = true;
+            true
+        } else {
+            false
+        }
+    };
     let handle = app.clone();
-    let snapshot = state.clone();
-    if let Err(error) = app.run_on_main_thread(move || apply(&handle, snapshot)) {
+    if spawn_probe {
+        let spawned = std::thread::Builder::new()
+            .name("keeper-voice-pill".to_owned())
+            .spawn(move || probe_and_build(handle));
+        if let Err(error) = spawned {
+            pill().building = false;
+            tracing::warn!(%error, "voice pill: could not spawn lazy window builder");
+        }
+        return;
+    }
+    if let Err(error) = app.run_on_main_thread(move || drain_queue(&handle)) {
         tracing::warn!(%error, "voice pill: could not reach the main thread");
+    }
+}
+
+/// Drain every queued snapshot on the main thread in FIFO order.
+fn drain_queue(app: &AppHandle) {
+    loop {
+        let next = pill().queue.pop_front();
+        let Some(snapshot) = next else {
+            break;
+        };
+        apply(app, snapshot);
     }
 }
 
@@ -545,5 +697,14 @@ mod tests {
         assert_eq!(pill_position((220, 40), area, 8), (3730, -192));
         // Wider than the screen: flush against the near edge, not negative.
         assert_eq!(pill_position((4000, 40), area, 8), (2880, -192));
+    }
+
+    #[test]
+    fn prewarms_at_boot_only_when_wake_or_valid_voice_hotkey_is_configured() {
+        assert!(!should_prewarm_at_boot(false, ""));
+        assert!(!should_prewarm_at_boot(false, "Malformed+"));
+        assert!(should_prewarm_at_boot(true, ""));
+        assert!(should_prewarm_at_boot(false, "Control+Alt+V"));
+        assert!(should_prewarm_at_boot(true, "Control+Alt+V"));
     }
 }

@@ -36,6 +36,8 @@ pub use recordings::{
 pub use recordings_fts::{search_recordings, RecordingFilter, RecordingHit};
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{self, UnboundedSender};
@@ -248,6 +250,9 @@ pub enum ArchiveMsg {
 #[derive(Clone)]
 pub struct ArchiveHandle {
     tx: UnboundedSender<ArchiveMsg>,
+    /// Set if background `archive.db` open failed, so [`Self::delete_account`]
+    /// treats archiving as disabled (`Ok(())`, nothing on disk to purge).
+    disabled: Arc<AtomicBool>,
 }
 
 impl ArchiveHandle {
@@ -291,6 +296,9 @@ impl ArchiveHandle {
     /// task ended, so this reports "could not confirm" rather than asserting the
     /// archive survives.
     pub async fn delete_account(&self, account_id: &str) -> Result<(), ArchiveError> {
+        if self.disabled.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let (done, rx) = oneshot::channel();
         let msg = ArchiveMsg::DeleteAccount {
             account_id: account_id.to_owned(),
@@ -552,7 +560,61 @@ impl ArchiveWriter {
         let conn = db::open_archive_db(data_dir)?;
         let (tx, rx) = mpsc::unbounded_channel::<ArchiveMsg>();
         spawn_writer(rx, conn);
-        Ok(ArchiveHandle { tx })
+        Ok(ArchiveHandle {
+            tx,
+            disabled: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// Spawn the single serialized archive writer on its dedicated background
+    /// thread and open `archive.db` there, so cold-start `AppState::new()`
+    /// never blocks the main thread on SQLite WAL, schema, or FTS disk I/O.
+    ///
+    /// Messages queued on the returned [`ArchiveHandle`] before `open_archive_db`
+    /// finishes sit in the unbounded channel and drain in order as soon as the
+    /// connection opens. If opening `archive.db` fails, the error is logged and
+    /// archiving degrades to disabled without aborting startup.
+    #[must_use]
+    pub fn spawn_background(data_dir: &Path) -> ArchiveHandle {
+        let (tx, rx) = mpsc::unbounded_channel::<ArchiveMsg>();
+        let disabled = Arc::new(AtomicBool::new(false));
+        let disabled_for_thread = Arc::clone(&disabled);
+        let dir = data_dir.to_path_buf();
+        let spawned = std::thread::Builder::new()
+            .name("keeper-archive-writer".to_owned())
+            .spawn(move || {
+                if rx.is_closed() || !dir.exists() {
+                    return;
+                }
+                let conn = match db::open_archive_db(&dir) {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        disabled_for_thread.store(true, Ordering::Release);
+                        if !rx.is_closed() && dir.exists() {
+                            tracing::error!(
+                                error = %e,
+                                "could not open archive.db; archiving disabled"
+                            );
+                        }
+                        return;
+                    }
+                };
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(ingest::run(rx, conn)),
+                    Err(e) => {
+                        disabled_for_thread.store(true, Ordering::Release);
+                        tracing::error!(error = %e, "archive: could not build writer runtime");
+                    }
+                }
+            });
+        if let Err(e) = spawned {
+            disabled.store(true, Ordering::Release);
+            tracing::error!(error = %e, "archive: could not spawn background writer thread");
+        }
+        ArchiveHandle { tx, disabled }
     }
 }
 
@@ -702,8 +764,26 @@ mod tests {
     fn writes_after_writer_closed_are_swallowed() {
         let (tx, rx) = mpsc::unbounded_channel::<ArchiveMsg>();
         drop(rx); // writer gone
-        let handle = ArchiveHandle { tx };
+        let handle = ArchiveHandle {
+            tx,
+            disabled: Arc::new(AtomicBool::new(false)),
+        };
         handle.ingest(text_event("acctA", "$e1")); // must not panic
         handle.redact("acctA", "$e1", 123); // must not panic
+    }
+
+    #[tokio::test]
+    async fn spawn_background_opens_off_thread_and_drains_queued_events() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).expect("create data dir");
+        let handle = ArchiveWriter::spawn_background(&dir);
+        handle.ingest(text_event("acctA", "$bg1"));
+        handle.ingest(text_event("acctA", "$bg2"));
+        assert!(handle.settled().await.expect("writer settled"));
+        let conn = open_archive_db(&dir).expect("reopen");
+        assert_eq!(event_count(&conn, "acctA").expect("count A"), 2);
+        drop(conn);
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
