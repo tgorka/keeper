@@ -5858,7 +5858,7 @@
             "description": "Lines that changed, with a few before and after them.",
             "properties": {
               "from_line": {
-                "description": "The number of its first line in the older text, from 1.",
+                "description": "Its first line in the older text, from 1.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -5870,7 +5870,7 @@
                 "type": "array"
               },
               "to_line": {
-                "description": "The number of its first line in the newer text, from 1.",
+                "description": "Its first line in the newer text, from 1.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -5946,7 +5946,6 @@
             "type": "object"
           },
           "LineChange": {
-            "description": "What became of a line.",
             "enum": [
               "same",
               "added",
@@ -5955,63 +5954,36 @@
             "type": "string"
           },
           "LineEnds": {
-            "description": "How a text ends its lines.",
-            "oneOf": [
-              {
-                "const": "none",
-                "description": "It has one line and no end.",
-                "type": "string"
-              },
-              {
-                "const": "lf",
-                "description": "`\\n`, as Linux and macOS write them.",
-                "type": "string"
-              },
-              {
-                "const": "crlf",
-                "description": "`\\r\\n`, as Windows writes them.",
-                "type": "string"
-              },
-              {
-                "const": "cr",
-                "description": "`\\r` alone.",
-                "type": "string"
-              },
-              {
-                "const": "mixed",
-                "description": "More than one of them.",
-                "type": "string"
-              }
-            ]
+            "description": "How a text ends its lines; `none` has one line and no end.",
+            "enum": [
+              "none",
+              "lf",
+              "crlf",
+              "cr",
+              "mixed"
+            ],
+            "type": "string"
           },
           "NotCompared": {
             "description": "Why two versions are not compared line by line.",
-            "oneOf": [
-              {
-                "enum": [
-                  "not_text"
-                ],
-                "type": "string"
-              },
-              {
-                "const": "too_large",
-                "description": "One of them is over [`TEXT_MAX_BYTES`].",
-                "type": "string"
-              }
-            ]
+            "enum": [
+              "not_text",
+              "too_large"
+            ],
+            "type": "string"
           },
           "TextComparison": {
             "additionalProperties": false,
             "description": "What differs between two texts.",
             "properties": {
               "added": {
-                "description": "How many lines were added, also those that are not among `parts`.",
+                "description": "All that were added, and all that were removed, `cut` or not.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
               },
               "cut": {
-                "description": "More changed than is answered: `parts` ends early, or a line does.",
+                "description": "`parts` ends early, or a line in it does.",
                 "type": "boolean"
               },
               "from_ends": {
@@ -6024,7 +5996,6 @@
                 "type": "array"
               },
               "removed": {
-                "description": "How many were removed, also those that are not among `parts`.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -6045,7 +6016,7 @@
           },
           "TextEnds": {
             "additionalProperties": false,
-            "description": "The line ends of a text, which a comparison leaves out of its lines.",
+            "description": "The line ends of a text, which are no part of the compared lines.",
             "properties": {
               "last": {
                 "description": "Whether its last line has an end too.",
@@ -6063,28 +6034,13 @@
           },
           "VersionChange": {
             "description": "What gave the file this content.",
-            "oneOf": [
-              {
-                "const": "created",
-                "description": "The file was made with it.",
-                "type": "string"
-              },
-              {
-                "const": "changed",
-                "description": "It replaced another.",
-                "type": "string"
-              },
-              {
-                "const": "reversed",
-                "description": "An earlier change was taken back.",
-                "type": "string"
-              },
-              {
-                "const": "restored",
-                "description": "It is what an older version of the file holds, put there again.",
-                "type": "string"
-              }
-            ]
+            "enum": [
+              "created",
+              "changed",
+              "reversed",
+              "restored"
+            ],
+            "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -7541,28 +7497,13 @@
           },
           "VersionChange": {
             "description": "What gave the file this content.",
-            "oneOf": [
-              {
-                "const": "created",
-                "description": "The file was made with it.",
-                "type": "string"
-              },
-              {
-                "const": "changed",
-                "description": "It replaced another.",
-                "type": "string"
-              },
-              {
-                "const": "reversed",
-                "description": "An earlier change was taken back.",
-                "type": "string"
-              },
-              {
-                "const": "restored",
-                "description": "It is what an older version of the file holds, put there again.",
-                "type": "string"
-              }
-            ]
+            "enum": [
+              "created",
+              "changed",
+              "reversed",
+              "restored"
+            ],
+            "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -10345,28 +10286,13 @@
           },
           "VersionChange": {
             "description": "What gave the file this content.",
-            "oneOf": [
-              {
-                "const": "created",
-                "description": "The file was made with it.",
-                "type": "string"
-              },
-              {
-                "const": "changed",
-                "description": "It replaced another.",
-                "type": "string"
-              },
-              {
-                "const": "reversed",
-                "description": "An earlier change was taken back.",
-                "type": "string"
-              },
-              {
-                "const": "restored",
-                "description": "It is what an older version of the file holds, put there again.",
-                "type": "string"
-              }
-            ]
+            "enum": [
+              "created",
+              "changed",
+              "reversed",
+              "restored"
+            ],
+            "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",

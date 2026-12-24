@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "78f01255c2675c45f6b52638ef138003e4b0f7826a6da26b9473c04552db3947";
+export const CATALOGUE_DIGEST = "8a4b50a77782756bdbc01710ef5804d10682f89e0c7b182b160471fe69c67715";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -935,12 +935,12 @@ export type ComparedLine = {
  */
 export type ComparedPart = {
   /**
-   * The number of its first line in the older text, from 1.
+   * Its first line in the older text, from 1.
    */
   from_line: number;
   lines: Array<ComparedLine>;
   /**
-   * The number of its first line in the newer text, from 1.
+   * Its first line in the newer text, from 1.
    */
   to_line: number;
 };
@@ -3201,13 +3201,10 @@ export type LeftDomainAnswer = {
   unsent: number;
 };
 
-/**
- * What became of a line.
- */
 export type LineChange = "same" | "added" | "removed";
 
 /**
- * How a text ends its lines.
+ * How a text ends its lines; `none` has one line and no end.
  */
 export type LineEnds = "none" | "lf" | "crlf" | "cr" | "mixed";
 
@@ -4793,24 +4790,21 @@ export type TargetOnly = {
  */
 export type TextComparison = {
   /**
-   * How many lines were added, also those that are not among `parts`.
+   * All that were added, and all that were removed, `cut` or not.
    */
   added: number;
   /**
-   * More changed than is answered: `parts` ends early, or a line does.
+   * `parts` ends early, or a line in it does.
    */
   cut: boolean;
   from_ends: TextEnds;
   parts: Array<ComparedPart>;
-  /**
-   * How many were removed, also those that are not among `parts`.
-   */
   removed: number;
   to_ends: TextEnds;
 };
 
 /**
- * The line ends of a text, which a comparison leaves out of its lines.
+ * The line ends of a text, which are no part of the compared lines.
  */
 export type TextEnds = {
   /**

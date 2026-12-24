@@ -3,6 +3,10 @@
 //!
 //! The rows are read from `files.history`, which stays as it is; a version is
 //! what `syncular/README.md`, *Which old versions may go*, calls one.
+//!
+//! What is written here with three strokes is part of the operations'
+//! descriptions, of which an agent reads one at a time and none may be long
+//! (`b3_describe_every_operation`): the rest stands in plain comments.
 
 use serde::{Deserialize, Serialize};
 
@@ -23,13 +27,13 @@ pub const TEXT_MAX_BYTES: u64 = 2 * 1024 * 1024;
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum VersionChange {
-    /// The file was made with it.
+    // The file was made with it.
     Created,
-    /// It replaced another.
+    // It replaced another.
     Changed,
-    /// An earlier change was taken back.
+    // An earlier change was taken back.
     Reversed,
-    /// It is what an older version of the file holds, put there again.
+    // It is what an older version of the file holds, put there again.
     Restored,
 }
 
@@ -62,24 +66,23 @@ pub struct FileVersion {
     pub content_id: String,
 }
 
-/// How a text ends its lines.
+/// How a text ends its lines; `none` has one line and no end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum LineEnds {
-    /// It has one line and no end.
     None,
-    /// `\n`, as Linux and macOS write them.
+    // `\n`, as Linux and macOS write them.
     Lf,
-    /// `\r\n`, as Windows writes them.
+    // `\r\n`, as Windows writes them.
     Crlf,
-    /// `\r` alone.
+    // `\r` alone.
     Cr,
-    /// More than one of them.
+    // More than one of them.
     Mixed,
 }
 
-/// The line ends of a text, which a comparison leaves out of its lines.
+/// The line ends of a text, which are no part of the compared lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -89,7 +92,6 @@ pub struct TextEnds {
     pub last: bool,
 }
 
-/// What became of a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -113,9 +115,9 @@ pub struct ComparedLine {
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ComparedPart {
-    /// The number of its first line in the older text, from 1.
+    /// Its first line in the older text, from 1.
     pub from_line: u32,
-    /// The number of its first line in the newer text, from 1.
+    /// Its first line in the newer text, from 1.
     pub to_line: u32,
     pub lines: Vec<ComparedLine>,
 }
@@ -125,12 +127,11 @@ pub struct ComparedPart {
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TextComparison {
-    /// How many lines were added, also those that are not among `parts`.
+    /// All that were added, and all that were removed, `cut` or not.
     pub added: u32,
-    /// How many were removed, also those that are not among `parts`.
     pub removed: u32,
     pub parts: Vec<ComparedPart>,
-    /// More changed than is answered: `parts` ends early, or a line does.
+    /// `parts` ends early, or a line in it does.
     pub cut: bool,
     pub from_ends: TextEnds,
     pub to_ends: TextEnds,
@@ -142,6 +143,6 @@ pub struct TextComparison {
 #[serde(rename_all = "snake_case")]
 pub enum NotCompared {
     NotText,
-    /// One of them is over [`TEXT_MAX_BYTES`].
+    // One of them is over [`TEXT_MAX_BYTES`].
     TooLarge,
 }
