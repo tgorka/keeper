@@ -312,7 +312,29 @@ function change(domain: unknown, one: ConnectionChange): ConnectionRefusedVm | n
     return { key: "runner", sentence };
   }
   const was = drive.connections.find(({ name }) => name === one.name);
-  const next = connection(one.name, { ...was, document: one.document });
+  if (one.kind === "replace") {
+    if (was === undefined) {
+      return { key: null, sentence: "This connection was taken away meanwhile." };
+    }
+    if (was.document === null) {
+      return {
+        key: null,
+        sentence: "This keeper cannot read what stands there, so it does not write over it.",
+      };
+    }
+    if (JSON.stringify(was.document) !== JSON.stringify(one.was)) {
+      return {
+        key: null,
+        sentence:
+          "This connection was changed elsewhere meanwhile. Close the form to see how it stands, and make your change again.",
+      };
+    }
+  }
+  const next = connection(one.name, {
+    ...was,
+    document: one.document,
+    said: param === "offline" ? "Waiting. It is saved when this device is online." : null,
+  });
   drive.connections = [...others, next].sort((a, b) => (a.name < b.name ? -1 : 1));
   if (one.kind === "add") {
     setTimeout(() => {

@@ -13,6 +13,9 @@ import { JourneyView, type JourneyViewProps } from "@/lib/contributions/journey-
 import { logFailure } from "@/lib/failure";
 import {
   companionOpen,
+  connectionChange,
+  connectionsSubscribe,
+  connectionsUnsubscribe,
   filesDelete,
   filesDeletePlan,
   filesReadonlyGet,
@@ -36,6 +39,7 @@ import { keptPlaces } from "@/lib/places/kept";
 import { createsStore, publishedPlaces, showPlaces } from "@/lib/places/published";
 import { companionLocalEnvironment, companionStore } from "@/lib/stores/companion";
 import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
+import { leadToNewGoogleConnection } from "@/lib/stores/pending-connection";
 import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { platformStore } from "@/lib/stores/platform";
 
@@ -147,6 +151,12 @@ export const desktopJourneyShell: JourneyShell = {
     pickSources,
     onFileDrop,
   },
+  connections: {
+    subscribe: connectionsSubscribe,
+    unsubscribe: connectionsUnsubscribe,
+    change: connectionChange,
+    leadToNewGoogleConnection,
+  },
   leftOut: { read: searchLeftOut, change: searchLeaveOut },
   pickFolder,
   pictures: { read: readFile, list: filesOfTopFolder },
@@ -192,6 +202,7 @@ export const desktopJourneyShell: JourneyShell = {
 const detachedJourneyShell: JourneyShell = {
   ...desktopJourneyShell,
   files: undefined,
+  connections: undefined,
   leftOut: undefined,
   pickFolder: undefined,
   openLink: undefined,

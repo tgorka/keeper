@@ -11,6 +11,7 @@ vi.mock("@/lib/ipc/client", () => ipc);
 
 import type { ConnectionsVm } from "@/lib/ipc/gen/ConnectionsVm";
 import type { DriveConnectionsVm } from "@/lib/ipc/gen/DriveConnectionsVm";
+import { clearPendingConnection, pendingConnectionStore } from "@/lib/stores/pending-connection";
 import {
   connectionFixture,
   connectionsFixture,
@@ -25,6 +26,7 @@ import { CONNECTIONS_TITLE, ConnectionsSection } from "./connections-section";
 let hear: (vm: ConnectionsVm) => void = () => {};
 
 beforeEach(() => {
+  clearPendingConnection();
   ipc.connectionsSubscribe.mockReset().mockImplementation(async (on: typeof hear) => {
     hear = on;
     return "s1";
@@ -393,5 +395,60 @@ describe("a form's document", () => {
   it("holds back a number of days that is none", () => {
     expect(keptBack({ ...draft, keep_days: "ten" }, [])?.key).toBe("keep_days");
     expect(keptBack({ ...draft, keep_days: "" }, [])).toBeNull();
+  });
+});
+
+describe("Google connection hand-off from inbox (Story 4.2, C4-REQ-07, C4-REQ-08)", () => {
+  it("opens a new Google connection form with the kept address and picker note when led from the inbox", async () => {
+    pendingConnectionStore.setState({
+      draft: {
+        domain: "own",
+        provider: "google",
+        include: "file:1docAbc_99",
+        address: "https://docs.google.com/document/d/1docAbc_99/edit",
+        googleKind: "file",
+      },
+    });
+    show(mine([]));
+    await waitFor(() =>
+      expect(screen.getByLabelText("What to bring, one a line")).toHaveValue("file:1docAbc_99"),
+    );
+    expect(
+      screen.getByText(/From inbox: https:\/\/docs\.google\.com\/document\/d\/1docAbc_99\/edit/),
+    ).toBeVisible();
+    expect(screen.getByText(/Google's own picker must still allow this file/)).toBeVisible();
+    expect(pendingConnectionStore.getState().draft).toBeNull();
+
+    type("Name", "papers");
+    type("Account", "ada");
+    type("Where its secret is kept", "op://connections/ada");
+    type("Runner", "runner-1");
+    type("Folder of the drive", "files/papers");
+    expect(screen.getByText(/when signing in for op:\/\/connections\/ada/)).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    await waitFor(() => expect(ipc.connectionChange).toHaveBeenCalledTimes(1));
+    expect(ipc.connectionChange).toHaveBeenCalledWith("own", {
+      kind: "add",
+      name: "papers",
+      document: expect.objectContaining({
+        provider: "google",
+        account: "ada",
+        secret: "op://connections/ada",
+        include: ["file:1docAbc_99"],
+        runner: "runner-1",
+        target: "files/papers",
+      }),
+    });
+  });
+
+  it("shows the folder picker note when a Google connection lists folder:<id>", async () => {
+    show(mine([]));
+    fireEvent.click(drive().getByRole("button", { name: "Connect a source to Mine" }));
+    await choose("Source", "Google");
+    type("What to bring, one a line", "folder:1folderId_9");
+    expect(
+      screen.getByText(/Picking a folder in Google's picker may still need you to pick the files/),
+    ).toBeVisible();
   });
 });

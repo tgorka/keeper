@@ -7,11 +7,15 @@
 import type { ComponentType } from "react";
 import type { LeftOutPort } from "@/hooks/use-left-out";
 import type { Collide } from "@/lib/ipc/gen/Collide";
+import type { ConnectionChange } from "@/lib/ipc/gen/ConnectionChange";
+import type { ConnectionRefusedVm } from "@/lib/ipc/gen/ConnectionRefusedVm";
+import type { ConnectionsVm } from "@/lib/ipc/gen/ConnectionsVm";
 import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
 import type { SourcesPort } from "@/lib/sources/port";
+import type { PendingConnectionDraft } from "@/lib/stores/pending-connection";
 import type { OpenCompanion, ReadPinnedCompanion } from "./commands/nixi";
 import type { DrivePictures } from "./drive-icons";
 import type { LeafViewerProps } from "./leaf-viewer";
@@ -54,6 +58,18 @@ export interface JourneyFilesShell {
   pickSources?(folders: boolean): Promise<string[] | null>;
   /** Subscribe to OS file/folder drag-and-drop events on the current window (desktop). */
   onFileDrop?(listener: (event: WindowFileDropEvent) => void): Promise<() => void>;
+}
+
+/**
+ * Connections bridge for following a Google address from the inbox (Story 4.2, C4-REQ-07/08).
+ * Supplied by `journey-shell.tsx` on desktop; absent on the Web UI and detached windows so the web
+ * extension bundles no shell commands (`check:web-extension`).
+ */
+export interface JourneyConnectionsShell {
+  subscribe(onConnections: (connections: ConnectionsVm) => void): Promise<string>;
+  unsubscribe(subscriptionId: string): Promise<void>;
+  change(domain: string, change: ConnectionChange): Promise<ConnectionRefusedVm | null>;
+  leadToNewGoogleConnection(draft: PendingConnectionDraft): boolean;
 }
 
 /** What draws a thing its module opens (`node/open/v1`, D-77), over the map. */
@@ -135,6 +151,8 @@ export interface JourneyShell {
   canOpenFileWindow?(): boolean;
   /** Desktop drive-organise bridges (subtree delete, Rust delete plans, validated rename). */
   files?: JourneyFilesShell;
+  /** Desktop connections bridge for following a Google address from the inbox (Story 4.2). */
+  connections?: JourneyConnectionsShell;
   /**
    * What a drive leaves out of the search (D-60), for a stone's menu. Absent in a node's own window and
    * on the web: the menu then says nothing of it.

@@ -3,15 +3,17 @@
 //! R470, R480).
 //!
 //! Both OIDC sign-ins — Matrix single sign-on (`keeper_matrix::auth`) and the
-//! organisation account's ([`crate::org_account::oidc`]) — build the
+//! organisation account's (`keeper_oidc::oidc`) — build the
 //! authorization URL, register its `state` with
-//! [`OAuthFlowRegistry::register_with_link`], and ask the platform to open
-//! it. [`offer`] is that last step for both: the link goes to the person
-//! first ([`Platform::show_sign_in_link`]), then the browser is asked for it.
+//! `keeper_oidc::oauth::OAuthFlowRegistry::register_with_link`, and ask the
+//! platform to open it. [`offer`] is that last step for both: the link goes to
+//! the person first ([`Platform::show_sign_in_link`]), then the browser is
+//! asked for it.
 //!
 //! A page that could not be shown never ends the sign-in, whenever that is
 //! learnt: an open that fails at once, or a sign-in sheet that was queued and
-//! refused later ([`OAuthFlowRegistry::not_shown`], iOS and Android). The
+//! refused later (`keeper_oidc::oauth::OAuthFlowRegistry::not_shown`, iOS and
+//! Android). The
 //! link stays on screen with [`NOT_OPENED`], and the sign-in waits for its
 //! callback until its own deadline or the person's Cancel — the deep link (or
 //! the loopback listener) delivers it whichever browser the person pasted the
@@ -28,9 +30,6 @@
 //! `state` and verifier are gone — so the person is offered a fresh sign-in
 //! instead (R481). End-session (sign-out) URLs carry an ID-token hint and
 //! never come here.
-//!
-//! [`OAuthFlowRegistry::register_with_link`]: crate::oauth::OAuthFlowRegistry::register_with_link
-//! [`OAuthFlowRegistry::not_shown`]: crate::oauth::OAuthFlowRegistry::not_shown
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};

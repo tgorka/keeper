@@ -42,7 +42,7 @@ pub type BridgeLoginSink = Box<dyn Fn(BridgeLoginVm) -> bool + Send + Sync>;
 /// panel). The white card + quiet zone are the frontend's responsibility; the SVG
 /// carries a quiet zone and a minimum size for scannability.
 pub fn qr_svg(data: &str) -> Option<String> {
-    keeper_core::org_account::setup_qr::plain_qr_svg(data)
+    keeper_oidc::setup_qr::plain_qr_svg(data)
 }
 
 /// Pure translation of one transport [`LoginStep`] into a [`BridgeLoginVm`] for

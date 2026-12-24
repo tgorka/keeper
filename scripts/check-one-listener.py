@@ -5,7 +5,7 @@ In non-test Rust code under `src-tauri/crates/*/src/**/*.rs` (skipping
 `tests/`, `benches/`, `examples/` directories and `#[cfg(test)]` modules):
 
 - `UnixListener::bind` is allowed only under `src-tauri/crates/keeper-wire/src/`.
-- `TcpListener::bind` is allowed only in `src-tauri/crates/keeper-core/src/org_account/loopback.rs`
+- `TcpListener::bind` is allowed only in `src-tauri/crates/keeper-oidc/src/loopback.rs`
   (plus named legacy/testkit exceptions below).
 - `UdpSocket::bind`, `UnixDatagram::bind`/`bind_addr`, and abstract-namespace socket helpers
   (`from_abstract_name`, `SocketAddr::from_abstract`) are forbidden everywhere
@@ -26,7 +26,7 @@ CRATES_DIR = ROOT / "src-tauri" / "crates"
 SKIP_DIRS = {"tests", "benches", "examples"}
 ALLOWED_UNIX_PREFIX = "src-tauri/crates/keeper-wire/src/"
 ALLOWED_TCP_FILES = {
-    "src-tauri/crates/keeper-core/src/org_account/loopback.rs",
+    "src-tauri/crates/keeper-oidc/src/loopback.rs",
     # Named dev-only test-double crate (`keeper-testkit`, role `provider`, never
     # linked into shipped binaries): binds ephemeral 127.0.0.1:0 fake servers.
     "src-tauri/crates/keeper-testkit/src/lib.rs",
