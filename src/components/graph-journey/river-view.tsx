@@ -2495,7 +2495,11 @@ export default function RiverView({
   useEffect(() => {
     setRelated(null);
     placeRow.current = null;
-    // Which flag gives its place was asked of the stone they were on.
+  }, [focusedId, onPlace, standing]);
+  // Which flag gives its place was asked of the stone they were on. It goes with that stone, before
+  // the next one can be pressed: later it would take the answer to a quick press on the new one.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another stone in the river, another question.
+  useLayoutEffect(() => {
     cancelPinning();
   }, [focusedId, onPlace, standing]);
 
