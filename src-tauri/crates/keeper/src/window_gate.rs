@@ -295,8 +295,10 @@ pub(crate) const DETACHED_READ_MODULES: &[&str] = &["app", "link", "graph"];
 
 /// The reads of other modules a journey window dispatches, by name: where the
 /// file it shows is on its drive, for a rename, a deletion or a new file
-/// beside it, and which versions it had.
+/// beside it, which versions it had, and what the server says of a drive, for
+/// what may be added to it (D-93).
 pub(crate) const DETACHED_READS: &[&str] = &[
+    "accounts.domains",
     "files.compare",
     "files.drives",
     "files.ls",

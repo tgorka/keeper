@@ -9,7 +9,7 @@
  *   says of itself). In a drive with an `inbox` a file waits there, tied to the place it was made on
  *   (graph-modules E04), unless it is put there now; a folder never waits;
  * - Rename: the drive entry, its extension kept, then the node's title;
- * - Add a web page: a node alone, which stands for its address (D-83); no drive has a part in it;
+ * - Add a web page or another address: a node alone, which stands for it (D-83, D-93); no drive has a part in it;
  * - Delete: the entry (desktop `keeper_files::organise` deletes a folder with everything in it),
  *   then `archive_tree` (the node and what only it holds).
  * A drive step that landed is never reported as failed: what the map could not take is said as a
@@ -27,6 +27,7 @@ import type {
 } from "@/lib/core/gen/operations";
 import { directoryEntry, inboxOf, liesIn } from "@/lib/drive-inbox";
 import { logFailure } from "@/lib/failure";
+import { programScheme } from "@/lib/sources/program";
 import type { JourneyFilesShell } from "./shell-port";
 import { PROPOSED_SENTENCE, verdictOf } from "./use-inspector";
 
@@ -651,19 +652,21 @@ function placedFor<P extends { notice?: string }>(placed: P, meantFor: string | 
   return { ...placed, notice: `${placed.notice} In the inbox it stands without its place then.` };
 }
 
-/** A web page put on a place, and what the person is told of it. */
+/** An address put on a place, and what the person is told of it. */
 export interface AddedPage {
   /** The node that stands for it: made now, or standing there before. A proposal has none yet. */
   nodeId: string | null;
   /** The place had this address already: nothing was made. */
   stood: boolean;
+  /** It is the address of a place in a program, and no web page's. */
+  program: boolean;
   sentence: string;
 }
 
 /**
- * Add the web page at `address` to the place `placeId` (D-83): one node, which the place holds. What an
- * address may be, and whether the place has it already, is Rust's to say (`source_edits.rs`). The page is
- * not asked for anything.
+ * Add the web page, or the place in a program, at `address` to the place `placeId` (D-83, D-93): one node,
+ * which the place holds. What an address may be, whether the drive takes it and whether the place has it
+ * already, is Rust's to say (`source_edits.rs`). What is behind it is not asked for anything.
  */
 export async function addWebPage(
   client: CoreClient,
@@ -684,17 +687,18 @@ export async function addWebPage(
   });
   const nodeId = stringField(answer, "created_node");
   const sentence = stringField(answer, "sentence") ?? "";
+  const program = programScheme(address) !== null;
   if (isRecord(answer) && answer.ok === true && answer.kept === false) {
-    return { nodeId, stood: true, sentence };
+    return { nodeId, stood: true, program, sentence };
   }
   const verdict = verdictOf(answer);
   if (verdict.kind === "refused") {
-    throw new Error(verdict.sentence || "keeper could not add this page.");
+    throw new Error(verdict.sentence || "keeper could not add this address.");
   }
   if (verdict.kind === "proposed") {
-    return { nodeId: null, stood: false, sentence: `${PROPOSED_SENTENCE}.` };
+    return { nodeId: null, stood: false, program, sentence: `${PROPOSED_SENTENCE}.` };
   }
-  return { nodeId, stood: false, sentence };
+  return { nodeId, stood: false, program, sentence };
 }
 
 /** The files added, and those that were not, each with why. */

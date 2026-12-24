@@ -209,7 +209,13 @@ describe("an address that is no web page (E07-REQ-11)", () => {
   it("says when keeper does not know who wrote it", async () => {
     const open = vi.fn(async () => ({
       state: "asks" as const,
-      question: { address: "s3://tides/2026/", scheme: "s3", writtenBy: null, mayAlways: false },
+      question: {
+        address: "s3://tides/2026/",
+        scheme: "s3",
+        program: null,
+        writtenBy: null,
+        mayAlways: false,
+      },
     }));
     asked("s3", {}, { sources: { open, askAgain: vi.fn() } });
     press("Open");
@@ -220,6 +226,74 @@ describe("an address that is no web page (E07-REQ-11)", () => {
     const { sources } = asked("relational", {}, { pressed: true });
     expect(await question()).toHaveTextContent("Written byAn agent");
     expect(sources.handed).toEqual([]);
+  });
+});
+
+describe("a place in a program (E07-REQ-11, E07-REQ-16)", () => {
+  const OBSIDIAN = { named: { obsidian: "Obsidian" } };
+
+  it("is asked about with its scheme and the program the system names, and handed over whole", async () => {
+    const { address, sources, container } = asked("program", OBSIDIAN);
+    press("Open");
+    const it = await question();
+    expect(it).toHaveAccessibleName("Open this address in Obsidian?");
+    expect(it).toHaveTextContent("Schemeobsidian");
+    expect(it).toHaveTextContent("Opens inObsidian");
+    expect(it).toHaveTextContent("Written byYou");
+    expect(screen.getByText(address)).toBeInTheDocument();
+    expect((await axe.run(container)).violations).toEqual([]);
+    expect(sources.handed).toEqual([]);
+    press("Open it");
+    await waitFor(() => expect(sources.handed).toEqual([address]));
+    expect(openUrl).not.toHaveBeenCalled();
+  });
+
+  it("is asked about by its scheme alone where the system names no program", async () => {
+    asked("program");
+    press("Open");
+    const it = await question();
+    expect(it).toHaveAccessibleName(
+      "Hand this address to the program this computer has for obsidian?",
+    );
+    expect(it).not.toHaveTextContent("Opens in");
+  });
+
+  it("goes without a question once it is allowed here, but not where an agent wrote it", async () => {
+    const theirs = { ...of("program"), id: "s-agents", by: "agent" as const };
+    const { address, rerender, sources } = asked("program", {
+      ...OBSIDIAN,
+      nodes: [...OUTSIDE, theirs],
+    });
+    press("Open");
+    await question();
+    fireEvent.click(screen.getByRole("checkbox", { name: ALWAYS }));
+    press("Open it");
+    await waitFor(() => expect(sources.handed).toEqual([address]));
+    press("Open");
+    await waitFor(() => expect(sources.handed).toEqual([address, address]));
+    expect(screen.queryByRole("group")).toBeNull();
+
+    rerender(card(theirs, { sources }));
+    for (const times of [2, 3]) {
+      press("Open");
+      expect(await question()).toHaveTextContent("Written byAn agent");
+      expect(screen.queryByRole("checkbox")).toBeNull();
+      expect(sources.handed).toHaveLength(times);
+      press("Open it");
+      await waitFor(() => expect(sources.handed).toHaveLength(times + 1));
+    }
+  });
+
+  it.each([
+    "javascript:alert(1)",
+    "file:///srv/tools/tide.sh",
+    "keeper://d/tgdrive/node/a",
+  ])("is shown and copied, and opens nowhere, where its scheme is refused: %s", (address) => {
+    const sources = sourcesFake();
+    render(card({ id: "s-old", kind: "program", title: "Old", address }, { sources }));
+    expect(screen.getByText(address)).toBeInTheDocument();
+    expect(screen.getAllByRole("button")).toHaveLength(1);
+    expect(button("Copy")).toBeInTheDocument();
   });
 });
 

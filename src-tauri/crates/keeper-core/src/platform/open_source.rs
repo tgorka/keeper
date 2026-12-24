@@ -1,11 +1,13 @@
 //! Which address of the map may leave keeper for another program, and how
-//! (graph-modules E07 S2, D-89). Pure: this reads no graph, looks at no disk and
+//! (graph-modules E07 S2 and S5, D-89, D-93). Pure: this reads no graph, looks at no disk and
 //! opens nothing. The shell's `source_open` does what [`step`] says, and only
 //! that.
 //!
 //! - **An address goes by its node's kind and its own scheme**, both named here
 //!   ([`way`]). Whatever is not named, and whatever the contract's grammar does
-//!   not take, is copied by the person and opened by nobody.
+//!   not take, is copied by the person and opened by nobody. A place in a
+//!   program ([`locator::PROGRAM`]) goes by whatever scheme the contract admits
+//!   for one, and the grammar is asked again each time.
 //! - **A file is never opened.** A path is shown in the file manager.
 //! - **The person is asked first**, with the whole address, its scheme and who
 //!   wrote it ([`step`]). They may allow a scheme on this device ([`Allowed`]);
@@ -78,11 +80,20 @@ pub enum Way {
 #[must_use]
 pub fn way(kind: &str, address: &str) -> Way {
     // A replica holds what the server took, by the rules it had then.
-    if locator::check_text(address).is_err() {
+    if locator::check_address(kind, address).is_err() {
         return Way::Copy;
     }
     let schemes: &[&str] = match kind {
         "local_fs" => return path(address),
+        // In small letters already, and none that the contract refuses.
+        locator::PROGRAM => {
+            return match address.split_once(':') {
+                Some((scheme, _)) if scheme != locator::OWN_SCHEME => {
+                    Way::HandOver(scheme.to_owned())
+                }
+                _ => Way::Copy,
+            }
+        }
         "s3" => &["s3"],
         "ssh_fs" => &["sftp"],
         "relational" => &["postgres", "postgresql"],
@@ -173,6 +184,9 @@ pub struct SourceQuestionVm {
     /// The whole address.
     pub address: String,
     pub scheme: String,
+    /// The program that will open it, as the system calls it; `null` where the
+    /// system does not tell. The shell asks for it: nothing here can.
+    pub program: Option<String>,
     /// `null`: keeper does not know.
     pub written_by: Option<SourceWriter>,
     /// Whether `Always on this computer` is theirs to tick.
@@ -243,6 +257,7 @@ pub fn step(named: &Named, allowed: &Allowed, agreed: Option<&SourceAgreedVm>) -
             question: SourceQuestionVm {
                 address: named.address.clone(),
                 scheme,
+                program: None,
                 written_by: named.written_by,
                 may_always: mine,
             },
@@ -322,6 +337,7 @@ mod tests {
         for kind in locator::KINDS {
             for address in [
                 "https://example.org/a",
+                "keeper://d/tgdrive/node/a",
                 "file:///srv/a",
                 "javascript:alert(1)",
                 "host=db.example dbname=berths",
@@ -351,6 +367,52 @@ mod tests {
             ("local_fs", "/srv/scans\n/etc"),
         ] {
             assert_eq!(way(kind, address), Way::Copy, "{address}");
+        }
+    }
+
+    /// E07-REQ-16: a place in a program goes by its own scheme, whole; one that
+    /// the contract refuses, however it is written, goes nowhere, also when the
+    /// person agreed to it and allowed its scheme.
+    #[test]
+    fn a_place_in_a_program_goes_by_its_scheme_unless_the_contract_refuses_it() {
+        for (address, scheme) in [
+            ("obsidian://open?vault=a%20b&file=%27c%27;d", "obsidian"),
+            ("zotero:select/items/1", "zotero"),
+            ("a1+b-c.d:e", "a1+b-c.d"),
+        ] {
+            let hands = Way::HandOver(scheme.to_owned());
+            assert_eq!(way(locator::PROGRAM, address), hands, "{address}");
+            assert_eq!(way("https", address), Way::Copy, "{address}");
+            assert_eq!(way("s3", address), Way::Copy, "{address}");
+        }
+        let refused = locator::REFUSED_SCHEMES
+            .iter()
+            .flat_map(|scheme| [format!("{scheme}:a"), format!("{scheme}://a/b")])
+            .chain(
+                [
+                    "Obsidian://open",
+                    "JaVaScRiPt:a",
+                    "java%73cript:a",
+                    " obsidian://open",
+                    "obsidian://open?vault=a b",
+                    "obsidian://open?vault='a'",
+                    "obsidian://open?token=1",
+                    "obsidian://me:word%40host/",
+                    "dev.tgorka.keeper:/oauth/callback?code=a",
+                    "open/vault/a",
+                    "",
+                ]
+                .map(str::to_owned),
+            );
+        for address in refused {
+            assert_eq!(way(locator::PROGRAM, &address), Way::Copy, "{address}");
+            let scheme = address.split(':').next().unwrap_or_default();
+            let node = named(locator::PROGRAM, &address, Some(SourceWriter::Me));
+            assert_eq!(
+                step(&node, &allowing(scheme), Some(&agreed(&address, true))),
+                Step::Answer(SourceOpenedVm::Nothing),
+                "{address}"
+            );
         }
     }
 
@@ -398,6 +460,7 @@ mod tests {
             let question = SourceQuestionVm {
                 address: TIDES.to_owned(),
                 scheme: "s3".to_owned(),
+                program: None,
                 written_by,
                 may_always: written_by == Some(SourceWriter::Me),
             };

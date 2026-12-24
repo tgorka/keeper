@@ -181,6 +181,13 @@ objc2 = "0.6"
 # without a print dialog. Already in the tree — wry depends on it — so this is a
 # direct name for a crate that was going to be compiled either way.
 objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKPDFConfiguration"] }
+# What macOS calls the program that takes an address, for the question before
+# one leaves keeper (graph-modules E07 S5, D-93). Already resolved in the lock
+# through Tauri; `Zlib OR Apache-2.0 OR MIT`. The bindings used are safe.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSWorkspace",
+] }
 block2 = "0.6"
 # libdispatch's main queue for the iPhone sign-in sheet's retention
 # (`crates/keeper/src/web_auth_apple.rs`, R608-03): `dispatch_async` then

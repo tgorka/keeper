@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "0e0015360ce87eebc990ad1112255728c2ca091729f1934846a0c149c35d1001";
+export const CATALOGUE_DIGEST = "907f7d997716b736a4b7d9be2e509783b21948d220996f7a5e1e1ccb02e9b666";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -1266,6 +1266,10 @@ export type DomainAnswer = {
    */
   members?: Array<DomainMemberAnswer> | null;
   name: string;
+  /**
+   * Whether its graph takes the address of a place in a program; absent for no.
+   */
+  programLocators?: boolean;
   /**
    * The git repository the domain replaces; never a drive already cut over.
    */

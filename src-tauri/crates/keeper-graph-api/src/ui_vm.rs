@@ -296,8 +296,9 @@ pub enum GraphTargetVm {
     New {
         title: String,
         node_kind: String,
-        /// The web page it stands for, by its `https` address (D-83): a
-        /// `Resource` held by a collection has one, and nothing else.
+        /// The web page, or where the domain takes one the place in a
+        /// program, it stands for (D-83, D-93): a `Resource` held by a
+        /// collection has one, and nothing else.
         #[serde(default)]
         #[schemars(with = "String")]
         #[ts(optional)]

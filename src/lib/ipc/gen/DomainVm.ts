@@ -20,6 +20,11 @@ filesWrites?: "shadow" | "open",
  */
 graphRoot?: string, 
 /**
+ * Whether the domain's graph takes the address of a place in a program
+ * (D-79, D-93); a server that does not say so takes none.
+ */
+programLocators?: boolean, 
+/**
  * The people in it, from its own directory; `null` until that directory
  * is on this device.
  */

@@ -4093,3 +4093,46 @@ How a kind joins: [river.md](river.md), *What stands for something outside keepe
   asked. A phone opens none of these.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner. The macOS half is compiled
   by CI's macOS job alone.
+
+## D-93 — A place in a program is added and opened like any address, where the drive's server takes one
+
+graph-modules E07 S5: a person puts `obsidian://open?vault=a` on a place of the map, and its node opens that program there.
+The kind is D-79's, the way out and the question D-89's, the adding D-83's.
+
+- **The drive's server says whether it takes one**, and nothing else does: `program_locators` in the domain's entry of
+  `GET /databases`, kept with the view of the person's domains as it was last read, so it holds offline too. It is asked
+  at each edit, a proposal's as well. Nothing known, another value or no server is no. Then `graph.edit` refuses with one
+  sentence and makes nothing, because an older keeper's map of that drive would stop at the node (D-79).
+- **`accounts.domains` says it as `programLocators`**, for yes alone. The map asks it when a stone's menu is opened and
+  when the dialog is, not while it draws. The menu says `Add an address to …` where one of the stone's drives takes them; the
+  dialog goes by the drive that is picked, and says of a program's address there that the drive takes web addresses alone.
+  Where it could not be read the dialog says nothing of it, and the edit does. The map's own window may ask it too: it is one
+  more read of `DETACHED_READS` in `window_gate.rs`, of what this device knows of the person's drives.
+- **What is written is what will be opened.** The contract takes no space, `"`, `'`, `\` and `@` in such an address. The
+  dialog writes them as escapes, as it does letters beyond ASCII, and shows what will be kept before it is added. Rust
+  judges that text by the contract's grammar and adds nothing to it. It is never decoded, neither for the question nor on
+  the way to the program. A web address is not changed in this way: Rust says what to encode, as before.
+- **A scheme goes in small letters.** `Obsidian://` is refused with that reason and not turned into `obsidian://`, since
+  the text that was checked would be another than the one that was typed.
+- **A pasted `scheme://…` is offered on a stone**, with spaces in it too. One without `//`, as `zotero:select`, is not,
+  because much that is copied looks like one, `std::env` for example. It is added in the dialog.
+- **The question names the program**, by what the system calls it: GIO's name of the application on Linux, on macOS the name
+  of the file Launch Services answers for the scheme. Where the system does not tell, the question says the scheme alone,
+  as before. The other kinds that go to a program have the name too. A path has none.
+- **The grammar is asked again at each opening**, in Rust. A node from a replica whose scheme this build refuses has its
+  address and `Copy`, whatever was allowed or agreed to. The page offers the press by the scheme and the signs alone; where
+  a name in the address holds a sign-in, Rust opens nothing and the card says that.
+- **keeper's own second scheme is refused by keeper.** `dev.tgorka.keeper` brings a sign-in back to it, and the contract's list has
+  `keeper` alone. Neither is added or opened; a test reads both from the application's configuration. The contract could
+  take the second one into its list, so that the server refuses it as well.
+- **A sentence quotes a parameter's name only when it is a plain one.** In `ab:me:word,token=x` the name has the word in it.
+- **`Always on this computer` is the scheme's**, whichever kind of node has it. No scheme belongs to two kinds: the
+  contract refuses a program those of the others.
+- **Refused:** guessing that `localhost:3000` was meant as a web page, since the contract takes `localhost` for a scheme:
+  the dialog says instead what it will open in; a list of known programs, for the reason in D-79; asking the server at the
+  moment of the edit, which would leave a person offline without an answer.
+- **Known limits.** `graph.apply` and `graph.enqueue` take a whole change and do not look at the drive's word: the server
+  refuses it there. A drive whose server stops taking the kind keeps the nodes it has. macOS may itself encode a sign such as
+  `{` on the way to the program. A phone opens none of these.
+- **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative; the owner. The macOS half of the shell
+  is compiled by CI's macOS job alone.

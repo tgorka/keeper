@@ -1,5 +1,5 @@
 /**
- * What opening a node does, by the kind of its `$locator` (graph-modules E07, D-83, D-89). This is the one list:
+ * What opening a node does, by the kind of its `$locator` (graph-modules E07, D-83, D-89, D-93). This is the one list:
  * every kind of the contract (`KINDS` in `keeper-graph-protocol`'s `locator.rs`) stands in it once, and
  * `resolvers.test.ts` fails while one is missing. A resolver only says what opening does. It asks nobody,
  * reads nothing and connects to nothing, and no component is in here.
@@ -10,6 +10,8 @@
  * address (`keeper_core::platform::open_source`). Here is only whether to offer the press; both are held to
  * `open-source-vectors.json` there.
  */
+
+import { programScheme } from "./program";
 
 export type Opening =
   /** A drive's file: the viewer keeper has for it (`openViewer` in `river-view.tsx`). */
@@ -29,7 +31,6 @@ export const throughRust = ({ how }: Opening): boolean => how === "folder" || ho
 export type Resolver = (address: string) => Opening;
 
 const COPY: Opening = { how: "copy" };
-const copied: Resolver = () => COPY;
 
 // The contract holds an address to its grammar and not to its kind: a browser gets a web page alone. Its
 // scheme may be written in capitals, which keeper's grant to open one does not take.
@@ -55,13 +56,23 @@ const program =
     return schemes.includes(scheme.toLowerCase()) ? { how: "program" } : COPY;
   };
 
+/**
+ * A place in a program, by the signs the contract takes in one: whatever scheme it does not refuse. What its
+ * names say, a sign-in among them, is Rust's to judge: it opens nothing then, and the card says so.
+ */
+const place: Resolver = (address) =>
+  /^[a-z][a-z\d+.-]*:[!-~]{1,2048}$/.test(address) &&
+  !/["'\\@]/.test(address) &&
+  programScheme(address) !== null
+    ? { how: "program" }
+    : COPY;
+
 export const RESOLVERS: Readonly<Record<string, Resolver>> = {
   internal: () => ({ how: "viewer" }),
   https: page,
   git: repository,
   local_fs: path,
-  // Admitted by the contract (D-79), and nothing opens one yet (E07 S5).
-  program: copied,
+  program: place,
   relational: program("postgres", "postgresql"),
   s3: program("s3"),
   ssh_fs: program("sftp"),

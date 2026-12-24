@@ -14,12 +14,15 @@ export interface SourcesFakeOptions {
   here?(path: string): boolean;
   /** The schemes this computer has a program for; without them, every one. */
   programs?: readonly string[];
+  /** What the system calls the program for a scheme, where it tells. */
+  named?: Readonly<Record<string, string>>;
 }
 
 export function sourcesFake({
   nodes = OUTSIDE,
   here = () => true,
   programs,
+  named: names = {},
 }: SourcesFakeOptions = {}) {
   const allowed = new Set<string>();
   const handed: string[] = [];
@@ -31,10 +34,11 @@ export function sourcesFake({
       const { address = "", by = "me" } = named ?? {};
       const { how } = openingOf(named?.kind, address);
       if (how !== "folder" && how !== "program") return { state: "nothing" };
-      const scheme = how === "folder" ? "file" : address.split("://")[0].toLowerCase();
+      const scheme = how === "folder" ? "file" : address.split(":")[0].toLowerCase();
       const yes = agreed?.address === address;
       if (!yes && !(by === "me" && allowed.has(scheme))) {
-        const question = { address, scheme, writtenBy: by, mayAlways: by === "me" };
+        const program = names[scheme] ?? null;
+        const question = { address, scheme, program, writtenBy: by, mayAlways: by === "me" };
         return { state: "asks", question };
       }
       if (yes && agreed.always && by === "me") allowed.add(scheme);

@@ -273,6 +273,9 @@ keeper-messages-api = { path = "../keeper-messages-api" }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { workspace = true }
 objc2-foundation = { workspace = true }
+# `NSWorkspace`, for the name of the program that takes an address
+# (`src/source_ipc.rs`).
+objc2-app-kit = { workspace = true }
 # `WKUserScript`, `WKContentWorld`, `WKFrameInfo` and the controller they are
 # given to: the companion window's own script world
 # (`src/companion_process/view_macos.rs`).

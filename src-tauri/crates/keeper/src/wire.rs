@@ -408,7 +408,9 @@ pub(crate) fn compose_graph(data_dir: &Path) -> Result<LocalDispatcher, String> 
         .unwrap_or_default();
     let (server, state) = server_and_state(data_dir);
     let (info, graph) = keeper_daemon::graph_parts(&server, state, sources);
-    let graph = graph.editing(keeper_daemon::domain_kinds(data_dir));
+    let graph = graph
+        .editing(keeper_daemon::domain_kinds(data_dir))
+        .taking_programs(keeper_daemon::takes_programs(data_dir));
     let modules: Vec<Arc<dyn Module>> = vec![Arc::new(graph)];
     Runtime::build(info, modules)
         .map(|(_, local)| local)

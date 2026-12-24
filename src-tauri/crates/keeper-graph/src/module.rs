@@ -194,6 +194,9 @@ struct Inner {
     /// Set where this composition serves keeper's own window
     /// ([`GraphModule::editing`]).
     editor: std::sync::OnceLock<DomainKinds>,
+    /// Which domains take the address of a place in a program
+    /// ([`GraphModule::taking_programs`]); without it none does.
+    programs: std::sync::OnceLock<TakesPrograms>,
     /// Where the socket's proposals are recorded, when this composition ties
     /// what was handed in ([`GraphModule::tying`]).
     hand_ins: std::sync::OnceLock<PathBuf>,
@@ -260,6 +263,10 @@ pub(crate) static KEEPING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 pub const WAITING_HERE: &str = "This node has an edit waiting to sync on this device: it can \
      be changed from keeper itself until that edit is sent.";
 
+/// Answers whether a domain's graph takes the address of a place in a program,
+/// from what its server last told this device: `(server, domain)`.
+pub type TakesPrograms = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
 /// The graph module: the facade bound to `keeper-graph-api`'s operations.
 pub struct GraphModule {
     facade: Arc<GraphFacade>,
@@ -315,6 +322,7 @@ impl GraphModule {
                     texts,
                     live: std::sync::OnceLock::new(),
                     editor: std::sync::OnceLock::new(),
+                    programs: std::sync::OnceLock::new(),
                     hand_ins: std::sync::OnceLock::new(),
                 }),
             }),
@@ -328,6 +336,15 @@ impl GraphModule {
     #[must_use]
     pub fn editing(self, kinds: DomainKinds) -> Self {
         let _ = self.facade.inner.editor.set(kinds);
+        self
+    }
+
+    /// This composition with what tells which domains take the address of a
+    /// place in a program (D-93), asked at each edit. Without it such an
+    /// address is refused everywhere, with the reason.
+    #[must_use]
+    pub fn taking_programs(self, takes: TakesPrograms) -> Self {
+        let _ = self.facade.inner.programs.set(takes);
         self
     }
 
@@ -1284,8 +1301,10 @@ impl GraphFacade {
                 return reply(fail("invalid_change", ENTRY_NODE_ELSEWHERE));
             }
             let planning = source.clone();
+            let programs = self.programs(&input.target.server);
             let (planned, stands) = tokio::task::spawn_blocking(move || {
-                let graph = crate::ui::Graph::new(planning.replica.as_ref(), &planning.database);
+                let graph = crate::ui::Graph::new(planning.replica.as_ref(), &planning.database)
+                    .taking_programs(programs(&planning.database));
                 let mut mint = || ulid::Ulid::new().to_string();
                 let nothing = crate::ui::Overlay::empty();
                 let planned = crate::ui::plan(&graph, &nothing, &edit, &|_| None, &mut mint);
@@ -1547,6 +1566,13 @@ impl GraphFacade {
             .ok_or_else(unknown_domain)?;
         let source = binding.source.clone()?;
         Ok((binding, source))
+    }
+
+    /// Whether a domain of `server` takes the address of a place in a program:
+    /// a file is read for it, so it is asked where the edit is planned.
+    fn programs(&self, server: &str) -> impl Fn(&str) -> bool + Send + 'static {
+        let (takes, server) = (self.inner.programs.get().cloned(), server.to_owned());
+        move |domain| takes.as_ref().is_some_and(|takes| takes(&server, domain))
     }
 
     /// Use only the bound remote port. No queue, projection, flush or
@@ -1942,6 +1968,7 @@ impl GraphFacade {
         // Who sits at keeper's own window, and no other caller, may have the
         // note they begin there marked as theirs.
         let window = self.inner.editor.get().filter(|_| local).cloned();
+        let programs = self.programs(&server);
         let editing = window.is_some();
         if editing {
             self.saved_again(target, asked);
@@ -1953,6 +1980,7 @@ impl GraphFacade {
                 .reading(documents)
                 .by(person)
                 .with_item(item)
+                .taking_programs(programs(&planning.database))
                 .freeing(freeing);
             let overlay = crate::river::overlay(&graph, &planning, &state, &server);
             let mut mint = || ulid::Ulid::new().to_string();

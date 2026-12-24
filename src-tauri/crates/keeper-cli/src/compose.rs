@@ -67,13 +67,19 @@ fn modules(
         data_dir: config.state.clone(),
         server: server.map(str::to_owned),
     };
+    let kept = config.state.clone();
+    let programs = Arc::new(move |server: &str, domain: &str| {
+        keeper_accounts::kept::takes_programs_now(&kept, server, domain)
+    });
     vec![
         keeper_runtime::app_module_with_home(home),
         // `keeper-cli link resolve` (KD/AD-8): over the runtime's bound
         // domains, one per `--database`.
         keeper_runtime::link_module(),
         Arc::new(
-            GraphModule::composed(config, domains, None, search, Some(files.texts())).telling(live),
+            GraphModule::composed(config, domains, None, search, Some(files.texts()))
+                .taking_programs(programs)
+                .telling(live),
         ),
         Arc::new(AccountsModule::new(accounts)),
         Arc::new(jobs),

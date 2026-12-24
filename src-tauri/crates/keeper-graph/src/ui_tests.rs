@@ -272,7 +272,12 @@ fn source(replica: &Arc<SyncularReplica>) -> Source {
 /// The graph module over `replica`, behind the runtime's in-process
 /// dispatcher, its queues under `state`: what the shell's edits call.
 fn dispatcher(state: &Path, replica: &Arc<SyncularReplica>) -> keeper_runtime::LocalDispatcher {
-    let module = GraphModule::new(
+    served(module(state, replica))
+}
+
+/// The same module, before anything more is said of its composition.
+fn module(state: &Path, replica: &Arc<SyncularReplica>) -> GraphModule {
+    GraphModule::new(
         GraphConfig {
             state: state.to_path_buf(),
             worker: None,
@@ -287,7 +292,10 @@ fn dispatcher(state: &Path, replica: &Arc<SyncularReplica>) -> keeper_runtime::L
             client: "dev1".to_owned(),
             source: Ok(source(replica)),
         }],
-    );
+    )
+}
+
+fn served(module: GraphModule) -> keeper_runtime::LocalDispatcher {
     let info = keeper_runtime::AppInfo {
         version: "test".into(),
         build: "test".into(),
@@ -836,6 +844,98 @@ async fn an_address_keeper_refuses_makes_no_node() {
         assert_eq!(said, crate::ui::source_edits::NO_PLACE);
     }
     assert!(open_entries(dir.path()).is_empty());
+}
+
+/// E07-REQ-16: where the domain takes the kind, a program's address is one node
+/// its place holds, whole and once; where it does not, one sentence and nothing
+/// kept, whoever asks and however. What says so is asked at each edit.
+#[tokio::test(flavor = "current_thread")]
+async fn a_program_s_address_is_added_only_where_the_domain_takes_one() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const PLACE: &str = "obsidian://open?vault=a%20b&file=%27c%27;d";
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let takes = Arc::new(AtomicBool::new(false));
+    let said = Arc::clone(&takes);
+    let asked = move |server: &str, domain: &str| {
+        assert_eq!((server, domain), (SERVER, DB));
+        said.load(Ordering::SeqCst)
+    };
+    let d = served(module(dir.path(), &replica).taking_programs(Arc::new(asked)));
+    let propose = json!({"target": target(), "proposal_id": id(900), "base_revision": "1",
+        "reviewers": ["ana"], "edit": add_page(4, PLACE, "Pilot's notes")});
+
+    // Said by nobody, or said to be so no longer: the reason, and nothing is made.
+    let silent = dispatcher(dir.path(), &replica);
+    for d in [&silent, &d] {
+        let refused = edited(d, &add_page(4, PLACE, "Pilot's notes")).await;
+        assert_eq!(
+            refused,
+            json!({"ok": false, "kept": false, "request_id": null, "created_node": null,
+                "sentence": crate::ui::source_edits::WEB_ALONE})
+        );
+        let proposed = d.call("graph.propose", propose.clone()).await;
+        let refused = proposed.expect_err("nothing to propose");
+        assert_eq!(
+            (refused.reason.as_str(), refused.detail.as_str()),
+            ("invalid_change", crate::ui::source_edits::WEB_ALONE)
+        );
+        assert!(open_entries(dir.path()).is_empty());
+    }
+    let page = edited(&d, &add_page(4, PAGE, "Harbor guide")).await;
+    assert_eq!(
+        page["kept"],
+        json!(true),
+        "a web page is added all the same"
+    );
+
+    takes.store(true, Ordering::SeqCst);
+    let made = edited(&d, &add_page(4, PLACE, "Pilot's notes")).await;
+    assert_eq!((&made["ok"], &made["kept"]), (&json!(true), &json!(true)));
+    let node = made["created_node"].as_str().expect("a node").to_owned();
+    let entries = open_entries(dir.path());
+    let (_, _, payload) = entries.last().expect("it waits");
+    let ops = serde_json::from_str::<Value>(payload).expect("json")["ops"].clone();
+    assert_eq!(
+        ops.as_array().expect("ops").len(),
+        2,
+        "one node and its edge"
+    );
+    assert_eq!(
+        ops[0]["properties"],
+        json!({"$locator": {"kind": "program", "management": "external", "locator": PLACE,
+            "selector": null, "version": null, "format": null}})
+    );
+    assert_eq!(
+        (&ops[1]["type"], &ops[1]["from_id"], &ops[1]["to_id"]),
+        (&json!("contains"), &json!(id(4)), &json!(node))
+    );
+    let shown = d
+        .call("graph.view_node", json!({"target": target(), "node": node}))
+        .await
+        .expect("its inspector");
+    assert_eq!(
+        (
+            &shown["locator"]["kind"],
+            &shown["locator"]["locator"],
+            &shown["locator"]["written_by"]
+        ),
+        (&json!("program"), &json!(PLACE), &json!("me"))
+    );
+    let again = edited(&d, &add_page(4, PLACE, "Again")).await;
+    assert_eq!(
+        (&again["kept"], &again["created_node"]),
+        (&json!(false), &json!(node))
+    );
+
+    // What the contract refuses is refused there too.
+    let refused = edited(&d, &add_page(4, "javascript:alert(1)", "No")).await;
+    assert_eq!(
+        (&refused["ok"], &refused["kept"]),
+        (&json!(false), &json!(false))
+    );
 }
 
 /// A in flight: B of the same node is refused with Rust's sentence and

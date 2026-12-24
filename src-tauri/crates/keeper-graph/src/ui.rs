@@ -292,6 +292,8 @@ pub struct Graph<'a> {
     person: Option<Sender>,
     /// What the drive holds of the item an edit files or takes back.
     item: Option<entry_edits::Item>,
+    /// Whether the domain takes the address of a place in a program (D-93).
+    programs: bool,
 }
 
 /// Why a read could not be made.
@@ -326,6 +328,7 @@ impl<'a> Graph<'a> {
             freeing: false,
             person: None,
             item: None,
+            programs: false,
         }
     }
 
@@ -341,6 +344,14 @@ impl<'a> Graph<'a> {
     #[must_use]
     pub fn by(mut self, person: Option<Sender>) -> Self {
         self.person = person;
+        self
+    }
+
+    /// With `programs`, a new node may have the address of a place in a
+    /// program: the domain's server says that it takes one (D-93).
+    #[must_use]
+    pub fn taking_programs(mut self, programs: bool) -> Self {
+        self.programs = programs;
         self
     }
 
@@ -2563,14 +2574,14 @@ pub fn plan(
                         if !held {
                             return Err(source_edits::NO_PLACE.to_owned());
                         }
-                        let page = source_edits::web_page(address)?;
+                        let named = source_edits::named(address, graph.programs)?;
                         if source_edits::standing(graph, overlay, node_id, address)
                             .map_err(|e| e.sentence())?
                             .is_some()
                         {
                             return Err(source_edits::STANDS.to_owned());
                         }
-                        properties.insert(crate::protocol::locator::MEMBER.to_owned(), page);
+                        properties.insert(crate::protocol::locator::MEMBER.to_owned(), named);
                     }
                     let title = title.trim();
                     if title.is_empty() {

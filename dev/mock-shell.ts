@@ -10383,6 +10383,7 @@ const modulesParam =
   riverParam === "modules" || riverParam === "unnumbered" || riverParam === "inbox";
 const RIVER_OPERATIONS = [
   "app.domains",
+  "accounts.domains",
   "graph.river",
   "graph.view_node",
   "graph.find",
@@ -10404,10 +10405,14 @@ const lateDrive = new URLSearchParams(window.location.search).get("late");
 const LATE_MS = 30_000;
 const failingDrive = new URLSearchParams(window.location.search).get("fails");
 const stoppingDrive = new URLSearchParams(window.location.search).get("stops");
-/** `?here=none`: no path is on this computer; `?programs=none`: it has no program for any address. */
+/**
+ * `?here=none`: no path is on this computer; `?programs=none`: it has no program for any address.
+ * `?takes=web`: the drives take web addresses alone (D-93).
+ */
 const mockSources = sourcesFake({
   here: () => new URLSearchParams(window.location.search).get("here") !== "none",
   programs: new URLSearchParams(window.location.search).get("programs") === "none" ? [] : undefined,
+  named: { obsidian: "Obsidian" },
 });
 const riverFake = riverTransport({
   answer: (operation, input) => {
@@ -10438,6 +10443,8 @@ const riverFake = riverTransport({
   search: searchParam === "building" || searchParam === "words" ? searchParam : "ready",
   door: new URLSearchParams(window.location.search).get("door") === "web" ? "web" : "local",
   acceptAfterMs: 1500,
+  programs:
+    new URLSearchParams(window.location.search).get("takes") === "web" ? [] : [RIVER_DOMAIN.domain],
   domains:
     riverParam === "none"
       ? []

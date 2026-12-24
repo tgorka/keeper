@@ -168,6 +168,10 @@ pub const REFUSED_SCHEMES: [&str; 41] = [
     "postgresql",
     "files",
 ];
+/// keeper's own second scheme beside `keeper`: the application's identifier,
+/// by which a sign-in comes back to it. The contract's list does not have it,
+/// so [`check_address`] admits it; keeper adds and opens no such address (D-93).
+pub const OWN_SCHEME: &str = "dev.tgorka.keeper";
 /// The libpq keywords a keyword-form DSN may hold (exact, as libpq compares
 /// them). Every other key, a password-carrying one included, is refused.
 pub const DSN_KEYS: [&str; 8] = [

@@ -179,6 +179,17 @@ pub fn kind_now(data_dir: &Path, server: &str, domain: &str) -> Option<DomainKin
     kind_of(&view, domain).ok()
 }
 
+/// Whether `domain`'s graph takes the address of a place in a program, by the
+/// view kept under `data_dir` for `server`, read now (D-93). Only a server that
+/// said so admits one: what is not known here is `false`.
+#[must_use]
+pub fn takes_programs_now(data_dir: &Path, server: &str, domain: &str) -> bool {
+    read_kept_view(data_dir, server).is_ok_and(|view| {
+        let mut domains = view.domains.iter();
+        domains.any(|d| d.name == domain && d.program_locators)
+    })
+}
+
 /// Whether `domain` may be listed as the person's own: it is in `view` and
 /// its kind is `personal`. Whether its directory names this device's person
 /// is the replica's half of the rule, checked beside this one.
@@ -335,6 +346,37 @@ mod tests {
             assert_eq!(group_listable(&view, domain), Err(why));
         }
         assert!(group_listable_now(Path::new("/nowhere"), "https://hq.example.org", "x").is_err());
+    }
+
+    /// E07-REQ-16 over the contract's vectors: a drive takes the address of a
+    /// place in a program where discovery said `true`, and with nothing, with
+    /// another value, for another domain or without a view it takes none.
+    #[test]
+    fn only_a_domain_discovery_said_so_of_takes_programs() {
+        const CORPUS: &str = include_str!("../../../../syncular/accounts.vectors.json");
+        let corpus: serde_json::Value = serde_json::from_str(CORPUS).expect("corpus");
+        let url = "https://hq.example.org";
+        let server = ServerUrl::parse(url).ok().flatten().expect("an address");
+        let dir = std::env::temp_dir().join(format!("keeper-programs-{}", std::process::id()));
+        assert!(!takes_programs_now(&dir, url, "teamdrive"));
+        let (mut yes, mut no) = (0, 0);
+        for vector in corpus["discovery"].as_array().expect("vectors") {
+            let found: keeper_accounts_api::discovery::Discovery =
+                serde_json::from_value(vector["json"].clone()).expect("parses");
+            let mut view = DomainsVm::default();
+            view.discovered(&found.databases, 1);
+            keep_view(&dir, &server, &view).expect("kept");
+            for sent in vector["json"]["databases"].as_array().expect("entries") {
+                let name = sent["name"].as_str().expect("a name");
+                let takes = takes_programs_now(&dir, url, name);
+                assert_eq!(takes, sent["program_locators"] == true, "{sent}");
+                *(if takes { &mut yes } else { &mut no }) += 1;
+            }
+            assert!(!takes_programs_now(&dir, url, "nowhere"));
+            assert!(!takes_programs_now(&dir, "no address", "teamdrive"));
+        }
+        std::fs::remove_dir_all(&dir).expect("cleaned");
+        assert!(yes > 0 && no > 4, "{yes} {no}");
     }
 
     /// The kept view is read at every call: a domain whose kind changed in the
