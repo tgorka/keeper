@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Notify, Semaphore};
 use ts_rs::TS;
 
-use crate::vm::{EgressEndpointVm, EgressKind};
+use keeper_core::vm::{EgressEndpointVm, EgressKind};
 
 const QUEUE_LIMIT: usize = 128;
 const EVENTS_PER_MINUTE: usize = 60;
@@ -321,7 +321,7 @@ impl AccountConsentKnown {
     /// merge left it, `not_applied` the keys whose apply failed or was
     /// overtaken by a change made here meanwhile.
     pub fn from_sync(
-        file: &crate::org_account::settings_sync::Values,
+        file: &keeper_core::org_account::settings_sync::Values,
         not_applied: &dyn Fn(&str) -> bool,
     ) -> Self {
         let key = |name: &str| {
@@ -334,8 +334,8 @@ impl AccountConsentKnown {
             }
         };
         Self {
-            diagnostics: key(crate::registry::TELEMETRY_DIAGNOSTICS_KEY),
-            product_analytics: key(crate::registry::TELEMETRY_PRODUCT_ANALYTICS_KEY),
+            diagnostics: key(keeper_core::registry::TELEMETRY_DIAGNOSTICS_KEY),
+            product_analytics: key(keeper_core::registry::TELEMETRY_PRODUCT_ANALYTICS_KEY),
         }
     }
 }
@@ -744,7 +744,7 @@ impl Telemetry {
     }
 
     pub fn status(&self) -> Result<TelemetryStatusVm, TelemetryError> {
-        let consent_pinned = crate::registry::telemetry_consent_pinned();
+        let consent_pinned = keeper_core::registry::telemetry_consent_pinned();
         let inner = self.inner.lock().map_err(|_| TelemetryError::Unavailable)?;
         Ok(TelemetryStatusVm {
             consent: inner.consent,
@@ -760,7 +760,7 @@ impl Telemetry {
     fn effective_consent(&self) -> (bool, bool) {
         self.settings
             .as_deref()
-            .and_then(|dir| crate::registry::get_telemetry_consent(dir).ok())
+            .and_then(|dir| keeper_core::registry::get_telemetry_consent(dir).ok())
             .unwrap_or_default()
     }
 
@@ -792,7 +792,7 @@ impl Telemetry {
         #[cfg(test)]
         transition_point(TransitionPoint::BeforeWrite);
         let written = self.settings.as_deref().is_some_and(|dir| {
-            crate::registry::set_telemetry_consent(
+            keeper_core::registry::set_telemetry_consent(
                 dir,
                 consent.diagnostics,
                 consent.product_analytics,
@@ -840,7 +840,7 @@ impl Telemetry {
             #[cfg(test)]
             transition_point(TransitionPoint::BeforeAdopt);
             // A failed adoption keeps the pending "on" for the next try.
-            crate::registry::adopt_installation_telemetry_consent(
+            keeper_core::registry::adopt_installation_telemetry_consent(
                 dir,
                 adopt.diagnostics && known.diagnostics == AccountKey::Absent,
                 adopt.product_analytics && known.product_analytics == AccountKey::Absent,

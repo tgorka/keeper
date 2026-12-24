@@ -29,7 +29,6 @@ use keeper_core::notes::frontmatter::Frontmatter;
 #[cfg(desktop)]
 use keeper_core::notes::recording_note::{self, NoteStub, SessionFacts};
 use keeper_core::notes::NotesError;
-use keeper_core::oauth::OAuthFlowRegistry;
 use keeper_core::platform::Platform;
 #[cfg(desktop)]
 use keeper_core::platform::SecretCache;
@@ -45,7 +44,6 @@ use keeper_core::recording::{
     SessionState, RECORDING_MIN_FREE_BYTES, RECORDING_WARN_FREE_BYTES, RECOVERY_MAX_DEPTH,
     RECOVERY_MAX_VISITS,
 };
-use keeper_core::telemetry::MicLossCause;
 use keeper_core::vm::{
     AccountVm, ApprovalDraftVm, AutoUpdateVm, BackupStatus, BbctlAvailabilityVm, BbctlProgressVm,
     BridgeDiscoveryVm, BridgeHealthSnapshot, BridgeLoginInput, BridgeLoginVm, BridgeNetworkVm,
@@ -65,6 +63,8 @@ use keeper_core::vm::{
 use keeper_matrix::account::{AccountManager, Answers};
 use keeper_matrix::auth;
 use keeper_matrix::auth::BeeperFlowRegistry;
+use keeper_oidc::oauth::OAuthFlowRegistry;
+use keeper_telemetry::MicLossCause;
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::State;
@@ -1202,7 +1202,7 @@ impl Platform for IosPlatform {
 pub struct AndroidPlatform {
     /// `None` only when the activity reported no files directory.
     data_dir: Option<PathBuf>,
-    secrets: Option<keeper_core::secret_file::SecretFile<crate::android::KeystoreKey>>,
+    secrets: Option<crate::secret_file::SecretFile<crate::android::KeystoreKey>>,
 }
 
 #[cfg(target_os = "android")]
@@ -1217,8 +1217,8 @@ impl AndroidPlatform {
             );
         }
         let secrets = data_dir.as_ref().map(|dir| {
-            keeper_core::secret_file::SecretFile::new(
-                dir.join(keeper_core::secret_file::FILE_NAME),
+            crate::secret_file::SecretFile::new(
+                dir.join(crate::secret_file::FILE_NAME),
                 crate::android::KeystoreKey::default(),
             )
         });
@@ -1227,7 +1227,7 @@ impl AndroidPlatform {
 
     fn secrets(
         &self,
-    ) -> Result<&keeper_core::secret_file::SecretFile<crate::android::KeystoreKey>, CoreError> {
+    ) -> Result<&crate::secret_file::SecretFile<crate::android::KeystoreKey>, CoreError> {
         self.secrets.as_ref().ok_or_else(|| {
             PlatformError::DirUnavailable("no files directory for the secret store".to_owned())
                 .into()
@@ -2418,7 +2418,7 @@ pub(crate) async fn sign_in_oidc(
     state: &AppState,
     homeserver: &str,
     on_link: impl Fn(u64, Option<&keeper_core::sign_in_link::SignInLinkVm>) + Send + Sync,
-    cancel: keeper_core::oauth::CancelLatch,
+    cancel: keeper_oidc::oauth::CancelLatch,
 ) -> Result<AccountVm, CoreError> {
     let browser =
         crate::web_auth::MatrixSignIn::new(state.platform.as_ref(), state.oauth_flows.clone());
@@ -6783,7 +6783,7 @@ struct RecordingSink {
     archive: Option<Arc<RecordingArchiveSession>>,
     /// Reports a microphone loss the machine accepted. A closure so the sink
     /// unit-tests without the app's managed telemetry; production hands it to
-    /// [`keeper_core::telemetry::Telemetry::capture_mic_lost`].
+    /// [`keeper_telemetry::Telemetry::capture_mic_lost`].
     mic_lost: Box<dyn FnMut(MicLossCause) + Send>,
     /// Which causes this session already reported, indexed by the cause. The
     /// sidecar repeats a loss — a failed fallback sends a second `micLost`,
@@ -7366,7 +7366,7 @@ impl RecordingArchiveSession {
 pub async fn recording_start(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-    telemetry: State<'_, Arc<keeper_core::telemetry::Telemetry>>,
+    telemetry: State<'_, Arc<keeper_telemetry::Telemetry>>,
     target: Option<RecordingTargetVm>,
     system_audio: Option<bool>,
     microphone_enabled: Option<bool>,
@@ -7435,7 +7435,7 @@ pub(crate) struct SessionStart {
 pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
     app: tauri::AppHandle,
     state: &AppState,
-    telemetry: &Arc<keeper_core::telemetry::Telemetry>,
+    telemetry: &Arc<keeper_telemetry::Telemetry>,
     start: SessionStart,
     recorder: Arc<R>,
 ) -> Result<RecordingStatusVm, IpcError> {
@@ -11900,7 +11900,7 @@ pub fn titlebar_drag_report(stage: String, detail: Option<String>) {
 /// (`keeper::frontend`) is one the export layer skips, so it leaves once.
 #[tauri::command]
 pub fn frontend_error_report(
-    telemetry: State<'_, Arc<keeper_core::telemetry::Telemetry>>,
+    telemetry: State<'_, Arc<keeper_telemetry::Telemetry>>,
     source: String,
     message: String,
     stack: Option<String>,
@@ -11920,7 +11920,7 @@ pub fn frontend_error_report(
     let warning = source == "console.warn";
     if warning {
         tracing::warn!(
-            target: keeper_core::telemetry::FRONTEND_TARGET,
+            target: keeper_telemetry::FRONTEND_TARGET,
             %source,
             %message,
             %stack,
@@ -11928,7 +11928,7 @@ pub fn frontend_error_report(
         );
     } else {
         tracing::error!(
-            target: keeper_core::telemetry::FRONTEND_TARGET,
+            target: keeper_telemetry::FRONTEND_TARGET,
             %source,
             %message,
             %stack,
@@ -12506,7 +12506,7 @@ pub async fn session_restore(state: State<'_, AppState>) -> Result<Vec<AccountVm
 #[tauri::command]
 pub async fn egress_list(
     state: State<'_, AppState>,
-    telemetry: State<'_, Arc<keeper_core::telemetry::Telemetry>>,
+    telemetry: State<'_, Arc<keeper_telemetry::Telemetry>>,
 ) -> Result<Vec<EgressEndpointVm>, IpcError> {
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
     let rows = keeper_core::registry::list_accounts(&data_dir).map_err(to_ipc_error)?;
@@ -15622,7 +15622,7 @@ mod tests {
     /// message is the sentence naming the server — rendered as written.
     #[test]
     fn auth_no_answer_maps_to_retriable_code_with_the_sentence() {
-        let sentence = keeper_core::oauth::no_answer("matrix.acme.dev:8448");
+        let sentence = keeper_oidc::oauth::no_answer("matrix.acme.dev:8448");
         let ipc = to_ipc_error(CoreError::Auth(AuthError::NoAnswer(sentence.clone())));
         assert_eq!(ipc.code, IpcErrorCode::NoAnswer);
         assert!(ipc.retriable);

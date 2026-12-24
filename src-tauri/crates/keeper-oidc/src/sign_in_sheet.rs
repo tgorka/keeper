@@ -5,7 +5,7 @@
 //! `foregroundActive`; over any other it fails with
 //! `presentationContextInvalid`. An account sign-in opens two sheets one
 //! after the other — the identity provider's, then the forge's — and the
-//! second is asked for while the first is still going away. kalypso logged
+//! second is asked for while the first is still going away. A phone logged
 //! the second one refused as "keeper was not in front" five times between
 //! 2026-10-17 and 2026-10-28, each about three seconds after the first sheet
 //! answered: the shell had looked at the window for three seconds and given
@@ -470,7 +470,7 @@ mod tests {
         );
     }
 
-    /// kalypso, 2026-10-28 08:21:50–53Z: the identity provider's sheet has
+    /// Two back-to-back sheets on a phone: the identity provider's sheet has
     /// just answered and the forge's is asked for. The window stays inactive
     /// past the three seconds the shell used to give it — keeper is in front
     /// throughout, so the sheet waits rather than falling back to the link,

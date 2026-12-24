@@ -29,7 +29,7 @@ format: DocumentFormat | null,
  * The file's real size in bytes.
  *
  * `number` rather than ts-rs's `bigint` for `u64`, the reading
- * [`crate::text_file::TextFileVm::size_bytes`] takes: Tauri delivers JSON,
+ * `keeper_core::text_file::TextFileVm::size_bytes` takes: Tauri delivers JSON,
  * a JSON number loses precision above 2^53, and 2^53 bytes is nine
  * petabytes.
  */

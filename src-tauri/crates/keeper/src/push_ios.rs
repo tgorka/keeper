@@ -279,7 +279,7 @@ fn act_on_item(tap: &push::ActionTap) -> Option<Value> {
         Ok(_) => None,
         Err(why) => {
             tracing::warn!(
-                target: keeper_core::telemetry::SHELL_AGENTS_TARGET,
+                target: keeper_telemetry::SHELL_AGENTS_TARGET,
                 why,
                 "push: a lock-screen decision was not sent"
             );

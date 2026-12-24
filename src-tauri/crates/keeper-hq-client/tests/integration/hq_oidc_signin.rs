@@ -11,14 +11,14 @@ use std::time::Duration;
 use base64::Engine as _;
 use chrono::Utc;
 use keeper_core::error::CoreError;
-use keeper_core::oauth::OAuthFlowRegistry;
 use keeper_core::org_account::descriptor::{self, AccountDescriptor};
-use keeper_core::org_account::oidc;
 use keeper_core::platform::Platform;
 use keeper_core::vm::NotifyTarget;
 use keeper_hq_client::routes::HttpRoutes;
 use keeper_hq_client::signin::{AccountState, OrgAccount, SignIn};
 use keeper_hq_client::{DeviceHosts, Hq};
+use keeper_oidc::oauth::OAuthFlowRegistry;
+use keeper_oidc::oidc;
 use openidconnect::core::{CoreIdTokenClaims, CoreJwsSigningAlgorithm, CoreRsaPrivateSigningKey};
 use openidconnect::{
     Audience, EmptyAdditionalClaims, EndUserUsername, JsonWebKeyId, Nonce, PrivateSigningKey,

@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use url::Url;
 
-use super::AccountError;
+use keeper_core::org_account::AccountError;
 
 /// How long one connection may take to send its whole request head; the
 /// listener serves one connection at a time, so a slow sender is cut off.
