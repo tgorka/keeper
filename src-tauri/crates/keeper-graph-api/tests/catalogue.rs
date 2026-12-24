@@ -167,10 +167,10 @@ fn the_propose_schema_accepts_what_the_parser_accepts() {
 }
 
 /// Every entry: a graph id, its wire pointers in its input schema, and the
-/// four decide operations of class decide.
+/// five decide operations of class decide.
 #[test]
 fn every_operation_is_well_formed() {
-    assert_eq!(OPERATIONS.len(), 37);
+    assert_eq!(OPERATIONS.len(), 38);
     for spec in OPERATIONS {
         assert!(spec.id.starts_with("graph."), "{}", spec.id);
         let input = (spec.input)();
@@ -198,6 +198,7 @@ fn every_operation_is_well_formed() {
             "graph.acknowledge",
             "graph.decide",
             "graph.discard",
+            "graph.export",
             "graph.reverse"
         ]
     );

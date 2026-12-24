@@ -34,7 +34,7 @@ use keeper_files_api::evidence::{is_digest, Packet, Request};
 use keeper_files_api::live_view::{PresentInput, SelectionInput};
 use keeper_files_api::memory::{InspectInput, ProposeInput as MemoryProposeInput, ReviewInput};
 use keeper_files_api::wire::{ReviewerRole, Reviewers, RoleReviewers};
-use keeper_graph_api::{EntryText, EntryTexts};
+use keeper_graph_api::{EntryFile, EntryText, EntryTexts};
 use keeper_ports::ReplicaError;
 use keeper_runtime_api::{
     Bindings, CallContext, Contributions, Decide, ErrorCode, Manifest, Module, OpError, Read,
@@ -89,19 +89,53 @@ struct Texts {
     bindings: Arc<Vec<FilesBinding>>,
 }
 
-impl EntryTexts for Texts {
-    fn text(&self, server: &str, domain: &str, entry: &str, most: u64) -> EntryText {
+impl Texts {
+    fn open(&self, server: &str, domain: &str) -> Result<Files, String> {
         let target = DomainTarget {
             server: server.to_owned(),
             domain: domain.to_owned(),
         };
-        let opened = chosen(&self.bindings, &target)
+        chosen(&self.bindings, &target)
             .map_err(|error| error.detail)
-            .and_then(|binding| (binding.open)());
-        match opened {
-            Ok(files) => entry_text(&files.without_logs(), entry, most),
+            .and_then(|binding| (binding.open)())
+            .map(Files::without_logs)
+    }
+}
+
+impl EntryTexts for Texts {
+    fn text(&self, server: &str, domain: &str, entry: &str, most: u64) -> EntryText {
+        match self.open(server, domain) {
+            Ok(files) => entry_text(&files, entry, most),
             Err(why) => EntryText::Unreadable(why),
         }
+    }
+
+    fn file(&self, server: &str, domain: &str, entry: &str) -> EntryFile {
+        let had = self
+            .open(server, domain)
+            .and_then(|files| entry_file(&files, entry));
+        had.map_or_else(EntryFile::Unreadable, EntryFile::Here)
+    }
+}
+
+/// Why a file of the drive is not to be had while its server is away.
+const AWAY: &str = "it is not on this device, and the server is not reached";
+
+/// Where the body of the live file `entry` stands, fetched if it is not here.
+fn entry_file(files: &Files, entry: &str) -> Result<std::path::PathBuf, String> {
+    let target = Target::Entry(entry.to_owned());
+    match files.resolve(&target) {
+        Ok(found) if found.domain == files.at().domain => {}
+        Ok(_) => return Err(NOT_HELD.to_owned()),
+        Err(error) => return Err(error.to_string()),
+    }
+    match files.get(&target, &mut |_| {}) {
+        Ok(fetched) => Ok(fetched.file),
+        Err(FilesError::Offline(_)) => Err(AWAY.to_owned()),
+        Err(FilesError::Replica(error)) if crate::command::unreachable(&error) => {
+            Err(AWAY.to_owned())
+        }
+        Err(error) => Err(error.to_string()),
     }
 }
 

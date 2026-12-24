@@ -116,6 +116,13 @@ of, and the caret at the top of a note is the top of its *text*. keeper re-joins
 write, which is why editing a property and editing a paragraph are one save and cannot overwrite each
 other. What a node says is no part of that save.
 
+### Export
+
+- **One note** leaves from its panel as it is: its bytes unchanged, with the files it embeds beside it.
+- **A place of the map** with everything below it leaves as an [OKF 0.3](river.md#a-bundle) bundle, from `Export as a bundle…` in its
+  stone's menu (D-96). There a note has the title, description, tags and dates its node says, for its file may say older ones; the
+  rest of its block goes along, and its text is the file's, byte for byte. Neither export changes the drive.
+
 ## Spaces and the query language
 
 A space is a saved query, stored as an ordinary note under `spaces/` — so it syncs, it has

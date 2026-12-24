@@ -46,6 +46,10 @@ futures-core = { workspace = true, optional = true }
 rustix = { workspace = true, features = ["thread", "param"] }
 landlock = "=0.4.7"
 
+# `graph.export` writes through the folder's own descriptor (D-96).
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { workspace = true }
+
 [features]
 # A person's graph reader (`query::HumanReader`). Only keeper's headless
 # command line (`keeper-cli`) enables it; no other crate and no default
@@ -57,6 +61,9 @@ human-reads = []
 module = ["dep:keeper-graph-api", "dep:keeper-cypher", "dep:keeper-files-api", "dep:keeper-settings-api", "dep:keeper-link-api", "dep:keeper-runtime-api", "dep:futures-core"]
 
 [dev-dependencies]
+# `graph.export` over the format it is really composed with (`okf_files.rs` of
+# `keeper-daemon`), and what it wrote read back by the format's reader.
+keeper-ported = { path = "../keeper-ported" }
 # The module's tests reach it through the real dispatcher.
 keeper-app-api = { path = "../keeper-app-api" }
 keeper-runtime = { path = "../keeper-runtime" }

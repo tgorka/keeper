@@ -67,6 +67,11 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   the map takes each of it back with `Undo`. What an agent wants to write there waits for you in Settings as a proposal.
   Agents get the rules through the [context door](#a-places-rules), of your personal drive alone: in a drive of several
   people they are kept and shown, and no agent follows them yet.
+- **Export as a bundle…** in a stone's menu writes the place and everything below it into an empty folder you choose, outside your
+  drives: a copy for others that any reader of OKF 0.3 understands. Each note is a page with the title, tags and dates the map
+  shows and with its text as it is, every other file is copied, and each folder gets a listing. Your rules for agents and pages
+  tagged `private` are in it too, and the dialog says how many of those there are. It names everything that is not in it, with
+  the reason. Nothing in the drive changes. It is in keeper's app window alone, and no program can ask for it.
 - **Leave out of the search…** in a stone's menu says how its folder is searched: in full, by its words or by its name.
   It deletes nothing; what it means is in [search.md](search.md#what-is-left-out).
 - **What you make waits in the inbox.** In a drive with an `inbox`, a new note and files you add from the map go to
@@ -294,8 +299,9 @@ place that knows this. To read them:
 
 | Who reads | How | What it gets |
 | --- | --- | --- |
-| the map, an export, any program | `graph.rules` with the place's node | `written`, the place's own, with its title and all its text; `others`, the titles of further rules that hold there; `file`, the `AGENTS.md` of its folder |
+| the map, any program | `graph.rules` with the place's node | `written`, the place's own, with its title and all its text; `others`, the titles of further rules that hold there; `file`, the `AGENTS.md` of its folder |
 | Rust beside the graph's rows | `ui::rules::read` over a `Graph` and an `Overlay` | the same |
+| an export | `ui::rules::scoped`, for each place it holds | every rule that is scoped to it |
 | an agent that is to follow them | the context door, `keeper-cli mcp --context` | `rules`, beside the node or the text it asked for |
 
 - `written` is absent where nobody wrote any and where they were taken away: the node is archived then and keeps its text and
@@ -312,6 +318,39 @@ folder of its file, and in the topics of its tags; a topic without rules leads o
 agent follows, its title is only a name. They come beside one node or a text: `context_focus` and the first page of a
 `context_map`, `context_read`, `context_expand` and `context_assemble`. They count to the bound of that answer: a rule that does
 not fit is named by its title without its text, and `context_focus` on its `place` gives all of it.
+
+### A bundle
+
+`graph.export` ([D-96](decisions.md)) is `keeper-graph/src/export.rs`: what there is and where it goes, which files can be had, then
+the writing. `export_page.rs` makes one page and `export_folder.rs` is all that touches the folder. The graph module links no OKF: it
+says what it needs of the format in `export_port.rs`, and `keeper-daemon/src/okf_files.rs` answers that with the reader and the
+writer of `keeper-ported` (`okf/write.rs` knows how a page, a listing and a log are written). No other code of keeper writes an
+`index.md` or a `log.md`, and a test holds it to that.
+
+| In the bundle | What it is |
+| --- | --- |
+| `<file>.md` | a text of the drive, in the folder it lies in and under its name there; or a node without a file, named after its title |
+| any other file | copied as it is |
+| `<file>.<ending>.md` | what the node of such a file says beyond its line in the listing; `resource` leads to the file |
+| `overview.md`, `type: Overview` | a folder's overview, its tags and its relations |
+| `Rules of ….md`, `type: Guidance` | the rules of a place |
+| `index.md` | a folder's listing: folders, pages, files, by priority and title. The root's says `okf_version: "0.3"` and is written last |
+| `log.md` | at the root: the days on which its pages changed, by the events this device holds; none, no file |
+
+| A key of keeper's | Says |
+| --- | --- |
+| `x-keeper-<relation>` | where a relation leads, for each kind OKF has no key for: `variant-of`, `about`, `target`, `guidance-scope`, a person's own |
+| `x-keeper-links-to` | a link of the map that the page's text does not make |
+| `x-keeper-<property>` | a property of the node that is no key of OKF: `priority`, `status`, a person's own |
+| `x-keeper-outside` | `true`: somebody else's text or file |
+| `x-keeper-generated` | who wrote the title, the sentence or the overview of a page whose text is somebody else's; `x-keeper-of` in it, and in `generated`, says which of them |
+| `x-keeper-file-<key>` | what the file has under a key of OKF in a shape its reader makes nothing of |
+| `x-keeper-verified` | what the file says of checks that do not hold, or that the graph does not know |
+| `x-keeper-overview`, `x-keeper-notes` | a longer text of the node, and what people wrote on it |
+
+A path keeper writes into the block starts with `/`, the root of the bundle. One the file has stays while it leads where it led, and
+one to something outside the bundle starts with `../`. To carry one more thing of a node, give it a key in `export_page.rs`; what the
+map or the drive keeps for itself is in `NOT_CARRIED` there.
 
 ### What stands for something outside keeper
 

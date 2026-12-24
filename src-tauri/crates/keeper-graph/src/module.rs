@@ -198,6 +198,8 @@ struct Inner {
     /// Which domains take the address of a place in a program
     /// ([`GraphModule::taking_programs`]); without it none does.
     programs: std::sync::OnceLock<TakesPrograms>,
+    /// OKF, where this composition exports ([`GraphModule::exporting`]).
+    okf: std::sync::OnceLock<Arc<dyn crate::ui::bundle::Okf>>,
     /// Where the socket's proposals are recorded, when this composition ties
     /// what was handed in ([`GraphModule::tying`]).
     hand_ins: std::sync::OnceLock<PathBuf>,
@@ -324,6 +326,7 @@ impl GraphModule {
                     live: std::sync::OnceLock::new(),
                     editor: std::sync::OnceLock::new(),
                     programs: std::sync::OnceLock::new(),
+                    okf: std::sync::OnceLock::new(),
                     hand_ins: std::sync::OnceLock::new(),
                 }),
             }),
@@ -346,6 +349,14 @@ impl GraphModule {
     #[must_use]
     pub fn taking_programs(self, takes: TakesPrograms) -> Self {
         let _ = self.facade.inner.programs.set(takes);
+        self
+    }
+
+    /// This composition with `graph.export` (D-96), which reads and writes the
+    /// format through `okf`. In any other, to anybody, there is no such operation.
+    #[must_use]
+    pub fn exporting(self, okf: Arc<dyn crate::ui::bundle::Okf>) -> Self {
+        let _ = self.facade.inner.okf.set(okf);
         self
     }
 
@@ -511,6 +522,13 @@ impl Module for GraphModule {
             let local = context.caller().is_local();
             async move { facade.edit_version(context.witness(), local, input).await }
         });
+        // `graph.export` reads who calls: nobody but the person at the window.
+        let facade = Arc::clone(f);
+        b.decide("graph.export", move |context, input| {
+            let facade = Arc::clone(&facade);
+            let local = context.caller().is_local();
+            async move { facade.export(context.witness(), local, input).await }
+        });
         let facade = Arc::clone(f);
         b.stream("graph.watch", move |context, input| {
             facade.watch(context.witness(), input)
@@ -555,6 +573,26 @@ async fn reading<T: serde::Serialize + Send + 'static>(
 /// bytes for a domain out of reach (E01-REQ-13).
 fn unknown_domain() -> OpError {
     OpError::new(ErrorCode::NotFound, "unknown_domain", "unknown_domain")
+}
+
+/// The bytes of an operation nobody has: what a caller is told of one that is not
+/// theirs to know of.
+fn unknown_operation() -> OpError {
+    OpError::new(
+        ErrorCode::NotFound,
+        "unknown_operation",
+        "no such operation, domain or entity",
+    )
+}
+
+/// How long `graph.export` works before it says how far it is.
+const EXPORT_TELLS: Duration = Duration::from_secs(1);
+const EXPORT_GONE: &str = "This export is over, or keeper was closed meanwhile. Look at the \
+     folder: with an index.md at its top it holds the whole bundle.";
+
+fn answered(export: api::GraphExportVm) -> Reply {
+    serde_json::to_value(export)
+        .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
 }
 
 /// Why `graph.edit` and `graph.propose`'s edit form refuse
@@ -1840,6 +1878,86 @@ impl GraphFacade {
             Ok(rules)
         })
         .await
+    }
+
+    /// `graph.export` (D-96): a collection as an OKF 0.3 bundle in a folder of this
+    /// computer. To everyone but the person at keeper's own window, the command
+    /// line among them, there is no such operation. It answers after a moment how
+    /// far it is, and goes on whether it is asked again or not.
+    pub async fn export(&self, _: &Decide, local: bool, input: api::Export) -> Reply {
+        use crate::ui::export::{self, Asked, Run};
+        let okf = self.inner.okf.get().filter(|_| self.at_the_window(local));
+        let okf = okf.ok_or_else(unknown_operation)?;
+        let (id, run) = match input.run {
+            Some(id) => {
+                let run = export::asked_again(&id)
+                    .ok_or_else(|| OpError::new(ErrorCode::NotFound, "unknown_run", EXPORT_GONE))?;
+                (id, run)
+            }
+            None => {
+                let (binding, source) = self.bound(&input.target)?;
+                let server = binding.server.clone();
+                let kinds = self.inner.editor.get();
+                let asked = Asked {
+                    kind: kinds.and_then(|kinds| kinds(&server, &source.database)),
+                    source,
+                    server,
+                    state: self.inner.config.state.clone(),
+                    collection: input.collection,
+                    documents: self.inner.documents,
+                    files: self.inner.texts.clone(),
+                    okf: Arc::clone(okf),
+                };
+                let folder = input.folder.clone();
+                let looked = tokio::task::spawn_blocking(move || {
+                    export::admit(&asked, &folder).map(|chosen| (asked, chosen))
+                });
+                let looked = looked.await.map_err(|error| {
+                    OpError::new(ErrorCode::Internal, "internal", error.to_string())
+                })?;
+                let (asked, chosen) = match looked {
+                    Ok(started) => started,
+                    Err(sentence) => {
+                        return answered(api::GraphExportVm {
+                            sentence,
+                            folder: input.folder,
+                            ..api::GraphExportVm::default()
+                        })
+                    }
+                };
+                let run = Arc::new(Run::of(chosen.path.clone()));
+                let Some(id) = export::under_way(Arc::clone(&run)) else {
+                    return answered(api::GraphExportVm {
+                        sentence: export::AT_WORK.to_owned(),
+                        folder: input.folder,
+                        ..api::GraphExportVm::default()
+                    });
+                };
+                let own = Arc::clone(&run);
+                tokio::spawn(async move {
+                    let at_work = Arc::clone(&own);
+                    let work = move || export::export(&asked, &chosen, &at_work);
+                    let done = tokio::task::spawn_blocking(work).await;
+                    own.end(done.unwrap_or_else(|_| {
+                        own.stopped("something in keeper went wrong", Vec::new())
+                    }));
+                });
+                (id, run)
+            }
+        };
+        let ended = run.ended.notified();
+        tokio::pin!(ended);
+        ended.as_mut().enable();
+        if run.answer().is_none() {
+            let _ = tokio::time::timeout(EXPORT_TELLS, ended).await;
+        }
+        match run.answer() {
+            Some(done) => {
+                export::told(&id);
+                answered(done)
+            }
+            None => answered(run.now(&id)),
+        }
     }
 
     /// `graph.watch` (RJ/AD-3, KD/AD-9): a tick after each commit that
