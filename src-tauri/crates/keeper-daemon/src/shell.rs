@@ -586,6 +586,20 @@ impl ShellLink {
         sent.armed = false;
         answer.map(|_| ()).map_err(|_| window_closed())
     }
+
+    /// Deliver one verified `window.show` event to the attached shell (CV/AD-7).
+    pub async fn window_show(
+        &self,
+        event: &keeper_daemon_api::WindowShowEvent,
+    ) -> Result<(), OpError> {
+        let call_id = ulid::Ulid::new().to_string();
+        let (tx, rx) = oneshot::channel();
+        let frame = json!({"type": "window_show", "call_id": call_id, "event": event});
+        let mut sent = self.send(None, &call_id, Waiter::Call(tx), &frame)?;
+        let answer = rx.await.unwrap_or_else(|_| Err(window_closed()));
+        sent.armed = false;
+        answer.map(|_| ()).map_err(|_| window_closed())
+    }
 }
 
 /// A frame sent and not yet answered: dropped before its answer, it tells

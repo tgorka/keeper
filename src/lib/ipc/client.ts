@@ -1164,6 +1164,21 @@ export async function linkListen(
   return await invoke<LinkTargetVm | null>("link_listen", { channel });
 }
 
+/**
+ * Listen for verified `window.show` events (CV/AD-7): the main window only.
+ * Answers the latest pending event if one arrived before listening, once.
+ */
+export async function windowShowListen(
+  onShow: (event: import("@/lib/links/agent-show").WindowShowEvent) => void,
+): Promise<import("@/lib/links/agent-show").WindowShowEvent | null> {
+  const channel = new Channel<import("@/lib/links/agent-show").WindowShowEvent>();
+  channel.onmessage = onShow;
+  return await invoke<import("@/lib/links/agent-show").WindowShowEvent | null>(
+    "window_show_listen",
+    { channel },
+  );
+}
+
 /** What {@link journeyOpenWindow} did: built the node's window, or showed the one already open. */
 export type JourneyWindowOpened = "opened" | "focused";
 

@@ -32,7 +32,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "61f0de88b8b1364d2632594da1b0c2400e86f59e22e75f9d95297752b59a775e";
+export const CATALOGUE_DIGEST = "c13f0eb3fce8d3fa10d078a3ce425285940db99455375488c084f48580c63ca9";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -5790,6 +5790,48 @@ export type WindowNext = {
 };
 
 /**
+ * `window.show`'s input (CV/AD-7): one domain (`target`) and **exactly one**
+ * of `node`, `path`, `search` or `cypher`.
+ */
+export type WindowShowInput = {
+  /**
+   * A read-only openCypher query to place in the composer and run for
+   * `target`.
+   */
+  cypher?: string | null;
+  /**
+   * A graph node id in `target` to show in the window.
+   */
+  node?: string | null;
+  /**
+   * A plain relative file or folder path in one of `target`'s drives.
+   */
+  path?: string | null;
+  /**
+   * Plain search text to put into the search bar for `target` (data only;
+   * never run as a bar command).
+   */
+  search?: string | null;
+  /**
+   * The domain to show in keeper's window (`{ server, domain }`).
+   */
+  target: WirePair;
+};
+
+/**
+ * `window.show`'s one output (C3-REQ-07, CV/AD-7): `{"status":"shown"}` alone.
+ */
+export type WindowShowOutput = {
+  status: WindowShowStatus;
+};
+
+/**
+ * What `window.show` answers: always `"shown"`, never a title, count, row or
+ * whether the window came forward.
+ */
+export type WindowShowStatus = "shown";
+
+/**
  * `window.subscribe`'s input: one of the window's streams, by its name,
  * with its arguments.
  */
@@ -6798,6 +6840,12 @@ export interface CoreOperations {
     effect: "secret";
     input: WindowNext;
     output: WindowItems;
+  };
+  "window.show": {
+    kind: "command";
+    effect: "present";
+    input: WindowShowInput;
+    output: WindowShowOutput;
   };
   "window.subscribe": {
     kind: "command";

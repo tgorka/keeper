@@ -841,3 +841,10 @@ change = "added"
 reviewer = "graph-modules E06 S5, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
 reason = "write (D-92): the rules of one place, whole, blank to take them away, as the edit set_rules of graph.edit, which has no room to describe it: one change over one Guidance node scoped to that place alone, its content and its one guidance_scope edge; at most 8000 characters; before, what they said when they were read, refuses a text written over another one. A program's is a proposal in every write mode but refuse, apply included, whatever it is written on and before the replica is asked (wire_gate rules_gate: ProposeOnly gated_kind:Guidance), by this name, as graph.edit and inside graph.propose alike; to_proposal forwards the edit, which graph.propose plans; the reviewers, the expiry and the caps are graph.propose's; Settings shows the whole text; wire_forbid []"
 sha256 = "2b9b0a27e29e1fb200392bb38d982d72a6508143da9af51f8218b4c1224c1f3d"
+
+[[classified]]
+id = "window.show"
+change = "added"
+reviewer = "conversations E03 S2 (CV/AD-7, amending D-51), Gemini Neon implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "present (CV/AD-7, C3-REQ-06..09): shows one node, file path, plain search or read-only Cypher query of one listed domain at /target in keeper's window on this device; answers only {status: \"shown\"} — never a result set, title or count; runs only while wire.surfaces is on, on this device's app or daemon listener, never on serve, never through the web door, and never as a proposal (proposal \"none\"); out-of-reach domain, missing node/path or entity in another domain answer the same NOT_FOUND (unknown_domain) with uniform rate reservation and timing floor; Cypher is gated by graph.cypher check:true (read-only); wire_refuse checks exactly one of node/path/search/cypher; foreground bringing shares open_window's rate bucket"
+sha256 = "4085662895189619051d3c3b3d95154d3643b09c91c1fee7b93c5862faf29727"

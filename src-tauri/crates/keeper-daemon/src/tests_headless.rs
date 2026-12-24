@@ -1260,14 +1260,18 @@ async fn the_composition_is_the_bound_list_and_wire() {
             continue;
         }
         if let Some(name) = spec.id.strip_prefix("window.") {
-            assert!(
-                matches!(
-                    spec.effect,
-                    keeper_runtime_api::Effect::Decide | keeper_runtime_api::Effect::Secret
-                ),
-                "{} is the person's",
-                spec.id
-            );
+            if spec.id == keeper_daemon_api::WINDOW_SHOW {
+                assert_eq!(spec.effect, keeper_runtime_api::Effect::Present);
+            } else {
+                assert!(
+                    matches!(
+                        spec.effect,
+                        keeper_runtime_api::Effect::Decide | keeper_runtime_api::Effect::Secret
+                    ),
+                    "{} is the person's",
+                    spec.id
+                );
+            }
             assert!(!name.contains("window") && !name.contains("focus"));
             continue;
         }

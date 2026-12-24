@@ -260,6 +260,8 @@ mod core_ipc;
 // D1.3): resolved through `link.resolve` as the person, then only navigated
 // to; on every target, as the deep link is.
 mod link_ipc;
+// `window.show` delivery to keeper's main window (CV/AD-7).
+mod window_show_ipc;
 // The logs of the person's devices, for keeper's app window alone (D-94).
 mod log_ipc;
 // A node of the river map in its own keeper window (journey E02 S4, RJ/AD-8):

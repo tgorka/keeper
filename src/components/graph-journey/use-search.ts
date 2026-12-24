@@ -477,7 +477,7 @@ export function useSearch(
     (next: SearchQuestion) => {
       settle();
       const commands = shellRegistryStore.getState().registry?.commands ?? [];
-      if (next.how !== "cypher" && isCommandInput(next.text, commands)) {
+      if (next.how !== "cypher" && next.literal !== true && isCommandInput(next.text, commands)) {
         setAsked(null);
         return;
       }
@@ -529,10 +529,17 @@ export function useSearch(
       const now = latest.current.question;
       const next = placed({ ...now, ...part });
       const typed = part.text !== undefined && part.text !== now.text;
+      // Once the person edits text, any agent-supplied literal guard clears.
+      if (typed && part.literal === undefined) next.literal = undefined;
       // A sentence says the query it came with, no other.
       if (typed && part.sentence === undefined) next.sentence = null;
       if (typed && next.text.trim() === "") read.current = false;
-      const clause = typed && next.how !== "cypher" && !read.current && CLAUSE.exec(next.text);
+      const clause =
+        typed &&
+        next.how !== "cypher" &&
+        next.literal !== true &&
+        !read.current &&
+        CLAUSE.exec(next.text);
       if (clause) {
         const [from, before, word] = clause;
         const to = before + word.toUpperCase();
@@ -543,7 +550,7 @@ export function useSearch(
       if (typed && now.how === "cypher" && (whole || part.sentence != null)) displace(next.text);
       setQuestion(next);
       const commands = shellRegistryStore.getState().registry?.commands ?? [];
-      if (next.how !== "cypher" && isCommandInput(next.text, commands)) {
+      if (next.how !== "cypher" && next.literal !== true && isCommandInput(next.text, commands)) {
         // Commands and unknown commands never reach `graph.search` (C3-REQ-05).
         settle();
         return;

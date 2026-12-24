@@ -10922,6 +10922,17 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
   // KD/AD-8: no OS hands the browser rig a `keeper://` link: the channel is kept by nothing and
   // no target waits for the webview.
   link_listen: () => null,
+  // CV/AD-7: keep the channel so the browser rig or a smoke check can drive `window.show` via
+  // `window.__keeperMockAgentShow(event)`.
+  window_show_listen: (payload) => {
+    const channel = payload.channel as { onmessage?: (event: unknown) => void } | undefined;
+    if (channel !== undefined) {
+      (
+        window as unknown as { __keeperMockAgentShow?: (event: unknown) => void }
+      ).__keeperMockAgentShow = (event: unknown) => channel.onmessage?.(event);
+    }
+    return null;
+  },
   // Journey E02 S4: the browser rig has no second keeper window, so a node's window is a tab of
   // the journey entry at its link, as the extension's would be.
   journey_open_window: (payload) => {

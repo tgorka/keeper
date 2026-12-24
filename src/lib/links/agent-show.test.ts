@@ -1,0 +1,159 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  agentShowByBadge,
+  agentShowByLabel,
+  agentShowStore,
+  agentShowSummary,
+  isUserTyping,
+  registerRiverShowHost,
+  resetAgentShowForTest,
+  type WindowShowEvent,
+} from "@/lib/links/agent-show";
+import { filesTargetStore } from "@/lib/stores/files-target";
+import { type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
+
+function nodeEvent(
+  overrides: Partial<Extract<WindowShowEvent, { kind: "node" }>> = {},
+): WindowShowEvent {
+  return {
+    seq: 1,
+    server: "https://hq.example",
+    domain: "alpha",
+    by: "mcp",
+    bringForward: true,
+    kind: "node",
+    node: "n-1",
+    ...overrides,
+  };
+}
+
+describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
+  beforeEach(() => {
+    resetAgentShowForTest();
+    primaryViewStore.setState({ view: "inbox" });
+    filesTargetStore.setState({ target: null });
+    document.body.innerHTML = "";
+  });
+
+  afterEach(() => {
+    resetAgentShowForTest();
+    document.body.innerHTML = "";
+  });
+
+  it("labels who showed this strictly from keeper's WindowShowBy", () => {
+    expect(agentShowByBadge("mcp")).toBe("Agent (MCP)");
+    expect(agentShowByBadge("cli")).toBe("Program (CLI)");
+    expect(agentShowByLabel("mcp")).toBe("an agent (MCP)");
+    expect(agentShowByLabel("cli")).toBe("a local program (CLI)");
+    expect(agentShowSummary(nodeEvent())).toBe("an item in alpha");
+  });
+
+  it("keeps original place across several calls in a row and returns in one press", () => {
+    const snapshots: unknown[] = [];
+    const restored: unknown[] = [];
+    let currentRiver = { focus: "person-stone", selection: "row-42" };
+
+    const unreg = registerRiverShowHost({
+      snapshot: () => {
+        snapshots.push(currentRiver);
+        return currentRiver;
+      },
+      restore: (snap) => {
+        restored.push(snap);
+      },
+    });
+
+    primaryViewStore.setState({ view: "journey" as PrimaryView });
+    agentShowStore.getState().receive(nodeEvent({ seq: 1, node: "n-1" }));
+    expect(agentShowStore.getState().active).toMatchObject({ seq: 1, node: "n-1" });
+    expect(snapshots).toHaveLength(1);
+
+    // Second and third calls in a row: latest wins, original returnTo is preserved.
+    currentRiver = { focus: "n-1", selection: "" };
+    agentShowStore.getState().receive({
+      seq: 2,
+      server: "https://hq.example",
+      domain: "alpha",
+      by: "mcp",
+      bringForward: true,
+      kind: "search",
+      query: "/help :: query",
+    });
+    agentShowStore.getState().receive({
+      seq: 3,
+      server: "https://hq.example",
+      domain: "alpha",
+      by: "cli",
+      bringForward: true,
+      kind: "path",
+      path: "docs/plan.md",
+      drive: "notes",
+      folder: "docs",
+      entryId: "e-1",
+    });
+
+    expect(agentShowStore.getState().active).toMatchObject({ seq: 3, kind: "path" });
+    expect(primaryViewStore.getState().view).toBe("files");
+    expect(filesTargetStore.getState().target).toMatchObject({
+      domain: "alpha",
+      drive: "notes",
+      folder: "docs",
+      entryId: "e-1",
+    });
+    // Original snapshot was taken only once, before the first agent show.
+    expect(snapshots).toHaveLength(1);
+
+    // One press on Back returns to the person's original view and river state.
+    agentShowStore.getState().goBack();
+    expect(primaryViewStore.getState().view).toBe("journey");
+    expect(agentShowStore.getState().active).toBeNull();
+    expect(restored).toEqual([{ focus: "person-stone", selection: "row-42" }]);
+    unreg();
+  });
+
+  it("never interrupts someone typing: waits quietly with a sign and keeps focus", () => {
+    const input = document.createElement("input");
+    input.value = "unsaved reply";
+    document.body.appendChild(input);
+    input.focus();
+    expect(isUserTyping()).toBe(true);
+
+    agentShowStore.getState().receive(nodeEvent({ seq: 1, bringForward: true }));
+
+    expect(agentShowStore.getState().active).toBeNull();
+    expect(agentShowStore.getState().waiting).toMatchObject({ seq: 1, node: "n-1" });
+    expect(primaryViewStore.getState().view).toBe("inbox");
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe("unsaved reply");
+  });
+
+  it("waits quietly when bringForward is false (foreground rate reached)", () => {
+    const onShow = vi.fn();
+    const unsub = agentShowStore.subscribe((s) => {
+      if (s.active !== null) onShow(s.active);
+    });
+
+    agentShowStore.getState().receive(nodeEvent({ seq: 1, bringForward: false }));
+    expect(agentShowStore.getState().active).toBeNull();
+    expect(agentShowStore.getState().waiting).toMatchObject({ seq: 1, bringForward: false });
+    expect(onShow).not.toHaveBeenCalled();
+
+    // Person chooses Show on the waiting sign: now it applies.
+    const waiting = agentShowStore.getState().waiting;
+    expect(waiting).not.toBeNull();
+    if (waiting !== null) {
+      agentShowStore.getState().apply(waiting);
+    }
+    expect(agentShowStore.getState().waiting).toBeNull();
+    expect(agentShowStore.getState().active).toMatchObject({ seq: 1 });
+    expect(primaryViewStore.getState().view).toBe("journey");
+    unsub();
+  });
+
+  it("ignores stale or duplicate sequence numbers", () => {
+    agentShowStore.getState().receive(nodeEvent({ seq: 5, node: "n-5" }));
+    agentShowStore.getState().receive(nodeEvent({ seq: 4, node: "n-4" }));
+    agentShowStore.getState().receive(nodeEvent({ seq: 5, node: "n-dup" }));
+    expect(agentShowStore.getState().active).toMatchObject({ seq: 5, node: "n-5" });
+  });
+});
