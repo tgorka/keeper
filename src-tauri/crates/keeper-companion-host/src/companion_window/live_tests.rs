@@ -155,7 +155,9 @@ impl Desk {
             },
             _failure: OnFailure(home.clone()),
             home,
-            // The one `companion_ipc` ends: a test is a process of its own.
+            // Shared per-process instance that `Desk::person` ends via
+            // `self.windows.disconnected` / `self.windows.connected` (each live
+            // test runs in its own process).
             windows: &WINDOWS,
             origin: origin.to_owned(),
             first: AtomicBool::new(true),

@@ -317,9 +317,10 @@ why (`docs/android.md` has the whole list):
 
 ## Audited `unsafe` FFI inventory
 
-Policy (2026-07-11): `unsafe_code` stays denied workspace-wide; the `keeper` shell crate may
-carry function-level, audited `#[allow(unsafe_code)]` exceptions for platform FFI with no
-safe binding. The graph worker `keeper-graph-query` carries exactly the eleven below (OD-1).
+Policy (2026-07-11): `unsafe_code` stays denied workspace-wide; the `keeper` shell crate and
+the desktop-only `keeper-companion-host` crate may carry function-level, audited
+`#[allow(unsafe_code)]` exceptions for platform FFI with no safe binding. The graph worker
+`keeper-graph-query` carries exactly the eleven below (OD-1).
 Current inventory:
 
 ### Graph worker `keeper-graph-query` (OD-1; story 110.5)
