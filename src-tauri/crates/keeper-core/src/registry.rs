@@ -1210,7 +1210,13 @@ fn ensure_sealed_outbox(conn: &Connection) -> Result<(), CoreError> {
         )",
     )
     .map_err(|e| CoreError::Internal(format!("could not ensure sealed outbox schema: {e}")))?;
-    // A build between marked them where they were.
+    move_sealed_outbox_rows(conn)
+}
+
+/// Move any `outbox` or `thread_outbox` rows marked `stuck = 'not encrypted'` by an
+/// earlier build into `sealed_outbox`. Uses a read-only `EXISTS` probe first so empty
+/// or already-migrated outboxes never take a SQLite write lock.
+fn move_sealed_outbox_rows(conn: &Connection) -> Result<(), CoreError> {
     let failed = |e| CoreError::Internal(format!("could not move what is held back: {e}"));
     let marked = "stuck = 'not encrypted'";
     let there = format!(
@@ -4612,6 +4618,7 @@ fn list_held(
     params: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<OutboxRow>, CoreError> {
     let conn = open(data_dir)?;
+    move_sealed_outbox_rows(&conn)?;
     let mut stmt = conn
         .prepare(&format!("{select} ORDER BY held_at_ts ASC"))
         .map_err(|e| CoreError::Internal(format!("could not prepare outbox list: {e}")))?;
