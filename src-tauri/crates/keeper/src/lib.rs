@@ -107,6 +107,7 @@ mod note_protocol;
 // twins in `ipc` so the handler list is identical on every target. Whether
 // the phone *renders* notes is `CapabilitiesVm.notes` — Story 66.4's.
 mod notes_ipc;
+mod notes_nodes;
 mod notes_vault;
 #[cfg(desktop)]
 mod notes_window;
@@ -1901,6 +1902,7 @@ pub fn run_with(mode: Mode) {
                 notes_ipc::notes_save,
                 notes_ipc::notes_rename,
                 notes_ipc::notes_set_flag,
+                notes_ipc::notes_set_fields,
                 notes_ipc::notes_set_order,
                 notes_ipc::notes_delete_plan,
                 notes_ipc::notes_delete,

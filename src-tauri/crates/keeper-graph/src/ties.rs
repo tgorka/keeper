@@ -196,6 +196,7 @@ pub(super) fn plan(
                     text: None,
                     target: None,
                     written: false,
+                    said: None,
                 };
                 let added = add(graph, overlay, &asked, mint)?;
                 let placed = added.ops;

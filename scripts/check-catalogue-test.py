@@ -388,6 +388,18 @@ def main():
         run_check(root, one_base, False, 'oneOf[op="add_tag"]/expected_revision', "oneOf newly required RED")
         one_of(lambda branches: branches[1]["properties"]["expected_revision"].update(type="string"))
         run_check(root, one_base, False, "type changed", "oneOf narrowed nullable RED")
+        # The same constant without the type beside it is the same; a text
+        # narrowed to one is not, and neither is another constant.
+        typed = change_op("graph.enqueue")
+        branch = typed["input"]["properties"]["ops"]["items"]["oneOf"][0]
+        branch["properties"]["title"] = {"const": "x", "type": "string"}
+        typed_base = Path(temporary) / "typed-base.json"
+        typed_base.write_text(json.dumps({"operations": [typed]}), encoding="utf-8")
+        one_of(lambda branches: branches[0]["properties"].update(title={"const": "x"}))
+        run_check(root, typed_base, True, "passed (1 operations)", "constant without its type GREEN")
+        run_check(root, one_base, False, "title type changed", "field narrowed to a constant RED")
+        one_of(lambda branches: branches[0]["properties"].update(title={"const": "y"}))
+        run_check(root, typed_base, False, "title type changed", "another constant RED")
         one_of(lambda branches: branches.pop(1))
         run_check(root, one_base, False, 'input variant removed: /ops/-/oneOf[op="add_tag"]', "oneOf variant removed RED")
 

@@ -6,10 +6,12 @@ use std::cell::Cell;
 
 use keeper_graph_protocol::candidate::{apply, Stamp, State, Verdict, MAX_CONTAINMENT_EDGES};
 use keeper_graph_protocol::change::{Change, ChangeOp};
-use keeper_graph_protocol::vocabulary::EntityType;
+use keeper_graph_protocol::delta::Op;
+use keeper_graph_protocol::vocabulary::{EntityType, Operation};
 use keeper_graph_protocol::wire::{
     decode_content, decode_edge, decode_history, decode_node, image_ok,
 };
+use keeper_graph_protocol::worker::EventFrame;
 use keeper_graph_protocol::Refusal;
 use serde_json::{json, Map, Value};
 
@@ -175,6 +177,47 @@ fn an_inspected_node_outside_the_node_rules_is_refused() {
             "{field}"
         );
     }
+}
+
+/// graph-modules E07 S3: a node with the address of a place in a program is
+/// read as an event's after-image and as an inspected node. The keeper
+/// released before the kind refuses both (D-79), so its copy of the domain's
+/// graph ends before such an event.
+#[test]
+fn an_event_with_the_address_of_a_place_in_a_program_is_read() {
+    let node = |locator: &str| {
+        let mut image = node_image();
+        image.insert("kind".into(), json!("Resource"));
+        image.insert(
+            "properties".into(),
+            json!({"$locator": {"kind": "program", "management": "external", "locator": locator,
+                                "selector": null, "version": null, "format": null}}),
+        );
+        image
+    };
+    let event = |locator: &str| {
+        let mut image = node(locator);
+        image.remove("tags");
+        let op = Op {
+            ordinal: 0,
+            entity_type: EntityType::Node,
+            entity_id: P.to_owned(),
+            operation: Operation::Create,
+            before_revision: None,
+            after_revision: Some("2".to_owned()),
+            before_value: None,
+            after_value: Some(Value::Object(image)),
+        };
+        EventFrame::new(1, X, &"a".repeat(64), &[op]).check(1)
+    };
+    let address = "obsidian://open?vault=a&file=b";
+    assert_eq!(event(address), Ok(()));
+    assert!(decode_node(P, vec![node(address)]).is_ok_and(|v| v.is_some()));
+    assert_eq!(event("javascript:a"), Err(Refusal::InvalidChange));
+    assert_eq!(
+        decode_node(P, vec![node("javascript:a")]),
+        Err(Refusal::UnsupportedVersion)
+    );
 }
 
 #[test]

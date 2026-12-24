@@ -12,6 +12,8 @@ runs `locator`, `selector` and `credential_ref` through
 and fails when
 
 - an ADMITTED vector yields a credential in either parser, or
+- Node reads the scheme of an ADMITTED `program` address as another than the one that stands in it,
+  or as one of `program_refused_schemes`, or
 - a vector in `CONFIRMED` (a known bypass) is admitted or yields no credential in either parser
   (so each listed refusal is a real attack, not a strawman).
 
@@ -66,6 +68,11 @@ CONFIRMED = {
     'url-query-value-at-userinfo', 'url-fragment-value-at-userinfo',
     'dsn-oauth-client-secret', 'url-query-plus-key', 'url-query-api-key',
     'credential-ref-userinfo',
+    # graph-modules E07 S3: the address of a place in a program.
+    'program-query-token', 'program-query-token-encoded', 'program-query-token-second',
+    'program-query-token-upper', 'program-query-key-not-plain', 'program-fragment-token',
+    'program-fragment-after-query-token', 'program-userinfo', 'program-userinfo-user-only',
+    'program-query-sig', 'program-query-sig-upper', 'program-query-api-key',
 }
 
 
@@ -118,7 +125,8 @@ const out = texts.map((text) => {
     try { url = base === undefined ? new URL(text) : new URL(text, base); } catch { continue; }
     const keys = [...url.searchParams.keys()];
     if (url.hash) keys.push(...new URLSearchParams(url.hash.slice(1)).keys());
-    seen.push({ base: base ?? null, username: url.username, password: url.password, keys });
+    const { protocol, username, password } = url;
+    seen.push({ base: base ?? null, protocol, username, password, keys });
   }
   return seen;
 });
@@ -141,9 +149,15 @@ def url_secret(key):
     return folded in URL_SECRETS or bool(SECRET_SUFFIX.search(bare))
 
 
+def expand(entry):
+    fill = entry.get('fill')
+    return entry['json'].replace('{FILL}', fill['text'] * fill['count'], 1) if fill else entry['json']
+
+
 def main():
     corpus = json.loads(VECTORS.read_text())
     entries = corpus['locators']
+    refused_schemes = set(corpus['program_refused_schemes'])
     ids = [e['id'] for e in entries]
     missing = CONFIRMED - set(ids)
     if missing:
@@ -152,19 +166,21 @@ def main():
     rows = []
     for entry in entries:
         try:
-            envelope = json.loads(entry['json'])
+            envelope = json.loads(expand(entry))
         except ValueError:
             envelope = None
         texts = [envelope[f] for f in FIELDS
                  if isinstance(envelope, dict) and isinstance(envelope.get(f), str)]
-        rows.append((entry, texts))
-    flat = [t for _, texts in rows for t in texts]
+        program = isinstance(envelope, dict) and envelope.get('kind') == 'program'
+        rows.append((entry, texts, envelope.get('locator') if program else None))
+    flat = [t for _, texts, _ in rows for t in texts]
     parsed = iter(node(flat))
     pq = libpq()
     failures = []
     confirmed = 0
-    for entry, texts in rows:
+    for entry, texts, program in rows:
         findings = []
+        admitted = 'refusal' not in entry
         for text in texts:
             values = pq(text)
             if values:
@@ -174,7 +190,10 @@ def main():
                 if seen['username'] or seen['password']:
                     findings.append(f'{where} userinfo')
                 findings += [f'{where} key {k!r}' for k in seen['keys'] if url_secret(k)]
-        admitted = 'refusal' not in entry
+                scheme = seen['protocol'].removesuffix(':')
+                if admitted and text == program and (scheme in refused_schemes
+                                                     or scheme != text.partition(':')[0]):
+                    failures.append(f"{entry['id']}: admitted, but Node reads the scheme {scheme!r}")
         listed = entry['id'] in CONFIRMED
         if admitted and findings:
             failures.append(f"{entry['id']}: admitted, but a real parser reads {findings}")

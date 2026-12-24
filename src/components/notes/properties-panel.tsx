@@ -75,7 +75,7 @@
  * instead of somewhere to copy.
  */
 import { Copy, FolderOpen, MoreHorizontal, Play, Plus, Video } from "lucide-react";
-import { Fragment, useEffect, useId, useRef, useState } from "react";
+import { Fragment, type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { TagCombobox } from "@/components/notes/tag-combobox";
 import { namesTag } from "@/components/tags/tag-match";
 import { Button } from "@/components/ui/button";
@@ -96,6 +96,8 @@ import { Switch } from "@/components/ui/switch";
 import { IconHint } from "@/components/ui/tooltip";
 import { logFailure, sayFailure } from "@/lib/failure";
 import {
+  type NoteFieldsReq,
+  type NoteNodeVm,
   type NoteWriteVm,
   notesFieldVocabulary,
   notesSave,
@@ -675,6 +677,15 @@ interface NoteAddress {
    * that job.
    */
   rename?: ((title: string) => Promise<void>) | null;
+  /**
+   * What the note's node says, for a note in a drive. Its title, description,
+   * tags and dates are shown from here and set through {@link setFields}: no
+   * byte of the file changes for them, and what the block says of the same is
+   * not shown. Null for a note whose file says them.
+   */
+  node?: NoteNodeVm | null;
+  /** Set fields of the node, in one change. Rejects with keeper's own sentence. */
+  setFields?: ((fields: Partial<NoteFieldsReq>) => Promise<void>) | null;
   file?: never;
 }
 
@@ -685,6 +696,8 @@ interface FileAddress {
   subscriptionId?: never;
   baseRev?: never;
   onSaved?: never;
+  node?: never;
+  setFields?: never;
 }
 
 export type PropertiesPanelProps =
@@ -802,7 +815,9 @@ export function PropertiesPanel(props: PropertiesPanelProps) {
   // match wins, and identity is what the grid compares below: a hand-edited
   // block can carry `tags:` twice, and two rows both claiming to be the tag row
   // would write to two spans, the second landing on offsets the first moved.
-  const tagsEntry = parsed.entries.find((entry) => entry.key === TAGS_KEY && !entry.nested) ?? null;
+  const node = props.node ?? null;
+  const entries = node === null ? parsed.entries : parsed.entries.filter((entry) => !onNode(entry));
+  const tagsEntry = entries.find((entry) => entry.key === TAGS_KEY && !entry.nested) ?? null;
 
   // Resolved by session id, once per note: the id is the handle that survives
   // a Story 40.4 retitle, so this answers "where is this recording NOW" while
@@ -859,10 +874,31 @@ export function PropertiesPanel(props: PropertiesPanelProps) {
       });
   };
 
+  /** Set `fields` of the note's node: the same funnel's other end, which writes no file. */
+  const set = async (fields: Partial<NoteFieldsReq>): Promise<void> => {
+    try {
+      await props.setFields?.(fields);
+      setFailure(null);
+    } catch (error: unknown) {
+      logFailure("properties.setFields")(error);
+      setFailure(refusalSentence(error, NODE_WRITE_FAILED));
+    }
+  };
+
   if (parsed.unparsed) {
     const preview = truncateGraphemes(frontmatter, UNPARSED_PREVIEW_GRAPHEMES);
     return (
       <section aria-label={PROPERTIES_LABEL} className="border-b px-3 py-2 text-xs">
+        {node === null ? null : (
+          <div
+            ref={keyColumn.containerRef}
+            className={cn(COLUMN_GRID_CLASS, "items-start gap-y-1 pb-2")}
+            style={keyColumn.gridStyle(NODE_ROWS)}
+          >
+            <NodeProperties node={node} sessionId={sessionId} onSet={set} />
+            <ColumnResizer {...keyColumn.resizerProps} seam="self" />
+          </div>
+        )}
         <p className="text-muted-foreground">
           This note's properties can't be parsed, so keeper is showing them exactly as they are on
           disk rather than rewriting them.
@@ -873,6 +909,11 @@ export function PropertiesPanel(props: PropertiesPanelProps) {
             <FullValueButton name={UNPARSED_BLOCK_LABEL} value={frontmatter} monospace />
           )}
         </div>
+        {failure === null ? null : (
+          <p role="alert" className="text-destructive">
+            {failure}
+          </p>
+        )}
       </section>
     );
   }
@@ -888,9 +929,12 @@ export function PropertiesPanel(props: PropertiesPanelProps) {
       <div
         ref={keyColumn.containerRef}
         className={cn(COLUMN_GRID_CLASS, "items-start gap-y-1")}
-        style={keyColumn.gridStyle(parsed.entries.length + (tagsEntry === null ? 1 : 0))}
+        style={keyColumn.gridStyle(
+          entries.length + (node === null ? (tagsEntry === null ? 1 : 0) : NODE_ROWS),
+        )}
       >
-        {parsed.entries.map((entry) => {
+        {node === null ? null : <NodeProperties node={node} sessionId={sessionId} onSet={set} />}
+        {entries.map((entry) => {
           // A recording note's own two path keys get actions; a `files:` key in
           // somebody else's note is somebody else's list, and stays a control.
           const isRecordingPathKey = entry.key === RECORDING_KEY || entry.key === FILES_KEY;
@@ -905,7 +949,7 @@ export function PropertiesPanel(props: PropertiesPanelProps) {
                   <RecordingPaths entry={entry} targets={targets} canReveal={canReveal} />
                 ) : entry === tagsEntry ? (
                   <TagsProperty
-                    entry={entry}
+                    items={tagsOf(entry)}
                     sessionId={sessionId}
                     onChange={(tags) =>
                       write(spliceProperty(frontmatter, entry, serialiseTags(tags, entry)))
@@ -933,14 +977,14 @@ export function PropertiesPanel(props: PropertiesPanelProps) {
             the key on the first tag — a person editing tags should not have to
             know that "tags" is the name of a frontmatter field, type it into
             the generic Add-a-property box and only then get the chooser. */}
-        {tagsEntry === null && (
+        {node === null && tagsEntry === null && (
           <Fragment key={TAGS_KEY}>
             <div className="col-start-1 min-w-0 pr-2 text-muted-foreground">
               <OverflowValue name={PROPERTY_NAME_LABEL} value={TAGS_KEY} />
             </div>
             <div className="col-start-3 flex min-w-0 items-start gap-2 pl-2">
               <TagsProperty
-                entry={null}
+                items={[]}
                 sessionId={sessionId}
                 onChange={(tags) =>
                   write(
@@ -980,8 +1024,13 @@ export function PropertiesPanel(props: PropertiesPanelProps) {
           variant="ghost"
           disabled={newKey.trim() === ""}
           onClick={() => {
-            write(addProperty(frontmatter, newKey.trim(), ' ""'));
+            const key = newKey.trim();
             setNewKey("");
+            if (node !== null && NODE_KEYS.has(key)) {
+              setFailure(`“${key}” is set above: this note keeps it in the drive's map.`);
+              return;
+            }
+            write(addProperty(frontmatter, key, ' ""'));
           }}
         >
           Add
@@ -1612,12 +1661,131 @@ export function recordingsTagRefusal(tag: string): string {
   );
 }
 
+/**
+ * The keys whose values live on the note's node (graph-modules E06 S3): not
+ * shown from the block of a note that has one, and never written there.
+ */
+const NODE_KEYS = new Set(["title", "description", TAGS_KEY, "tag", "created", "updated"]);
+
+/** Whether the note's node says what `entry` says; an indented map is nobody's title. */
+function onNode(entry: PropertyEntry): boolean {
+  return NODE_KEYS.has(entry.key) && !entry.nested;
+}
+
+/** The rows {@link NodeProperties} draws. */
+const NODE_ROWS = 5;
+
+/** Where keeper said no reason of its own. */
+const NODE_WRITE_FAILED = "keeper couldn't set that property. Try again.";
+
+/** Under a note's own rows while a change of it is only on this device. */
+export const NODE_WAITING = "Kept on this device. The drive has it when keeper is online.";
+
+/**
+ * A note's title, description, tags and dates, as its node says them.
+ *
+ * Every row sets one field of the node and no byte of the file.
+ */
+function NodeProperties({
+  node,
+  sessionId,
+  onSet,
+}: {
+  node: NoteNodeVm;
+  sessionId: string | null;
+  onSet: (fields: Partial<NoteFieldsReq>) => Promise<void>;
+}) {
+  const date = (key: string, ms: number, under?: string) => (
+    <div className="min-w-0 flex-1 text-meta text-muted-foreground">
+      <OverflowValue name={key} value={new Date(ms).toLocaleString()} />
+      {under === undefined ? null : <p>{under}</p>}
+    </div>
+  );
+  const rows: [string, ReactNode][] = [
+    [
+      TITLE_KEY,
+      <NodeText
+        key={TITLE_KEY}
+        name={TITLE_KEY}
+        held={node.title}
+        onSet={(title) => onSet({ title })}
+      />,
+    ],
+    [
+      "description",
+      <NodeText
+        key="description"
+        name="description"
+        held={node.description ?? ""}
+        onSet={(description) => onSet({ description })}
+      />,
+    ],
+    [
+      TAGS_KEY,
+      <TagsProperty
+        key={TAGS_KEY}
+        items={node.tags}
+        sessionId={sessionId}
+        onChange={(tags) =>
+          void onSet({
+            addTags: tags.filter((tag) => !node.tags.includes(tag)),
+            removeTags: node.tags.filter((tag) => !tags.includes(tag)),
+          })
+        }
+      />,
+    ],
+    ["created", date("created", node.createdMs)],
+    ["updated", date("updated", node.changedMs, node.waiting ? NODE_WAITING : undefined)],
+  ];
+  return (
+    <>
+      {rows.map(([key, value]) => (
+        <Fragment key={key}>
+          <div className="col-start-1 min-w-0 pr-2 text-muted-foreground">
+            <OverflowValue name={PROPERTY_NAME_LABEL} value={key} />
+          </div>
+          <div className="col-start-3 flex min-w-0 items-start gap-2 pl-2">{value}</div>
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
+/**
+ * One text of the node. It follows what the node says, which another device or
+ * the note's own heading can change, but never takes away what somebody is
+ * typing: that stays until it is set, or refused.
+ */
+function NodeText({
+  name,
+  held,
+  onSet,
+}: {
+  name: string;
+  held: string;
+  onSet: (typed: string) => Promise<void>;
+}) {
+  const [typed, setTyped] = useState<string | null>(null);
+  return (
+    <Input
+      aria-label={name}
+      value={typed ?? held}
+      className="h-7 flex-1 text-xs"
+      onChange={(event) => setTyped(event.target.value)}
+      onBlur={() => {
+        if (typed === null || typed.trim() === held) {
+          setTyped(null);
+          return;
+        }
+        void onSet(typed).then(() => setTyped((now) => (now === typed ? null : now)));
+      }}
+    />
+  );
+}
+
 interface TagsPropertyProps {
-  /**
-   * The note's `tags:` entry, or **null for a note that has none yet** — which
-   * is most notes, and the case Story 44.14 could not serve at all.
-   */
-  entry: PropertyEntry | null;
+  /** The note's own tags, in order; none for a note that has none yet. */
+  items: readonly string[];
   /** The note's session id, or null when it is not a recording note. */
   sessionId: string | null;
   /**
@@ -1649,10 +1817,7 @@ interface TagsPropertyProps {
  * [`recordingsTagRefusal`]. Everything else, including a tag keeper itself
  * wrote into the stub, comes off with one press.
  */
-function TagsProperty({ entry, sessionId, onChange }: TagsPropertyProps) {
-  // Read once per render, because every use below has to agree: the chips, the
-  // removal, what the chooser already has, and what an addition appends to.
-  const items = entry === null ? [] : tagsOf(entry);
+function TagsProperty({ items, sessionId, onChange }: TagsPropertyProps) {
   const [adding, setAdding] = useState(false);
   const [vocabulary, setVocabulary] = useState<readonly string[]>([]);
   const [refusal, setRefusal] = useState<string | null>(null);

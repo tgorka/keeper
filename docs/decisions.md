@@ -3549,6 +3549,54 @@ that it is its person's own text (D-59, D-64).
   finishing a cut filing unasked; filing across drives (INV-1).
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative, story E04 S4.
 
+## D-75 — A note's title, tags and dates are its node's, and its file says the rest
+
+graph-modules E06 S3 turns the direction round for four fields of a note in a drive: title, description, tags and
+dates are set on its node and read from it. Everything else a note's frontmatter holds stays in the file.
+
+- **The index lays the map over the file.** The shell reads what the nodes say of a vault's files (`graph.notes`) and
+  hands it to `keeper-core` as plain values (`IndexEntry::under`), so the list, `tag:`, `date:`, `text:`, the sort,
+  links and the search follow at once. The cache keeps what each file alone says. `keeper-core` knows no graph.
+- **One edit is one change** (`graph.edit`'s `set_fields`), whatever it sets, and no file is written. It is planned
+  over the edits that wait, so what is taken back before it was sent leaves nothing to send (D-71). A tag set in the
+  panel and one a move of topics sets are the same.
+- **A new note is its text.** Its title and tags are kept on this device until the drive has its entry, then one
+  `add_entry` makes its node with them (`said`), also in `inbox`, where the text says nothing of itself. A page nobody
+  has written in has no node. `keeper:written` is not set here, as D-64 has it. Where the import or another device
+  made the node first, it is told the same, but for a title or a description somebody gave it since.
+- **A path is no proof.** Two devices can make the same page while one is offline, and the drive then moves one of the
+  two files aside as a conflict copy. What was said of a new note goes with its file, never to the node of the other;
+  and a new note takes no name the drive still has.
+- **What only a file holds is in the file**, also of a new note: a pin or an archive mark a space asks for, and a
+  template's own keys (`status`, …). Those alone bring a block. The template it came from and that it was captured
+  would bring one to nearly every note, so they are in the node's `okf:extra.keeper`, where the import puts them.
+- **A bare note goes by its entry's id.** It is made and opened before there is one, so it has an id of its own at
+  first; that one goes on finding it, and is its id while an editor holds the note by it.
+- **A title follows its heading on the node** after three quiet seconds, only while the two agreed before, and only
+  over the title it followed: one that was set meanwhile, here or elsewhere, stays. A person who types a heading
+  spends one change on it and not one a save.
+- **A block changed on this device is told to the node** as the map tells a save (`sync_document`), by whichever
+  program, keeper's own writes of other keys among them: else the node would hold an older `status` than the file,
+  and the next edit elsewhere would be taken for a person's own value and left. The node is told once the drive holds
+  that very version and this device sent it. A version of another device is never told from here: it does not show
+  what became of the node since, and a tag a person took off would come back from every computer that was away. So
+  what a phone changes in a block, which knows no graph, stays in the file; and so does a change made here while
+  keeper was closed, where another device wrote in the file before keeper was open again. Text alone is never told.
+- **Filing leaves it alone** (D-74). What a person set on the node stays through a filing, its undo and the next one,
+  where the text says something else and where it says the same; the words of the text come and go beside it. None of
+  the three writes a byte.
+- **None of this is a word about the mark** (D-64). Setting a field writes no bytes, so it neither sets
+  `keeper:written` nor takes it away, and what is told of a block never says that keeper's editor wrote it.
+- **`private` in either place hides a note**, since a node can be behind its file and a note once shown cannot be
+  taken back. Where the file says it, keeper refuses to take the tag off and says why: no file is written for a tag.
+- **Last changed** is the time of the newest version (`mtime_ms`, else its event's), or the file's own where that is
+  newer here. No save spends one of the 100,000 changes a domain has.
+- **Not for** a vault in no drive, a drive that is not on the map, a phone, a note with no node here, and a saved
+  space: its name and query are its own editor's. A recording's note keeps the block keeper writes for it.
+- **Refused:** a clean-up of the blocks that exist; an `id` written into a bare file; a title kept in both places;
+  taking a value from the file because it is newer.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
 ## D-76 — Old versions may go after a time, and only the owner starts it
 
 The drive's contract kept every version for ever (116.1, decision 4). Owner, 2026-12-23: old versions of large media
@@ -3672,3 +3720,52 @@ levels computed when they are read, since live readings are no graph events.
 - **Refused:** a text kept for some seconds, which would be a store with an age; levels made by the window, which an agent
   does not reach; and the features and the channel among the settings, which `app.home` answers for the device as a whole.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner of the levels is AD-4.
+
+## D-79 — A node may hold the address of a place in a program, and an older keeper stops at one
+
+graph-modules E07 S3: `obsidian://open?vault=a` names a note in another program as `https://…` names a page, and the
+grammar of `$locator` refused it, because its list of schemes is closed. An eighth kind, `program`, opens that list and
+nothing else: `syncular/README.md`, *Reserved members*, and `locators[]` of the vectors. No view, no act and no setting
+came with it, so a person can neither write nor open such an address yet. A program that hands `graph.apply` a node
+with one is no longer refused by keeper itself but by the server, which knows no such kind before story 7.4.
+
+- **A kind with a grammar of its own.** The other seven kinds, a `selector` and `okf:resource` go by the three grammars
+  there were, with the same eight schemes. So an address of a program is admitted only where the envelope says it is one.
+- **A list of what is refused, because programs cannot be listed.** It stands once, in the vectors
+  (`program_refused_schemes`); keeper's copy is held to it by a test, and each scheme has a vector. A scheme is lowercase
+  and holds no escape, so it has one spelling, and nothing has to be folded or decoded before it is compared.
+- **`files` is on the list too.** The story's list had `keeper` and not `files`, but `files:<domain>/<id>` is the text of
+  an `internal` locator and names a file of a domain. Under `program` it would have been a second way to name one, past
+  the rule that a node names no other domain (INV-1).
+- **Six more were added when it was joined:** `applescript`, `ms-officecmd` and `ms-appinstaller` run or install what their text
+  says, `search` is the other spelling of `search-ms`, and `chrome-extension` and `moz-extension` reach into a browser's own parts.
+- **No secret, wherever it stands.** The rule on the keys of a query holds for the whole text, because a program may read
+  `app:token=1` as another reads `app://a?token=1`. An `@` is refused everywhere: `sip:name:word@host` has a password and
+  no `//`. An apostrophe is refused with the quotation mark. All of them can be written as escapes, and story 7.5 has to
+  write them so when a person pastes an address that has one. So that this lets no password in, what stands before the
+  query is looked at decoded as well: `sip:name:word%40host` is refused, and a mail's id with a `%40` is not. What stands
+  in a value is not looked at, as in a URL.
+- **The server says where the kind is taken**, `program_locators` in a domain's entry of `GET /databases`. Only `true`
+  counts. Any other value is read as nothing and the domain stays listed: a wrong word there must not hide a drive.
+- **What the last released keeper does with such an event**, tried on 2026-12-23 with `keeper-graph-protocol` of 0.14.3
+  and the same event once as `https` and once as `program`:
+
+  | what it reads | `https` | `program` |
+  | --- | --- | --- |
+  | the event's digest and count (`Event::check`) | taken | taken |
+  | the event for the copy its queries read (`EventFrame::check`) | taken | refused, `invalid_change` |
+  | the node (`graph.get_node`) | taken | refused, `unsupported_version` |
+  | a page of the history | taken | taken |
+  | a walk row with the node | taken | refused, `invalid_change`, and its page with it |
+
+  By that release's code the second line is `prefix.corrupt`. The copy made last stays and is old from then on: a query
+  that takes an old state is answered from it while the person's rights in the domain are the same, and every other is
+  refused. A device that has no copy yet never gets one, and each try reads the history again from its start. Nothing is
+  lost: a keeper with this contract reads the same rows. But no change on the server takes the event out of the history
+  again, not even one that archives the node.
+- **So the kind waits for the devices.** No such node is written in a domain before every client of it carries this
+  contract; the server has a switch for each domain (story 7.4), and it is off.
+- **Refused:** a list of the programs that are admitted, which would need a release of keeper and of the server for each
+  new one; folding the case of a scheme, which would make the text that was checked another than the one
+  that is opened; and skipping an entry whose `program_locators` is no `true` or `false`, as one of an unknown `kind` is.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.

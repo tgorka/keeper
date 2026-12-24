@@ -1,0 +1,1314 @@
+//! A note's title, description, tags and dates on its node (graph-modules
+//! E06 S3, D-75), for the notes of a drive: what this device knows of them, and
+//! what it still has to say.
+//!
+//! The graph is reached as the person, through keeper's own operations
+//! (`graph.notes`, `graph.edit`), wherever they run: in this process or in
+//! `keeperd`. Where they do not run, on a phone or against an older service, no
+//! note has a node, and every note is read and written as before.
+//!
+//! - [`ask`] reads what the map says of a vault's files. The reconciler lays it
+//!   over what the files say (`IndexEntry::under`), and it is kept beside the
+//!   index for the next start.
+//! - [`set`] is the person's edit: one change of the graph, and no file.
+//! - [`settle`] sends what follows from files, once it holds still: the node of a
+//!   note made here, when the drive has its entry; a title that follows its
+//!   heading; and a frontmatter block that was changed on this device, as the
+//!   edit the map sends on a save (`sync_document`).
+//!
+//! No function here writes a note.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use keeper_core::notes::frontmatter::Frontmatter;
+use keeper_core::notes::index::FIELD_LIST_SEPARATOR;
+use keeper_core::notes::live_editor::split_note;
+use keeper_core::notes::node_facts::{heading, title_after, FileFacts, Filed, MadeNote, NodeFacts};
+use keeper_core::notes::tags::{is_private, normalise_all};
+use keeper_core::notes::vm::NoteFieldsReq;
+use keeper_paths::conflict::originals_of;
+use keeper_runtime_api::BoxFuture;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
+
+use crate::core_ipc::CoreError;
+use crate::notes_vault::{self, Vault};
+
+/// How often a vault's map is asked whether it says something else.
+const EVERY: Duration = Duration::from_secs(3);
+/// The same where the operation is not there.
+const SELDOM: Duration = Duration::from_secs(30);
+/// How long a title or a block holds still before it is told: every edit of a
+/// node is one of the changes its domain can have.
+const QUIET: Duration = Duration::from_secs(3);
+/// The blocks of one file its node may still say.
+const MOST_TOLD: usize = 4;
+/// The first wait after an edit was refused; it doubles up to [`LONGEST`].
+const RETRY: Duration = Duration::from_secs(30);
+const LONGEST: Duration = Duration::from_secs(600);
+/// How often a block or a heading's title is offered before it is let go.
+const TRIES: u32 = 6;
+/// The former ids remembered.
+const MOST_MADE: usize = 500;
+/// The files asked for at once.
+const PAGE: u32 = 1_000;
+/// What the map said last, beside the index it is laid over.
+const KEPT_FILE: &str = "nodes.json";
+/// What the map is still to be told.
+const DUE_FILE: &str = "nodes-due.json";
+/// The notes made here, with what no other file says of them ([`MadeNote`]).
+const MADE_FILE: &str = "nodes-made.json";
+
+/// Keeper's operations, as the person.
+pub(crate) trait Map: Send + Sync {
+    fn call(
+        &self,
+        operation: &'static str,
+        input: Value,
+    ) -> BoxFuture<'_, Result<Value, CoreError>>;
+}
+
+/// Those of keeper's own runtime, here or in `keeperd`.
+pub(crate) struct Own;
+
+impl Map for Own {
+    fn call(
+        &self,
+        operation: &'static str,
+        input: Value,
+    ) -> BoxFuture<'_, Result<Value, CoreError>> {
+        Box::pin(crate::core_ipc::person_call(operation, input))
+    }
+}
+
+/// A vault's folder, as the graph's operations name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub server: String,
+    pub domain: String,
+    pub drive: String,
+}
+
+/// Something still to be told, and since when it stands as it does.
+#[derive(Debug, Clone)]
+struct Since<T> {
+    what: T,
+    at: Instant,
+}
+
+/// A title that follows its heading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Following {
+    title: String,
+    /// The title it goes over: with another one on the node somebody named the
+    /// note meanwhile, and that name stays.
+    over: String,
+}
+
+/// A block that was changed here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Owed {
+    /// The blocks the file had that its node may still say, oldest first.
+    told: Vec<String>,
+    /// The block of a version this device sent: another device may write more
+    /// text below it before the node is told.
+    ours: Option<String>,
+}
+
+/// When something refused is offered again.
+#[derive(Debug, Clone, Copy)]
+struct Again {
+    tries: u32,
+    at: Instant,
+}
+
+/// What this device knows of one vault's notes on the map.
+#[derive(Default)]
+struct Known {
+    place: Option<Place>,
+    mark: Option<String>,
+    /// The vault's folder is on the map: a note made in it can have a node.
+    placed: bool,
+    files: BTreeMap<String, FileFacts>,
+    made: Vec<MadeNote>,
+    /// When a made note's title last changed by its text.
+    titled: HashMap<String, Instant>,
+    /// A title that follows its heading and is not told yet, by path.
+    following: BTreeMap<String, Since<Following>>,
+    /// By path; only where the file has another block than its node was told of.
+    owed: BTreeMap<String, Since<Owed>>,
+    /// Files gone here that the drive still has.
+    left: HashSet<String>,
+    /// Files moved here before the drive has them there: where to, from where.
+    moved: HashMap<String, String>,
+    again: HashMap<String, Again>,
+    /// The made ids an editor held at the last look.
+    open: HashSet<String>,
+    /// Something here is not in the index yet.
+    stirred: bool,
+    /// A move is not in [`KEPT_FILE`] yet.
+    unkept: bool,
+    asked: Option<Instant>,
+    /// How often in a row its drive was not found.
+    nowhere: u8,
+    /// How often in a row there was no map of it.
+    unmapped: u8,
+    rare: bool,
+}
+
+/// [`KEPT_FILE`].
+#[derive(Default, Serialize, Deserialize)]
+struct Kept {
+    placed: bool,
+    files: BTreeMap<String, FileFacts>,
+    #[serde(default)]
+    moved: HashMap<String, String>,
+}
+
+/// [`DUE_FILE`]: titles that follow a heading, and the blocks told last.
+#[derive(Default, Serialize, Deserialize)]
+struct KeptDue {
+    following: BTreeMap<String, Following>,
+    owed: BTreeMap<String, Owed>,
+}
+
+static KNOWN: LazyLock<Mutex<HashMap<String, Known>>> = LazyLock::new(Mutex::default);
+/// One question at a time, so an older answer never lands on a newer one.
+static ASKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn known() -> MutexGuard<'static, HashMap<String, Known>> {
+    KNOWN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Run `on` over what is known of a vault. Nothing that takes another lock is
+/// asked in there: what editors hold is read before.
+fn with<T>(vault_id: &str, on: impl FnOnce(&mut Known) -> T) -> T {
+    on(known().entry(vault_id.to_owned()).or_default())
+}
+
+/// The files a saved space is defined in stay their own editor's.
+fn moves(vault: &Vault, rel: &str) -> bool {
+    !rel.starts_with(&vault.spaces_prefix()) || keeper_core::notes::is_okf_reserved(rel)
+}
+
+/// `sha256:<hex>`, as a drive names a content.
+pub(crate) fn content_of(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("sha256:{hex}")
+}
+
+impl Known {
+    /// The note made at `rel` that has no node yet, the last one where two were
+    /// made at once.
+    fn unplaced(&self, rel: &str) -> Option<&MadeNote> {
+        let mut made = self.made.iter().rev();
+        made.find(|made| made.entry.is_none() && made.path == rel)
+    }
+
+    fn unplaced_mut(&mut self, rel: &str) -> Option<&mut MadeNote> {
+        let mut made = self.made.iter_mut().rev();
+        made.find(|made| made.entry.is_none() && made.path == rel)
+    }
+
+    fn node(&self, rel: &str) -> Option<&NodeFacts> {
+        self.files.get(rel)?.node.as_ref()
+    }
+
+    /// What is laid over the file at `rel`: the map's words, then what was said
+    /// here and is not on the map yet.
+    fn shown(&self, rel: &str) -> Option<FileFacts> {
+        let mut facts = self.files.get(rel).cloned();
+        if let Some(made) = self.unplaced(rel) {
+            // What the drive has there may be another device's file.
+            facts = facts.filter(|facts| made.of.as_ref() == Some(&facts.entry));
+            let facts = facts.get_or_insert_with(FileFacts::default);
+            facts.called = Some(made.id.clone());
+            // The import may have been first: what the person said stands.
+            facts.node = Some(NodeFacts {
+                id: facts.node.take().map(|node| node.id).unwrap_or_default(),
+                ..made.facts()
+            });
+        }
+        let facts = facts.as_mut()?;
+        let former = self
+            .made
+            .iter()
+            .filter(|made| made.entry.as_deref() == Some(facts.entry.as_str()));
+        for made in former {
+            match self.open.contains(&made.id) {
+                true => facts.called = Some(made.id.clone()),
+                false => facts.also.push(made.id.clone()),
+            }
+        }
+        if let (Some(node), Some(since)) = (&mut facts.node, self.following.get(rel)) {
+            if since.what.over == node.title {
+                node.title.clone_from(&since.what.title);
+                node.waiting = true;
+            }
+        }
+        Some(facts.clone())
+    }
+
+    /// Whether `key` may be offered now.
+    fn may(&self, key: &str) -> bool {
+        self.again
+            .get(key)
+            .is_none_or(|again| Instant::now() >= again.at)
+    }
+
+    /// The graph could not be asked about `key`: offered again, and not counted.
+    fn later(&mut self, key: &str) {
+        let tries = self.again.get(key).map_or(0, |again| again.tries);
+        let at = Instant::now() + RETRY;
+        self.again.insert(key.to_owned(), Again { tries, at });
+    }
+
+    /// `key` was refused: offered again later. How often it was by now.
+    fn refused(&mut self, key: &str) -> u32 {
+        let tries = self.again.get(key).map_or(1, |again| again.tries + 1);
+        let wait = RETRY.saturating_mul(1 << tries.min(6).saturating_sub(1));
+        let at = Instant::now() + wait.min(LONGEST);
+        self.again.insert(key.to_owned(), Again { tries, at });
+        tries
+    }
+
+    /// The facts of a file moved here go with it until the drive has it there.
+    fn follow_moves(&mut self) {
+        for (to, from) in std::mem::take(&mut self.moved) {
+            if self.files.contains_key(&to) {
+                continue;
+            }
+            if let Some(facts) = self.files.remove(&from) {
+                self.files.insert(to.clone(), facts);
+                self.moved.insert(to, from);
+            }
+        }
+    }
+
+    fn due_words(&self) -> KeptDue {
+        fn words<T: Clone>(held: &BTreeMap<String, Since<T>>) -> BTreeMap<String, T> {
+            held.iter()
+                .map(|(rel, since)| (rel.clone(), since.what.clone()))
+                .collect()
+        }
+        KeptDue {
+            following: words(&self.following),
+            owed: words(&self.owed),
+        }
+    }
+
+    /// A made note, whose file `holds` this now, against what the drive has at
+    /// its path: which entry is its own, and whether its node says by now what it
+    /// was told. Whether the record changed.
+    fn weigh(&mut self, id: &str, holds: Option<String>) -> bool {
+        let made = self.made.iter_mut().find(|made| made.id == id);
+        let Some(made) = made.filter(|made| made.entry.is_none()) else {
+            return false;
+        };
+        let before = made.clone();
+        let facts = self.files.get(&made.path).cloned().unwrap_or_default();
+        if made.of.is_none() {
+            let same = holds.is_some() && holds == facts.content;
+            let since = facts.here && younger(&facts.entry, &made.id);
+            if !facts.entry.is_empty() && (same || since) {
+                made.of = Some(facts.entry.clone());
+                made.held = None;
+            } else if holds.is_some() {
+                made.held = holds;
+            }
+        }
+        if made.of.as_ref() == Some(&facts.entry) && made.told.is_some() {
+            match facts.node {
+                // Said something more of meanwhile: that is told next.
+                Some(_) if made.told == Some(made.facts()) => {
+                    made.entry.clone_from(&made.of);
+                    made.told = None;
+                }
+                Some(_) => {}
+                // It did not hold: told anew.
+                None => made.told = None,
+            }
+        }
+        *made != before
+    }
+}
+
+/// Write what `of` says of a vault beside its index, best effort. One at a time,
+/// so what is newer is what stays.
+fn write<T: Serialize>(vault: &Vault, name: &str, of: impl FnOnce(&Known) -> T) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let kept = with(&vault.id, |known| of(known));
+    let dir = vault.keeper_dir();
+    let kept = serde_json::to_vec(&kept);
+    let written = kept.map_err(std::io::Error::from).and_then(|kept| {
+        std::fs::create_dir_all(&dir)?;
+        notes_vault::atomic_write(&dir.join(name), &kept)
+    });
+    if let Err(error) = written {
+        tracing::warn!(vault = %vault.id, %name, %error, "notes: what the map says is not kept");
+    }
+}
+
+fn keep(vault: &Vault) {
+    write(vault, KEPT_FILE, |known| Kept {
+        placed: known.placed,
+        files: known.files.clone(),
+        moved: known.moved.clone(),
+    });
+}
+
+/// Keep what the map is still to be told, for a stop before it is, and what was
+/// moved: the drive may take that only after the next start.
+pub(crate) fn keep_due(vault: &Vault) {
+    if with(&vault.id, |known| std::mem::take(&mut known.unkept)) {
+        keep(vault);
+    }
+    let none = with(&vault.id, |known| {
+        known.following.is_empty() && known.owed.is_empty()
+    });
+    if none && !vault.keeper_dir().join(DUE_FILE).exists() {
+        return;
+    }
+    write(vault, DUE_FILE, Known::due_words);
+}
+
+/// Write the list of new notes, which no other file has.
+fn keep_made(vault: &Vault) {
+    write(vault, MADE_FILE, |known| known.made.clone());
+}
+
+/// What the last run knew of `vault`, before its index is laid out.
+pub(crate) fn load(vault: &Vault) {
+    if !crate::notes_files::is_files_vault(vault) {
+        return;
+    }
+    fn read<T: Default + serde::de::DeserializeOwned>(vault: &Vault, name: &str) -> T {
+        std::fs::read(vault.keeper_dir().join(name))
+            .ok()
+            .and_then(|kept| serde_json::from_slice(&kept).ok())
+            .unwrap_or_default()
+    }
+    let kept: Kept = read(vault, KEPT_FILE);
+    let due: KeptDue = read(vault, DUE_FILE);
+    let made: Vec<MadeNote> = read(vault, MADE_FILE);
+    fn since<T>(held: BTreeMap<String, T>) -> BTreeMap<String, Since<T>> {
+        let at = Instant::now();
+        held.into_iter()
+            .map(|(rel, what)| (rel, Since { what, at }))
+            .collect()
+    }
+    with(&vault.id, |known| {
+        if known.mark.is_some() || !known.files.is_empty() || !known.made.is_empty() {
+            return;
+        }
+        known.placed = kept.placed;
+        known.files = kept.files;
+        known.moved = kept.moved;
+        known.following = since(due.following);
+        known.owed = since(due.owed);
+        known.made = made;
+    });
+}
+
+/// Whether a note made in `vault` can have a node: only then is it written as
+/// its text alone.
+pub(crate) fn takes(vault: &Vault) -> bool {
+    crate::notes_files::is_files_vault(vault) && with(&vault.id, |known| known.placed)
+}
+
+/// Whether the title, description, tags and dates of the note at `rel` live on
+/// its node, or will once it is made.
+pub(crate) fn on_node(vault: &Vault, rel: &str) -> bool {
+    moves(vault, rel)
+        && with(&vault.id, |known| {
+            known.node(rel).is_some() || known.unplaced(rel).is_some()
+        })
+}
+
+/// What is laid over the file at `rel`; `None` where nothing is known of it.
+pub(crate) fn facts(vault: &Vault, rel: &str) -> Option<FileFacts> {
+    with(&vault.id, |known| known.shown(rel))
+}
+
+/// The paths of `vault`'s files as the drive has them, with what each holds
+/// there: the index looks at one that holds something else.
+pub(crate) fn in_drive(vault: &Vault) -> Vec<(String, Option<String>)> {
+    with(&vault.id, |known| {
+        let files = known.files.iter();
+        files
+            .map(|(rel, facts)| (rel.clone(), facts.content.clone()))
+            .collect()
+    })
+}
+
+/// The names the drive has in the folder `dir` of `vault`, those gone here
+/// included: a note made under one of them would be that file to the drive.
+pub(crate) fn names_in(vault: &Vault, dir: &str) -> Vec<String> {
+    with(&vault.id, |known| {
+        // Of a file moved here, both: the drive has it where it was.
+        let paths = known.files.keys().chain(&known.left);
+        let paths = paths.chain(known.moved.values());
+        paths
+            .filter_map(|rel| {
+                let (at, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+                (at == dir).then(|| name.to_owned())
+            })
+            .collect()
+    })
+}
+
+/// A note is about to be written at `made.path` as its text alone.
+pub(crate) fn made(vault: &Vault, made: MadeNote) {
+    with(&vault.id, |known| {
+        known.made.retain(|other| other.id != made.id);
+        // Oldest first, and never one still to be placed.
+        let mut over = known.made.len().saturating_sub(MOST_MADE);
+        known.made.retain(|other| {
+            let drop = over > 0 && other.entry.is_some();
+            over -= usize::from(drop);
+            !drop
+        });
+        known.made.push(made);
+        known.stirred = true;
+    });
+    keep_made(vault);
+}
+
+/// The note made as `id` was `written`, or was not: another one lies there then,
+/// and is as it was.
+pub(crate) fn made_is(vault: &Vault, id: &str, written: bool) {
+    let was = with(&vault.id, |known| {
+        let before = known.made.len();
+        let path = known.made.iter().find(|made| made.id == id);
+        let path = path.map(|made| made.path.clone());
+        known.made.retain(|made| match written {
+            true => made.id == id || made.entry.is_some() || Some(&made.path) != path.as_ref(),
+            false => made.id != id,
+        });
+        known.stirred = true;
+        known.made.len() != before
+    });
+    if was {
+        keep_made(vault);
+    }
+}
+
+/// The note at `rel` is gone.
+pub(crate) fn gone(vault: &Vault, rel: &str) {
+    let was = with(&vault.id, |known| {
+        known.following.remove(rel);
+        known.owed.remove(rel);
+        // A note made there next is another one, until the drive says otherwise.
+        if known.files.remove(rel).is_some() {
+            known.left.insert(rel.to_owned());
+        }
+        known.left.extend(known.moved.remove(rel));
+        known.mark = None;
+        let before = known.made.len();
+        known
+            .made
+            .retain(|made| made.entry.is_some() || made.path != rel);
+        known.made.len() != before
+    });
+    if was {
+        keep_made(vault);
+    }
+}
+
+/// keeper, or somebody, moved the note at `from` to `to`; [`keep_due`] keeps it.
+pub(crate) fn renamed(vault: &Vault, from: &str, to: &str) {
+    let made = with(&vault.id, |known| {
+        if from == to {
+            return false;
+        }
+        // Another device's file takes its place, and what the map says of that
+        // place is said of the other: this one is a note of its own now.
+        let copy = |rel| !originals_of(rel).is_empty();
+        if copy(to) && !copy(from) {
+            known.following.remove(from);
+            known.owed.remove(from);
+        } else if let Some(facts) = known.files.remove(from) {
+            known.files.insert(to.to_owned(), facts);
+            let first = known.moved.remove(from).unwrap_or_else(|| from.to_owned());
+            known.moved.insert(to.to_owned(), first);
+            // Another file there would be this one to the drive.
+            known.left.insert(from.to_owned());
+            known.unkept = true;
+        }
+        if let Some(since) = known.following.remove(from) {
+            known.following.insert(to.to_owned(), since);
+        }
+        if let Some(since) = known.owed.remove(from) {
+            known.owed.insert(to.to_owned(), since);
+        }
+        known.stirred = true;
+        let made = known.unplaced_mut(from);
+        made.map(|made| to.clone_into(&mut made.path)).is_some()
+    });
+    if made {
+        keep_made(vault);
+    }
+}
+
+/// The file at `rel` was read anew: with `before`, it had another block when it
+/// was read last. Its node is told once the drive has this version ([`settle`]).
+pub(crate) fn read_anew(vault: &Vault, rel: &str, before: &Filed, now: &Filed) {
+    if before.block == now.block || !crate::notes_files::is_files_vault(vault) {
+        return;
+    }
+    with(&vault.id, |known| {
+        let owed = known.owed.remove(rel).map(|owed| owed.what);
+        let Owed { mut told, ours } = owed.unwrap_or_default();
+        let ours = ours.filter(|ours| *ours == now.block);
+        // A version the drive had may have been told by the device that wrote it;
+        // one that never left this device was not.
+        let had = known
+            .files
+            .get(rel)
+            .and_then(|facts| facts.content.as_ref());
+        let had = told.is_empty() || had == Some(&before.content);
+        if had && told.last() != Some(&before.block) {
+            told.push(before.block.clone());
+        }
+        if told.len() > MOST_TOLD {
+            told.remove(1);
+        }
+        if told.iter().any(|told| *told != now.block) {
+            let (what, at) = (Owed { told, ours }, Instant::now());
+            known.owed.insert(rel.to_owned(), Since { what, at });
+        }
+    });
+}
+
+/// keeper's editor saved the note at `rel`, its text `was` before: a title that
+/// said what the heading says goes on saying it.
+pub(crate) fn saved(vault: &Vault, rel: &str, was: &str, now: &str) {
+    if was == now {
+        return;
+    }
+    let (made, follows) = with(&vault.id, |known| {
+        let at = Instant::now();
+        if let Some(made) = known.unplaced_mut(rel) {
+            let Some(title) = title_after(&made.title, was, now) else {
+                return (false, false);
+            };
+            made.title = title;
+            let id = made.id.clone();
+            known.titled.insert(id, at);
+            known.stirred = true;
+            return (true, false);
+        }
+        let Some(node) = known.node(rel) else {
+            return (false, false);
+        };
+        let over = node.title.clone();
+        let held = known.following.get(rel).map(|since| &since.what);
+        let held = held.filter(|held| held.over == over);
+        let shown = held.map_or(&over, |held| &held.title);
+        let Some(title) = title_after(shown, was, now) else {
+            return (false, false);
+        };
+        match title == over {
+            true => drop(known.following.remove(rel)),
+            false => {
+                let what = Following { title, over };
+                known.following.insert(rel.to_owned(), Since { what, at });
+            }
+        }
+        known.stirred = true;
+        (false, true)
+    });
+    if made {
+        keep_made(vault);
+    }
+    if follows {
+        keep_due(vault);
+    }
+}
+
+/// The ids of new notes an editor holds: such a note goes by the id it was
+/// opened under. Whether that is another set than before.
+fn look_who_is_open(vault: &Vault) -> bool {
+    let open = crate::notes_ipc::open_ids(&vault.id);
+    with(&vault.id, |known| {
+        let made = known.made.iter().map(|made| &made.id);
+        let open: HashSet<String> = made.filter(|id| open.contains(*id)).cloned().collect();
+        let moved = open != known.open;
+        known.open = open;
+        moved
+    })
+}
+
+/// Whether it is time to ask `vault`'s map again.
+pub(crate) fn due(vault: &Vault) -> bool {
+    crate::notes_files::is_files_vault(vault)
+        && with(&vault.id, |known| {
+            let every = if known.rare { SELDOM } else { EVERY };
+            known.asked.is_none_or(|asked| asked.elapsed() >= every)
+        })
+}
+
+/// One round: what the map says, what is due to be told, and what it says then.
+/// Whether the index has something to lay out anew.
+pub(crate) async fn round(map: &dyn Map, vault: &Vault) -> bool {
+    ask(map, vault).await;
+    if settle(map, vault).await {
+        ask(map, vault).await;
+    }
+    take_stirred(vault)
+}
+
+/// Whether anything here is not in the index yet; it is once this is asked.
+pub(crate) fn take_stirred(vault: &Vault) -> bool {
+    let open = look_who_is_open(vault);
+    with(&vault.id, |known| std::mem::take(&mut known.stirred)) || open
+}
+
+#[derive(Deserialize)]
+struct Told {
+    mark: String,
+    unchanged: bool,
+    placed: bool,
+    #[serde(default)]
+    notes: Vec<ToldNote>,
+    #[serde(default)]
+    next: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ToldNote {
+    path: String,
+    #[serde(flatten)]
+    facts: FileFacts,
+}
+
+/// Where `vault`'s drive is, as the graph's operations name it.
+async fn place(map: &dyn Map, vault: &Vault) -> Option<Place> {
+    if let Some(place) = with(&vault.id, |known| known.place.clone()) {
+        return Some(place);
+    }
+    let held = crate::files_drives::by_id(&vault.id)?;
+    // The address as the runtime has it: a drive's reference spells it its own way.
+    let domains = map.call("app.domains", json!({})).await.ok()?;
+    let domain = domains["domains"]
+        .as_array()?
+        .iter()
+        .find(|at| at["domain"] == held.domain.as_str())?;
+    let place = Place {
+        server: domain["server"].as_str()?.to_owned(),
+        domain: held.domain,
+        drive: held.drive,
+    };
+    with(&vault.id, |known| known.place = Some(place.clone()));
+    Some(place)
+}
+
+/// Read what the map says of `vault`'s files, where it says something else than
+/// before.
+pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
+    let _one = ASKING.lock().await;
+    with(&vault.id, |known| known.asked = Some(Instant::now()));
+    let Some(place) = place(map, vault).await else {
+        with(&vault.id, |known| {
+            known.nowhere = known.nowhere.saturating_add(1);
+            known.rare = known.nowhere > 10;
+        });
+        return;
+    };
+    let mut mark = with(&vault.id, |known| known.mark.clone());
+    let mut first: Option<String> = None;
+    let mut after: Option<String> = None;
+    let mut files = BTreeMap::new();
+    let told = loop {
+        let input = json!({
+            "target": {"server": place.server, "domain": place.domain}, "drive": place.drive,
+            "folder": vault.config.subfolder, "known": mark, "after": after, "limit": PAGE,
+        });
+        let answer = match map.call("graph.notes", input).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                not_told(vault, &error);
+                return;
+            }
+        };
+        let mut told: Told = match serde_json::from_value::<Told>(answer) {
+            // What moves while the pages are read is asked for again: the mark
+            // is the first one's.
+            Ok(told) => Told {
+                mark: first.get_or_insert(told.mark).clone(),
+                ..told
+            },
+            Err(error) => {
+                tracing::warn!(vault = %vault.id, %error, "notes: the map's answer did not read");
+                return;
+            }
+        };
+        let page = std::mem::take(&mut told.notes).into_iter();
+        files.extend(page.map(|note| (note.path, note.facts)));
+        after = told.next.clone();
+        mark = None;
+        if after.is_none() || told.unchanged {
+            break told;
+        }
+    };
+    let moved = with(&vault.id, |known| {
+        known.rare = false;
+        (known.nowhere, known.unmapped) = (0, 0);
+        if told.unchanged {
+            known.mark = Some(told.mark);
+            let moved = known.placed != told.placed;
+            known.placed = told.placed;
+            return moved;
+        }
+        known.left.retain(|rel| files.contains_key(rel));
+        let was = std::mem::replace(&mut known.files, files);
+        let ways = known.moved.clone();
+        known.mark = Some(told.mark);
+        known.follow_moves();
+        let moved = known.placed != told.placed || known.files != was || known.moved != ways;
+        known.placed = told.placed;
+        known.stirred |= moved;
+        moved
+    });
+    if moved {
+        keep(vault);
+    }
+    weigh(vault);
+}
+
+/// Look at the made notes against what the map says of their files.
+fn weigh(vault: &Vault) {
+    let mut changed = false;
+    let waiting: Vec<MadeNote> = with(&vault.id, |known| {
+        let made = known.made.iter().filter(|made| made.entry.is_none());
+        made.cloned().collect()
+    });
+    for made in waiting {
+        let holds = holds(vault, &made.path);
+        let copy = own_copy(vault, &made, holds.as_ref());
+        changed |= with(&vault.id, |known| {
+            let changed = match copy {
+                Some(copy) => {
+                    let held = known.made.iter_mut().find(|held| held.id == made.id);
+                    held.map(|held| held.path = copy).is_some()
+                }
+                None => known.weigh(&made.id, holds),
+            };
+            known.stirred |= changed;
+            changed
+        });
+    }
+    if changed {
+        keep_made(vault);
+    }
+}
+
+/// What the file at `rel` holds, as a drive names a content.
+fn holds(vault: &Vault, rel: &str) -> Option<String> {
+    let text = notes_vault::read_note(vault, rel).ok()?;
+    Some(content_of(text.as_bytes()))
+}
+
+/// Whether the entry `entry` was made after the note `made`, by their ids.
+fn younger(entry: &str, made: &str) -> bool {
+    let time = |id: &str| ulid::Ulid::from_string(id).map(|id| id.timestamp_ms());
+    matches!((time(entry), time(made)), (Ok(entry), Ok(made)) if entry >= made)
+}
+
+/// Where the drive moved the file of `made`, at whose path another device's
+/// version lies now, which `holds` this: the two were made apart, and this
+/// device's is a conflict copy beside it. `None` where it is where it was: the
+/// other device wrote on in it.
+fn own_copy(vault: &Vault, made: &MadeNote, holds: Option<&String>) -> Option<String> {
+    let theirs = with(&vault.id, |known| {
+        let facts = known.files.get(&made.path);
+        facts.is_some_and(|facts| !facts.here && facts.content.as_ref() == holds)
+    });
+    if !theirs || made.of.is_some() || made.held.as_ref() == holds {
+        return None;
+    }
+    let (dir, _) = made.path.rsplit_once('/').unwrap_or(("", &made.path));
+    let names = notes_vault::taken_names(vault, dir).ok()?;
+    let mut copies: Vec<String> = names
+        .into_iter()
+        .map(|name| match dir {
+            "" => name,
+            dir => format!("{dir}/{name}"),
+        })
+        .filter(|rel| originals_of(rel).contains(&made.path))
+        .collect();
+    with(&vault.id, |known| {
+        copies.retain(|rel| {
+            let facts = known.files.get(rel);
+            facts.is_none_or(|facts| facts.here && younger(&facts.entry, &made.id))
+        });
+    });
+    copies.sort();
+    let same = copies
+        .iter()
+        .find(|rel| made.held.is_some() && self::holds(vault, rel) == made.held);
+    same.or(copies.last()).cloned()
+}
+
+/// The map did not say: where it is not on this device no note has a node.
+fn not_told(vault: &Vault, error: &CoreError) {
+    let none = matches!(
+        error.reason.as_str(),
+        "graph_unavailable" | "unknown_operation"
+    );
+    let had = with(&vault.id, |known| {
+        if !none {
+            known.rare = !error.retryable;
+            return false;
+        }
+        // A service that is only starting says so too.
+        known.unmapped = known.unmapped.saturating_add(1);
+        known.rare = known.unmapped > 10;
+        if known.unmapped < 4 {
+            return false;
+        }
+        known.mark = None;
+        known.placed = false;
+        let had = !known.files.is_empty();
+        known.files.clear();
+        known.stirred |= had;
+        had
+    });
+    if had {
+        keep(vault);
+    }
+    tracing::debug!(vault = %vault.id, reason = %error.reason, "notes: the map did not say");
+}
+
+/// Why an edit was not taken, in a sentence for the person.
+enum Refusal {
+    /// The graph could not be asked, or is busy with the change before.
+    Later(String),
+    No(String),
+}
+
+impl Refusal {
+    fn sentence(self) -> String {
+        match self {
+            Self::Later(sentence) | Self::No(sentence) => sentence,
+        }
+    }
+}
+
+/// One edit of the graph as the person.
+async fn edit(map: &dyn Map, vault: &Vault, edit: &Value) -> Result<(), Refusal> {
+    let Some(place) = place(map, vault).await else {
+        let sentence = "keeper cannot reach this note's drive now. Try again.";
+        return Err(Refusal::Later(sentence.to_owned()));
+    };
+    let target = json!({"server": place.server, "domain": place.domain});
+    let input = json!({"target": target, "edit": edit});
+    // The change before it is on its way to the server: that takes a moment.
+    for _ in 0..20 {
+        let answer = match map.call("graph.edit", input.clone()).await {
+            Ok(answer) => answer,
+            // What the operation itself says no to, it says in its answer.
+            Err(error) => return Err(Refusal::Later(error.message)),
+        };
+        let sentence = answer["sentence"].as_str().unwrap_or_default();
+        if answer["ok"] == true {
+            return Ok(());
+        }
+        if !being_sent(sentence) {
+            return Err(Refusal::No(sentence.to_owned()));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let sentence = "The change before this one is still being saved. Make it again in a moment.";
+    Err(Refusal::Later(sentence.to_owned()))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn being_sent(sentence: &str) -> bool {
+    sentence == keeper_graph::ui::SENDING
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn being_sent(_: &str) -> bool {
+    false
+}
+
+/// The person sets `fields` of the note at `rel`: on its node, in one change,
+/// and in no file.
+pub(crate) async fn set(
+    map: &dyn Map,
+    vault: &Vault,
+    rel: &str,
+    fields: &NoteFieldsReq,
+) -> Result<(), String> {
+    if fields.title.as_ref().is_some_and(|t| t.trim().is_empty()) {
+        return Err("A note needs a title.".to_owned());
+    }
+    let tag = |tag: &String| {
+        let canonical = normalise_all([tag.as_str()]).pop();
+        canonical.ok_or_else(|| format!("“{tag}” is not a tag: it needs a letter or a digit."))
+    };
+    let add: Vec<String> = fields.add_tags.iter().map(tag).collect::<Result<_, _>>()?;
+    let remove: Vec<String> = fields
+        .remove_tags
+        .iter()
+        .map(tag)
+        .collect::<Result<_, _>>()?;
+    if remove.iter().any(|tag| is_private(tag)) && private_by_file(vault, rel) {
+        return Err(
+            "The note's file says itself that it is private, and keeper changes no file \
+             for a tag. Take the tag out of the file in another program."
+                .to_owned(),
+        );
+    }
+    let node = with(&vault.id, |known| {
+        let Some(made) = known.unplaced_mut(rel) else {
+            return known.node(rel).map(|node| node.id.clone());
+        };
+        if let Some(title) = &fields.title {
+            title.trim().clone_into(&mut made.title);
+        }
+        if let Some(description) = &fields.description {
+            let said = description.trim();
+            made.description = (!said.is_empty()).then(|| said.to_owned());
+        }
+        made.tags.retain(|tag| !remove.contains(tag));
+        made.tags.extend(add.iter().cloned());
+        made.tags.sort();
+        made.tags.dedup();
+        known.stirred = true;
+        Some(String::new())
+    });
+    match node.as_deref() {
+        None => return Err("This note's properties are in its file.".to_owned()),
+        // Its node is made with them.
+        Some("") => {
+            keep_made(vault);
+            return Ok(());
+        }
+        Some(node) => {
+            // What a person says goes before what a heading would.
+            let followed = fields.title.as_ref().and_then(|_| {
+                let followed = with(&vault.id, |known| known.following.remove(rel));
+                keep_due(vault);
+                followed
+            });
+            let asked = json!({"kind": "set_fields", "node_id": node, "title": fields.title,
+                "description": fields.description, "add_tags": add, "remove_tags": remove});
+            if let Err(refusal) = edit(map, vault, &asked).await {
+                if let Some(followed) = followed {
+                    with(&vault.id, |known| {
+                        known.following.entry(rel.to_owned()).or_insert(followed);
+                    });
+                    keep_due(vault);
+                }
+                return Err(refusal.sentence());
+            }
+        }
+    }
+    ask(map, vault).await;
+    Ok(())
+}
+
+/// Whether the block of the file at `rel` has a tag that makes a note private.
+fn private_by_file(vault: &Vault, rel: &str) -> bool {
+    let Ok(text) = notes_vault::read_note(vault, rel) else {
+        return false;
+    };
+    let block = Frontmatter::parse(&text).0;
+    ["tags", "tag"].iter().any(|key| {
+        let said = block.get(key).map(|value| value.index_string());
+        let said = said.unwrap_or_default();
+        let said: Vec<&str> = said.split([FIELD_LIST_SEPARATOR, ',', ' ']).collect();
+        normalise_all(said).iter().any(|tag| is_private(tag))
+    })
+}
+
+/// Tell the map what follows from files and holds still. Whether anything was.
+pub(crate) async fn settle(map: &dyn Map, vault: &Vault) -> bool {
+    let open = crate::notes_ipc::open_ids(&vault.id);
+    let mut any = false;
+    for made in with(&vault.id, |known| known.to_make(&open)) {
+        any |= make(map, vault, &made).await;
+    }
+    for rel in with(&vault.id, |known| known.to_name()) {
+        any |= title(map, vault, &rel).await;
+    }
+    for rel in with(&vault.id, |known| known.to_tell()) {
+        any |= block(map, vault, &rel).await;
+    }
+    if any {
+        keep_due(vault);
+    }
+    any
+}
+
+/// `key` was offered, and refused or not: taken with `take` when it was not, and
+/// when it was refused often enough.
+fn offered(
+    vault: &Vault,
+    key: &str,
+    done: Result<(), Refusal>,
+    take: impl FnOnce(&mut Known),
+) -> bool {
+    with(&vault.id, |known| {
+        let refusal = match done {
+            Ok(()) => {
+                known.again.remove(key);
+                take(known);
+                return true;
+            }
+            Err(Refusal::Later(_)) => {
+                known.later(key);
+                return false;
+            }
+            Err(Refusal::No(refusal)) => refusal,
+        };
+        let tries = known.refused(key);
+        tracing::info!(vault = %vault.id, %key, %refusal, tries, "notes: the map did not take it");
+        if tries >= TRIES {
+            known.again.remove(key);
+            take(known);
+        }
+        false
+    })
+}
+
+fn still(at: Instant) -> bool {
+    at.elapsed() >= QUIET
+}
+
+impl Known {
+    /// The new notes whose files the drive has, with something their nodes do
+    /// not say yet, that nobody is just naming.
+    fn to_make(&self, open: &HashSet<String>) -> Vec<MadeNote> {
+        let made = self.made.iter().filter(|made| {
+            let titled = self.titled.get(&made.id).is_none_or(|at| still(*at));
+            made.entry.is_none()
+                && made.of.is_some()
+                && made.told != Some(made.facts())
+                && (titled || !open.contains(&made.id))
+                && self.may(&format!("make:{}", made.id))
+        });
+        made.cloned().collect()
+    }
+
+    /// The files whose titles follow their headings.
+    fn to_name(&self) -> Vec<String> {
+        let held = self.following.iter().filter(|(_, since)| still(since.at));
+        held.map(|(rel, _)| rel.clone())
+            .filter(|rel| self.may(&format!("title:{rel}")))
+            .collect()
+    }
+
+    /// The files whose nodes may say an older block.
+    fn to_tell(&self) -> Vec<String> {
+        let held = self.owed.keys().cloned();
+        held.filter(|rel| self.may(&format!("block:{rel}")))
+            .collect()
+    }
+}
+
+/// Make the node of a new note with what was said of it, or tell it what was
+/// said since.
+async fn make(map: &dyn Map, vault: &Vault, made: &MadeNote) -> bool {
+    let now = made.facts();
+    let key = format!("make:{}", made.id);
+    let said = match &made.told {
+        Some(told) => {
+            let node = with(&vault.id, |known| {
+                let node = known.node(&made.path).map(|node| node.id.clone());
+                node.filter(|_| {
+                    known.files[&made.path].entry == made.of.clone().unwrap_or_default()
+                })
+            });
+            let Some(node) = node else {
+                return false;
+            };
+            let gone = told.tags.iter().filter(|tag| !now.tags.contains(tag));
+            let description = now.description.clone().unwrap_or_default();
+            json!({"kind": "set_fields", "node_id": node,
+                "title": (now.title != told.title).then_some(&now.title),
+                "description": (now.description != told.description).then_some(description),
+                "add_tags": now.tags, "remove_tags": gone.collect::<Vec<_>>()})
+        }
+        None => {
+            let Ok(text) = notes_vault::read_note(vault, &made.path) else {
+                return false;
+            };
+            // Nobody wrote in it: it may be gone with its editor.
+            if made.blank.as_deref() == Some(content_of(text.as_bytes()).as_str())
+                || crate::notes_ipc::is_untouched(&made.id, &text)
+            {
+                return false;
+            }
+            json!({"kind": "add_entry", "entry_id": made.of, "text": text, "said": {
+                "title": made.title, "description": made.description, "tags": made.tags,
+                "captured": made.captured, "from_template": made.from_template,
+                "from_template_id": made.from_template_id}})
+        }
+    };
+    let done = edit(map, vault, &said).await;
+    let told = with(&vault.id, |known| {
+        match done {
+            Ok(()) => drop(known.again.remove(&key)),
+            Err(Refusal::Later(_)) => {
+                known.later(&key);
+                return false;
+            }
+            // Never let go of: its title is nowhere else.
+            Err(Refusal::No(refusal)) => {
+                let tries = known.refused(&key);
+                tracing::info!(vault = %vault.id, %refusal, tries, "notes: a new note has no node yet");
+                return false;
+            }
+        }
+        if let Some(held) = known.made.iter_mut().find(|held| held.id == made.id) {
+            held.told = Some(now);
+        }
+        true
+    });
+    if told {
+        keep_made(vault);
+    }
+    told
+}
+
+/// Tell the node of the file at `rel` the title its heading gives it, where the
+/// node still has the one it goes over.
+async fn title(map: &dyn Map, vault: &Vault, rel: &str) -> bool {
+    let text = notes_vault::read_note(vault, rel).ok();
+    let heads = text.map(|text| heading(split_note(&text).1));
+    let due = with(&vault.id, |known| {
+        let node = known.node(rel)?;
+        let (id, title) = (node.id.clone(), node.title.clone());
+        let what = known.following.get(rel)?.what.clone();
+        if what.over != title || heads.as_ref() != Some(&what.title) {
+            // Somebody named the note meanwhile, or the file has another text.
+            known.following.remove(rel);
+            known.stirred = true;
+            return None;
+        }
+        Some((id, what.title))
+    });
+    let Some((node, title)) = due else {
+        return false;
+    };
+    let said = json!({"kind": "set_fields", "node_id": node, "title": title});
+    let done = edit(map, vault, &said).await;
+    let taken = done.is_ok();
+    offered(vault, &format!("title:{rel}"), done, |known| {
+        if known
+            .following
+            .get(rel)
+            .is_some_and(|since| since.what.title == title)
+        {
+            known.following.remove(rel);
+        }
+        if !taken {
+            return;
+        }
+        // Until the map is asked again, and for what was typed meanwhile.
+        if let Some(since) = known.following.get_mut(rel) {
+            since.what.over.clone_from(&title);
+        }
+        let node = known
+            .files
+            .get_mut(rel)
+            .and_then(|facts| facts.node.as_mut());
+        if let Some(node) = node {
+            node.title = title;
+            node.waiting = true;
+        }
+    })
+}
+
+/// Tell the node of the file at `rel` what its block says now, where this device
+/// changed it and the drive has that version: each value only where the node
+/// still says what one of the blocks before it said.
+async fn block(map: &dyn Map, vault: &Vault, rel: &str) -> bool {
+    let let_go = |known: &mut Known| drop(known.owed.remove(rel));
+    let Ok(text) = notes_vault::read_note(vault, rel) else {
+        return false;
+    };
+    let content = content_of(text.as_bytes());
+    let (now, body) = split_note(&text);
+    let due = with(&vault.id, |known| {
+        let facts = known.files.get(rel)?.clone();
+        let since = known.owed.get_mut(rel)?;
+        if facts.content.as_ref() != Some(&content) {
+            return None;
+        }
+        if facts.here {
+            since.what.ours = Some(now.to_owned());
+        }
+        let (owed, at) = (since.what.clone(), since.at);
+        // As it was; or another device's change, which that device tells. A file
+        // without a node is read as it is by the import that makes one.
+        let mine = owed.ours.as_deref() == Some(now) && owed.told.iter().any(|told| told != now);
+        let Some(node) = facts.node.filter(|_| mine) else {
+            let_go(known);
+            return None;
+        };
+        still(at).then_some((node.id, owed.told, at))
+    });
+    let Some((node, before, at)) = due else {
+        return false;
+    };
+    let mut done = Ok(());
+    for told in before.iter().filter(|told| *told != now) {
+        // Not the very bytes that were there, by the last line end: to the mark
+        // `keeper:written` those would say that keeper's editor wrote these over
+        // them (D-64), and any program may have.
+        let said = json!({"kind": "sync_document", "node_id": node,
+            "before": format!("{told}{body}\n"), "text": text});
+        done = edit(map, vault, &said).await;
+        if done.is_err() {
+            break;
+        }
+    }
+    offered(vault, &format!("block:{rel}"), done, |known| {
+        // Changed again meanwhile: that is told next, over this one.
+        match known.owed.get_mut(rel) {
+            Some(since) if since.at != at => since.what.told = vec![now.to_owned()],
+            _ => let_go(known),
+        }
+    })
+}
+
+/// As if keeper had just started, for a test.
+#[cfg(test)]
+pub(crate) fn forget(vault: &Vault) {
+    known().remove(&vault.id);
+}
+
+/// As a test knows where the drive is.
+#[cfg(test)]
+pub(crate) fn placed_at(vault: &Vault, place: Place) {
+    with(&vault.id, |known| known.place = Some(place));
+}
+
+/// As if every wait were over, for a test.
+#[cfg(test)]
+pub(crate) fn hold_still(vault: &Vault) {
+    let past = Instant::now().checked_sub(QUIET).expect("a clock");
+    with(&vault.id, |known| {
+        for since in known.following.values_mut() {
+            since.at = past;
+        }
+        for since in known.owed.values_mut() {
+            since.at = past;
+        }
+        known.titled.clear();
+        for again in known.again.values_mut() {
+            again.at = past;
+        }
+    });
+}

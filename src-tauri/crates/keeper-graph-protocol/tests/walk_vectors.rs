@@ -196,6 +196,7 @@ fn every_row_vector_parses_and_reserialises_to_itself() {
         "outline_resource_outside_content_title_withheld",
         "outline_resource_outside_content_trusted_title",
         "outline_resource_external_locator",
+        "outline_resource_program_locator",
         "outline_resource_unplaced",
         "outline_collection_with_entry",
         "outline_collection_in_inbox_title_withheld",

@@ -310,6 +310,7 @@ pub fn edit_gate(input: &Value, facts: &dyn Facts) -> Gate {
         | GraphEditVm::RemoveProperty { node_id, .. }
         | GraphEditVm::AddTag { node_id, .. }
         | GraphEditVm::RemoveTag { node_id, .. }
+        | GraphEditVm::SetFields { node_id, .. }
         | GraphEditVm::ArchiveNode { node_id }
         | GraphEditVm::RestoreNode { node_id }
         | GraphEditVm::SetPriority { node_id, .. }

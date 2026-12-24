@@ -227,6 +227,78 @@ async fn what_a_person_gave_the_node_stays() {
     assert_eq!(tags(&w), ["mine"]);
 }
 
+/// E06-REQ-09, D-75: the title, description and tags a person set on the node
+/// alone, as the panel does, outlast filing, its undo and another filing, where
+/// the text says other ones and where it says the same. What is the text's comes
+/// and goes beside them, and nothing of it all is in the file.
+#[tokio::test(flavor = "current_thread")]
+async fn what_the_panel_set_outlasts_filing_and_its_undo() {
+    let w = connected();
+    put(&w, vec![upload(OUTSIDE_TITLE, json!({}))]);
+    w.shelf.put(E + WAITS, SAYS);
+    let fields = json!({"kind": "set_fields", "node_id": id(WAITS), "title": "Tides",
+        "description": "Mine", "add_tags": ["Sea", "wind"]});
+    assert!(w.edit(fields).await.ok);
+    let bytes = |w: &World| w.row("files_entries", &id(E + WAITS))["content_id"].clone();
+    let said = |w: &World| {
+        let row = w.row("kg_nodes", &id(WAITS));
+        (row["title"].clone(), row["description"].clone(), tags(w))
+    };
+    let both = vec!["sea".to_owned(), "wind".to_owned()];
+    let theirs = (json!("Tides"), json!("Mine"), both.clone());
+    assert_eq!(said(&w), theirs);
+    let file = bytes(&w);
+    for _ in 0..2 {
+        put(&w, vec![lies(E + NOTES, "Waits.md")]);
+        let answer = w.edit(filing(E + NOTES)).await;
+        assert!(answer.ok && answer.note.is_none(), "{answer:?}");
+        assert_eq!(said(&w), theirs, "filed");
+        assert_eq!(held(&w)["okf:type"], "note", "the text's own");
+        // Set there too, and one of the text's taken off.
+        let fields = json!({"kind": "set_fields", "node_id": id(WAITS), "title": "High tides",
+            "add_tags": ["moon"], "remove_tags": ["wind"]});
+        assert!(w.edit(fields).await.ok);
+        put(&w, vec![lies(E + NEW_ITEMS, "Waits.md")]);
+        let back = w.edit(undoing(&answer.filed.expect("filed"))).await;
+        assert!(back.ok && back.note.is_none(), "{back:?}");
+        let now = vec!["moon".to_owned(), "sea".to_owned()];
+        assert_eq!(said(&w), (json!("High tides"), json!("Mine"), now), "back");
+        assert_eq!(held(&w).get("okf:type"), None);
+        assert_eq!(held(&w)["okf:integrity"], "untrusted");
+        let fields = json!({"kind": "set_fields", "node_id": id(WAITS), "title": "Tides",
+            "add_tags": ["wind"], "remove_tags": ["moon"]});
+        assert!(w.edit(fields).await.ok);
+    }
+    assert_eq!((said(&w), bytes(&w)), (theirs, file));
+}
+
+/// The same with no server in reach: what the panel set waits by itself again
+/// once the filing is taken back, and goes with it when filed again.
+#[tokio::test(flavor = "current_thread")]
+async fn what_the_panel_set_waits_through_a_filing_and_its_undo() {
+    let w = window("personal", &["ana"]);
+    moved(&w, OUTSIDE_TITLE, json!({}), SAYS);
+    let fields = json!({"kind": "set_fields", "node_id": id(WAITS), "title": "Tides",
+        "add_tags": ["wind"]});
+    assert!(w.edit(fields).await.kept);
+    let alone = w.waiting().await;
+    let first = w.edit(filing(E + NOTES)).await;
+    assert!(first.kept, "{first:?}");
+    let all = w.waiting().await;
+    assert_eq!(ops(&all, "update_node")[0]["set"]["title"], "Tides");
+    put(&w, vec![lies(E + NEW_ITEMS, "Waits.md")]);
+    let back = w.edit(undoing(&first.filed.expect("filed"))).await;
+    assert!(back.kept, "{back:?}");
+    assert_eq!(w.waiting().await, alone, "as if it had never been filed");
+    put(&w, vec![lies(E + NOTES, "Waits.md")]);
+    assert!(w.edit(filing(E + NOTES)).await.kept);
+    assert_eq!(w.waiting().await.len(), all.len());
+    assert_eq!(
+        ops(&w.waiting().await, "update_node")[0]["set"]["title"],
+        "Tides"
+    );
+}
+
 /// A title that is only the file's name is nobody's, also under the name the
 /// file had before it was given another.
 #[tokio::test(flavor = "current_thread")]
@@ -990,6 +1062,39 @@ async fn a_persons_own_note_stays_theirs_there_and_back() {
     assert!(admits_mark(Some(&before), &image(&w), &ana()));
     let sent = format!("{:?}", w.recording.commands());
     assert!(!sent.contains("keeper:written"), "{sent}");
+}
+
+/// D-64, D-75: a field set on a note is no writing of its bytes: it neither takes
+/// the mark away nor gives it, on the server's node and on one that still waits.
+#[tokio::test(flavor = "current_thread")]
+async fn setting_a_field_has_no_word_in_the_mark() {
+    let fields = |node: &str| {
+        json!({"kind": "set_fields", "node_id": node, "title": "Tides", "description": "Mine",
+            "add_tags": ["wind"]})
+    };
+    for mark in [json!({"keeper:written": true}), json!({})] {
+        let w = connected();
+        put(&w, vec![upload("Waits", mark.clone())]);
+        let before = image(&w);
+        assert!(w.edit(fields(&id(WAITS))).await.ok);
+        assert_eq!(held(&w).get("keeper:written"), mark.get("keeper:written"));
+        assert!(admits_mark(Some(&before), &image(&w), &ana()));
+        let sent = format!("{:?}", w.recording.commands());
+        assert!(!sent.contains("keeper:written"), "{sent}");
+    }
+
+    let w = window("personal", &["ana"]);
+    let made = w.edit(begun(ITEM)).await.created_node.expect("a node");
+    assert!(w.edit(fields(&made)).await.kept);
+    let all = w.waiting().await;
+    assert_eq!(marks(&all), [Some(&json!(true))]);
+    assert_eq!(ops(&all, "create_node")[0]["title"], "Tides");
+    let w = window("personal", &["ana"]);
+    let mut plain = begun(ITEM);
+    plain["written"] = json!(false);
+    let made = w.edit(plain).await.created_node.expect("a node");
+    assert!(w.edit(fields(&made)).await.kept);
+    assert_eq!(marks(&w.waiting().await), [None]);
 }
 
 /// D-59, D-64: no filing gives the mark, whatever its text or its caller says,

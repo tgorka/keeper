@@ -82,6 +82,7 @@ S2 = [
   "notes_reveal:notes",
   "notes_save:notes",
   "notes_search:notes",
+  "notes_set_fields:notes",
   "notes_set_flag:notes",
   "notes_set_order:notes",
   "notes_space_park:notes",

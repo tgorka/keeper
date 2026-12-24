@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::notes::links::{predicate_name, RawLink};
+use crate::notes::node_facts::Filed;
 use crate::notes::order::NoteOrder;
 use crate::notes::search;
 use crate::notes::tags::TagNode;
@@ -50,7 +51,9 @@ use keeper_graph_protocol::tag::normalise;
 /// until the note was edited. Discarding the advisory cache rebuilds it once.
 /// 6 → 7 for the same reason, when a `keeper-media` block began to read as
 /// its one-line summary rather than its source.
-pub const INDEX_SCHEMA: u32 = 7;
+/// 7 → 8 when the cache began to keep, beside each entry, what the map's words
+/// are laid over ([`IndexCache::files`]).
+pub const INDEX_SCHEMA: u32 = 8;
 
 /// The `IndexEntry.fields` key carrying the note's provenance class, written by
 /// the reconciler from the trailers of the last commit touching the file
@@ -311,6 +314,7 @@ impl IndexEntry {
                 keys.insert(key);
             }
         }
+        keys.extend(self.also().map(link_key));
         keys
     }
 }
@@ -722,6 +726,9 @@ impl IndexSnapshot {
     /// Add one entry to the posting lists. O(its own tags + links).
     fn project(&mut self, entry: &IndexEntry) {
         self.id_to_path.insert(entry.id.clone(), entry.path.clone());
+        for id in entry.also() {
+            self.id_to_path.insert(id.to_owned(), entry.path.clone());
+        }
         self.credit_tags(&entry.tags);
         for key in entry.link_keys() {
             self.aliases
@@ -743,8 +750,10 @@ impl IndexSnapshot {
     fn retract(&mut self, entry: &IndexEntry) {
         // Only clear the id mapping if it still points at *this* entry: a rename
         // seen as upsert-then-remove would otherwise erase the new location.
-        if self.id_to_path.get(&entry.id) == Some(&entry.path) {
-            self.id_to_path.remove(&entry.id);
+        for id in std::iter::once(entry.id.as_str()).chain(entry.also()) {
+            if self.id_to_path.get(id) == Some(&entry.path) {
+                self.id_to_path.remove(id);
+            }
         }
         self.debit_tags(&entry.tags);
         for key in entry.link_keys() {
@@ -1223,18 +1232,26 @@ pub struct IndexCache {
     /// freshness is decided per entry by the `(size, mtime_ns, ino)` triple, not
     /// by this.
     pub built_ms: i64,
-    /// Every entry as of the write.
+    /// Every entry as of the write, as its file alone gives it.
     pub entries: Vec<IndexEntry>,
+    /// What is kept of each file beside its entry, by its path.
+    #[serde(default)]
+    pub files: BTreeMap<String, Filed>,
 }
 
 impl IndexCache {
     #[must_use]
-    pub fn adopt(bytes: &[u8], vault_id: &str, spaces_prefix: &str) -> Option<Vec<IndexEntry>> {
-        let cache: Self = serde_json::from_slice(bytes).ok()?;
+    pub fn adopt(bytes: &[u8], vault_id: &str, spaces_prefix: &str) -> Option<Self> {
+        let mut cache: Self = serde_json::from_slice(bytes).ok()?;
+        // An entry with nothing kept beside it is read again.
+        let files = &cache.files;
+        cache
+            .entries
+            .retain(|entry| files.contains_key(&entry.path));
         (cache.schema == INDEX_SCHEMA
             && cache.vault_id == vault_id
             && cache.spaces_prefix == spaces_prefix)
-            .then_some(cache.entries)
+            .then_some(cache)
     }
 }
 
@@ -1884,6 +1901,7 @@ And again, the same service: [[auth-service]]{ :depends_on }.\n";
             spaces_prefix: "spaces/".into(),
             built_ms: 1_700_000_000_000,
             entries: vec![entry("a", "a.md", "Ay")],
+            files: BTreeMap::from([("a.md".to_owned(), Filed::default())]),
         };
         let json = serde_json::to_string(&cache).expect("serialize cache");
         assert!(json.contains("\"vaultId\":\"v\""), "json was: {json}");
@@ -1899,12 +1917,19 @@ And again, the same service: [[auth-service]]{ :depends_on }.\n";
             vault_id: "v".into(),
             spaces_prefix: "spaces/".into(),
             built_ms: 0,
-            entries: vec![entry("space", "spaces/a.md", "A")],
+            entries: vec![
+                entry("space", "spaces/a.md", "A"),
+                entry("alone", "b.md", "B"),
+            ],
+            files: BTreeMap::from([("spaces/a.md".to_owned(), Filed::default())]),
         };
         let bytes = serde_json::to_vec(&cache).expect("cache");
         assert_eq!(
-            IndexCache::adopt(&bytes, "v", "spaces/").expect("same prefix"),
-            cache.entries
+            IndexCache::adopt(&bytes, "v", "spaces/")
+                .expect("same prefix")
+                .entries,
+            cache.entries[..1],
+            "one with nothing kept beside it is read again"
         );
         assert!(IndexCache::adopt(&bytes, "v", "saved-searches/").is_none());
         let mut old = serde_json::to_value(cache).expect("cache");

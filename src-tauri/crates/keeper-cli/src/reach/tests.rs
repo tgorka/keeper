@@ -44,6 +44,7 @@ fn entry(name: &str, kind: DomainKind) -> DomainEntry {
         files_writes: None,
         store: None,
         delegated_keys: None,
+        program_locators: false,
     }
 }
 

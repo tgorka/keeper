@@ -2014,7 +2014,8 @@ describe("focus is moved only when what had it is gone", () => {
     out.add(all[1]);
     act(() => t.emit([all[1]]));
     await waitFor(() => expect(ids()).not.toContain(all[1]), { timeout: 3_000 });
-    expect(row(all[2])).toHaveFocus();
+    // The focus follows the row's going, in an effect of its own.
+    await waitFor(() => expect(row(all[2])).toHaveFocus());
     // The last one has no next.
     fireEvent.keyDown(row(all[2]), { key: "End" });
     await waitFor(() =>

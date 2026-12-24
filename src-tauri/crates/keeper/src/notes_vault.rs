@@ -53,6 +53,7 @@ use keeper_core::notes::index::{
     link_key, IndexBuilder, IndexCache, IndexEntry, IndexSnapshot, NoteDelta, RecordingTagDelta,
     INDEX_SCHEMA,
 };
+use keeper_core::notes::node_facts::{FileFacts, Filed};
 use keeper_core::notes::order;
 use keeper_core::notes::search_index::{NoteDoc, SearchIndex, SEARCH_DB_FILE};
 use keeper_core::notes::vm::NoteSearchStateVm;
@@ -209,6 +210,10 @@ enum Work {
     Touched(Vec<String>),
     /// Publish a space mutation before its command promises the rail can reload.
     Publish(Vec<String>, tokio::sync::oneshot::Sender<()>),
+    /// What the map says of the notes, or what was said here and is not there
+    /// yet, may be another than what the index was laid out with
+    /// (`crate::notes_nodes`).
+    Nodes(Option<tokio::sync::oneshot::Sender<()>>),
     /// Discard everything and cold-scan — `notes_index_rebuild`.
     Rebuild,
     EmbeddingModelChanged,
@@ -442,6 +447,18 @@ pub async fn publish_saved_space(id: &str, paths: Vec<String>) {
     }
 }
 
+/// Lay the index of vault `id` out by what is known of its notes' nodes now, and
+/// wait until that is published, as long as a person waits for their own edit.
+pub(crate) async fn lay_out(id: &str) {
+    let (done, received) = tokio::sync::oneshot::channel();
+    let sent = registry()
+        .get(id)
+        .is_some_and(|slot| slot.work.send(Work::Nodes(Some(done))).is_ok());
+    if sent {
+        let _ = tokio::time::timeout(Duration::from_secs(2), received).await;
+    }
+}
+
 /// Report one recording session's canonical tags to the tag tree (Story 42.5,
 /// FR-143).
 ///
@@ -656,6 +673,8 @@ async fn reconcile(
     let mut state = ReconcilerState::default();
     let search = Arc::new(Mutex::new(None));
     let mut embedding = EmbeddingBackfill::default();
+    crate::notes_nodes::load(&vault);
+    let asking = Arc::new(std::sync::atomic::AtomicBool::new(false));
     cold_start(&app, &vault, &mut state, &index, &progress).await;
     let mut rules = Rules::of(&vault).await;
     embedding.lexical_refused = !sync_search(
@@ -709,6 +728,26 @@ async fn reconcile(
                         )
                         .await;
                     }
+                }
+                if let Some(done) = acknowledgement {
+                    let _ = done.send(());
+                }
+            }
+            Some(Work::Nodes(acknowledgement)) => {
+                let changes = lay_again(&vault, &mut state, &index).await;
+                if !changes.is_empty() {
+                    embedding.generation = embedding.generation.wrapping_add(1);
+                    embedding.complete = false;
+                    embedding.lexical_refused = !sync_search(
+                        &vault,
+                        &rules.now,
+                        &state,
+                        &search,
+                        &search_progress,
+                        Some(changes),
+                        embedding.lexical_refused,
+                    )
+                    .await;
                 }
                 if let Some(done) = acknowledgement {
                     let _ = done.send(());
@@ -840,6 +879,7 @@ async fn reconcile(
                     )
                     .await;
                 }
+                ask_nodes(&vault, &sender, &asking);
                 if rules.known && coalescer.wait(Instant::now()).is_none() {
                     embed_tick(&app, &search, &search_progress, &sender, &mut embedding).await;
                 }
@@ -924,6 +964,27 @@ async fn reconcile(
             None => return,
         }
     }
+}
+
+/// Ask the map of `vault` beside the reconciler, which goes on meanwhile: one
+/// question at a time, and what it comes to is laid out as any other work.
+fn ask_nodes(
+    vault: &Vault,
+    sender: &mpsc::WeakUnboundedSender<Work>,
+    asking: &Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+    if !crate::notes_nodes::due(vault) || asking.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let (vault, sender, asking) = (vault.clone(), sender.clone(), Arc::clone(asking));
+    tauri::async_runtime::spawn(async move {
+        let moved = crate::notes_nodes::round(&crate::notes_nodes::Own, &vault).await;
+        asking.store(false, Ordering::Release);
+        if let Some(sender) = sender.upgrade().filter(|_| moved) {
+            let _ = sender.send(Work::Nodes(None));
+        }
+    });
 }
 
 type SearchWriter = Arc<Mutex<Option<SearchIndex>>>;
@@ -1034,7 +1095,17 @@ fn search_stat(entry: &IndexEntry, reach: Reach) -> String {
         path,
         ..
     } = entry;
-    format!("{size}:{mtime_ns}:{ino}:{path}{named}")
+    // What its node says may change while the file does not.
+    let said = match entry.on_node() {
+        true => {
+            use std::hash::{Hash as _, Hasher as _};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (&entry.title, &entry.tags, entry.fields.get("description")).hash(&mut hasher);
+            format!(":{:x}", hasher.finish())
+        }
+        false => String::new(),
+    };
+    format!("{size}:{mtime_ns}:{ino}:{path}{named}{said}")
 }
 
 enum SearchChange {
@@ -1387,6 +1458,9 @@ async fn embed_tick(
 #[derive(Default)]
 struct ReconcilerState {
     builder: IndexBuilder,
+    /// What each file alone says, keyed by vault-relative path: what the cache
+    /// keeps, and what the map's words are laid over.
+    filed: HashMap<String, (IndexEntry, Filed)>,
     /// The entry set as this task last built it, keyed by vault-relative path.
     /// The task's own mirror, so an incremental apply can diff against the
     /// previous version of the one note that changed.
@@ -1407,15 +1481,18 @@ struct ReconcilerState {
 }
 
 /// Load the cache, walk the vault, parse whatever the cache could not vouch for,
-/// and publish.
-async fn cold_start(
-    app: &AppHandle,
+/// and lay it out. How many notes were seen.
+async fn read_vault(
     vault: &Vault,
     state: &mut ReconcilerState,
-    index: &watch::Sender<Arc<IndexSnapshot>>,
     progress: &watch::Sender<NoteIndexProgressVm>,
-) {
-    let cached = load_cache(vault);
+) -> u32 {
+    let (cached, mut kept) = load_cache(vault);
+    let inodes: HashMap<u64, IndexEntry> = cached
+        .iter()
+        .filter(|entry| entry.ino != 0)
+        .map(|entry| (entry.ino, entry.clone()))
+        .collect();
     let seen = {
         let vault = vault.clone();
         // The walk is `read_dir` plus one `lstat` per entry — blocking IO, so it
@@ -1446,18 +1523,53 @@ async fn cold_start(
         phase: PHASE_PARSING.to_owned(),
     });
 
-    let mut entries = plan.adopt;
-    entries.extend(read_and_parse(vault, plan.parse, progress, total, adopted).await);
-
-    state.entries = entries
+    let parsed = read_and_parse(vault, plan.parse, progress, total, adopted).await;
+    for (entry, filed) in &parsed {
+        // Changed, or moved, while keeper was not looking.
+        if let Some(before) = kept.get(&entry.path) {
+            crate::notes_nodes::read_anew(vault, &entry.path, before, filed);
+            continue;
+        }
+        let was = inodes.get(&entry.ino);
+        let was = was.and_then(|was| Some((was, kept.get(&was.path)?)));
+        let was = was.filter(|(was, _)| !vault.join(&was.path).exists());
+        if let Some((from, _)) = was.filter(|was| same_file(*was, (entry, filed))) {
+            crate::notes_nodes::renamed(vault, &from.path, &entry.path);
+        }
+    }
+    crate::notes_nodes::keep_due(vault);
+    let adopt = plan
+        .adopt
         .into_iter()
-        .map(|entry| (entry.path.clone(), entry))
+        .map(|entry| (kept.remove(&entry.path).unwrap_or_default(), entry))
+        .map(|(filed, entry)| (entry, filed));
+    state.filed = adopt
+        .chain(parsed)
+        .map(|(entry, filed)| (entry.path.clone(), (entry, filed)))
+        .collect();
+    crate::notes_nodes::take_stirred(vault);
+    state.entries = state
+        .filed
+        .iter()
+        .map(|(rel, (entry, filed))| (rel.clone(), laid(vault, entry, filed)))
         .collect();
     state.inbound = build_inbound(&state.entries);
     apply_orphan_flags(state);
     // The cold build seeds the builder from the whole entry set once, after the
     // orphan pass, so nothing needs re-projecting individually here.
     state.builder = IndexBuilder::from_entries(state.entries.values().cloned().collect());
+    total
+}
+
+/// [`read_vault`], with the recordings' tags beside the notes', and publish.
+async fn cold_start(
+    app: &AppHandle,
+    vault: &Vault,
+    state: &mut ReconcilerState,
+    index: &watch::Sender<Arc<IndexSnapshot>>,
+    progress: &watch::Sender<NoteIndexProgressVm>,
+) {
+    let total = read_vault(vault, state, progress).await;
     // Story 42.5: the fresh builder has no recording postings, and a vault walk
     // cannot find any — recordings are not files in this vault. Reseed them from
     // `archive.db`, which is itself derived from the manifests, so a cold start
@@ -1535,6 +1647,12 @@ async fn apply_batch(
     let spaces_prefix = vault.spaces_prefix();
     let mut changed = false;
     let mut changes = Vec::new();
+    // Files that left a place, which one new elsewhere may be.
+    let left: Vec<(IndexEntry, Filed)> = batch
+        .iter()
+        .filter(|rel| !vault.join(rel).exists())
+        .filter_map(|rel| state.filed.get(rel).cloned())
+        .collect();
     for rel in batch {
         // Attachments and other vault files are not notes. They still sync; they
         // are simply not index entries.
@@ -1557,7 +1675,15 @@ async fn apply_batch(
                 let Some(text) = read_bounded(&vault.root, rel) else {
                     continue;
                 };
-                let entry = parse_note(rel, &stat, &text, now, &spaces_prefix);
+                let (own, filed) = parse_filed(rel, &stat, &text, now, &spaces_prefix);
+                match state.filed.get(rel) {
+                    Some((_, before)) => {
+                        crate::notes_nodes::read_anew(vault, rel, before, &filed);
+                    }
+                    None => followed(vault, state, &left, &own, &filed),
+                }
+                let entry = laid(vault, &own, &filed);
+                state.filed.insert(rel.clone(), (own, filed));
                 if let Some(old) = state.entries.get(rel).filter(|old| old.id != entry.id) {
                     changes.push(SearchChange::Remove(old.id.clone()));
                 }
@@ -1577,10 +1703,100 @@ async fn apply_batch(
     if !changed {
         return changes;
     }
+    crate::notes_nodes::keep_due(vault);
     let moved = apply_orphan_flags(state);
     reapply(state, &moved);
     let _ = index.send(state.builder.snapshot());
     write_cache(vault, state);
+    changes
+}
+
+/// The entry of a file with what the map says of it laid over.
+fn laid(vault: &Vault, entry: &IndexEntry, filed: &Filed) -> IndexEntry {
+    match crate::notes_nodes::facts(vault, &entry.path) {
+        Some(facts) => entry.under(filed, &facts),
+        None => entry.under(filed, &FileFacts::default()),
+    }
+}
+
+/// Whether the file `now` is the one `was` told of, moved: the same inode with
+/// the same bytes in it. An inode alone is given to the next file made.
+fn same_file(was: (&IndexEntry, &Filed), now: (&IndexEntry, &Filed)) -> bool {
+    now.0.ino != 0 && was.0.ino == now.0.ino && now.0.size > 0 && was.1.content == now.1.content
+}
+
+/// A file new at its path may be one that lay elsewhere: what is known of it
+/// goes with it, so the note stays the one it was.
+fn followed(
+    vault: &Vault,
+    state: &ReconcilerState,
+    left: &[(IndexEntry, Filed)],
+    own: &IndexEntry,
+    filed: &Filed,
+) {
+    let from = state.filed.values().chain(left).find(|(was, held)| {
+        same_file((was, held), (own, filed)) && !vault.join(&was.path).exists()
+    });
+    if let Some((from, _)) = from {
+        crate::notes_nodes::renamed(vault, &from.path, &own.path);
+    }
+}
+
+/// Lay every entry out by what is known of the nodes now, and look again at each
+/// file the drive has another version of than the one read here.
+async fn lay_again(
+    vault: &Vault,
+    state: &mut ReconcilerState,
+    index: &watch::Sender<Arc<IndexSnapshot>>,
+) -> Vec<SearchChange> {
+    let other: Vec<String> = crate::notes_nodes::in_drive(vault)
+        .into_iter()
+        .filter(|(rel, content)| match state.filed.get(rel) {
+            Some((_, filed)) => Some(&filed.content) != content.as_ref(),
+            None => {
+                !is_internal(rel)
+                    && !vault.excludes.is_excluded(Path::new(rel))
+                    && vault.join(rel).exists()
+            }
+        })
+        .map(|(rel, _)| rel)
+        .collect();
+    let mut changes = apply_batch(vault, state, &other, index).await;
+    let mut moved = false;
+    let rels: Vec<String> = state.filed.keys().cloned().collect();
+    for rel in rels {
+        let Some((own, filed)) = state.filed.get(&rel) else {
+            continue;
+        };
+        let mut entry = laid(vault, own, filed);
+        let Some(was) = state.entries.get(&rel) else {
+            continue;
+        };
+        // The one flag that is the whole index's to say.
+        if was.has_flag("orphan") {
+            entry.flags.push("orphan".to_owned());
+        }
+        if *was == entry {
+            continue;
+        }
+        let same = was.id == entry.id
+            && search_stat(was, Reach::Words) == search_stat(&entry, Reach::Words);
+        if was.id != entry.id {
+            changes.push(SearchChange::Remove(was.id.clone()));
+        }
+        if !same {
+            if let Some(text) = read_bounded(&vault.root, &rel) {
+                changes.push(SearchChange::Replace(Box::new(entry.clone()), text));
+            }
+        }
+        upsert(state, entry);
+        moved = true;
+    }
+    if moved {
+        let moved = apply_orphan_flags(state);
+        reapply(state, &moved);
+        let _ = index.send(state.builder.snapshot());
+    }
     changes
 }
 
@@ -1598,6 +1814,7 @@ fn upsert(state: &mut ReconcilerState, entry: IndexEntry) {
 
 /// Absorb a removal, reporting whether anything was actually there.
 fn remove(state: &mut ReconcilerState, rel: &str) -> bool {
+    state.filed.remove(rel);
     let Some(previous) = state.entries.remove(rel) else {
         return false;
     };
@@ -1768,22 +1985,25 @@ fn file_stat(meta: &std::fs::Metadata) -> FileStat {
 // The advisory cache
 // ---------------------------------------------------------------------------
 
-/// Read `<vault>/.keeper/index.json`, or an empty set to cold-scan.
-fn load_cache(vault: &Vault) -> Vec<IndexEntry> {
+/// Read `<vault>/.keeper/index.json`, or an empty set to cold-scan: the entries,
+/// and what is kept of each file beside its own.
+fn load_cache(vault: &Vault) -> (Vec<IndexEntry>, BTreeMap<String, Filed>) {
     let path = vault.keeper_dir().join("index.json");
     let Ok(bytes) = std::fs::read(&path) else {
         // Absent or unreadable — the ordinary first-run case, and a read-only
         // mount. Not an error; just a slower start.
-        return Vec::new();
+        return Default::default();
     };
-    adopt_cache(&bytes, &vault.id, &vault.spaces_prefix()).unwrap_or_else(|| {
+    let cache = adopt_cache(&bytes, &vault.id, &vault.spaces_prefix());
+    let cache = cache.map(|cache| (cache.entries, cache.files));
+    cache.unwrap_or_else(|| {
         tracing::info!(
             vault = %vault.id,
             "notes: index cache discarded; rescanning (deleting .keeper/index.json is a \
              supported repair — never the directory, which now holds the folder's own \
              keeper.toml as well as the trash)"
         );
-        Vec::new()
+        Default::default()
     })
 }
 
@@ -1792,7 +2012,7 @@ fn load_cache(vault: &Vault) -> Vec<IndexEntry> {
 /// A bad schema, a mismatched `vault_id` (a cache copied to another machine), a
 /// truncated file and a wrong-shaped document all take **exactly one branch** —
 /// discard and rescan. Never an error, never a user-visible failure (AD-57).
-fn adopt_cache(bytes: &[u8], vault_id: &str, spaces_prefix: &str) -> Option<Vec<IndexEntry>> {
+fn adopt_cache(bytes: &[u8], vault_id: &str, spaces_prefix: &str) -> Option<IndexCache> {
     IndexCache::adopt(bytes, vault_id, spaces_prefix)
 }
 
@@ -1848,7 +2068,12 @@ fn write_cache(vault: &Vault, state: &ReconcilerState) {
         vault_id: vault.id.clone(),
         spaces_prefix: vault.spaces_prefix(),
         built_ms: now_ms(),
-        entries: state.entries.values().cloned().collect(),
+        entries: state.filed.values().map(|(own, _)| own.clone()).collect(),
+        files: state
+            .filed
+            .iter()
+            .map(|(rel, (_, filed))| (rel.clone(), filed.clone()))
+            .collect(),
     };
     let Ok(bytes) = serde_json::to_vec(&cache) else {
         tracing::warn!("notes: could not serialise the index cache");
@@ -1875,7 +2100,7 @@ async fn read_and_parse(
     progress: &watch::Sender<NoteIndexProgressVm>,
     total: u32,
     already: u32,
-) -> Vec<IndexEntry> {
+) -> Vec<(IndexEntry, Filed)> {
     if to_parse.is_empty() {
         return Vec::new();
     }
@@ -1895,7 +2120,7 @@ async fn read_and_parse(
                 let Some(text) = read_bounded(&root, &note.rel) else {
                     continue;
                 };
-                out.push(parse_note(
+                out.push(parse_filed(
                     &note.rel,
                     &note.stat,
                     &text,
@@ -1964,6 +2189,28 @@ pub fn index_written(rel: &str, text: &str, spaces_prefix: &str) -> IndexEntry {
         ino: 0,
     };
     parse_note(rel, &stat, text, now, spaces_prefix)
+}
+
+/// [`parse_note`], with what is kept of the file beside its entry.
+fn parse_filed(
+    rel: &str,
+    stat: &FileStat,
+    text: &str,
+    now_ms: i64,
+    spaces_prefix: &str,
+) -> (IndexEntry, Filed) {
+    let entry = parse_note(rel, stat, text, now_ms, spaces_prefix);
+    (entry, filed(text))
+}
+
+/// What is kept of a file that holds `text`.
+pub(crate) fn filed(text: &str) -> Filed {
+    let (block, body) = keeper_core::notes::live_editor::split_note(text);
+    Filed {
+        content: crate::notes_nodes::content_of(text.as_bytes()),
+        inline_tags: tags::inline_tags(body),
+        block: block.to_owned(),
+    }
 }
 
 /// Turn bytes into an [`IndexEntry`] through the pure core. No IO here.
@@ -2538,7 +2785,7 @@ enum Durability {
 }
 
 /// Write `bytes` to `path` through a temp file in the same directory.
-fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic(path, bytes, Durability::Atomic)
 }
 
@@ -2594,6 +2841,7 @@ pub fn trash_note(vault: &Vault, rel: &str) -> Result<PathBuf, NotesError> {
             "notes: could not give trashed note a fresh file identity; keeping moved grave"
         );
     }
+    crate::notes_nodes::gone(vault, rel);
     touch(&vault.id, vec![rel.to_owned()]);
     mark_dirty(&vault.id);
     Ok(grave)
@@ -2673,6 +2921,8 @@ pub fn rename_note(vault: &Vault, from_rel: &str, to_rel: &str) -> Result<(), No
             )),
         },
     )?;
+    crate::notes_nodes::renamed(vault, from_rel, to_rel);
+    crate::notes_nodes::keep_due(vault);
     touch(&vault.id, vec![from_rel.to_owned(), to_rel.to_owned()]);
     mark_dirty(&vault.id);
     Ok(())
@@ -3123,7 +3373,7 @@ pub fn cadence_tick() {
 ///
 /// `Accept` is what clears the mark (FR-113) — not opening the note — so the
 /// acknowledged *revision* is what is compared, never a timestamp.
-pub fn is_unread(platform: &dyn Platform, head: Option<&HeadRevision>, note_id: &str) -> bool {
+pub fn is_unread(platform: &dyn Platform, head: Option<&HeadRevision>, note: &IndexEntry) -> bool {
     let Some(head) = head else {
         return false;
     };
@@ -3133,15 +3383,22 @@ pub fn is_unread(platform: &dyn Platform, head: Option<&HeadRevision>, note_id: 
     let Ok(data_dir) = platform.data_dir() else {
         return false;
     };
-    match keeper_core::registry::notes_read_mark_get(&data_dir, note_id) {
-        Ok(acknowledged) => acknowledged.as_deref() != Some(head.rev.as_str()),
+    !is_acknowledged(&data_dir, note, &head.rev)
+}
+
+/// Whether `rev` of the note was acknowledged, under any id it answers to: one
+/// just made is opened under its own, and has its entry's afterwards (D-75).
+pub(crate) fn is_acknowledged(data_dir: &Path, note: &IndexEntry, rev: &str) -> bool {
+    let read = |id: &str| match keeper_core::registry::notes_read_mark_get(data_dir, id) {
+        Ok(acknowledged) => acknowledged.as_deref() == Some(rev),
         Err(error) => {
             // Losing the mark marks things unread rather than losing data, which
             // is the right direction for an advisory record.
             tracing::warn!(%error, "notes: could not read the acknowledged revision");
-            true
+            false
         }
-    }
+    };
+    read(&note.id) || note.also().any(read)
 }
 
 /// How many notes in a vault are unread.
@@ -3153,7 +3410,7 @@ pub fn unread_count(platform: &dyn Platform, vault_id: &str) -> u32 {
     let count = snapshot
         .entries()
         .iter()
-        .filter(|entry| is_unread(platform, heads.get(&entry.path), &entry.id))
+        .filter(|entry| is_unread(platform, heads.get(&entry.path), entry))
         .count();
     u32::try_from(count).unwrap_or(u32::MAX)
 }
@@ -3199,6 +3456,87 @@ pub fn set_active_vault(platform: &dyn Platform, vault_id: &str) -> Result<(), N
         .map_err(|error| NotesError::Name(error.to_string()))?;
     keeper_core::registry::set_active_vault(&data_dir, vault_id)
         .map_err(|error| NotesError::Name(error.to_string()))
+}
+
+/// A vault's index without its task: a test looks at files and lays them out
+/// when it says so.
+#[cfg(test)]
+pub(crate) mod bench {
+    use super::*;
+
+    pub(crate) struct Bench {
+        pub(crate) vault: Vault,
+        state: ReconcilerState,
+        index: watch::Sender<Arc<IndexSnapshot>>,
+        progress: watch::Sender<NoteIndexProgressVm>,
+    }
+
+    impl Bench {
+        /// `vault`, registered and read as at a start of keeper.
+        pub(crate) async fn open(vault: Vault) -> Self {
+            let (index, indexed) = watch::channel(Arc::new(IndexSnapshot::default()));
+            let (progress, moved) = watch::channel(NoteIndexProgressVm {
+                vault_id: vault.id.clone(),
+                scanned: 0,
+                total_estimate: 0,
+                phase: PHASE_READY.to_owned(),
+            });
+            let (_, search) = watch::channel(NoteSearchStateVm {
+                vault_id: vault.id.clone(),
+                phase: "words".into(),
+                indexed: 0,
+                total: 0,
+                embedded: 0,
+                embeddable: 0,
+                model: String::new(),
+                sentence: String::new(),
+            });
+            // Nobody takes work: whoever sends some is not kept waiting.
+            let (work, _) = mpsc::unbounded_channel();
+            let slot = Slot {
+                vault: vault.clone(),
+                index: indexed,
+                progress: moved,
+                search,
+                heads: Arc::new(HashMap::new()),
+                work,
+            };
+            registry().insert(vault.id.clone(), slot);
+            let mut bench = Self {
+                vault,
+                state: ReconcilerState::default(),
+                index,
+                progress,
+            };
+            bench.start().await;
+            bench
+        }
+
+        /// keeper started over this vault.
+        pub(crate) async fn start(&mut self) {
+            crate::notes_nodes::load(&self.vault);
+            self.state = ReconcilerState::default();
+            read_vault(&self.vault, &mut self.state, &self.progress).await;
+            let _ = self.index.send(self.state.builder.snapshot());
+            write_cache(&self.vault, &self.state);
+        }
+
+        /// The files at `rels` may have changed.
+        pub(crate) async fn look(&mut self, rels: &[&str]) {
+            let rels: Vec<String> = rels.iter().map(|rel| (*rel).to_owned()).collect();
+            apply_batch(&self.vault, &mut self.state, &rels, &self.index).await;
+        }
+
+        /// The map says something else.
+        pub(crate) async fn lay(&mut self) {
+            lay_again(&self.vault, &mut self.state, &self.index).await;
+        }
+
+        pub(crate) fn note(&self, rel: &str) -> IndexEntry {
+            let snapshot = self.index.borrow().clone();
+            snapshot.by_path(rel).cloned().expect("an indexed note")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4234,6 +4572,7 @@ mod tests {
             spaces_prefix: "spaces/".into(),
             built_ms: 1,
             entries: vec![entry("note.md", stat(1, 1, 1))],
+            files: BTreeMap::new(),
         })
         .expect("a cache serializes");
         assert!(
@@ -4253,6 +4592,7 @@ mod tests {
             spaces_prefix: "spaces/".into(),
             built_ms: 1,
             entries: Vec::new(),
+            files: BTreeMap::new(),
         })
         .expect("a cache serializes");
         assert!(adopt_cache(&stale, "01VAULT", "spaces/").is_none());
@@ -4275,6 +4615,7 @@ mod tests {
             spaces_prefix: "spaces/".into(),
             built_ms: 1,
             entries: vec![old_entry],
+            files: BTreeMap::new(),
         })
         .expect("old cache serializes");
         assert!(
