@@ -19,7 +19,7 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use keeper_core::hq::vocabulary::person_agent_key;
+use keeper_hq_client::vocabulary::person_agent_key;
 use keeper_ports::RowOp;
 use keeper_runtime::WireDispatcher;
 use keeper_runtime_api::{Door, ErrorCode, OpError, WriteMode};
@@ -70,7 +70,8 @@ fn profile(database: &str) -> RowOp {
 /// A pending request of `session`'s agent.
 fn approval(id: &str, session: &str) -> Vec<RowOp> {
     let at = days_ago(0) - 30_000;
-    let page = keeper_core::hq::sessions::page_key(session, &keeper_core::hq::sessions::month(at));
+    let page =
+        keeper_hq_client::sessions::page_key(session, &keeper_hq_client::sessions::month(at));
     vec![
         upsert(
             "tool_calls",

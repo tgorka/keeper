@@ -9,7 +9,7 @@
 //! and exactly those readers, and holds the ids of neither: two digests.
 
 use keeper_companion_api::{CompanionReaderVm, DriveReadersVm};
-use keeper_core::hq::Hq;
+use keeper_hq_client::Hq;
 use keeper_ports::companion::Reader;
 use keeper_ports::Source;
 use rusqlite::{params, OptionalExtension as _};

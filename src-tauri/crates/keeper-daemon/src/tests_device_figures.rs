@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use keeper_core::hq::routes::Routes;
-use keeper_core::hq::vm::{DeviceFiguresVm, HqDeviceVm, HqSharing};
-use keeper_core::hq::Hq;
+use keeper_hq_client::routes::Routes;
+use keeper_hq_client::vm::{DeviceFiguresVm, HqDeviceVm, HqSharing};
+use keeper_hq_client::Hq;
 use keeper_ports::{LinkState, Opener, Replica, ReplicaError, ReplicaSpec};
 use keeper_testkit::scripted::Scripted;
 use keeper_wire_api::DataLock;
@@ -77,7 +77,7 @@ impl World {
             },
             Arc::clone(&routes) as Arc<dyn Routes>,
             Arc::clone(&opened) as Arc<dyn Opener>,
-            Arc::new(keeper_core::hq::signin::NoAccount),
+            Arc::new(keeper_hq_client::signin::NoAccount),
         )
         .await;
         for drive in ["alpha", "beta"] {
@@ -285,7 +285,7 @@ async fn a_drive_that_is_not_the_persons_alone_any_more_is_left() {
             tokio::time::sleep(Duration::from_secs(31)).await;
         } else {
             let server = keeper_ports::server::ServerUrl::parse(TEST_SERVER);
-            let path = keeper_core::hq::databases::replica(
+            let path = keeper_hq_client::databases::replica(
                 world.dir.path(),
                 &server.unwrap().unwrap(),
                 "alpha",
@@ -480,7 +480,7 @@ async fn another_device_hears_the_figures_over_a_real_server() {
     println!("known at home after {took:?} more");
     let own = two.own_drives().borrow().clone();
     for source in two.sources() {
-        let key = keeper_core::hq::instances::dir_key(&source.database);
+        let key = keeper_hq_client::instances::dir_key(&source.database);
         let peers = source.replica.presence(&key).expect("who is there");
         let there = peers.iter().any(|peer| peer.client_id == client);
         let is_own = own.iter().any(|drive| drive.domain == source.database);

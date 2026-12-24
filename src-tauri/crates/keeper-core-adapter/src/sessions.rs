@@ -1,7 +1,7 @@
 //! The sessions module (story 123.8): a listed domain's agent
 //! conversations over the `Hq` the app holds.
 //!
-//! Every read goes through `keeper_core::hq::timeline::view` with
+//! Every read goes through `keeper_hq_client::timeline::view` with
 //! `Opened::default()` and no refusals, never `Hq::session_view`, which marks
 //! the session read on a thread of its own (CR-1, CR-12). `sessions.send` is
 //! the person's own message, through `Hq::send` (MA/OQ-8).
@@ -19,11 +19,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use keeper_core::bots::chat::Effort;
-use keeper_core::hq::approvals::{self, Refusals};
-use keeper_core::hq::sessions::{self, AgentSessionRef};
-use keeper_core::hq::settings::{AgentSettingsChange, AgentSettingsPick};
-use keeper_core::hq::timeline::{self, AgentMessageVm, AgentSessionViewVm, Opened, SessionRow};
-use keeper_core::hq::{drives, members, mention, usage, Hq};
+use keeper_hq_client::approvals::{self, Refusals};
+use keeper_hq_client::sessions::{self, AgentSessionRef};
+use keeper_hq_client::settings::{AgentSettingsChange, AgentSettingsPick};
+use keeper_hq_client::timeline::{self, AgentMessageVm, AgentSessionViewVm, Opened, SessionRow};
+use keeper_hq_client::{drives, members, mention, usage, Hq};
 use keeper_runtime_api::{
     Bindings, BoxStream, CallContext, Contributions, ErrorCode, Manifest, Module, OpError, Read,
     Reply, Write,
@@ -43,7 +43,7 @@ use tokio::sync::mpsc;
 use crate::stream::Channel;
 use crate::{not_found, unavailable};
 
-/// The query `keeper_core::hq::drives` reads a session's ticks with.
+/// The query `keeper_hq_client::drives` reads a session's ticks with.
 const TICKED: &str = "SELECT drives FROM session_drives WHERE session_id = ?1";
 
 /// The source of `$target`'s domain, if `$target` names `$server` and this
@@ -90,7 +90,7 @@ pub(crate) fn word<T: serde::Serialize>(value: &T) -> String {
 
 /// keeper-core refused a write the person could make: its sentence stays in
 /// the log; the wire says `REFUSED` with `reason`.
-pub(crate) fn refused(reason: &'static str) -> impl FnOnce(keeper_core::hq::HqError) -> OpError {
+pub(crate) fn refused(reason: &'static str) -> impl FnOnce(keeper_hq_client::HqError) -> OpError {
     move |error| OpError::new(ErrorCode::Refused, reason, error.to_string())
 }
 

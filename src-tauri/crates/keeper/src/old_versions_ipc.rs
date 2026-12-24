@@ -1,6 +1,6 @@
 //! How long a drive keeps old versions (D-97), for its page over the map and the
 //! stones of `media` and `recordings`: the two commands keeper's app window asks.
-//! What is written and every sentence is `keeper_core::hq::old_versions`'s; this
+//! What is written and every sentence is `keeper_hq_client::old_versions`'s; this
 //! calls it here or, in daemon mode, in `keeperd`, which holds the drives.
 //!
 //! These commands and `keeperd`'s window calls of the same names are the one way

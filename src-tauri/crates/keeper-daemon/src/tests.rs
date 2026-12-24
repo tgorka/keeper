@@ -65,11 +65,11 @@ pub(crate) mod desktop_tests {
     use std::time::{Duration, Instant};
 
     use keeper_core::error::CoreError;
-    use keeper_core::hq::Hq;
     use keeper_core::notes::index::IndexSnapshot;
     use keeper_core::platform::Platform;
     use keeper_core_adapter::notes::{NoteBody, NotesVaults, VaultError};
     use keeper_files::Files;
+    use keeper_hq_client::Hq;
     use keeper_notes_api::{CreateAnswer, CreateInput, NoteHit, Revision};
     use keeper_runtime_api::{Door, ErrorCode};
     use keeper_wire_api::client::{CallOptions, Client};
@@ -232,10 +232,10 @@ pub(crate) mod desktop_tests {
         Hq::new(
             Arc::new(Device(data_dir.to_path_buf())),
             Arc::new(keeper_replica::SyncularOpener),
-            Arc::new(keeper_core::hq::routes::HttpRoutes::new()),
-            Arc::new(keeper_core::hq::signin::NoAccount),
+            Arc::new(keeper_hq_client::routes::HttpRoutes::new()),
+            Arc::new(keeper_hq_client::signin::NoAccount),
             "keeper on test".to_owned(),
-            || keeper_core::hq::DeviceHosts::same("test"),
+            || keeper_hq_client::DeviceHosts::same("test"),
         )
     }
 
@@ -921,7 +921,7 @@ pub(crate) mod desktop_tests {
         crate::test_support::holding_tgdrive_routed(
             data_dir,
             seed,
-            Arc::new(keeper_core::hq::routes::HttpRoutes::new()),
+            Arc::new(keeper_hq_client::routes::HttpRoutes::new()),
         )
         .await
     }

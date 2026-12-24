@@ -668,7 +668,7 @@ mod tests {
         crate::account_ipc::watch_settings(None);
         keeper_core::registry::set_agents_view_mode(
             dir.path(),
-            keeper_core::hq::live::AgentViewModeVm::Thinking,
+            keeper_hq_client::live::AgentViewModeVm::Thinking,
         )
         .expect("stored");
         keeper_core::registry::clear_device_name(dir.path()).expect("cleared");
@@ -721,7 +721,7 @@ mod tests {
         // A keeper.db holding one key only: that key is mirrored, nothing cleared.
         keeper_core::registry::set_agents_view_mode(
             dir.path(),
-            keeper_core::hq::live::AgentViewModeVm::Thinking,
+            keeper_hq_client::live::AgentViewModeVm::Thinking,
         )
         .expect("stored");
         super::mirror_agent_settings(&store, dir.path(), None);

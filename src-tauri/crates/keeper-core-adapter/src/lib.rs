@@ -5,7 +5,7 @@
 //!
 //! - [`sessions::SessionsModule`]: a listed domain's agent conversations,
 //!   over the `Hq` the app holds. A read goes through
-//!   `keeper_core::hq::timeline::view`, never `Hq::session_view`, so it moves
+//!   `keeper_hq_client::timeline::view`, never `Hq::session_view`, so it moves
 //!   no read point and writes nothing (CR-1); `sessions.send` writes as the
 //!   person through `Hq::send` (MA/OQ-8).
 //! - [`tokens::part`]: what the agents of the person's own domain used, as

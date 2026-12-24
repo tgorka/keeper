@@ -1,0 +1,77 @@
+[package]
+name = "keeper-hq-client"
+description = "Keeper HQ client — agents server lifecycle, Syncular replicas, sessions, timelines, approvals, pairing, push items, and arrivals (tauri-free, matrix-free)"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+native-kce = ["dep:keeper-kce", "dep:anyhow"]
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies.keeper-kce]
+path = "../keeper-kce"
+optional = true
+
+[dependencies]
+anyhow = { version = "1", optional = true }
+keeper-core = { path = "../keeper-core" }
+keeper-ports = { path = "../keeper-ports" }
+# The accounts module (story 114.5): `Hq` asks keeper-accounts what to do with
+# each held domain and keeps its view; the entry types are the contract's.
+keeper-accounts = { path = "../keeper-accounts" }
+keeper-accounts-api = { path = "../keeper-accounts-api" }
+# A left domain's files state goes on 114.5's observation (story 119.1), and
+# `arrivals` schedules transcription of recordings arriving on drives.
+keeper-files = { path = "../keeper-files" }
+keeper-files-api = { path = "../keeper-files-api" }
+# keeper's home, resolved from the domains this device holds (`home`), and
+# drive transcriber naming (`arrivals`).
+keeper-settings = { path = "../keeper-settings" }
+keeper-settings-api = { path = "../keeper-settings-api" }
+# A connection's runs are jobs of its domain, and *Sync now* submits one (`connections`).
+keeper-jobs = { path = "../keeper-jobs" }
+keeper-jobs-api = { path = "../keeper-jobs-api" }
+# Tag normalization and OKF keys for native-kce (`kce`).
+keeper-graph-protocol = { path = "../keeper-graph-protocol" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+ts-rs = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+percent-encoding = { workspace = true }
+mime_guess = { workspace = true }
+# Bounded local attachment thumbnail decoding; PNG output, raster input only.
+image = { workspace = true, features = ["jpeg", "gif", "webp"] }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+blake3 = { workspace = true }
+ulid = { workspace = true }
+flate2 = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+# `outcome-journal`: the outcome journal's test writer (`journal_refused`);
+# `owner-fault`: an owner that ends after a write (the leave tests).
+keeper-replica = { path = "../keeper-replica", features = ["outcome-journal", "owner-fault"] }
+keeper-testkit = { path = "../keeper-testkit" }
+# The queue rule's place beside the replica layout (`databases` tests).
+keeper-graph = { path = "../keeper-graph" }
+# Outcome-journal fixtures only (production code depends on keeper-ports).
+syncular-client = { workspace = true }
+tokio = { workspace = true, features = ["net", "test-util"] }
+tempfile = { workspace = true }
+base64 = { workspace = true }
+tracing-subscriber = { workspace = true }
+# OIDC sign-in + HQ enrolment/attestation integration tests (`hq_oidc_signin`).
+openidconnect = { workspace = true }
+rsa = "0.9"
+rand = "0.8"

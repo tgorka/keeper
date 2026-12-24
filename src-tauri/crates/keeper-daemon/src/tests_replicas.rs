@@ -62,7 +62,7 @@ pub(crate) fn keep_tgdrive(dir: &Path, server: &str) {
                      "members": null}]
     }))
     .expect("a kept view");
-    keeper_core::hq::databases::save_domains(dir, &server, &kept).expect("kept");
+    keeper_hq_client::databases::save_domains(dir, &server, &kept).expect("kept");
 }
 
 /// The replica at `path` as if `tgdrive`'s directory had synced: its
@@ -130,7 +130,7 @@ pub(crate) async fn keeperd_holding_seeded(
 /// `tgdrive`, so `keeper-files` opens it).
 pub(crate) async fn keeperd_holding_routed(
     seed: impl FnOnce(&Path),
-    routes: Arc<dyn keeper_core::hq::routes::Routes>,
+    routes: Arc<dyn keeper_hq_client::routes::Routes>,
 ) -> (tempfile::TempDir, Headless, String) {
     let dir = private_dir();
     // Its discovery answers: the `Hq` keeps the domains itself.
@@ -140,7 +140,7 @@ pub(crate) async fn keeperd_holding_routed(
 
 async fn keeperd_over(
     dir: tempfile::TempDir,
-    hq: Arc<keeper_core::hq::Hq>,
+    hq: Arc<keeper_hq_client::Hq>,
     extra: &[(&str, &str)],
 ) -> (tempfile::TempDir, Headless, String) {
     let server = server(dir.path());
@@ -263,7 +263,7 @@ fn units(dir: &Path, server: &str) -> Vec<String> {
     let server = keeper_ports::server::ServerUrl::parse(server)
         .unwrap()
         .unwrap();
-    let path = keeper_core::hq::databases::replica(dir, &server, "tgdrive", "ana");
+    let path = keeper_hq_client::databases::replica(dir, &server, "tgdrive", "ana");
     let conn =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();

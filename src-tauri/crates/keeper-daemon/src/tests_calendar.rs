@@ -9,8 +9,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use keeper_core::hq::Hq;
 use keeper_files::Files;
+use keeper_hq_client::Hq;
 use keeper_ports::LinkState;
 use keeper_testkit::store::StandIn;
 use keeper_wire_api::client::{CallOptions, Client};
@@ -142,7 +142,7 @@ impl World {
             },
             discovers,
             Arc::clone(&opener) as Arc<dyn keeper_ports::Opener>,
-            Arc::new(keeper_core::hq::signin::NoAccount),
+            Arc::new(keeper_hq_client::signin::NoAccount),
         )
         .await;
         assert!(eventually(|| hq.domain_link(DB).is_some()).await, "linked");

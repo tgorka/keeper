@@ -503,7 +503,7 @@ fn modules(
     manifests: Option<Manifests>,
     view: HostView,
     window: WindowModule,
-    hq: Option<Arc<keeper_core::hq::Hq>>,
+    hq: Option<Arc<keeper_hq_client::Hq>>,
 ) -> Result<Vec<Arc<dyn Module>>, HeadlessError> {
     // Story E05 S2 (E05-REQ-09): `app.domains` answers the person the
     // domains keeperd's inner core holds now; a wire caller's answer stays
@@ -587,7 +587,7 @@ fn held_domains(inner: &Core) -> Vec<HeldDomain> {
 
 /// Each held domain's stores under the data directory: its replica, its jobs
 /// queue (E05-REQ-03, E05-REQ-08) and its search index.
-fn domain_stores(data_dir: &Path, hq: &keeper_core::hq::Hq) -> Vec<String> {
+fn domain_stores(data_dir: &Path, hq: &keeper_hq_client::Hq) -> Vec<String> {
     let Some(server) = hq.status().borrow().server.clone() else {
         return Vec::new();
     };
@@ -602,8 +602,12 @@ fn domain_stores(data_dir: &Path, hq: &keeper_core::hq::Hq) -> Vec<String> {
     };
     let mut stores = Vec::new();
     for source in hq.sources() {
-        let replica =
-            keeper_core::hq::databases::replica(data_dir, &server, &source.database, &source.actor);
+        let replica = keeper_hq_client::databases::replica(
+            data_dir,
+            &server,
+            &source.database,
+            &source.actor,
+        );
         stores.push(relative(replica.clone()));
         stores.push(relative(replica.with_extension("jobs")));
         stores.push(relative(replica.with_extension("search")));
@@ -1205,7 +1209,7 @@ impl Headless {
                 let link = backend.domain_link(&scope.domain)?;
                 (link.server == scope.server).then_some((link.server, link.source))
             };
-            if let Some(context) = keeper_core::hq::kce::Context::configured(source) {
+            if let Some(context) = keeper_hq_client::kce::Context::configured(source) {
                 keeper_wire::with_context(catalogue, move || {
                     let mut session = context.session();
                     Box::new(move |op, input| session.call(op, input))

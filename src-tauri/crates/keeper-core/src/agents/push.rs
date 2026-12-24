@@ -12,7 +12,7 @@
 //! host gets filled in with.
 //!
 //! The gateway reaches the agents server's pushes now (106.6,
-//! [`crate::hq::push`]); this module keeps the words and the notification
+//! `keeper_hq_client::push`); this module keeps the words and the notification
 //! categories those pushes share. The Matrix pusher the phone registered on
 //! each account for the agents' Matrix rooms is gone with them (108.2): what
 //! is kept of it is its *removal* (`keeper_matrix::account::remove_pusher`), for
@@ -186,7 +186,7 @@ fn without_userinfo(stored: &str) -> Option<String> {
 // What a push shows (98.1 #1, #2, #4, #11; AD-412, S-10, R78)
 //
 // The agents server's push names one item; what the person sees of it is
-// [`crate::hq::push`]'s table, over these words and categories.
+// `keeper_hq_client::push`'s table, over these words and categories.
 
 /// The longest payload, in characters, a notification shows as its whole
 /// body and offers *Approve once* on (98.1 #11).
@@ -284,7 +284,7 @@ pub fn shown_name<'a>(name: &'a str, sender: &'a str) -> &'a str {
 }
 
 /// The body of an approval the notification cannot show whole.
-pub(crate) fn open_body(tier: u8) -> String {
+pub fn open_body(tier: u8) -> String {
     format!(
         "{} — open keeper to read the whole request",
         tier_word(tier)
@@ -293,7 +293,7 @@ pub(crate) fn open_body(tier: u8) -> String {
 
 /// Whether `c` could make shown text read as other than it is: a line
 /// break or any other control character, or a bidirectional override.
-pub(crate) fn misreads(c: char) -> bool {
+pub fn misreads(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
@@ -467,19 +467,19 @@ fn joins_emoji(text: &[char], at: usize) -> bool {
 /// what they read: it is [`unreadable`], and not part of an emoji sequence
 /// ([`joins_emoji`]). The one classifier a notification's request and a
 /// drive write's card share.
-pub(crate) fn unreadable_at(text: &[char], at: usize) -> bool {
+pub fn unreadable_at(text: &[char], at: usize) -> bool {
     unreadable(text[at]) && !joins_emoji(text, at)
 }
 
 /// Whether `text` holds a character that is [`unreadable_at`].
-pub(crate) fn holds_unreadable_text(text: &str) -> bool {
+pub fn holds_unreadable_text(text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
     (0..chars.len()).any(|at| unreadable_at(&chars, at))
 }
 
 /// Whether any string in `value` — a key or a value, at any depth — holds a
 /// character that is [`unreadable_at`].
-pub(crate) fn holds_unreadable(value: &Value) -> bool {
+pub fn holds_unreadable(value: &Value) -> bool {
     match value {
         Value::String(text) => holds_unreadable_text(text),
         Value::Array(items) => items.iter().any(holds_unreadable),
@@ -506,7 +506,7 @@ pub const GENERIC_BODY: &str = "Open keeper to see what arrived.";
 /// the extension therefore removes every keeper key from what arrived on
 /// every path, shows keeper's generic words with no category on every path
 /// but `show`, and sets this key only there. A tap and an action act on
-/// nothing without it ([`crate::hq::push`]).
+/// nothing without it (`keeper_hq_client::push`).
 pub const SHOWN_INFO: &str = "keeper_shown";
 
 /// APNs' two environments, which a Sygnal serves as two apps (Q4): the
@@ -650,29 +650,6 @@ pub enum PushOpenVm {
         database: String,
         session_id: String,
     },
-}
-
-/// Where tapping any notification keeper composed opens: the session of an
-/// agents server item ([`crate::hq::push::tap_target`]).
-pub fn open_target(user_info: &Value) -> Option<PushOpenVm> {
-    crate::hq::push::tap_target(user_info)
-}
-
-/// What a notification keeper re-posts after an action carries of the one
-/// acted on, so a tap on it still opens where that one did; `None` when
-/// keeper did not compose that one.
-pub fn reposted_info(user_info: &Value) -> Option<Value> {
-    crate::hq::push::reposted_info(user_info)
-}
-
-/// The group a re-posted notification joins: the session's.
-pub fn reposted_group(user_info: &Value) -> Option<String> {
-    match open_target(user_info)? {
-        PushOpenVm::Session {
-            database,
-            session_id,
-        } => Some(format!("{database}/{session_id}")),
-    }
 }
 
 /// The categories the app registers with iOS, as its delegate's Swift reads

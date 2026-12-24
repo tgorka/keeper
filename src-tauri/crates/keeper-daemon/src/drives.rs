@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use keeper_core::hq::Hq;
 use keeper_files::writeback::{Cards, WriteBack, WriteBackVm};
+use keeper_hq_client::Hq;
 use keeper_ports::LinkState;
 
 /// How often the success edge is looked for.

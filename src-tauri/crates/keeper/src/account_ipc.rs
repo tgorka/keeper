@@ -440,10 +440,10 @@ fn device_name_vm_with(data_dir: &Path, system: &str) -> DeviceNameVm {
 /// same client id moves the server to `name` (R-HQ-94 amendment 2 (4)). The
 /// default of this device's name in the account's repository reads `name`
 /// too ([`default_device_name`]).
-pub fn device_hosts(platform: &dyn Platform) -> keeper_core::hq::DeviceHosts {
+pub fn device_hosts(platform: &dyn Platform) -> keeper_hq_client::DeviceHosts {
     let system = system_host();
     let name = device_name_at(platform, &system);
-    keeper_core::hq::DeviceHosts { system, name }
+    keeper_hq_client::DeviceHosts { system, name }
 }
 
 /// The name this device goes by, given what the system calls it.
@@ -754,7 +754,7 @@ pub fn watch_layers(app: &tauri::App) {
 
     let (consent, moved) = (app.handle().clone(), app.handle().clone());
     keeper_core::config::set_account_layers_observer(
-        keeper_core::hq::default_agent::layers_observer(
+        keeper_hq_client::default_agent::layers_observer(
             move || {
                 crate::telemetry_ipc::consent_changed(&consent, "an account settings file changed");
                 // An account layer may name, change or clear the agents server.
@@ -2244,7 +2244,7 @@ pub fn device_name_get(state: State<'_, AppState>) -> Result<DeviceNameVm, IpcEr
 /// will not take the device's record under it. Then the record in the
 /// account follows the name ([`rename_account_device`], R607-02), the name
 /// is stored, and the agents server is told
-/// ([`keeper_core::hq::Hq::device_renamed`]); its sign-in line says what
+/// ([`keeper_hq_client::Hq::device_renamed`]); its sign-in line says what
 /// that took.
 #[tauri::command]
 pub async fn device_name_set(
@@ -2315,7 +2315,7 @@ async fn rename_in_daemon_mode(
 
 /// The agents server's directory as this device holds it; unread — a
 /// rename refused, saying so — while the service has not started.
-fn rename_directory(hq: Option<&Arc<keeper_core::hq::Hq>>) -> device_name::DirectoryRead {
+fn rename_directory(hq: Option<&Arc<keeper_hq_client::Hq>>) -> device_name::DirectoryRead {
     hq.map_or_else(
         || Err(device_name::Unread::default()),
         |hq| hq.device_directory(),
@@ -2336,7 +2336,7 @@ fn device_name_error(error: device_name::DeviceNameError) -> IpcError {
 async fn rename_to(
     state: State<'_, AppState>,
     data_dir: &Path,
-    hq: Option<Arc<keeper_core::hq::Hq>>,
+    hq: Option<Arc<keeper_hq_client::Hq>>,
     after: DeviceNameVm,
 ) -> Result<DeviceNameVm, IpcError> {
     rename_account_device(state, &after).await?;

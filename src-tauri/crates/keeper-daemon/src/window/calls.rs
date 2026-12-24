@@ -18,15 +18,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use keeper_core::hq::approvals::ShownApprovalVm;
-use keeper_core::hq::default_agent::{self, DefaultAgentVm, SetDefaultError, KEEPER_VERSION};
-use keeper_core::hq::grants::AlwaysAllow;
-use keeper_core::hq::live::AgentViewPrefsPatch;
-use keeper_core::hq::publish::DriveFile;
-use keeper_core::hq::sessions::AgentSessionRef;
-use keeper_core::hq::settings::{AgentSettingsChange, AgentSettingsPick};
-use keeper_core::hq::vm::{HqDatabaseState, HqDatabaseVm};
-use keeper_core::hq::{Hq, HqError};
 use keeper_daemon_api::window::{WindowCall, WindowCalled, WindowError};
 use keeper_files::organise::OrganiseError;
 use keeper_files::readonly::Writes;
@@ -37,6 +28,15 @@ use keeper_files_api::local::{ReleaseMode, Trigger};
 use keeper_files_api::roles::{DeviceUse, DriveRoles};
 use keeper_graph::proposed_texts::ProposedTexts;
 use keeper_graph::wire_host::{GraphWireHost, HeldDomain, WireProposalRecord};
+use keeper_hq_client::approvals::ShownApprovalVm;
+use keeper_hq_client::default_agent::{self, DefaultAgentVm, SetDefaultError, KEEPER_VERSION};
+use keeper_hq_client::grants::AlwaysAllow;
+use keeper_hq_client::live::AgentViewPrefsPatch;
+use keeper_hq_client::publish::DriveFile;
+use keeper_hq_client::sessions::AgentSessionRef;
+use keeper_hq_client::settings::{AgentSettingsChange, AgentSettingsPick};
+use keeper_hq_client::vm::{HqDatabaseState, HqDatabaseVm};
+use keeper_hq_client::{Hq, HqError};
 use keeper_ports::server::ServerUrl;
 use keeper_runtime_api::{ErrorCode, OpError};
 use keeper_settings::connections::ConnectionChange;
@@ -1382,7 +1382,7 @@ async fn drive_reads(
             .await
         }
         // A settings file the person saved in the window's editor, and how
-        // one stands: `keeper_core::hq::publish`'s answer, `null` for any
+        // one stands: `keeper_hq_client::publish`'s answer, `null` for any
         // other file.
         "settings_publish" => {
             let SettingsFile { domain, file, text } = read_args(args)?;
@@ -1399,7 +1399,7 @@ async fn drive_reads(
             .await
         }
         // What a drive leaves out of the search, and the person's change of it:
-        // `keeper_core::hq::left_out`'s answers.
+        // `keeper_hq_client::left_out`'s answers.
         "search_left_out" => {
             let LeftOut { domain, node } = read_args(args)?;
             blocking(host, move |hq| {
@@ -1419,7 +1419,7 @@ async fn drive_reads(
             .await
         }
         // A person's change of what a drive follows outside keeper, and a run
-        // they ask for: `keeper_core::hq::connections`' answers.
+        // they ask for: `keeper_hq_client::connections`' answers.
         "connection_change" => {
             let ChangeConnection { domain, change } = read_args(args)?;
             blocking(host, move |hq| Ok(hq.change_connection(&domain, &change))).await
@@ -1452,7 +1452,7 @@ async fn drive_reads(
             .await
         }
         // How long a drive keeps old versions, and the person's change of it:
-        // `keeper_core::hq::old_versions`' answers. The removal itself is an
+        // `keeper_hq_client::old_versions`' answers. The removal itself is an
         // operation of the files module.
         "old_versions_setting" => {
             let KeptVersions { domain } = read_args(args)?;
@@ -1936,18 +1936,18 @@ fn read_staged(
         return Err(std::io::Error::other("not a regular file"));
     }
     // The bound's sentence names the file as the person pasted it.
-    if let Err(refused) = keeper_core::hq::attachments::within_bound(shown, meta.len()) {
+    if let Err(refused) = keeper_hq_client::attachments::within_bound(shown, meta.len()) {
         return Ok((Err(refused.to_string()), folder));
     }
     // Read no further than the bound (and one byte past it): a file grown
     // since it was measured is refused, never read whole.
-    let bound = keeper_core::hq::attachments::ATTACHMENT_MAX_BYTES;
+    let bound = keeper_hq_client::attachments::ATTACHMENT_MAX_BYTES;
     let mut bytes = Vec::new();
     (&mut opened)
         .take(bound.saturating_add(1))
         .read_to_end(&mut bytes)?;
     let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if let Err(refused) = keeper_core::hq::attachments::within_bound(shown, read) {
+    if let Err(refused) = keeper_hq_client::attachments::within_bound(shown, read) {
         return Ok((Err(refused.to_string()), folder));
     }
     Ok((Ok(bytes), folder))

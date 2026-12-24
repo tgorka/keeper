@@ -15,9 +15,9 @@ use std::time::Duration;
 
 use keeper_companion::module::CompanionModule;
 use keeper_companion::{Companion, Lent, Notice};
-use keeper_core::hq::Hq;
 use keeper_files::readers::HeldDriveRow;
 use keeper_files_api::roles::{FilesRef, SESSIONS};
+use keeper_hq_client::Hq;
 use keeper_ports::companion::{
     BoxFuture, Clock, CompanionServer, Consent, ConsentScope, DriveError, DriveFacts, Drives,
     History, Redacted, Redactor, SecretError, Secrets, SessionFile, StoreError, Switch, Written,

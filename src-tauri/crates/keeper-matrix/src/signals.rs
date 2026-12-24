@@ -302,8 +302,9 @@ mod tests {
         }
 
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        // This crate (keeper-matrix/src), keeper-core/src (excluding hq/), AND the
-        // sibling IPC crate (keeper/src). All three must stay presence-clean.
+        // This crate (keeper-matrix/src), keeper-core/src, AND the sibling IPC
+        // crate (keeper/src). All three must stay Matrix-presence-clean (the
+        // Syncular agents client lives in keeper-hq-client).
         let matrix_src = manifest.join("src");
         let core_src = manifest.join("../keeper-core/src");
         let ipc_src = manifest.join("../keeper/src");
@@ -321,8 +322,13 @@ mod tests {
         collect_rs(&matrix_src, &mut sources);
         collect_rs(&core_src, &mut sources);
         collect_rs(&ipc_src, &mut sources);
-        let agents_database = core_src.join("hq");
-        sources.retain(|path| !path.starts_with(&agents_database));
+        let hq_arrivals = manifest.join("../keeper-hq-client/src/arrivals.rs");
+        assert!(
+            hq_arrivals.is_file(),
+            "expected keeper-hq-client arrivals source at {}",
+            hq_arrivals.display()
+        );
+        sources.push(hq_arrivals);
         assert!(
             !sources.is_empty(),
             "guard scanned no sources — src dir resolution failed"

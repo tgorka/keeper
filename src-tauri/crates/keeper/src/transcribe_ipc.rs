@@ -44,7 +44,6 @@ use std::time::{Duration, Instant};
 use keeper_core::platform::Platform;
 use keeper_core::recording::SessionManifest;
 use keeper_core::registry;
-use keeper_core::transcription::arrivals::Ended;
 use keeper_core::transcription::dictionary::{
     plan_accept_suggestion, plan_delete_term, plan_save_term,
 };
@@ -74,6 +73,7 @@ use keeper_core::transcription::{
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_core::voice::turn_models::TurnFetch;
 use keeper_files_api::recording::{DOCUMENT, MANIFEST};
+use keeper_hq_client::arrivals::Ended;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, State};
 

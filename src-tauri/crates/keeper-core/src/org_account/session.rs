@@ -65,8 +65,8 @@ impl Binding {
 
 /// The `account/<id>/session` keychain item.
 #[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct StoredSession {
-    pub binding: Binding,
+pub struct StoredSession {
+    pub(crate) binding: Binding,
     pub iss: String,
     pub sub: String,
     pub refresh_token: Option<String>,
@@ -100,7 +100,7 @@ impl StoredSession {
     }
 
     /// The descriptor's current `required_role` against the stored roles.
-    pub(crate) fn check_roles(&self, d: &AccountDescriptor) -> Result<(), AccountError> {
+    pub fn check_roles(&self, d: &AccountDescriptor) -> Result<(), AccountError> {
         super::claims::require_role(&self.roles, d.auth.required_role.as_deref(), &d.name)
     }
 }
@@ -246,7 +246,7 @@ fn bound<T>(
 }
 
 /// The session item, when it was issued under `d`'s sign-in setup.
-pub(crate) fn load_bound_session(
+pub fn load_bound_session(
     platform: &dyn Platform,
     d: &AccountDescriptor,
 ) -> Result<Option<StoredSession>, AccountError> {

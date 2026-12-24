@@ -10,30 +10,11 @@ edition.workspace = true
 [lints]
 workspace = true
 
-[features]
-native-kce = ["dep:keeper-kce", "dep:anyhow"]
-
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies.keeper-kce]
-path = "../keeper-kce"
-optional = true
-
 [dependencies]
-anyhow = {version = "1", optional = true}
 keeper-ports = { path = "../keeper-ports" }
-# The accounts module (story 114.5): `Hq` asks keeper-accounts what to do with
-# each held domain and keeps its view; the entry types are the contract's.
-keeper-accounts = { path = "../keeper-accounts" }
-keeper-accounts-api = { path = "../keeper-accounts-api" }
-# A left domain's files state goes on 114.5's observation (story 119.1).
-keeper-files = { path = "../keeper-files" }
 # The settings-key registry (names, scopes, shapes, defaults, `Settable` and
 # travel class) is the settings contract's data (story 121.1, DF/AD-3).
 keeper-settings-api = { path = "../keeper-settings-api" }
-# keeper's home, resolved from the domains this device holds (`hq::home`).
-keeper-settings = { path = "../keeper-settings" }
-# A connection's runs are jobs of its domain, and *Sync now* submits one (`hq::connections`).
-keeper-jobs = { path = "../keeper-jobs" }
-keeper-jobs-api = { path = "../keeper-jobs-api" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
@@ -55,10 +36,6 @@ qrcode = { workspace = true }
 url = { workspace = true }
 # Percent-decoding URL path segments (`file_asset`, `org_account::oidc`, `bots`).
 percent-encoding = { workspace = true }
-# Path→mime guessing (`file_asset`).
-mime_guess = { workspace = true }
-# Bounded local attachment thumbnail decoding; PNG output, raster input only.
-image = { workspace = true, features = ["jpeg", "gif", "webp"] }
 # HTTP client for the Beeper unofficial email-code login flow (Story 2.3, AD-17).
 reqwest = { workspace = true }
 # The organisation account's OIDC client (Epic 82, AD-310). See the workspace
@@ -155,16 +132,10 @@ prost = "0.14"
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
-# `outcome-journal`: the outcome journal's test writer (`journal_refused`);
-# `owner-fault`: an owner that ends after a write (the `hq` leave tests).
-keeper-replica = { path = "../keeper-replica", features = ["outcome-journal", "owner-fault"] }
+keeper-accounts-api = { path = "../keeper-accounts-api" }
 keeper-testkit = { path = "../keeper-testkit" }
-# The queue rule's place beside the replica layout (`hq::databases` tests).
-keeper-graph = { path = "../keeper-graph" }
-# Outcome-journal fixtures only (eight helpers write the journal through
-# `syncular_client::api`; `journal_refused` lives in keeper-replica);
-# production code depends on keeper-ports.
-syncular-client = { workspace = true }
+# PNG fixture decoding in `agents::screen` tests.
+image = { workspace = true }
 # The privacy lifecycle tests observe real localhost connection/cancellation;
 # the display-name bound is measured on tokio's paused clock.
 tokio = { workspace = true, features = ["net", "test-util"] }

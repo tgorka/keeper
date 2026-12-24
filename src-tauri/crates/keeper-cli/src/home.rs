@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use keeper_accounts_api::DomainKind;
 use keeper_app_api::AppHomeVm;
-use keeper_core::hq::home::{built_in, kind};
 use keeper_core::org_account::layout::DeviceClass;
+use keeper_hq_client::home::{built_in, kind};
 use keeper_ports::Source;
 use keeper_runtime::HomeProvider;
 use keeper_settings::home::{read, DomainSource};

@@ -95,6 +95,9 @@ fn no_span_takes_down_every_argument() {
     let core_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../keeper-core/src");
     assert!(core_src.is_dir(), "expected {}", core_src.display());
     sources.extend(crate::testing::sources_in(&core_src, "keeper-core"));
+    let hq_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../keeper-hq-client/src");
+    assert!(hq_src.is_dir(), "expected {}", hq_src.display());
+    sources.extend(crate::testing::sources_in(&hq_src, "keeper-hq-client"));
     let mut spans = 0;
     for (name, code) in sources {
         for attribute in code.split("tracing::instrument").skip(1) {

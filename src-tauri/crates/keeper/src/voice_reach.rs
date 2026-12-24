@@ -157,7 +157,7 @@ enum Route {
 }
 
 fn route(url: &url::Url) -> Route {
-    if keeper_core::hq::pairing::is_link(url.as_str()) {
+    if keeper_hq_client::pairing::is_link(url.as_str()) {
         Route::Pairing
     } else if crate::account_ipc::is_setup_link(url) {
         Route::Setup
@@ -517,7 +517,7 @@ mod route_tests {
             };
             assert_eq!(route(&parsed), expected, "{link}");
             assert_eq!(
-                keeper_core::hq::pairing::is_link(link),
+                keeper_hq_client::pairing::is_link(link),
                 family == "pairing",
                 "{link}"
             );

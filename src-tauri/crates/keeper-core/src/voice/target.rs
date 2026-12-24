@@ -7,12 +7,12 @@
 //! the agents the shell reads:
 //!
 //! - `voice.target` names one of the person's agents as `agent:<agent>`
-//!   ([`crate::hq::spoken::agent_target`]): the question goes into that
+//!   ([`agent_target`]): the question goes into that
 //!   agent's main conversation in the agents' databases
-//!   ([`crate::hq::spoken`]). An agent's id is the same on every device, so
+//!   (`keeper_hq_client::spoken`). An agent's id is the same on every device, so
 //!   the value travels as it is (`settings_sync`). The agent must be one a
 //!   database this device holds names *now* — a choice that is no longer one
-//!   is refused with [`crate::hq::spoken::AGENT_GONE_SENTENCE`], never sent
+//!   is refused with [`AGENT_GONE_SENTENCE`], never sent
 //!   elsewhere.
 //! - Unset, or a value that names no agent — one of the agents' old Matrix
 //!   rooms (`agent:!room…`, before 108.2; `crate::agents_cleanup` clears it
@@ -23,7 +23,42 @@
 //! Voice is not a bot feature (AD-179): until Story 108.3a a spoken turn could
 //! also go to a pinned ⌘9 bot, and that target left with the bots.
 
-use crate::hq::spoken::{target_agent, AGENT_GONE_SENTENCE, AGENT_TARGET_PREFIX};
+/// How `voice.target` names an agent: this prefix and its actor id.
+pub const AGENT_TARGET_PREFIX: &str = "agent:";
+
+/// The sentence a spoken turn is refused with when the agent chosen under
+/// *Speak to* is in none of the databases this device holds.
+pub const AGENT_GONE_SENTENCE: &str =
+    "The agent chosen under Speak to is in none of the agents' databases this device holds: choose again under Speak to.";
+
+/// The notice shown once when *Speak to* named one of the agents' old
+/// Matrix rooms (UX-DR-E108-1): the choice is read as unset.
+pub const OLD_ROOM_TARGET_NOTICE: &str =
+    "Speak to named a conversation of your assistant on Matrix, which keeper no longer uses. Choose an agent under Speak to.";
+
+/// The stored value that names `agent`.
+pub fn agent_target(agent: &str) -> String {
+    format!("{AGENT_TARGET_PREFIX}{agent}")
+}
+
+/// The agent a stored value names, when it names one: never one of the
+/// agents' old Matrix rooms (`agent:!room…`).
+pub fn target_agent(chosen: &str) -> Option<&str> {
+    chosen
+        .trim()
+        .strip_prefix(AGENT_TARGET_PREFIX)
+        .map(str::trim)
+        .filter(|agent| !agent.is_empty() && !agent.starts_with('!'))
+}
+
+/// Whether a stored value names one of the agents' old Matrix rooms, as
+/// *Speak to* stored them before 108.2.
+pub fn is_old_room_target(chosen: &str) -> bool {
+    chosen
+        .trim()
+        .strip_prefix(AGENT_TARGET_PREFIX)
+        .is_some_and(|rest| rest.trim().starts_with('!'))
+}
 
 /// The sentence a spoken turn is refused with when nothing is chosen under
 /// *Speak to*. Shown beside the switch (AD-190), spoken by the lock-screen

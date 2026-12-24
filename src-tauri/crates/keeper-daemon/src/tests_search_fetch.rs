@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use keeper_core::hq::Hq;
+use keeper_hq_client::Hq;
 use keeper_ports::{LinkState, Opener, Replica, ReplicaError, ReplicaSpec, RowOp};
 use keeper_testkit::blob_id;
 use keeper_testkit::scripted::Scripted;
@@ -89,9 +89,9 @@ impl World {
                 a_drive(replica, &rows);
                 seed(&rusqlite::Connection::open(replica).expect("the replica"));
             },
-            Arc::clone(&discovers) as Arc<dyn keeper_core::hq::routes::Routes>,
+            Arc::clone(&discovers) as Arc<dyn keeper_hq_client::routes::Routes>,
             Arc::clone(&opener) as Arc<dyn Opener>,
-            Arc::new(keeper_core::hq::signin::NoAccount),
+            Arc::new(keeper_hq_client::signin::NoAccount),
         )
         .await;
         assert!(
@@ -179,7 +179,7 @@ impl World {
     fn leave_out(&self, text: &str) {
         let server = keeper_ports::server::ServerUrl::parse(&self.server.server_url());
         let server = server.unwrap().unwrap();
-        let file = keeper_core::hq::databases::replica(self.dir.path(), &server, DB, "ana");
+        let file = keeper_hq_client::databases::replica(self.dir.path(), &server, DB, "ana");
         let db = rusqlite::Connection::open(file).expect("the replica");
         db.busy_timeout(Duration::from_secs(5)).expect("waits");
         db.execute("DELETE FROM config_values", [])
@@ -374,7 +374,7 @@ async fn source_code_that_waits_is_let_go_with_the_switch() {
 fn index_of(w: &World) -> PathBuf {
     let server = keeper_ports::server::ServerUrl::parse(&w.server.server_url());
     let server = server.unwrap().unwrap();
-    keeper_core::hq::databases::search_index(w.dir.path(), &server, DB, "ana")
+    keeper_hq_client::databases::search_index(w.dir.path(), &server, DB, "ana")
 }
 
 /// E11-REQ-28, a phone: it links nothing that keeps an index or fetches for one,
@@ -897,7 +897,7 @@ async fn what_the_context_engine_lends_is_not_fetched() {
         .unwrap();
     let server = server.as_str().to_owned();
     let engine =
-        keeper_core::hq::kce::Context::configured(move || Some((server.clone(), source.clone())))
+        keeper_hq_client::kce::Context::configured(move || Some((server.clone(), source.clone())))
             .expect("installed");
     let snapshot = || {
         let states = std::fs::read_dir(context.path()).expect("the engine's");

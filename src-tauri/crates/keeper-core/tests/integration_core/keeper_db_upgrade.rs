@@ -208,7 +208,7 @@ fn an_old_room_voice_target_moves_and_is_then_cleared_with_its_notice() {
     assert_eq!(registry::get_voice_target(dir.path()).expect("read"), None);
     assert_eq!(
         registry::get_voice_old_target_notice(dir.path()).expect("notice"),
-        Some(keeper_core::hq::spoken::OLD_ROOM_TARGET_NOTICE.to_owned())
+        Some(keeper_core::voice::target::OLD_ROOM_TARGET_NOTICE.to_owned())
     );
 }
 
@@ -259,7 +259,7 @@ fn a_fresh_install_opens_with_nothing_to_retire() {
 /// key held alone.
 #[test]
 fn the_answer_switches_become_one_view_mode_for_every_combination() {
-    use keeper_core::hq::live::AgentViewModeVm::{self, Normal, Thinking, Verbose};
+    use keeper_core::registry::AgentViewModeVm::{self, Normal, Thinking, Verbose};
     /// The rows an older build stored, the mode they read as, its stored word.
     type Case = (
         &'static [(&'static str, &'static str)],
@@ -322,7 +322,7 @@ fn a_stored_view_mode_wins_over_the_old_switches() {
     );
     assert_eq!(
         registry::get_agents_view_mode(dir.path()).expect("read"),
-        keeper_core::hq::live::AgentViewModeVm::Thinking
+        keeper_core::registry::AgentViewModeVm::Thinking
     );
     assert_eq!(
         settings(dir.path()),

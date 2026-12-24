@@ -6,9 +6,9 @@
 
 use std::sync::Arc;
 
-use keeper_core::hq::Hq;
 use keeper_core_adapter::notes::NotesVaults;
 use keeper_files::Files;
+use keeper_hq_client::Hq;
 
 /// The shell's ports.
 pub(crate) struct ShellPorts;

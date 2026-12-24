@@ -420,7 +420,7 @@ async fn the_settings_live_in_state_db_and_the_hq_follows() {
         .expect("dismissed");
     assert_eq!(
         stored(&headless, "ui.default_agent_chooser_dismissed").as_deref(),
-        Some(keeper_core::hq::default_agent::KEEPER_VERSION)
+        Some(keeper_hq_client::default_agent::KEEPER_VERSION)
     );
     let read = call(&channel, "agents_default_get", json!({}))
         .await
@@ -780,7 +780,7 @@ pub(crate) async fn attached_with_a_drive() -> (
 }
 
 /// keeperd's `Hq`, as its window host holds it.
-fn keeperds_hq(headless: &Headless) -> Arc<keeper_core::hq::Hq> {
+fn keeperds_hq(headless: &Headless) -> Arc<keeper_hq_client::Hq> {
     headless
         .window_host()
         .hq()
@@ -1091,7 +1091,7 @@ fn a_staged_blob_reads_back_and_a_link_is_refused() {
         !dir.path().join(BLOB_DIR).join(&name).exists(),
         "the window's read removes the staged copy"
     );
-    let over = usize::try_from(keeper_core::hq::attachments::ATTACHMENT_MAX_BYTES + 1).unwrap();
+    let over = usize::try_from(keeper_hq_client::attachments::ATTACHMENT_MAX_BYTES + 1).unwrap();
     let big = staged_name("big");
     assert!(stage_blob(dir.path(), &big, &vec![0u8; over]).is_err());
     assert_eq!(
@@ -1287,11 +1287,11 @@ async fn with_no_agents_server_the_home_is_the_default() {
     });
     let subscription = subscribe(&channel, "home", json!({})).await;
     let (seq, home) = next_home(&channel, &subscription, 0).await;
-    assert_eq!(home, json!(keeper_core::hq::home::built_in()));
+    assert_eq!(home, json!(keeper_hq_client::home::built_in()));
     assert_eq!(home["drives"], json!([]));
     assert_eq!(
         channel.call("app.home", json!({})).await.expect("the home"),
-        json!(keeper_core::hq::home::built_in().answer())
+        json!(keeper_hq_client::home::built_in().answer())
     );
     let quiet = next(&channel, &subscription, seq)
         .await
@@ -1336,7 +1336,7 @@ async fn only_the_windows_save_publishes_a_settings_file() {
         .unwrap()
         .unwrap();
     let waiting =
-        keeper_core::hq::databases::settings_waiting(dir.path(), &server_url, "tgdrive", "ana");
+        keeper_hq_client::databases::settings_waiting(dir.path(), &server_url, "tgdrive", "ana");
     let documents = || {
         let replica = hq.replica("tgdrive").expect("held");
         let rows = replica

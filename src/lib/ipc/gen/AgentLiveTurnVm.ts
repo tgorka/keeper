@@ -2,7 +2,7 @@
 
 /**
  * A turn still being written: its answer so far. Its work, thinking and
- * current tool are its fold's ([`crate::hq::timeline::AgentTurnFoldVm`]).
+ * current tool are its fold's ([`crate::timeline::AgentTurnFoldVm`]).
  */
 export type AgentLiveTurnVm = { turnId: string, 
 /**

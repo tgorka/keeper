@@ -543,6 +543,7 @@ fn agent_target_lines_leave_without_their_message() {
         tracing::warn!(target: "keeper_core::hq::spoken", error = "PRIVATE_SENTINEL", "a provider error");
         tracing::warn!(target: "keeper::sync", "push held for PUBLIC_VISIBLE");
         tracing::warn!(target: "keeper_replica", why = "PRIVATE_SENTINEL", "agents server not reached");
+        tracing::warn!(target: "keeper_hq_client::spoken", error = "PRIVATE_SENTINEL", "a provider error");
     });
     telemetry.capture_log(
         LogSite {
@@ -554,8 +555,14 @@ fn agent_target_lines_leave_without_their_message() {
         "tool read 60-sessions/active/plan: PRIVATE_SENTINEL error=\"provider error\"".to_owned(),
     );
     let payloads = queued_payloads(&telemetry);
-    assert_eq!(payloads.len(), 5);
-    for payload in [&payloads[0], &payloads[1], &payloads[3], &payloads[4]] {
+    assert_eq!(payloads.len(), 6);
+    for payload in [
+        &payloads[0],
+        &payloads[1],
+        &payloads[3],
+        &payloads[4],
+        &payloads[5],
+    ] {
         assert!(!payload.contains("PRIVATE_SENTINEL"), "{payload}");
         assert!(!payload.contains("60-sessions"), "{payload}");
         assert!(!payload.contains("provider error"), "{payload}");
@@ -565,7 +572,8 @@ fn agent_target_lines_leave_without_their_message() {
     assert!(payloads[0].contains("\"keeper_agent::served\""));
     assert!(payloads[1].contains("\"keeper_core::hq::spoken\""));
     assert!(payloads[3].contains("\"keeper_replica\""));
-    assert!(payloads[4].contains("\"keeper_agent::tools\""));
+    assert!(payloads[4].contains("\"keeper_hq_client::spoken\""));
+    assert!(payloads[5].contains("\"keeper_agent::tools\""));
     assert!(payloads[2].contains("push held for PUBLIC_VISIBLE"));
 }
 
@@ -585,10 +593,7 @@ fn the_shells_agents_server_lines_leave_without_the_persons_databases() {
             remote_config: true,
         })
         .expect("consent");
-    let refusal = crate::hq::spoken::unchosen_sentence(
-        "Nixie",
-        &["cancer-care".to_owned(), "private-employer".to_owned()],
-    );
+    let refusal = "Nixie works in several databases (cancer-care, private-employer). Start a conversation in Agents to choose which one.".to_owned();
     forwarding(&telemetry, || {
         tracing::warn!(target: "keeper_lib::hq_ipc", message = %refusal, "agents: a spoken question was not sent");
         tracing::warn!(target: SHELL_AGENTS_TARGET, why = %refusal, "push: the agents item could not be read");

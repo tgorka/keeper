@@ -15,10 +15,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use keeper_core::error::CoreError;
-use keeper_core::hq::routes::HttpRoutes;
-use keeper_core::hq::sessions;
-use keeper_core::hq::Hq;
 use keeper_core::platform::Platform;
+use keeper_hq_client::routes::HttpRoutes;
+use keeper_hq_client::sessions;
+use keeper_hq_client::Hq;
 use keeper_ports::server::ServerUrl;
 use keeper_ports::{
     BlobBody, CommandResult, Covered, Delivery, Opener, Peer, RefusedCommit, Replica, ReplicaError,
@@ -337,7 +337,7 @@ impl World {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let server = ServerUrl::parse(SERVER).expect("url").expect("some");
-        let path = keeper_core::hq::databases::replica(self.dir.path(), &server, database, ANA);
+        let path = keeper_hq_client::databases::replica(self.dir.path(), &server, database, ANA);
         let set =
             "UPDATE _syncular_units SET status = 'active', cursor = 0, bootstrap_state = NULL";
         let file = rusqlite::Connection::open(path).expect("db");
@@ -360,7 +360,7 @@ impl World {
                 .expect("set window");
         }
         let server = ServerUrl::parse(SERVER).expect("url").expect("some");
-        let path = keeper_core::hq::databases::replica(self.dir.path(), &server, database, ANA);
+        let path = keeper_hq_client::databases::replica(self.dir.path(), &server, database, ANA);
         rusqlite::Connection::open(path)
             .expect("db")
             .execute(
@@ -390,7 +390,7 @@ async fn world_with(quiet: bool) -> World {
     let server = ServerUrl::parse(SERVER).expect("url").expect("some");
     keeper_core::registry::set_agents_server_url(&data_dir, Some(&server)).expect("server");
     for database in [TGDRIVE, NEURADRIVE] {
-        let path = keeper_core::hq::databases::replica(&data_dir, &server, database, ANA);
+        let path = keeper_hq_client::databases::replica(&data_dir, &server, database, ANA);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
         let replica = SyncularReplica::open(ReplicaSpec {
             database: database.to_owned(),
@@ -424,9 +424,9 @@ async fn world_with(quiet: bool) -> World {
             refuse_superseding: Arc::clone(&refuse_superseding),
         }),
         Arc::new(HttpRoutes::new()),
-        Arc::new(keeper_core::hq::signin::NoAccount),
+        Arc::new(keeper_hq_client::signin::NoAccount),
         "keeper on test".to_owned(),
-        || keeper_core::hq::DeviceHosts::same("test"),
+        || keeper_hq_client::DeviceHosts::same("test"),
     );
     hq.start().await.expect("starts");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -438,7 +438,7 @@ async fn world_with(quiet: bool) -> World {
                 .iter()
                 .map(|s| s.database.clone())
                 .collect::<Vec<_>>(),
-            keeper_core::hq::databases::held(dir.path(), &server, ANA),
+            keeper_hq_client::databases::held(dir.path(), &server, ANA),
             hq.status().borrow().clone()
         );
         tokio::time::sleep(Duration::from_millis(20)).await;

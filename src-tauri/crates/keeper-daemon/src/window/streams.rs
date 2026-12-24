@@ -24,16 +24,16 @@ use std::io::Read as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use keeper_core::hq::connections;
-use keeper_core::hq::home;
-use keeper_core::hq::sessions::{diff, AgentSessionRef, AgentSessionsBatch, AgentSessionsOp};
-use keeper_core::hq::spoken::SpokenStep;
-use keeper_core::hq::Hq;
 use keeper_core::org_account::layout::DeviceClass;
 use keeper_daemon_api::window::{
     WindowEnd, WindowError, WindowItem, WindowItems, WindowSubscribe, WindowSubscribed,
 };
 use keeper_files::organise::Collide;
+use keeper_hq_client::connections;
+use keeper_hq_client::home;
+use keeper_hq_client::sessions::{diff, AgentSessionRef, AgentSessionsBatch, AgentSessionsOp};
+use keeper_hq_client::spoken::SpokenStep;
+use keeper_hq_client::Hq;
 use keeper_jobs::Jobs;
 use keeper_ports::ReplicaState;
 use keeper_runtime_api::{ErrorCode, OpError};
@@ -753,7 +753,7 @@ where
 async fn session_members(
     hq: Arc<Hq>,
     key: AgentSessionRef,
-    first: keeper_core::hq::members::AgentSessionMembersVm,
+    first: keeper_hq_client::members::AgentSessionMembersVm,
     mut changes: watch::Receiver<u64>,
     sink: Sink,
 ) {
@@ -912,7 +912,7 @@ async fn spoken_answer(hq: Arc<Hq>, agent: String, text: String, sink: Sink) {
     let sent = tokio::task::spawn_blocking(move || {
         let ask = sending.spoken_send(&agent, &text)?;
         let answer = sending.spoken_answer(&ask)?;
-        Ok::<_, keeper_core::hq::HqError>((ask, answer))
+        Ok::<_, keeper_hq_client::HqError>((ask, answer))
     })
     .await;
     let (ask, mut answer) = match sent {

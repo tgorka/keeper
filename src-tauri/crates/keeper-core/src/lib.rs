@@ -25,7 +25,6 @@ pub mod failure;
 pub mod file_asset;
 pub mod file_properties;
 pub mod forges;
-pub mod hq;
 pub mod notes;
 pub mod oauth;
 pub mod org_account;

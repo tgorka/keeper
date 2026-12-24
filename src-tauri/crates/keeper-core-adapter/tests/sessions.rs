@@ -138,7 +138,7 @@ async fn ac3_read_pages_oldest_first_and_names_the_held_month() {
     )
     .await
     .expect("read");
-    assert_eq!(read["held_from"], keeper_core::hq::sessions::month(now));
+    assert_eq!(read["held_from"], keeper_hq_client::sessions::month(now));
     assert_eq!(read["earlier"], true);
     assert_eq!(read["messages"][0]["body"], "body of o3");
     assert_eq!(read["messages"][0]["role"], "agent");

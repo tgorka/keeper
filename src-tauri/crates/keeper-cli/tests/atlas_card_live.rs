@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use keeper_core::hq::databases::replica;
+use keeper_hq_client::databases::replica;
 use keeper_ports::server::ServerUrl;
 use keeper_ports::{Replica as _, ReplicaSpec, RowOp};
 use keeper_replica::SyncularReplica;

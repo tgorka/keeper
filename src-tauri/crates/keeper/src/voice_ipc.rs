@@ -73,8 +73,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use keeper_core::failure::FailureOperation;
-use keeper_core::hq::sessions::AgentSessionRef;
-use keeper_core::hq::spoken::{HeardMark, HEARD_MARK_WAIT};
 use keeper_core::registry;
 use keeper_core::vm::{IpcError, IpcErrorCode, VoiceStateVm, VoiceUnavailableVm, VoiceWakeVm};
 use keeper_core::voice::end_of_turn::Heard;
@@ -89,6 +87,8 @@ use keeper_core::voice::{
 };
 #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
 use keeper_core::voice::{VoicePlatform, VoiceUnavailable};
+use keeper_hq_client::sessions::AgentSessionRef;
+use keeper_hq_client::spoken::{HeardMark, HEARD_MARK_WAIT};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, State};
 
@@ -506,7 +506,7 @@ async fn spoken_agent(dir: &Path) -> Result<String, String> {
     let chosen = registry::get_voice_target(dir).map_err(|error| error.to_string())?;
     let agents = match chosen
         .as_deref()
-        .and_then(keeper_core::hq::spoken::target_agent)
+        .and_then(keeper_hq_client::spoken::target_agent)
     {
         Some(_) => crate::hq_ipc::spoken_agents()
             .await

@@ -9,7 +9,7 @@
 //!
 //! - **The agents server's push target** (106.6, AD-432). The same token,
 //!   app id and gateway go to keeper-hq as this device's push target
-//!   (`keeper_core::hq::push::PushTarget::apns`, `PUT /clients/self/push-target`
+//!   (`keeper_hq_client::push::PushTarget::apns`, `PUT /clients/self/push-target`
 //!   through [`crate::hq_ipc::set_push_target`]); a cleared gateway removes
 //!   it. The server then posts an item's ids, and the extension reads the
 //!   item (`keeper_nse::answer_item`).
@@ -28,7 +28,7 @@
 //!   categories Rust describes (`push::registered_categories`).
 //! - **An action.** *Approve once* or *Deny* on an agents server item's
 //!   notification writes the decision row through the session's replica
-//!   (`keeper_core::hq::push::action_decision`, `Hq::decide_pushed`); a
+//!   (`keeper_hq_client::push::action_decision`, `Hq::decide_pushed`); a
 //!   background launch for it starts only that client
 //!   ([`crate::hq_ipc::ensure`]), within [`push::ACTION_BUDGET`]; when it
 //!   cannot, the answer is a notification asking the person to finish in
@@ -207,7 +207,7 @@ pub fn register_soon() {
             }
         };
         // The agents server's push target: the same gateway, token and app.
-        crate::hq_ipc::set_push_target(keeper_core::hq::push::PushTarget::apns(
+        crate::hq_ipc::set_push_target(keeper_hq_client::push::PushTarget::apns(
             stored.as_deref(),
             environment,
             &token,
@@ -253,7 +253,7 @@ fn act(request: &str) -> Option<Value> {
             return None;
         }
     };
-    if keeper_core::hq::push::is_composed(&tap.user_info) {
+    if keeper_hq_client::push::is_composed(&tap.user_info) {
         return act_on_item(&tap);
     }
     tracing::warn!("push: an action on a notification keeper did not compose");
@@ -264,7 +264,7 @@ fn act(request: &str) -> Option<Value> {
 /// written through the session's replica (106.6): `None` once the server
 /// took it, else the notification asking the person to finish in keeper.
 fn act_on_item(tap: &push::ActionTap) -> Option<Value> {
-    let decision = match keeper_core::hq::push::action_decision(tap) {
+    let decision = match keeper_hq_client::push::action_decision(tap) {
         Ok(decision) => decision,
         Err(push::ActionRefusal::NoApproval) => {
             tracing::warn!("push: an action on a notification keeper did not compose");
@@ -301,8 +301,8 @@ fn unfinished(user_info: &Value, why: &str) -> Value {
     json!({
         "title": push::GENERIC_TITLE,
         "body": body,
-        "thread_id": push::reposted_group(user_info),
-        "user_info": push::reposted_info(user_info),
+        "thread_id": keeper_hq_client::push::reposted_group(user_info),
+        "user_info": keeper_hq_client::push::reposted_info(user_info),
     })
 }
 
@@ -372,7 +372,7 @@ pub unsafe extern "C" fn keeper_push_open(user_info: *const c_char) {
 fn open(user_info: &str) {
     let Some(target) = serde_json::from_str::<Value>(user_info)
         .ok()
-        .and_then(|info| push::open_target(&info))
+        .and_then(|info| keeper_hq_client::push::open_target(&info))
     else {
         return;
     };

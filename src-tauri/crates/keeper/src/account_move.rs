@@ -16,7 +16,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use keeper_accounts_api::{DomainKind, FilesWrites};
-use keeper_core::hq::Hq;
 use keeper_core::org_account::device_state::{self, DeviceStateFile};
 use keeper_core::org_account::log_upload::LogUploadVm;
 use keeper_core::org_account::manifest::{self, DriveRecord, MatrixRecord, ProviderRecord};
@@ -26,6 +25,7 @@ use keeper_core::platform::Platform;
 use keeper_core::registry;
 use keeper_files::log::{LogSent, LogWait};
 use keeper_files::readonly::Writes;
+use keeper_hq_client::Hq;
 use keeper_settings::move_once::{self, Input, Records};
 use keeper_settings::{bridge, device, identity, moved, Settings};
 use keeper_settings_api::record::{Device, OfferKind};

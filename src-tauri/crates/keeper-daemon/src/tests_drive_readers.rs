@@ -69,7 +69,7 @@ async fn a_yes_holds_for_a_drive_and_exactly_its_readers() {
     let server = keeper_ports::server::ServerUrl::parse(TEST_SERVER)
         .expect("url")
         .expect("an address");
-    let replica = keeper_core::hq::databases::replica(dir.path(), &server, "work", "ana");
+    let replica = keeper_hq_client::databases::replica(dir.path(), &server, "work", "ana");
     actor(&replica, "bo", "person", "Bo");
     assert_eq!(ids(&said(&files)), ["ana", "bo", "scribe"]);
     assert!(!said(&files).agreed, "Bo was not named");

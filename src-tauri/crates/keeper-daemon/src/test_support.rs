@@ -11,8 +11,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use keeper_core::error::CoreError;
-use keeper_core::hq::Hq;
 use keeper_core::platform::Platform;
+use keeper_hq_client::Hq;
 use keeper_ports::companion::CompanionServer;
 use keeper_wire_api::DataLock;
 use serde_json::json;
@@ -75,7 +75,7 @@ impl Platform for Paired {
 pub async fn holding_tgdrive_routed(
     data_dir: &Path,
     seed: impl FnOnce(&Path),
-    routes: Arc<dyn keeper_core::hq::routes::Routes>,
+    routes: Arc<dyn keeper_hq_client::routes::Routes>,
 ) -> Arc<Hq> {
     let opener = Arc::new(keeper_replica::SyncularOpener);
     holding_tgdrive_opened(data_dir, seed, routes, opener).await
@@ -85,19 +85,19 @@ pub async fn holding_tgdrive_routed(
 pub async fn holding_tgdrive_opened(
     data_dir: &Path,
     seed: impl FnOnce(&Path),
-    routes: Arc<dyn keeper_core::hq::routes::Routes>,
+    routes: Arc<dyn keeper_hq_client::routes::Routes>,
     opener: Arc<dyn keeper_ports::Opener>,
 ) -> Arc<Hq> {
-    let nobody = Arc::new(keeper_core::hq::signin::NoAccount);
+    let nobody = Arc::new(keeper_hq_client::signin::NoAccount);
     holding_tgdrive_signed_in(data_dir, seed, routes, opener, nobody).await
 }
 
 /// Somebody signed in to the organisation's account.
 pub struct SignedIn;
 
-impl keeper_core::hq::signin::SignIn for SignedIn {
-    fn account(&self) -> keeper_core::hq::signin::AccountState {
-        keeper_core::hq::signin::AccountState::SignedIn(keeper_core::hq::signin::AccountSignIn {
+impl keeper_hq_client::signin::SignIn for SignedIn {
+    fn account(&self) -> keeper_hq_client::signin::AccountState {
+        keeper_hq_client::signin::AccountState::SignedIn(keeper_hq_client::signin::AccountSignIn {
             account: "keeper".to_owned(),
             issuer: "https://id.example".to_owned(),
             client_id: "keeper".to_owned(),
@@ -107,8 +107,8 @@ impl keeper_core::hq::signin::SignIn for SignedIn {
     }
     fn fresh_token<'a>(
         &'a self,
-        _: &'a keeper_core::hq::signin::AccountSignIn,
-    ) -> keeper_core::hq::signin::TokenAnswer<'a> {
+        _: &'a keeper_hq_client::signin::AccountSignIn,
+    ) -> keeper_hq_client::signin::TokenAnswer<'a> {
         Box::pin(async { Ok("signed in".to_owned()) })
     }
 }
@@ -117,9 +117,9 @@ impl keeper_core::hq::signin::SignIn for SignedIn {
 pub async fn holding_tgdrive_signed_in(
     data_dir: &Path,
     seed: impl FnOnce(&Path),
-    routes: Arc<dyn keeper_core::hq::routes::Routes>,
+    routes: Arc<dyn keeper_hq_client::routes::Routes>,
     opener: Arc<dyn keeper_ports::Opener>,
-    sign_in: Arc<dyn keeper_core::hq::signin::SignIn>,
+    sign_in: Arc<dyn keeper_hq_client::signin::SignIn>,
 ) -> Arc<Hq> {
     let at = (TEST_SERVER, "keeper-test");
     holding_tgdrive_at(at, data_dir, seed, routes, opener, sign_in).await
@@ -131,9 +131,9 @@ pub async fn holding_tgdrive_at(
     at: (&str, &str),
     data_dir: &Path,
     seed: impl FnOnce(&Path),
-    routes: Arc<dyn keeper_core::hq::routes::Routes>,
+    routes: Arc<dyn keeper_hq_client::routes::Routes>,
     opener: Arc<dyn keeper_ports::Opener>,
-    sign_in: Arc<dyn keeper_core::hq::signin::SignIn>,
+    sign_in: Arc<dyn keeper_hq_client::signin::SignIn>,
 ) -> Arc<Hq> {
     holding_opened(at, data_dir, "tgdrive", seed, routes, opener, sign_in).await
 }
@@ -147,7 +147,7 @@ pub async fn holding_linked(
 ) -> Arc<Hq> {
     let at = (TEST_SERVER, "keeper-test");
     let opener = Arc::new(keeper_replica::SyncularOpener);
-    let nobody = Arc::new(keeper_core::hq::signin::NoAccount);
+    let nobody = Arc::new(keeper_hq_client::signin::NoAccount);
     let routes = Discovers::of(domain);
     let hq = holding_opened(at, data_dir, domain, seed, routes, opener, nobody).await;
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -163,16 +163,16 @@ pub(crate) async fn holding_opened(
     data_dir: &Path,
     domain: &str,
     seed: impl FnOnce(&Path),
-    routes: Arc<dyn keeper_core::hq::routes::Routes>,
+    routes: Arc<dyn keeper_hq_client::routes::Routes>,
     opener: Arc<dyn keeper_ports::Opener>,
-    sign_in: Arc<dyn keeper_core::hq::signin::SignIn>,
+    sign_in: Arc<dyn keeper_hq_client::signin::SignIn>,
 ) -> Arc<Hq> {
     use keeper_ports::Replica as _;
     let server = keeper_ports::server::ServerUrl::parse(at.0)
         .expect("url")
         .expect("an address");
     keeper_core::registry::set_agents_server_url(data_dir, Some(&server)).expect("server");
-    let path = keeper_core::hq::databases::replica(data_dir, &server, domain, "ana");
+    let path = keeper_hq_client::databases::replica(data_dir, &server, domain, "ana");
     std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
     let replica = keeper_replica::SyncularReplica::open(keeper_ports::ReplicaSpec {
         database: domain.to_owned(),
@@ -185,7 +185,7 @@ pub(crate) async fn holding_opened(
     .expect("opens");
     replica.close();
     replica.join();
-    seed(&keeper_core::hq::databases::replica(
+    seed(&keeper_hq_client::databases::replica(
         data_dir, &server, domain, "ana",
     ));
     let device = Paired {
@@ -201,7 +201,7 @@ pub(crate) async fn holding_opened(
         routes,
         sign_in,
         "keeper on test".to_owned(),
-        || keeper_core::hq::DeviceHosts::same("test"),
+        || keeper_hq_client::DeviceHosts::same("test"),
     );
     hq.start().await.expect("starts");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -488,9 +488,9 @@ impl Discovers {
 }
 
 mod discovers {
-    use keeper_core::hq::pairing::PairingCode;
-    use keeper_core::hq::push::{PushTarget, PushedItem};
-    use keeper_core::hq::routes::{
+    use keeper_hq_client::pairing::PairingCode;
+    use keeper_hq_client::push::{PushTarget, PushedItem};
+    use keeper_hq_client::routes::{
         Answer, Attested, AuthConfig, Discovery, Enrolled, Enrolment, Issued, Redeemed, RouteError,
         Routes,
     };

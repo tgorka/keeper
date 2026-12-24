@@ -1,7 +1,7 @@
 //! What a level says of tokens, over every state of the reading. That it is the reading of
 //! `sessions.usage` is held over a real `Hq` in `tests/usage.rs`.
 
-use keeper_core::hq::usage::{Span, Sum, Tokens};
+use keeper_hq_client::usage::{Span, Sum, Tokens};
 
 use super::*;
 

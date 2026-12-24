@@ -14,11 +14,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use keeper_core::hq::{DomainLink, Hq};
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_files::readonly::{CachedFile, ReadOnlyListingVm, ReadOnlyRootVm, Writes};
 use keeper_files::recordings::{self, RecordingsInDriveVm};
 use keeper_files::{Files, FilesError, Layout, Target};
+use keeper_hq_client::{DomainLink, Hq};
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_replica::transfer::{HttpGrants, StoreTransfer, TransferConfig};
 use keeper_runtime_api::{ErrorCode, OpError};
@@ -80,7 +80,7 @@ pub(crate) fn open(hq: &Hq, domain: &str, transfer: bool) -> Result<Files, Strin
 /// download grant into the device cache.
 pub(crate) struct CardFiles;
 
-impl keeper_core::hq::approvals::card::DriveFiles for CardFiles {
+impl keeper_hq_client::approvals::card::DriveFiles for CardFiles {
     fn open(&self, domain: &str) -> Result<Files, String> {
         let hq = crate::hq_ipc::service()
             .ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
@@ -697,17 +697,17 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use keeper_core::error::CoreError;
-    use keeper_core::hq::pairing::PairingCode;
-    use keeper_core::hq::push::{PushTarget, PushedItem};
-    use keeper_core::hq::routes::{
-        Answer, Attested, AuthConfig, Discovery, Enrolled, Enrolment, Issued, Redeemed, RouteError,
-        Routes,
-    };
-    use keeper_core::hq::signin::NoAccount;
-    use keeper_core::hq::{DeviceHosts, Hq};
     use keeper_core::platform::Platform;
     use keeper_core::vm::NotifyTarget;
     use keeper_files::Layout;
+    use keeper_hq_client::pairing::PairingCode;
+    use keeper_hq_client::push::{PushTarget, PushedItem};
+    use keeper_hq_client::routes::{
+        Answer, Attested, AuthConfig, Discovery, Enrolled, Enrolment, Issued, Redeemed, RouteError,
+        Routes,
+    };
+    use keeper_hq_client::signin::NoAccount;
+    use keeper_hq_client::{DeviceHosts, Hq};
     use keeper_ports::server::ServerUrl;
     use keeper_testkit::FakeOpener;
     use tempfile::TempDir;
@@ -948,7 +948,7 @@ mod tests {
             .expect("parse server")
             .expect("server url");
         for db in ["makidrive", "crew"] {
-            let replica = keeper_core::hq::databases::replica(data_dir.path(), &server, db, "ana");
+            let replica = keeper_hq_client::databases::replica(data_dir.path(), &server, db, "ana");
             std::fs::create_dir_all(replica.parent().expect("replica parent"))
                 .expect("replica dir");
             std::fs::write(&replica, b"").expect("seed replica");

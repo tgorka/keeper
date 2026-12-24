@@ -15,8 +15,55 @@ use rusqlite::Connection;
 
 use crate::capture::Placement;
 use crate::error::{CoreError, PlatformError};
-use crate::hq::live::AgentViewModeVm;
 use crate::vm::{DockBadgeMode, HeldStuck};
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+/// How a person reads agents' turns (Story 109.14, Q109-13 a; Claude
+/// desktop's transcript modes). What Rust sends follows it: thinking only in
+/// `Thinking` and `Verbose`, and only to a reader of the trace; an answer's
+/// details only in `Verbose`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum AgentViewModeVm {
+    /// Each turn's work folded into one line above its answer.
+    #[default]
+    Normal,
+    /// Folded, plus the agent's thinking.
+    Thinking,
+    /// Every turn's work open, the thinking, and each answer's details.
+    Verbose,
+}
+
+impl AgentViewModeVm {
+    /// The `agents.view_mode` word; a word keeper does not know is `Normal`.
+    pub fn of(word: &str) -> Self {
+        match word {
+            "thinking" => Self::Thinking,
+            "verbose" => Self::Verbose,
+            _ => Self::Normal,
+        }
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Thinking => "thinking",
+            Self::Verbose => "verbose",
+        }
+    }
+
+    /// The agent's thinking is sent (to a reader of the trace).
+    pub fn shows_thinking(self) -> bool {
+        matches!(self, Self::Thinking | Self::Verbose)
+    }
+
+    /// An answer's model, tokens and timings are sent.
+    pub fn shows_details(self) -> bool {
+        self == Self::Verbose
+    }
+}
 
 /// Resolve the `keeper.db` path under a data directory.
 fn db_path(data_dir: &Path) -> PathBuf {
@@ -355,7 +402,7 @@ pub fn retire_keys<V: RetiredValue>(entries: Vec<(String, V)>) -> Vec<(String, V
                 && !value.text().is_some_and(|value| {
                     value
                         .trim()
-                        .starts_with(crate::hq::spoken::AGENT_TARGET_PREFIX)
+                        .starts_with(crate::voice::target::AGENT_TARGET_PREFIX)
                 })
             {
                 return None;
@@ -1551,8 +1598,8 @@ pub fn set_voice_target(data_dir: &Path, target: Option<&str>) -> Result<(), Cor
 /// The `settings` key naming the default agent (Epic 100, story 100.3,
 /// R383): one agent's actor id in the agents' databases (108.2; a Matrix user
 /// id stored before reads as its localpart), or absent/blank for none. What
-/// Settings shows of it is `keeper_core::hq::default_agent`'s answer.
-pub(crate) const AGENTS_DEFAULT_KEY: &str = "agents.default";
+/// Settings shows of it is `keeper_hq_client::default_agent`'s answer.
+pub const AGENTS_DEFAULT_KEY: &str = "agents.default";
 
 /// Read the default agent as stored, trimmed. Absent or blank ⇒ `None`. Not
 /// checked here: a row that rotted out of shape is the launch's to name.
@@ -1563,7 +1610,7 @@ pub fn get_agents_default(data_dir: &Path) -> Result<Option<String>, CoreError> 
 }
 
 /// Write the default agent: `None` clears it. Stored trimmed; the caller
-/// checked the shape (`keeper_core::hq::default_agent::store`).
+/// checked the shape (`keeper_hq_client::default_agent::store`).
 pub fn set_agents_default(data_dir: &Path, agent: Option<&str>) -> Result<(), CoreError> {
     set_setting(
         data_dir,
@@ -1588,7 +1635,7 @@ pub fn get_default_agent_chooser_dismissed(data_dir: &Path) -> Result<Option<Str
 }
 
 /// Record that the chooser was put away in keeper `version`
-/// (`keeper_core::hq::default_agent::dismiss_chooser`).
+/// (`keeper_hq_client::default_agent::dismiss_chooser`).
 pub fn set_default_agent_chooser_dismissed(
     data_dir: &Path,
     version: &str,
@@ -1625,7 +1672,7 @@ pub fn clear_old_voice_target(data_dir: &Path) -> Result<bool, CoreError> {
     let stored = stored_settings(data_dir, &[VOICE_TARGET_KEY])?.remove(VOICE_TARGET_KEY);
     if !stored
         .as_deref()
-        .is_some_and(crate::hq::spoken::is_old_room_target)
+        .is_some_and(crate::voice::target::is_old_room_target)
     {
         return Ok(false);
     }
@@ -1639,7 +1686,7 @@ pub fn clear_old_voice_target(data_dir: &Path) -> Result<bool, CoreError> {
 pub fn get_voice_old_target_notice(data_dir: &Path) -> Result<Option<String>, CoreError> {
     Ok(
         (get_setting(data_dir, UI_VOICE_OLD_TARGET_NOTICE_KEY)?.as_deref() == Some("1"))
-            .then(|| crate::hq::spoken::OLD_ROOM_TARGET_NOTICE.to_owned()),
+            .then(|| crate::voice::target::OLD_ROOM_TARGET_NOTICE.to_owned()),
     )
 }
 
@@ -5195,6 +5242,13 @@ mod tests {
         sources.extend(crate::forges::testing::sources_in(
             &matrix_src,
             "keeper-matrix",
+        ));
+        let hq_src =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../keeper-hq-client/src");
+        assert!(hq_src.is_dir(), "expected {}", hq_src.display());
+        sources.extend(crate::forges::testing::sources_in(
+            &hq_src,
+            "keeper-hq-client",
         ));
         let mut writers = 0;
         for (name, code) in sources {

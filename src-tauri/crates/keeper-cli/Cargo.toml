@@ -15,7 +15,7 @@ edition.workspace = true
 workspace = true
 
 [features]
-native-kce = ["keeper-core/native-kce"]
+native-kce = ["keeper-hq-client/native-kce"]
 # A test build's facts overlay (story 122.6-AC13): `files` reads
 # `KEEPER_FACTS_OVERLAY`'s data-file overlay. Never in a release build.
 test-facts-overlay = []
@@ -53,6 +53,7 @@ keeper-settings-api = { path = "../keeper-settings-api" }
 # serve --node-context's in-process evidence assembler, and what a device is
 # called and which class it has (`home`).
 keeper-core = { path = "../keeper-core" }
+keeper-hq-client = { path = "../keeper-hq-client" }
 # `jobs` (story 122.4): ls, show, submit, cancel through keeper-jobs.
 # Since story 123.7 the module (`jobs.*` on the list; the verbs are generated).
 keeper-jobs = { path = "../keeper-jobs", features = ["module"] }

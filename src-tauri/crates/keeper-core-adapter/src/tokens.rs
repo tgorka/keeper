@@ -6,9 +6,9 @@
 
 use std::sync::Arc;
 
-use keeper_core::hq::usage::{self, Unread, Usage};
-use keeper_core::hq::Hq;
 use keeper_graph_api::live::{counted, LivePart, LiveReads, LiveSaid};
+use keeper_hq_client::usage::{self, Unread, Usage};
+use keeper_hq_client::Hq;
 
 use crate::sessions::NOT_HERE;
 

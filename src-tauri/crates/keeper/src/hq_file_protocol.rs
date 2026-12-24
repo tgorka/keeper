@@ -19,14 +19,14 @@
 //! | does this device hold the domain | `Hq::domain_link` |
 //! | is the entry a live file of this domain, is its body in the cache at its size, may this caller read it now | `Files::cached_body` (no re-digest, no byte from the store, no subscription; `files_readonly_get` checked the digest when it filled the cache; the entry's download grant is asked through `files_readonly_ipc::open_served`'s transfer, and only an unreachable server lets the cache answer) |
 //! | the response: body or `Range`, `served_mime`, `nosniff`, one 404 | [`response`] (tested below) |
-//! | which `Content-Type` it may be served as (never one that runs) | `keeper_core::hq::attachments::served_mime` |
+//! | which `Content-Type` it may be served as (never one that runs) | `keeper_hq_client::attachments::served_mime` |
 //! | `Range`, statuses | `crate::note_protocol::read_response` |
 //!
 //! Every refusal is one 404; why is in the log, never the entry id.
 
-use keeper_core::hq::attachments::served_mime;
 use keeper_files::readonly::{parse_file_url, CachedFile, FileUrl};
 use keeper_files::FilesError;
+use keeper_hq_client::attachments::served_mime;
 use tauri::http::{header, Request, Response};
 use tauri::{AppHandle, Runtime, UriSchemeResponder};
 
