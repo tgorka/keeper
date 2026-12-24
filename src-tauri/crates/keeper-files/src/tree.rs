@@ -313,6 +313,12 @@ impl Files {
         Ok(current)
     }
 
+    /// Whether whoever opened this may know of `entry` ([`Files::without_logs`]).
+    /// Every way from an id to a file asks here, one that was removed too.
+    pub(crate) fn shows(&self, entry: &Entry) -> bool {
+        !self.logs_hidden || !is_reserved_drive_key(&entry.drive_key)
+    }
+
     /// The live entry `target` names.
     pub fn resolve(&self, target: &Target) -> Result<Entry, FilesError> {
         match target {
@@ -320,7 +326,7 @@ impl Files {
             Target::Entry(id) => self
                 .entry(id)?
                 .filter(|entry| entry.lifecycle == Lifecycle::Live)
-                .filter(|entry| !self.logs_hidden || !is_reserved_drive_key(&entry.drive_key))
+                .filter(|entry| self.shows(entry))
                 .ok_or_else(|| FilesError::NotFound(format!("entry {id}"))),
         }
     }

@@ -45,6 +45,7 @@ impl Files {
         let entry = match target {
             Target::Entry(id) => self
                 .entry(id)?
+                .filter(|entry| self.shows(entry))
                 .ok_or_else(|| FilesError::NotFound(format!("entry {id}")))?,
             Target::Path { .. } => self.resolve(target)?,
         };

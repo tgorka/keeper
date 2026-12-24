@@ -649,8 +649,8 @@ pub struct CompareInput {
     pub from: String,
     /// The newer version's revision.
     pub to: String,
-    /// The file `to` is a revision of, by its entry, where that is another one:
-    /// the text from outside beside this file.
+    /// The entry `to` is a revision of, if another: the text from outside
+    /// beside this file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_entry: Option<String>,
 }

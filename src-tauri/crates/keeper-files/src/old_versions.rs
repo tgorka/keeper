@@ -102,8 +102,10 @@ impl Files {
         now_ms: i64,
         known: &mut Folders,
     ) -> Result<OldFileVersion, FilesError> {
-        // A file that came a moment ago may not be among the rows yet.
-        let place = match self.entry(&version.entity_id)? {
+        // A file that came a moment ago may not be among the rows yet; and of a
+        // device's log nobody hears more than that a version is there (D-94).
+        let entry = self.entry(&version.entity_id)?;
+        let place = match entry.filter(|entry| self.shows(entry)) {
             Some(entry) => Some(self.path_through(&entry, known)?),
             None => None,
         };

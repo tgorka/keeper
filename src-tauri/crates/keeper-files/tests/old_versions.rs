@@ -11,6 +11,7 @@ use keeper_accounts_api::Role;
 use keeper_files::{Files, FilesError, Layout, OldPage, Restored, Started, Target};
 use keeper_files_api::retention::{Folder, Layer, OldVersion, Scope, Setting, State, Sum};
 use keeper_files_api::versions::FileVersion;
+use keeper_files_api::RESERVED_DRIVE;
 use keeper_ports::Replica;
 use keeper_testkit::blob_id;
 use keeper_testkit::files::{FilesReplica, FilesServer, OldVersions};
@@ -186,6 +187,43 @@ fn what_may_go_is_listed_with_its_file_as_the_server_judged_it() {
     );
     assert_eq!(first.versions[0].drive.as_deref(), Some("notes"));
     assert_eq!(first.versions[0].replaced_at_ms, NOW - 200 * DAY);
+}
+
+/// D-94: of a device's log the list says that a version is there, and not whose
+/// or where: the drive the logs lie in is nobody's to see.
+#[test]
+fn a_version_of_a_log_is_listed_without_its_name() {
+    let world = World::new();
+    let logs = world.server.admin_create_drive(RESERVED_DRIVE);
+    let (cid, size) = (blob_id(b"a line"), 6);
+    world.server.add_object(&cid);
+    let log = world
+        .server
+        .create_file("owner", &logs, "phone.log", &cid, size);
+    let walk = world.film("walk.mp4", &[b"one", b"two"]);
+    world.server.set_old_versions(OldVersions {
+        setting: Some(setting(90)),
+        now_ms: NOW,
+        versions: vec![
+            old(&log, "1", b"a line", size, 100),
+            old(&walk, "1", b"one", 3, 95),
+        ],
+        ..OldVersions::default()
+    });
+    let dev = device(&world, "owner", Role::Owner);
+    let others = files_over(&dev.replica, &dev.dir).without_logs();
+    let page = others.old_versions(None, None, 10).expect("answers");
+    let page = page.expect("the server knows");
+    let said: Vec<_> = page
+        .versions
+        .iter()
+        .map(|one| (one.drive.as_deref(), one.path.as_deref()))
+        .collect();
+    assert_eq!(
+        said,
+        [(None, None), (Some("notes"), Some("media/walk.mp4"))]
+    );
+    assert_eq!(page.page.due.count, 2);
 }
 
 /// E09-REQ-22: a server that is older than the query keeps every version, and
