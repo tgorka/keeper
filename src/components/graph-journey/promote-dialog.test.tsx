@@ -8,7 +8,12 @@ import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { ConversationChatDialog } from "./conversation-chat-dialog";
 import { PromoteDialog } from "./promote-dialog";
-import type { JourneyConversationShell, JourneyPromoteShell } from "./shell-port";
+import type {
+  ConversationChatProps,
+  JourneyConversationShell,
+  JourneyPromoteShell,
+  PromotePanelProps,
+} from "./shell-port";
 
 const DOMAIN: DomainVm = { server: "https://hq.example", domain: "alpha" };
 const NODE: GraphRiverNodeVm = {
@@ -22,7 +27,7 @@ const NODE: GraphRiverNodeVm = {
   module: null,
   tag: null,
   date: null,
-  source: null,
+  source: undefined,
 };
 const CLIENT = { call: vi.fn() } as unknown as CoreClient;
 
@@ -100,7 +105,7 @@ describe("PromoteDialog (story 2.6)", () => {
       panel: vi.fn(async () => {
         tries += 1;
         if (tries === 1) throw new Error("chunk load failed");
-        return ({ rootId, sessionId }) => (
+        return ({ rootId, sessionId }: PromotePanelProps) => (
           <div>
             Recovered {rootId}/{sessionId}
           </div>
@@ -144,7 +149,7 @@ describe("ConversationChatDialog (story 2.6)", () => {
       localEnvironment: () => "env-local",
       canChat: () => true,
       openInT3,
-      chat: vi.fn(async () => ({ threadId, title, onOpenInCompanion }) => (
+      chat: vi.fn(async () => ({ threadId, title, onOpenInCompanion }: ConversationChatProps) => (
         <div>
           <span>
             Chat {threadId}: {title}

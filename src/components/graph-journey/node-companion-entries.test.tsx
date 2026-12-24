@@ -22,7 +22,7 @@ function nodeVm(parts: Partial<GraphRiverNodeVm> = {}): GraphRiverNodeVm {
     module: null,
     tag: null,
     date: null,
-    source: null,
+    source: undefined,
     ...parts,
   };
 }
@@ -36,8 +36,8 @@ function viewOf(
     domain: ALPHA.domain,
     revision: "1",
     node,
-    description: null,
-    sentence: null,
+    description: undefined,
+    sentence: undefined,
     lifecycle: "active",
     node_revision: "1",
     parent: null,
@@ -51,6 +51,7 @@ function viewOf(
       editable: false,
       removable: false,
       reason: null,
+      lock: "none",
       pending: null,
     })),
     locator: null,

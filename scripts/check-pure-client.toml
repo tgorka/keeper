@@ -173,6 +173,7 @@ S3 = [
   "sessions_promote_panel:drives",
   "sessions_promote_panel:notes",
   "sessions_promote_panel:zones",
+  "sessions_promote_target:zones",
   "sessions_promote_to:drives",
   "sessions_promote_to:notes",
   "sessions_promote_to:zones",
