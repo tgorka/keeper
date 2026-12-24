@@ -63,7 +63,13 @@ import { useWindowedRows } from "@/components/ui/window-list";
 import { notesCsvSetCell } from "@/lib/ipc/client";
 import { withoutTextSubstitution } from "@/lib/text-entry";
 import type { LanguageId, RenderedView, ViewerFormat } from "@/lib/viewers";
-import { buildHtmlView, spliceRun, TEXT_RUN_ATTR, type TextRun } from "./html-view";
+import {
+  buildHtmlView,
+  NOT_EDITABLE_HERE,
+  spliceRun,
+  TEXT_RUN_ATTR,
+  type TextRun,
+} from "./html-view";
 import type { JsonParseError, JsonRow, JsonStructure } from "./json-structure";
 import { parseJsonlStructure, parseJsonStructure } from "./json-structure";
 import type { MarkdownEditing, MarkdownPreview, MarkdownPreviewOptions } from "./markdown-preview";
@@ -325,6 +331,7 @@ function HtmlPane({
   // Edits emitted by this pane whose prop echo has not yet arrived, so we never
   // treat our own keystroke echo as an outside file change.
   const emittedRef = useRef<string[]>([]);
+  const [aligned, setAligned] = useState(true);
 
   const renderInto = useCallback((root: ShadowRoot, source: string, isReadOnly: boolean): void => {
     const view = buildHtmlView(source);
@@ -339,6 +346,7 @@ function HtmlPane({
     builtFromRef.current = source;
     runsRef.current = view.runs;
     emittedRef.current = [];
+    setAligned(view.aligned);
     if (isReadOnly) {
       return;
     }
@@ -451,11 +459,14 @@ function HtmlPane({
   }, [content, renderInto]);
 
   return (
-    <div
-      ref={hostRef}
-      data-testid={HTML_PANE_TESTID}
-      className="keeper-html-page h-full min-h-0 overflow-auto px-3 py-2 text-sm"
-    />
+    <div className="flex h-full min-h-0 flex-col">
+      {aligned || readOnly ? null : <Notice>{NOT_EDITABLE_HERE}</Notice>}
+      <div
+        ref={hostRef}
+        data-testid={HTML_PANE_TESTID}
+        className="keeper-html-page min-h-0 flex-1 overflow-auto px-3 py-2 text-sm"
+      />
+    </div>
   );
 }
 

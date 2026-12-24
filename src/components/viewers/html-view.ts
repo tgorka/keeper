@@ -733,23 +733,102 @@ function pushRun(runs: TextRun[], source: string, from: number, to: number): voi
 export interface BuiltHtml {
   /** The fragment to mount. Built, never parsed from a string. */
   readonly node: DocumentFragment;
-  /** One entry per editable text node, in the order they were created. */
+  /** One entry per editable text node, in the order they were created. Empty when not {@link aligned}. */
   readonly runs: TextRun[];
+  /** Whether every text node was proven to stand where its run says. Where it is not, nothing is
+   *  editable: an edit would land in another place of the file. */
+  readonly aligned: boolean;
   /** The document's own stylesheets, with every request filtered out of them.
    *  Mounted by the caller into the same shadow root as {@link node}, which is
    *  what keeps them off the application around it. */
   readonly styles: readonly string[];
 }
 
+/** The text nodes {@link buildHtmlView} draws, in its order. */
+function drawnTexts(from: Node, into: string[] = []): string[] {
+  for (const child of Array.from(from.childNodes)) {
+    if (child.nodeType === Node.TEXT_NODE) {
+      into.push(child.textContent ?? "");
+    } else if (child instanceof Element) {
+      const tag = child.tagName.toLowerCase();
+      if (tag !== "style" && tag !== "svg" && !DROPPED_WHOLE.has(tag)) {
+        drawnTexts(child, into);
+      }
+    }
+  }
+  return into;
+}
+
+const BLANK = /^[ \t\n\r\f]*$/;
+
+/** What the parser reads in each run: line ends as `\n`, character references resolved. */
+function decodeRuns(runs: readonly TextRun[]): string[] {
+  const texts = runs.map((run) => run.raw.replace(/\r\n?/g, "\n"));
+  const coded = texts.flatMap((text, index) => (text.includes("&") ? [index] : []));
+  if (coded.length === 0) {
+    return texts;
+  }
+  // One parse for all of them. The parser drops one newline right after `<textarea>`, so each is
+  // given one to drop; a run holds no tag, so nothing in it can end its element.
+  const page = coded.map((index) => `<textarea>\n${texts[index]}</textarea>`).join("");
+  const read = new DOMParser().parseFromString(page, "text/html").querySelectorAll("textarea");
+  coded.forEach((index, at) => {
+    texts[index] = read[at]?.textContent ?? "";
+  });
+  return texts;
+}
+
+/**
+ * Whether the scanner's runs are the parser's text nodes, one for one and in order.
+ *
+ * The scanner knows where text is and not how a browser repairs markup: a stray end tag joins two
+ * runs into one node, and text loose in a table moves in front of it. So the parser is asked: every
+ * run is replaced by a mark of its own, the marked copy is parsed, and the marks must come back in
+ * order, each alone in its node. Marks also tell two equal texts apart, which comparing texts cannot.
+ */
+function runsAligned(source: string, runs: readonly TextRun[], body: HTMLElement): boolean {
+  let marked = "";
+  let at = 0;
+  const expected = runs.map((run, index) => {
+    // Blank text stays as it is: a parser treats it differently from any other.
+    const mark = BLANK.test(run.raw) ? run.raw : `\uE000${index}\uE001`;
+    marked += source.slice(at, run.from) + mark;
+    at = run.to;
+    return mark;
+  });
+  marked += source.slice(at);
+  const marks = drawnTexts(new DOMParser().parseFromString(marked, "text/html").body);
+  const texts = drawnTexts(body);
+  // Text after the last run (behind `</body>`) has no run and is not editable.
+  if (marks.length !== texts.length || marks.length < runs.length) {
+    return false;
+  }
+  const decoded = decodeRuns(runs);
+  return runs.every((run, index) => {
+    if (BLANK.test(run.raw)) {
+      // Never offered for editing, and the last one also takes up the blanks behind `</body>`.
+      return BLANK.test(marks[index]) && BLANK.test(texts[index]);
+    }
+    const read = decoded[index];
+    // The parser drops one newline right after `<pre>`.
+    return (
+      marks[index] === expected[index] &&
+      (texts[index] === read || (read.startsWith("\n") && texts[index] === read.slice(1)))
+    );
+  });
+}
+
 /**
  * Parse `source` and build a safe view of it.
  *
- * The returned `runs` are aligned with the text nodes carrying
- * {@link TEXT_RUN_ATTR}, by construction: both are appended in the same walk.
+ * The returned `runs` are those of the text nodes carrying {@link TEXT_RUN_ATTR}. They are matched
+ * by order, and {@link runsAligned} proves the match before any of them is offered.
  */
 export function buildHtmlView(source: string): BuiltHtml {
   const parsed = new DOMParser().parseFromString(source, "text/html");
-  const scanned = scanTextRuns(source);
+  const found = scanTextRuns(source);
+  const aligned = runsAligned(source, found, parsed.body);
+  const scanned = aligned ? found : [];
   const fragment = document.createDocumentFragment();
   const runs: TextRun[] = [];
   const styles: string[] = [];
@@ -870,7 +949,7 @@ export function buildHtmlView(source: string): BuiltHtml {
     styles.push(safeCss(sheet.textContent ?? ""));
   }
   walk(parsed.body, fragment);
-  return { node: fragment, runs, styles };
+  return { node: fragment, runs, aligned, styles };
 }
 
 /** Marks a span the reader may type into, and indexes it into `runs`. */
@@ -890,6 +969,11 @@ export const SPLICE_REFUSAL =
 export function escapeHtmlText(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
+
+/** Said above a page whose text cannot be tied to its place in the file. */
+export const NOT_EDITABLE_HERE =
+  "This page can only be read here: its markup has mistakes that a browser repairs, so keeper " +
+  "cannot tell where an edit belongs. Edit it in Source.";
 
 export type SpliceResult = { ok: true; text: string } | { ok: false; reason: string };
 

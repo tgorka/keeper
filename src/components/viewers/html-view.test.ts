@@ -463,3 +463,40 @@ describe("links and SVG values, read as the engine reads them", () => {
     expect(svg('fill="red"')).toBe("red");
   });
 });
+
+describe("markup a browser repairs (C1-REQ-01)", () => {
+  const editable = (source: string) => buildHtmlView(source).runs.length > 0;
+
+  it.each([
+    ["a stray end tag", "<body><p>one</foo>two</p><p>three</p></body>"],
+    ["text loose in a table", "<body><table>oops<tr><td>cell</td></tr></table><p>after</p></body>"],
+    [
+      "equal texts that change places",
+      "<body><table>same<tr><td>same</td></tr></table><p>after</p></body>",
+    ],
+    ["markup in a textarea", "<body><textarea><b>x</b></textarea><p>after</p></body>"],
+    ["a form in a form", "<body><form>f<form>g</form>h</form><p>after</p></body>"],
+    ["a tag dropped in a select", "<body><select><option>a<p>b</option></select><p>c</p></body>"],
+    ["a NUL", "<body><p>a\u0000b</p><p>after</p></body>"],
+  ])("offers no edit for %s", (_name, source) => {
+    const view = buildHtmlView(source);
+    expect(view.aligned).toBe(false);
+    expect(view.runs).toEqual([]);
+  });
+
+  it.each([
+    [
+      "a full document",
+      "<!doctype html>\n<html>\n<head>\n<title>t</title>\n</head>\n<body>\n<p>x</p>\n</body>\n</html>\n",
+    ],
+    ["a fragment", "\n<h1>T</h1>\n<p>x</p>\n"],
+    ["a table laid out over lines", "<table>\n<tr>\n<td>cell</td>\n</tr>\n</table>\n<p>x</p>"],
+    ["references", "<p>a &amp; b &copy; &nbsp; &lt;b&gt;</p><p>x</p>"],
+    ["a lone less-than sign", "<p>1 < 2</p><p>x</p>"],
+    ["CRLF line ends", "<body>\r\n<p>a\r\nb</p>\r\n<p>x</p></body>"],
+    ["preformatted text after a newline", "<pre>\nfirst</pre><p>x</p>"],
+  ])("still edits %s", (_name, source) => {
+    expect(buildHtmlView(source).aligned).toBe(true);
+    expect(editable(source)).toBe(true);
+  });
+});
