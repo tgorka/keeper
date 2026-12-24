@@ -106,6 +106,7 @@ impl Okf for OkfFiles {
         let head = head.map(|head| write::Head {
             title: head.title.clone(),
             description: head.description.clone(),
+            left_out: head.left_out.clone(),
         });
         let sections: Vec<(&str, Vec<write::Entry>)> = sections
             .iter()

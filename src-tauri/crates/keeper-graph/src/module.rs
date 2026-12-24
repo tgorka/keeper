@@ -1904,6 +1904,8 @@ impl GraphFacade {
                     server,
                     state: self.inner.config.state.clone(),
                     collection: input.collection,
+                    private: input.private,
+                    look: input.look,
                     documents: self.inner.documents,
                     files: self.inner.texts.clone(),
                     okf: Arc::clone(okf),
@@ -1925,7 +1927,7 @@ impl GraphFacade {
                         })
                     }
                 };
-                let run = Arc::new(Run::of(chosen.path.clone()));
+                let run = Arc::new(Run::of(chosen.path.clone(), input.look));
                 let Some(id) = export::under_way(Arc::clone(&run)) else {
                     return answered(api::GraphExportVm {
                         sentence: export::AT_WORK.to_owned(),

@@ -5,6 +5,9 @@
  *
  * Which folder will do, what is in the bundle and what is not are Rust's (`keeper-graph/src/export.rs`);
  * what it says stands here as it is. An export goes on when the dialog is closed.
+ *
+ * The first press of Export only looks: does the place hold what is private, the person says whether that
+ * goes along before anything is written (D-99). Where nothing is private they are asked nothing.
  */
 import { FolderOpen, Loader2, Package, X } from "lucide-react";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
@@ -18,6 +21,8 @@ import type { JourneyActionDialogProps, JourneyActionRequest } from "./journey-a
 import "./bundle-dialog.css";
 
 const logExport = logFailure("journey.export");
+/** How long a press counts for nothing once the question stands there: it was the second of two quick ones. */
+const QUICK_MS = 500;
 
 /** Mounted by the map in place of its other dialogs, for a request of this kind alone. */
 export function BundleDialog({ request, pickFolder, ...props }: JourneyActionDialogProps) {
@@ -55,12 +60,18 @@ function Asked({
   );
   const [at, setAt] = useState(0);
   const [folder, setFolder] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<"look" | "write" | null>(null);
+  /** What a look found private in the place; none was made yet. */
+  const [found, setFound] = useState<GraphExportOutput | null>(null);
+  /** What is private goes along. */
+  const [along, setAlong] = useState(false);
   /** How the export stands, or how it ended. */
   const [export_, setExport] = useState<GraphExportOutput | null>(null);
   const [error, setError] = useState<string | null>(null);
   const choose = useRef<HTMLButtonElement>(null);
   const close = useRef<HTMLButtonElement>(null);
+  const without = useRef<HTMLInputElement>(null);
+  const askedAt = useRef(Number.NEGATIVE_INFINITY);
   const open = useRef(true);
 
   // The focus goes back to where it was, as with every dialog of the map.
@@ -85,6 +96,12 @@ function Asked({
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [onClose]);
+  const asks = found !== null && found.private_left > 0;
+  useEffect(() => {
+    if (!asks) return;
+    askedAt.current = performance.now();
+    without.current?.focus();
+  }, [asks]);
 
   const pickOne = async () => {
     try {
@@ -101,31 +118,50 @@ function Asked({
 
   const start = async (event: FormEvent) => {
     event.preventDefault();
-    if (folder === null || busy) return;
+    if (folder === null || busy !== null) return;
+    if (performance.now() - askedAt.current < QUICK_MS) return;
     const { drive, id: collection } = places[at];
     const target = { server: drive.server, domain: drive.domain };
-    setBusy(true);
-    setExport(null);
-    setError(null);
-    try {
+    /** What came of it in the end; null once the dialog is closed. */
+    const work = async (as: "look" | "write") => {
+      setBusy(as);
+      let answer: GraphExportOutput;
       let run: string | undefined;
       do {
-        const answer: GraphExportOutput = await client.call("graph.export", {
+        answer = await client.call("graph.export", {
           target,
           collection,
           folder,
+          look: as === "look",
+          private: along,
           run,
         });
-        if (!open.current) return;
-        setExport(answer);
+        if (!open.current) return null;
+        // What a look found is asked, not told.
+        setExport(answer.looked ? null : answer);
         run = answer.run ?? undefined;
       } while (run !== undefined);
+      return answer;
+    };
+    setExport(null);
+    setError(null);
+    try {
+      const looked = found ?? (await work("look"));
+      if (looked === null) return;
+      if (looked.looked) {
+        setFound(looked);
+        if (found === null && looked.private_left > 0) {
+          setBusy(null);
+          return;
+        }
+        if ((await work("write")) === null) return;
+      }
     } catch (raw) {
       logExport(raw);
       if (!open.current) return;
       setError(sentenceOf(raw, "keeper could not say what became of this export."));
     }
-    setBusy(false);
+    setBusy(null);
     close.current?.focus();
   };
 
@@ -157,7 +193,7 @@ function Asked({
         </header>
         <form onSubmit={start} className="journey-action-form">
           {places.length > 1 && (
-            <fieldset className="journey-action-drives" disabled={busy || done}>
+            <fieldset className="journey-action-drives" disabled={busy !== null || done}>
               <legend className="journey-action-label">Drive</legend>
               {places.map((one, index) => (
                 <label key={driveKey(one.drive)}>
@@ -165,7 +201,12 @@ function Asked({
                     type="radio"
                     name={`${id}-drive`}
                     checked={index === at}
-                    onChange={() => setAt(index)}
+                    onChange={() => {
+                      setAt(index);
+                      // Another drive's place holds other things.
+                      setFound(null);
+                      setAlong(false);
+                    }}
                   />
                   <DriveMark drive={one.drive} />
                   {one.drive.domain}
@@ -176,15 +217,15 @@ function Asked({
           <div className="journey-action-body">
             <p className="journey-action-hint">
               A copy for others, in a format any OKF reader knows: a page for each note, the other
-              files as they are, and a listing of each folder. Rules for agents and private pages
-              are in it too. Nothing in the drive changes.
+              files as they are, and a listing of each folder. Rules for agents are in it too.
+              Nothing in the drive changes.
             </p>
             <div className="journey-bundle-folder">
               <button
                 ref={choose}
                 type="button"
                 className="journey-action-btn"
-                disabled={busy || done}
+                disabled={busy !== null || done}
                 onClick={() => void pickOne()}
               >
                 <FolderOpen className="size-3.5" aria-hidden />
@@ -194,16 +235,40 @@ function Asked({
                 {folder ?? "An empty one, outside your drives"}
               </span>
             </div>
-            {export_ !== null && (busy || done) && (
+            {asks && (
+              <fieldset className="journey-action-drives" disabled={busy !== null || done}>
+                <legend className="journey-action-label">{found.sentence}</legend>
+                <label>
+                  <input
+                    ref={without}
+                    type="radio"
+                    name={`${id}-private`}
+                    checked={!along}
+                    onChange={() => setAlong(false)}
+                  />
+                  Leave out what is private
+                </label>
+                <label>
+                  <input
+                    type="radio"
+                    name={`${id}-private`}
+                    checked={along}
+                    onChange={() => setAlong(true)}
+                  />
+                  Take it along
+                </label>
+              </fieldset>
+            )}
+            {export_ !== null && (busy !== null || done) && (
               <p className="journey-action-hint" role="status">
-                {busy && <Loader2 className="size-3.5 journey-spin" aria-hidden />}
+                {busy !== null && <Loader2 className="size-3.5 journey-spin" aria-hidden />}
                 {export_.sentence}
               </p>
             )}
-            {busy && export_ !== null && (
+            {busy === "write" && export_ !== null && (
               <p className="journey-action-hint">It goes on when you close this.</p>
             )}
-            {(error !== null || (export_ !== null && !busy && !done)) && (
+            {(error !== null || (export_ !== null && busy === null && !done)) && (
               <p className="journey-action-error" role="alert">
                 {error ?? export_?.sentence}
               </p>
@@ -232,7 +297,7 @@ function Asked({
               type="submit"
               hidden={done}
               className="journey-action-btn journey-action-btn-primary"
-              disabled={busy || folder === null}
+              disabled={busy !== null || folder === null}
             >
               Export
             </button>

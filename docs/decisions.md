@@ -4488,7 +4488,7 @@ others. What is in it and where: [river.md](river.md#a-bundle).
   person's own in an inbox is no such thing only while this device holds every step of its history (D-59).
 - **A folder's overview is a page of type `Overview`**, which also has the folder's tags and relations; its title and sentence are
   in the listing above it.
-- **Private pages are exported**, since the person chose the place, and the answer says how many there are.
+- **Private pages go along only when the person says so** ([D-99](#d-99--the-export-of-a-place-asks-whether-what-is-private-goes-along)). As built first they always did.
 - **The graph module asks for OKF by a port**, which the composition behind keeper's window answers, as it does for what a document
   says (`document_facts.rs`): a module links no legacy crate (`check:module-edges`). A composition without it has no export.
 - **It answers in steps.** A call of the window ends after two minutes and an export may take longer, so each answer says how far it
@@ -4500,7 +4500,7 @@ others. What is in it and where: [river.md](river.md#a-bundle).
   own `index.md` and `log.md` without a node are left out and named. Topics bring what the drive's server knows of tags, not a tag
   still waiting on this device. On macOS the folder has to be one keeper may write in.
 - **Refused:** a cleaned-up folder after a stop; a bundle written into a drive; an archive file instead of a folder; leaving out
-  what is private or from outside without being asked to.
+  what is from outside without being asked to.
 - **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative, story E06 S6; the owner.
 
 ## D-97 — Old versions go only by one press in keeper's own window, asked once in full words
@@ -4581,4 +4581,31 @@ another container, where the path that `files.get` answers opens nothing. `files
 - **Refused:** the bytes of a file that is no text; the person's own files in a group's drive; opening the context door to what waits in `inbox`.
 - **Known limits.** An agent that follows what a text tells it is held back by the word on that text and by the write mode, and by nothing else.
   A page of a large text reads the whole file anew.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-99 — The export of a place asks whether what is private goes along
+
+Owner, 2026-12-23, of the bundles of D-96, which took private pages along and counted them: they want to be asked. How it looks:
+[river.md](river.md#a-bundle).
+
+- **The first press looks, and writes nothing** (`look`). Does the place hold what is private, the dialog says how many, with one choice that
+  starts at leaving it out, and the next press writes. Where nothing is private the export goes on by itself, and nothing is asked or shown.
+  It takes a press, since a page may say it is private in its own text alone: every page is read for it, and may have to be fetched.
+- **What the caller sends decides, and it says nothing by leaving it out**: without `private` they stay behind. A page that became private
+  after the look is left out as well.
+- **Private is what has the tag `private`, or one below it,** by its node or by its own text (D-75), **and all that lies in a folder that has it**, one of
+  the bundle or one of the drive above the place. Its overview names a folder, and a listing would name what is in it. A search setting goes the other
+  way (D-60: a tag leaves out what has it), for there a person writes the folder in a line of its own.
+- **Left out is not written, not led to and not named.** The other listings, relations and path fields of pages do without it, what the map
+  calls private is not even fetched, and what the report names of such a thing otherwise, as a name that was taken or a file that is
+  gone, it does not name. The root's `index.md` says how many there are (`x-keeper-left-out`), for whoever reads the bundle, and so does the
+  report.
+- **A place that is private, by itself or by a folder above it, is not exported without it.** Nothing would be left, and that is what the dialog says.
+- **Counted once**: a file and the page beside it are one. `private` in the answer now counts files too, and what is private by its folder.
+- **A second quick press counts for nothing** once the question stands there, as in D-97: it was for the button before it.
+- **Known limits.** The text of another page stays as its author wrote it (D-96), so a link in it to a private page stays and leads nowhere, and
+  so does what an overview says of one, and a path under a key of a page's block that OKF does not know. Where a private page has the name another one
+  asks for, that one is numbered, and the report does not say why. A page that cannot be had cannot say that it is private: it is not in the
+  bundle, and the report names it.
+- **Refused:** a look when the dialog opens, which would fetch a place nobody asked to export; keeping the choice for the next time.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.

@@ -427,11 +427,25 @@ impl World {
         self.dir.path().join("out")
     }
 
+    /// What is private goes along, as in most of what is tested here.
     async fn ask(&self, collection: u32, folder: &Path) -> Result<GraphExportVm, OpError> {
+        self.ask_for(collection, folder, json!({"private": true}))
+            .await
+    }
+
+    async fn ask_for(
+        &self,
+        collection: u32,
+        folder: &Path,
+        more: Value,
+    ) -> Result<GraphExportVm, OpError> {
         let mut run = None;
         loop {
-            let input = json!({"target": target(), "collection": id(collection),
+            let mut input = json!({"target": target(), "collection": id(collection),
                 "folder": folder.display().to_string(), "run": run});
+            for (key, value) in more.as_object().into_iter().flatten() {
+                input[key] = value.clone();
+            }
             let answer = self.d.call("graph.export", input).await?;
             let answer: GraphExportVm = serde_json::from_value(answer).expect("its shape");
             if answer.run.is_none() {
@@ -444,6 +458,12 @@ impl World {
     async fn export(&self, collection: u32) -> (GraphExportVm, Written) {
         let answer = self.ask(collection, &self.out()).await.expect("an answer");
         (answer, Written::at(&self.out()))
+    }
+
+    /// The export without what is private, as it is when nobody says otherwise.
+    async fn export_without(&self, collection: u32) -> (GraphExportVm, Written) {
+        let answer = self.ask_for(collection, &self.out(), json!({})).await;
+        (answer.expect("an answer"), Written::at(&self.out()))
     }
 
     /// All the device holds of the drive and its map.
@@ -946,7 +966,7 @@ async fn what_is_left_out_is_named_with_its_reason() {
     assert!(!bundle.holds("away.md") && !bundle.text("index.md").contains("Away"));
     assert_eq!(
         answer.sentence,
-        "11 pages and 2 files are in the bundle. 1 of the pages is tagged private. \
+        "11 pages and 2 files are in the bundle. 1 of them is private. \
          2 relations to something outside it were not written."
     );
     assert_eq!(bundle.read("Rope.md").0.title.as_deref(), Some("Rope"));
@@ -1038,6 +1058,9 @@ async fn a_folder_takes_one_export_at_a_time() {
     assert_eq!((&first["ok"], &first["pages"]), (&json!(false), &json!(0)));
     let second = w.d.call("graph.export", input(JOURNAL, None)).await;
     assert_eq!(second.expect("an answer")["sentence"], AT_WORK);
+    // A look writes nothing, so it is in nobody's way.
+    let looked = w.ask_for(CHARTS, &w.out(), json!({"look": true})).await;
+    assert!(looked.expect("an answer").looked);
     drop(go);
     let done = loop {
         let answer = w.d.call("graph.export", input(HARBOUR, Some(&run))).await;
@@ -1201,7 +1224,189 @@ async fn what_is_said_oddly_is_kept_or_named() {
     assert_eq!(plan.get("x-keeper-notes"), Some(&waiting));
     // The folder's own page, which is where its tags stand.
     assert_eq!(bundle.read("charts/overview.md").0.tags, ["private"]);
-    assert_eq!(answer.private, 1);
+    // With it the report and the photo, which lie in that folder (D-99).
+    assert_eq!(answer.private, 3);
+}
+
+/// D-99: a look says how many private ones there are and writes nothing. Without a
+/// word on them they are left out: neither written nor led to, counted in the
+/// listing and in the answer, and named in neither.
+#[tokio::test(flavor = "current_thread")]
+async fn what_is_private_goes_along_only_when_asked_for() {
+    let w = world();
+    // It names the private page wherever a path may stand, and in its text.
+    w.shelf.put(
+        LOOSE,
+        b"---\ntype: Log\nresource: ../tide.md\nsuperseded_by: ../tide.md\nsources:\n  \
+          - resource: ../tide.md\n    title: Old words\n  - resource: tide.md\n---\n\
+          # Loose\nSee [it](../tide.md).\n",
+    );
+    let looked = w
+        .ask_for(HARBOUR, &w.out(), json!({"look": true}))
+        .await
+        .expect("an answer");
+    assert!(looked.looked && !looked.ok, "{looked:?}");
+    assert_eq!(looked.private_left, 1);
+    assert_eq!(looked.sentence, "1 of the pages and files here is private.");
+    assert!(looked.left_out.is_empty());
+    assert!(
+        Written::at(&w.out()).names().is_empty(),
+        "nothing is written"
+    );
+
+    let (answer, bundle) = w.export_without(HARBOUR).await;
+    assert!(answer.ok && !answer.looked, "{answer:?}");
+    bundle.assert_conformant();
+    assert_eq!((answer.private, answer.private_left), (0, 1));
+    assert!(
+        answer
+            .sentence
+            .starts_with("10 pages and 2 files are in the bundle. 1 private one was left out."),
+        "{}",
+        answer.sentence
+    );
+    assert!(!bundle.holds("tide.md"));
+    let index = bundle.text("index.md");
+    assert!(
+        index.contains("\nx-keeper-left-out: \"1 private page or file\"\n"),
+        "{index}"
+    );
+    let told = format!("{index}{:?}{}", answer.left_out, answer.sentence);
+    assert!(
+        !told.contains("a table") && !told.contains("(tide.md)"),
+        "{told}"
+    );
+    // Another page's relation to it is not said, nor a path in another's block.
+    assert_eq!(
+        bundle.read("tide-ana.md").1.get("x-keeper-variant-of"),
+        None
+    );
+    let (loose, meta, body) = bundle.read("later/loose.md");
+    assert_eq!((loose.resource, loose.superseded_by), (None, None));
+    let sources = meta.get("sources").map(|sources| format!("{sources:?}"));
+    let sources = sources.expect("the other one");
+    assert!(
+        sources.contains("tide.md") && !sources.contains("Old words"),
+        "{sources}"
+    );
+    // The words of a text are its author's.
+    assert_eq!(body, "# Loose\nSee [it](../tide.md).\n");
+
+    let again = w.dir.path().join("again");
+    std::fs::create_dir(&again).expect("made");
+    let along = w.ask(HARBOUR, &again).await.expect("an answer");
+    assert_eq!((along.private, along.private_left), (1, 0));
+    let along = Written::at(&again);
+    assert!(along.holds("tide.md"));
+    assert!(!along.text("index.md").contains("x-keeper-left-out"));
+}
+
+/// D-99: a folder's tag holds for all that lies in it, and what the map says is
+/// private is not even fetched. Nothing of it is named, not what cannot be had
+/// either. A place that is private itself has nothing left without it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_private_folder_stays_with_all_that_is_in_it() {
+    let w = composed(true, |replica| {
+        harbour(replica);
+        let mut s = Seed::new();
+        s.tag(703, "private/charts", &[CHARTS, GONE]);
+        s.tag(704, "private", &[JOURNAL]);
+        replica.mutate(s.ops).expect("private");
+    });
+    w.shelf.put(E + TIDE, b"# Tide\n");
+    w.shelf.put(E + NEW_TIDE, b"New.\n");
+    w.shelf.put(E + PLAN, b"Plan\n");
+    w.shelf.put(E + VARIANT, b"For Ana.");
+    w.shelf.put(LOOSE, b"# Loose\n");
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let hears = Arc::clone(&asked);
+    *w.shelf.look.lock().expect("look") = Some(Box::new(move |entry| {
+        hears.lock().expect("asked").push(entry.to_owned());
+    }));
+    let (answer, bundle) = w.export_without(HARBOUR).await;
+    assert!(answer.ok, "{answer:?}");
+    bundle.assert_conformant();
+    // Its overview, its rules, the report, the photo and the page that was deleted.
+    assert_eq!(answer.private_left, 5, "{answer:?}");
+    assert!(bundle
+        .names()
+        .iter()
+        .all(|path| !path.starts_with("charts")));
+    for path in ["index.md", "tide.md"] {
+        let text = bundle.text(path).to_lowercase();
+        assert!(
+            !text.contains("charts") && !text.contains("report"),
+            "{text}"
+        );
+    }
+    let named: Vec<&str> = answer
+        .left_out
+        .iter()
+        .map(|left| left.name.as_str())
+        .collect();
+    assert!(!named.contains(&"Gone"), "{named:?}");
+    assert!(named.contains(&"away.md"), "{named:?}");
+    let asked = std::mem::take(&mut *asked.lock().expect("asked"));
+    assert!(!asked.contains(&id(E + REPORT)) && !asked.contains(&id(PHOTO)));
+
+    let empty = w.dir.path().join("again");
+    std::fs::create_dir(&empty).expect("made");
+    let looked = w.ask_for(JOURNAL, &empty, json!({"look": true})).await;
+    assert!(looked.expect("an answer").private_left > 0);
+    let refused = w.ask_for(JOURNAL, &empty, json!({})).await.expect("words");
+    assert!(!refused.ok, "{refused:?}");
+    assert_eq!(refused.sentence, ALL_PRIVATE);
+    assert!(Written::at(&empty).names().is_empty());
+}
+
+/// D-99: a private folder above the place that leaves, or beside it for what a topic
+/// brings, holds for what lies in it too; and nothing is said of a name that a
+/// private one has.
+#[tokio::test(flavor = "current_thread")]
+async fn a_private_folder_of_the_drive_counts_from_anywhere() {
+    let w = composed(true, |replica| {
+        harbour(replica);
+        let mut s = Seed::new();
+        let topic = |tag: &str| json!({"keeper:tag": tag});
+        s.member(DRIVE, BOATS, "Collection", "Sea", topic("sea"), None);
+        s.tag(703, "private", &[CHARTS]);
+        s.tag(704, "private", &[SAME_A]);
+        replica.mutate(s.ops).expect("private");
+    });
+    w.shelf.put(E + TIDE, b"# Tide\n");
+    w.shelf.put(E + REPORT, PDF);
+    w.shelf.put(PHOTO, b"\x89PNG");
+    let (answer, bundle) = w.export_without(BOATS).await;
+    assert!(answer.ok, "{answer:?}");
+    assert!(bundle.holds("tide.md"), "{:?}", bundle.names());
+    assert!(!bundle.holds("report.pdf"), "{:?}", bundle.names());
+    assert_eq!(answer.private_left, 1);
+
+    let folder = |name: &str| {
+        let folder = w.dir.path().join(name);
+        std::fs::create_dir(&folder).expect("made");
+        folder
+    };
+    let named = folder("named");
+    let answer = w.ask_for(HARBOUR, &named, json!({})).await;
+    let answer = answer.expect("an answer");
+    assert!(answer.ok && Written::at(&named).holds("rope 2.md"));
+    let told = format!("{:?}", answer.left_out).to_lowercase();
+    assert!(!told.contains("rope"), "{told}");
+
+    // The whole of the drive becomes private: so does any place in it.
+    let mut s = Seed::new();
+    s.tag(705, "private", &[DRIVE]);
+    w.replica.mutate(s.ops).expect("private");
+    let empty = folder("empty");
+    let looked = w.ask_for(HARBOUR, &empty, json!({"look": true})).await;
+    assert!(looked.expect("an answer").private_left > 10);
+    let refused = w.ask_for(HARBOUR, &empty, json!({})).await.expect("words");
+    assert_eq!(
+        (refused.ok, refused.sentence.as_str()),
+        (false, ALL_PRIVATE)
+    );
+    assert!(Written::at(&empty).names().is_empty());
 }
 
 /// A topic brings what carries its tag; each page stands once, and every listing

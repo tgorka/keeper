@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "a74498452d0674efe62107e28ce1cfdeb8e184216f3fb06dffd3c1886e31612a";
+export const CATALOGUE_DIGEST = "f88a5be9d2800be91f8e40835a4c640f7528f6eada1ef3c17f3381791c58bca4";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -2312,6 +2312,15 @@ export type GraphExportInput = {
    */
   folder: string;
   /**
+   * Only say how many private ones there are, and write nothing.
+   */
+  look?: boolean;
+  /**
+   * What is private goes along: a page or a file tagged so, and all that lies in
+   * a folder that is. Without it these are left out and counted.
+   */
+  private?: boolean;
+  /**
    * The `run` of an answer that was still at work: how far it is now. Left
    * out, an export is started.
    */
@@ -2328,10 +2337,12 @@ export type GraphExportOutput = {
   assets: number;
   folder: string;
   left_out: Array<GraphExportLeftVm>;
+  looked?: boolean;
   of: number;
   ok: boolean;
   pages: number;
   private: number;
+  private_left: number;
   run?: string;
   sentence: string;
   ties_left: number;

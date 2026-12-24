@@ -15743,6 +15743,16 @@
             "description": "Where it goes: the whole path of a folder that is there, is empty and\nlies in no drive.",
             "type": "string"
           },
+          "look": {
+            "default": false,
+            "description": "Only say how many private ones there are, and write nothing.",
+            "type": "boolean"
+          },
+          "private": {
+            "default": false,
+            "description": "What is private goes along: a page or a file tagged so, and all that lies in\na folder that is. Without it these are left out and counted.",
+            "type": "boolean"
+          },
           "run": {
             "description": "The `run` of an answer that was still at work: how far it is now. Left\nout, an export is started.",
             "type": [
@@ -15794,6 +15804,9 @@
             },
             "type": "array"
           },
+          "looked": {
+            "type": "boolean"
+          },
           "of": {
             "type": "integer"
           },
@@ -15804,6 +15817,9 @@
             "type": "integer"
           },
           "private": {
+            "type": "integer"
+          },
+          "private_left": {
             "type": "integer"
           },
           "run": {
@@ -15824,6 +15840,7 @@
           "assets",
           "of",
           "private",
+          "private_left",
           "ties_left",
           "left_out"
         ],
