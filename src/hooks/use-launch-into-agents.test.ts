@@ -3,6 +3,11 @@ import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useLaunchIntoAgents } from "@/hooks/use-launch-into-agents";
 import type { AgentDefaultSessionVm, ShellRegistryVm, StartView } from "@/lib/ipc/client";
+import {
+  COMPANION_PLACE_ID,
+  requestedPlaceStore,
+  resetRequestedPlaceForTest,
+} from "@/lib/places/requested-place";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { defaultAgentStore } from "@/lib/stores/default-agent";
@@ -37,6 +42,7 @@ function registryWithoutJourney(): ShellRegistryVm {
 }
 
 beforeEach(() => {
+  resetRequestedPlaceForTest();
   launchAgent.mockReset().mockResolvedValue(target);
   startViewGet.mockReset().mockResolvedValue("journey");
   capabilitiesStore.setState({
@@ -170,6 +176,14 @@ describe("launch view rule (C1-REQ-08, C1-REQ-10)", () => {
     renderHook(() => useLaunchIntoAgents());
     await act(async () => {});
     expect(primaryViewStore.getState().view).toBe("inbox");
+    expect(launchAgent).not.toHaveBeenCalled();
+  });
+
+  it("redirects legacy ui.start_view = sessions to the Companion place on the river (C2-REQ-16)", async () => {
+    startViewGet.mockResolvedValue("sessions" as StartView);
+    renderHook(() => useLaunchIntoAgents());
+    await waitFor(() => expect(primaryViewStore.getState().view).toBe(RIVER_VIEW));
+    expect(requestedPlaceStore.getState().placeId).toBe(COMPANION_PLACE_ID);
     expect(launchAgent).not.toHaveBeenCalled();
   });
 

@@ -89,7 +89,6 @@ describe("useSearchShortcuts", () => {
   // FR-267: the global surface opens on the source you were already looking at.
   it.each([
     { view: "notes", source: "notes" },
-    { view: "sessions", source: "sessions" },
     { view: "inbox", source: "messages" },
     { view: "files", source: "messages" },
   ] as const)("⌘⇧F in the $view view opens the $source source", ({ view, source }) => {

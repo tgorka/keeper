@@ -1001,6 +1001,8 @@ pub const KEYS: &[KeySpec] = &[
         example: "",
     },
     // ---- sessions --------------------------------------------------------
+    // Nothing reads it since the board went; keepers installed before still sync it, and a
+    // server refuses a key its contract does not name.
     KeySpec {
         key: "sessions.spaces_folded",
         family: false,
@@ -1009,7 +1011,7 @@ pub const KEYS: &[KeySpec] = &[
         settable: Settable::AnyLayer,
         shape: Shape::Flag01,
         default: "0",
-        summary: "Whether a session's spaces arrive folded; a space folded or unfolded by hand keeps that answer.",
+        summary: "Retired with the sessions board and read by nothing; kept for older keepers.",
         example: "true",
     },
     // ---- sources ---------------------------------------------------------

@@ -39,7 +39,6 @@ import { RECORDING_HOTKEY_EVENT, useRecordingHotkey } from "@/hooks/use-recordin
 import { IDLE_RECORDING_STATUS, useRecordingSession } from "@/hooks/use-recording-session";
 import { useRecordingShortcut } from "@/hooks/use-recording-shortcut";
 import { useSearchShortcuts } from "@/hooks/use-search-shortcuts";
-import { useSessionsShortcut } from "@/hooks/use-sessions-shortcut";
 import { useViewShortcuts } from "@/hooks/use-view-shortcuts";
 import { ACTION_VIEW } from "@/lib/action-views";
 import { hiddenViewSentence, VIEW_NAME } from "@/lib/go-to-view";
@@ -89,7 +88,6 @@ beforeEach(() => {
     trayIcon: true,
     notes: true,
     recording: true,
-    sessions: true,
   });
   newChatStore.setState({ isOpen: false });
   searchStore.setState({ isOpen: false });
@@ -152,7 +150,6 @@ function useEveryShortcut() {
   useBridgesShortcut();
   useRecordingShortcut();
   useNotesShortcut();
-  useSessionsShortcut();
   useNewChatShortcut();
   useSearchShortcuts();
 }
@@ -171,13 +168,11 @@ describe("chords", () => {
     ["⌘4", { key: "4" }, "bridges"],
     ["⌘5", { key: "5" }, "recording"],
     ["⌘6", { key: "6" }, "notes"],
-    ["⌘7", { key: "7" }, "sessions"],
     ["⌘N", { key: "n" }, "inbox"],
     ["⌘⌥N", verb("KeyN"), "notes"],
     ["⌘⌥K", verb("KeyK"), "notes"],
     ["⌘⌥J", verb("KeyJ"), "notes"],
     ["⌘⌥V", verb("KeyV"), "notes"],
-    ["⌘⌥L", verb("KeyL"), "sessions"],
   ])("%s does nothing with its view hidden but say so", async (_, init, view) => {
     hide(view);
     renderHook(useEveryShortcut);
@@ -187,21 +182,13 @@ describe("chords", () => {
     expect(notesVaultsStore.getState().switcherNonce).toBe(switcherNonce);
   });
 
-  it("⌘7 says so on a phone too, where a hidden board has no surface either", async () => {
-    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, sessions: true });
-    hide("sessions");
-    renderHook(useEveryShortcut);
-    await press({ key: "7" });
-    expectOnlySaid("sessions");
-  });
-
   it("⌘⇧F searches the first source that is shown, and says so when none is", async () => {
     renderHook(useEveryShortcut);
-    hide("inbox", "archive", "notes");
+    hide("inbox", "archive");
     await press({ key: "F", shiftKey: true });
-    expect(searchStore.getState()).toMatchObject({ isOpen: true, source: "sessions" });
+    expect(searchStore.getState()).toMatchObject({ isOpen: true, source: "notes" });
     searchStore.setState({ isOpen: false });
-    hide("inbox", "archive", "notes", "sessions");
+    hide("inbox", "archive", "notes");
     await press({ key: "F", shiftKey: true });
     expectOnlySaid("inbox");
   });

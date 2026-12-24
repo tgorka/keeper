@@ -75,7 +75,7 @@ beforeEach(() => {
 });
 
 describe("the shell reads the registry once (124.2-AC4)", () => {
-  it("adds the Sessions row in place when sessions turns on, without a refetch", async () => {
+  it("adds the Notes row in place when notes turns on, without a refetch", async () => {
     mockShellRegistry.mockResolvedValue(SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm);
     mockCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);
@@ -84,9 +84,9 @@ describe("the shell reads the registry once (124.2-AC4)", () => {
     await waitFor(() => expect(capabilitiesStore.getState().hydrated).toBe(true));
     await screen.findByRole("navigation", { name: "Views" });
     const before = viewRows();
-    expect(before.map((row) => row.textContent)).not.toContain("Sessions");
+    expect(before.map((row) => row.textContent)).not.toContain("Notes");
 
-    act(() => capabilitiesStore.getState().applySnapshot({ ...DESKTOP, sessions: true }));
+    act(() => capabilitiesStore.getState().applySnapshot({ ...DESKTOP, notes: true }));
 
     const after = viewRows();
     expect(after.map((row) => row.textContent)).toEqual([
@@ -97,9 +97,9 @@ describe("the shell reads the registry once (124.2-AC4)", () => {
       "Bridges",
       "Sync",
       "Files",
+      "Notes",
       "Graph",
       "River",
-      "Sessions",
       "Settings",
     ]);
     // In place: every row that was there is the same element.

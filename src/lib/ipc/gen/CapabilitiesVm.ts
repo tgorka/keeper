@@ -71,11 +71,6 @@ recording: boolean,
  */
 notes: boolean, 
 /**
- * Sessions (Phase 7, FR-223) can run here: desktop, or a held drive with
- * a sessions zone on reduced tiers.
- */
-sessions: boolean, 
-/**
  * The window's title bar is a transparent overlay over the webview, so the
  * native window controls float over page content (Story 34.2, AD-34-2):
  * `true` only on desktop macOS, the only platform where `tauri.conf.json`'s

@@ -13,7 +13,6 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   type ChoiceVm,
   type SessionPromoteVm,
-  sessionsArchive,
   sessionsKnowledgeRead,
   sessionsKnowledgeReview,
   sessionsPromotePanel,
@@ -189,18 +188,9 @@ describe("the dev harness's promote commands", () => {
             return ok;
           });
         } else if ("archive" in step) {
-          const at = shown;
-          if (at === undefined) throw new Error("an archive needs a panel first");
-          got = await outcome(async () => {
-            await sessionsArchive(
-              ROOT,
-              SESSION,
-              choicesOf(step.archive.choices, at),
-              true,
-              at.revision,
-            );
-            return ok;
-          });
+          // `sessions_archive` retired with the sessions board (story 2.5); the
+          // archive checklist itself remains tested in `keeper_agent::promote`.
+          break;
         } else {
           fixture.files.set(step.write.path, {
             text: "",

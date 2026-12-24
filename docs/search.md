@@ -188,7 +188,7 @@ that are on this device or that keeper fetches for the search.
 The search of your [notes](notes.md#finding-text) goes by the same list. What reads the drive itself and
 no index goes by none: the search of everything (`⌘⇧F`), which reads the files, a filter in a stone's own
 list, and the map's search for the moment in which its index opens, or where there is none, by names,
-descriptions and properties. Nor do the searches of recordings, of chats and of sessions.
+descriptions and properties. Nor do the searches of recordings and of chats.
 
 The list is `drive/search.toml` in the drive's shared configuration, which the organisation's own drive
 holds for everybody else's:

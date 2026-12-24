@@ -13,6 +13,8 @@
 import { useEffect } from "react";
 import { readChord } from "@/lib/chord";
 import { goToView } from "@/lib/go-to-view";
+import { openCompanionConversations } from "@/lib/places/requested-place";
+import { capabilitiesStore, isReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 
 export function useViewShortcuts(): void {
   useEffect(() => {
@@ -25,7 +27,7 @@ export function useViewShortcuts(): void {
       if (!mod || option) {
         return;
       }
-      if (event.key !== "1" && event.key !== "2") {
+      if (event.key !== "1" && event.key !== "2" && event.key !== "7") {
         return;
       }
       // Don't hijack the chord while the user is typing in a field — swallowing it
@@ -38,6 +40,16 @@ export function useViewShortcuts(): void {
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT")
       ) {
+        return;
+      }
+      if (event.key === "7") {
+        // Legacy sessions-board shortcut (C2-REQ-16): lead to the Companion place on the river.
+        const caps = capabilitiesStore.getState();
+        if (caps.hydrated && isReducedCapabilityPlatform(caps)) {
+          return;
+        }
+        event.preventDefault();
+        openCompanionConversations();
         return;
       }
       event.preventDefault();

@@ -65,4 +65,12 @@ describe("WindowLaunchSettings (C1-REQ-08, C1-REQ-12)", () => {
     await waitFor(() => expect(windowSwitch).not.toBeChecked());
     expect(openFilesPrefStore.getState().openInWindow).toBe(false);
   });
+
+  it("shows River when a stored legacy start view names the retired sessions board (C2-REQ-16)", async () => {
+    startViewGet.mockResolvedValue("sessions" as unknown as StartView);
+    render(<WindowLaunchSettings open />);
+
+    const riverRadio = await screen.findByRole("radio", { name: "River" });
+    await waitFor(() => expect(riverRadio).toBeChecked());
+  });
 });

@@ -9,7 +9,6 @@ import { COMPANION_TITLE } from "@/components/companion/companion-words";
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import { CAPTURE_SECTION_TITLE } from "@/components/notes/capture-settings";
 import { NOTES_SEARCH_SETTINGS_TITLE } from "@/components/notes/search-settings";
-import { SESSIONS_SECTION_TITLE } from "@/components/sessions/sessions-settings";
 import { ACCOUNT_SECTION_TITLE } from "@/components/settings/account-section";
 import { AGENT_INSTANCES_TITLE } from "@/components/settings/agent-instances-section";
 import { AGENTS_SERVER_TITLE } from "@/components/settings/agents-server-section";
@@ -161,7 +160,6 @@ describe("what Settings says", () => {
       "always-allowed": ALWAYS_ALLOWED_TITLE,
       "old-agent-rooms": OLD_AGENT_ROOMS_TITLE,
       voice: VOICE_SECTION_TITLE,
-      sessions: SESSIONS_SECTION_TITLE,
       capture: CAPTURE_SECTION_TITLE,
       "notes-search": NOTES_SEARCH_SETTINGS_TITLE,
       search: LEFT_OUT_TITLE,

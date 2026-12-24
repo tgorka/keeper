@@ -22,7 +22,6 @@ import { AlwaysAllowedSection } from "@/components/agents/always-allowed-section
 import { CompanionSection } from "@/components/companion/companion-section";
 import { CaptureSettingsSection } from "@/components/notes/capture-settings";
 import { SearchSettingsSection } from "@/components/notes/search-settings";
-import { SessionsSettingsSection } from "@/components/sessions/sessions-settings";
 import { AboutSection } from "@/components/settings/about-section";
 import { AccountSection } from "@/components/settings/account-section";
 import { AgentInstancesSection } from "@/components/settings/agent-instances-section";
@@ -141,7 +140,6 @@ export const SETTINGS_SECTIONS: Readonly<Record<string, SettingsSectionBinding>>
   // The section renders itself away where `voice_availability` says
   // `unsupported` (AD-179): no capability flag gates voice.
   voice: { render: ({ open }) => <VoiceSection open={open} />, staysHere: [VOICE_NOTE] },
-  sessions: { render: ({ open }) => <SessionsSettingsSection open={open} /> },
   capture: {
     render: ({ open }) => <CaptureSettingsSection open={open} />,
     staysHere: [CAPTURE_NOTE],

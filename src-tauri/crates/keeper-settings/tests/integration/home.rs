@@ -581,7 +581,7 @@ fn the_view_serializes_in_the_shape_the_window_reads() {
             }],
         })
     );
-    assert_eq!(features.as_array().map(Vec::len), Some(13));
+    assert_eq!(features.as_array().map(Vec::len), Some(12));
     assert_eq!(
         features[0],
         json!({
@@ -594,7 +594,7 @@ fn the_view_serializes_in_the_shape_the_window_reads() {
         })
     );
     assert_eq!(
-        features[12],
+        features[11],
         json!({
             "id": "messages",
             "title": "Messages",

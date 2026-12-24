@@ -709,47 +709,11 @@ from iCloud backups; Story 119.5, [decisions.md](decisions.md) D-44). Git folder
 vault and sessions zone on the phone; every other file is fetched on open within the 2 GiB
 unpinned fetch budget, and sync/uploads run only while keeper is in front (foreground round,
 pull-to-refresh, or after a note save).
-### The sessions board on the phone (98.2)
+### The sessions board on the phone (retired, story 2.5)
 
-The phone reads a drive's sessions zone and moves its cards; it writes no session.
-
-- **Which zones.** A folder flagged *This folder has sessions* — on the phone's form, or
-  carried by your account's drive list from the Mac — is a sessions root once its clone
-  has the zone (`sessions_root`, on every target). `CapabilitiesVm.sessions` is true on
-  the phone exactly when one is registered (`sessions_capability_of`); a first zone
-  landing or a last one going emits `keeper://capabilities-changed` and the webview asks
-  again — only on that edge (`keeper_agent::sessions::zones_flip_the_surface`). The
-  phone taps no watcher: every zone is rescanned after each sync pass — on open, on
-  foreground and on pull-to-refresh (`sessions_root::phone_synced`) — and after a move.
-- **What it reads.** `sessions_roots`, `sessions_list`, `sessions_rescan`,
-  `sessions_detail`, `sessions_tree`, `sessions_refs`, `sessions_search` and its cancel
-  run on the phone with no twin. The board is `keeper_agent::sessions::board::detail`,
-  the one projection the Mac shows too. An agent's session in a drive may still name the
-  Matrix room it was worked in before Story 108.2; that is one of the agents' old rooms,
-  which keeper no longer opens (`sessions-phone-pane.tsx:49-51`).
-- **What it writes.** `sessions_task_move` only: the moved card's `status:` and
-  `order:`, and its neighbours' `order:` when the gap it lands in has collapsed — never
-  `run:`, `assignee:` or a body (`compile_move`). Moves sync through the drive's
-  foreground `keeper-files` round.
-- **What stays on the Mac.** Creating, archiving, deleting, migrating sessions, the
-  space and template editors, file verbs and *Allow* on a card's schedule keep their
-  `unsupported` twins; keeper has no session-log or approvals writer on any target
-  (108.3c). A move a crash cut short — neighbours renumbered, the card not yet
-  written — is finished before every sync pass, by the same executor
-  (`sessions_root::finish_interrupted_before_pass` → `resume_all`), so no pass commits half
-  a move.
-- **What it shows.** *Sessions* in the drawer, present exactly while `sessions` is
-  (`phoneSurfaceFor`): the zone's sessions, then one session's board as the next level
-  (`sessions-phone-pane.tsx`). The four columns are pages swiped sideways, each named
-  with its count in a row above, and a card whose `status:` is none of the four gets a
-  fifth page. A card shows its title, the run badge (`blocked` is a waiting approval),
-  who works it and *running on `<host>`*, the desktop's own agent block; it moves by
-  *Move to…* (to the end of the column it joins), never by a drag — the picker's own
-  *Move to…* entry is choosable and moves nothing, so opening the picker to look and
-  tapping *Done* changes no card; a refused move is said in Rust's words, a move whose
-  push did not land says so (`unpushed`) — and *Allow* says to allow on the Mac. The board
-  offers no way into an old agent room, and an agent's approvals are decided in Agents
-  ([agents.md](agents.md)).
+The sessions folder board retired across desktop and phone in story 2.5 (CV/AD-2). Session
+folders and files on synced drives (`60-sessions/`) remain untouched and readable through Files;
+the `sessions` primary view, `sessions-phone-pane.tsx`, and the board's IPC commands are gone.
 
 ### Files and Notes on the phone
 
@@ -819,15 +783,11 @@ The fourth item is Notes on the phone (`CapabilitiesVm.notes`, `src/components/n
 `src/components/capture/**`, `notes_available` in `crates/keeper/src/ipc.rs`): notes live
 in the drive folder and saves sync in the foreground round while keeper is in front.
 
-The fifth item is AD-201 and AD-203 in one line, rewritten by Epic 98 (story 98.2,
-AD-413) when the board reached the phone; each clause is a fact with a gate behind it.
-The sessions board: the read verbs and `sessions_task_move` run on the phone with no
-twin, and the Sessions surface (`src/components/sessions/sessions-phone-pane.tsx`) is
-there exactly while `CapabilitiesVm.sessions` is — a folder on the phone with a sessions
-zone ([The sessions board on the phone](#the-sessions-board-on-the-phone-982) above).
-An agent's approvals are decided in Agents ([agents.md](agents.md)); "creating and archiving
-sessions stays on your Mac" is every lifecycle verb's `unsupported` twin
-(`crates/keeper/src/sessions_ipc.rs`, DW-410). The bridge runner: `bridges-pane.tsx`
+The fifth item is AD-201 and AD-203 in one line; each clause is a fact with a gate
+behind it. The sessions board retired in epic-threads story 2.5 (its phone surface,
+board commands, and `CapabilitiesVm.sessions` are gone; see
+[The sessions board on the phone](#the-sessions-board-on-the-phone-982) above).
+An agent's approvals are decided in Agents ([agents.md](agents.md)). The bridge runner: `bridges-pane.tsx`
 gates the runner on `bridgeSidecar`, which is `cfg!(desktop)` (`ipc.rs:1430`);
 discovery, provisioning and health are on the phone since Story 66.1.
 Screen recording: `recording` is
