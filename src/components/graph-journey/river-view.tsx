@@ -1622,6 +1622,11 @@ export default function RiverView({
   const onRevealed = useCallback(() => setReveal(null), []);
   const [revealFound, setRevealFound] = useState<string | null>(null);
   const onRevealedFound = useCallback(() => setRevealFound(null), []);
+  // Whoever opens the bar has gone on: an answer whose table comes only now does not call them back.
+  const barOpen = search.unfolded;
+  useEffect(() => {
+    if (barOpen && revealFound !== null) setRevealFound(null);
+  }, [barOpen, revealFound]);
   const [refusal, setRefusal] = useState<string | null>(null);
   /** Where the current stone's lists were scrolled to: longer than it stands in the river. */
   const tops = useRef<KeptTops>(NO_TOPS);
@@ -4249,7 +4254,7 @@ export default function RiverView({
                   onLeaveFound={() => searchRef.current?.focus()}
                   reveal={reveal}
                   onRevealed={onRevealed}
-                  revealFound={revealFound}
+                  revealFound={barOpen ? null : revealFound}
                   onRevealedFound={onRevealedFound}
                   selectedRow={selectedRow}
                   flags={places.flags}
