@@ -520,6 +520,14 @@ impl RoomsTestServer {
             .map(|d| d.rejected_codes.clone())
             .unwrap_or_default()
     }
+
+    fn presence_frames(&self, db: &str) -> Vec<Value> {
+        lock(&self.shared)
+            .dbs
+            .get(db)
+            .map(|d| d.presence_frames.clone())
+            .unwrap_or_default()
+    }
 }
 
 impl Drop for RoomsTestServer {
@@ -1139,6 +1147,7 @@ struct FakeThread {
     id: String,
     project_id: String,
     title: String,
+    model_selection: Value,
     runtime_mode: String,
     interaction_mode: String,
     branch: Option<String>,
@@ -1153,6 +1162,8 @@ struct FakeThread {
 enum ReplyBehavior {
     Immediate(String),
     PendingApproval { secret_detail: String },
+    Failed(String),
+    EmptyReply,
     Gated,
 }
 
@@ -1164,6 +1175,7 @@ struct T3Shared {
     seen_commands: HashSet<String>,
     peer_links: Vec<Value>,
     managed_policy_links_off: bool,
+    default_model: Option<(String, String)>,
     dispatched: Vec<(String, String, String)>, // (thread_id, message_id, text)
     stopped: Vec<String>,                      // thread_ids
     seq: u64,
@@ -1254,6 +1266,7 @@ exit 0
             seen_commands: HashSet::new(),
             peer_links: Vec::new(),
             managed_policy_links_off: false,
+            default_model: Some(("standin".to_owned(), "standin-1".to_owned())),
             dispatched: Vec::new(),
             stopped: Vec::new(),
             seq: 1,
@@ -1298,6 +1311,25 @@ exit 0
 
     fn set_peer_links(&self, links: Vec<Value>) {
         lock(&self.shared).peer_links = links;
+    }
+
+    fn set_default_model(&self, model: Option<(&str, &str)>) {
+        lock(&self.shared).default_model = model.map(|(inst, m)| (inst.to_owned(), m.to_owned()));
+    }
+
+    fn remove_all_projects_and_threads(&self) {
+        let mut sh = lock(&self.shared);
+        sh.projects.clear();
+        sh.threads.clear();
+        sh.seen_commands.clear();
+    }
+
+    fn project_ids(&self) -> Vec<String> {
+        lock(&self.shared)
+            .projects
+            .iter()
+            .filter_map(|p| p.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect()
     }
 
     fn set_thread_mode(&self, thread_id: &str, mode: &str) {
@@ -1593,12 +1625,15 @@ fn handle_t3_rpc(shared: &Arc<Mutex<T3Shared>>, tag: &str, payload: &Value) -> V
     let mut sh = lock(shared);
     match tag {
         "server.getConfig" => {
+            let mut settings = json!({
+                "enableAgentDeviceAccess": false,
+                "deviceHosts": [],
+            });
+            if let Some((inst, model)) = &sh.default_model {
+                settings["defaultModelSelection"] = json!({ "instanceId": inst, "model": model });
+            }
             let mut cfg = json!({
-                "settings": {
-                    "defaultModelSelection": { "instanceId": "standin", "model": "standin-1" },
-                    "enableAgentDeviceAccess": false,
-                    "deviceHosts": [],
-                },
+                "settings": settings,
                 "providers": [],
             });
             if sh.managed_policy_links_off {
@@ -1650,6 +1685,7 @@ fn handle_t3_rpc(shared: &Arc<Mutex<T3Shared>>, tag: &str, payload: &Value) -> V
                         id: tid,
                         project_id: pid,
                         title: payload["title"].as_str().unwrap_or("Room").to_owned(),
+                        model_selection: payload["modelSelection"].clone(),
                         runtime_mode: payload["runtimeMode"]
                             .as_str()
                             .unwrap_or("full-access")
@@ -1717,6 +1753,27 @@ fn handle_t3_rpc(shared: &Arc<Mutex<T3Shared>>, tag: &str, payload: &Value) -> V
                                     "resolvedAt": null,
                                 }));
                             }
+                            ReplyBehavior::Failed(err_msg) => {
+                                t.runs.push(json!({
+                                    "id": run_id,
+                                    "ordinal": ordinal,
+                                    "status": "failed",
+                                    "error": err_msg,
+                                }));
+                            }
+                            ReplyBehavior::EmptyReply => {
+                                t.runs.push(json!({
+                                    "id": run_id,
+                                    "ordinal": ordinal,
+                                    "status": "completed",
+                                }));
+                                t.messages.push(json!({
+                                    "id": format!("asst-{run_id}"),
+                                    "role": "assistant",
+                                    "text": "   ",
+                                    "runId": run_id,
+                                }));
+                            }
                             ReplyBehavior::Gated => {
                                 t.runs.push(json!({
                                     "id": run_id,
@@ -1731,6 +1788,11 @@ fn handle_t3_rpc(shared: &Arc<Mutex<T3Shared>>, tag: &str, payload: &Value) -> V
                     let tid = payload["threadId"].as_str().unwrap_or_default().to_owned();
                     sh.stopped.push(tid.clone());
                     if let Some(t) = sh.threads.get_mut(&tid) {
+                        for req in &mut t.runtime_requests {
+                            if req["status"] == "pending" {
+                                req["status"] = json!("cancelled");
+                            }
+                        }
                         for run in &mut t.runs {
                             if matches!(
                                 run["status"].as_str(),
@@ -2753,4 +2815,631 @@ fn find_pinned_t3_0_1_17() -> Option<PathBuf> {
         return Some(candidate);
     }
     None
+}
+
+// ===========================================================================
+// Review findings B-F integration tests (concurrency, cutoffs, corrupt state,
+// failure notice, honest health/presence, dynamic project & model refresh)
+// ===========================================================================
+
+#[test]
+fn pending_approval_does_not_block_other_rooms_and_expires() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sandbox = tmp.path().join("rooms-sandbox");
+    std::fs::create_dir_all(&sandbox).unwrap();
+
+    let hq = RoomsTestServer::start(DOMAIN_ALPHA);
+    hq.register_token(TOKEN_HELPER, "helper", "helper.bridge-1", &[DOMAIN_ALPHA]);
+    hq.add_actor(DOMAIN_ALPHA, "ana", "person", "Ana");
+    hq.add_actor(DOMAIN_ALPHA, "helper", "agent", "Helper");
+
+    let t0 = now_ms();
+    hq.create_room(
+        DOMAIN_ALPHA,
+        "dev-a.1",
+        "Waiting Room",
+        "ana",
+        &[("helper", "agent")],
+        t0,
+    );
+    hq.create_room(
+        DOMAIN_ALPHA,
+        "dev-a.2",
+        "Fast Room",
+        "ana",
+        &[("helper", "agent")],
+        t0,
+    );
+
+    hq.post_message(
+        DOMAIN_ALPHA,
+        "dev-a.1",
+        "01J00000000000000000000601",
+        "ana",
+        "person",
+        &["helper"],
+        None,
+        "NEED_APPROVAL_ROOM1",
+        t0 + 10,
+    );
+    hq.post_message(
+        DOMAIN_ALPHA,
+        "dev-a.2",
+        "01J00000000000000000000602",
+        "ana",
+        "person",
+        &["helper"],
+        None,
+        "QUICK_QUESTION_ROOM2",
+        t0 + 20,
+    );
+
+    let t3 = StandInT3::start();
+    t3.set_planner(|_, text| {
+        if text.contains("NEED_APPROVAL_ROOM1") {
+            ReplyBehavior::PendingApproval {
+                secret_detail: "SECRET_APPROVAL_DETAIL_NEVER_IN_ROOM".to_owned(),
+            }
+        } else {
+            ReplyBehavior::Immediate("Fast room answer!".to_owned())
+        }
+    });
+
+    let tok = write_token_file(tmp.path(), "helper.tok", TOKEN_HELPER);
+    let state = tmp.path().join("state");
+    // max_concurrent_turns = 1 proves a waiting approval MUST free its slot so Room 2 answers!
+    let cfg = write_config(
+        tmp.path(),
+        &format!(
+            r#"
+version = 1
+url = "{url}"
+t3 = "{t3_cli}"
+t3_base_dir = "{t3_home}"
+rooms_project_dir = "{sandbox}"
+max_concurrent_turns = 1
+approval_timeout_ms = 900
+poll_interval_ms = 40
+
+[[agent]]
+domain = "alpha"
+actor = "helper"
+client = "helper.bridge-1"
+token_file = "{tok}"
+rooms = ["dev-a.1", "dev-a.2"]
+"#,
+            url = hq.url(),
+            t3_cli = t3.cli_path.display(),
+            t3_home = t3.home.display(),
+            sandbox = sandbox.display(),
+            tok = tok.display(),
+        ),
+    );
+
+    let child = spawn_bridge(&cfg, &state, &[]);
+
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            hq.replies_by(DOMAIN_ALPHA, "dev-a.2", "helper").len() == 1
+        }),
+        "room 2 was blocked by room 1's pending approval"
+    );
+    assert_eq!(
+        hq.replies_by(DOMAIN_ALPHA, "dev-a.2", "helper")[0]["body"],
+        "Fast room answer!"
+    );
+
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            hq.replies_by(DOMAIN_ALPHA, "dev-a.1", "helper")
+                .iter()
+                .any(|m| {
+                    m["body"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("No answer came")
+                })
+        }),
+        "room 1 approval wait did not expire cleanly: replies={:?}",
+        hq.replies_by(DOMAIN_ALPHA, "dev-a.1", "helper")
+    );
+    stop_child(child);
+
+    assert!(
+        !t3.stopped().is_empty(),
+        "expired approval must stop T3 turn"
+    );
+    for r in hq.replies_by(DOMAIN_ALPHA, "dev-a.1", "helper") {
+        let body = r["body"].as_str().unwrap_or_default();
+        assert!(!body.contains("SECRET_APPROVAL_DETAIL_NEVER_IN_ROOM"));
+    }
+}
+
+#[test]
+fn old_messages_skipped_and_corrupt_state_quarantined_without_resetting_quota() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sandbox = tmp.path().join("rooms-sandbox");
+    std::fs::create_dir_all(&sandbox).unwrap();
+
+    let hq = RoomsTestServer::start(DOMAIN_ALPHA);
+    hq.register_token(TOKEN_HELPER, "helper", "helper.bridge-1", &[DOMAIN_ALPHA]);
+    hq.add_actor(DOMAIN_ALPHA, "ana", "person", "Ana");
+    hq.add_actor(DOMAIN_ALPHA, "helper", "agent", "Helper");
+
+    let now = now_ms();
+    let two_hours_ago = now - 2 * 3_600_000;
+    hq.create_room(
+        DOMAIN_ALPHA,
+        "dev-a.1",
+        "History",
+        "ana",
+        &[("helper", "agent")],
+        two_hours_ago,
+    );
+
+    hq.post_message(
+        DOMAIN_ALPHA,
+        "dev-a.1",
+        "01J00000000000000000000701",
+        "ana",
+        "person",
+        &["helper"],
+        None,
+        "OLD_MSG_BEFORE_FIRST_SIGHT",
+        two_hours_ago,
+    );
+    hq.post_message(
+        DOMAIN_ALPHA,
+        "dev-a.1",
+        "01J00000000000000000000702",
+        "ana",
+        "person",
+        &["helper"],
+        None,
+        "FRESH_MSG_TODAY",
+        now - 1_000,
+    );
+
+    let t3 = StandInT3::start();
+    let tok = write_token_file(tmp.path(), "helper.tok", TOKEN_HELPER);
+    let state = tmp.path().join("state");
+    let cfg = write_config(
+        tmp.path(),
+        &format!(
+            r#"
+version = 1
+url = "{url}"
+t3 = "{t3_cli}"
+t3_base_dir = "{t3_home}"
+rooms_project_dir = "{sandbox}"
+max_turns_per_room_per_day = 1
+poll_interval_ms = 30
+
+[[agent]]
+domain = "alpha"
+actor = "helper"
+client = "helper.bridge-1"
+token_file = "{tok}"
+rooms = ["dev-a.1"]
+"#,
+            url = hq.url(),
+            t3_cli = t3.cli_path.display(),
+            t3_home = t3.home.display(),
+            sandbox = sandbox.display(),
+            tok = tok.display(),
+        ),
+    );
+
+    let out1 = run_bridge_once(&cfg, &state, &[]);
+    assert!(out1.status.success());
+    let dispatched = t3.dispatched();
+    assert_eq!(
+        dispatched.len(),
+        1,
+        "old message at first sight must be skipped: {dispatched:?}"
+    );
+    assert!(dispatched[0].2.contains("FRESH_MSG_TODAY"));
+
+    let state_file = state.join("rooms-bridge-state.json");
+    let corrupt_bytes = b"{corrupt-json-must-be-kept-aside!!!";
+    std::fs::write(&state_file, corrupt_bytes).unwrap();
+
+    hq.post_message(
+        DOMAIN_ALPHA,
+        "dev-a.1",
+        "01J00000000000000000000703",
+        "ana",
+        "person",
+        &["helper"],
+        None,
+        "SECOND_FRESH_MSG_AFTER_CORRUPT_STATE",
+        now,
+    );
+
+    let out2 = run_bridge_once(&cfg, &state, &[]);
+    assert!(out2.status.success());
+
+    let backups: Vec<PathBuf> = std::fs::read_dir(&state)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("rooms-bridge-state.corrupt."))
+        })
+        .collect();
+    assert_eq!(
+        backups.len(),
+        1,
+        "expected 1 corrupt state backup in {state:?}"
+    );
+    assert_eq!(std::fs::read(&backups[0]).unwrap(), corrupt_bytes);
+
+    let health_text = std::fs::read_to_string(state.join("rooms-bridge-health.json")).unwrap();
+    let health_json: Value = serde_json::from_str(&health_text).unwrap();
+    let backup_name = backups[0].file_name().unwrap().to_str().unwrap();
+    assert_eq!(health_json["corrupt_state_backup"], backup_name);
+    assert!(!health_text.contains("SECOND_FRESH_MSG_AFTER_CORRUPT_STATE"));
+
+    assert_eq!(
+        t3.dispatched().len(),
+        1,
+        "corrupt state must not reset today's daily turn count"
+    );
+    let replies = hq.replies_by(DOMAIN_ALPHA, "dev-a.1", "helper");
+    assert!(
+        replies.iter().any(|m| m["body"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Daily message limit")),
+        "expected daily limit notice after corrupt state: {replies:?}"
+    );
+}
+
+#[test]
+fn failed_timeout_and_empty_turns_post_generic_no_answer_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sandbox = tmp.path().join("rooms-sandbox");
+    std::fs::create_dir_all(&sandbox).unwrap();
+
+    let hq = RoomsTestServer::start(DOMAIN_ALPHA);
+    hq.register_token(TOKEN_HELPER, "helper", "helper.bridge-1", &[DOMAIN_ALPHA]);
+    hq.add_actor(DOMAIN_ALPHA, "ana", "person", "Ana");
+    hq.add_actor(DOMAIN_ALPHA, "helper", "agent", "Helper");
+
+    let t0 = now_ms();
+    hq.create_room(
+        DOMAIN_ALPHA,
+        "dev-a.1",
+        "Failures",
+        "ana",
+        &[("helper", "agent")],
+        t0,
+    );
+
+    for (id, body, offset) in [
+        ("01J00000000000000000000801", "TRIGGER_FAILED", 10),
+        ("01J00000000000000000000802", "TRIGGER_EMPTY", 20),
+        ("01J00000000000000000000803", "TRIGGER_TIMEOUT", 30),
+    ] {
+        hq.post_message(
+            DOMAIN_ALPHA,
+            "dev-a.1",
+            id,
+            "ana",
+            "person",
+            &["helper"],
+            None,
+            body,
+            t0 + offset,
+        );
+    }
+
+    let t3 = StandInT3::start();
+    t3.set_planner(|_, text| {
+        if text.contains("TRIGGER_FAILED") {
+            ReplyBehavior::Failed("INTERNAL_SECRET_CRASH_REASON_999".to_owned())
+        } else if text.contains("TRIGGER_EMPTY") {
+            ReplyBehavior::EmptyReply
+        } else {
+            ReplyBehavior::Gated
+        }
+    });
+
+    let tok = write_token_file(tmp.path(), "helper.tok", TOKEN_HELPER);
+    let state = tmp.path().join("state");
+    let cfg = write_config(
+        tmp.path(),
+        &format!(
+            r#"
+version = 1
+url = "{url}"
+t3 = "{t3_cli}"
+t3_base_dir = "{t3_home}"
+rooms_project_dir = "{sandbox}"
+turn_timeout_ms = 350
+poll_interval_ms = 30
+
+[[agent]]
+domain = "alpha"
+actor = "helper"
+client = "helper.bridge-1"
+token_file = "{tok}"
+rooms = ["dev-a.1"]
+"#,
+            url = hq.url(),
+            t3_cli = t3.cli_path.display(),
+            t3_home = t3.home.display(),
+            sandbox = sandbox.display(),
+            tok = tok.display(),
+        ),
+    );
+
+    let out1 = run_bridge_once(&cfg, &state, &[]);
+    assert!(out1.status.success());
+
+    let replies = hq.replies_by(DOMAIN_ALPHA, "dev-a.1", "helper");
+    assert_eq!(
+        replies.len(),
+        3,
+        "every failed/empty/timed-out turn gets 1 notice: {replies:?}"
+    );
+    for (reply, expected_src) in replies.iter().zip([
+        "01J00000000000000000000801",
+        "01J00000000000000000000802",
+        "01J00000000000000000000803",
+    ]) {
+        assert_eq!(reply["reply_to_id"], expected_src);
+        let body = reply["body"].as_str().unwrap_or_default();
+        assert!(body.contains("No answer came"), "body={body}");
+        assert!(!body.contains("INTERNAL_SECRET_CRASH_REASON_999"));
+        assert!(!body.contains("failed"));
+        assert!(!body.contains("timeout"));
+    }
+
+    let state2 = tmp.path().join("state2");
+    let out2 = run_bridge_once(&cfg, &state2, &[]);
+    assert!(out2.status.success());
+    assert_eq!(hq.replies_by(DOMAIN_ALPHA, "dev-a.1", "helper").len(), 3);
+}
+
+#[test]
+fn health_and_bridge_presence_reflect_t3_and_credential_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sandbox = tmp.path().join("rooms-sandbox");
+    std::fs::create_dir_all(&sandbox).unwrap();
+
+    let hq = RoomsTestServer::start(DOMAIN_ALPHA);
+    hq.register_token(TOKEN_HELPER, "helper", "helper.bridge-1", &[DOMAIN_ALPHA]);
+    hq.add_actor(DOMAIN_ALPHA, "ana", "person", "Ana");
+    hq.add_actor(DOMAIN_ALPHA, "helper", "agent", "Helper");
+    let t0 = now_ms();
+    hq.create_room(
+        DOMAIN_ALPHA,
+        "dev-a.1",
+        "Health Room",
+        "ana",
+        &[("helper", "agent")],
+        t0,
+    );
+
+    let t3 = StandInT3::start();
+    t3.set_peer_links(vec![
+        json!({ "environmentId": "laptop-1", "label": "Laptop" }),
+    ]);
+
+    let tok = write_token_file(tmp.path(), "helper.tok", TOKEN_HELPER);
+    let state = tmp.path().join("state");
+    let cfg = write_config(
+        tmp.path(),
+        &format!(
+            r#"
+version = 1
+url = "{url}"
+t3 = "{t3_cli}"
+t3_base_dir = "{t3_home}"
+rooms_project_dir = "{sandbox}"
+poll_interval_ms = 40
+
+[[agent]]
+domain = "alpha"
+actor = "helper"
+client = "helper.bridge-1"
+token_file = "{tok}"
+rooms = ["dev-a.1"]
+"#,
+            url = hq.url(),
+            t3_cli = t3.cli_path.display(),
+            t3_home = t3.home.display(),
+            sandbox = sandbox.display(),
+            tok = tok.display(),
+        ),
+    );
+
+    let out = run_bridge_once(&cfg, &state, &[]);
+    assert!(out.status.success());
+    let health_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(state.join("rooms-bridge-health.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(health_json["ok"], false, "health={health_json}");
+    assert_eq!(health_json["t3_status"], "laptop_links_present");
+    let h_cmd = Command::new(BIN)
+        .args([
+            "--json",
+            "rooms",
+            "health",
+            "--state",
+            state.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !h_cmd.status.success(),
+        "rooms health must fail when laptop links exist"
+    );
+    let frames_before = hq.presence_frames(DOMAIN_ALPHA);
+    assert!(
+        !frames_before
+            .iter()
+            .any(|f| f.to_string().contains("\"bridge\":true")),
+        "must not publish bridge:true while T3 has laptop links: {frames_before:?}"
+    );
+
+    t3.set_peer_links(Vec::new());
+    let child = spawn_bridge(&cfg, &state, &[]);
+    assert!(wait_until(Duration::from_secs(8), || {
+        std::fs::read_to_string(state.join("rooms-bridge-health.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .is_some_and(|v| v["ok"] == true && v["t3_status"] == "ready")
+    }));
+    assert!(wait_until(Duration::from_secs(8), || {
+        hq.presence_frames(DOMAIN_ALPHA)
+            .iter()
+            .any(|f| f.to_string().contains("\"bridge\":true"))
+    }));
+    let h_ok = Command::new(BIN)
+        .args([
+            "--json",
+            "rooms",
+            "health",
+            "--state",
+            state.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(h_ok.status.success());
+
+    hq.revoke_token(TOKEN_HELPER);
+    assert!(wait_until(Duration::from_secs(8), || {
+        std::fs::read_to_string(state.join("rooms-bridge-health.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .is_some_and(|v| {
+                v["ok"] == false
+                    && v["agents"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|x| x["status"] == "refused"))
+            })
+    }));
+    let h_revoked = Command::new(BIN)
+        .args([
+            "--json",
+            "rooms",
+            "health",
+            "--state",
+            state.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!h_revoked.status.success());
+    stop_child(child);
+}
+
+#[test]
+fn project_removed_and_model_changed_recover_without_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sandbox = tmp.path().join("rooms-sandbox");
+    std::fs::create_dir_all(&sandbox).unwrap();
+
+    let hq = RoomsTestServer::start(DOMAIN_ALPHA);
+    hq.register_token(TOKEN_HELPER, "helper", "helper.bridge-1", &[DOMAIN_ALPHA]);
+    hq.add_actor(DOMAIN_ALPHA, "ana", "person", "Ana");
+    hq.add_actor(DOMAIN_ALPHA, "helper", "agent", "Helper");
+    let t0 = now_ms();
+    hq.create_room(
+        DOMAIN_ALPHA,
+        "dev-a.1",
+        "Recovery",
+        "ana",
+        &[("helper", "agent")],
+        t0,
+    );
+    hq.post_message(
+        DOMAIN_ALPHA,
+        "dev-a.1",
+        "01J00000000000000000000901",
+        "ana",
+        "person",
+        &["helper"],
+        None,
+        "FIRST_BEFORE_PROJECT_REMOVAL",
+        t0 + 10,
+    );
+
+    let t3 = StandInT3::start();
+    t3.set_default_model(Some(("standin", "model-v1")));
+
+    let tok = write_token_file(tmp.path(), "helper.tok", TOKEN_HELPER);
+    let state = tmp.path().join("state");
+    let cfg = write_config(
+        tmp.path(),
+        &format!(
+            r#"
+version = 1
+url = "{url}"
+t3 = "{t3_cli}"
+t3_base_dir = "{t3_home}"
+rooms_project_dir = "{sandbox}"
+poll_interval_ms = 40
+
+[[agent]]
+domain = "alpha"
+actor = "helper"
+client = "helper.bridge-1"
+token_file = "{tok}"
+rooms = ["dev-a.1"]
+"#,
+            url = hq.url(),
+            t3_cli = t3.cli_path.display(),
+            t3_home = t3.home.display(),
+            sandbox = sandbox.display(),
+            tok = tok.display(),
+        ),
+    );
+
+    let child = spawn_bridge(&cfg, &state, &[]);
+    assert!(wait_until(Duration::from_secs(8), || {
+        hq.replies_by(DOMAIN_ALPHA, "dev-a.1", "helper").len() == 1
+    }));
+    let first_project = t3.project_ids()[0].clone();
+
+    t3.remove_all_projects_and_threads();
+    t3.set_default_model(None);
+    assert!(wait_until(Duration::from_secs(8), || {
+        std::fs::read_to_string(state.join("rooms-bridge-health.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .is_some_and(|v| v["ok"] == false && v["t3_status"] == "model_unavailable")
+    }));
+
+    t3.set_default_model(Some(("standin", "model-v2")));
+    hq.post_message(
+        DOMAIN_ALPHA,
+        "dev-a.1",
+        "01J00000000000000000000902",
+        "ana",
+        "person",
+        &["helper"],
+        None,
+        "SECOND_AFTER_RECOVERY",
+        now_ms(),
+    );
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            hq.replies_by(DOMAIN_ALPHA, "dev-a.1", "helper").len() == 2
+        }),
+        "bridge did not recover after project removal & model switch without restart"
+    );
+    stop_child(child);
+
+    let new_projects = t3.project_ids();
+    assert_eq!(new_projects.len(), 1);
+    assert_ne!(new_projects[0], first_project);
+    let threads = t3.threads_snapshot();
+    assert_eq!(threads.len(), 1);
+    let new_thread = threads.values().next().unwrap();
+    assert_eq!(new_thread.project_id, new_projects[0]);
+    assert_eq!(new_thread.model_selection["model"], "model-v2");
 }

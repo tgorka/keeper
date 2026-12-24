@@ -40,10 +40,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
+use keeper_ports::companion::CompanionError;
 use keeper_ports::{
     Delivery, Link, LinkState, Replica, ReplicaSpec, RowOp, Source, StoreSlot, Unit, WindowBase,
 };
@@ -61,7 +63,7 @@ use keeper_t3::{Config as T3Config, Environment as T3Environment, T3Server};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
-use tokio::sync::watch;
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 use crate::files;
 use crate::output::Printer;
@@ -86,15 +88,22 @@ const DEFAULT_ROOMS_PROJECT_TITLE: &str = "Rooms";
 const DEFAULT_MAX_REPLY_BYTES: usize = 16_384;
 const MIN_REPLY_BYTES: usize = 256;
 const DEFAULT_MAX_TURNS_PER_DAY: u32 = 20;
+const DEFAULT_MAX_CONCURRENT_TURNS: usize = 4;
+const MAX_CONCURRENT_TURNS_CEILING: usize = 16;
+const DEFAULT_APPROVAL_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1_000;
+const DEFAULT_FIRST_SIGHT_MAX_AGE_MS: u64 = 60 * 60 * 1_000;
+const DEFAULT_OUTAGE_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1_000;
 const MAX_TRACKED_MESSAGES_PER_ROOM: usize = 2_000;
 
 const TRUNCATION_NOTICE: &str = "\n\n[Truncated: reply exceeded the room size limit.]";
 const WAITING_FOR_OWNER_NOTICE: &str = "Waiting for my owner's approval before continuing.";
+const NO_ANSWER_NOTICE: &str = "No answer came for this message.";
 const DAILY_LIMIT_NOTICE: &str =
     "Daily message limit reached for this room. I will be able to reply again tomorrow.";
 
 const META_KIND_ANSWER: &str = "answer";
 const META_KIND_WAITING: &str = "waiting_for_owner";
+const META_KIND_NO_ANSWER: &str = "no_answer";
 const META_KIND_DAILY_LIMIT: &str = "daily_limit";
 
 fn default_project_title() -> String {
@@ -105,6 +114,9 @@ fn default_max_reply_bytes() -> usize {
 }
 fn default_max_turns_per_room_per_day() -> u32 {
     DEFAULT_MAX_TURNS_PER_DAY
+}
+fn default_max_concurrent_turns() -> usize {
+    DEFAULT_MAX_CONCURRENT_TURNS
 }
 fn default_poll_interval_ms() -> u64 {
     1_000
@@ -117,6 +129,15 @@ fn default_t3_timeout_ms() -> u64 {
 }
 fn default_turn_timeout_ms() -> u64 {
     600_000
+}
+fn default_approval_timeout_ms() -> u64 {
+    DEFAULT_APPROVAL_TIMEOUT_MS
+}
+fn default_first_sight_max_age_ms() -> u64 {
+    DEFAULT_FIRST_SIGHT_MAX_AGE_MS
+}
+fn default_outage_max_age_ms() -> u64 {
+    DEFAULT_OUTAGE_MAX_AGE_MS
 }
 
 #[derive(Parser)]
@@ -241,6 +262,8 @@ struct ConfigFile {
     max_reply_bytes: usize,
     #[serde(default = "default_max_turns_per_room_per_day")]
     max_turns_per_room_per_day: u32,
+    #[serde(default = "default_max_concurrent_turns")]
+    max_concurrent_turns: usize,
     #[serde(default = "default_poll_interval_ms")]
     poll_interval_ms: u64,
     #[serde(default = "default_backoff_max_ms")]
@@ -249,6 +272,12 @@ struct ConfigFile {
     t3_timeout_ms: u64,
     #[serde(default = "default_turn_timeout_ms")]
     turn_timeout_ms: u64,
+    #[serde(default = "default_approval_timeout_ms")]
+    approval_timeout_ms: u64,
+    #[serde(default = "default_first_sight_max_age_ms")]
+    first_sight_max_age_ms: u64,
+    #[serde(default = "default_outage_max_age_ms")]
+    outage_max_age_ms: u64,
     #[serde(default)]
     model_selection: Option<ModelSelectionFile>,
     #[serde(default, rename = "agent")]
@@ -333,10 +362,14 @@ struct BridgeConfig {
     rooms_project_title: String,
     max_reply_bytes: usize,
     max_turns_per_room_per_day: u32,
+    max_concurrent_turns: usize,
     poll_interval: Duration,
     backoff_max: Duration,
     t3_timeout: Duration,
     turn_timeout: Duration,
+    approval_timeout: Duration,
+    first_sight_max_age_ms: u64,
+    outage_max_age_ms: u64,
     model_selection: Option<ModelSelectionSpec>,
     agents: Vec<AgentConfig>,
 }
@@ -406,6 +439,14 @@ fn load_config(path: &Path) -> Result<BridgeConfig, (u8, Value)> {
             "`max_turns_per_room_per_day` must be at least 1",
         ));
     }
+    if parsed.max_concurrent_turns == 0
+        || parsed.max_concurrent_turns > MAX_CONCURRENT_TURNS_CEILING
+    {
+        return Err(err_config(
+            "config",
+            &format!("`max_concurrent_turns` must be between 1 and {MAX_CONCURRENT_TURNS_CEILING}"),
+        ));
+    }
     if parsed.poll_interval_ms < 20 {
         return Err(err_config(
             "config",
@@ -421,10 +462,22 @@ fn load_config(path: &Path) -> Result<BridgeConfig, (u8, Value)> {
     if parsed.t3_timeout_ms < 500 {
         return Err(err_config("config", "`t3_timeout_ms` must be at least 500"));
     }
-    if parsed.turn_timeout_ms < 1_000 {
+    if parsed.turn_timeout_ms < 200 {
         return Err(err_config(
             "config",
-            "`turn_timeout_ms` must be at least 1000",
+            "`turn_timeout_ms` must be at least 200",
+        ));
+    }
+    if parsed.approval_timeout_ms < 100 {
+        return Err(err_config(
+            "config",
+            "`approval_timeout_ms` must be at least 100",
+        ));
+    }
+    if parsed.first_sight_max_age_ms < 1_000 || parsed.outage_max_age_ms < 1_000 {
+        return Err(err_config(
+            "config",
+            "`first_sight_max_age_ms` and `outage_max_age_ms` must be at least 1000",
         ));
     }
 
@@ -539,10 +592,14 @@ fn load_config(path: &Path) -> Result<BridgeConfig, (u8, Value)> {
         rooms_project_title: title,
         max_reply_bytes: parsed.max_reply_bytes,
         max_turns_per_room_per_day: parsed.max_turns_per_room_per_day,
+        max_concurrent_turns: parsed.max_concurrent_turns,
         poll_interval: Duration::from_millis(parsed.poll_interval_ms),
         backoff_max: Duration::from_millis(parsed.backoff_max_ms),
         t3_timeout: Duration::from_millis(parsed.t3_timeout_ms),
         turn_timeout: Duration::from_millis(parsed.turn_timeout_ms),
+        approval_timeout: Duration::from_millis(parsed.approval_timeout_ms),
+        first_sight_max_age_ms: parsed.first_sight_max_age_ms,
+        outage_max_age_ms: parsed.outage_max_age_ms,
         model_selection,
         agents,
     })
@@ -560,12 +617,15 @@ enum MessageState {
         t3_message_id: String,
         #[serde(default)]
         waiting_notice_posted: bool,
+        #[serde(default)]
+        waiting_since_ms: Option<u64>,
     },
     Replied {
         reply_message_id: String,
     },
     Dropped,
     QuotaSkipped,
+    ExpiredSkipped,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -578,6 +638,8 @@ struct DailyQuota {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RoomBridgeRecord {
     thread_id: String,
+    #[serde(default)]
+    first_seen_at_ms: i64,
     #[serde(default)]
     messages: BTreeMap<String, MessageState>,
     #[serde(default)]
@@ -593,6 +655,7 @@ struct PersistedState {
 struct BridgeStore {
     path: PathBuf,
     data: Mutex<PersistedState>,
+    corrupt_state_backup: Option<String>,
 }
 
 impl BridgeStore {
@@ -601,31 +664,83 @@ impl BridgeStore {
     }
 
     fn load(path: PathBuf) -> Self {
-        let data = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Err(_) => PersistedState::default(),
+        let (data, corrupt_state_backup) = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<PersistedState>(&bytes) {
+                Ok(parsed) => (parsed, None),
+                Err(_) => (PersistedState::default(), Self::quarantine_corrupt(&path)),
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                (PersistedState::default(), None)
+            }
+            Err(_) => (PersistedState::default(), Self::quarantine_corrupt(&path)),
         };
         Self {
             path,
             data: Mutex::new(data),
+            corrupt_state_backup,
         }
+    }
+
+    fn quarantine_corrupt(path: &Path) -> Option<String> {
+        let backup_name = format!("rooms-bridge-state.corrupt.{}.json", now_ms());
+        let backup_path = path
+            .parent()
+            .map_or_else(|| PathBuf::from(&backup_name), |p| p.join(&backup_name));
+        match std::fs::rename(path, &backup_path) {
+            Ok(()) => {
+                tracing::warn!(
+                    backup = %backup_name,
+                    "quarantined unreadable rooms bridge state file"
+                );
+                Some(backup_name)
+            }
+            Err(_) => Some("unreadable-state-file".to_owned()),
+        }
+    }
+
+    fn corrupt_backup(&self) -> Option<&str> {
+        self.corrupt_state_backup.as_deref()
+    }
+
+    fn has_room(&self, domain: &str, actor: &str, room_id: &str) -> bool {
+        let guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.rooms.contains_key(&Self::key(domain, actor, room_id))
     }
 
     fn flush_locked(path: &Path, data: &PersistedState) {
         let _ = write_json_atomic(path, data, 0o600);
     }
 
+    fn new_record(domain: &str, actor: &str, room_id: &str) -> RoomBridgeRecord {
+        RoomBridgeRecord {
+            thread_id: deterministic_thread_id(domain, actor, room_id),
+            first_seen_at_ms: now_ms() as i64,
+            messages: BTreeMap::new(),
+            daily: DailyQuota::default(),
+        }
+    }
+
     fn ensure_room(&self, domain: &str, actor: &str, room_id: &str) -> RoomBridgeRecord {
         let key = Self::key(domain, actor, room_id);
         let mut guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
-        let rec = guard.rooms.entry(key).or_insert_with(|| RoomBridgeRecord {
-            thread_id: deterministic_thread_id(domain, actor, room_id),
-            messages: BTreeMap::new(),
-            daily: DailyQuota::default(),
-        });
+        let rec = guard
+            .rooms
+            .entry(key)
+            .or_insert_with(|| Self::new_record(domain, actor, room_id));
         let out = rec.clone();
         Self::flush_locked(&self.path, &guard);
         out
+    }
+
+    fn replace_thread_id(&self, domain: &str, actor: &str, room_id: &str, new_thread_id: String) {
+        let key = Self::key(domain, actor, room_id);
+        let mut guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+        let rec = guard
+            .rooms
+            .entry(key)
+            .or_insert_with(|| Self::new_record(domain, actor, room_id));
+        rec.thread_id = new_thread_id;
+        Self::flush_locked(&self.path, &guard);
     }
 
     fn message_state(
@@ -653,11 +768,10 @@ impl BridgeStore {
     ) {
         let key = Self::key(domain, actor, room_id);
         let mut guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
-        let rec = guard.rooms.entry(key).or_insert_with(|| RoomBridgeRecord {
-            thread_id: deterministic_thread_id(domain, actor, room_id),
-            messages: BTreeMap::new(),
-            daily: DailyQuota::default(),
-        });
+        let rec = guard
+            .rooms
+            .entry(key)
+            .or_insert_with(|| Self::new_record(domain, actor, room_id));
         rec.messages.insert(msg_id.to_owned(), state);
         // Bound persisted map size by pruning oldest terminal entries.
         while rec.messages.len() > MAX_TRACKED_MESSAGES_PER_ROOM {
@@ -691,11 +805,10 @@ impl BridgeStore {
     fn record_turn_started(&self, domain: &str, actor: &str, room_id: &str, today: &str) {
         let key = Self::key(domain, actor, room_id);
         let mut guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
-        let rec = guard.rooms.entry(key).or_insert_with(|| RoomBridgeRecord {
-            thread_id: deterministic_thread_id(domain, actor, room_id),
-            messages: BTreeMap::new(),
-            daily: DailyQuota::default(),
-        });
+        let rec = guard
+            .rooms
+            .entry(key)
+            .or_insert_with(|| Self::new_record(domain, actor, room_id));
         if rec.daily.utc_date != today {
             rec.daily = DailyQuota {
                 utc_date: today.to_owned(),
@@ -711,11 +824,10 @@ impl BridgeStore {
     fn mark_quota_notice_posted(&self, domain: &str, actor: &str, room_id: &str, today: &str) {
         let key = Self::key(domain, actor, room_id);
         let mut guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
-        let rec = guard.rooms.entry(key).or_insert_with(|| RoomBridgeRecord {
-            thread_id: deterministic_thread_id(domain, actor, room_id),
-            messages: BTreeMap::new(),
-            daily: DailyQuota::default(),
-        });
+        let rec = guard
+            .rooms
+            .entry(key)
+            .or_insert_with(|| Self::new_record(domain, actor, room_id));
         if rec.daily.utc_date != today {
             rec.daily = DailyQuota {
                 utc_date: today.to_owned(),
@@ -1027,10 +1139,59 @@ fn has_existing_daily_limit_notice(
     })
 }
 
+fn has_existing_no_answer_notice(
+    messages: &[MessageRow],
+    agent_actor: &str,
+    source_msg_id: &str,
+) -> bool {
+    messages.iter().any(|m| {
+        m.author_actor == agent_actor
+            && m.author_kind == "agent"
+            && m.reply_to_id.as_deref() == Some(source_msg_id)
+            && m.metadata
+                .as_ref()
+                .and_then(|v| v.get("kind"))
+                .and_then(Value::as_str)
+                == Some(META_KIND_NO_ANSWER)
+    })
+}
+
+/// Count how many turns `agent_actor` already answered or ended (final reply or
+/// `no_answer` status) in this room today, reconstructed directly from the
+/// replica so a lost or corrupted local state file cannot reset the daily cap.
+fn count_agent_turns_today(messages: &[MessageRow], agent_actor: &str, today: &str) -> u32 {
+    let mut seen_targets: HashSet<&str> = HashSet::new();
+    let mut unlinked = 0u32;
+    for m in messages {
+        if m.author_actor != agent_actor
+            || m.author_kind != "agent"
+            || utc_date(m.created_at_ms) != today
+        {
+            continue;
+        }
+        let kind = m
+            .metadata
+            .as_ref()
+            .and_then(|v| v.get("kind"))
+            .and_then(Value::as_str);
+        if matches!(kind, Some(META_KIND_WAITING | META_KIND_DAILY_LIMIT)) {
+            continue;
+        }
+        if let Some(target) = m.reply_to_id.as_deref() {
+            seen_targets.insert(target);
+        } else {
+            unlinked = unlinked.saturating_add(1);
+        }
+    }
+    u32::try_from(seen_targets.len())
+        .unwrap_or(u32::MAX)
+        .saturating_add(unlinked)
+}
+
 fn is_status_notice(metadata: Option<&Value>) -> bool {
     matches!(
         metadata.and_then(|v| v.get("kind")).and_then(Value::as_str),
-        Some(META_KIND_WAITING | META_KIND_DAILY_LIMIT)
+        Some(META_KIND_WAITING | META_KIND_NO_ANSWER | META_KIND_DAILY_LIMIT)
     )
 }
 
@@ -1114,19 +1275,28 @@ impl OpenedAgent {
         self.source.replica.state().link == LinkState::Refused
     }
 
-    /// Sync memberships, rooms, active pages, and live bridge presence.
-    /// Returns `Ok(true)` when connected and ready to inspect messages.
-    fn sync_ready(&self, wait: Duration) -> Result<bool, String> {
+    /// Sync memberships, rooms, active pages, and (only when `publish_presence`
+    /// is true) live bridge presence. When `publish_presence` is false, any
+    /// previously published `bridge: true` presence is cleared immediately so
+    /// Keeper's window never claims an unready bridge is serving the agent.
+    fn sync_ready(&self, wait: Duration, publish_presence: bool) -> Result<bool, String> {
         let now = now_ms() as i64;
         let need_admit = self.admitted.lock().map_or(true, |g| !*g);
         if need_admit {
-            match verify_domain_admitted(&self.cfg.url, &self.cfg.token, &self.cfg.domain)? {
-                true => {
+            match verify_domain_admitted(&self.cfg.url, &self.cfg.token, &self.cfg.domain) {
+                Ok(true) => {
                     if let Ok(mut g) = self.admitted.lock() {
                         *g = true;
                     }
                 }
-                false => return Ok(false),
+                Ok(false) => {
+                    self.clear_all_presence();
+                    return Ok(false);
+                }
+                Err(reason) => {
+                    self.clear_all_presence();
+                    return Err(reason);
+                }
             }
         }
 
@@ -1142,16 +1312,22 @@ impl OpenedAgent {
                     self.clear_all_presence();
                     return Err("credential refused by server".to_owned());
                 }
-                LinkState::Offline | LinkState::Closed | LinkState::Local => return Ok(false),
+                LinkState::Offline | LinkState::Closed | LinkState::Local => {
+                    self.clear_all_presence();
+                    return Ok(false);
+                }
                 LinkState::Connecting => {}
             }
             if Instant::now() >= deadline {
+                if !publish_presence {
+                    self.clear_all_presence();
+                }
                 return Ok(false);
             }
             std::thread::sleep(Duration::from_millis(25));
         }
 
-        self.align_windows_and_presence(now)?;
+        self.align_windows_and_presence(now, publish_presence)?;
 
         // Pull again once windows changed so room metadata and pages settle.
         self.source.replica.sync_now();
@@ -1191,7 +1367,10 @@ impl OpenedAgent {
                     self.clear_all_presence();
                     return Err("credential refused by server".to_owned());
                 }
-                LinkState::Offline | LinkState::Closed | LinkState::Local => return Ok(false),
+                LinkState::Offline | LinkState::Closed | LinkState::Local => {
+                    self.clear_all_presence();
+                    return Ok(false);
+                }
                 LinkState::Connecting => {}
             }
             if Instant::now() >= deadline {
@@ -1201,11 +1380,31 @@ impl OpenedAgent {
         }
 
         // Re-align once more after room rows arrive (so archived rooms drop pages & presence).
-        self.align_windows_and_presence(now)?;
+        self.align_windows_and_presence(now, publish_presence)?;
         Ok(true)
     }
 
-    fn align_windows_and_presence(&self, now_ms: i64) -> Result<(), String> {
+    /// Lightweight sync for mid-turn revocation/archive checks without
+    /// modifying bridge presence (which `run_loop` owns centrally).
+    fn sync_windows_only(&self, wait: Duration) {
+        self.source.replica.sync_now();
+        let deadline = Instant::now() + wait.min(Duration::from_millis(250));
+        while Instant::now() < deadline {
+            if matches!(
+                self.source.replica.state().link,
+                LinkState::Connected | LinkState::Refused | LinkState::Offline | LinkState::Closed
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn align_windows_and_presence(
+        &self,
+        now_ms: i64,
+        publish_presence: bool,
+    ) -> Result<(), String> {
         let room_base = WindowBase::along(ROOM_VARIABLE);
         let page_base = WindowBase::along(ROOM_PAGE_VARIABLE);
 
@@ -1254,11 +1453,15 @@ impl OpenedAgent {
                     desired_pages.insert(format!("{room_id}/{current_month}"));
                     let activity_month = utc_month(room.last_activity_ms);
                     desired_pages.insert(format!("{room_id}/{activity_month}"));
-                    active_presence.insert(room_id.clone());
+                    if publish_presence {
+                        active_presence.insert(room_id.clone());
+                    }
                 }
                 None => {
                     desired_pages.insert(format!("{room_id}/{current_month}"));
-                    active_presence.insert(room_id.clone());
+                    if publish_presence {
+                        active_presence.insert(room_id.clone());
+                    }
                 }
             }
         }
@@ -1280,7 +1483,8 @@ impl OpenedAgent {
             }
         }
 
-        // Publish live bridge presence on active rooms, clear it on rooms we left/archived.
+        // Publish live bridge presence only when `publish_presence` is true;
+        // otherwise clear any previously published presence immediately.
         let mut held_presence = self
             .presence_held
             .lock()
@@ -1593,27 +1797,118 @@ impl OpenedAgent {
 }
 
 // ---------------------------------------------------------------------------
-// Bridge runtime loop
+// Bridge runtime loop (concurrent across rooms, honest health & presence)
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AgentHealthSnapshot {
+    agent: String,
+    status: String,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct BridgeHealthSnapshot {
     ok: bool,
     pid: u32,
     updated_at_ms: u64,
-    agents: Vec<String>,
+    t3_status: String,
+    agents: Vec<AgentHealthSnapshot>,
     active: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    corrupt_state_backup: Option<String>,
 }
 
-fn write_health(path: &Path, agents: &[String], active: usize) {
+fn write_health(
+    path: &Path,
+    ok: bool,
+    t3_status: &str,
+    agents: &[AgentHealthSnapshot],
+    active: usize,
+    corrupt_state_backup: Option<&str>,
+) {
     let snapshot = BridgeHealthSnapshot {
-        ok: true,
+        ok,
         pid: std::process::id(),
         updated_at_ms: now_ms(),
+        t3_status: t3_status.to_owned(),
         agents: agents.to_vec(),
         active,
+        corrupt_state_backup: corrupt_state_backup.map(str::to_owned),
     };
     let _ = write_json_atomic(path, &snapshot, 0o644);
+}
+
+enum T3Readiness {
+    Ready {
+        project: RoomProject,
+        model: ModelSelectionSpec,
+    },
+    Unready(&'static str),
+}
+
+impl T3Readiness {
+    fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    fn status_code(&self) -> &'static str {
+        match self {
+            Self::Ready { .. } => "ready",
+            Self::Unready(code) => code,
+        }
+    }
+}
+
+async fn refresh_t3_readiness(t3: &T3Server, config: &BridgeConfig) -> T3Readiness {
+    if let Err(err) = t3.ensure_room_session().await {
+        let code = match err {
+            CompanionError::NotRunning => "not_running",
+            CompanionError::NotYours => "not_yours",
+            _ => "session_error",
+        };
+        tracing::warn!(t3_status = code, %err, "T3 session unavailable for rooms bridge");
+        return T3Readiness::Unready(code);
+    }
+    if let Err(err) = t3.verify_no_laptop_links().await {
+        tracing::warn!(%err, "refusing room bridging: T3 laptop-link check failed");
+        return T3Readiness::Unready("laptop_links_present");
+    }
+    let project = match t3
+        .ensure_rooms_project(&config.rooms_project_dir, &config.rooms_project_title)
+        .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            tracing::warn!(%err, "failed to verify or create rooms project in T3");
+            return T3Readiness::Unready("project_invalid");
+        }
+    };
+    let model = match config.model_selection.as_ref() {
+        Some(m) => m.clone(),
+        None => match t3.resolve_default_model().await {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::warn!(%err, "T3 model selection unavailable for rooms bridge");
+                return T3Readiness::Unready("model_unavailable");
+            }
+        },
+    };
+    T3Readiness::Ready { project, model }
+}
+
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl ActiveGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 fn run_command(
@@ -1700,14 +1995,27 @@ async fn run_loop(
         let _ = signal_tx.send(true);
     });
 
-    write_health(&health_path, &agent_labels, 0);
-
     // If no agent has any enabled rooms (off by default), stay healthy until
     // SIGTERM (or exit immediately under --once).
     if opened.is_empty() {
+        write_health(
+            &health_path,
+            true,
+            "disabled",
+            &[],
+            0,
+            store.corrupt_backup(),
+        );
         if !once {
             while !*shutdown_rx.borrow() {
-                write_health(&health_path, &agent_labels, 0);
+                write_health(
+                    &health_path,
+                    true,
+                    "disabled",
+                    &[],
+                    0,
+                    store.corrupt_backup(),
+                );
                 if sleep_or_shutdown(config.poll_interval, &mut shutdown_rx).await {
                     break;
                 }
@@ -1720,8 +2028,20 @@ async fn run_loop(
         }));
     }
 
-    let mut rooms_project: Option<RoomProject> = None;
-    let mut resolved_model: Option<ModelSelectionSpec> = config.model_selection.clone();
+    let semaphore = Arc::new(Semaphore::new(config.max_concurrent_turns));
+    let active_counter = Arc::new(AtomicUsize::new(0));
+    let mut active_rooms: HashMap<(String, String, String), tokio::task::JoinHandle<bool>> =
+        HashMap::new();
+    let mut refused_cooldowns: HashMap<(String, String, String), Instant> = HashMap::new();
+    let mut once_refused: HashSet<(String, String, String)> = HashSet::new();
+    let mut agent_statuses: Vec<AgentHealthSnapshot> = opened
+        .iter()
+        .map(|a| AgentHealthSnapshot {
+            agent: a.cfg.label(),
+            status: "connecting".to_owned(),
+        })
+        .collect();
+    let mut prev_t3_ready = false;
     let mut idle_passes: u32 = 0;
 
     loop {
@@ -1730,24 +2050,65 @@ async fn run_loop(
             break;
         }
 
+        // Reap finished per-room tasks; put fence-refused rooms on cooldown
+        // (and do not spin on them under --once).
         let mut did_work = false;
-        for agent in &opened {
+        let finished_keys: Vec<(String, String, String)> = active_rooms
+            .iter()
+            .filter(|(_, h)| h.is_finished())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in finished_keys {
+            if let Some(handle) = active_rooms.remove(&key) {
+                match handle.await {
+                    Ok(true) => {
+                        did_work = true;
+                        refused_cooldowns.remove(&key);
+                    }
+                    Ok(false) | Err(_) => {
+                        refused_cooldowns.insert(key.clone(), Instant::now() + config.backoff_max);
+                        if once {
+                            once_refused.insert(key);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Re-verify T3 session, laptop-link absence, empty rooms project, and
+        // default model on every pass (findings E & F: no stale cache).
+        let readiness = refresh_t3_readiness(&t3, &config).await;
+        let t3_ready = readiness.is_ready();
+        let t3_lost = prev_t3_ready && !t3_ready;
+        prev_t3_ready = t3_ready;
+
+        for (idx, agent) in opened.iter().enumerate() {
             if *shutdown_rx.borrow() {
                 break;
             }
             if !agent.backoff.is_due() {
+                if !t3_ready {
+                    let a_clear = Arc::clone(agent);
+                    let _ = tokio::task::spawn_blocking(move || a_clear.clear_all_presence()).await;
+                }
                 continue;
             }
             let a = Arc::clone(agent);
-            let sync_res =
-                tokio::task::spawn_blocking(move || a.sync_ready(Duration::from_secs(5)))
-                    .await
-                    .unwrap_or(Ok(false));
+            let publish_presence = t3_ready;
+            let sync_res = tokio::task::spawn_blocking(move || {
+                a.sync_ready(Duration::from_secs(5), publish_presence)
+            })
+            .await
+            .unwrap_or(Ok(false));
 
             match sync_res {
-                Ok(true) => agent.backoff.reset(config.poll_interval),
+                Ok(true) => {
+                    agent.backoff.reset(config.poll_interval);
+                    agent_statuses[idx].status = "ready".to_owned();
+                }
                 Ok(false) => {
                     agent.backoff.bump(config.backoff_max);
+                    agent_statuses[idx].status = "offline".to_owned();
                     continue;
                 }
                 Err(reason) => {
@@ -1758,9 +2119,26 @@ async fn run_loop(
                         "rooms bridge agent sync refused"
                     );
                     agent.backoff.bump(config.backoff_max);
+                    agent_statuses[idx].status = "refused".to_owned();
                     continue;
                 }
             }
+
+            if !t3_ready {
+                if t3_lost {
+                    let a_clear = Arc::clone(agent);
+                    let _ = tokio::task::spawn_blocking(move || a_clear.clear_all_presence()).await;
+                }
+                continue;
+            }
+
+            let T3Readiness::Ready {
+                ref project,
+                ref model,
+            } = readiness
+            else {
+                continue;
+            };
 
             // Collect rooms this agent belongs to, allows, and are unarchived.
             let a_scan = Arc::clone(agent);
@@ -1781,27 +2159,81 @@ async fn run_loop(
                 if *shutdown_rx.borrow() {
                     break;
                 }
-                let worked = process_room_once(
-                    &config,
-                    agent,
-                    &room_id,
-                    &store,
-                    &t3,
-                    &mut rooms_project,
-                    &mut resolved_model,
-                    &health_path,
-                    &agent_labels,
-                    &mut shutdown_rx,
-                )
-                .await;
-                did_work |= worked;
+                let room_key = (
+                    agent.cfg.domain.clone(),
+                    agent.cfg.actor.clone(),
+                    room_id.clone(),
+                );
+                if active_rooms.contains_key(&room_key) || once_refused.contains(&room_key) {
+                    continue;
+                }
+                if refused_cooldowns
+                    .get(&room_key)
+                    .is_some_and(|until| Instant::now() < *until)
+                {
+                    continue;
+                }
+                match prepare_room_turn(&config, agent, &room_id, &store, &semaphore).await {
+                    RoomAction::Idle => {}
+                    RoomAction::QuotaHandled => {
+                        did_work = true;
+                    }
+                    RoomAction::Busy => {}
+                    RoomAction::Spawn(prepared) => {
+                        let PreparedRoomTurn {
+                            room,
+                            directory,
+                            msg,
+                            existing_state,
+                            permit,
+                        } = *prepared;
+                        let task_cfg = Arc::clone(&config);
+                        let task_agent = Arc::clone(agent);
+                        let task_room_id = room_id.clone();
+                        let task_store = Arc::clone(&store);
+                        let task_t3 = Arc::clone(&t3);
+                        let task_project = project.clone();
+                        let task_model = model.clone();
+                        let task_active = Arc::clone(&active_counter);
+                        let mut task_shutdown = shutdown_rx.clone();
+
+                        let handle = tokio::spawn(async move {
+                            let _guard = ActiveGuard::new(task_active);
+                            run_room_turn(
+                                &task_cfg,
+                                &task_agent,
+                                &task_room_id,
+                                &room,
+                                &directory,
+                                &msg,
+                                existing_state,
+                                &task_store,
+                                &task_t3,
+                                &task_project,
+                                &task_model,
+                                permit,
+                                &mut task_shutdown,
+                            )
+                            .await
+                        });
+                        active_rooms.insert(room_key, handle);
+                    }
+                }
             }
         }
 
-        write_health(&health_path, &agent_labels, 0);
+        let health_ok = t3_ready && agent_statuses.iter().all(|a| a.status == "ready");
+        write_health(
+            &health_path,
+            health_ok,
+            readiness.status_code(),
+            &agent_statuses,
+            active_counter.load(Ordering::Relaxed),
+            store.corrupt_backup(),
+        );
 
         if once {
-            if !did_work {
+            if !did_work && active_rooms.is_empty() {
                 idle_passes += 1;
                 if idle_passes >= 2 {
                     break;
@@ -1816,6 +2248,12 @@ async fn run_loop(
         }
     }
 
+    // Wait briefly for in-flight room tasks to observe shutdown and leave
+    // durable Dispatched state cleanly before closing replicas.
+    for (_, handle) in active_rooms {
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+    }
+
     for agent in opened {
         let a = Arc::clone(&agent);
         let _ = tokio::task::spawn_blocking(move || a.close()).await;
@@ -1828,20 +2266,28 @@ async fn run_loop(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn process_room_once(
+struct PreparedRoomTurn {
+    room: RoomRow,
+    directory: HashMap<String, DirectoryActor>,
+    msg: MessageRow,
+    existing_state: Option<MessageState>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+enum RoomAction {
+    Idle,
+    QuotaHandled,
+    Busy,
+    Spawn(Box<PreparedRoomTurn>),
+}
+
+async fn prepare_room_turn(
     config: &Arc<BridgeConfig>,
     agent: &Arc<OpenedAgent>,
     room_id: &str,
     store: &Arc<BridgeStore>,
-    t3: &Arc<T3Server>,
-    rooms_project: &mut Option<RoomProject>,
-    resolved_model: &mut Option<ModelSelectionSpec>,
-    health_path: &Path,
-    agent_labels: &[String],
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> bool {
-    // Snapshot room members, directory, and messages in ascending order.
+    semaphore: &Arc<Semaphore>,
+) -> RoomAction {
     let a = Arc::clone(agent);
     let rid = room_id.to_owned();
     let snapshot = tokio::task::spawn_blocking(move || {
@@ -1859,18 +2305,26 @@ async fn process_room_once(
     .flatten();
 
     let Some((room, members, directory, messages)) = snapshot else {
-        return false;
+        return RoomAction::Idle;
     };
 
     let current_member_ids: HashSet<String> = members.iter().map(|m| m.actor_id.clone()).collect();
+    let is_first_sight = !store.has_room(&agent.cfg.domain, &agent.cfg.actor, room_id);
+    let _ = store.ensure_room(&agent.cfg.domain, &agent.cfg.actor, room_id);
+    let now = now_ms() as i64;
+    let max_age_ms = if is_first_sight {
+        config.first_sight_max_age_ms
+    } else {
+        config.outage_max_age_ms
+    };
 
-    // Find the FIRST (oldest) eligible message not yet completed/dropped.
-    let next_msg = messages.iter().find(|msg| {
+    // Find the FIRST (oldest) eligible message not yet completed, skipped, or expired.
+    let mut chosen: Option<MessageRow> = None;
+    for msg in &messages {
         if !is_message_eligible(msg, &agent.cfg.actor, &current_member_ids, &directory) {
-            return false;
+            continue;
         }
         if has_existing_final_reply(&messages, &agent.cfg.actor, &msg.id) {
-            // Reconcile durable state if an earlier run or another bridge replied.
             if !matches!(
                 store.message_state(&agent.cfg.domain, &agent.cfg.actor, room_id, &msg.id),
                 Some(MessageState::Replied { .. })
@@ -1895,30 +2349,70 @@ async fn process_room_once(
                     },
                 );
             }
-            return false;
+            continue;
         }
-        !matches!(
-            store.message_state(&agent.cfg.domain, &agent.cfg.actor, room_id, &msg.id),
-            Some(MessageState::Replied { .. } | MessageState::Dropped | MessageState::QuotaSkipped)
-        )
-    });
+        if has_existing_no_answer_notice(&messages, &agent.cfg.actor, &msg.id) {
+            if !matches!(
+                store.message_state(&agent.cfg.domain, &agent.cfg.actor, room_id, &msg.id),
+                Some(MessageState::Dropped)
+            ) {
+                store.set_message_state(
+                    &agent.cfg.domain,
+                    &agent.cfg.actor,
+                    room_id,
+                    &msg.id,
+                    MessageState::Dropped,
+                );
+            }
+            continue;
+        }
+        let state = store.message_state(&agent.cfg.domain, &agent.cfg.actor, room_id, &msg.id);
+        if matches!(
+            state,
+            Some(
+                MessageState::Replied { .. }
+                    | MessageState::Dropped
+                    | MessageState::QuotaSkipped
+                    | MessageState::ExpiredSkipped
+            )
+        ) {
+            continue;
+        }
+        let already_dispatched = matches!(state, Some(MessageState::Dispatched { .. }));
+        if !already_dispatched && now.saturating_sub(msg.created_at_ms) > max_age_ms as i64 {
+            // Finding C: do not retroactively answer old messages at first sight or after outage.
+            store.set_message_state(
+                &agent.cfg.domain,
+                &agent.cfg.actor,
+                room_id,
+                &msg.id,
+                MessageState::ExpiredSkipped,
+            );
+            continue;
+        }
+        chosen = Some(msg.clone());
+        break;
+    }
 
-    let Some(msg) = next_msg.cloned() else {
-        return false;
+    let Some(msg) = chosen else {
+        return RoomAction::Idle;
     };
 
     let existing_state = store.message_state(&agent.cfg.domain, &agent.cfg.actor, room_id, &msg.id);
     let already_dispatched = matches!(existing_state, Some(MessageState::Dispatched { .. }));
 
     // Enforce per-room per-day turn bound BEFORE starting any new turn.
-    let today = utc_date(now_ms() as i64);
+    // Reconstruct today's count from the replica too so a lost/corrupt state file
+    // never resets the daily bound (finding C).
+    let today = utc_date(now);
     if !already_dispatched {
         let quota = store.daily_quota(&agent.cfg.domain, &agent.cfg.actor, room_id, &today);
-        if quota.turns_used >= config.max_turns_per_room_per_day {
+        let replica_turns = count_agent_turns_today(&messages, &agent.cfg.actor, &today);
+        let turns_used = quota.turns_used.max(replica_turns);
+        if turns_used >= config.max_turns_per_room_per_day {
             if !quota.notice_posted
                 && !has_existing_daily_limit_notice(&messages, &agent.cfg.actor, &today)
             {
-                let now = now_ms() as i64;
                 let notice_id = deterministic_ulid(
                     utc_day_start_ms(now),
                     META_KIND_DAILY_LIMIT,
@@ -1957,54 +2451,60 @@ async fn process_room_once(
                 &msg.id,
                 MessageState::QuotaSkipped,
             );
-            return true;
+            return RoomAction::QuotaHandled;
         }
     }
 
-    // Ensure T3 session, verify no laptop links, ensure empty rooms project,
-    // and resolve model selection.
-    if let Err(err) = t3.ensure_room_session().await {
-        tracing::warn!(domain = %agent.cfg.domain, actor = %agent.cfg.actor, room_id, %err, "T3 session unavailable");
-        return false;
-    }
-    if let Err(err) = t3.verify_no_laptop_links().await {
-        tracing::warn!(domain = %agent.cfg.domain, actor = %agent.cfg.actor, room_id, %err, "refusing to send room message: T3 laptop-link check failed");
-        return false;
-    }
-    let project = match rooms_project.as_ref() {
-        Some(p) => p.clone(),
-        None => match t3
-            .ensure_rooms_project(&config.rooms_project_dir, &config.rooms_project_title)
-            .await
-        {
-            Ok(p) => {
-                *rooms_project = Some(p.clone());
-                p
-            }
-            Err(err) => {
-                tracing::warn!(domain = %agent.cfg.domain, actor = %agent.cfg.actor, room_id, %err, "failed to prepare rooms project in T3");
-                return false;
-            }
-        },
-    };
-    let model = match resolved_model.as_ref() {
-        Some(m) => m.clone(),
-        None => match t3.resolve_default_model().await {
-            Ok(m) => {
-                *resolved_model = Some(m.clone());
-                m
-            }
-            Err(err) => {
-                tracing::warn!(domain = %agent.cfg.domain, actor = %agent.cfg.actor, room_id, %err, "T3 model selection unavailable");
-                return false;
-            }
-        },
+    // Finding B: resuming an approval wait does not take a concurrency slot;
+    // starting/resuming an active turn takes 1 slot from the bridge-wide bound.
+    let resuming_wait = matches!(
+        existing_state,
+        Some(MessageState::Dispatched {
+            waiting_since_ms: Some(_),
+            ..
+        })
+    );
+    let permit = if resuming_wait {
+        None
+    } else {
+        match Arc::clone(semaphore).try_acquire_owned() {
+            Ok(p) => Some(p),
+            Err(_) => return RoomAction::Busy,
+        }
     };
 
+    RoomAction::Spawn(Box::new(PreparedRoomTurn {
+        room,
+        directory,
+        msg,
+        existing_state,
+        permit,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_room_turn(
+    config: &Arc<BridgeConfig>,
+    agent: &Arc<OpenedAgent>,
+    room_id: &str,
+    room: &RoomRow,
+    directory: &HashMap<String, DirectoryActor>,
+    msg: &MessageRow,
+    existing_state: Option<MessageState>,
+    store: &Arc<BridgeStore>,
+    t3: &Arc<T3Server>,
+    project: &RoomProject,
+    model: &ModelSelectionSpec,
+    mut permit: Option<OwnedSemaphorePermit>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    let already_dispatched = matches!(existing_state, Some(MessageState::Dispatched { .. }));
     let record = store.ensure_room(&agent.cfg.domain, &agent.cfg.actor, room_id);
-    let thread_id = record.thread_id;
+    let mut thread_id = record.thread_id;
 
-    // Ensure the room thread exists and passes every fencing read-back check.
+    // Inspect existing thread; if it was deleted in T3 (e.g. after project
+    // removal, finding F), rotate to a fresh thread id in the current project.
+    // A live thread in a wrong project or wrong mode is still strictly refused!
     let existing_thread = match t3.inspect_room_thread(&thread_id).await {
         Ok(state) => state,
         Err(err) => {
@@ -2013,7 +2513,7 @@ async fn process_room_once(
         }
     };
     let thread_state = match existing_thread {
-        Some(state) => {
+        Some(state) if !state.deleted => {
             if let Err(err) = verify_room_thread_fence(&state, &project.id) {
                 tracing::warn!(
                     domain = %agent.cfg.domain,
@@ -2027,13 +2527,32 @@ async fn process_room_once(
             }
             state
         }
-        None => {
-            let create_cmd =
-                deterministic_uuid("create", &agent.cfg.domain, &agent.cfg.actor, room_id, "");
+        other => {
+            if other.is_some() {
+                let rotated = deterministic_thread_id(
+                    &agent.cfg.domain,
+                    &agent.cfg.actor,
+                    &format!("{room_id}@{}", project.id),
+                );
+                store.replace_thread_id(
+                    &agent.cfg.domain,
+                    &agent.cfg.actor,
+                    room_id,
+                    rotated.clone(),
+                );
+                thread_id = rotated;
+            }
+            let create_cmd = deterministic_uuid(
+                "create",
+                &agent.cfg.domain,
+                &agent.cfg.actor,
+                room_id,
+                &project.id,
+            );
             // Thread title carries opaque ids, never untrusted room title text.
             let thread_title = format!("Room {} ({})", room.id, agent.cfg.actor);
             match t3
-                .create_room_thread(&project.id, &thread_id, &create_cmd, &thread_title, &model)
+                .create_room_thread(&project.id, &thread_id, &create_cmd, &thread_title, model)
                 .await
             {
                 Ok(state) => state,
@@ -2045,21 +2564,28 @@ async fn process_room_once(
         }
     };
 
-    let (command_id, t3_message_id, mut waiting_notice_posted) = match existing_state {
-        Some(MessageState::Dispatched {
-            command_id,
-            t3_message_id,
-            waiting_notice_posted,
-        }) => (command_id, t3_message_id, waiting_notice_posted),
-        _ => (
-            deterministic_uuid("cmd", &agent.cfg.domain, &agent.cfg.actor, room_id, &msg.id),
-            deterministic_uuid("msg", &agent.cfg.domain, &agent.cfg.actor, room_id, &msg.id),
-            false,
-        ),
-    };
+    let (command_id, t3_message_id, mut waiting_notice_posted, mut waiting_since_ms) =
+        match existing_state {
+            Some(MessageState::Dispatched {
+                command_id,
+                t3_message_id,
+                waiting_notice_posted,
+                waiting_since_ms,
+            }) => (
+                command_id,
+                t3_message_id,
+                waiting_notice_posted,
+                waiting_since_ms,
+            ),
+            _ => (
+                deterministic_uuid("cmd", &agent.cfg.domain, &agent.cfg.actor, room_id, &msg.id),
+                deterministic_uuid("msg", &agent.cfg.domain, &agent.cfg.actor, room_id, &msg.id),
+                false,
+                None,
+            ),
+        };
 
-    // Persist Dispatched BEFORE sending so a crash right after dispatch
-    // resumes and waits for the same run instead of double-sending.
+    let today = utc_date(now_ms() as i64);
     if !already_dispatched {
         store.set_message_state(
             &agent.cfg.domain,
@@ -2070,14 +2596,13 @@ async fn process_room_once(
                 command_id: command_id.clone(),
                 t3_message_id: t3_message_id.clone(),
                 waiting_notice_posted,
+                waiting_since_ms,
             },
         );
         store.record_turn_started(&agent.cfg.domain, &agent.cfg.actor, room_id, &today);
     }
 
-    // Dispatch to T3 only if T3 does not already hold `t3_message_id`.
     if !thread_state.has_user_message(&t3_message_id) {
-        // Wait if an earlier run on this thread is still active (one turn at a time).
         if thread_state.active_run_id.is_some() {
             return false;
         }
@@ -2102,28 +2627,19 @@ async fn process_room_once(
         }
     }
 
-    // Poll until the turn finishes, is aborted by revocation/archive/lost role,
-    // times out, or SIGTERM arrives.
     let mut active_elapsed = Duration::ZERO;
     let mut last_tick = Instant::now();
-    let mut last_health = Instant::now();
 
     loop {
         if *shutdown_rx.borrow() {
-            // Clean shutdown: leave durable Dispatched state so next start resumes!
             return true;
-        }
-
-        if last_health.elapsed() >= config.poll_interval {
-            write_health(health_path, agent_labels, 1);
-            last_health = Instant::now();
         }
 
         // Re-sync replica and check membership / archive / role revocation every tick.
         let a_chk = Arc::clone(agent);
         let rid_chk = room_id.to_owned();
         let still_allowed = tokio::task::spawn_blocking(move || {
-            let _ = a_chk.sync_ready(Duration::from_secs(2));
+            a_chk.sync_windows_only(Duration::from_secs(2));
             a_chk.is_active_allowed_member(&rid_chk)
         })
         .await
@@ -2152,13 +2668,7 @@ async fn process_room_once(
         let inspected = match t3.inspect_room_thread(&thread_id).await {
             Ok(Some(state)) => state,
             Ok(None) => {
-                store.set_message_state(
-                    &agent.cfg.domain,
-                    &agent.cfg.actor,
-                    room_id,
-                    &msg.id,
-                    MessageState::Dropped,
-                );
+                post_no_answer_notice_once(agent, room_id, msg, store).await;
                 return true;
             }
             Err(err) => {
@@ -2176,19 +2686,18 @@ async fn process_room_once(
             tracing::warn!(domain = %agent.cfg.domain, actor = %agent.cfg.actor, room_id, %err, "stopping T3 turn: room thread violated fence mid-turn");
             let stop_cmd = uuid::Uuid::new_v4().to_string();
             let _ = t3.stop_room_thread(&thread_id, &stop_cmd).await;
-            store.set_message_state(
-                &agent.cfg.domain,
-                &agent.cfg.actor,
-                room_id,
-                &msg.id,
-                MessageState::Dropped,
-            );
+            post_no_answer_notice_once(agent, room_id, msg, store).await;
             return true;
         }
 
         if inspected.has_pending_approval {
-            // Pause active-turn timeout while waiting on the owner's approval.
+            // Finding B: release the active-turn concurrency permit while waiting
+            // for the owner so no other room or agent is held up!
+            if permit.is_some() {
+                permit = None;
+            }
             last_tick = Instant::now();
+            let since = *waiting_since_ms.get_or_insert_with(now_ms);
             if !waiting_notice_posted {
                 let a_wait = Arc::clone(agent);
                 let rid_wait = room_id.to_owned();
@@ -2239,10 +2748,41 @@ async fn process_room_once(
                         command_id: command_id.clone(),
                         t3_message_id: t3_message_id.clone(),
                         waiting_notice_posted: true,
+                        waiting_since_ms: Some(since),
                     },
                 );
             }
+
+            // Finding B: end approval wait after approval_timeout and tell the room once.
+            if now_ms().saturating_sub(since) >= config.approval_timeout.as_millis() as u64 {
+                tracing::info!(
+                    domain = %agent.cfg.domain,
+                    actor = %agent.cfg.actor,
+                    room_id,
+                    message_id = %msg.id,
+                    "stopping T3 turn: owner approval wait timed out"
+                );
+                let stop_cmd = uuid::Uuid::new_v4().to_string();
+                let _ = t3.stop_room_thread(&thread_id, &stop_cmd).await;
+                post_no_answer_notice_once(agent, room_id, msg, store).await;
+                return true;
+            }
         } else {
+            if waiting_since_ms.is_some() {
+                waiting_since_ms = None;
+                store.set_message_state(
+                    &agent.cfg.domain,
+                    &agent.cfg.actor,
+                    room_id,
+                    &msg.id,
+                    MessageState::Dispatched {
+                        command_id: command_id.clone(),
+                        t3_message_id: t3_message_id.clone(),
+                        waiting_notice_posted,
+                        waiting_since_ms: None,
+                    },
+                );
+            }
             active_elapsed = active_elapsed.saturating_add(last_tick.elapsed());
             last_tick = Instant::now();
         }
@@ -2258,7 +2798,7 @@ async fn process_room_once(
                         config,
                         agent,
                         room_id,
-                        &msg,
+                        msg,
                         &thread_id,
                         &t3_message_id,
                         &inspected,
@@ -2277,13 +2817,7 @@ async fn process_room_once(
                         status = %run.status,
                         "T3 room turn ended without completion"
                     );
-                    store.set_message_state(
-                        &agent.cfg.domain,
-                        &agent.cfg.actor,
-                        room_id,
-                        &msg.id,
-                        MessageState::Dropped,
-                    );
+                    post_no_answer_notice_once(agent, room_id, msg, store).await;
                     return true;
                 }
                 _ => {}
@@ -2296,7 +2830,7 @@ async fn process_room_once(
                 config,
                 agent,
                 room_id,
-                &msg,
+                msg,
                 &thread_id,
                 &t3_message_id,
                 &inspected,
@@ -2317,13 +2851,7 @@ async fn process_room_once(
             );
             let stop_cmd = uuid::Uuid::new_v4().to_string();
             let _ = t3.stop_room_thread(&thread_id, &stop_cmd).await;
-            store.set_message_state(
-                &agent.cfg.domain,
-                &agent.cfg.actor,
-                room_id,
-                &msg.id,
-                MessageState::Dropped,
-            );
+            post_no_answer_notice_once(agent, room_id, msg, store).await;
             return true;
         }
 
@@ -2331,6 +2859,63 @@ async fn process_room_once(
             return true;
         }
     }
+}
+
+/// Finding D: post a single coarse status message (without any internal cause
+/// or approval detail) when a turn fails, times out, or produces nothing.
+async fn post_no_answer_notice_once(
+    agent: &Arc<OpenedAgent>,
+    room_id: &str,
+    msg: &MessageRow,
+    store: &Arc<BridgeStore>,
+) {
+    let notice_id = deterministic_ulid(
+        u64::try_from(msg.created_at_ms.max(0))
+            .unwrap_or(0)
+            .saturating_add(3),
+        META_KIND_NO_ANSWER,
+        &agent.cfg.domain,
+        &agent.cfg.actor,
+        room_id,
+        &msg.id,
+    );
+    let now = now_ms() as i64;
+    let meta = json!({ "kind": META_KIND_NO_ANSWER });
+    let a_post = Arc::clone(agent);
+    let rid_post = room_id.to_owned();
+    let src_id = msg.id.clone();
+    let author_post = msg.author_actor.clone();
+
+    let _ = tokio::task::spawn_blocking(move || {
+        a_post.sync_windows_only(Duration::from_secs(2));
+        if !a_post.is_active_allowed_member(&rid_post) {
+            return Ok(false);
+        }
+        let existing = a_post.room_messages(&rid_post);
+        if has_existing_final_reply(&existing, &a_post.cfg.actor, &src_id)
+            || has_existing_no_answer_notice(&existing, &a_post.cfg.actor, &src_id)
+        {
+            return Ok(true);
+        }
+        a_post.post_agent_message(
+            &rid_post,
+            &notice_id,
+            Some(&src_id),
+            Some(&author_post),
+            NO_ANSWER_NOTICE,
+            Some(meta),
+            now,
+        )
+    })
+    .await;
+
+    store.set_message_state(
+        &agent.cfg.domain,
+        &agent.cfg.actor,
+        room_id,
+        &msg.id,
+        MessageState::Dropped,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2346,24 +2931,12 @@ async fn post_completed_answer(
     store: &Arc<BridgeStore>,
 ) {
     let Some(raw_reply) = inspected.assistant_reply_for(run_id, t3_message_id) else {
-        store.set_message_state(
-            &agent.cfg.domain,
-            &agent.cfg.actor,
-            room_id,
-            &msg.id,
-            MessageState::Dropped,
-        );
+        post_no_answer_notice_once(agent, room_id, msg, store).await;
         return;
     };
     let bounded_reply = truncate_reply(raw_reply, config.max_reply_bytes);
     if bounded_reply.trim().is_empty() {
-        store.set_message_state(
-            &agent.cfg.domain,
-            &agent.cfg.actor,
-            room_id,
-            &msg.id,
-            MessageState::Dropped,
-        );
+        post_no_answer_notice_once(agent, room_id, msg, store).await;
         return;
     }
 
@@ -2392,7 +2965,7 @@ async fn post_completed_answer(
     let result = tokio::task::spawn_blocking(move || {
         // Final sync & check right before posting: drop answer if removed,
         // archived, role lost, or another bridge already answered.
-        let _ = a_post.sync_ready(Duration::from_secs(2));
+        a_post.sync_windows_only(Duration::from_secs(2));
         if !a_post.is_active_allowed_member(&rid_post) {
             return Ok(false);
         }
