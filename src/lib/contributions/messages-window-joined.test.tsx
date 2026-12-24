@@ -37,7 +37,7 @@ const ADDRESS = "matrix:roomid/pier:h";
 const THREAD = "thread-0";
 
 const GATE = readFileSync(
-  resolve(import.meta.dirname, "../../../src-tauri/crates/keeper/src/window_gate.rs"),
+  resolve(import.meta.dirname, "../../../src-tauri/crates/keeper/src/window_gate/messages.rs"),
   "utf8",
 );
 const granted = (list: string) =>
