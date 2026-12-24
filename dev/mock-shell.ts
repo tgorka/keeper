@@ -196,6 +196,7 @@ import { connectionsMockHandlers } from "./connections-fixture";
 import photoFixture from "./fixtures/agent-photo.png";
 import photoThumbnail from "./fixtures/agent-photo-thumbnail.png";
 import { leftOutMockHandlers } from "./left-out-fixture";
+import { liveFileCall, liveFileWatch } from "./live-file-fixture";
 import { logsHandlers } from "./logs-fixture";
 // Nixi's picture (story 100.4): an SVG from her home, served by Vite here as
 // keeper-file:// serves it in the app — an `<img>` source, never inlined. The
@@ -11093,6 +11094,10 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     if (operation.startsWith("calendar.")) {
       return calendarCall(operation, payload.input) ?? Promise.reject(unknownOperation());
     }
+    if (operation.startsWith("files.live_")) {
+      const liveAnswer = liveFileCall(operation, payload.input);
+      return liveAnswer !== undefined ? liveAnswer : Promise.reject(unknownOperation());
+    }
     if (operation.startsWith("rooms.")) {
       return roomsCall(operation, payload.input) ?? Promise.reject(unknownOperation());
     }
@@ -11121,6 +11126,18 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
           coreWatches.set(coreWatchSeq, () => void riverFake.cancel(riverId));
           return coreWatchSeq;
         });
+    }
+    if (operation === "files.live_follow") {
+      const channel = payload.channel as MockChannel<CoreFrame>;
+      coreWatchSeq += 1;
+      const id = coreWatchSeq;
+      let seq = 0;
+      const stop = liveFileWatch(payload.input, (output) => {
+        seq += 1;
+        channel.onmessage?.({ type: "event", seq, output });
+      });
+      coreWatches.set(id, stop);
+      return Promise.resolve(id);
     }
     if (operation === "rooms.follow") {
       const channel = payload.channel as MockChannel<CoreFrame>;
