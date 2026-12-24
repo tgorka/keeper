@@ -160,7 +160,18 @@ impl Files {
         roles
             .check()
             .map_err(|refused| FilesError::PathRefused(refused.to_string()))?;
-        self.local.set_roles(drive, roles)
+        let before = self.local.roles(drive)?;
+        // Before the roles: what stays on this device stays, whatever follows.
+        self.keep_former_zone(drive, &before, roles)?;
+        // Each folder named anew means what is there now, and not what was
+        // there once (`Files::follow_places`).
+        let chosen: Vec<String> = roles
+            .0
+            .values()
+            .filter(|folder| !before.0.values().any(|was| was == *folder))
+            .cloned()
+            .collect();
+        self.local.set_roles_anew(drive, roles, &chosen)
     }
 
     /// [`Files::set_roles`], then the pins: the defaults when the drive has
@@ -403,10 +414,8 @@ impl Files {
     /// write-back never sends it, asked of the same predicate write-back's
     /// walk asks (`writeback::DeviceOnly`).
     fn waiting_or_scratch(&self, drive: &str, subpath: &str) -> EntryStatus {
-        match self.local.roles(drive) {
-            Ok(roles) if crate::writeback::DeviceOnly::of(&roles).holds(subpath, false) => {
-                EntryStatus::Scratch
-            }
+        match self.device_only(drive) {
+            Ok(device_only) if device_only.holds(subpath, false) => EntryStatus::Scratch,
             Ok(_) => EntryStatus::Waiting,
             Err(_) => EntryStatus::Unknown,
         }

@@ -190,6 +190,13 @@ async fn held_moved() -> Result<(), IpcError> {
         })
 }
 
+/// What [`spawn_round_driver`] calls when the held drives are others than
+/// before, a role that followed its folder among them (D-100).
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub(crate) fn held_differ(app: &tauri::AppHandle) {
+    roles_changed(app);
+}
+
 fn roles_changed(app: &tauri::AppHandle) {
     crate::notes_vault::refresh(app);
     crate::sessions_root::refresh(app);
@@ -298,7 +305,7 @@ pub async fn files_set_release_mode(
 /// In daemon mode keeperd runs every drive's rounds (`keeper-daemon`'s
 /// `drives`): the window starts none, and answers `false`.
 #[cfg_attr(not(desktop), allow(dead_code))]
-pub fn spawn_round_driver() -> bool {
+pub fn spawn_round_driver(changed: impl Fn() + Send + 'static) -> bool {
     if crate::hq_ipc::in_daemon_mode() {
         tracing::info!(
             "files: keeper's background service runs the drives' rounds; the window starts none"
@@ -306,6 +313,7 @@ pub fn spawn_round_driver() -> bool {
         return false;
     }
     tauri::async_runtime::spawn(async move {
+        let mut held = None;
         loop {
             tokio::time::sleep(ROUND_POLL).await;
             let Some(hq) = crate::hq_ipc::service() else {
@@ -338,6 +346,16 @@ pub fn spawn_round_driver() -> bool {
                 if let Ok(Err(error)) = ran {
                     tracing::debug!(%error, "files: a round's pins and release did not run");
                 }
+            }
+            // A role follows its folder when that is moved on another device
+            // (D-100), and what reads the drive by its roles looks again, as it
+            // does when the background service names other drives.
+            let now = tauri::async_runtime::spawn_blocking(crate::files_drives::held).await;
+            if let Ok(now) = now {
+                if held.as_ref().is_some_and(|before| *before != now) {
+                    changed();
+                }
+                held = Some(now);
             }
         }
     });
