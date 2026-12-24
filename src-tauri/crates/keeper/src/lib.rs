@@ -119,14 +119,8 @@ mod org_models;
 mod providers_ipc;
 #[cfg(desktop)]
 mod quitting;
-mod recorder;
-// Audio on Linux: the microphone and the computer's sound through GStreamer.
-#[cfg(target_os = "linux")]
-mod recorder_linux;
 // Dictation on Linux: the microphone for as long as a person speaks a draft (story 2.7).
 mod dictation_ipc;
-#[cfg(target_os = "linux")]
-mod dictation_linux;
 // Audio recording as the river map asks for it: setup, start, pause, resume.
 mod recording_audio;
 // The `keeper-recording://` asset scheme (Story 42.4). Desktop-only for the same
@@ -264,6 +258,8 @@ mod core_ipc;
 // D1.3): resolved through `link.resolve` as the person, then only navigated
 // to; on every target, as the deep link is.
 mod link_ipc;
+// `window.show` delivery to keeper's main window (CV/AD-7).
+mod window_show_ipc;
 // The logs of the person's devices, for keeper's app window alone (D-94).
 mod log_ipc;
 // A node of the river map in its own keeper window (journey E02 S4, RJ/AD-8):

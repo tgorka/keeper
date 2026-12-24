@@ -9,6 +9,7 @@ import { lazy, type ReactNode, Suspense, useEffect } from "react";
 import type { ListedFile } from "@/components/graph-journey/drive-icons";
 import type { JourneyShell, WindowFileDropEvent } from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
+import { provideDictationCapture } from "@/components/voice/dictation-sound";
 import { JourneyView, type JourneyViewProps } from "@/lib/contributions/journey-view";
 import { logFailure } from "@/lib/failure";
 import {
@@ -47,6 +48,11 @@ const LeafViewer = lazy(() =>
   import("@/components/graph-journey/leaf-viewer").then((module) => ({
     default: module.LeafViewer,
   })),
+);
+
+// keeper hears a dictation itself; the river in a browser is given no microphone.
+provideDictationCapture(async (options) =>
+  (await import("@/components/voice/dictation-capture")).startDictationCapture(options),
 );
 
 const OpenFileWorkspace = lazy(() => import("@/components/workspace/open-file-workspace"));

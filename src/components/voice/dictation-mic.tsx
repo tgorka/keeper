@@ -29,10 +29,10 @@ import {
   DICTATION_LIMIT_SENTENCE,
   DICTATION_NOTHING_HEARD_SENTENCE,
   type DictationCaptureSession,
+  dictationCapture,
   microphoneSentence,
   type StartDictationCapture,
-  startDictationCapture,
-} from "./dictation-capture";
+} from "./dictation-sound";
 
 export { insertDictatedText, type SelectionRange } from "./dictation-insert";
 
@@ -102,7 +102,7 @@ export function DictationMic({
   language: controlledLanguage,
   disabled = false,
   compact = false,
-  capture = startDictationCapture,
+  capture = dictationCapture() ?? undefined,
   className,
 }: DictationMicProps) {
   const isLinux = usePlatformStore((s) => s.desktop?.chord === "linux");
@@ -158,7 +158,7 @@ export function DictationMic({
   const handleStart = useCallback(async () => {
     // Re-entrant second start while already starting, recording, or transcribing
     // never opens a second microphone stream.
-    if (disabled || phaseRef.current !== "idle") {
+    if (disabled || capture === undefined || phaseRef.current !== "idle") {
       return;
     }
     const runId = runIdRef.current + 1;
@@ -253,7 +253,7 @@ export function DictationMic({
   );
   stopRef.current = handleStop;
 
-  if (!isLinux) {
+  if (!isLinux || capture === undefined) {
     return null;
   }
 

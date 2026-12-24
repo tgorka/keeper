@@ -22956,15 +22956,12 @@
                 ]
               },
               "workflow": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/WorkflowJobAnswer"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "Structured workflow metadata when the job is a `workflow.run` or carries a\n`docs/jobs.md` workflow note."
+                "additionalProperties": true,
+                "description": "A workflow run's step, question and result.",
+                "type": [
+                  "object",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -23114,146 +23111,6 @@
               "ok",
               "code",
               "error"
-            ],
-            "type": "object"
-          },
-          "WorkflowJobAnswer": {
-            "additionalProperties": false,
-            "description": "Structured workflow progress, question and result for a `workflow.run` job.",
-            "properties": {
-              "links": {
-                "items": {
-                  "$ref": "#/$defs/WorkflowJobLinkAnswer"
-                },
-                "type": "array"
-              },
-              "proposals": {
-                "items": {
-                  "$ref": "#/$defs/WorkflowJobProposalAnswer"
-                },
-                "type": "array"
-              },
-              "question": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/WorkflowJobQuestionAnswer"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "runId": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "state": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "step": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "summary": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "url": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "version": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "workflowName": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "type": "object"
-          },
-          "WorkflowJobLinkAnswer": {
-            "additionalProperties": false,
-            "description": "A safe link produced in a `workflow.run` job's inline result.",
-            "properties": {
-              "href": {
-                "type": "string"
-              },
-              "kind": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "label": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "label",
-              "href"
-            ],
-            "type": "object"
-          },
-          "WorkflowJobProposalAnswer": {
-            "additionalProperties": false,
-            "description": "A proposal referenced by a `workflow.run` job's inline result.",
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "kind": {
-                "type": "string"
-              },
-              "summary": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "id",
-              "kind"
-            ],
-            "type": "object"
-          },
-          "WorkflowJobQuestionAnswer": {
-            "additionalProperties": false,
-            "description": "A pending question reported in a `workflow.run` job's note.",
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "prompt": {
-                "type": "string"
-              },
-              "url": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "id",
-              "prompt"
             ],
             "type": "object"
           }
@@ -23507,15 +23364,12 @@
                 ]
               },
               "workflow": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/WorkflowJobAnswer"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "Structured workflow metadata when the job is a `workflow.run` or carries a\n`docs/jobs.md` workflow note."
+                "additionalProperties": true,
+                "description": "A workflow run's step, question and result.",
+                "type": [
+                  "object",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -23609,146 +23463,6 @@
             "required": [
               "actorId",
               "client"
-            ],
-            "type": "object"
-          },
-          "WorkflowJobAnswer": {
-            "additionalProperties": false,
-            "description": "Structured workflow progress, question and result for a `workflow.run` job.",
-            "properties": {
-              "links": {
-                "items": {
-                  "$ref": "#/$defs/WorkflowJobLinkAnswer"
-                },
-                "type": "array"
-              },
-              "proposals": {
-                "items": {
-                  "$ref": "#/$defs/WorkflowJobProposalAnswer"
-                },
-                "type": "array"
-              },
-              "question": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/WorkflowJobQuestionAnswer"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "runId": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "state": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "step": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "summary": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "url": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "version": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "workflowName": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "type": "object"
-          },
-          "WorkflowJobLinkAnswer": {
-            "additionalProperties": false,
-            "description": "A safe link produced in a `workflow.run` job's inline result.",
-            "properties": {
-              "href": {
-                "type": "string"
-              },
-              "kind": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "label": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "label",
-              "href"
-            ],
-            "type": "object"
-          },
-          "WorkflowJobProposalAnswer": {
-            "additionalProperties": false,
-            "description": "A proposal referenced by a `workflow.run` job's inline result.",
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "kind": {
-                "type": "string"
-              },
-              "summary": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "id",
-              "kind"
-            ],
-            "type": "object"
-          },
-          "WorkflowJobQuestionAnswer": {
-            "additionalProperties": false,
-            "description": "A pending question reported in a `workflow.run` job's note.",
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "prompt": {
-                "type": "string"
-              },
-              "url": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "id",
-              "prompt"
             ],
             "type": "object"
           }
@@ -30472,6 +30186,119 @@
       "wire_forbid": [],
       "wire_gate": false,
       "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "window",
+          "show"
+        ]
+      },
+      "concise": [],
+      "effect": "present",
+      "id": "window.show",
+      "input": {
+        "$defs": {
+          "WirePair": {
+            "additionalProperties": false,
+            "description": "A `(server, domain)` pair (SR-7): never a bare domain name.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`window.show`'s input (CV/AD-7): one domain (`target`) and **exactly one**\nof `node`, `path`, `search` or `cypher`.",
+        "properties": {
+          "cypher": {
+            "description": "A read-only openCypher query to place in the composer and run for\n`target`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node": {
+            "description": "A graph node id in `target` to show in the window.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "A plain relative file or folder path in one of `target`'s drives.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "search": {
+            "description": "Plain search text to put into the search bar for `target` (data only;\nnever run as a bar command).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/WirePair",
+            "description": "The domain to show in keeper's window (`{ server, domain }`)."
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "WindowShowInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "WindowShowStatus": {
+            "description": "What `window.show` answers: always `\"shown\"`, never a title, count, row or\nwhether the window came forward.",
+            "enum": [
+              "shown"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`window.show`'s one output (C3-REQ-07, CV/AD-7): `{\"status\":\"shown\"}` alone.",
+        "properties": {
+          "status": {
+            "$ref": "#/$defs/WindowShowStatus"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "WindowShowOutput",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "show one node, file path, plain search or read-only Cypher query of a domain in keeper's window; answers only shown and returns no data",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": true
     },
     {
       "cli": {

@@ -9,6 +9,7 @@ command_domain! {
         core_ipc::core_cancel,
         core_ipc::core_describe,
         link_ipc::link_listen,
+        window_show_ipc::window_show_listen,
         journey_window::journey_open_window,
         journey_window::journey_hold_close,
         journey_window::journey_close,

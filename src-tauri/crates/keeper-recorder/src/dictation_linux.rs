@@ -14,7 +14,7 @@ use gstreamer::prelude::*;
 use crate::recorder_linux::{within, Pulse, SoundServer};
 
 /// The most one dictation holds: a minute, as `companion.transcribe` takes it.
-const MOST_BYTES: usize = keeper_companion_api::SPEECH_MAX_PCM16_BYTES;
+pub const MOST_BYTES: usize = 60 * 16_000 * 2;
 /// How long the microphone may take to give its first sound.
 const FIRST_SOUND: Duration = Duration::from_secs(4);
 /// How long one step may hold the person up: opening, with its first sound, or closing.
@@ -135,7 +135,7 @@ struct Active {
 
 /// keeper's one dictation: at most one microphone is open at a time.
 #[derive(Default)]
-pub(crate) struct Dictation {
+pub struct Dictation {
     active: Mutex<Option<Active>>,
     /// Counts starts and cancellations: a microphone that opened for a start nobody waits
     /// for any more is let go at once.
@@ -148,7 +148,7 @@ impl Dictation {
     }
 
     /// Open the microphone for `window`, in place of one the same window left open.
-    pub(crate) async fn start(
+    pub async fn start(
         self: Arc<Self>,
         window: String,
         server: Arc<dyn SoundServer>,
@@ -180,7 +180,7 @@ impl Dictation {
     }
 
     /// End dictation `id`: the microphone is let go before its sound is given.
-    pub(crate) async fn stop(&self, id: u64) -> Result<Vec<u8>, String> {
+    pub async fn stop(&self, id: u64) -> Result<Vec<u8>, String> {
         let taken = self.active().take_if(|one| one.id == id);
         let taken = taken.ok_or_else(|| NOT_LISTENING.to_owned())?;
         within(CLOSE_WAIT, move || taken.microphone.close())
@@ -189,14 +189,14 @@ impl Dictation {
     }
 
     /// Give up dictation `id` and what it heard.
-    pub(crate) fn cancel(&self, id: u64) {
+    pub fn cancel(&self, id: u64) {
         let taken = self.active().take_if(|one| one.id == id);
         let_go(taken);
     }
 
     /// `window` went away or out of sight: nothing listens for it any longer, nor will a
     /// microphone that is still opening.
-    pub(crate) fn window_gone(&self, window: &str) {
+    pub fn window_gone(&self, window: &str) {
         let taken = {
             let mut active = self.active();
             if active.as_ref().is_some_and(|one| one.window != window) {
@@ -217,12 +217,12 @@ fn let_go(taken: Option<Active>) {
 }
 
 /// The process's dictation, and the machine's sound.
-pub(crate) fn dictation() -> &'static Arc<Dictation> {
+pub fn dictation() -> &'static Arc<Dictation> {
     static ONE: std::sync::OnceLock<Arc<Dictation>> = std::sync::OnceLock::new();
     ONE.get_or_init(Arc::default)
 }
 
-pub(crate) fn machine() -> Arc<dyn SoundServer> {
+pub fn machine() -> Arc<dyn SoundServer> {
     Arc::new(Pulse)
 }
 

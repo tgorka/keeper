@@ -25,7 +25,9 @@ pub use catalogue::{
     ProposalDecided, SettingsAnswer, SettingsChange, WirePair, WriteModeName,
 };
 pub use window::{
-    WindowCall, WindowCalled, WindowDone, WindowEnd, WindowError, WindowItem, WindowItems,
-    WindowNext, WindowSubscribe, WindowSubscribed, WindowUnsubscribe, WINDOW_MODULE,
-    WINDOW_OPERATIONS,
+    refuse_show_input, validate_show_input, WindowCall, WindowCalled, WindowDone, WindowEnd,
+    WindowError, WindowItem, WindowItems, WindowNext, WindowShowBy, WindowShowEvent,
+    WindowShowInput, WindowShowKind, WindowShowOutput, WindowShowStatus, WindowSubscribe,
+    WindowSubscribed, WindowUnsubscribe, SHOW_MAX_CYPHER_BYTES, SHOW_MAX_NODE_BYTES,
+    SHOW_MAX_PATH_BYTES, SHOW_MAX_SEARCH_CHARS, WINDOW_MODULE, WINDOW_OPERATIONS, WINDOW_SHOW,
 };

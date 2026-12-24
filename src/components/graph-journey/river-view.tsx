@@ -91,6 +91,12 @@ import type {
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
+import {
+  agentShown,
+  registerRiverShowHost,
+  takePendingRiverRestore,
+  type WindowShowEvent,
+} from "@/lib/links/agent-show-river";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { useRequestedPlace } from "@/lib/places/requested-place";
@@ -211,7 +217,7 @@ import {
 import { type KeptTops, NO_TOPS, RiverStoneFace } from "./river-stone-face";
 import { SearchBar, type SearchBarHandle } from "./search-bar";
 import { answerTitle, foundIn, hitTitle, SEARCH_STONE, SEARCH_STONE_VM } from "./search-found";
-import type { SearchQuestion } from "./search-question";
+import { NO_QUESTION, type SearchQuestion } from "./search-question";
 import { useBarRoom } from "./search-room";
 import type { JourneyShell } from "./shell-port";
 import { LaterSpike } from "./spike-later";
@@ -220,7 +226,7 @@ import type { TopicAsk, TopicState } from "./topics";
 import { type Ambience, useAmbience } from "./use-ambience";
 import { type Finder, type FinderHit, useFinder } from "./use-finder";
 import type { Inspector } from "./use-inspector";
-import { domainOf, type RiverFocus, useRiver } from "./use-river";
+import { domainOf, type RiverFocus, type RiverRequest, useRiver } from "./use-river";
 import { type SearchAnswer, type SearchState, useCypherHelp, useSearch } from "./use-search";
 import type { VariantActs } from "./variant-entries";
 import { LaterRiverRipples, LaterWaterLayer } from "./water-later";
@@ -1389,10 +1395,12 @@ export function journeyFocusOf(target: LinkTargetVm | null): RiverFocus | null {
  * once, whether it arrived while the view was mounted or opened the view (D1.3's hand-off).
  */
 let followedLinks = 0;
+let followedAgentShow = 0;
 
-/** Test-only: forget which opened links were followed. */
+/** Test-only: forget which opened links and agent shows were followed. */
 export function resetFollowedLinksForTest(): void {
   followedLinks = 0;
+  followedAgentShow = 0;
 }
 
 /** Where the app window's map was when another view of keeper took its place, to go on from there. */
@@ -2641,6 +2649,114 @@ export default function RiverView({
     follow(openedLinkStore.getState());
     return openedLinkStore.subscribe(follow);
   }, [detached, failures, goTo, initial.count]);
+
+  // Agent `window.show` (CV/AD-7): snapshot/restore the person's place and apply node/search/cypher
+  // events in keeper's window without moving focus or piling up windows.
+  interface AgentRiverSnap {
+    request: RiverRequest;
+    bankOffset: number;
+    selection: Selection | null;
+    searchQuestion: SearchQuestion | null;
+    openLeaf: {
+      node: GraphRiverNodeVm;
+      place: Place;
+      path: readonly GraphRiverNodeVm[];
+      returnTo: HTMLElement | null;
+    } | null;
+  }
+  const agentShowRef = useRef({
+    shown,
+    bankOffset: river.bankOffset,
+    selection,
+    searching,
+    searchQuestion: search.question,
+    openLeaf,
+    atlas,
+    revisit: river.revisit,
+    ask: search.ask,
+    endSearch: search.end,
+  });
+  agentShowRef.current = {
+    shown,
+    bankOffset: river.bankOffset,
+    selection,
+    searching,
+    searchQuestion: search.question,
+    openLeaf,
+    atlas,
+    revisit: river.revisit,
+    ask: search.ask,
+    endSearch: search.end,
+  };
+  useEffect(() => {
+    if (detached) return;
+    const restore = (raw: unknown) => {
+      const snap = raw as AgentRiverSnap | null;
+      if (snap === null) return;
+      const cur = agentShowRef.current;
+      if (snap.searchQuestion !== null) cur.ask(snap.searchQuestion);
+      else cur.endSearch();
+      setOpenLeaf(snap.openLeaf);
+      leafDraftsStore
+        .getState()
+        .setOpenLeaf(
+          snap.openLeaf === null
+            ? null
+            : { node: snap.openLeaf.node, place: snap.openLeaf.place, path: snap.openLeaf.path },
+        );
+      setSelection(snap.selection);
+      void cur.revisit(snap.request, snap.bankOffset);
+    };
+    const unregister = registerRiverShowHost({
+      snapshot: (): AgentRiverSnap => {
+        const cur = agentShowRef.current;
+        return {
+          request: cur.shown,
+          bankOffset: cur.bankOffset,
+          selection: cur.selection,
+          searchQuestion: cur.searching ? cur.searchQuestion : null,
+          openLeaf: cur.openLeaf,
+        };
+      },
+      restore,
+    });
+    const pending = takePendingRiverRestore();
+    if (pending !== null) restore(pending);
+    const applyShow = (active: WindowShowEvent | null) => {
+      if (active === null || active.seq <= followedAgentShow) return;
+      if (active.kind === "path") return;
+      followedAgentShow = active.seq;
+      const cur = agentShowRef.current;
+      setOpenLeaf(null);
+      leafDraftsStore.getState().setOpenLeaf(null);
+      if (active.kind === "node") {
+        setSelection(null);
+        const next: RiverFocus = {
+          server: active.server === "" ? null : active.server,
+          domain: active.domain,
+          node: active.node,
+        };
+        openedNode.current = { ...next, failures: failures() };
+        goTo(next);
+        return;
+      }
+      const matched = cur.atlas?.drives.find(
+        (d) => d.domain === active.domain && (active.server === "" || d.server === active.server),
+      );
+      const drives = [matched ? driveKey(matched) : `${active.server} ${active.domain}`];
+      if (active.kind === "search") {
+        cur.ask({ ...NO_QUESTION, how: "best", text: active.query, drives, literal: true });
+      } else {
+        cur.ask({ ...NO_QUESTION, how: "cypher", text: active.query, drives });
+      }
+    };
+    applyShow(agentShown.getState().active);
+    const unsub = agentShown.subscribe((state) => applyShow(state.active));
+    return () => {
+      unregister();
+      unsub();
+    };
+  }, [detached, failures, goTo]);
 
   // A row picked, a filter or a search begun after a link was opened is the later choice: the map may
   // still arrive, but the link's note is not selected over it. What stood there before is not one.

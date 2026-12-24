@@ -4179,7 +4179,6 @@ dependencies = [
  "fluidaudio-rs",
  "fs4",
  "futures-core",
- "gstreamer",
  "gtk",
  "keeper-a2ui",
  "keeper-a2ui-api",
@@ -4209,6 +4208,7 @@ dependencies = [
  "keeper-oidc",
  "keeper-paths",
  "keeper-ports",
+ "keeper-recorder",
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
@@ -5114,6 +5114,20 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "keeper-recorder"
+version = "0.14.4"
+dependencies = [
+ "chrono",
+ "dirs 6.0.0",
+ "gstreamer",
+ "keeper-core",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
