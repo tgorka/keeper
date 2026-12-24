@@ -974,6 +974,20 @@ fn a_lost_answer_is_asked_for_again() {
     assert_eq!(world.server.events().len(), before + 1);
 }
 
+/// A server still at work on the change when it is asked again says that its
+/// outcome is not resolved: that refuses nothing, and its receipt is waited for.
+#[test]
+fn a_change_the_server_is_still_at_work_on_is_waited_for() {
+    let world = World::new();
+    let runner = world.runner(&[&world.code]);
+    let before = world.server.events().len();
+    runner.replica.slow_next(Duration::from_millis(400));
+    let report = runner.done(&world, &world.list(&[world.put("a", b"a")]));
+    assert_eq!(report.added, 1);
+    assert_eq!(world.server.events().len(), before + 1);
+    assert_eq!(world.holds(), holds(&[("a", b"a")]));
+}
+
 /// Its mode is part of a file, a file of nothing is a file, and two files of
 /// one content travel once.
 #[test]
