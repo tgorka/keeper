@@ -6,18 +6,28 @@
  * - C4-REQ-04: Partial failures name every item that did not arrive.
  * - C4-REQ-05 & INV-1: Multiple drives ask the person to choose and never cross domains.
  */
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
+import type { ConnectionChange } from "@/lib/ipc/gen/ConnectionChange";
+import type { ConnectionDocumentVm } from "@/lib/ipc/gen/ConnectionDocumentVm";
+import type { ConnectionRefusedVm } from "@/lib/ipc/gen/ConnectionRefusedVm";
+import type { ConnectionsVm } from "@/lib/ipc/gen/ConnectionsVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
+import {
+  connectionFixture,
+  connectionsFixture,
+  documentFixture,
+  followingFixture,
+} from "@/test/connections-fixture";
 import type { Atlas } from "./atlas";
 import { InboxDropDialog } from "./inbox-drop-dialog";
 import { hitDropTarget } from "./inbox-drop-resolve";
 import type { PlaceVm } from "./places/contract";
-import type { JourneyFilesShell, WindowFileDropEvent } from "./shell-port";
+import type { JourneyConnectionsShell, JourneyFilesShell, WindowFileDropEvent } from "./shell-port";
 import { type InboxDropRequest, useInboxDrop } from "./use-inbox-drop";
 
 const ALPHA: DomainVm = { server: "https://hq.example", domain: "alpha" };
@@ -397,24 +407,33 @@ describe("InboxDropDialog", () => {
     ]);
   });
 
-  it("puts a dropped web address (including Google Docs) into inbox/new with target stone (C4-REQ-01, C4-REQ-03)", async () => {
+  it("puts a dropped ordinary web address (or published Google Form) into inbox/new without a follow question (C4-REQ-01, C4-REQ-03)", async () => {
     const { client, edits } = makeInboxClient();
     const onClose = vi.fn();
+    const connectionsShell: JourneyConnectionsShell = {
+      subscribe: vi.fn(async () => "s1"),
+      unsubscribe: vi.fn(async () => undefined),
+      change: vi.fn(async () => null),
+      leadToNewGoogleConnection: vi.fn(() => true),
+    };
     render(
       <InboxDropDialog
         request={{
           kind: "address",
-          address: "https://docs.google.com/document/d/1xyz/edit",
-          defaultTitle: "docs.google.com — 1xyz",
+          address: "https://docs.google.com/forms/d/e/1FAIpQLSe/viewform",
+          defaultTitle: "docs.google.com — viewform",
           targetTitle: "Projects",
           places: [{ drive: ALPHA, id: "n-alpha-projects" }],
         }}
         client={client}
+        connectionsShell={connectionsShell}
         onClose={onClose}
         onDone={vi.fn()}
       />,
     );
 
+    expect(screen.queryByRole("button", { name: "Follow" })).toBeNull();
+    expect(connectionsShell.subscribe).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Add to inbox" }));
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(edits).toEqual([
@@ -428,8 +447,8 @@ describe("InboxDropDialog", () => {
           target: {
             kind: "new",
             node_kind: "Resource",
-            title: "docs.google.com — 1xyz",
-            address: "https://docs.google.com/document/d/1xyz/edit",
+            title: "docs.google.com — viewform",
+            address: "https://docs.google.com/forms/d/e/1FAIpQLSe/viewform",
           },
         },
       },
@@ -444,6 +463,430 @@ describe("InboxDropDialog", () => {
         },
       },
     ]);
+  });
+});
+
+function makeGoogleDoc(more: Partial<ConnectionDocumentVm> = {}): ConnectionDocumentVm {
+  return documentFixture({
+    provider: "google",
+    account: "ada",
+    secret: "op://connections/ada",
+    include: ["contacts", "folder:1existing"],
+    branch: null,
+    direction: "both",
+    every: "1h",
+    runner: "runner-1",
+    target: "files/papers",
+    keepDays: null,
+    trusted: true,
+    ...more,
+  });
+}
+
+function makeConnectionsHarness(initial: ConnectionsVm) {
+  let listener: ((vm: ConnectionsVm) => void) | null = null;
+  const change = vi.fn<
+    (domain: string, change: ConnectionChange) => Promise<ConnectionRefusedVm | null>
+  >(async () => null);
+  const leadToNewGoogleConnection = vi.fn(() => true);
+  const shell: JourneyConnectionsShell = {
+    subscribe: vi.fn(async (onVm) => {
+      listener = onVm;
+      onVm(structuredClone(initial));
+      return "sub-1";
+    }),
+    unsubscribe: vi.fn(async () => undefined),
+    change,
+    leadToNewGoogleConnection,
+  };
+  return {
+    shell,
+    change,
+    leadToNewGoogleConnection,
+    emit(next: ConnectionsVm) {
+      act(() => listener?.(structuredClone(next)));
+    },
+  };
+}
+
+describe("InboxDropDialog Google address follow (Story 4.2: C4-REQ-06..08)", () => {
+  it("asks to follow or keep a link; keeping a link matches 4.1 behavior", async () => {
+    const { client, edits } = makeInboxClient();
+    const doc = makeGoogleDoc();
+    const harness = makeConnectionsHarness(
+      connectionsFixture(
+        followingFixture("alpha", [connectionFixture({ name: "papers", document: doc })]),
+      ),
+    );
+    const onClose = vi.fn();
+    render(
+      <InboxDropDialog
+        request={{
+          kind: "address",
+          address: "https://docs.google.com/document/d/1xyzDoc/edit",
+          defaultTitle: "docs.google.com — 1xyzDoc",
+          targetTitle: "Projects",
+          places: [{ drive: ALPHA, id: "n-alpha-projects" }],
+        }}
+        client={client}
+        connectionsShell={harness.shell}
+        onClose={onClose}
+        onDone={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/Recognised Google Docs document/)).toBeVisible();
+    expect(screen.getByText(/Google's own picker must still allow this file/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Keep a link" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(harness.change).not.toHaveBeenCalled();
+    expect(edits).toHaveLength(2);
+    expect(edits[0]?.edit).toMatchObject({
+      target: { address: "https://docs.google.com/document/d/1xyzDoc/edit" },
+    });
+  });
+
+  it("follows in a single Google connection, waits for server confirmation, and displays picker notice", async () => {
+    const { client } = makeInboxClient();
+    const doc = makeGoogleDoc();
+    const harness = makeConnectionsHarness(
+      connectionsFixture(
+        followingFixture("alpha", [connectionFixture({ name: "papers", document: doc })]),
+      ),
+    );
+    let resolveChange: ((value: ConnectionRefusedVm | null) => void) | null = null;
+    harness.change.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveChange = resolve;
+        }),
+    );
+    const onDone = vi.fn();
+    render(
+      <InboxDropDialog
+        request={{
+          kind: "address",
+          address: "https://docs.google.com/document/d/1xyzDoc/edit",
+          defaultTitle: "docs.google.com — 1xyzDoc",
+          targetTitle: null,
+          places: [{ drive: ALPHA, id: null }],
+        }}
+        client={client}
+        connectionsShell={harness.shell}
+        onClose={vi.fn()}
+        onDone={onDone}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Follow" }));
+    expect(screen.getByRole("status")).toHaveTextContent("Sending to papers");
+    expect(screen.queryByText(/Followed by/)).toBeNull();
+    expect(onDone).not.toHaveBeenCalled();
+
+    expect(harness.change).toHaveBeenCalledWith("alpha", {
+      kind: "replace",
+      name: "papers",
+      was: doc,
+      document: { ...doc, include: ["contacts", "folder:1existing", "file:1xyzDoc"] },
+    });
+
+    // Server resolves RPC with null, but ConnectionsVm still says "Saving…" -> must not claim followed!
+    await act(async () => {
+      resolveChange?.(null);
+    });
+    harness.emit(
+      connectionsFixture(
+        followingFixture("alpha", [
+          connectionFixture({
+            name: "papers",
+            document: { ...doc, include: ["contacts", "folder:1existing", "file:1xyzDoc"] },
+            said: "Saving…",
+          }),
+        ]),
+      ),
+    );
+    expect(screen.getByRole("status")).toHaveTextContent("Waiting for the server to confirm");
+    expect(screen.queryByText(/Followed by/)).toBeNull();
+    expect(onDone).not.toHaveBeenCalled();
+
+    // Server confirms (said: null, current: true, include has file:1xyzDoc).
+    harness.emit(
+      connectionsFixture(
+        followingFixture("alpha", [
+          connectionFixture({
+            name: "papers",
+            document: { ...doc, include: ["contacts", "folder:1existing", "file:1xyzDoc"] },
+            said: null,
+          }),
+        ]),
+      ),
+    );
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Followed by papers (into files/papers).",
+    );
+    expect(
+      screen.getByText(/Google's own picker must still allow this file for papers/),
+    ).toBeVisible();
+    expect(onDone).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets the person choose when several Google connections exist on the drive", async () => {
+    const { client } = makeInboxClient();
+    const papers = makeGoogleDoc({ target: "files/papers" });
+    const letters = makeGoogleDoc({
+      account: "ada-letters",
+      target: "files/letters",
+      secret: null,
+      runner: "runner-2",
+    });
+    const harness = makeConnectionsHarness(
+      connectionsFixture(
+        followingFixture("alpha", [
+          connectionFixture({ name: "papers", document: papers }),
+          connectionFixture({ name: "letters", document: letters }),
+        ]),
+      ),
+    );
+    render(
+      <InboxDropDialog
+        request={{
+          kind: "address",
+          address: "https://drive.google.com/drive/folders/1sharedFolder",
+          defaultTitle: "drive.google.com — 1sharedFolder",
+          targetTitle: null,
+          places: [{ drive: ALPHA, id: null }],
+        }}
+        client={client}
+        connectionsShell={harness.shell}
+        onClose={vi.fn()}
+        onDone={vi.fn()}
+      />,
+    );
+
+    const followBtn = screen.getByRole("button", { name: "Follow" });
+    expect(followBtn).toBeDisabled();
+    fireEvent.click(screen.getByLabelText(/letters/i));
+    expect(followBtn).toBeEnabled();
+    expect(screen.getByText(/runner-2's Google sign-in picker/)).toBeVisible();
+    expect(screen.getByText(/files inside it/)).toBeVisible();
+
+    fireEvent.click(followBtn);
+    await waitFor(() => expect(harness.change).toHaveBeenCalledTimes(1));
+    expect(harness.change).toHaveBeenCalledWith("alpha", {
+      kind: "replace",
+      name: "letters",
+      was: letters,
+      document: { ...letters, include: [...letters.include, "folder:1sharedFolder"] },
+    });
+  });
+
+  it("leads to creating a Google connection with the address kept when the drive has none", () => {
+    const { client } = makeInboxClient();
+    const harness = makeConnectionsHarness(connectionsFixture(followingFixture("alpha", [])));
+    const onClose = vi.fn();
+    render(
+      <InboxDropDialog
+        request={{
+          kind: "address",
+          address: "https://docs.google.com/spreadsheets/d/1sheet_9/edit#gid=0",
+          defaultTitle: "docs.google.com — 1sheet_9",
+          targetTitle: null,
+          places: [{ drive: ALPHA, id: null }],
+        }}
+        client={client}
+        connectionsShell={harness.shell}
+        onClose={onClose}
+        onDone={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/This drive has no Google connection yet/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Connect Google…" }));
+    expect(harness.leadToNewGoogleConnection).toHaveBeenCalledWith({
+      domain: "alpha",
+      provider: "google",
+      include: "file:1sheet_9",
+      address: "https://docs.google.com/spreadsheets/d/1sheet_9/edit#gid=0",
+      googleKind: "file",
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells who may change connections before choosing when the person cannot change them", () => {
+    const { client } = makeInboxClient();
+    const fixed =
+      "Only an owner of this drive changes its connections, and the server says you are none.";
+    const harness = makeConnectionsHarness(
+      connectionsFixture(
+        followingFixture(
+          "alpha",
+          [connectionFixture({ name: "papers", document: makeGoogleDoc() })],
+          {
+            fixed,
+            again: true,
+          },
+        ),
+      ),
+    );
+    render(
+      <InboxDropDialog
+        request={{
+          kind: "address",
+          address: "https://docs.google.com/document/d/1docId/edit",
+          defaultTitle: "docs.google.com — 1docId",
+          targetTitle: null,
+          places: [{ drive: ALPHA, id: null }],
+        }}
+        client={client}
+        connectionsShell={harness.shell}
+        onClose={vi.fn()}
+        onDone={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole("status")).toHaveTextContent(fixed);
+    expect(screen.queryByRole("button", { name: "Follow" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Keep a link" })).toBeEnabled();
+  });
+
+  it("says when the document is already followed and does not add it twice", () => {
+    const { client } = makeInboxClient();
+    const existing = makeGoogleDoc({ include: ["contacts", "file:1docId"] });
+    const harness = makeConnectionsHarness(
+      connectionsFixture(
+        followingFixture("alpha", [connectionFixture({ name: "papers", document: existing })]),
+      ),
+    );
+    render(
+      <InboxDropDialog
+        request={{
+          kind: "address",
+          address: "https://docs.google.com/document/d/1docId/edit",
+          defaultTitle: "docs.google.com — 1docId",
+          targetTitle: null,
+          places: [{ drive: ALPHA, id: null }],
+        }}
+        client={client}
+        connectionsShell={harness.shell}
+        onClose={vi.fn()}
+        onDone={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Already followed by papers (into files/papers).",
+    );
+    expect(screen.queryByRole("button", { name: "Follow" })).toBeNull();
+    expect(harness.change).not.toHaveBeenCalled();
+  });
+
+  it("does not overwrite a concurrent change elsewhere and leaves Keep a link open on server refusal", async () => {
+    const { client, edits } = makeInboxClient();
+    const initialDoc = makeGoogleDoc({ every: "1h" });
+    const changedElsewhere = makeGoogleDoc({ every: "15m" });
+    const harness = makeConnectionsHarness(
+      connectionsFixture(
+        followingFixture("alpha", [connectionFixture({ name: "papers", document: initialDoc })]),
+      ),
+    );
+    harness.change.mockResolvedValue({
+      key: null,
+      sentence:
+        "This connection was changed elsewhere meanwhile. Close the form to see how it stands, and make your change again.",
+    });
+    const onClose = vi.fn();
+    render(
+      <InboxDropDialog
+        request={{
+          kind: "address",
+          address: "https://docs.google.com/document/d/1docRace/edit",
+          defaultTitle: "docs.google.com — 1docRace",
+          targetTitle: null,
+          places: [{ drive: ALPHA, id: null }],
+        }}
+        client={client}
+        connectionsShell={harness.shell}
+        onClose={onClose}
+        onDone={vi.fn()}
+      />,
+    );
+
+    // Someone else edits the connection before the user clicks Follow.
+    harness.emit(
+      connectionsFixture(
+        followingFixture("alpha", [
+          connectionFixture({ name: "papers", document: changedElsewhere }),
+        ]),
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Follow" }));
+    // Must pass the initial snapshot as `was` so Rust detects the concurrent edit.
+    await waitFor(() => expect(harness.change).toHaveBeenCalledTimes(1));
+    expect(harness.change).toHaveBeenCalledWith("alpha", {
+      kind: "replace",
+      name: "papers",
+      was: initialDoc,
+      document: { ...initialDoc, include: [...initialDoc.include, "file:1docRace"] },
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("changed elsewhere meanwhile");
+    // Choice to keep a link stays open after refusal.
+    fireEvent.click(screen.getByRole("button", { name: "Keep a link" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(edits).toHaveLength(1);
+  });
+
+  it("does not claim followed when offline (waiting until online) and leaves Keep a link open", async () => {
+    const { client } = makeInboxClient();
+    const doc = makeGoogleDoc();
+    const harness = makeConnectionsHarness(
+      connectionsFixture(
+        followingFixture("alpha", [connectionFixture({ name: "papers", document: doc })], {
+          current: false,
+        }),
+      ),
+    );
+    harness.change.mockImplementation(async () => {
+      harness.emit(
+        connectionsFixture(
+          followingFixture(
+            "alpha",
+            [
+              connectionFixture({
+                name: "papers",
+                document: { ...doc, include: [...doc.include, "file:1offlineDoc"] },
+                said: "Waiting. It is saved when this device is online.",
+              }),
+            ],
+            { current: false },
+          ),
+        ),
+      );
+      return null;
+    });
+    render(
+      <InboxDropDialog
+        request={{
+          kind: "address",
+          address: "https://docs.google.com/document/d/1offlineDoc/edit",
+          defaultTitle: "docs.google.com — 1offlineDoc",
+          targetTitle: null,
+          places: [{ drive: ALPHA, id: null }],
+        }}
+        client={client}
+        connectionsShell={harness.shell}
+        onClose={vi.fn()}
+        onDone={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Follow" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Waiting. It is saved when this device is online.",
+    );
+    expect(screen.queryByText(/Followed by/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Keep a link" })).toBeEnabled();
   });
 });
 

@@ -29,6 +29,8 @@ import { EVERY_WORDS, PROVIDER_NAME } from "@/lib/connections";
 import type { ConnectionChange } from "@/lib/ipc/gen/ConnectionChange";
 import type { ConnectionDocumentVm } from "@/lib/ipc/gen/ConnectionDocumentVm";
 import type { ConnectionRefusedVm } from "@/lib/ipc/gen/ConnectionRefusedVm";
+import { googlePickerNotice } from "@/lib/sources/google-follow";
+import type { PendingConnectionDraft } from "@/lib/stores/pending-connection";
 
 export const TOKEN_REFUSED =
   "This looks like a token, so keeper did not take it. No secret goes into a connection, only where it is kept, as op://vault/item.";
@@ -166,18 +168,25 @@ const KEEP_HINT: Record<Provider, string> = {
 export interface ConnectionFormProps {
   /** The connection that is changed, or `null` for a new one. */
   of: { name: string; document: ConnectionDocumentVm } | null;
+  /** Optional Google address prefill when led from the inbox with no Google connection yet. */
+  initial?: PendingConnectionDraft;
   shapes: readonly RegExp[];
   /** Why the change was not made; `null` where it was. */
   send(change: ConnectionChange): Promise<ConnectionRefusedVm | null>;
   onClose(): void;
 }
 
-export function ConnectionForm({ of, shapes, send, onClose }: ConnectionFormProps) {
+export function ConnectionForm({ of, initial, shapes, send, onClose }: ConnectionFormProps) {
   const id = useId();
   // What it began with: an answer that comes later does not change what is being typed.
   const [began] = useState(of);
+  const [kept] = useState(initial ?? null);
   const [draft, setDraft] = useState<Draft>(() =>
-    began === null ? EMPTY : draftOf(began.name, began.document),
+    began !== null
+      ? draftOf(began.name, began.document)
+      : kept !== null
+        ? { ...EMPTY, provider: kept.provider, include: kept.include }
+        : EMPTY,
   );
   const [refused, setRefused] = useState<ConnectionRefusedVm | null>(null);
   const [busy, setBusy] = useState(false);
@@ -320,6 +329,11 @@ export function ConnectionForm({ of, shapes, send, onClose }: ConnectionFormProp
         if (!busy) onClose();
       }}
     >
+      {kept !== null && began === null && (
+        <p className="text-muted-foreground text-xs [overflow-wrap:anywhere]">
+          From inbox: {kept.address}
+        </p>
+      )}
       <div className="grid min-w-0 gap-3 sm:grid-cols-2">
         {began === null &&
           text("name", "Name", "A short lowercase word, as code or ada-docs.", "code")}
@@ -336,15 +350,18 @@ export function ConnectionForm({ of, shapes, send, onClose }: ConnectionFormProp
       {provider === "omi" ? (
         <p className="text-muted-foreground text-xs">Everything of the account is brought.</p>
       ) : (
-        field("include", INCLUDE[provider].label, INCLUDE[provider].hint, (given) => (
-          <Textarea
-            {...given}
-            value={draft.include}
-            placeholder={INCLUDE[provider].placeholder}
-            disabled={busy}
-            onChange={(event) => put("include", event.target.value)}
-          />
-        ))
+        <>
+          {field("include", INCLUDE[provider].label, INCLUDE[provider].hint, (given) => (
+            <Textarea
+              {...given}
+              value={draft.include}
+              placeholder={INCLUDE[provider].placeholder}
+              disabled={busy}
+              onChange={(event) => put("include", event.target.value)}
+            />
+          ))}
+          {provider === "google" && googleIncludeNotice(draft, began?.name ?? null)}
+        </>
       )}
       <div className="grid min-w-0 gap-3 sm:grid-cols-2">
         {provider === "github" &&
@@ -396,6 +413,29 @@ const upper = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 const EVERY_CHOICE = Object.fromEntries(
   Object.entries(EVERY_WORDS).map(([every, words]) => [every, upper(words)]),
 ) as Record<ConnectionDocumentVm["every"], string>;
+
+/** Plain C4-REQ-08 picker reminder when a Google connection lists any `file:` or `folder:`. */
+function googleIncludeNotice(draft: Draft, existingName: string | null): ReactNode {
+  const lines = draft.include
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+  const hasFolder = lines.some((line) => line.startsWith("folder:"));
+  const hasFile = lines.some((line) => line.startsWith("file:"));
+  if (!hasFolder && !hasFile) return null;
+  const kind = hasFolder ? "folder" : "file";
+  const name = existingName ?? draft.name.trim();
+  const runner = draft.runner.trim();
+  const secret = draft.secret.trim();
+  const note =
+    name !== "" && runner !== ""
+      ? googlePickerNotice(kind, {
+          name,
+          document: { runner, secret: secret === "" ? null : secret },
+        })
+      : googlePickerNotice(kind);
+  return <p className="text-muted-foreground text-xs">{note}</p>;
+}
 
 /** Whether the field of `key` is in the form now, to say itself what is wrong with it. */
 function isShown(key: string | null, { provider }: Draft, isNew: boolean): boolean {
