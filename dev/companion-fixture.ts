@@ -75,11 +75,17 @@ export function companionStatus(reason: CompanionReason | null): CompanionStatus
 }
 
 /** A project of the fixture's one server: its `key` is how a session's `t3_projects` names it. */
-export const companionProject = (id: string, title: string, folder: string): ThreadProjectVm => ({
+export const companionProject = (
+  id: string,
+  title: string,
+  folder: string,
+  pinnedAtMs: number | null = null,
+): ThreadProjectVm => ({
   id,
   key: `env-fixture/${id}`,
   title,
   folder,
+  pinnedAtMs,
 });
 
 export const companionThread = (id: string, parts: Partial<ThreadRowVm> = {}): ThreadRowVm => ({
@@ -89,6 +95,9 @@ export const companionThread = (id: string, parts: Partial<ThreadRowVm> = {}): T
   state: "idle",
   needs: null,
   pinned: false,
+  pinOrderKey: null,
+  group: null,
+  tags: [],
   updatedAtMs: 0,
   snoozedUntilMs: null,
   working: parts.state === "working",
@@ -176,7 +185,16 @@ export function companionThreads(now: number): ThreadRowVm[] {
 const shelfOf = ({ state }: ThreadRowVm): Shelf =>
   state === "archived" ? "archived" : state === "settled" ? "settled" : "active";
 const rankOf = ({ state, pinned }: ThreadRowVm) =>
-  state === "needs_you" ? 0 : pinned ? 1 : state === "working" ? 2 : 3;
+  pinned ? 0 : state === "needs_you" ? 1 : state === "working" ? 2 : 3;
+const comparePinKey = (a: ThreadRowVm, b: ThreadRowVm) => {
+  if (!a.pinned || !b.pinned) return 0;
+  if (a.pinOrderKey !== null && b.pinOrderKey !== null) {
+    return a.pinOrderKey < b.pinOrderKey ? -1 : a.pinOrderKey > b.pinOrderKey ? 1 : 0;
+  }
+  if (a.pinOrderKey !== null) return -1;
+  if (b.pinOrderKey !== null) return 1;
+  return 0;
+};
 
 export function companionSettings(
   status: CompanionStatusVm,
@@ -283,7 +301,13 @@ export function companionFake(scene: string, now = Date.now()) {
     const count = (one: Shelf) => rows.filter((row) => shelfOf(row) === one).length;
     const on = rows
       .filter((row) => shelfOf(row) === shelf)
-      .sort((a, b) => rankOf(a) - rankOf(b) || b.updatedAtMs - a.updatedAtMs);
+      .sort(
+        (a, b) =>
+          rankOf(a) - rankOf(b) ||
+          comparePinKey(a, b) ||
+          b.updatedAtMs - a.updatedAtMs ||
+          a.id.localeCompare(b.id),
+      );
     const from = Number(cursor);
     if (shelf === "archived") archiveRead = true;
     return {

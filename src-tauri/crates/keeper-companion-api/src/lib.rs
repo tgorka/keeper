@@ -301,6 +301,18 @@ pub struct ThreadProjectVm {
     pub title: String,
     /// The project's folder's last name, when it has one.
     pub folder: Option<String>,
+    /// When the project was pinned in the companion; `null` when not pinned.
+    #[ts(type = "number | null")]
+    pub pinned_at_ms: Option<u64>,
+}
+
+/// The group a conversation belongs to in the companion.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ThreadGroupVm {
+    pub id: String,
+    pub name: String,
 }
 
 /// One conversation of a shelf. Every text has passed the redactor.
@@ -315,6 +327,14 @@ pub struct ThreadRowVm {
     /// What a conversation waiting for the person asks for; `null` otherwise.
     pub needs: Option<ThreadNeeds>,
     pub pinned: bool,
+    /// The companion's own sort key among pinned conversations; `null` when
+    /// unpinned or omitted by the companion.
+    pub pin_order_key: Option<String>,
+    /// The group this conversation belongs to in the companion; `null` when
+    /// ungrouped.
+    pub group: Option<ThreadGroupVm>,
+    /// Tags attached to this conversation in the companion.
+    pub tags: Vec<String>,
     #[ts(type = "number")]
     pub updated_at_ms: u64,
     #[ts(type = "number | null")]
@@ -564,8 +584,9 @@ pub struct CompanionReaderVm {
     pub agent: bool,
 }
 
-/// Where the companion window goes: at most one of the two. Neither shows
-/// the window as it is, or the server's first page.
+/// Where the companion window goes: a conversation, a new conversation with
+/// `prompt` filled in as a draft, or a conversation with `prompt` filled in as
+/// a draft. Neither shows the window as it is, or the server's first page.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
@@ -574,8 +595,8 @@ pub struct WindowInput {
     #[serde(default)]
     #[ts(optional)]
     pub thread_id: Option<String>,
-    /// A new conversation's text, filled in and never sent; empty opens a new
-    /// conversation with none.
+    /// Draft text filled in and never sent; without `threadId`, empty opens a
+    /// new conversation with no text.
     #[serde(default)]
     #[ts(optional)]
     pub prompt: Option<String>,

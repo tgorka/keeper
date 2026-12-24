@@ -13,4 +13,8 @@ key: string, title: string,
 /**
  * The project's folder's last name, when it has one.
  */
-folder: string | null, };
+folder: string | null, 
+/**
+ * When the project was pinned in the companion; `null` when not pinned.
+ */
+pinnedAtMs: number | null, };

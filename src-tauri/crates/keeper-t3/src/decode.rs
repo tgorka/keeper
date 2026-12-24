@@ -5,7 +5,7 @@
 use chrono::{DateTime, SecondsFormat, Utc};
 use keeper_ports::companion::{
     Archived, CompanionError, Cursor, FinishedRun, Message, Page, Pending, ProjectRecord, Role,
-    Snapshot, ThreadRecord, Transcript,
+    Snapshot, ThreadGroup, ThreadRecord, Transcript,
 };
 use serde_json::{json, Value};
 
@@ -76,8 +76,36 @@ pub(crate) fn project(value: &Value) -> Option<ProjectRecord> {
         id: owned(value, "id").filter(|id| !id.is_empty())?,
         title: owned(value, "title").unwrap_or_default(),
         workspace_root: owned(value, "workspaceRoot"),
+        pinned_at_ms: time(value, "pinnedAt"),
         archived: text(value, "archivedAt").is_some(),
     })
+}
+
+fn thread_group(value: &Value) -> Option<ThreadGroup> {
+    let group = value.get("group").filter(|group| group.is_object())?;
+    let id = text(group, "id")?.trim();
+    let name = text(group, "name")?.trim();
+    if id.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some(ThreadGroup {
+        id: id.to_owned(),
+        name: name.to_owned(),
+    })
+}
+
+fn thread_tags(value: &Value) -> Vec<String> {
+    let mut tags = Vec::new();
+    for tag in rows(value, "tags")
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+    {
+        if !tags.iter().any(|existing| existing == tag) {
+            tags.push(tag.to_owned());
+        }
+    }
+    tags
 }
 
 /// One conversation's row.
@@ -108,6 +136,10 @@ pub(crate) fn thread(value: &Value) -> Option<ThreadRecord> {
     let model = value
         .get("modelSelection")
         .and_then(|selection| owned(selection, "model"));
+    let pin_order_key = text(value, "pinOrderKey")
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned);
     Some(ThreadRecord {
         id,
         project_id: owned(value, "projectId").unwrap_or_default(),
@@ -121,6 +153,9 @@ pub(crate) fn thread(value: &Value) -> Option<ThreadRecord> {
         settled_at_ms: time(value, "settledAt"),
         snoozed_until_ms: time(value, "snoozedUntil"),
         pinned_at_ms: time(value, "pinnedAt"),
+        pin_order_key,
+        group: thread_group(value),
+        tags: thread_tags(value),
         updated_at_ms: time(value, "updatedAt").unwrap_or_default(),
         created_at_ms: time(value, "createdAt").unwrap_or_default(),
         model,
