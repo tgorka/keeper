@@ -1,4 +1,5 @@
 mod bridge;
+mod connections;
 mod home;
 mod identity;
 mod left_out;
@@ -6,6 +7,7 @@ mod models_hydrate;
 mod move_once;
 mod move_records;
 mod moved;
+mod old_versions;
 mod publish;
 mod records;
 mod restore;
