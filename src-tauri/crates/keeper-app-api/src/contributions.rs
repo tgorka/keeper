@@ -981,12 +981,13 @@ mod tests {
         // Files' header slot is the files module's since 123.7; a node has four.
         assert_eq!(CONTRIBUTIONS.slots.len(), 5);
         // A file's export and attach, what Recordings, the Calendar and Inbox say on a node, a new recording,
-        // the settings of recordings and how one opens.
-        assert_eq!(CONTRIBUTIONS.fills.len(), 8);
+        // the settings of recordings, how one opens, and the address of what is outside keeper.
+        assert_eq!(CONTRIBUTIONS.fills.len(), 9);
     }
 
     /// E03-REQ-01, E03-REQ-03: a node's four slots take modules' fills alone,
     /// and each fill is named by the `keeper:module` it draws and by its slot.
+    /// `source` is no drive's module ([`SOURCE_OPEN_FILL`]) and is named alike.
     #[test]
     fn a_node_has_four_slots_and_its_module_names_their_fills() {
         let node: Vec<&SlotDecl> = CONTRIBUTIONS
