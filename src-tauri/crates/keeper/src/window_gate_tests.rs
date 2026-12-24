@@ -1,30 +1,11 @@
 use super::*;
 
-/// Every command `lib.rs` registers, read from its one `generate_handler!`
-/// list and the platform lists spliced into it (`module::command` paths).
+/// Every command registered on this target, from the modular domain dispatchers.
 fn registered() -> Vec<String> {
-    let src = include_str!("lib.rs");
-    let start = src
-        .find("macro_rules! keeper_with_commands")
-        .expect("the handler macro");
-    let mut names: Vec<String> = src[start..]
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with("//"))
-        .filter_map(|line| {
-            let path = line.strip_suffix(',')?;
-            let (module, name) = path.rsplit_once("::")?;
-            let plain = |s: &str| {
-                !s.is_empty()
-                    && s.bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-            };
-            (plain(module) && plain(name)).then(|| name.to_owned())
-        })
-        .collect();
-    names.sort();
-    names.dedup();
-    names
+    crate::commands::all_commands()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The sensitive families the security review named, each as it is
@@ -217,7 +198,7 @@ fn a_files_own_window_reads_its_origin_and_sends_a_choice() {
 fn the_one_registration_passes_the_gate() {
     let src = include_str!("lib.rs");
     assert_eq!(src.matches(".invoke_handler(").count(), 1);
-    assert!(src.contains(".invoke_handler(window_gate::gated(tauri::generate_handler!["));
+    assert!(src.contains(".invoke_handler(window_gate::gated(commands::dispatch))"));
     let refused = serde_json::to_value(REFUSED).expect("json");
     assert_eq!(refused["code"], "REFUSED");
     assert_eq!(refused["reason"], "window_refused");

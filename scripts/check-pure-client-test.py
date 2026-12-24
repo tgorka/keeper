@@ -545,6 +545,81 @@ def check(src):
         finally:
             shutil.rmtree(broken, ignore_errors=True)
 
+    # Modular commands/*.rs registration: shared + desktop read, mobile ignored on desktop,
+    # and `.invoke_handler(window_gate::gated(commands::dispatch))` adds no spurious reaches.
+    modular = pathlib.Path(tempfile.mkdtemp(prefix="pure-client-mod-"))
+    try:
+        for name, text in {
+            "lib.rs": '''
+mod commands;
+mod cmds;
+mod hq_ipc;
+mod files_drives;
+mod shell_mode;
+
+fn run_with() {
+    let builder = tauri::Builder::default()
+        .invoke_handler(window_gate::gated(commands::dispatch));
+}
+''',
+            "commands/mod.rs": '''
+command_domains!(alpha);
+''',
+            "commands/alpha.rs": '''
+command_domain! {
+    shared: [
+        cmds::shared_cmd,
+    ],
+    desktop: [
+        cmds::desktop_cmd,
+    ],
+    mobile: [
+        cmds::mobile_only_twin,
+    ],
+}
+''',
+            "cmds.rs": '''
+#[tauri::command]
+pub async fn shared_cmd() { let _ = crate::files_drives::held(); }
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn desktop_cmd() { let _ = crate::hq_ipc::service(); }
+#[cfg(not(desktop))]
+#[tauri::command]
+pub async fn mobile_only_twin() {}
+''',
+            "hq_ipc.rs": HQ,
+            "files_drives.rs": FILES,
+            "shell_mode.rs": "pub fn is_shell() -> bool { false }\n",
+        }.items():
+            (modular / name).parent.mkdir(parents=True, exist_ok=True)
+            (modular / name).write_text(text)
+        m_found, m_commands = gate.reaches(inert=["hq_ipc::end"], src=modular)
+        if m_commands != 2:
+            failures.append(f"modular commands read: {m_commands} (expected 2)")
+        if set(m_found) != {"shared_cmd:drives", "desktop_cmd:hq"}:
+            failures.append(f"modular reaches: {sorted(m_found)}")
+        # Unknown handler in modular commands/*.rs fails closed.
+        (modular / "commands/alpha.rs").write_text(
+            "command_domain! { shared: [ cmds::shared_cmd, cmds::missing_cmd, ], desktop: [], mobile: [], }\n"
+        )
+        try:
+            gate.reaches(inert=[], src=modular)
+            failures.append("modular missing handler: the reading should refuse")
+        except ValueError as error:
+            if "cannot find" not in str(error):
+                failures.append(f"modular missing handler: wrong error: {error}")
+        # A commands/*.rs module without shared:/desktop: sections fails closed per file.
+        (modular / "commands/alpha.rs").write_text("// empty\n")
+        try:
+            gate.reaches(inert=[], src=modular)
+            failures.append("modular empty domain: the reading should refuse")
+        except ValueError as error:
+            if "no shared: or desktop: command list" not in str(error):
+                failures.append(f"modular empty domain: wrong error: {error}")
+    finally:
+        shutil.rmtree(modular, ignore_errors=True)
+
     if failures:
         print("check-pure-client-test:\n  " + "\n  ".join(failures), file=sys.stderr)
         return 1

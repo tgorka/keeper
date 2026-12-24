@@ -442,8 +442,9 @@ fn the_commands_are_the_dispatch_and_a_bool() {
 /// calls `native_call`, so no other command can answer what it is answered.
 #[test]
 fn only_the_opener_calls_what_no_page_may() {
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut callers = Vec::new();
-    let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let mut dirs = vec![src_root.clone()];
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(dir).expect("the shell's sources") {
             let path = entry.expect("an entry").path();
@@ -454,7 +455,12 @@ fn only_the_opener_calls_what_no_page_may() {
                     .expect("read")
                     .contains("native_call(")
             {
-                callers.push(path.file_name().expect("a name").to_owned());
+                let rel = path
+                    .strip_prefix(&src_root)
+                    .expect("under src")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                callers.push(rel);
             }
         }
     }
@@ -466,7 +472,7 @@ fn only_the_opener_calls_what_no_page_may() {
             "companion_ipc.rs",
             "companion_ipc_tests.rs",
             "core_ipc.rs",
-            "window_gate.rs",
+            "window_gate/mod.rs",
             "window_gate_tests.rs",
         ]
     );
