@@ -30,7 +30,15 @@ mod coverage {
     use std::path::{Path, PathBuf};
 
     /// The crates whose `src/` may touch the `settings` table.
-    const SCANNED_CRATES: &[&str] = &["keeper-core", "keeper-hq-client", "keeper-matrix", "keeper"];
+    const SCANNED_CRATES: &[&str] = &[
+        "keeper-core",
+        "keeper-hq-client",
+        "keeper-matrix",
+        "keeper-oidc",
+        "keeper-telemetry",
+        "keeper-document",
+        "keeper",
+    ];
 
     /// The places a key is not knowable from the source, each with its reason.
     ///

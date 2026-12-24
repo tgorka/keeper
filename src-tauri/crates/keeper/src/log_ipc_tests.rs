@@ -72,12 +72,8 @@ fn another_device_s_lines_are_masked_too() {
 #[test]
 fn no_window_but_keeper_s_own_reads_a_log() {
     let journey = crate::journey_window::journey_label("keeper://d/alpha/node/n");
-    let registered = include_str!("lib.rs");
     for command in ["logs_list", "log_read"] {
-        assert!(
-            registered.contains(&format!("log_ipc::{command},")),
-            "{command}"
-        );
+        assert!(crate::commands::owns(command), "{command}");
         assert!(admits("main", command), "{command}");
         for label in [
             journey.as_str(),
