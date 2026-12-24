@@ -10876,6 +10876,58 @@ holdPrivate(
   RIVER_IDS.notes,
   Number(new URLSearchParams(window.location.search).get("private") ?? 0),
 );
+// Story 1.5 test-shell fixture: a long HTML document in Notes so rendered HTML editing,
+// passage comments, and scroll-preserving live refresh can be inspected side by side with chat.
+const MOCK_HTML_NODE_ID = "f-harbor-guide";
+const MOCK_HTML_ENTRY_ID = `e-${MOCK_HTML_NODE_ID}`;
+const MOCK_HTML_INITIAL = [
+  "<!doctype html>",
+  "<html><head><style>",
+  "body { font-family: system-ui, sans-serif; line-height: 1.65; max-width: 68ch; margin: 0 auto; padding: 1.25rem 0; }",
+  "h1 { font-size: 1.6rem; margin: 0 0 0.75rem; }",
+  "h2 { font-size: 1.15rem; margin: 1.75rem 0 0.5rem; }",
+  "p { margin: 0.6rem 0; }",
+  ".callout { border-left: 3px solid #6b8e78; padding: 0.5rem 0.9rem; margin: 1rem 0; }",
+  "</style></head><body>",
+  "<h1>Harbor Maintenance &amp; Berth Guide</h1>",
+  "<p>This working handbook records seasonal maintenance windows, berth clearances, and winter mooring notes for the north pier and inner basin.</p>",
+  ...Array.from({ length: 14 }, (_, i) => {
+    const n = i + 1;
+    return [
+      `<h2>Section ${n}: Berth ${n} inspection &amp; timber schedule</h2>`,
+      `<p>At first light along section ${n}, check the outer bollards, cleat bolts, and tide markers before the morning ferry arrives. Record any frost heave on the stone apron in the daily log.</p>`,
+      `<p class="callout">Note ${n}: Keep the eastern walkway clear of coiled lines during low-water dredging and mark temporary fenders clearly for incoming crews.</p>`,
+    ].join("\n");
+  }),
+  "<h2>Latest agent revision</h2>",
+  '<p id="live-status">Revision 1: All fourteen berths inspected and cleared for winter mooring.</p>',
+  "</body></html>",
+].join("\n");
+const mockLeafTexts = new Map<string, string>([[MOCK_HTML_ENTRY_ID, MOCK_HTML_INITIAL]]);
+let mockOpenLeafEntryId: string = MOCK_HTML_ENTRY_ID;
+let mockOpenLeafChangeCount = 1;
+if (riverParam === null) {
+  growRiver.file(RIVER_IDS.notes, MOCK_HTML_NODE_ID, "Harbor guide", "2026-12-20", {
+    extension: "html",
+    properties: { $locator: { format: "html" } },
+  });
+}
+function changeOpenLeafFile(nextText?: string, entryId = mockOpenLeafEntryId) {
+  mockOpenLeafChangeCount += 1;
+  const current = mockLeafTexts.get(entryId) ?? riverLeafText(entryId) ?? "";
+  const updated =
+    nextText ??
+    (current.includes('id="live-status"')
+      ? current.replace(
+          /<p id="live-status">[\s\S]*?<\/p>/,
+          `<p id="live-status">Revision ${mockOpenLeafChangeCount}: Updated by the agent while open in keeper (scroll and untouched selection stay put).</p>`,
+        )
+      : `${current.trimEnd()}\n\nUpdated by agent (revision ${mockOpenLeafChangeCount}).\n`);
+  mockLeafTexts.set(entryId, updated);
+  const nodeId = entryId.replace(/^e-/, "");
+  riverFake.emit([nodeId]);
+  return { entryId, nodeId, revision: mockOpenLeafChangeCount };
+}
 function riverCall(operation: string, input: unknown): Promise<unknown> {
   if (operation === "link.resolve") {
     // `link.resolve` stands in for the Rust grammar here: the TypeScript twin of it, plus the
@@ -11240,8 +11292,10 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
   files_readonly_text: (payload) => {
     if (isOfRecording(String(payload.entryId))) return textOfRecording(String(payload.entryId));
     const entryId = String(payload.entryId ?? "");
+    mockOpenLeafEntryId = entryId;
     const contentId = payload.contentId == null ? undefined : String(payload.contentId);
-    const text = versionBody(entryId, contentId) ?? riverLeafText(entryId);
+    const text =
+      versionBody(entryId, contentId) ?? mockLeafTexts.get(entryId) ?? riverLeafText(entryId);
     if (text === null) {
       return Promise.reject({
         code: "INVALID_ARGUMENT",
@@ -12685,8 +12739,21 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       deleteDrive: false,
     };
   },
-  files_readonly_get: ({ entryId }) =>
-    isOfRecording(String(entryId)) ? fetchOfRecording(String(entryId)) : null,
+  files_readonly_get: ({ entryId }) => {
+    const id = String(entryId ?? "");
+    if (isOfRecording(id)) return fetchOfRecording(id);
+    if (id === MOCK_HTML_ENTRY_ID) {
+      mockOpenLeafEntryId = id;
+      const body = mockLeafTexts.get(id) ?? MOCK_HTML_INITIAL;
+      return {
+        name: "harbor-guide.html",
+        media_type: "text/html",
+        size_bytes: new TextEncoder().encode(body).byteLength,
+        fetched: true,
+      };
+    }
+    return null;
+  },
   files_readonly_bytes: () => bytesOfRecording(),
   // `?versions` has the notes vault in a drive, so a note's history is the drive's list.
   files_drive_of: () =>
@@ -13222,5 +13289,10 @@ export function installMockShell(): void {
     );
   };
   (window as unknown as { __keeperMockDrag: typeof drag }).__keeperMockDrag = drag;
+  // Story 1.5 test act: mutates the open file on disk and ticks `graph.watch` so live refresh
+  // and unsaved-edit conflict comparison can be inspected in the browser rig.
+  (
+    window as unknown as { __keeperMockChangeOpenFile: typeof changeOpenLeafFile }
+  ).__keeperMockChangeOpenFile = changeOpenLeafFile;
   document.documentElement.dataset.mockShell = "on";
 }

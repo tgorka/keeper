@@ -49,6 +49,8 @@ const LeafViewer = lazy(() =>
   })),
 );
 
+const OpenFileWorkspace = lazy(() => import("@/components/workspace/open-file-workspace"));
+
 const LazyStandaloneFileWindow = lazy(
   () => import("@/components/graph-journey/standalone-file-window"),
 );
@@ -165,6 +167,7 @@ export const desktopJourneyShell: JourneyShell = {
   sources: { open: sourceOpen, askAgain: sourceAskAgain },
   places: { ...keptPlaces, feeds: publishedPlaces, showing: showPlaces },
   LeafViewer,
+  FileWorkspace: OpenFileWorkspace,
   nodeOpen: async (module) => (await import("@/lib/contributions/node-open")).openerFor(module),
   commands: {
     openCompanion: companionOpen,

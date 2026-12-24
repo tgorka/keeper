@@ -104,6 +104,10 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
     "the one Linux local dictation button and cursor insertion helper (CV/AD-14, story 2.7), shared by companion chat and the river bar /nixi draft",
   "workspace/file-workspace":
     "the full-frame file workspace with a docked right-hand chat slot (CV/AD-8, epic-open-and-read story 1.3/1.5), hosted over the river map",
+  "workspace/open-file-workspace":
+    "the lazy in-app file workspace host docking a conversation beside the open file (CV/AD-8, story 1.5)",
+  "companion-chat/lazy":
+    "the lazy chunk door for the companion chat view over AG-UI (CV/AD-3, story 2.4/1.5)",
 };
 
 /** One crossing edge: where it is written, and the module it reaches. */
@@ -260,7 +264,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(45);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(47);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

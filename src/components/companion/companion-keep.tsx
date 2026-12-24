@@ -13,6 +13,7 @@ import { goToView } from "@/lib/go-to-view";
 import type { CompanionChoiceVm } from "@/lib/ipc/gen/CompanionChoiceVm";
 import type { CompanionDriveVm } from "@/lib/ipc/gen/CompanionDriveVm";
 import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
+import { notifyCompanionKeepingChanged } from "@/lib/stores/companion";
 import {
   DRIVE_GONE,
   DRIVE_OPENING,
@@ -57,12 +58,15 @@ interface KeepProps {
   act(call: () => Promise<unknown>): Promise<boolean>;
 }
 
-const keep = (scope: Scope, drive: CompanionDriveVm | null) =>
-  coreClient().call("companion.keep", {
+const keep = async (scope: Scope, drive: CompanionDriveVm | null) => {
+  const result = await coreClient().call("companion.keep", {
     ...(scope === "all" ? { scope: "all" } : { scope: "project", projectId: scope.projectId }),
     drive: drive?.id ?? null,
     readersSeen: (drive?.readers ?? []).map(({ id }) => id),
   });
+  notifyCompanionKeepingChanged();
+  return result;
+};
 
 export function CompanionKeep({ settings, connected, busy, act }: KeepProps) {
   const id = useId();

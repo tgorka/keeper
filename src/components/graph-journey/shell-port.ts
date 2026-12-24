@@ -5,6 +5,7 @@
  * imports no shell command and the extension page bundles none (`check:web-extension`).
  */
 import type { ComponentType } from "react";
+import type { OpenFileWorkspaceProps } from "@/components/workspace/open-file-workspace";
 import type { LeftOutPort } from "@/hooks/use-left-out";
 import type { Collide } from "@/lib/ipc/gen/Collide";
 import type { ConnectionChange } from "@/lib/ipc/gen/ConnectionChange";
@@ -188,6 +189,11 @@ export interface JourneyShell {
   sources?: SourcesPort;
   /** The leaf viewer component (used by standalone file windows, mobile fallback and tests). */
   LeafViewer: ComponentType<LeafViewerProps>;
+  /**
+   * Optional docked file + conversation workspace host (story 1.5, CV/AD-8). Desktop shells supply
+   * `OpenFileWorkspace` lazily here so the web extension bundle never pulls in Tauri companion IPC.
+   */
+  FileWorkspace?: ComponentType<OpenFileWorkspaceProps>;
   /**
    * What opens the things of `module`, whole with that module's own code: asked for by the press that
    * opens one (`pressed.ts`), so the map's chunk holds none of it. Absent in a node's own window and

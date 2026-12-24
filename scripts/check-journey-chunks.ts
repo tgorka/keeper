@@ -93,6 +93,12 @@ export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string 
     module: /\/node_modules\/@tauri-apps\/api\/window\.js$/,
     reason: "a file's own window closes itself; the page of the web has none",
   },
+  {
+    name: "companion chat",
+    module: /\/src\/components\/companion-chat\//,
+    reason:
+      "docked conversation view over AG-UI, loaded only when a file's chat opens (CV/AD-3, CV/AD-8)",
+  },
 ];
 
 /** What comes once the map has drawn, by the module `feeds.tsx`, what it holds, or the river asks for. */
@@ -129,6 +135,8 @@ export const PRESSED_PLACES: readonly RegExp[] = [
   /\/src\/lib\/contributions\/node-open\.tsx$/,
   // What opens a node that stands for something outside keeper, and its address in that frame.
   /\/src\/lib\/sources\/(open-source\.ts|source-open\.tsx)$/,
+  // In-app file workspace with docked conversation slot (story 1.5, CV/AD-8).
+  /\/src\/components\/workspace\/(file-workspace|open-file-workspace)\.tsx$/,
 ];
 
 const KB = 1024;
