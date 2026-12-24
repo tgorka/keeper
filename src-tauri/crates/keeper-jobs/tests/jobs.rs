@@ -535,3 +535,173 @@ async fn forward_changes_exits_when_subscriber_drops() {
         "forwarder did not exit after subscriber dropped: {exited:?}"
     );
 }
+
+/// C5-REQ-05: a job's progress note reaches `JobVm` for any kind, and blank notes clear to `None`.
+#[test]
+fn progress_note_reaches_the_view_model() {
+    let (server, replica, jobs, _dir) = world(Role::Editor);
+    let mut workflow = request(RunsOn::Node("workflow".to_owned()));
+    workflow.kind = "workflow.run".to_owned();
+    let sent = jobs.submit(workflow, NOW).expect("submit");
+    assert_eq!(sent.outcome, Outcome::Accepted);
+    let attempt = claim(&server, &sent.job_id);
+    let digest = server
+        .job(&sent.job_id)
+        .expect("server job")
+        .input_digest
+        .clone();
+
+    server
+        .command(
+            "worker",
+            "w1",
+            "jobs.progress",
+            json!({
+                "job_id": sent.job_id,
+                "attempt_id": attempt,
+                "note": "  Step 2: checking links  ",
+                "input_digest": digest,
+            }),
+        )
+        .expect("progress");
+    replica.sync_now();
+
+    let view = jobs.view(NOW).expect("view");
+    let row = job(&view, &sent.job_id);
+    assert_eq!(row.kind, "workflow.run");
+    assert_eq!(row.note.as_deref(), Some("Step 2: checking links"));
+
+    server
+        .command(
+            "worker",
+            "w1",
+            "jobs.progress",
+            json!({
+                "job_id": sent.job_id,
+                "attempt_id": attempt,
+                "note": "   ",
+                "input_digest": digest,
+            }),
+        )
+        .expect("blank progress");
+    replica.sync_now();
+
+    let view = jobs.view(NOW).expect("blank view");
+    assert_eq!(job(&view, &sent.job_id).note, None);
+}
+
+/// C5-REQ-05: only the submitter of an open job with no cancel requested or pending may cancel it.
+#[test]
+fn can_cancel_follows_submitter_state_and_pending_queue() {
+    let server = JobsServer::new("alpha");
+    let (ana_source, ana_replica) = server.device("ana", "c-ana", Role::Editor);
+    let (bob_source, bob_replica) = server.device("bob", "c-bob", Role::Editor);
+    let ana_dir = tempfile::tempdir().expect("ana dir");
+    let bob_dir = tempfile::tempdir().expect("bob dir");
+    let ana = Jobs::new(ana_source, ana_dir.path());
+    let bob = Jobs::new(bob_source, bob_dir.path());
+
+    // Submitter sees `can_cancel = true` while queued; another person sees `false`.
+    let sent = ana.submit(request(RunsOn::Server), NOW).expect("submit");
+    assert_eq!(sent.outcome, Outcome::Accepted);
+    ana_replica.sync_now();
+    bob_replica.sync_now();
+
+    assert!(job(&ana.view(NOW).expect("ana queued"), &sent.job_id).can_cancel);
+    assert!(!job(&bob.view(NOW).expect("bob queued"), &sent.job_id).can_cancel);
+
+    // Still cancellable by the submitter once claimed, until a cancel is queued or recorded.
+    let attempt = claim(&server, &sent.job_id);
+    ana_replica.sync_now();
+    bob_replica.sync_now();
+    assert!(job(&ana.view(NOW).expect("ana claimed"), &sent.job_id).can_cancel);
+    assert!(!job(&bob.view(NOW).expect("bob claimed"), &sent.job_id).can_cancel);
+
+    // Offline cancel queues locally and hides Cancel at once, before any sync round.
+    ana_replica.set_online(false);
+    let pending = ana.cancel(&sent.job_id, NOW).expect("offline cancel");
+    assert_eq!(pending.outcome, Outcome::Pending);
+    assert!(!job(&ana.view(NOW).expect("ana pending cancel"), &sent.job_id).can_cancel);
+
+    // Once flushed and accepted (even before sync), still not cancellable again.
+    ana_replica.set_online(true);
+    let flushed = ana.flush(NOW).expect("flush cancel");
+    assert_eq!(flushed[0].outcome, Outcome::Accepted);
+    assert!(!job(&ana.view(NOW).expect("ana accepted cancel"), &sent.job_id).can_cancel);
+
+    // Once synced with `cancel_requested_at_ms` set, still `false`.
+    ana_replica.sync_now();
+    let requested = ana.view(NOW).expect("ana cancel requested");
+    let row = job(&requested, &sent.job_id);
+    assert_eq!(row.cancel.as_deref(), Some(CANCEL_REQUESTED));
+    assert!(!row.can_cancel);
+
+    // Once ended, `can_cancel` stays `false`.
+    server
+        .command(
+            "worker",
+            "w1",
+            "jobs.release",
+            json!({ "job_id": sent.job_id, "attempt_id": attempt }),
+        )
+        .expect("release");
+    ana_replica.sync_now();
+    let ended = ana.view(NOW).expect("ana ended");
+    assert_eq!(job(&ended, &sent.job_id).state, JobState::Cancelled);
+    assert!(!job(&ended, &sent.job_id).can_cancel);
+}
+
+/// C5-REQ-05: a refused cancel attempt (such as a revision conflict) lets the submitter retry.
+#[test]
+fn a_refused_cancel_allows_retrying_while_job_stays_open() {
+    let (server, replica, jobs, _dir) = world(Role::Editor);
+    let sent = jobs.submit(request(RunsOn::Server), NOW).expect("submit");
+    replica.sync_now();
+
+    // Advance the job's revision on the server without syncing to this replica so cancel conflicts.
+    let _attempt = claim(&server, &sent.job_id);
+    let refused = jobs.cancel(&sent.job_id, NOW).expect("conflicting cancel");
+    assert_eq!(refused.outcome, Outcome::Refused);
+
+    replica.sync_now();
+    let view = jobs.view(NOW).expect("after conflict");
+    assert!(job(&view, &sent.job_id).can_cancel);
+}
+
+/// Queue mutations (such as an offline cancel from another handle) wake a subscriber
+/// watching the queue even after the subscribing `Jobs` handle was dropped.
+#[tokio::test]
+async fn queue_watch_wakes_on_local_cancel() {
+    let server = seeded_server();
+    let (source, replica) = server.device("ana", "c-ana", Role::Editor);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let jobs = Jobs::new(source.clone(), dir.path());
+    let sent = jobs.submit(request(RunsOn::Server), NOW).expect("submit");
+    replica.sync_now();
+
+    let queue = jobs.queue_watch();
+    // Drop the handle that took the watch, just as `jobs_ipc::jobs_subscribe` does.
+    drop(jobs);
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut changes = replica.watch();
+    let baseline = *changes.borrow_and_update();
+    let handle = tokio::spawn(keeper_jobs::forward_changes_with_queue(
+        baseline, changes, queue, tx,
+    ));
+
+    replica.set_online(false);
+    let other_handle = Jobs::new(source, dir.path());
+    let _ = other_handle
+        .cancel(&sent.job_id, NOW)
+        .expect("offline cancel");
+
+    let woken = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv()).await;
+    assert!(
+        matches!(woken, Ok(Some(()))),
+        "expected wakeup on local queue cancel: {woken:?}"
+    );
+    drop(rx);
+    let exited = tokio::time::timeout(std::time::Duration::from_secs(1), handle).await;
+    assert!(matches!(exited, Ok(Ok(()))));
+}

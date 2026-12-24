@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "f88a5be9d2800be91f8e40835a4c640f7528f6eada1ef3c17f3381791c58bca4";
+export const CATALOGUE_DIGEST = "5b25723220663e11630e4484c5fb7aa22e8c5655f6ac328f874e27c83abe2686";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -3399,6 +3399,10 @@ export type Item = {
  */
 export type JobAnswer = {
   attempts: number;
+  /**
+   * Whether this device's person may cancel the job now.
+   */
+  canCancel: boolean;
   cancel?: string | null;
   cancelRequestedAtMs?: number | null;
   endedAtMs?: number | null;
@@ -3406,6 +3410,10 @@ export type JobAnswer = {
   id: string;
   kind: string;
   maxAttempts: number;
+  /**
+   * The worker's current progress step, trimmed; absent when unset or blank.
+   */
+  note?: string | null;
   ranOn?: ClientAnswer | null;
   result?: ResultRefAnswer | null;
   runsOn: string;

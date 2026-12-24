@@ -1,13 +1,15 @@
 /**
- * Settings › Sync & drives › Jobs (story 122.4, UX-DR-E122-1): the jobs of every domain this
- * person holds, as Rust's view model says them.
+ * Settings › Sync & drives › Jobs (story 122.4, UX-DR-E122-1; story 5.2, C5-REQ-05): the jobs of
+ * every domain this person holds, as Rust's view model says them.
  *
  * Renders `JobsVm` only; every sentence about a job (what it waits for, a cancel requested, a
- * pending command, a refusal) is Rust's — this component adds only labels and layout. Read-only:
- * no submit, cancel, or re-run here (DW-E122-6). On every tier, behind no capability.
+ * pending command, a refusal, its current step, and whether this person may cancel it) is Rust's —
+ * this component adds only labels, layout, and the Cancel button wired to `jobs.cancel`. On every
+ * tier, behind no capability.
  */
 
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
 import { logFailure } from "@/lib/failure";
 import {
   type DomainJobsVm,
@@ -17,6 +19,7 @@ import {
   jobsSubscribe,
   jobsUnsubscribe,
 } from "@/lib/ipc/client";
+import { cancelJob } from "@/lib/jobs-cancel";
 
 export const JOBS_TITLE = "Jobs";
 export const JOBS_NOTE =
@@ -42,17 +45,60 @@ function JobRow({ job }: { job: JobVm }) {
   const submitterName = job.submitter.name ?? job.submitter.actorId;
   const submitterClient = job.submitter.client.name ?? job.submitter.client.clientId;
   const submittedAt = new Date(job.submittedAtMs).toLocaleString();
+  const step = job.note?.trim() || null;
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!job.canCancel) {
+      setCancelError(null);
+    }
+  }, [job.canCancel]);
+
+  const handleCancel = async () => {
+    if (cancelling) return;
+    setCancelling(true);
+    setCancelError(null);
+    const refusal = await cancelJob(job.id);
+    if (!mounted.current) return;
+    setCancelling(false);
+    if (refusal !== null) {
+      setCancelError(refusal);
+    }
+  };
 
   return (
     <li
       data-job={job.id}
       className="flex min-w-0 flex-col gap-0.5 rounded-md border p-2 [overflow-wrap:anywhere]"
     >
-      <p>
-        <span className="font-medium">{job.kind}</span>
-        {" — "}
-        <span>{STATE_LABEL[job.state]}</span>
-      </p>
+      <div className="flex items-start justify-between gap-2">
+        <p>
+          <span className="font-medium">{job.kind}</span>
+          {" — "}
+          <span>{STATE_LABEL[job.state]}</span>
+        </p>
+        {job.canCancel ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={cancelling}
+            onClick={() => void handleCancel()}
+          >
+            {cancelling ? "Cancelling…" : "Cancel"}
+          </Button>
+        ) : null}
+      </div>
+      {step !== null ? <p className="text-xs">Step: {step}</p> : null}
       <p className="text-xs">
         Attempts {job.attempts} of {job.maxAttempts} · runs on {job.runsOn}
       </p>
@@ -78,6 +124,11 @@ function JobRow({ job }: { job: JobVm }) {
       ) : null}
       {job.waiting ? <p className="text-muted-foreground">{job.waiting}</p> : null}
       {job.cancel ? <p>{job.cancel}</p> : null}
+      {cancelError !== null ? (
+        <p role="alert" className="text-xs text-destructive">
+          {cancelError}
+        </p>
+      ) : null}
     </li>
   );
 }
