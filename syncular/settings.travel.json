@@ -115,6 +115,12 @@
       "settable": "machine_file"
     },
     {
+      "class": "this_device",
+      "family": false,
+      "key": "hotkey.pinned",
+      "settable": "machine_file"
+    },
+    {
       "class": "every_device",
       "family": false,
       "key": "incognito.global",
@@ -484,6 +490,12 @@
       "class": "never",
       "family": false,
       "key": "companion.enabled",
+      "settable": "never"
+    },
+    {
+      "class": "never",
+      "family": false,
+      "key": "companion.pinned",
       "settable": "never"
     },
     {

@@ -23,6 +23,7 @@ import type {
 import { companionShell } from "@/lib/contributions/journey-shell";
 import { sayFailure } from "@/lib/failure";
 import { formatDraftAge, formatRoomTimestamp } from "@/lib/format-time";
+import type { PinnedConversationVm } from "@/lib/ipc/client";
 import type { CompanionReason } from "@/lib/ipc/gen/CompanionReason";
 import type { OrganizeChange } from "@/lib/ipc/gen/OrganizeChange";
 import type { Shelf } from "@/lib/ipc/gen/Shelf";
@@ -56,6 +57,12 @@ import {
   useCompanion,
   watchCompanion,
 } from "@/lib/stores/companion";
+import {
+  clearPinnedConversation,
+  pinConversation,
+  usePinnedCompanion,
+} from "@/lib/stores/pinned-companion";
+import { syncErrorMessage } from "@/lib/stores/sync";
 import { type DriveFolder, findSessionsFolders, useDriveFolders } from "./drive-folders";
 import { COMPANION_SIGN, loadingPlace } from "./later";
 import { leadTo } from "./leads";
@@ -72,6 +79,8 @@ export interface CompanionGo {
   start(): Promise<string | null>;
   organize(row: ThreadRowVm, change: OrganizeChange): Promise<string | null>;
   save(threadId: string): Promise<string | null>;
+  pinQuick?(row: ThreadRowVm): Promise<string | null>;
+  unpinQuick?(): Promise<string | null>;
   file(link: string): Promise<string | null>;
   shelf(shelf: Shelf): void;
   more(): Promise<string | null>;
@@ -99,6 +108,8 @@ export interface CompanionPlaceState extends Omit<CompanionState, "wanted" | "to
   folders: readonly DriveFolder[];
   /** What Messages says now; `null` while it is not on the map. */
   messages: string | null;
+  /** The device's pinned quick-open conversation, if any (Story 2.3). */
+  pinned?: PinnedConversationVm | null;
   nowMs: number;
   go: CompanionGo;
 }
@@ -218,6 +229,7 @@ function actsOf(
   up: boolean,
   saves: boolean,
   acting: boolean,
+  isQuickPinned: boolean,
   go: CompanionGo,
 ): PlaceAct[] {
   const off = acting ? ONE_AT_A_TIME : null;
@@ -239,6 +251,21 @@ function actsOf(
       change("archive", "Archive", "folder"),
       row.pinned ? change("unpin", "Unpin", "pin") : change("pin", "Pin", "pin"),
     );
+    if (isQuickPinned && go.unpinQuick) {
+      acts.push({
+        id: "unpin-quick",
+        label: "Remove quick open",
+        icon: "pin",
+        run: () => go.unpinQuick?.() ?? Promise.resolve(null),
+      });
+    } else if (!isQuickPinned && go.pinQuick) {
+      acts.push({
+        id: "pin-quick",
+        label: "Pin for quick open",
+        icon: "bookmark",
+        run: () => go.pinQuick?.(row) ?? Promise.resolve(null),
+      });
+    }
   }
   if (saved !== null) {
     acts.push({ id: "file", label: "Open file", icon: "file", run: () => go.file(saved) });
@@ -416,12 +443,27 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
   const projects = groupByProject(threads);
   const showProjectHeaders =
     projects.length > 1 || projects.some(({ project }) => project.pinnedAtMs !== null);
+  const quickPinned = state.pinned ?? null;
+  const isQuickPinnedRow = (row: ThreadRowVm): boolean => {
+    if (quickPinned === null || quickPinned.threadId !== row.id) return false;
+    if (quickPinned.environmentId === null) return true;
+    const rowEnv = row.project.key.split("/")[0];
+    return rowEnv === "" || rowEnv === quickPinned.environmentId;
+  };
   const renderThread = (row: ThreadRowVm, inset: boolean): PlaceRow[] => {
     const { key } = row.project;
     const links = met.has(key) ? undefined : sessions?.of[key];
     met.add(key);
     const folder = showProjectHeaders ? null : row.project.title.trim() || row.project.folder;
-    const detail = [says(row, nowMs), folder, tagsOf(row.tags), row.pinned ? "Pinned" : null];
+    const quick = isQuickPinnedRow(row);
+    const quickBadge = quick && quickPinned !== null ? `Quick open: ${quickPinned.label}` : null;
+    const detail = [
+      says(row, nowMs),
+      folder,
+      tagsOf(row.tags),
+      quickBadge,
+      row.pinned ? "Pinned" : null,
+    ];
     const thread: PlaceRow = {
       id: `thread:${row.id}`,
       title: titleOf(row),
@@ -432,7 +474,7 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
       tone: up ? TONE[row.state] : undefined,
       atMs: row.updatedAtMs,
       target: up ? { to: "elsewhere", run: () => go.open(row.id) } : undefined,
-      acts: actsOf(row, up, saves, acting.includes(row.id), go),
+      acts: actsOf(row, up, saves, acting.includes(row.id), quick, go),
     };
     return links === undefined || sessions === null
       ? [thread]
@@ -610,6 +652,29 @@ const go: CompanionGo = {
   start: async () => ((await companionShell.open({ prompt: "" })) ? null : NOT_OPENED),
   organize,
   save: saveConversation,
+  async pinQuick(row) {
+    try {
+      const env = row.project.key.split("/")[0]?.trim() || null;
+      const saved = await pinConversation({
+        label: titleOf(row),
+        threadId: row.id,
+        environmentId: env,
+      });
+      toast(`Pinned “${saved.label}” for quick open.`);
+      return null;
+    } catch (raw: unknown) {
+      return syncErrorMessage(raw, "Could not pin that conversation.");
+    }
+  },
+  async unpinQuick() {
+    try {
+      await clearPinnedConversation();
+      toast("Removed the pinned quick-open conversation.");
+      return null;
+    } catch (raw: unknown) {
+      return syncErrorMessage(raw, "Could not remove the pinned conversation.");
+    }
+  },
   file: async (link) =>
     (await openKeeperLink(link)) ? null : "The saved file is not on this device.",
   shelf: chooseShelf,
@@ -682,6 +747,7 @@ export function CompanionPlace() {
   const archived = useCompanion((s) => s.archived);
   const acting = useCompanion((s) => s.acting);
   const told = useCompanion((s) => s.told);
+  const pinned = usePinnedCompanion((s) => s.pinned);
   const messages = useStore(
     publishedStore,
     (s) => s.places.find(({ id }) => id === MESSAGES)?.reading.text ?? null,
@@ -753,10 +819,24 @@ export function CompanionPlace() {
         folders,
         sessions,
         messages,
+        pinned,
         nowMs,
         go,
       }),
-    [on, status, active, shelf, other, archived, acting, folders, sessions, messages, nowMs],
+    [
+      on,
+      status,
+      active,
+      shelf,
+      other,
+      archived,
+      acting,
+      folders,
+      sessions,
+      messages,
+      pinned,
+      nowMs,
+    ],
   );
   const loading = on === true && !looked;
   useEffect(() => publishPlace(ID, vm ?? (loading ? LOADING : null)), [vm, loading]);

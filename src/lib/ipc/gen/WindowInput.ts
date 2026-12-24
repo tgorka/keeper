@@ -11,6 +11,12 @@ export type WindowInput = {
  */
 threadId?: string, 
 /**
+ * The environment holding `threadId`, when it is not this device's own
+ * companion server (CV/AD-5): opened on the same loopback origin at
+ * `/linked/<via>/<environment>/<thread>?connect=true`.
+ */
+environmentId?: string, 
+/**
  * Draft text filled in and never sent; without `threadId`, empty opens a
  * new conversation with no text.
  */

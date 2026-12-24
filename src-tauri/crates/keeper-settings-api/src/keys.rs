@@ -647,6 +647,17 @@ pub const KEYS: &[KeySpec] = &[
         summary: "The OS-global voice accelerator that starts a turn; empty means unset.",
         example: "\"Control+Alt+V\"",
     },
+    KeySpec {
+        key: "hotkey.pinned",
+        family: false,
+        scope: Scope::MachineLocal,
+        travel: TravelClass::ThisDevice,
+        settable: Settable::MachineFileOnly(HOTKEY_WHY),
+        shape: Shape::Accelerator,
+        default: "",
+        summary: "The OS-global accelerator that opens the pinned companion conversation; empty means unset.",
+        example: "\"Control+Alt+P\"",
+    },
     // ---- incognito -------------------------------------------------------
     KeySpec {
         key: "incognito.global",
@@ -1418,6 +1429,21 @@ pub const KEYS: &[KeySpec] = &[
         summary: "Whether keeper speaks to your own coding-agent server on this device (the companion), over loopback only. While it is off keeper reads nothing of the companion's and opens no connection.",
         example: "",
     },
+    // CV/AD-5 (story 2.3): the pinned companion conversation on this device
+    // (local thread or a thread of an environment T3 links).
+    KeySpec {
+        key: "companion.pinned",
+        family: false,
+        scope: Scope::SessionState,
+        travel: TravelClass::Never,
+        settable: Settable::Never(
+            "the pinned companion conversation is chosen on this device in Settings or from the map; no file can set it",
+        ),
+        shape: Shape::Json,
+        default: "",
+        summary: "The pinned companion conversation on this device (its display name, thread id, and optional linked environment id); empty means none.",
+        example: "",
+    },
     // D-91 (graph-modules E05 S3): the person's switch for sharing what this
     // device uses; kept in `wire/state.db` beside `companion.enabled`, on only
     // when it is `1`, surrounding spaces ignored.
@@ -1962,6 +1988,7 @@ mod tests {
             "hotkey.recording",
             "hotkey.capture",
             "hotkey.voice",
+            "hotkey.pinned",
             "recording.destination_dir",
             "recording.destination_profile_id",
             "sync.git_path",
