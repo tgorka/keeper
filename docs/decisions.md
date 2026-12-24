@@ -4609,3 +4609,40 @@ Owner, 2026-12-23, of the bundles of D-96, which took private pages along and co
   bundle, and the report names it.
 - **Refused:** a look when the dialog opens, which would fetch a place nobody asked to export; keeping the choice for the next time.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-100 — A folder moved elsewhere is moved here whole, and a device's roles and rules follow it
+
+Owner, 2026-12-24, before the drives' folders get their new names on a server (`hq-okf shape`). Up to then a device followed a moved folder file by
+file, and what named the folder by its path went on naming the old one. Tried on such a renaming: whatever keeper does not send, a `.DS_Store` or
+the notes' own index, stayed behind and brought the whole old tree back to the drive as empty folders, and every file kept here by a rule with an
+old name left the disk at once.
+
+- **The folder on the disk is renamed whole**, with all that is in it: what keeper does not send, and what the person has not sent yet. A new file and
+  an edit made while away go up at the new place, and a file deleted or renamed while away is that there too.
+- **Only a folder keeper knows as that entry**, by its device and inode, and that still lies where a pass last found it (`folder_places`). One the
+  person moved here themselves is theirs, and write-back sends it as before. Nothing is renamed over anything, through a link or into keeper's
+  own folder.
+- **What stays on this device stays on it.** A session's workspace goes along where it is a workspace at the new place too. Where it would be a folder
+  like any other, for its session left the sessions folder or that folder's role could not follow, the folder is not renamed whole and
+  the workspace stays behind. A sessions folder of before is remembered (`former_zones`), and what a workspace still holds there is not sent
+  either, while the drive has a sessions folder. So a folder that was named by mistake keeps what lies in it as `active/<name>/workspace` on the device.
+- **From the top down, each in its turn.** A folder that goes into one still on its way, or that takes a name another is about to leave, waits.
+  What cannot be renamed whole, for its new name is taken here or the volume has no identities, is followed file by file; a file waits for its place
+  too, and of files that wait for each other in a ring one steps aside. Which ones do is written down first, so a cut in that moment is mended by
+  the next start, and an edit made in it goes with the file.
+- **What a pass sends is what it walked.** Another thread may follow the drive while a pass is on its way. A file that is not the one the walk found, whose
+  entry lies elsewhere by now, or that is known by its identity to be another entry's of the drive is not sent; the next pass looks again. Before, such a
+  file could be sent as the other's new content. Neither does a file that was new to the walk replace one that came to the drive under its name
+  meanwhile. One that has another place in the drive now, which this disk cannot give it, is named on the folder's card and holds back nothing else.
+- **A drive's roles and its pin rules are of folders and not of names.** A round remembers which entry each of them stood for, and where it lay
+  (`named_places`), and writes the new path when the entry lies or is called otherwise, whoever did it. It is asked before the pins are fetched and before
+  anything is let go of.
+- **What keeps its old name:** a place whose folder was deleted or went to another drive, a rule whose new path a glob would read as a pattern, and
+  all roles of a drive while two of them would lie in one another. What the person chooses, in that moment or later, stands: it means the folder that
+  is there now, and not the one that was there once.
+- **Who reads a drive by its roles looks again**: the window does when the held drives differ, with the background service and without.
+- **Known limits.** One that gets this version after the folders were moved has nothing remembered: its roles are set by hand. Of two folders that
+  changed places, and of one whose new name is taken here, what is not on the drive stays behind, and an edit not sent yet stays with the name. A crash
+  between a folder's renaming and its record heals unless the folder is moved once more before the next start. The device's own settings file names the new roles from its next save on.
+- **Refused:** moving a role's own path by matching names; leaving out of the drive an empty folder that only looks like an old one.
+- **Status / owner:** decided and built 2026-12-24, asked for by the graph-modules initiative; the owner.
