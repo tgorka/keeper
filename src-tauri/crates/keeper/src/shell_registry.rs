@@ -369,6 +369,9 @@ mod tests {
             .categories
             .retain(|category| listed(&category.module));
         registry
+            .commands
+            .retain(|command| listed(&command.declared_by));
+        registry
     }
 
     /// E01-REQ-02: `app.version` answers the build id the shell's `build.rs`

@@ -389,6 +389,12 @@ static CONTRIBUTIONS: keeper_runtime_api::Contributions = keeper_runtime_api::Co
         web: true,
     }],
     slots: api::AGENT_SLOTS,
+    commands: &[keeper_runtime_api::CommandContribution {
+        module: api::MODULE,
+        action: "cypher",
+        aliases: &["cypher"],
+        argument: keeper_runtime_api::CommandArgument::None,
+    }],
     ..keeper_runtime_api::Contributions::NONE
 };
 

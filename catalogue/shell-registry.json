@@ -845,5 +845,34 @@
         }
       ]
     }
+  ],
+  "commands": [
+    {
+      "declaredBy": "app",
+      "module": "app",
+      "action": "nixi",
+      "aliases": [
+        "/nixi"
+      ],
+      "argument": "text"
+    },
+    {
+      "declaredBy": "graph",
+      "module": "graph",
+      "action": "cypher",
+      "aliases": [
+        "cypher"
+      ],
+      "argument": "none"
+    },
+    {
+      "declaredBy": "app",
+      "module": "recordings",
+      "action": "new",
+      "aliases": [
+        "recording"
+      ],
+      "argument": "drive"
+    }
   ]
 }

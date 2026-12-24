@@ -4144,6 +4144,8 @@ export default function RiverView({
                   within={within}
                   motion={ambience.motion}
                   help={help}
+                  commands={shell?.commands}
+                  onOpenPlace={(id) => void goPlace(id)}
                   onLeave={leaveBar}
                 />
                 <button
