@@ -4103,7 +4103,7 @@ export default function RiverView({
             role="alert"
             className="journey-error"
             inert={modalOpen}
-            aria-hidden={modalOpen || undefined}
+            aria-hidden={openLeaf !== null || undefined}
           >
             <p>{refusal}</p>
             <button type="button" className="journey-error-retry" onClick={() => setRefusal(null)}>
@@ -4117,7 +4117,7 @@ export default function RiverView({
             role="alert"
             className="journey-error"
             inert={modalOpen}
-            aria-hidden={modalOpen || undefined}
+            aria-hidden={openLeaf !== null || undefined}
           >
             <p>{error}</p>
             <button type="button" className="journey-error-retry" onClick={retryRead}>
@@ -4134,7 +4134,11 @@ export default function RiverView({
             onRefused={setRefusal}
           />
         )}
-        <div className="journey-body" inert={modalOpen} aria-hidden={modalOpen || undefined}>
+        <div
+          className="journey-body"
+          inert={modalOpen}
+          aria-hidden={openLeaf !== null || undefined}
+        >
           <div className="journey-map-shell">
             <nav
               ref={mapRef}
