@@ -308,6 +308,7 @@ pub(crate) fn composed(
         None,
         Some(texts),
     );
+    let module = module.tying(dir.path().to_path_buf());
     let module = match kinds {
         Some(kinds) => module.editing(kinds),
         None => module,
@@ -671,6 +672,8 @@ const BEGUN: &str = "# Idea\n\n";
 
 #[path = "filing_tests.rs"]
 mod filing;
+#[path = "hand_in_tests.rs"]
+mod hand_in;
 
 /// The drive with `inbox/{new,progress}`, an item in `new` of no node yet,
 /// one that waits with its place, and the names a domain of profile version 4

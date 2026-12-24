@@ -192,6 +192,9 @@ impl Facts for BoundFacts {
     fn edge(&self, id: &str) -> Option<keeper_runtime_api::EdgeFacts> {
         self.host.facts(&self.domain).edge(id)
     }
+    fn waits_in_inbox(&self, file: keeper_runtime_api::FileAt<'_>) -> Option<bool> {
+        self.host.facts(&self.domain).waits_in_inbox(file)
+    }
 }
 
 impl WireHost for DaemonHost {

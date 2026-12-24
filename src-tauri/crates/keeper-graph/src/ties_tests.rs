@@ -6,15 +6,15 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use keeper_graph_api::{GraphEditAnswerVm, GraphEditVm};
+use keeper_graph_api::{GraphEditAnswerVm, GraphEditVm, GraphTargetVm};
 use keeper_ports::{LinkState, Replica, RowOp, Source};
 use keeper_replica::SyncularReplica;
 use serde_json::{json, Map, Value};
 use tempfile::tempdir;
 
 use super::{
-    again, of_entries, of_stands, relation, relation_id, stand_node, Now, Stand, Tie, Tied, To,
-    ITSELF, TAKEN_AWAY,
+    again, of_entries, of_stands, relation, relation_id, stand_node, Leads, Now, Stand, Tie, Tied,
+    To, ITSELF, TAKEN_AWAY,
 };
 use crate::client::GraphClientError;
 use crate::journey_tests::Recording;
@@ -26,7 +26,7 @@ use crate::protocol::tag::normalise;
 use crate::protocol::vocabulary::EntityType;
 use crate::protocol::{change, file_ref, request};
 use crate::river_tests::{id, open, upsert, Seed, DB, SERVER};
-use crate::ui::UNCHANGED;
+use crate::ui::{DocumentFacts, DocumentLink, DocumentRules, UNCHANGED};
 
 const ROOT: u32 = 1;
 const DRIVE: u32 = 2;
@@ -38,6 +38,10 @@ const E: u32 = 5_000;
 const TALK: u32 = E + 50;
 /// Another one's, which has a node.
 const WALK: u32 = 6;
+/// The folder of the recording that has a node, as a document names it.
+const WALKED: &str = "2026-12-20 0905 harbor-walk";
+/// A note no node stands for yet.
+const NOTE: u32 = E + 61;
 const RULE: &str = "by time";
 
 type Image = Map<String, Value>;
@@ -93,6 +97,31 @@ impl candidate::State for Rows {
     }
     fn file_ref(&self, entry: &str) -> Option<Image> {
         self.refs.get(entry).cloned()
+    }
+}
+
+impl Rows {
+    /// A page of the active edges from `node` of `types`, as the walk answers it.
+    fn leads_to(&self, node: &str, types: &Value) -> Image {
+        let of = |edge: &&Image| {
+            edge["from_id"] == json!(node)
+                && edge["lifecycle"] == "active"
+                && types.as_array().is_some_and(|t| t.contains(&edge["type"]))
+        };
+        let row = |edge: &Image| {
+            let to = &self.nodes[edge["to_id"].as_str().expect("an id")];
+            json!({
+                "edge": {"id": edge["id"], "type": edge["type"], "direction": "out",
+                         "order_key": null},
+                "node": {"id": to["id"], "kind": "Resource", "title": to["title"],
+                         "description": null, "cut": false, "tags": [], "more": false,
+                         "okf:importance": null},
+                "repeat": false,
+            })
+        };
+        let found: Vec<Value> = self.edges.values().filter(of).map(row).collect();
+        let page = json!({"rows": found, "after": null, "no_root": false});
+        page.as_object().cloned().expect("a page")
     }
 }
 
@@ -241,6 +270,7 @@ impl Server {
                 .into_iter()
                 .collect(),
             "graph.get_edge" => rows.edges.get(&of("id")).cloned().into_iter().collect(),
+            "graph.neighbours" => vec![rows.leads_to(&of("node"), &asked["types"])],
             "files.resource_of" => {
                 let held = rows
                     .refs
@@ -301,8 +331,9 @@ fn seed() -> Vec<RowOp> {
     }
     s.ops.extend([
         entry(E + DRIVE, E + DRIVE, "", "dir"),
-        entry(E + WALK, E + DRIVE, "2026-12-20 0905 harbor-walk", "dir"),
+        entry(E + WALK, E + DRIVE, WALKED, "dir"),
         entry(TALK, E + DRIVE, "2026-12-23 1002 harbor-talk", "dir"),
+        entry(NOTE, E + DRIVE, "After the walk.md", "file"),
     ]);
     s.ops
 }
@@ -326,6 +357,21 @@ fn brought(rows: Rows) -> Vec<RowOp> {
     let refs = rows.refs.into_values();
     let refs = refs.map(|one| upsert("kg_file_refs", Value::Object(one)));
     nodes.chain(edges).chain(refs).collect()
+}
+
+/// `link: path` lines: what a document links to.
+fn reads(_: &str, text: &str, _: &DocumentRules) -> DocumentFacts {
+    let link = |path: &str| DocumentLink {
+        relation: "okf:links_to",
+        path: path.to_owned(),
+        from_root: None,
+        properties: Map::new(),
+    };
+    let links = text.lines().filter_map(|line| line.strip_prefix("link: "));
+    DocumentFacts {
+        links: links.map(link).collect(),
+        ..DocumentFacts::default()
+    }
 }
 
 struct Device {
@@ -369,7 +415,7 @@ impl Device {
                 client: client.to_owned(),
             }),
         };
-        let module = GraphModule::new(config, vec![domain]);
+        let module = GraphModule::reading(config, vec![domain], Some(reads));
         Self {
             _dir: dir,
             server: Arc::clone(server),
@@ -397,10 +443,15 @@ impl Device {
         answer.expect("an answer")
     }
 
-    async fn untie(&self, edge: String) -> GraphEditAnswerVm {
-        let asked = Asked::Edit(GraphEditVm::ArchiveConnection { edge_id: edge });
+    async fn edit(&self, edit: GraphEditVm) -> GraphEditAnswerVm {
+        let asked = Asked::Edit(edit);
         let answer = self.facade.decided(&Self::target(), asked).await;
         answer.expect("an answer")
+    }
+
+    async fn untie(&self, edge: String) -> GraphEditAnswerVm {
+        self.edit(GraphEditVm::ArchiveConnection { edge_id: edge })
+            .await
     }
 
     fn ties(&self) -> Vec<Tied> {
@@ -672,6 +723,66 @@ async fn a_tie_goes_to_the_node_the_recording_has_by_then() {
     assert_eq!(meetings, ["Planning", "Standup"]);
 }
 
+/// A note made offline, whose text links to the walk, connected by hand and tied. By
+/// then the same file has a node on the server, made of the same text: its link is
+/// there once, and every connection the person made is there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_of_the_text_is_there_once_when_its_tie_is_planned_again() {
+    let server = Server::new();
+    let laptop = Device::new(&server, "dev1", LinkState::Offline);
+    let desk = Device::new(&server, "dev2", LinkState::Connected);
+    let add = || GraphEditVm::AddEntry {
+        entry_id: id(NOTE),
+        text: Some(format!("link: {WALKED}\n")),
+        target: None,
+        written: None,
+    };
+    let made = laptop.edit(add()).await;
+    let note = made.created_node.expect("a node");
+    for (relation, to) in [("okf:links_to", PAGE), ("okf:related_to", WALK)] {
+        let connected = laptop
+            .edit(GraphEditVm::Connect {
+                node_id: note.clone(),
+                relation: relation.to_owned(),
+                outgoing: true,
+                target: GraphTargetVm::Existing { id: id(to) },
+            })
+            .await;
+        assert!(connected.kept, "{connected:?}");
+    }
+    assert!(laptop.tie(To::Entry(id(NOTE)), None).await.kept);
+    assert_eq!(laptop.left(), 1, "all of it is one change");
+
+    assert!(desk.edit(add()).await.ok);
+    laptop.sync().await;
+    assert_eq!(*server.conflicts.lock().expect("conflicts"), 1);
+    assert_eq!(laptop.left(), 0, "nobody is asked to make it again");
+    assert_eq!(laptop.meetings_of(NOTE).len(), 1);
+    let rows = server.rows.lock().expect("the rows");
+    let node = &rows.refs[&id(NOTE)]["node_id"];
+    let mut leads: Vec<(&str, &str)> = rows
+        .edges
+        .values()
+        .filter(|edge| edge["from_id"] == *node && edge["lifecycle"] == "active")
+        .map(|edge| {
+            let to = &rows.nodes[edge["to_id"].as_str().expect("an id")];
+            (
+                edge["type"].as_str().expect("a type"),
+                to["title"].as_str().expect("a title"),
+            )
+        })
+        .collect();
+    leads.sort_unstable();
+    assert_eq!(
+        leads,
+        [
+            ("okf:links_to", "Minutes"),
+            ("okf:links_to", "harbor-walk"),
+            ("okf:related_to", "harbor-walk"),
+        ]
+    );
+}
+
 /// E10-REQ-14: what a person took away the rule does not make again, on no device
 /// and however often it is asked; the person may.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -825,6 +936,9 @@ fn a_tie_goes_to_a_node_its_own_change_brings_back() {
         fn holder(&self, _: &str) -> Result<Option<String>, GraphClientError> {
             Ok(None)
         }
+        fn links(&self, _: &str) -> Result<Vec<Leads>, GraphClientError> {
+            Ok(Vec::new())
+        }
     }
     let image = |node: &str, lifecycle: &str| {
         let Value::Object(image) = json!({
@@ -853,6 +967,70 @@ fn a_tie_goes_to_a_node_its_own_change_brings_back() {
     assert_eq!(left.len(), 2, "{left:?}");
     assert_eq!(left[0], wake);
     assert!(matches!(&left[1], ChangeOp::CreateEdge { to_id, .. } if *to_id == page));
+}
+
+/// Where the node another device made was archived meanwhile, what it links to is asked of
+/// nobody: a link of the text is not guessed at, neither doubled nor dropped, and the change
+/// is left to its person.
+#[test]
+fn an_archived_node_is_not_guessed_about() {
+    struct There(Image);
+    impl Now for There {
+        fn node(&self, id: &str) -> Result<Option<Image>, GraphClientError> {
+            let lifecycle = [(PAGE, "active"), (902, "archived")]
+                .into_iter()
+                .find(|(n, _)| self::id(*n) == id);
+            Ok(lifecycle.map(|(_, lifecycle)| {
+                let mut image = self.0.clone();
+                image.insert("id".to_owned(), json!(id));
+                image.insert("lifecycle".to_owned(), json!(lifecycle));
+                image
+            }))
+        }
+        fn edge(&self, _: &str) -> Result<Option<Image>, GraphClientError> {
+            Ok(None)
+        }
+        fn holder(&self, _: &str) -> Result<Option<String>, GraphClientError> {
+            Ok(Some(id(902)))
+        }
+        fn links(&self, _: &str) -> Result<Vec<Leads>, GraphClientError> {
+            panic!("an archived node was asked what it links to")
+        }
+    }
+    let Value::Object(image) = json!({
+        "kind": "Resource", "properties": {}, "revision": "2", "lifecycle_revision": "2",
+        "merged_into_id": null,
+    }) else {
+        unreachable!()
+    };
+    let (stand, note, page) = (planning().id, id(903), id(PAGE));
+    let made = crate::annotation::resource_node(&note, DB, &id(NOTE), "After the walk");
+    let ends = || (None, Some("2".to_owned()));
+    let text = ChangeOp::CreateEdge {
+        id: id(904),
+        from_id: note.clone(),
+        to_id: page,
+        edge_type: "okf:links_to".to_owned(),
+        properties: Map::new(),
+        from_lifecycle_revision: None,
+        to_lifecycle_revision: Some("2".to_owned()),
+    };
+    let tie = relation(
+        relation_id(&stand, &note, None),
+        &stand,
+        &note,
+        None,
+        ends(),
+    );
+    let now = There(image);
+    let whole = [made.clone(), text, stand_node(&planning()), tie.clone()];
+    assert_eq!(again(&whole, &now).expect("asked"), None);
+    // Without such a link the node is brought back for the tie, as before.
+    let bare = [made, stand_node(&planning()), tie];
+    let left = again(&bare, &now)
+        .expect("asked")
+        .expect("something is left");
+    assert!(matches!(&left[0], ChangeOp::UnarchiveNode { id: woken, .. } if *woken == id(902)));
 }
 
 /// A second tie of a meeting that waits joins the first: one change makes the node.

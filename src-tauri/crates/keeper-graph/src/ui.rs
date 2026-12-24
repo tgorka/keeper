@@ -2915,6 +2915,22 @@ pub fn plan_tie(
     planned(graph, overlay, ops, summary, made, false)
 }
 
+/// The change that ties a result handed in (D-80), as [`plan`] says an edit's;
+/// [`UNCHANGED`] when nothing is left of it.
+pub fn plan_hand_in(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    asked: &keeper_files_api::hand_in::HandIn,
+    mint: &mut dyn FnMut() -> String,
+) -> Result<Planned, String> {
+    if let Some(sentence) = &overlay.unreadable {
+        return Err(sentence.clone());
+    }
+    let (created_node, ops, summary) = entry_edits::handed_in(graph, overlay, asked, mint)?;
+    let made = (created_node, Vec::new());
+    planned(graph, overlay, ops, summary, made, false)
+}
+
 /// `ops` as one change over the waiting edits it joins; `summary` words it,
 /// `created_node` is the node it makes, when it makes one, and `written` what the
 /// file of that one holds, when it is marked. Of one that `files` an item, or

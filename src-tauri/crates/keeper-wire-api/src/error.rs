@@ -21,6 +21,16 @@ fn specific(code: Code, kind: &str) -> Option<&'static str> {
             "a group's domain is only read through this device's wire, never changed"
         }
         (Code::Refused, "no_proposal_form") => "this change cannot be made as a proposal",
+        // A result handed in (D-80). Every link that names nothing here is
+        // refused alike, a node of another domain among them.
+        (Code::NotFound, "unknown_link") => "a link names nothing this domain holds",
+        (Code::Conflict, "waits_in_inbox") => {
+            "a file waits there in the inbox by now: ask again in a moment, and it becomes a proposal"
+        }
+        (Code::Refused, "no_review_folder") => "there is no inbox/review folder to put it in",
+        (Code::Refused, "no_places") => {
+            "this domain does not know yet where an item is meant to go: hand it in without a place"
+        }
         (Code::Refused, "surfaces_refused") => {
             "this device does not let programs draw surfaces in keeper"
         }

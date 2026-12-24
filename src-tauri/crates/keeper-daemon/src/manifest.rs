@@ -55,6 +55,7 @@ pub static STORES: &[Store] = &[
             "record_path",
             "read_record",
             "record_proposal",
+            "note_approval",
             "wire_proposals",
         ],
         directory: false,

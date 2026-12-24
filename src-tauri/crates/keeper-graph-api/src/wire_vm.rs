@@ -94,7 +94,8 @@ pub struct WireProposalVm {
     pub door: String,
     pub status: WireProposalStatus,
     /// A `Guidance` or `Vocabulary` change, or one naming an id this device
-    /// did not know, sent under `apply` and made a proposal (DR-8).
+    /// did not know, sent under `apply` and made a proposal (DR-8); a file's
+    /// that would replace one in `inbox` (D-80).
     pub gated: bool,
     /// The change's stated time, when it states one.
     #[ts(type = "number | null")]
@@ -104,8 +105,24 @@ pub struct WireProposalVm {
     /// The digest keeper computed over the change as rendered here; approve
     /// sends exactly this (DR-12).
     pub digest: String,
+    /// A result an agent handed in (D-80): what its file is tied to once it is
+    /// approved here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub hand_in: Option<WireHandInVm>,
     /// Open, every name resolved, and the change readable.
     pub approvable: bool,
+}
+
+/// What approving a result handed in ties its file to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WireHandInVm {
+    /// The folder or collection it is meant for.
+    pub place: Option<WireNameVm>,
+    /// What it was made from.
+    pub sources: Vec<WireNameVm>,
 }
 
 /// The list (`wire_proposals_subscribe`'s channel).

@@ -17,6 +17,7 @@ use keeper_daemon_api::{
     HeldDomain, HostState, LedgerAnswer, LedgerEntry, NoInput, ProposalDecideInput,
     ProposalDecided, SettingsAnswer, SettingsChange, WirePair, WriteModeName, MODULE,
 };
+use keeper_graph::hand_in::note_approval;
 use keeper_graph::wire_host::{read_record, GRAPH};
 use keeper_graph::wire_list::{decide_input, decide_operation};
 use keeper_graph_api::{WireProposalStatus, WireProposalVm};
@@ -320,6 +321,7 @@ fn ledger(data_dir: &Path) -> LedgerAnswer {
                 door: record.door,
                 bytes: record.bytes,
                 gated: record.gated,
+                hand_in: record.hand_in.map(|hand_in| serde_json::json!(hand_in)),
             })
             .collect(),
     }
@@ -359,6 +361,7 @@ async fn decide(
         operations: Vec::new(),
         counts: Vec::new(),
         digest: input.digest,
+        hand_in: None,
         approvable: true,
     };
     let sent = decide_input(&rendered, input.approve)
@@ -367,6 +370,12 @@ async fn decide(
     let local = local
         .get()
         .ok_or_else(|| OpError::new(ErrorCode::Unavailable, "starting", "keeper is starting"))?;
+    // Noted first, so that a stop of keeper after the decision does not lose
+    // what the person approved with the file (D-80). The graph's sender ties it.
+    if input.approve && entry.hand_in.is_some() {
+        note_approval(&data_dir, &rendered.proposal_id, &rendered.revision)
+            .map_err(|e| OpError::new(ErrorCode::Internal, "record", e.to_string()))?;
+    }
     let answer = local.call(operation, sent).await?;
     Ok(ProposalDecided {
         operation: operation.to_owned(),

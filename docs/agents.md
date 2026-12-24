@@ -1325,6 +1325,13 @@ while the first is read, three with the server blackholed, one whose extension e
 queued — and how many notifications iOS leaves) and the Android tablet through ntfy while
 keeper runs.
 
+## What a program on this computer hands in
+
+An agent that is no agent of the server, a coding agent at keeper's socket for one, does not write into a drive to
+give you its result. It calls `files.hand_in` once with the file, the place it is meant for and what it was made from;
+that is one proposal, and after your approval the file waits in `inbox/review`
+([local-api.md](local-api.md), *Handing in a result*; D-80).
+
 ## Files in an agents session
 
 Story 107.1 (FR-857…FR-860; AD-429, AD-433). A file or photo put in an agents session is a

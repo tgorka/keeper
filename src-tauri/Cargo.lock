@@ -4660,6 +4660,7 @@ dependencies = [
  "keeper-folder",
  "keeper-graph-api",
  "keeper-graph-protocol",
+ "keeper-link-api",
  "keeper-paths",
  "keeper-ports",
  "keeper-replica",

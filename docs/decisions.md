@@ -3769,3 +3769,51 @@ with one is no longer refused by keeper itself but by the server, which knows no
   new one; folding the case of a scheme, which would make the text that was checked another than the one
   that is opened; and skipping an entry whose `program_locators` is no `true` or `false`, as one of an unknown `kind` is.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-80 — An agent's result is one proposal, and what it is tied to waits on the device that made it
+
+An agent that finished something would need three writes: the file, its place and what it was made from. The person
+would decide three times, or the last two would be forgotten. graph-modules E04 S5 makes it one operation of the
+files module, `files.hand_in`, and settles what no server table has room for.
+
+- **It is itself the proposal**, so the socket's rule makes it one in every write mode but `refuse`, `apply` included, with the
+  person of the device as its only reviewer and a week to live. The caps on open proposals and their bytes hold, and with
+  them the 768 KiB a file proposed from the socket may have.
+- **It creates and never replaces.** The change is a new file in `inbox/review`, not a put that may turn out to be one over
+  another. A name that lies there, or that another open proposal of the person's will give, gets a number, and the
+  answer says so. Where the name is taken only later, the server refuses the approval.
+- **Place and sources wait in this device's record** (`wire/proposals.jsonl`), by the ids of their nodes, because a file's
+  proposal has no place for them and the contract was not to change for it. Settings shows them, so what the person
+  approves is what is rendered; a hand-in that names something gone since cannot be approved, only rejected.
+- **After the approval the graph part is the person's own edit.** keeper notes the approval before it sends the
+  decision, and what sends the waiting edits ties the file once the drive has it: its node, one `keeper:target`, one
+  `sources` for each. A stop of keeper in between loses nothing, and a second look makes nothing twice. It waits for the
+  link, so that the import, where it was first, is seen and only told what is missing.
+- **It is over when the server has taken it, not when it was sent.** A change that another edit was first with is let go
+  of and planned again: keeper made it, so nobody is asked to make it again. It never joins a waiting edit of the
+  person's, which would be refused with it. What the server refuses for good leaves the file without a place.
+- **Approved elsewhere it has no place**, also when this device sees it later: there the person saw a file and nothing
+  else, and nobody ties what they were not shown. They choose a place when they file it (D-74).
+- **It takes no mark and says nothing of itself.** Its bytes are the proposer's by their event (D-59), so it stays outside
+  content for agents until it is filed. What was archived meanwhile is left out of the tie, and so is the place once the
+  file has left the inbox.
+- **One refusal for every bad link.** Another domain, a node this device does not hold, an archived one and what is no link
+  at all get the same bytes, so a program learns of none of them (INV-1). A place that is there but is no collection is
+  told, since the caller may read it.
+- **Only a program on the socket hands in.** At keeper's own window and at a command line on a state of its own there is no
+  record to keep the rest, so both are refused.
+- **A program's put over a file in `inbox` is proposed under `apply` too** (E04-REQ-20). The gate of `files.put` asks the replica
+  whether the file lies there; one that cannot be looked up counts as one that does. A note its person made offline has
+  no row yet and waits in the put queue, so the put itself looks once more at what it would write over and is refused
+  (`CONFLICT`) rather than saved: asked again, it is a proposal. A new file there, a move and a delete follow the write
+  mode as before. So a program that may apply can still move a note out of `inbox` and put over it there; the mark goes
+  first in every folder (D-64), so no agent takes the result for the person's words.
+- **A rejection in Settings is no refusal.** keeper-hq answers `proposed` to a recorded rejection of a file's proposal, which the
+  list told the person as "keeper-hq refused it".
+- **A link a text gives is not made twice** when a waiting change with a tie is planned again over a node another device
+  made of the same file (D-69). What a person connected by hand in that change stays. Where that node was archived
+  meanwhile nobody says what it links to, so the change is left to its person.
+- **Refused:** a column for the relations in the files contract; tying the file from any device that sees the approval;
+  letting the agent propose the relations as a second proposal; the bytes as plain text beside base64, until an agent
+  shows that it needs them.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative, story E04 S5.

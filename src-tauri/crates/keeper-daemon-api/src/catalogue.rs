@@ -181,6 +181,10 @@ pub struct LedgerEntry {
     pub bytes: u64,
     /// A gate made it a proposal under `apply`.
     pub gated: bool,
+    /// What a result handed in is tied to after the approval (D-80), as the
+    /// files module said it: the entry its file gets, its place, its sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand_in: Option<serde_json::Value>,
 }
 
 /// `wire.proposals`' answer: the ledger, oldest first.

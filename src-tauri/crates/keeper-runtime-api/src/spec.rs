@@ -96,11 +96,23 @@ pub struct EdgeFacts {
     pub to_kind: Option<String>,
 }
 
+/// A file as a caller names it: by its entry, or by a path of a drive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileAt<'a> {
+    Entry(&'a str),
+    Path { drive: &'a str, path: &'a str },
+}
+
 /// What a wire gate may ask of the replica: a node's kind, an edge's type
 /// and the kinds of its ends. `None`: not known here.
 pub trait Facts {
     fn node_kind(&self, id: &str) -> Option<String>;
     fn edge(&self, id: &str) -> Option<EdgeFacts>;
+    /// Whether a live file stands there and lies in its drive's `inbox`. A
+    /// host that wraps another's facts passes this on: unknown is no `false`.
+    fn waits_in_inbox(&self, _file: FileAt<'_>) -> Option<bool> {
+        None
+    }
 }
 
 /// `to_proposal`: a pure function from a `Via` operation's input to its

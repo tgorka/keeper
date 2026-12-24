@@ -21,6 +21,7 @@
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
+use keeper_files_api::drive_file::is_an_inbox;
 use keeper_files_api::rows::{Kind, Lifecycle, Outcome};
 use keeper_folder::conflict::{resolve, ChangeKind, Resolution};
 use keeper_ports::transfer::Progress;
@@ -182,6 +183,48 @@ impl Files {
         }
         self.put_planned(file, drive, op, None, false, progress, &|| true)
             .map(Some)
+    }
+
+    /// [`Files::put`] for a program: `None`, and nothing changed, where it would write
+    /// over a file that waits in its drive's inbox by now (D-80), on the drive or still
+    /// on its way there from this device. It may be the person's own words, so that is
+    /// theirs to approve. The gate asked before; this is asked of the plan that is sent.
+    ///
+    /// # Errors
+    /// As [`Files::put`].
+    pub fn put_by_a_program(
+        &self,
+        file: &Path,
+        target: &Target,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Option<PutReport>, FilesError> {
+        self.guard_left()?;
+        let (drive, op) = self.plan(target)?;
+        if self.writes_over_the_inbox(&op)? {
+            return Ok(None);
+        }
+        self.put_planned(file, drive, op, None, false, progress, &|| true)
+            .map(Some)
+    }
+
+    /// Whether `op` puts other bytes in the place of a file in its drive's inbox,
+    /// one that waits in this device's queue among them.
+    fn writes_over_the_inbox(&self, op: &PendingOp) -> Result<bool, FilesError> {
+        let stands = match op {
+            PendingOp::Replace { .. } => true,
+            PendingOp::Create { .. } => {
+                let waiting = self.queue.load()?;
+                waiting.iter().any(|earlier| same_place(&earlier.op, op))
+            }
+        };
+        if !stands {
+            return Ok(false);
+        }
+        let Some(folder) = self.entry(place(op).0)? else {
+            return Ok(true);
+        };
+        let (_, path) = self.path_of(&folder)?;
+        Ok(is_an_inbox(path.split('/').next().unwrap_or_default()))
     }
 
     /// [`Files::put`] of an operation already planned. `still` is asked after
