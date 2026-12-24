@@ -63,6 +63,12 @@ pub mod lifecycle;
 mod live;
 #[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
 pub mod module;
+#[cfg(all(
+    test,
+    feature = "module",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod outside_tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod projection;
 #[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]

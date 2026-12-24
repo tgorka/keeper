@@ -49,6 +49,10 @@ export const NODE_OPENERS: Readonly<Record<string, PressedFill<NodeSlotProps>>> 
   "source.open": pressedFill<NodeSlotProps>(async () => ({
     default: (await import("@/lib/sources/source-open")).SourceOpen,
   })),
+  // A file that was changed here and at the source it is followed from (D-95).
+  "sync.open": pressedFill<NodeSlotProps>(async () => ({
+    default: (await import("@/lib/places/sync-open")).SyncOpen,
+  })),
 };
 
 const NONE: readonly never[] = [];

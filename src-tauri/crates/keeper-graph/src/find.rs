@@ -280,7 +280,10 @@ fn under(reader: &Reader<'_>, collection: &Item) -> Result<String, RiverError> {
 /// The scope, joins and filters of `parsed` over `domain`: the `FROM …
 /// WHERE …` every statement of the search shares, `n` the node and `e` a
 /// `contains` edge ending on it (the listed collection's when listing).
-fn body(parsed: &Parsed, domain: &str, scope: Option<&Scope>) -> Sql {
+///
+/// What stands for a text from outside is never among them ([`Graph::texts_from_outside`]).
+fn body(reader: &Reader<'_>, parsed: &Parsed, scope: Option<&Scope>) -> Sql {
+    let domain = reader.domain;
     let mut from = Sql::default();
     match scope {
         Some(Scope { collection, .. }) if parsed.direct => {
@@ -312,6 +315,8 @@ fn body(parsed: &Parsed, domain: &str, scope: Option<&Scope>) -> Sql {
             }
         }
     }
+    let (left_out, outside) = ui::left_out("n.id", reader.graph.texts_from_outside());
+    from.push(&left_out, outside);
     if let Some(text) = &parsed.text {
         let pattern = json!(format!("%{}%", ui::like(text)));
         from.push(
@@ -394,7 +399,7 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
     };
     let revision = source.replica.state().rows.to_string();
     let scope = scope(&reader, parsed)?;
-    let mut from = body(parsed, &source.database, scope.as_ref());
+    let mut from = body(&reader, parsed, scope.as_ref());
     if let Some(scope) = scope.as_ref().filter(|_| parsed.lists()) {
         let (row, bound) = river::a_row_of(&scope.collection, &source.database);
         from.push(&row, bound);
@@ -550,7 +555,7 @@ pub(crate) fn among(
     scope: Option<&Scope>,
     ids: &[String],
 ) -> Result<HashSet<String>, RiverError> {
-    let from = body(parsed, reader.domain, scope);
+    let from = body(reader, parsed, scope);
     let mut through = HashSet::with_capacity(ids.len());
     for part in ids.chunks(AMONG) {
         let mut sql = Sql::default();

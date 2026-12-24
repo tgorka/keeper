@@ -80,6 +80,18 @@ pub struct FileVersion {
     pub names: Vec<VersionName>,
 }
 
+/// A text a connection's runner put beside a file that was changed on two sides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct OutsideText {
+    /// The entry it is a version of: its own, not the file's.
+    pub entry_id: String,
+    /// It stands beside the file now, and a person is to choose.
+    pub now: bool,
+    pub version: FileVersion,
+}
+
 /// How a text ends its lines; `none` has one line and no end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]

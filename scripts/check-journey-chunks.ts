@@ -116,7 +116,7 @@ export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
 /** What only a press on a feature's stone loads, from the feature's own folder. */
 export const PRESSED_PLACES: readonly RegExp[] = [
   /\/src\/lib\/places\/(recordings|sync|devices|logs|notifications)-settings\.ts$/,
-  /\/src\/lib\/places\/(recordings|logs)-open\.tsx$/,
+  /\/src\/lib\/places\/(recordings|logs|sync)-open\.tsx$/,
   // The frame a module opens its own in (`node/open/v1`), which that press brings too.
   /\/src\/lib\/contributions\/node-open\.tsx$/,
   // What opens a node that stands for something outside keeper, and its address in that frame.

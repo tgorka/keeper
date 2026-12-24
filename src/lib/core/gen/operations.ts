@@ -27,6 +27,7 @@ import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
 export const CATALOGUE_DIGEST = "14aca3b4225e668a046ee1f94367f2e692841bcf46b0d79ddb12b990259951a8";
+export const CATALOGUE_DIGEST = "80db781e7c2acbb2cc40c840e5d8b5071e5975033252c5eec911e927f13ba837";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -920,6 +921,11 @@ export type CompareInput = {
    * The newer version's revision.
    */
   to: string;
+  /**
+   * The file `to` is a revision of, by its entry, where that is another one:
+   * the text from outside beside this file.
+   */
+  to_entry?: string | null;
 };
 
 /**
@@ -4052,6 +4058,21 @@ export type Outline = {
   target: GraphAcknowledgeTarget;
 };
 
+/**
+ * A text a connection's runner put beside a file that was changed on two sides.
+ */
+export type OutsideText = {
+  /**
+   * The entry it is a version of: its own, not the file's.
+   */
+  entry_id: string;
+  /**
+   * It stands beside the file now, and a person is to choose.
+   */
+  now: boolean;
+  version: FileVersion;
+};
+
 export type Packet = {
   budget: number;
   complete: boolean;
@@ -5328,6 +5349,8 @@ export type VersionVm = {
  * `next` is what `before` is on the next page; `newest` is the version the
  * file holds now, on every page. `can_name`: this drive knows names of
  * versions, which `graph.edit_version` gives.
+ * file holds now, on every page. `outside`, with the first page: the texts
+ * from outside that stand or stood beside the file and that it never held.
  */
 export type VersionsAnswer = {
   at: AtAnswer;
@@ -5337,6 +5360,7 @@ export type VersionsAnswer = {
   flushed: Array<unknown>;
   newest?: string | null;
   next?: string | null;
+  outside?: Array<OutsideText>;
   round?: unknown;
   round_error?: unknown;
   versions: Array<FileVersion>;

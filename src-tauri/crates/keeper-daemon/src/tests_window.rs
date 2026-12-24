@@ -855,6 +855,14 @@ async fn the_window_follows_keeperds_connections() {
     let answer = call(&channel, "connection_sync_now", gone.clone()).await;
     let none = json!("This connection is not there any more.");
     assert_eq!(answer.expect("an answer"), none);
+    let keep = json!({
+        "domain": "tgdrive", "name": "code", "entry_id": "e", "keep": "outside",
+    });
+    let answer = call(&channel, "connection_keep", keep.clone()).await;
+    assert_eq!(answer.expect("an answer"), none);
+    let origin = json!({"domain": "tgdrive", "entry_id": "e", "text": null});
+    let answer = call(&channel, "connection_origin", origin).await;
+    assert_eq!(answer.expect("an answer"), json!(null));
     let remove = json!({"domain": "elsewhere", "change": {"kind": "remove", "name": "code"}});
     let answer = call(&channel, "connection_change", remove).await;
     let refused = answer.expect("an answer")["sentence"].clone();
@@ -864,12 +872,15 @@ async fn the_window_follows_keeperds_connections() {
         .await
         .expect("wire.sock");
     let press = json!({"command": "connection_sync_now", "args": gone});
+    let choice = json!({"command": "connection_keep", "args": keep});
     for each in [Door::Cli, Door::Mcp] {
-        let refused = wire
-            .call("window.call", press.clone(), door(each))
-            .await
-            .expect_err("no door reaches it");
-        assert_eq!(refused.code, Code::NotFound, "{each:?}");
+        for one in [&press, &choice] {
+            let refused = wire
+                .call("window.call", one.clone(), door(each))
+                .await
+                .expect_err("no door reaches it");
+            assert_eq!(refused.code, Code::NotFound, "{each:?}");
+        }
     }
     drop(channel);
     drop(headless.stop().await);

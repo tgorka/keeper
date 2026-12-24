@@ -3,7 +3,7 @@
 //! The runner's commands and the window read them by these same functions.
 
 use keeper_jobs_api::model::{Job, JobClaim, JobState};
-use keeper_settings_api::connections::{Document, OpenRun, Runs, JOB_KIND};
+use keeper_settings_api::connections::{choices, Document, Keep, OpenRun, Runs, JOB_KIND};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
@@ -71,6 +71,13 @@ impl Run {
             == Some("asked")
     }
 
+    /// What a person chose for the conflict of the file `entry_id` with this run.
+    pub(super) fn choice_of(&self, entry_id: &str) -> Option<Keep> {
+        let params = self.job.input.as_ref()?.get("params")?;
+        let mut all = choices(params).into_iter();
+        all.find(|one| one.entry_id == entry_id).map(|one| one.keep)
+    }
+
     fn open(&self, now_ms: u64) -> OpenRun {
         if self.is_held(now_ms) {
             OpenRun::Running
@@ -92,7 +99,7 @@ pub fn runs_of(runs: &[Run], name: &str, document: &Document, now_ms: u64) -> Ru
     }
 }
 
-fn own<'a>(runs: &'a [Run], name: &'a str) -> impl Iterator<Item = &'a Run> {
+pub(super) fn own<'a>(runs: &'a [Run], name: &'a str) -> impl Iterator<Item = &'a Run> {
     runs.iter().filter(move |run| run.connection == name)
 }
 

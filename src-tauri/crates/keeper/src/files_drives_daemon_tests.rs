@@ -54,6 +54,32 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     tokio::task::spawn_blocking(work).await.expect("ran")
 }
 
+/// E12-REQ-13: a choice between two texts, and where a file is from, are asked
+/// of keeperd under the names it reads.
+async fn choices_ask_keeperd() {
+    use crate::connections_ipc::{connection_keep, connection_origin};
+    use crate::hq_ipc::Relayed;
+    use keeper_settings_api::connections::Keep;
+
+    let (domain, entry) = ("tgdrive".to_owned(), "file1".to_owned());
+    let kept = connection_keep(
+        domain.clone(),
+        "none".to_owned(),
+        entry.clone(),
+        Keep::Outside,
+    )
+    .await
+    .expect("keeperd answers");
+    assert!(
+        matches!(&kept, Relayed::Pair(Value::String(why)) if !why.is_empty()),
+        "{kept:?}"
+    );
+    let origin = connection_origin(domain, entry, None)
+        .await
+        .expect("keeperd answers");
+    assert_eq!(origin, Relayed::Pair(Value::Null));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_window_reads_keeperds_drives_in_daemon_mode() {
     let dir = tempfile::tempdir().expect("dir");
@@ -263,6 +289,7 @@ async fn the_window_reads_keeperds_drives_in_daemon_mode() {
     })
     .await;
     assert_eq!(blob.status().as_u16(), 404);
+    choices_ask_keeperd().await;
 
     saves_ask_keeperd_first(&discovers, dir.path(), &tg.id(), &rescans).await;
     drop(headless.stop().await);

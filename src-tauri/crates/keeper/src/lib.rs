@@ -1379,6 +1379,8 @@ pub fn run_with(mode: Mode) {
                 connections_ipc::connections_unsubscribe,
                 connections_ipc::connection_change,
                 connections_ipc::connection_sync_now,
+                connections_ipc::connection_keep,
+                connections_ipc::connection_origin,
                 // A fenced drive's read-only root (118.4).
                 files_readonly_ipc::files_readonly_roots,
                 files_readonly_ipc::files_readonly_list,

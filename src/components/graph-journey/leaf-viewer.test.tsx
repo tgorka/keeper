@@ -17,6 +17,8 @@ import { HTML_PANE_TESTID } from "@/components/viewers/raw-rendered-view";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphRiverNodeVm, GraphRiverOutput, ViewNode } from "@/lib/core/gen/operations";
 import {
+  connectionKeep,
+  connectionOrigin,
   filesReadonlyGet,
   filesReadonlyText,
   filesRename,
@@ -24,7 +26,9 @@ import {
   settingsPublication,
   settingsPublish,
 } from "@/lib/ipc/client";
+import type { ConnectionOriginVm } from "@/lib/ipc/gen/ConnectionOriginVm";
 import { readOnlyFileUrl, UNKNOWN_VIEWER_TESTID } from "@/lib/viewers";
+import { chosenFixture, conflictFixture } from "@/test/connections-fixture";
 import {
   leafEntryId,
   RIVER_DOMAIN,
@@ -34,6 +38,14 @@ import {
   riverViewNode,
 } from "../../../dev/river-fixture";
 import {
+  BOTH_TEXTS_CLOSE,
+  BOTH_TEXTS_LABEL,
+  EDITS_SENT,
+  EDITS_STAY,
+  ORIGINAL_LABEL,
+} from "./file-origin";
+import {
+  CHOOSE_AFTER_SAVE,
   LeafViewer,
   leafFileName,
   leafViewerKind,
@@ -47,6 +59,8 @@ import {
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
+  connectionKeep: vi.fn(async () => null),
+  connectionOrigin: vi.fn(async () => null),
   filesReadonlyGet: vi.fn(),
   filesReadonlyText: vi.fn(),
   filesRename: vi.fn(),
@@ -121,6 +135,8 @@ let fetchSpy: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
   fakeClient();
+  vi.mocked(connectionKeep).mockReset().mockResolvedValue(null);
+  vi.mocked(connectionOrigin).mockReset().mockResolvedValue(null);
   vi.mocked(filesReadonlyGet).mockReset().mockResolvedValue(undefined);
   vi.mocked(filesReadonlyText)
     .mockReset()
@@ -879,5 +895,116 @@ describe("the versions of the file", () => {
     fireEvent.keyDown(list, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("region", { name: "Versions" })).toBeNull());
     expect(onClose).not.toHaveBeenCalled();
+  });
+});
+
+describe("where the file is from (E12-REQ-14)", () => {
+  const PLAN = "f-2026-0";
+  const URL = "https://docs.google.com/document/d/doc/edit";
+  const origin = (more: Partial<ConnectionOriginVm> = {}): ConnectionOriginVm => ({
+    provider: "google",
+    connection: "papers",
+    copy: true,
+    url: URL,
+    sends: true,
+    stays: null,
+    conflict: null,
+    ...more,
+  });
+  const strip = () => document.querySelector<HTMLElement>("[data-slot='file-origin']");
+  const said = async () => waitFor(() => strip() ?? Promise.reject(new Error("nothing yet")));
+
+  it("says once that it is Google's, whether edits go back, and opens the original", async () => {
+    const openExternal = vi.fn(async () => {});
+    const show = (vm: ConnectionOriginVm) => {
+      vi.mocked(connectionOrigin).mockResolvedValue(vm);
+      const node = rowNode(PLAN);
+      const handlers = { onClose: () => {}, onJump: () => {}, openExternal };
+      return render(
+        <LeafViewer domain={RIVER_DOMAIN} node={node} path={year().path} {...handlers} />,
+      );
+    };
+    const { unmount } = show(origin());
+    expect(await said()).toHaveTextContent(`Google copy. ${EDITS_SENT}.`);
+    fireEvent.click(within(await said()).getByRole("button", { name: ORIGINAL_LABEL }));
+    expect(openExternal).toHaveBeenCalledWith(URL);
+    unmount();
+
+    show(origin({ sends: false }));
+    expect(await said()).toHaveTextContent(`Google copy. ${EDITS_STAY}.`);
+    expect(document.querySelectorAll("[data-slot='file-origin']")).toHaveLength(1);
+    // Writing in it works as in any other file.
+    expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
+  });
+
+  it("asks with the head of the text alone, and shows nothing for a file of the drive's own", async () => {
+    const text = `---\ngoogle:\n  url: "${URL}"\n---\n\n${"x".repeat(20_000)}`;
+    vi.mocked(filesReadonlyText).mockResolvedValue({ text, truncated: false });
+    open(PLAN);
+    await waitFor(() =>
+      expect(connectionOrigin).toHaveBeenLastCalledWith(
+        RIVER_DOMAIN.domain,
+        leafEntryId(PLAN),
+        `---\ngoogle:\n  url: "${URL}"\n---\n`,
+      ),
+    );
+    expect(strip()).toBeNull();
+  });
+
+  it("shows both texts in the file's place, sends the choice, and reads the file again once it is over", async () => {
+    const waits = origin({ conflict: conflictFixture(chosenFixture()) });
+    vi.mocked(connectionOrigin).mockResolvedValue(origin({ conflict: conflictFixture() }));
+    open(PLAN);
+    fireEvent.click(await screen.findByRole("button", { name: BOTH_TEXTS_LABEL }));
+    const keep = await screen.findByRole("button", { name: "Keep the outside one" });
+    expect(screen.getByTestId("journey-viewer-body").closest(".hidden")).not.toBeNull();
+    const reads = vi.mocked(filesReadonlyText).mock.calls.length;
+
+    vi.mocked(connectionOrigin).mockResolvedValue(waits);
+    fireEvent.click(keep);
+    // The pair says it, and once: the head above it does not say it too.
+    await waitFor(() => expect(screen.getAllByText(/sent to runner-1/)).toHaveLength(1));
+    expect(connectionKeep).toHaveBeenCalledWith(
+      RIVER_DOMAIN.domain,
+      "papers",
+      leafEntryId(PLAN),
+      "outside",
+    );
+    vi.mocked(connectionOrigin).mockResolvedValue(origin());
+    act(() => window.dispatchEvent(new Event("focus")));
+    await waitFor(() => expect(filesReadonlyText).toHaveBeenCalledTimes(reads + 1));
+    expect(screen.queryByRole("button", { name: BOTH_TEXTS_CLOSE })).toBeNull();
+    expect(screen.getByTestId("journey-viewer-body").closest(".hidden")).toBeNull();
+  });
+
+  it("reads the file again though nothing tells where it is from any more", async () => {
+    const chosen = conflictFixture(chosenFixture());
+    vi.mocked(connectionOrigin).mockResolvedValue(origin({ copy: false, conflict: chosen }));
+    open(PLAN);
+    expect(await said()).toHaveTextContent("sent to runner-1");
+    const reads = vi.mocked(filesReadonlyText).mock.calls.length;
+    vi.mocked(connectionOrigin).mockResolvedValue(null);
+    act(() => window.dispatchEvent(new Event("focus")));
+    await waitFor(() => expect(filesReadonlyText).toHaveBeenCalledTimes(reads + 1));
+    expect(strip()).toBeNull();
+    // Once: it is told again after the file was read, and there was no choice then.
+    await act(async () => {});
+    expect(filesReadonlyText).toHaveBeenCalledTimes(reads + 1);
+  });
+
+  it("lets nobody choose over text that was not saved", async () => {
+    vi.mocked(connectionOrigin).mockResolvedValue(origin({ conflict: conflictFixture() }));
+    open(PLAN);
+    await screen.findByRole("button", { name: BOTH_TEXTS_LABEL });
+    const found = await waitFor(
+      () => document.querySelector<HTMLElement>(".cm-content") ?? Promise.reject(new Error("yet")),
+    );
+    act(() => EditorView.findFromDOM(found)?.dispatch({ changes: { from: 0, insert: "More." } }));
+    fireEvent.click(screen.getByRole("button", { name: BOTH_TEXTS_LABEL }));
+    const keep = await screen.findByRole("button", { name: "Keep the outside one" });
+    expect(keep).toBeDisabled();
+    expect(keep).toHaveAccessibleDescription(CHOOSE_AFTER_SAVE);
+    fireEvent.keyDown(dialog(), { key: "Escape" });
+    expect(screen.getByRole("button", { name: BOTH_TEXTS_LABEL })).toBeVisible();
   });
 });

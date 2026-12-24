@@ -33,6 +33,7 @@ import {
   VERSIONS_LABEL,
   VERSIONS_MORE_LABEL,
   VERSIONS_NAMED_LABEL,
+  VERSIONS_OUTSIDE_LABEL,
   VERSIONS_UNREACHABLE,
   versionBy,
   versionTime,
@@ -760,5 +761,55 @@ describe("the name of a version (E09-REQ-18, E09-REQ-19)", () => {
     await rows();
     expect(screen.queryByRole("button", { name: /^Name the version/ })).toBeNull();
     expect(screen.queryByRole("button", { name: VERSIONS_NAMED_LABEL })).toBeNull();
+  });
+});
+
+describe("the texts from outside (E12-REQ-13)", () => {
+  const TEXT = version(1, { at_ms: Date.UTC(2026, 5, 1, 12), by: "connection", origin: "tool" });
+  const outside = (now: boolean) => {
+    stands["files.versions"] = () => ({
+      entry: { id: "e-1" },
+      versions: [...held].reverse(),
+      next: null,
+      newest: "3",
+      outside: [{ entry_id: "e-outside", now, version: TEXT }],
+    });
+  };
+
+  it("list the one that was not chosen, read it by its own entry and compare it with now", async () => {
+    outside(false);
+    stands["files.compare"] = () => ({ from: held[2], to: TEXT, not_compared: "not_text" });
+    open();
+    const part = await screen.findByRole("region", { name: VERSIONS_OUTSIDE_LABEL });
+    expect(part).toHaveTextContent("Stood beside the file · 1.0 kB");
+    fireEvent.click(within(part).getByRole("button"));
+    await waitFor(() =>
+      expect(filesReadonlyText).toHaveBeenCalledWith("tgdrive", "e-outside", TEXT.content_id),
+    );
+    // It is no version of this file, so it is not put back as one.
+    expect(screen.queryByRole("button", { name: VERSION_RESTORE_LABEL })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: VERSION_COMPARE_NOW_LABEL }));
+    expect(await screen.findByRole("columnheader", { name: "Outside" })).toBeVisible();
+    expect(asked("files.compare")[0].input).toEqual({
+      target: TARGET,
+      entry: "e-1",
+      from: "3",
+      to: "1",
+      to_entry: "e-outside",
+    });
+    fireEvent.click(screen.getByRole("button", { name: VERSION_BACK_LABEL }));
+    await fileIsShown();
+  });
+
+  it("say that one stands there now, and nothing where none ever did", async () => {
+    outside(true);
+    const { unmount } = open();
+    const part = await screen.findByRole("region", { name: VERSIONS_OUTSIDE_LABEL });
+    expect(part).toHaveTextContent("Beside the file now");
+    unmount();
+    stands = {};
+    open();
+    await rows();
+    expect(screen.queryByRole("region", { name: VERSIONS_OUTSIDE_LABEL })).toBeNull();
   });
 });

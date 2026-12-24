@@ -27,6 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
+use std::sync::OnceLock;
 
 use keeper_graph_api::{
     GraphCollectionItemVm, GraphCollectionsVm, GraphConnectionVm, GraphDomainVm, GraphEditResultVm,
@@ -36,8 +37,10 @@ use keeper_graph_api::{
     GraphSuggestionsVm, GraphSyncLineVm, GraphTagSuggestionVm, GraphTagVm, GraphTargetVm,
     GraphValueInput, GraphValueKind, GraphVersionEditVm,
 };
+use keeper_ports::outside::{self, Among, MARK};
 use keeper_ports::{LinkState, Replica, ReplicaError, Unit};
 use keeper_runtime_api::Reply;
+use keeper_settings_api::connections::both_ways;
 use serde_json::{json, Map, Value};
 
 use crate::annotation::resource_node;
@@ -298,6 +301,8 @@ pub struct Graph<'a> {
     item: Option<entry_edits::Item>,
     /// Whether the domain takes the address of a place in a program (D-93).
     programs: bool,
+    /// The nodes of texts from outside, once they were asked for.
+    outside: OnceLock<Vec<String>>,
 }
 
 /// Why a read could not be made.
@@ -333,7 +338,51 @@ impl<'a> Graph<'a> {
             person: None,
             item: None,
             programs: false,
+            outside: OnceLock::new(),
         }
+    }
+
+    /// The nodes that were made of a text from outside (D-95): it stands beside
+    /// the file it is another version of until a person chooses one, and a person
+    /// sees the two as one. As the drive has them when they are first asked for.
+    pub(crate) fn texts_from_outside(&self) -> &[String] {
+        self.outside.get_or_init(|| {
+            self.nodes_of_outside().unwrap_or_else(|error| {
+                tracing::debug!(domain = self.domain, %error, "graph: the texts from outside");
+                Vec::new()
+            })
+        })
+    }
+
+    fn nodes_of_outside(&self) -> Result<Vec<String>, ReplicaError> {
+        let kept = outside::folders(self.replica, both_ways)?;
+        if kept.is_empty() {
+            return Ok(Vec::new());
+        }
+        // By the files that have a node: far fewer than the drive's.
+        let named = self.replica.query(
+            &format!(
+                "SELECT r.node_id AS node, f.id AS entry FROM kg_file_refs r \
+                 CROSS JOIN files_entries f ON f.id = r.entry_id \
+                 WHERE r.graph = ?1 AND f.lifecycle = 'live' AND instr(f.name, '{MARK}') > 0"
+            ),
+            &[json!(self.domain)],
+        );
+        let named = match named {
+            Err(error) if absent_table(&error) => return Ok(Vec::new()),
+            named => named?,
+        };
+        let entries: Vec<String> = named.iter().filter_map(|row| text(row, "entry")).collect();
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let among = Among::Files(&entries);
+        let texts = outside::beside(self.replica, self.domain, &kept, among)?;
+        let is_text = |entry: &str| texts.iter().any(|one| one.text == entry);
+        let of_texts = named
+            .iter()
+            .filter(|row| text(row, "entry").is_some_and(|entry| is_text(&entry)));
+        Ok(of_texts.filter_map(|row| text(row, "node")).collect())
     }
 
     /// With what the drive holds of the item an edit files or takes back.
@@ -2006,17 +2055,20 @@ fn level(
         )?,
         Some(parent) => {
             vm.parent = graph.node(parent)?.map(|n| n.reference());
+            let (left_out, outside) = left_out("n.id", graph.texts_from_outside());
+            let asked = [json!(graph.domain), json!(parent)].into_iter();
+            let asked: Vec<Value> = asked.chain(outside).chain([json!(fetch)]).collect();
             graph.query(
                 &format!(
                     "SELECT {columns} FROM kg_edges e JOIN kg_nodes n \
                        ON n.graph = e.graph AND n.id = e.to_id \
-                     WHERE e.graph = ?1 AND e.from_id = ?2 AND e.type = 'contains' \
+                     WHERE e.graph = ? AND e.from_id = ? AND e.type = 'contains' \
                      AND e.lifecycle = 'active' AND n.lifecycle = 'active' \
-                     AND n.merged_into_id IS NULL \
+                     AND n.merged_into_id IS NULL{left_out} \
                      ORDER BY CASE WHEN n.kind = 'Collection' THEN 0 ELSE 1 END, n.title, n.id \
-                     LIMIT ?3"
+                     LIMIT ?"
                 ),
-                &[json!(graph.domain), json!(parent), json!(fetch)],
+                &asked,
             )?
         }
     };
@@ -2027,14 +2079,16 @@ fn level(
     }
     let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
     let mut counts: BTreeMap<String, u32> = BTreeMap::new();
+    let (left_out, outside) = left_out("to_id", graph.texts_from_outside());
     for chunk in ids.chunks(CHUNK) {
         let sql = format!(
             "SELECT from_id, COUNT(*) AS n FROM kg_edges WHERE graph = ? AND type = 'contains' \
-             AND lifecycle = 'active' AND from_id IN ({}) GROUP BY from_id",
+             AND lifecycle = 'active' AND from_id IN ({}){left_out} GROUP BY from_id",
             placeholders(chunk.len())
         );
         let mut params = vec![json!(graph.domain)];
         params.extend(chunk.iter().map(|id| json!(id)));
+        params.extend(outside.clone());
         for row in graph.query(&sql, &params)? {
             if let Some(id) = text(&row, "from_id") {
                 counts.insert(id, number(&row, "n"));
@@ -2049,6 +2103,16 @@ fn level(
         })
         .collect();
     Ok(())
+}
+
+/// That `column` is none of the nodes `outside`, as the end of a condition, with
+/// what it binds; nothing where there are none, which is nearly always.
+pub(crate) fn left_out(column: &str, outside: &[String]) -> (String, Option<Value>) {
+    if outside.is_empty() {
+        return (String::new(), None);
+    }
+    let sql = format!(" AND {column} NOT IN (SELECT value FROM json_each(?))");
+    (sql, Some(json!(json!(outside).to_string())))
 }
 
 /// `%` and `_` taken literally in a `LIKE … ESCAPE '\'`.

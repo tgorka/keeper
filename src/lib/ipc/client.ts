@@ -20,6 +20,7 @@ import type { AutoUpdateVm } from "./gen/AutoUpdateVm";
 import type { ChatNotifyMode } from "./gen/ChatNotifyMode";
 import type { Collide } from "./gen/Collide";
 import type { ConnectionChange } from "./gen/ConnectionChange";
+import type { ConnectionOriginVm } from "./gen/ConnectionOriginVm";
 import type { ConnectionRefusedVm } from "./gen/ConnectionRefusedVm";
 import type { ConnectionsVm } from "./gen/ConnectionsVm";
 import type { CoreDescriptionVm } from "./gen/CoreDescriptionVm";
@@ -8731,6 +8732,31 @@ export async function connectionChange(
 /** Ask for a run of a connection now: why there is none; `null` once it is asked for. */
 export async function connectionSyncNow(domain: string, name: string): Promise<string | null> {
   return await invoke<string | null>("connection_sync_now", { domain, name });
+}
+
+/**
+ * Keep one text of a file that was changed on two sides, by a run of its connection `name` (D-95): why
+ * none was asked for; `null` once one is, or waits to be. Neither text is written by keeper.
+ */
+export async function connectionKeep(
+  domain: string,
+  name: string,
+  entryId: string,
+  keep: "here" | "outside",
+): Promise<string | null> {
+  return await invoke<string | null>("connection_keep", { domain, name, entryId, keep });
+}
+
+/**
+ * Where a file of a drive is from, and the conflict it is in; `null` where it is of its drive alone.
+ * `text` is the file's own, whose head may say it.
+ */
+export async function connectionOrigin(
+  domain: string,
+  entryId: string,
+  text: string | null,
+): Promise<ConnectionOriginVm | null> {
+  return await invoke<ConnectionOriginVm | null>("connection_origin", { domain, entryId, text });
 }
 
 /**

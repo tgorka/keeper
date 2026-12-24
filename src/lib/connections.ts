@@ -4,7 +4,9 @@
  * due and since when it is late among them; a time is only written out here, never compared.
  */
 import { countLabel } from "@/lib/count-label";
+import type { ConnectionChosenVm } from "@/lib/ipc/gen/ConnectionChosenVm";
 import type { ConnectionDocumentVm } from "@/lib/ipc/gen/ConnectionDocumentVm";
+import type { ConnectionFindVm } from "@/lib/ipc/gen/ConnectionFindVm";
 import type { ConnectionLastVm } from "@/lib/ipc/gen/ConnectionLastVm";
 import type { ConnectionVm } from "@/lib/ipc/gen/ConnectionVm";
 
@@ -54,6 +56,26 @@ export function lastWords(last: ConnectionLastVm): string {
       return counts === null ? "Not all of it came" : `Not all of it came: ${counts}`;
     case "done":
       return counts ?? "Nothing new";
+  }
+}
+
+/** Whether there is anything to read or to choose of a conflict: else it leads to its file (D-95). */
+export const hasTwoTexts = ({ entryId, file, settle }: ConnectionFindVm): boolean =>
+  entryId !== null &&
+  file !== null &&
+  settle !== null &&
+  (settle.outside !== null || settle.keeps.length > 0 || settle.chosen !== null);
+
+/** Where a choice between two texts is, until its run ends (D-95). */
+export function chosenWords({ keep, state, runner }: ConnectionChosenVm): string {
+  const kept = keep === "here" ? "You keep the one here" : "You keep the outside one";
+  switch (state) {
+    case "sending":
+      return `${kept}: on its way to ${runner}`;
+    case "waiting":
+      return `${kept}: sent to ${runner}, which has not started it`;
+    case "running":
+      return `${kept}: ${runner} is at it`;
   }
 }
 

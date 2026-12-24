@@ -74,6 +74,7 @@ pub mod mirror;
 #[cfg(feature = "module")]
 pub mod module;
 pub mod organise;
+mod outside;
 mod put;
 pub mod queue;
 pub mod quiet;

@@ -140,6 +140,15 @@ pub enum Provider {
     Omi,
 }
 
+impl Provider {
+    /// Whether an edit may go back there. Where it may, its runner keeps both
+    /// texts of a file that was changed on two sides (D-95).
+    #[must_use]
+    pub const fn goes_both_ways(self) -> bool {
+        matches!(self, Self::Google)
+    }
+}
+
 /// Which way changes travel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -326,7 +335,7 @@ pub fn parse(name: &str, text: &str) -> Result<Document, Refused> {
     };
     let direction = match (word(&doc, "direction")?, provider) {
         (None | Some("in"), _) => Direction::In,
-        (Some("both"), Provider::Google) => Direction::Both,
+        (Some("both"), provider) if provider.goes_both_ways() => Direction::Both,
         (Some("both"), _) => {
             return Err(Refused::of("direction", "this provider is only read"));
         }
@@ -472,6 +481,67 @@ fn inside(target: &str, path: &str) -> Option<usize> {
         depth += 1;
     }
     Some(depth)
+}
+
+/// Where `path` lies below the folder `target`; `None` where it does not.
+#[must_use]
+pub fn below<'p>(target: &str, path: &'p str) -> Option<&'p str> {
+    (0..inside(target, path)?).try_fold(path, |rest, _| Some(rest.split_once('/')?.1))
+}
+
+/// The folders below which a runner may keep both texts of a conflict, by a
+/// domain's `documents`, each with its key.
+#[must_use]
+pub fn both_ways(documents: &[(String, String)]) -> Vec<String> {
+    targets(documents, true)
+}
+
+/// Those whose source is only read: whatever its runner brings there is a file of
+/// the source's own, whatever its name.
+#[must_use]
+pub fn one_way(documents: &[(String, String)]) -> Vec<String> {
+    targets(documents, false)
+}
+
+fn targets(documents: &[(String, String)], both: bool) -> Vec<String> {
+    let named = documents
+        .iter()
+        .filter_map(|(key, text)| Some((name_of(key)?, text.as_str())));
+    let read = read_all(named).into_values().flatten();
+    read.filter(|document| document.provider.goes_both_ways() == both)
+        .map(|document| document.target)
+        .collect()
+}
+
+/// Which of a conflict's two texts a person keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Keep {
+    /// The drive's own: the runner sends it to the source.
+    Here,
+    /// The source's: the runner brings it, and the other is a version of the file.
+    Outside,
+}
+
+/// A person's choice for the conflict of one file, as an `asked` run carries it
+/// in `resolve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Choice {
+    pub entry_id: String,
+    pub keep: Keep,
+}
+
+/// The key of a run's params that holds its choices.
+pub const RESOLVE: &str = "resolve";
+
+/// What a person chose for a run of these params; one that does not read is none.
+#[must_use]
+pub fn choices(params: &serde_json::Value) -> Vec<Choice> {
+    let all = params.get(RESOLVE).and_then(serde_json::Value::as_array);
+    all.into_iter()
+        .flatten()
+        .filter_map(|one| Choice::deserialize(one).ok())
+        .collect()
 }
 
 fn same_folder(one: &str, other: &str) -> bool {

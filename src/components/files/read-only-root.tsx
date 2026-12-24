@@ -60,6 +60,8 @@ export const READ_ONLY_ROOTS_SLOT = "files-read-only-roots";
 export const READ_ONLY_ROW_TESTID = "files-read-only-row";
 export const READ_ONLY_UP_LABEL = "Up one folder";
 export const READ_ONLY_CLOSE_LABEL = "Close file";
+/** A text from outside stands beside the file until a person chooses one of the two (D-95). */
+export const TWO_TEXTS_LABEL = "two texts";
 export const READ_ONLY_VERSIONS_LABEL = "Versions";
 /** Choose where a drive's pinned and downloaded files live on this device (119.1). */
 export const CHOOSE_FOLDER_LABEL = "Choose a folder on this device";
@@ -754,6 +756,9 @@ function DriveEntryRow({
       >
         <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="truncate">{entry.name}</span>
+        {entry.outside !== undefined && (
+          <span className="shrink-0 text-xs text-muted-foreground">{TWO_TEXTS_LABEL}</span>
+        )}
       </button>
       {/* A folder holds no bytes: only its pin and what is still arriving show. */}
       {(!folder || entry.local.pinned !== "none") && (

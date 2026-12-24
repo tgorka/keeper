@@ -15,6 +15,8 @@ workspace = true
 # another implementation. `bun run check:module-edges` holds it there.
 [dependencies]
 keeper-files-api = { path = "../keeper-files-api" }
+# Below which folders a runner keeps both texts of a file (D-95).
+keeper-settings-api = { path = "../keeper-settings-api" }
 keeper-ports = { path = "../keeper-ports" }
 keeper-paths = { path = "../keeper-paths" }
 # The discovery record's `files_writes`, mapped onto `readonly::Writes` (118.4).

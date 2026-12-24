@@ -376,6 +376,10 @@ pub const SYNC_VIEW_FILL: &str = "sync.view";
 /// Fill: what this device keeps of each drive.
 pub const SYNC_SETTINGS_FILL: &str = "sync.settings";
 
+/// Fill: a file that was changed here and at the source it is followed from, its
+/// two texts and the choice between them (graph-modules E12 S4, D-95).
+pub const SYNC_OPEN_FILL: &str = "sync.open";
+
 /// Fill: what this device uses now, on a node of `devices`.
 pub const DEVICES_VIEW_FILL: &str = "devices.view";
 
@@ -911,7 +915,12 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         SlotDecl {
             id: NODE_OPEN_SLOT,
             agents: false,
-            order: &[RECORDINGS_OPEN_FILL, LOGS_OPEN_FILL, SOURCE_OPEN_FILL],
+            order: &[
+                RECORDINGS_OPEN_FILL,
+                LOGS_OPEN_FILL,
+                SOURCE_OPEN_FILL,
+                SYNC_OPEN_FILL,
+            ],
         },
     ],
     fills: &[
@@ -1049,6 +1058,12 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             component: SOURCE_OPEN_FILL,
             condition: Condition::ALWAYS,
         },
+        SlotFill {
+            id: SYNC_OPEN_FILL,
+            slot: NODE_OPEN_SLOT,
+            component: SYNC_OPEN_FILL,
+            condition: Condition::ALWAYS,
+        },
     ],
 };
 
@@ -1127,9 +1142,9 @@ mod tests {
         // Files' header slot is the files module's since 123.7; a node has four.
         assert_eq!(CONTRIBUTIONS.slots.len(), 5);
         // A file's export and attach, what Recordings, the Calendar and Inbox say on a node, a new recording,
-        // the settings of recordings, how one opens, and the address of what is outside keeper; and what keeper
-        // does: seven views, four settings, and how a log opens.
-        assert_eq!(CONTRIBUTIONS.fills.len(), 21);
+        // the settings of recordings, how one opens, the address of what is outside keeper, and a file in two
+        // texts; and what keeper does: seven views, four settings, and how a log opens.
+        assert_eq!(CONTRIBUTIONS.fills.len(), 22);
     }
 
     /// E03-REQ-01, E03-REQ-03: a node's four slots take modules' fills alone,

@@ -13,7 +13,8 @@
 //! replica path and request reads the same way. And [`companion`], the
 //! port between keeper's companion module and the person's own
 //! coding-agent server (CO/AD-3). And [`written`], how the files side has the
-//! graph take the mark of a person's own writing off a file (D-59).
+//! graph take the mark of a person's own writing off a file (D-59). And [`outside`],
+//! which files of a drive are the text from outside of another (D-95).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -24,6 +25,7 @@ use tokio::sync::watch;
 
 pub mod companion;
 pub mod layout;
+pub mod outside;
 pub mod server;
 pub mod transfer;
 pub mod written;

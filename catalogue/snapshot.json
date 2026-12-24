@@ -5809,6 +5809,13 @@
           "to": {
             "description": "The newer version's revision.",
             "type": "string"
+          },
+          "to_entry": {
+            "description": "The file `to` is a revision of, by its entry, where that is another one:\nthe text from outside beside this file.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -10735,6 +10742,29 @@
             ],
             "type": "object"
           },
+          "OutsideText": {
+            "additionalProperties": false,
+            "description": "A text a connection's runner put beside a file that was changed on two sides.",
+            "properties": {
+              "entry_id": {
+                "description": "The entry it is a version of: its own, not the file's.",
+                "type": "string"
+              },
+              "now": {
+                "description": "It stands beside the file now, and a person is to choose.",
+                "type": "boolean"
+              },
+              "version": {
+                "$ref": "#/$defs/FileVersion"
+              }
+            },
+            "required": [
+              "entry_id",
+              "now",
+              "version"
+            ],
+            "type": "object"
+          },
           "VersionChange": {
             "description": "What gave the file this content.",
             "enum": [
@@ -10790,6 +10820,12 @@
               "string",
               "null"
             ]
+          },
+          "outside": {
+            "items": {
+              "$ref": "#/$defs/OutsideText"
+            },
+            "type": "array"
           },
           "round": true,
           "round_error": true,

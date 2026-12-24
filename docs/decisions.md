@@ -4396,3 +4396,51 @@ lines. This device's comes from its file; another's is what it sent into the dri
   then: older than this story, which does not change when a log is sent.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner. The macOS half is compiled by CI's
   macOS job alone.
+
+## D-95 — Two texts of one file are one entry until a person chooses, and the runner does what they chose
+
+graph-modules E12 S4: a conflict of D-88 as a person settles it, for any connection whose runner keeps the source's text beside
+the file (`<stem>.outside.<ext>`). How it looks: [connections.md](connections.md#two-texts-of-one-file).
+
+- **keeper writes neither text.** A choice is an `asked` run with `resolve`, one a choice, through the queue *Sync now* uses. It
+  may be asked for while another run is open, which began without knowing of it; the runner takes one after the other. A second
+  choice for the same file is refused until the first one ended.
+- **What became of it is read from the jobs**, and from nothing kept here: where the run is and whose; the sentence of one that
+  failed after the last result; and of one that ended well with the conflict still in it, what the runner said it left, or that one
+  of the texts changed. So every device says the same, and a choice made without a link is told as on its way.
+- **What a text from outside is, one function says** (`keeper_ports::outside`), for the listing, the map, `graph.find`, the search and
+  the counts. It lies below the folder of a connection that can go both ways, for only such a runner keeps both texts
+  (`Provider::goes_both_ways`); the file it is named after lies beside it; and **nobody the directory names wrote it last**. A runner
+  is a tool and stands in no directory. While the directory is not on the device, no file is one. A name alone would hide what
+  somebody called so, and a `click.outside.ts` of a repository.
+- **`files.ls` still lists it**, with `outside_of`. The runner finds its own text by that listing and would bring it again and again.
+  The folder a person sees leaves it out and marks the file.
+- **The search finds the pair as one**: the text's home in the index is the file's node, or the file, and so is the home of a node the
+  import made of it. The map takes that node out of what a folder lists and counts, by the drive's files that have a node, and only
+  where the drive has such a folder. The index looks again when the directory or a connection changes, though no file did.
+- **One comparison.** `files.compare` takes `to_entry`, for the outside text is a version of another entry. `file-versions.tsx`
+  draws it with words of its own (`compared-words.ts`): of the two neither is older.
+- **The text that was not chosen is read from where it lies.** Is the one here kept, the runner removes the outside entry, and its
+  versions stay with that entry. `files.versions` tells them as `outside`: what a tool brought under the name a text beside this
+  file has, wherever the file was, since the file came, and what it never held itself. So a version of a removed file can be
+  read by its entry; the server granted that already. It is not restored from there: it is no version of the file, and *Keep the
+  outside one* was the way.
+- **Where a file is from** is told by its own head or by the last run that listed it, never by its folder: a person may put a file
+  of their own there. An address counts only at `https://` and `google.com`, since a head may be anybody's words; so *Open the original*
+  asks nothing, as no web link does (D-89).
+- **`Edits are sent` is held to what the runner sends**: a presentation, a form and a sheet's `.csv` stay here though `direction` is
+  `both`, and it says so.
+- **A file's own window may ask where the file is from and send a choice** (`connection_origin`, `connection_keep`). It may save that
+  file already. What the drives follow and a change of it stay in the app's window, and no operation of the catalogue does any of
+  this: an agent chooses no text.
+- **Without the text beside it** a choice is offered only where the runner acts on one: for Google's files, the outside one where a
+  file was changed here alone, and for contacts whose edits go back. A calendar's runs act on none.
+- **An address is refused where a browser would read it otherwise** (`\`, `@`, a space), since *Open the original* asks nothing.
+- **Refused:** hiding by the name; keeping a list of pairs from the runs' results, which are cut at 15 KB and gone after two months;
+  a copy of the outside text among the file's own versions, which keeper would have to write; a second comparison.
+- **Known limits.** A Google document called `Plan.outside` beside one called `Plan` counts as its text, and so does a file of such a
+  name by somebody who left the drive: nothing on a device tells them apart. The view of a notes vault reads its folder and lists such
+  a text as a note. A runner's text that a person edited is theirs and is listed. A conflict the runner cut from its result has no
+  row, though the file shows both under *Versions*. Under *From outside* a text a person did choose may stand too, where it came into
+  the file with lines of their own.
+- **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative, story E12 S4.
