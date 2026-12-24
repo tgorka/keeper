@@ -348,6 +348,16 @@ pub(crate) enum Outcome {
     Unsure(String),
 }
 
+/// [`Outcome::Unsure`] of a new device at `host`, because of `why`, saying when
+/// keeper asks again.
+fn unsure(host: &str, why: &str) -> Outcome {
+    Outcome::Unsure(format!(
+        "{}. Whether {host} took this device is not known, so keeper asks again only when you \
+         sign in again or restart keeper.",
+        why.trim_end_matches('.')
+    ))
+}
+
 /// Say in the log how an attempt ended that got no answer about this device:
 /// once, for it is not made again for the same account. A refusal is logged
 /// where it is answered, with its code.
@@ -912,10 +922,7 @@ impl Hq {
             Err(error) => {
                 let why = route_sentence(server, &error);
                 return match ask {
-                    Ask::New => Attempted::Done(Outcome::Unsure(format!(
-                        "{why} Whether {host} took this device is not known, so keeper asks \
-                         again only when you sign in again or restart keeper."
-                    ))),
+                    Ask::New => Attempted::Done(unsure(&host, &why)),
                     // Asked again it is the same device, or one the server
                     // says it no longer knows.
                     Ask::Adopt => Attempted::Done(Outcome::Unanswered(why)),
@@ -946,7 +953,7 @@ impl Hq {
             Err(error) => {
                 tracing::warn!(%error, "the agents server's credential could not be kept");
                 match ask {
-                    Ask::New => Attempted::Done(Outcome::Unsure(error.to_string())),
+                    Ask::New => Attempted::Done(unsure(&host, &error.to_string())),
                     Ask::Adopt => Attempted::Done(Outcome::Failed(error.to_string())),
                 }
             }

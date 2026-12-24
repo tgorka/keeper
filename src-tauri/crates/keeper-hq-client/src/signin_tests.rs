@@ -971,10 +971,9 @@ async fn a_new_device_that_got_no_answer_is_not_asked_for_again_by_itself() {
     // Nobody refused it, so nobody is asked for a code.
     let unsure = |s: &HqStatusVm| {
         s.sign_in.state == HqSignInState::Enrolling
-            && s.sign_in
-                .sentence
-                .as_deref()
-                .is_some_and(|sentence| !sentence.starts_with("Signing this device in"))
+            && s.sign_in.sentence.as_deref().is_some_and(|sentence| {
+                sentence.contains(". Whether ") && sentence.ends_with("restart keeper.")
+            })
     };
     status_until(&hq, "unsure", unsure).await;
     let hour = Duration::from_secs(3600);
