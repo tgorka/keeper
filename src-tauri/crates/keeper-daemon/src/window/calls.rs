@@ -38,6 +38,7 @@ use keeper_files_api::roles::{DeviceUse, DriveRoles};
 use keeper_graph::wire_host::{GraphWireHost, HeldDomain, WireProposalRecord};
 use keeper_ports::server::ServerUrl;
 use keeper_runtime_api::{ErrorCode, OpError};
+use keeper_settings::connections::ConnectionChange;
 use keeper_settings::left_out::SearchLeftOutChange;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -138,6 +139,8 @@ pub const COMMANDS: &[&str] = &[
     "search_left_out",
     "search_leave_out",
     "search_rules",
+    "connection_change",
+    "connection_sync_now",
     "hq_blob",
     "hq_blob_thumbnail",
 ];
@@ -446,6 +449,14 @@ args!(LeaveOut {
     domain: String,
     change: SearchLeftOutChange,
     node: Option<String>,
+});
+args!(ChangeConnection {
+    domain: String,
+    change: ConnectionChange,
+});
+args!(SyncConnection {
+    domain: String,
+    name: String,
 });
 args!(Blob {
     database: String,
@@ -1318,6 +1329,16 @@ async fn drive_reads(
                 Ok(hq.search_leave_out(&domain, &change, node.as_deref()))
             })
             .await
+        }
+        // A person's change of what a drive follows outside keeper, and a run
+        // they ask for: `keeper_core::hq::connections`' answers.
+        "connection_change" => {
+            let ChangeConnection { domain, change } = read_args(args)?;
+            blocking(host, move |hq| Ok(hq.change_connection(&domain, &change))).await
+        }
+        "connection_sync_now" => {
+            let SyncConnection { domain, name } = read_args(args)?;
+            blocking(host, move |hq| Ok(hq.sync_connection(&domain, &name))).await
         }
         // The same, for the window's index of the drive's notes.
         "search_rules" => {

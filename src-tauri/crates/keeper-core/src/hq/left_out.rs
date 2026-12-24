@@ -29,18 +29,18 @@ const NOT_HERE: &str =
 const ANSWER: Duration = Duration::from_secs(3);
 const LOOK: Duration = Duration::from_millis(100);
 
-/// One domain this device holds.
-struct Held {
-    display_name: String,
+/// One domain this device holds, for a document of its shared configuration.
+pub(super) struct Held {
+    pub(super) display_name: String,
     kind: DomainKind,
-    source: Source,
+    pub(super) source: Source,
     waiting: PathBuf,
     domains: Vec<String>,
-    removed: bool,
+    pub(super) removed: bool,
 }
 
 impl Held {
-    fn with<T>(&self, act: impl FnOnce(&Target<'_>) -> T) -> T {
+    pub(super) fn with<T>(&self, act: impl FnOnce(&Target<'_>) -> T) -> T {
         let domains: Vec<&str> = self.domains.iter().map(String::as_str).collect();
         act(&Target {
             source: &self.source,
@@ -53,7 +53,7 @@ impl Held {
     }
 
     /// Whether what a write would replace is known.
-    fn is_here(&self) -> bool {
+    pub(super) fn is_here(&self) -> bool {
         is_here(self.source.replica.as_ref())
     }
 }
@@ -104,13 +104,8 @@ impl Hq {
         domain: Option<&str>,
         node: Option<&str>,
     ) -> Vec<SearchLeftOutVm> {
-        let mut held = self.domains_held(domain);
-        held.sort_by_key(|held| match held.kind {
-            DomainKind::Personal => 0,
-            DomainKind::Group => 1,
-            DomainKind::General => 2,
-        });
-        held.iter()
+        self.domains_held(domain)
+            .iter()
             .filter_map(|held| self.left_out_of(held, node))
             .collect()
     }
@@ -177,8 +172,9 @@ impl Hq {
             .filter(|_| held.kind != DomainKind::General)
     }
 
-    /// The domains the person is in that this device holds, or `only` that one.
-    fn domains_held(&self, only: Option<&str>) -> Vec<Held> {
+    /// The domains the person is in that this device holds, or `only` that one:
+    /// their own first, the general one last.
+    pub(super) fn domains_held(&self, only: Option<&str>) -> Vec<Held> {
         let (listed, removed) = {
             let inner = lock(&self.inner);
             (inner.domains.domains.clone(), inner.authorization.removed)
@@ -187,7 +183,7 @@ impl Hq {
         let wanted = listed
             .into_iter()
             .filter(|domain| only.is_none_or(|only| domain.name == only));
-        wanted
+        let mut held: Vec<Held> = wanted
             .filter_map(|domain| {
                 let (source, waiting) = self.held_domain(&domain.name)?;
                 Some(Held {
@@ -199,6 +195,12 @@ impl Hq {
                     removed,
                 })
             })
-            .collect()
+            .collect();
+        held.sort_by_key(|held| match held.kind {
+            DomainKind::Personal => 0,
+            DomainKind::Group => 1,
+            DomainKind::General => 2,
+        });
+        held
     }
 }

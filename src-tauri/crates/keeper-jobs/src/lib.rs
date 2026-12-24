@@ -35,8 +35,8 @@ pub mod vm;
 pub mod worker;
 
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use keeper_accounts_api::discovery::Discovery;
 use keeper_jobs_api::command::{check, Descriptor, JobInput};
@@ -176,18 +176,36 @@ pub struct JobDetail {
 pub struct Jobs {
     source: Source,
     queue: Queue,
-    /// Serializes this handle's reads and writes of the queue's file.
-    lock: Mutex<()>,
+    /// Serializes the reads and writes of the queue's file, whichever handle of
+    /// this process does them ([`lock_of`]).
+    lock: Arc<Mutex<()>>,
+}
+
+/// The one lock of the queue in `file`: several handles have a domain open at a
+/// time, and one must not write its copy of the file over a command another has
+/// just put there.
+fn lock_of(file: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>>> =
+        LazyLock::new(Mutex::default);
+    let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(lock) = locks.get(file).and_then(Weak::upgrade) {
+        return lock;
+    }
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let lock = Arc::default();
+    locks.insert(file.to_owned(), Arc::downgrade(&lock));
+    lock
 }
 
 impl Jobs {
     /// The jobs of `source`'s domain; the queue lives in `state_dir`.
     #[must_use]
     pub fn new(source: Source, state_dir: &Path) -> Self {
+        let file = state_dir.join(QUEUE_FILE);
         Self {
             source,
-            queue: Queue::new(state_dir.join(QUEUE_FILE)),
-            lock: Mutex::new(()),
+            lock: lock_of(&file),
+            queue: Queue::new(file),
         }
     }
 
@@ -491,6 +509,11 @@ impl Jobs {
     /// replica holds them: a row that names another domain, or does not
     /// read as the contract's, is not this domain's job and is dropped.
     fn rows(&self) -> Result<DomainRows, JobsError> {
+        self.rows_of(None)
+    }
+
+    /// [`Jobs::rows`] of the jobs of `kind` alone.
+    fn rows_of(&self, kind: Option<&str>) -> Result<DomainRows, JobsError> {
         let domain = self.domain();
         let ours = |row_domain: &str, page_key: &str| {
             row_domain == domain
@@ -501,9 +524,17 @@ impl Jobs {
                 })
         };
         let mut jobs = BTreeMap::new();
-        for row in self.source.replica.query("SELECT * FROM jobs", &[])? {
+        let found = match kind {
+            None => self.source.replica.query("SELECT * FROM jobs", &[])?,
+            Some(kind) => {
+                let sql = "SELECT * FROM jobs WHERE kind = ?1";
+                self.source.replica.query(sql, &[json!(kind)])?
+            }
+        };
+        for row in found {
             if let Some(job) = read::<Job>(row, &JOB_COLUMNS, &JOB_JSON) {
-                if ours(&job.domain, &job.page_key) {
+                let wanted = kind.is_none_or(|kind| kind == job.kind);
+                if wanted && ours(&job.domain, &job.page_key) {
                     jobs.insert(job.id.clone(), job);
                 }
             }

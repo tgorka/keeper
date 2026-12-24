@@ -50,6 +50,7 @@
 pub mod approvals;
 pub mod attachments;
 pub mod commands;
+pub mod connections;
 pub mod context;
 pub mod databases;
 pub mod default_agent;

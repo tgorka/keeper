@@ -148,7 +148,7 @@ export function laterSettings<P extends object = object>(
 }
 
 /** Code that comes later, and who is told while it is not there; `null` as it goes with the map. */
-function laterCode<P extends object>(
+export function laterCode<P extends object>(
   id: string,
   load: () => Promise<{ default: ComponentType<P> }>,
   say: (now: "loading" | "failed" | null, again: () => null) => void,

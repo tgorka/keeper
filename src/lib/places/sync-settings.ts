@@ -70,6 +70,13 @@ export function syncSettings(read: SyncRead, nodes: NodeSlotProps["settings"] = 
         icon: "folder",
         target: leadTo({ to: "view", view: "files" }),
       },
+      {
+        id: "connections",
+        verb: "Follows by",
+        title: "Connections",
+        icon: "gear",
+        target: leadTo({ to: "section", section: "connections" }),
+      },
       ...configuredBy(nodes),
     ],
     note:

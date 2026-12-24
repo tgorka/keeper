@@ -16,12 +16,16 @@
 //! so a document published elsewhere in the meantime is a conflict, never
 //! silently replaced. After an earlier commit of this device's own it names
 //! the version that commit made.
+//!
+//! A connection's documents (`crate::connections`) go the same way, each under
+//! a key of its own. An empty text takes one of them away.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use keeper_ports::{LinkState, RowOp, Source, CONFLICT};
 use keeper_settings_api::config::{check_config_write, ConfigWriter, Role};
+use keeper_settings_api::connections;
 use keeper_settings_api::home::{HomeFault, LayerKind, CHANNELS_KEY, FEATURES_KEY, KEYS};
 use keeper_settings_api::publish::check_document;
 use keeper_settings_api::search::SEARCH_KEY;
@@ -38,9 +42,36 @@ use crate::SettingsError;
 pub(crate) const TABLE: &str = "config_values";
 
 /// The documents this device publishes: those of a drive's home, and what the
-/// drive leaves out of the search ([`crate::left_out`]).
+/// drive leaves out of the search ([`crate::left_out`]). A connection's is
+/// beside them where it waits ([`waiting_connections`]).
 fn documents() -> impl Iterator<Item = &'static str> {
     KEYS.into_iter().chain([SEARCH_KEY])
+}
+
+/// The keys of the connections' documents that wait in `dir`.
+pub(crate) fn waiting_connections(dir: &Path) -> Result<Vec<String>, SettingsError> {
+    let files = match std::fs::read_dir(dir) {
+        Ok(files) => files,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(waiting_error(&error)),
+    };
+    let first = waiting_name(connections::PREFIX);
+    let mut keys = Vec::new();
+    for file in files {
+        let name = file.map_err(|error| waiting_error(&error))?.file_name();
+        let key = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(&first)?.strip_suffix(".json"))
+            .map(|rest| format!("{}{rest}", connections::PREFIX));
+        keys.extend(key.filter(|key| connections::name_of(key).is_some()));
+    }
+    keys.sort();
+    Ok(keys)
+}
+
+/// Whether `text` takes the connection `key` away: its document is never empty.
+fn is_removal(key: &str, text: &str) -> bool {
+    text.is_empty() && connections::name_of(key).is_some()
 }
 
 /// How a settings file stands with its domain, as the editor shows it.
@@ -200,7 +231,7 @@ pub struct Target<'a> {
 /// Why `text` may not be published as `key` in `target`, as far as this
 /// device can tell; `None` when it may.
 #[must_use]
-pub fn refusal(target: &Target<'_>, key: &'static str, text: &str) -> Option<NotPublished> {
+pub fn refusal(target: &Target<'_>, key: &str, text: &str) -> Option<NotPublished> {
     let layer = match target.kind {
         DomainKind::General => return Some(NotPublished::OperatorOnly),
         DomainKind::Group => LayerKind::Group,
@@ -211,28 +242,28 @@ pub fn refusal(target: &Target<'_>, key: &'static str, text: &str) -> Option<Not
         return Some(NotPublished::DeviceRemoved);
     }
     // The contract's own rule, as a member: discovery listed the domain. What
-    // the drive leaves out is its owner's to say, and whether that is this
-    // person no device is told: the server judges it.
+    // the drive leaves out and what it follows is its owner's to say, and
+    // whether that is this person no device is told: the server judges it.
+    let home = KEYS.into_iter().find(|home| *home == key);
     let writer = ConfigWriter::Person {
-        role: (key == SEARCH_KEY).then_some(Role::Owner),
+        role: home.is_none().then_some(Role::Owner),
         member: true,
         delegated: target.delegated.to_vec(),
     };
     let ruled = check_config_write(&writer, target.kind, key, text, target.domains, &limits());
-    if ruled == Err(Refusal::ConfigNotDelegated) {
-        return Some(NotPublished::NotDelegated(key));
-    }
-    // The other is written by keeper itself.
-    if key != SEARCH_KEY {
-        if let Err(fault) = check_document(key, text, layer) {
+    // The others are written by keeper itself.
+    if let Some(home) = home {
+        if ruled == Err(Refusal::ConfigNotDelegated) {
+            return Some(NotPublished::NotDelegated(home));
+        }
+        if let Err(fault) = check_document(home, text, layer) {
             return Some(NotPublished::Fault(fault));
         }
     }
     match ruled {
         Ok(()) => None,
         Err(Refusal::ConfigNamesDomain) => Some(NotPublished::NamesDrive),
-        // The key is one of [`documents`] and well formed: only the length is
-        // left.
+        // The key is one keeper made and well formed: only the length is left.
         Err(Refusal::ConfigMalformed) => Some(NotPublished::TooLong),
         Err(_) => Some(NotPublished::Refused),
     }
@@ -245,18 +276,13 @@ pub fn refusal(target: &Target<'_>, key: &'static str, text: &str) -> Option<Not
 /// # Errors
 ///
 /// Nothing was written and nothing waits.
-pub fn save(
-    target: &Target<'_>,
-    key: &'static str,
-    text: &str,
-    now_ms: i64,
-) -> Result<(), SettingsError> {
+pub fn save(target: &Target<'_>, key: &str, text: &str, now_ms: i64) -> Result<(), SettingsError> {
     withdraw(target.waiting, key)?;
     if refusal(target, key, text).is_some() {
         return Ok(());
     }
     let row = Row::read(target.source, key)?;
-    if row.text.as_deref() == Some(text) {
+    if row.holds(key, text) {
         return Ok(());
     }
     let sent = target.source.replica.row_writes(TABLE, key, None)?.pending;
@@ -293,7 +319,10 @@ pub fn send_waiting(source: &Source, waiting: &Path, now_ms: i64) -> Result<(), 
     if !connected(source) {
         return Ok(());
     }
-    for key in documents() {
+    let connections = waiting_connections(waiting)?;
+    let mut keys: Vec<&str> = documents().collect();
+    keys.extend(connections.iter().map(String::as_str));
+    for key in keys {
         let Some(held) = held(waiting, key)? else {
             continue;
         };
@@ -308,7 +337,7 @@ pub fn send_waiting(source: &Source, waiting: &Path, now_ms: i64) -> Result<(), 
             continue;
         }
         let row = Row::read(source, key)?;
-        if row.text.as_deref() != Some(held.text.as_str()) {
+        if !row.holds(key, &held.text) {
             let mut base = held.base_version;
             // The earlier commit was taken, and its row is what this one was
             // saved over. Any other text there is somebody else's, or the one
@@ -404,6 +433,8 @@ pub(crate) fn connected(source: &Source) -> bool {
 /// The row of a key as this device sees it, its own unsent writes included.
 pub(crate) struct Row {
     pub(crate) text: Option<String>,
+    /// Whether there is one at all, though its text may not read.
+    is_there: bool,
     revision: i64,
     /// The server's version of the row; 0 when the server holds none, which
     /// as a base means "only if there is still none".
@@ -423,6 +454,7 @@ impl Row {
         else {
             return Ok(Row {
                 text: None,
+                is_there: false,
                 revision: 0,
                 version: 0,
             });
@@ -430,9 +462,15 @@ impl Row {
         let number = |column: &str| row.get(column).and_then(Value::as_i64).unwrap_or(0);
         Ok(Row {
             text: text_of(source, row),
+            is_there: true,
             revision: number("revision"),
             version: number("version").max(0),
         })
+    }
+
+    /// Whether writing `text` as `key` would change nothing.
+    fn holds(&self, key: &str, text: &str) -> bool {
+        self.text.as_deref() == Some(text) || (is_removal(key, text) && !self.is_there)
     }
 }
 
@@ -450,10 +488,30 @@ fn commit(
     now_ms: i64,
 ) -> Result<(), SettingsError> {
     let refused = source.replica.row_writes(TABLE, key, None)?.refused;
-    let earlier = refused
+    let mut earlier: Vec<String> = refused
         .into_iter()
         .map(|refused| refused.commit_id)
         .collect();
+    if connections::name_of(key).is_some() {
+        // What was refused of the drive's other connections was said, and the
+        // server judges anew whether this person is its owner.
+        for write in crate::connections::refused(source)? {
+            if !earlier.contains(&write.commit_id) {
+                earlier.push(write.commit_id);
+            }
+        }
+    }
+    if is_removal(key, text) {
+        let op = RowOp::Delete {
+            table: TABLE.to_owned(),
+            row_id: key.to_owned(),
+            base_version: Some(base_version),
+        };
+        source.replica.mutate_superseding(vec![op], earlier)?;
+        source.replica.sync_now();
+        tracing::info!(domain = %source.database, key, "a settings document was taken away");
+        return Ok(());
+    }
     let revision = Row::read(source, key)?.revision + 1;
     let values = Map::from_iter([
         ("key".to_owned(), json!(key)),
@@ -490,8 +548,12 @@ pub(crate) struct Waiting {
     after: Option<String>,
 }
 
+fn waiting_name(key: &str) -> String {
+    key.replace('/', "-")
+}
+
 fn waiting_file(dir: &Path, key: &str) -> PathBuf {
-    dir.join(format!("{}.json", key.replace('/', "-")))
+    dir.join(format!("{}.json", waiting_name(key)))
 }
 
 pub(crate) fn held(dir: &Path, key: &str) -> Result<Option<Waiting>, SettingsError> {

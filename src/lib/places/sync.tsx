@@ -3,8 +3,10 @@
  * under it its files in two versions and the ones that were not sent, each leading to the file on
  * the map or to where it is settled. Everything else about a drive's sync is the Sync view's. It
  * stands on the drives' nodes of the module `sync`, on each with that drive's alone (graph-modules E05 S1).
+ * Under the drives stands what they follow outside keeper, which `sync-connections.ts` says (D-88).
  */
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useStore } from "zustand";
 import type {
   PlaceAct,
   PlaceLink,
@@ -19,6 +21,7 @@ import { logFailure } from "@/lib/failure";
 import { filesSyncNow } from "@/lib/ipc/client";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { type FollowedOf, followedStore, LateConnections, readingWith } from "./followed";
 import { leadTo } from "./leads";
 import { type NodeAt, stonesOf } from "./module-nodes";
 import { type SettingsHere, useSettingsHere } from "./module-settings";
@@ -188,6 +191,8 @@ interface SyncStands {
   settings?: SettingsHere | null;
   /** The drives it is said of; `null` of all of them. */
   of?: readonly string[] | null;
+  /** What the drives follow outside keeper; `null` while its code is not here. */
+  followed?: FollowedOf | null;
 }
 
 /** `null` where this device keeps no drive in step with a server. */
@@ -195,7 +200,7 @@ export function syncVm(
   read: SyncRead,
   runs: readonly SyncRun[],
   run: (domains: Domains) => ReturnType<PlaceAct["run"]>,
-  { at = [], settings = null, of = null }: SyncStands = {},
+  { at = [], settings = null, of = null, followed = null }: SyncStands = {},
 ): PlaceVm | null {
   const { vm, failed } = read;
   if (vm === null ? failed === null : vm.domains.length === 0) return null;
@@ -206,13 +211,14 @@ export function syncVm(
     .map(({ domain }) => ({ domain }));
   const off = able.length === 0 ? "No drive can be synced now." : null;
   const conflicts = onTheMap(read, drives);
+  const follows = followed?.(of) ?? null;
   return {
     id: "sync",
     title: "Sync",
     icon: "sync",
     cloth: "jade",
     folders: stonesOf(at, []),
-    reading: syncReading(read),
+    reading: readingWith(syncReading(read), follows),
     face: settings?.face ?? {
       lead: failed ?? vm?.serverSentence ?? null,
       acts: [
@@ -226,7 +232,10 @@ export function syncVm(
         },
         ...(settings === null ? [] : [settings.act]),
       ],
-      rows: drives.flatMap((one) => [driveRow(read, one), ...filesUnder(read, one)]),
+      rows: [
+        ...drives.flatMap((one) => [driveRow(read, one), ...filesUnder(read, one)]),
+        ...(follows?.rows ?? []),
+      ],
       empty: failed === null ? "No drive is on this device." : "What was not read is not listed.",
       links: [
         ...conflicts.slice(0, CONFLICTS_ON_THE_BANK).map(
@@ -247,11 +256,16 @@ export function syncVm(
           target: { to: "place", id: "notifications" },
         },
       ],
-      note: now.said,
+      note: [now.said, follows?.note].filter(Boolean).join(" ") || null,
     },
     ties: conflicts.map(({ link }): PlaceTie => ({ link, verb: "Two versions" })),
     within(domains): PlaceSaid | null {
-      const vm = syncVm(syncIn(read, domains), runs, run, { at, settings, of: domains });
+      const vm = syncVm(syncIn(read, domains), runs, run, {
+        at,
+        settings,
+        of: domains,
+        followed,
+      });
       return vm && { reading: vm.reading, face: settingsIn(vm.face, domains) };
     },
   };
@@ -263,6 +277,7 @@ export function SyncPlace({ at = NOWHERE }: Partial<Pick<NodeSlotProps, "at">>) 
   const read = useSignal(syncSignal);
   const hidden = useHiddenViews().includes("sync");
   const settings = useSettingsHere("sync");
+  const followed = useStore(followedStore, ({ of }) => of);
   const [runs, setRuns] = useState<readonly SyncRun[]>([]);
   const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
   useEffect(() => {
@@ -293,9 +308,9 @@ export function SyncPlace({ at = NOWHERE }: Partial<Pick<NodeSlotProps, "at">>) 
       timers.current.add(timer);
       return refused;
     };
-    return syncVm(read, runs, run, { at, settings });
-  }, [read, runs, hidden, at, settings]);
+    return syncVm(read, runs, run, { at, settings, followed });
+  }, [read, runs, hidden, at, settings, followed]);
   useEffect(() => publishPlace("sync", vm), [vm]);
   useEffect(() => () => publishPlace("sync", null), []);
-  return null;
+  return hidden ? null : <LateConnections />;
 }

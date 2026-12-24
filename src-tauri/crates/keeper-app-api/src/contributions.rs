@@ -128,6 +128,8 @@ pub enum SettingsSectionId {
     ModelProviders,
     /// Sync settings section.
     Sync,
+    /// What each drive follows outside keeper (D-88).
+    Connections,
     /// Jobs settings section.
     Jobs,
     /// Recording settings section.
@@ -150,7 +152,7 @@ pub enum SettingsSectionId {
 
 impl SettingsSectionId {
     /// All settings sections in declaration order.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Account,
         Self::DeviceName,
         Self::Encryption,
@@ -171,6 +173,7 @@ impl SettingsSectionId {
         Self::Search,
         Self::ModelProviders,
         Self::Sync,
+        Self::Connections,
         Self::Jobs,
         Self::Recording,
         Self::Transcription,
@@ -206,6 +209,7 @@ impl SettingsSectionId {
             Self::Search => "search",
             Self::ModelProviders => "model-providers",
             Self::Sync => "sync",
+            Self::Connections => "connections",
             Self::Jobs => "jobs",
             Self::Recording => "recording",
             Self::Transcription => "transcription",
@@ -609,7 +613,11 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         SettingsCategoryDecl {
             id: SettingsCategoryId::Sync.id(),
             title: "Sync & drives",
-            sections: &[SettingsSectionId::Sync.id(), SettingsSectionId::Jobs.id()],
+            sections: &[
+                SettingsSectionId::Sync.id(),
+                SettingsSectionId::Connections.id(),
+                SettingsSectionId::Jobs.id(),
+            ],
         },
         SettingsCategoryDecl {
             id: SettingsCategoryId::Recording.id(),
@@ -763,6 +771,12 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             id: SettingsSectionId::Sync.id(),
             category: SettingsCategoryId::Sync.id(),
             component: SettingsSectionId::Sync.id(),
+            condition: Condition::ALWAYS,
+        },
+        SettingsSectionContribution {
+            id: SettingsSectionId::Connections.id(),
+            category: SettingsCategoryId::Sync.id(),
+            component: SettingsSectionId::Connections.id(),
             condition: Condition::ALWAYS,
         },
         SettingsSectionContribution {
@@ -1065,8 +1079,8 @@ mod tests {
         assert_eq!(SettingsCategoryId::ALL.len(), 10);
         assert_eq!(CONTRIBUTIONS.category_order.len(), 10);
         assert_eq!(CONTRIBUTIONS.categories.len(), 10);
-        assert_eq!(SettingsSectionId::ALL.len(), 29);
-        assert_eq!(CONTRIBUTIONS.sections.len(), 29);
+        assert_eq!(SettingsSectionId::ALL.len(), 30);
+        assert_eq!(CONTRIBUTIONS.sections.len(), 30);
         assert_eq!(PanelKind::ALL.len(), 3);
         assert_eq!(CONTRIBUTIONS.panel_kinds.len(), 3);
         // Files' header slot is the files module's since 123.7; a node has four.

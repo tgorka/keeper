@@ -7,6 +7,33 @@ what a runner asks of `keeper-cli`, and what it is never given. Why it is built 
 A **runner** is the program that reads the source. It is not part of keeper. It runs on one named machine, under an
 identity of its own in the drive, and meets keeper only in the commands below.
 
+## In keeper
+
+**Settings › Sync & drives › Connections** lists what each drive on this device follows. An owner of a drive connects a
+source there, changes it and takes it away; the form writes the whole document below, for every kind of source it names.
+
+- **No secret is typed in.** Where a secret is kept is taken as an `op://` reference alone. A text that looks like a
+  token is not taken into the field at all, whichever field it is, and never leaves the window.
+- **Who may change it.** keeper is not told who owns a drive: the server judges a change. Once it said that this person
+  is no owner, the list is read-only with that reason, and they may try again when that has changed. The general drive's
+  connections are its operator's.
+- **What keeper cannot read** is shown as it stands: a kind of source a newer keeper knows, or a key. It can be removed
+  there and is never written over.
+- **Removing one deletes no file.** What it brought stays, and right after it can be put back as it was. Offline, a
+  change waits and goes out with the link, as for every document of a drive.
+
+**Sync, on the map**, has a row for each connection with its drive's mark: when the next run is, or since when it is due,
+waits, runs or is late, with the name of the runner that has not come. Under it stand the last run with what it did or
+why it failed, the files changed on two sides, what is gone at the source and kept here, and what was not brought. A
+file leads to its place on the map, or to Files. What a run found stands until another one looked, also after one that
+failed. A device out of reach of its server says what it heard last and calls nobody late.
+
+*Sync now* on such a row asks for a run at once, which an editor of the drive may do. It is one job however often it is
+pressed, waits here while there is no link, and is told as it goes: on its way, waiting for the runner, running, done.
+
+What the window shows is one view model, `keeper_settings::connections`; it is read by `keeper_core::hq::connections` in
+the app and in `keeperd` alike. Why it is built so: [D-88](decisions.md).
+
 ## The document
 
 `connections/<name>.toml` in the drive's shared configuration, written by an owner of the drive. `<name>` is a

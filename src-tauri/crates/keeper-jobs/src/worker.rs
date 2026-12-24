@@ -19,7 +19,7 @@ use keeper_ports::{ReplicaError, Unit};
 use serde_json::{json, Value};
 
 use crate::queue::{Entry, EntryState};
-use crate::{Jobs, JobsError, Sent, SubmitRequest, NODES_VARIABLE, PAGE_VARIABLE};
+use crate::{DomainRows, Jobs, JobsError, Sent, SubmitRequest, NODES_VARIABLE, PAGE_VARIABLE};
 
 /// The server's codes for a job are the contract's behind this.
 const CODE_PREFIX: &str = "hq.job.";
@@ -56,6 +56,16 @@ fn is_of_the_job(code: &str) -> bool {
     .any(|refusal| refusal.code() == code)
 }
 
+/// Each job with its claim.
+fn with_claims((jobs, mut claims): DomainRows) -> Vec<(Job, Option<JobClaim>)> {
+    jobs.into_values()
+        .map(|job| {
+            let claim = claims.remove(&job.id);
+            (job, claim)
+        })
+        .collect()
+}
+
 impl Jobs {
     /// The units a worker's replica of `domain` holds at `now_ms`: the open
     /// jobs, the ones that ended this month and the one before (so the end of
@@ -87,14 +97,26 @@ impl Jobs {
 
     /// The domain's jobs and their claims, as this device holds them.
     pub fn jobs(&self) -> Result<Vec<(Job, Option<JobClaim>)>, JobsError> {
-        let (jobs, mut claims) = self.rows()?;
-        Ok(jobs
-            .into_values()
-            .map(|job| {
-                let claim = claims.remove(&job.id);
-                (job, claim)
-            })
-            .collect())
+        self.rows().map(with_claims)
+    }
+
+    /// [`Jobs::jobs`] of one kind.
+    pub fn jobs_of(&self, kind: &str) -> Result<Vec<(Job, Option<JobClaim>)>, JobsError> {
+        self.rows_of(Some(kind)).map(with_claims)
+    }
+
+    /// The submits of `kind` written on this device whose job is not among its
+    /// rows: those the server has not judged, and those it refused.
+    pub fn submits(&self, kind: &str) -> Result<Vec<Entry>, JobsError> {
+        let mut commands = self.kept()?.commands;
+        commands.retain(|entry| {
+            entry.descriptor == Descriptor::Submit && entry.kind.as_deref() == Some(kind)
+        });
+        if !commands.is_empty() {
+            let (jobs, _) = self.rows_of(Some(kind))?;
+            commands.retain(|entry| !jobs.contains_key(&entry.job_id));
+        }
+        Ok(commands)
     }
 
     /// The commands the server has not judged yet, and those it accepted

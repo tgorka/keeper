@@ -3948,3 +3948,39 @@ kind joins: [river.md](river.md), *What stands for something outside keeper*.
 - **Refused:** reading a page's title when it is added, which would be keeper's first request to an address of somebody's
   choosing; a link in the page instead of a button, since a browser may look up a host a link names before it is pressed.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-88 — A person connects a source as a form, and Sync names the runner that did not come
+
+graph-modules E11 S5: the documents and the runs of D-56 as a person sees them, in Settings and under Sync on the map. How
+it looks: [connections.md](connections.md#in-keeper).
+
+- **One view model joins documents and jobs**, `keeper-settings::connections`, with `due` and `late` by the contract's
+  own functions; the runner's commands read a run by the same ones. It is a stream of its own, sent when a row changes
+  and when a run becomes due or late with no row that says so. So the window reads no clock: a time is written out as a
+  moment, `late since 23 Dec, 11:00`, never as an age.
+- **The form writes the whole document**, and only over the one it began with. Where that was changed or taken away
+  meanwhile, nothing is written and the person is told. What this keeper cannot read has no form.
+- **Read-only is learnt from the server.** The contract tells no device a person's role, so keeper cannot know beforehand
+  who is no owner. The form is open until the server refused a change with `config.writer_refused`; from then on the list
+  is read-only with that reason, kept with the replica, and the person may try again. The next change that is taken opens
+  it. A role in the domain's entry of `GET /databases` would say it at once: that is a change of the contract.
+- **A token stops in the window.** The shapes of a credential come from Rust with the view model, so there is one list of
+  them. A text one of them fits is not put in its field, and a secret that is no `op://` reference is not sent. Rust and
+  the server refuse both again. A document that holds one all the same is not shown, only that it does.
+- **What a run found stands until another one looked**, though a run failed after it: a conflict is not settled by a
+  runner that is signed out.
+- **Nobody is late from out of reach.** A device that does not hear the drive cannot tell a runner that is away from a
+  link that is down.
+- **Sync now is one job.** It is refused while a run is open or on its way, on this device or by the rows. It goes through
+  the queue every reader of a domain's jobs here shares, whose file is now written under one lock for all of them: two
+  readers could write over each other's command before.
+- **The rows are a chunk of their own**, loaded once the map has drawn, and so is the section of Settings. A connection's
+  row always has its drive's mark, and says the drive's name too where several follow something: the map draws no mark for a
+  drive that is not on it.
+- **The flag of Sync speaks for them too**: a late runner, a failed run, conflicts, then a run under way. What a drive
+  itself needs the person for comes first.
+- **A `node:` job that is listed waits for its node** and is no longer said to wait for node placement: a domain without
+  it refuses the job.
+- **Left for later:** the choice between two versions (E12 S4), whose place is the row of a conflict; an operation for
+  agents, which none may use to change what a drive follows; and what an agent hears of connections in `graph.level`.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.

@@ -7,7 +7,7 @@
 //!
 //! - a *latest* stream (whole state: `hq_status`, `hq_domains`, `home`,
 //!   `agent_session`, `agent_approvals`, `agent_grants`,
-//!   `agent_session_members`, `agent_instances`, `jobs`) keeps only its
+//!   `agent_session_members`, `agent_instances`, `jobs`, `connections`) keeps only its
 //!   newest unread item;
 //! - a *queue* stream (`agents_sessions`, a `reset` then `diff`s;
 //!   `spoken_answer`; `files_upload`) keeps them in order, and more than
@@ -24,6 +24,7 @@ use std::io::Read as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use keeper_core::hq::connections;
 use keeper_core::hq::home;
 use keeper_core::hq::sessions::{diff, AgentSessionRef, AgentSessionsBatch, AgentSessionsOp};
 use keeper_core::hq::spoken::SpokenStep;
@@ -56,6 +57,7 @@ pub const STREAMS: &[&str] = &[
     "agent_session_members",
     "agent_instances",
     "jobs",
+    "connections",
     "spoken_answer",
     "files_upload",
     "files_held",
@@ -606,6 +608,14 @@ pub fn subscribe(
             read_args::<NoArgs>(args)?;
             hq.and_then(|hq| {
                 subscriptions.start(Mode::Latest, None, move |sink| tokio::spawn(jobs(hq, sink)))
+            })
+        }
+        "connections" => {
+            read_args::<NoArgs>(args)?;
+            hq.and_then(|hq| {
+                subscriptions.start(Mode::Latest, None, move |sink| {
+                    tokio::spawn(async move { connections::follow(hq, |vm| sink.send(vm)).await })
+                })
             })
         }
         "spoken_answer" => {

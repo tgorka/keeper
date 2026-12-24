@@ -31,6 +31,10 @@ vi.mock("@/lib/ipc/client", () => ({
   jobsSubscribe: vi.fn(() => new Promise(() => {})),
   // What the search leaves out (D-60): never answered here, so the section only says it reads.
   searchLeftOut: vi.fn(() => new Promise(() => {})),
+  // What the drives follow (D-88): never answered here either.
+  connectionsSubscribe: vi.fn(() => new Promise(() => {})),
+  connectionsUnsubscribe: vi.fn(() => Promise.resolve()),
+  connectionChange: vi.fn(),
   jobsUnsubscribe: vi.fn(() => Promise.resolve()),
   frontendErrorReport: vi.fn(() => Promise.resolve()),
   // The About sub-block's background-update plan and its writer.

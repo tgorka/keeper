@@ -8,6 +8,9 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   filesReadonlyList: vi.fn(),
   filesReadonlyRoots: vi.fn(),
   graphNodeOfEntry: vi.fn(),
+  // What the drives follow is `sync-connections.test.tsx`'s.
+  connectionsSubscribe: vi.fn(async () => "c1"),
+  connectionsUnsubscribe: vi.fn(async () => undefined),
   frontendErrorReport: vi.fn(async () => undefined),
 }));
 

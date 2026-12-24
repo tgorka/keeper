@@ -19,6 +19,9 @@ import type { AutoUpdateRestartVm } from "./gen/AutoUpdateRestartVm";
 import type { AutoUpdateVm } from "./gen/AutoUpdateVm";
 import type { ChatNotifyMode } from "./gen/ChatNotifyMode";
 import type { Collide } from "./gen/Collide";
+import type { ConnectionChange } from "./gen/ConnectionChange";
+import type { ConnectionRefusedVm } from "./gen/ConnectionRefusedVm";
+import type { ConnectionsVm } from "./gen/ConnectionsVm";
 import type { CoreDescriptionVm } from "./gen/CoreDescriptionVm";
 import type { CoreFrame } from "./gen/CoreFrame";
 import type { CorrectionResultVm } from "./gen/CorrectionResultVm";
@@ -8590,6 +8593,37 @@ export async function searchLeaveOut(
   node: string | null,
 ): Promise<SearchLeftOutVm | null> {
   return await invoke<SearchLeftOutVm | null>("search_leave_out", { domain, change, node });
+}
+
+/**
+ * Stream what each drive of this device follows outside keeper, and how its runs go (D-88): at once,
+ * then whenever a row or the clock changes it. Resolves with the id for {@link connectionsUnsubscribe}.
+ */
+export async function connectionsSubscribe(
+  onConnections: (connections: ConnectionsVm) => void,
+): Promise<string> {
+  return await subscribeWithStringId<ConnectionsVm>("connections_subscribe", onConnections);
+}
+
+/** End a {@link connectionsSubscribe} stream. */
+export async function connectionsUnsubscribe(subscriptionId: string): Promise<void> {
+  await invoke<void>("connections_unsubscribe", { subscriptionId });
+}
+
+/**
+ * The person's change of what `domain` follows: why it was not made; `null` where it was, or waits
+ * for the link. It deletes no file.
+ */
+export async function connectionChange(
+  domain: string,
+  change: ConnectionChange,
+): Promise<ConnectionRefusedVm | null> {
+  return await invoke<ConnectionRefusedVm | null>("connection_change", { domain, change });
+}
+
+/** Ask for a run of a connection now: why there is none; `null` once it is asked for. */
+export async function connectionSyncNow(domain: string, name: string): Promise<string | null> {
+  return await invoke<string | null>("connection_sync_now", { domain, name });
 }
 
 /**

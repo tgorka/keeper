@@ -825,6 +825,45 @@ async fn files_held_answers_keeperds_drives() {
     drop(headless.stop().await);
 }
 
+/// graph-modules E11 S5: the window hears what keeperd's drives follow outside
+/// keeper, and its changes and presses are keeperd's to answer; no wire door
+/// reaches either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_window_follows_keeperds_connections() {
+    let (dir, headless, channel, _) = attached_with_a_drive().await;
+    let stream = subscribe(&channel, "connections", json!({})).await;
+    let heard = next(&channel, &stream, 0).await.expect("the connections");
+    let vm: keeper_settings::connections::ConnectionsVm =
+        serde_json::from_value(heard["items"][0]["output"].clone()).expect("a view model");
+    let drives: Vec<&str> = vm.drives.iter().map(|one| one.domain.as_str()).collect();
+    assert_eq!(drives, ["tgdrive"]);
+    assert_eq!(vm.drives[0].connections, []);
+    assert!(!vm.shapes.is_empty());
+
+    let gone = json!({"domain": "tgdrive", "name": "code"});
+    let answer = call(&channel, "connection_sync_now", gone.clone()).await;
+    let none = json!("This connection is not there any more.");
+    assert_eq!(answer.expect("an answer"), none);
+    let remove = json!({"domain": "elsewhere", "change": {"kind": "remove", "name": "code"}});
+    let answer = call(&channel, "connection_change", remove).await;
+    let refused = answer.expect("an answer")["sentence"].clone();
+    assert_eq!(refused, json!("This drive is no longer on this device."));
+
+    let wire = Client::connect(dir.path(), "keeperd-window-test")
+        .await
+        .expect("wire.sock");
+    let press = json!({"command": "connection_sync_now", "args": gone});
+    for each in [Door::Cli, Door::Mcp] {
+        let refused = wire
+            .call("window.call", press.clone(), door(each))
+            .await
+            .expect_err("no door reaches it");
+        assert_eq!(refused.code, Code::NotFound, "{each:?}");
+    }
+    drop(channel);
+    drop(headless.stop().await);
+}
+
 /// E05-REQ-06 (0.14.1 S1): the `files_held` stream hands the window the
 /// list, then the list again when a drive's roles change through the
 /// window.

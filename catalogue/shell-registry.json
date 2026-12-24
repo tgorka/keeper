@@ -411,6 +411,15 @@
           }
         },
         {
+          "id": "connections",
+          "module": "app",
+          "component": "connections",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
           "id": "jobs",
           "module": "app",
           "component": "jobs",
