@@ -28,6 +28,7 @@ import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
 export const CATALOGUE_DIGEST = "9e78406629fa298d072d10c54d7082db86889efbee719b8e438adfbe276d4cd8";
 export const CATALOGUE_DIGEST = "b777b5fba9a9d9c7798fdebbfaa6eaa4bea1528e4d1424a577d3e07c3679161c";
+export const CATALOGUE_DIGEST = "1e18cda85fd9e8bf4b2f81b4286e79299cfcc09effbc3771c8df9b8ff5b0908e";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -1070,6 +1071,49 @@ export type ContextVocabulary = {
 export type ContextVocabularyOf = "kind" | "relation";
 
 /**
+ * `files.copy`' answer: `copied`, with the new file's entry and path, or
+ * nothing was made, because the folder has that name (`taken`) or the file
+ * has changes on this device that were not sent yet (`unsent`).
+ */
+export type CopyAnswer = {
+  at: AtAnswer;
+  entry_id?: string | null;
+  flush_error?: unknown;
+  flushed: Array<unknown>;
+  outcome: string;
+  path?: string | null;
+  round?: unknown;
+  round_error?: unknown;
+};
+
+/**
+ * `files.copy`' input: a file, and the name of the new one that holds the same.
+ */
+export type CopyInput = {
+  /**
+   * The file it is put beside, by its entry; without it, the one copied.
+   */
+  beside?: string | null;
+  /**
+   * The drive's name.
+   */
+  drive?: string | null;
+  /**
+   * An entry's id, in place of a drive and path.
+   */
+  entry?: string | null;
+  /**
+   * The new file's name.
+   */
+  name: string;
+  /**
+   * The drive-relative path.
+   */
+  path?: string | null;
+  target: FilesDomainTarget;
+};
+
+/**
  * `notes.create`'s answer: the note, and what keeper could not do as asked.
  */
 export type CreateAnswer = {
@@ -1471,6 +1515,10 @@ export type FileVersion = {
    * The event that did.
    */
   event_id: string;
+  /**
+   * The names it was given.
+   */
+  names?: Array<VersionName>;
   /**
    * Whether that is a person (`human`), an `agent`, a `tool`, an `import` or
    * a `job`; absent where nobody can tell.
@@ -2108,6 +2156,20 @@ export type GraphEditTarget = {
   server: string;
 };
 
+/**
+ * One word on a version of a file, or on a file made from another: kept as an
+ * edit of `graph.edit` is.
+ */
+export type GraphEditVersionInput = {
+  /**
+   * What is said, as JSON on the command line (`--edit`). Only the person at
+   * keeper's own window takes a name away or puts another in its place, and no
+   * program on the socket says of what a file is a variant.
+   */
+  edit: GraphVersionEditVm;
+  target: GraphEditTarget;
+};
+
 export type GraphEditVm = {
   kind: "set_title";
   node_id: string;
@@ -2230,6 +2292,7 @@ export type GraphFindHitVm = {
   module?: GraphRiverNodeVm | null;
   node: GraphRiverNodeVm;
   tagged?: boolean;
+  variants?: number;
 };
 
 /**
@@ -2378,6 +2441,7 @@ export type GraphLevelMemberVm = {
   state: GraphLevelState;
   text?: string | null;
   title: string;
+  variants?: number;
 };
 
 export type GraphLevelNodeVm = {
@@ -2772,6 +2836,7 @@ export type GraphRiverRowVm = {
   module?: GraphRiverNodeVm | null;
   node: GraphRiverNodeVm;
   selected: boolean;
+  variants?: number;
 };
 
 export type GraphRiverStoneVm = {
@@ -2929,7 +2994,19 @@ export type GraphValueInput = {
 
 export type GraphValueKind = "text" | "number" | "boolean" | "structured";
 
+export type GraphVersionEditVm = {
+  entry_id: string;
+  kind: "name";
+  name?: string | null;
+  revision: string;
+} | {
+  entry_id: string;
+  kind: "variant";
+  of: string;
+};
+
 export type GraphViewNodeOutput = {
+  can_vary?: boolean;
   description?: string | null;
   domain: string;
   editable: boolean;
@@ -2949,6 +3026,8 @@ export type GraphViewNodeOutput = {
   sentence?: GraphNodeTextVm;
   tags: Array<string>;
   tags_removing?: Array<string>;
+  variant_of?: GraphRiverNodeVm | null;
+  variants?: Array<GraphRiverNodeVm>;
   view?: GraphStoneViewVm | null;
 };
 
@@ -5165,6 +5244,14 @@ export type VaultsAnswer = {
  */
 export type VersionChange = "created" | "changed" | "reversed" | "restored";
 
+export type VersionName = {
+  name: string;
+  /**
+   * The revision it stands at: one the version held.
+   */
+  revision: string;
+};
+
 export type VersionVm = {
   build: string;
   /**
@@ -5177,10 +5264,12 @@ export type VersionVm = {
 /**
  * `files.versions`' answer: the newest first, each a content the file held.
  * `next` is what `before` is on the next page; `newest` is the version the
- * file holds now, on every page.
+ * file holds now, on every page. `can_name`: this drive knows names of
+ * versions, which `graph.edit_version` gives.
  */
 export type VersionsAnswer = {
   at: AtAnswer;
+  can_name: boolean;
   entry: unknown;
   flush_error?: unknown;
   flushed: Array<unknown>;
@@ -5212,6 +5301,10 @@ export type VersionsInput = {
    * Maximum number of versions to return, up to 100.
    */
   limit?: number;
+  /**
+   * Only those that have a name.
+   */
+  named?: boolean;
   /**
    * The drive-relative path.
    */
@@ -5709,6 +5802,12 @@ export interface CoreOperations {
     input: ReleaseInput;
     output: ContextCheckAnswer;
   };
+  "files.copy": {
+    kind: "command";
+    effect: "write";
+    input: CopyInput;
+    output: CopyAnswer;
+  };
   "files.decide": {
     kind: "command";
     effect: "decide";
@@ -5905,6 +6004,12 @@ export interface CoreOperations {
     kind: "command";
     effect: "write";
     input: GraphEditInput;
+    output: GraphEditOutput;
+  };
+  "graph.edit_version": {
+    kind: "command";
+    effect: "write";
+    input: GraphEditVersionInput;
     output: GraphEditOutput;
   };
   "graph.enqueue": {

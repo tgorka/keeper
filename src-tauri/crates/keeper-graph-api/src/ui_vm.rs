@@ -586,6 +586,54 @@ pub enum GraphEditVm {
     },
 }
 
+/// What a person says of the versions of a file and of its variants (D-90):
+/// `graph.edit_version` takes it as its input's `edit`. An operation of its own,
+/// for what an agent reads of `graph.edit` has no room for more.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum GraphVersionEditVm {
+    /// A name for a version of the file `entry_id`, at the revision that
+    /// `files.versions` names it by: given, or put in the place of the name that
+    /// stands there; without `name` that one is taken away. No other name of the
+    /// file changes, and a file without a node gets one where it lies.
+    Name {
+        entry_id: String,
+        revision: String,
+        /// 1 to 60 characters, and no other version of the file has it.
+        #[serde(default)]
+        #[ts(optional)]
+        name: Option<String>,
+    },
+    /// The new file `entry_id` was made from the file of the node `of`: placed on
+    /// the map, its node tied by `keeper:variant_of` to that one, or, where that
+    /// one is a variant itself, to its main file.
+    Variant { entry_id: String, of: String },
+}
+
+impl GraphVersionEditVm {
+    /// `edit` decoded strictly, as [`GraphEditVm::strict`].
+    ///
+    /// # Errors
+    ///
+    /// Why `edit` is not one.
+    pub fn strict(edit: &serde_json::Value) -> Result<Self, String> {
+        strictly(edit)
+    }
+}
+
+/// `edit` decoded, and refused where a member of it is not one of its kind's.
+fn strictly<T: Serialize + serde::de::DeserializeOwned>(
+    edit: &serde_json::Value,
+) -> Result<T, String> {
+    let decoded: T = serde_json::from_value(edit.clone()).map_err(|e| e.to_string())?;
+    let again = serde_json::to_value(&decoded).map_err(|e| e.to_string())?;
+    match unknown_member(edit, &again, "") {
+        Some(at) => Err(format!("unknown field `{at}`")),
+        None => Ok(decoded),
+    }
+}
+
 impl GraphEditVm {
     /// `edit` decoded strictly: an edit whose members, or its target's or
     /// value's, are not exactly some of its kind's is refused (serde's
@@ -596,12 +644,7 @@ impl GraphEditVm {
     ///
     /// Why `edit` is not an edit.
     pub fn strict(edit: &serde_json::Value) -> Result<Self, String> {
-        let decoded: Self = serde_json::from_value(edit.clone()).map_err(|e| e.to_string())?;
-        let again = serde_json::to_value(&decoded).map_err(|e| e.to_string())?;
-        match unknown_member(edit, &again, "") {
-            Some(at) => Err(format!("unknown field `{at}`")),
-            None => Ok(decoded),
-        }
+        strictly(edit)
     }
 }
 

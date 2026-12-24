@@ -77,7 +77,7 @@ import {
   ShareSelection,
   type ViewPairing,
 } from "@/components/context-view/share-selection";
-import { coreClient } from "@/lib/core";
+import { type CoreClient, coreClient } from "@/lib/core";
 import type {
   DomainVm,
   GraphRiverBankVm,
@@ -184,6 +184,7 @@ import {
   TOPIC_DIALOG,
   TOPIC_ENTRIES,
   usePressed,
+  VARIANT_ENTRIES,
   WATER_INSPECTOR,
 } from "./pressed";
 import {
@@ -209,6 +210,7 @@ import { type Finder, type FinderHit, useFinder } from "./use-finder";
 import type { Inspector } from "./use-inspector";
 import { domainOf, type RiverFocus, useRiver } from "./use-river";
 import { type SearchAnswer, type SearchState, useCypherHelp, useSearch } from "./use-search";
+import type { VariantActs } from "./variant-entries";
 
 /** A label is narrower than its boulder: the edges end on the label's near side. */
 const LABEL_SHARE = 0.8;
@@ -289,6 +291,7 @@ interface MapProps {
     stoneId: string,
     hit?: FinderHit,
   ): void;
+  onVariants(button: HTMLButtonElement, hit: FinderHit): void;
 }
 
 function syntheticChildStone(
@@ -437,6 +440,7 @@ function JourneyMap(
     onAllEntries,
     onStoneContextMenu,
     onRowContextMenu,
+    onVariants,
     ambience,
     finder,
     filterOpen,
@@ -1083,6 +1087,7 @@ function JourneyMap(
                 onRowContextMenu={(event, hit) =>
                   onRowContextMenu(event, hit.node, hit.collection?.id ?? stone.node.id, hit)
                 }
+                onVariants={onVariants}
               />
             ) : (
               <Stone
@@ -2949,6 +2954,15 @@ export default function RiverView({
         icon: <Copy className="size-3.5" />,
         onSelect: () => copyText(hitTitle(hit)),
       },
+      ...(placed === null || folder !== null || placed.node.source !== undefined
+        ? []
+        : [
+            {
+              kind: "later" as const,
+              id: "variants",
+              load: () => variantsOf(placed.node, placed.path),
+            },
+          ]),
     ];
     setContextMenu({ x, y, label: `${hitTitle(hit)} actions`, entries });
   };
@@ -3507,15 +3521,19 @@ export default function RiverView({
     ];
   };
   /** What can be done there with topics, which its drives are asked: last, so that nothing moves. */
+  const topicsOf = async (
+    node: GraphRiverNodeVm,
+    asking: CoreClient = client,
+  ): Promise<RiverMenuEntry[]> => {
+    await TOPIC_ENTRIES.load();
+    const places = atlas === null || atlas.isRoot(node.id) ? [] : onMap(atlas.placesOf(node.id));
+    const ask = (asked: TopicAsk) => setTopics({ ...asked, from: beforeMenu.current });
+    return (await TOPIC_ENTRIES.get()?.(asking, places, node, ask)) ?? [];
+  };
   const topicEntry = (node: GraphRiverNodeVm): RiverMenuEntry => ({
     kind: "later",
     id: "topics",
-    async load() {
-      await TOPIC_ENTRIES.load();
-      const places = atlas === null || atlas.isRoot(node.id) ? [] : onMap(atlas.placesOf(node.id));
-      const ask = (asked: TopicAsk) => setTopics({ ...asked, from: beforeMenu.current });
-      return (await TOPIC_ENTRIES.get()?.(client, places, node, ask)) ?? [];
-    },
+    load: () => topicsOf(node),
   });
   const changeEntries = (id: string, node: GraphRiverNodeVm): RiverMenuEntry[] =>
     frame?.path[0]?.id === node.id
@@ -3612,6 +3630,54 @@ export default function RiverView({
     setContextMenu({ x, y, label: `${stone.node.title} actions`, entries });
   };
 
+  const pathOfRow = (stoneId: string) => (frame === null ? undefined : pathTo(frame, stoneId));
+  /** The variants of a file and what can be done with them (D-90), which its drives are asked. */
+  const variantsOf = async (
+    node: GraphRiverNodeVm,
+    path?: readonly GraphRiverNodeVm[],
+    only?: "there",
+    asking: CoreClient = client,
+  ): Promise<RiverMenuEntry[]> => {
+    await VARIANT_ENTRIES.load();
+    if (atlas === null) return [];
+    const acts: VariantActs = {
+      open: (one, { drive }) => openViewer({ ...one, id: atlas.idOf(drive, one.id) }, path),
+      ...(shell === undefined
+        ? {}
+        : {
+            make: (places: readonly Place[]) => setActionDialog({ kind: "variant", node, places }),
+          }),
+    };
+    const places = onMap(atlas.placesOf(node.id));
+    return (await VARIANT_ENTRIES.get()?.variantEntries(asking, places, acts, only)) ?? [];
+  };
+  /** Of a file they come with what topics it can go to, both at once: nothing moves under the pointer. */
+  const laterEntry = (
+    node: GraphRiverNodeVm,
+    path?: readonly GraphRiverNodeVm[],
+  ): RiverMenuEntry => {
+    if (node.kind === "Collection" || node.source !== undefined) return topicEntry(node);
+    const load = async () => {
+      await VARIANT_ENTRIES.load().catch(logRiverFailure);
+      const asking = VARIANT_ENTRIES.get()?.askingOnce(client) ?? client;
+      const all = await Promise.allSettled([
+        variantsOf(node, path, undefined, asking),
+        topicsOf(node, asking),
+      ]);
+      return all.flatMap((one) => (one.status === "fulfilled" ? one.value : []));
+    };
+    return { kind: "later", id: "file", load };
+  };
+  /** Which variants there are, under the number that says how many. */
+  const openVariants = async (button: HTMLButtonElement, hit: FinderHit) => {
+    const label = `Variants of ${hit.node.title}`;
+    if (contextMenu?.label === label) return openButtonMenu(button, label, []);
+    const asked = walk.press();
+    if (!(await came(VARIANT_ENTRIES, setRefusal))) return;
+    const entries = await variantsOf(hit.node, hit.path, "there");
+    if (asked === walk.ticket() && button.isConnected) openButtonMenu(button, label, entries);
+  };
+
   const openRowContextMenu = (
     event: MouseEvent<HTMLElement>,
     node: GraphRiverNodeVm,
@@ -3671,7 +3737,7 @@ export default function RiverView({
       ...(isCollection ? createEntries("row-", node) : []),
       ...changeEntries("row", node),
       ...copyEntries(node),
-      topicEntry(node),
+      laterEntry(node, hit?.path ?? pathOfRow(stoneId)),
     );
     setContextMenu({ x, y, label: `${node.title} actions`, entries });
   };
@@ -4179,6 +4245,7 @@ export default function RiverView({
                   onOpenRow={openViewer}
                   onStoneContextMenu={openStoneContextMenu}
                   onRowContextMenu={openRowContextMenu}
+                  onVariants={(button, hit) => void openVariants(button, hit)}
                   onAllEntries={(stone) => activate(stone.node.id, "right")}
                   ambience={ambience}
                   finder={finder}

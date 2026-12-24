@@ -622,6 +622,9 @@ pub struct VersionsInput {
     /// Maximum number of versions to return, up to 100.
     #[serde(default = "versions_page")]
     pub limit: u32,
+    /// Only those that have a name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named: bool,
 }
 
 /// `files.compare`' input: two versions of one file, each by its revision.
@@ -663,6 +666,27 @@ pub struct RestoreInput {
     /// The newest version whoever asks has seen, by its revision: if the file
     /// has another by now, nothing is written.
     pub over: String,
+}
+
+/// `files.copy`' input: a file, and the name of the new one that holds the same.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CopyInput {
+    pub target: DomainTarget,
+    /// The drive's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<String>,
+    /// An entry's id, in place of a drive and path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// The drive-relative path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The new file's name.
+    pub name: String,
+    /// The file it is put beside, by its entry; without it, the one copied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beside: Option<String>,
 }
 
 /// `files.unreviewed`' input: one page of the unreviewed agent-, tool- and
@@ -759,12 +783,14 @@ answer!(
 answer!(
     /// `files.versions`' answer: the newest first, each a content the file held.
     /// `next` is what `before` is on the next page; `newest` is the version the
-    /// file holds now, on every page.
+    /// file holds now, on every page. `can_name`: this drive knows names of
+    /// versions, which `graph.edit_version` gives.
     VersionsAnswer {
         entry: Value,
         versions: Vec<FileVersion>,
         next: Option<String>,
         newest: Option<String>,
+        can_name: bool,
     }
 );
 
@@ -787,6 +813,19 @@ answer!(
     /// (`unchanged`), or has changes on this device that were not sent yet
     /// (`unsent`).
     RestoreAnswer { outcome: String }
+);
+
+answer!(
+    /// `files.copy`' answer: `copied`, with the new file's entry and path, or
+    /// nothing was made, because the folder has that name (`taken`) or the file
+    /// has changes on this device that were not sent yet (`unsent`).
+    CopyAnswer {
+        outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    }
 );
 
 answer!(
@@ -1482,6 +1521,18 @@ pub static OPERATIONS: &[OperationSpec] = &[
         (schema::<RestoreInput>, schema::<RestoreAnswer>),
         CliHint {
             words: &["files", "restore"],
+            positional: &["/path"],
+        },
+        &[],
+    ),
+    op(
+        "files.copy",
+        (Kind::Command, Effect::Write),
+        "a new file beside another that holds what that one holds now, made on the server with \
+         no bytes sent; never over a file that is there",
+        (schema::<CopyInput>, schema::<CopyAnswer>),
+        CliHint {
+            words: &["files", "copy"],
             positional: &["/path"],
         },
         &[],

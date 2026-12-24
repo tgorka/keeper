@@ -1,7 +1,7 @@
 /**
  * Reusable River Journey modal dialog for creating files (`.md`), adding files, creating folders
- * (stones), adding web pages, renaming files/folders, and confirming deletions (with Rust's `deletePlan`
- * when available).
+ * (stones), adding web pages, making variants of a file, renaming files/folders, and confirming deletions
+ * (with Rust's `deletePlan` when available).
  *
  * In a drive with an inbox something new waits there, meant for the place it was made on; the dialog
  * says so, and `Put it there now` skips the wait for this one alone (graph-modules E04).
@@ -10,7 +10,17 @@
  * guard so Escape always works even during loading/refusal, restores focus on close, and never
  * auto-focuses the destructive Delete button.
  */
-import { FilePlus, Files, FolderPlus, Globe, Loader2, Pencil, Trash2, X } from "lucide-react";
+import {
+  CopyPlus,
+  FilePlus,
+  Files,
+  FolderPlus,
+  Globe,
+  Loader2,
+  Pencil,
+  Trash2,
+  X,
+} from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { LeftOutPort } from "@/hooks/use-left-out";
 import type { CoreClient } from "@/lib/core";
@@ -29,7 +39,9 @@ import {
   deleteJourneyNode,
   destinationOf,
   driveNameOf,
+  makeVariant,
   planDeleteJourneyNode,
+  planVariant,
   renameJourneyNode,
 } from "./drive-actions";
 import { DriveMark } from "./drive-marks";
@@ -52,6 +64,8 @@ export type JourneyActionRequest = InDrives &
     | { kind: "add-page"; parentId: string; parentTitle: string; address?: string }
     | { kind: "rename"; node: GraphRiverNodeVm; currentName: string }
     | { kind: "delete"; node: GraphRiverNodeVm }
+    /** A file of its own that starts as this one is, kept beside its main file (D-90). */
+    | { kind: "variant"; node: GraphRiverNodeVm }
     // Another dialog's ({@link LeaveOutDialog}), which stands in this one's place.
     | { kind: "leave-out"; node: GraphRiverNodeVm }
   );
@@ -113,6 +127,8 @@ export function JourneyActionDialog({
   const [files, setFiles] = useState<readonly File[]>([]);
   /** Where this goes unless it is put there now: whether it waits in the inbox, and for a place. */
   const [waits, setWaits] = useState<{ meant: boolean } | null>(null);
+  /** The main file a variant will stand beside, once it is known. */
+  const [beside, setBeside] = useState<string | null>(null);
 
   const restoreFocusAndClose = useCallback(() => {
     const returnTo = previousFocusRef.current;
@@ -136,6 +152,38 @@ export function JourneyActionDialog({
     setNotice(null);
     setDeletePlan(null);
     setPlanningDelete(false);
+    if (request.kind === "variant") {
+      const typed = () => inputRef.current !== null && inputRef.current.value !== filled.current;
+      setBeside(null);
+      if (!again || !typed()) {
+        filled.current = "";
+        setName("");
+        requestAnimationFrame(() => inputRef.current?.focus());
+      }
+      let open = true;
+      planVariant(client, domain, target).then(
+        ({ copied, main }) => {
+          if (!open) return;
+          setBeside(main.name);
+          if (typed()) return;
+          // It begins as the file's own name: what tells this one apart is written behind it.
+          const dot = copied.name.lastIndexOf(".");
+          const stem = dot > 0 ? dot : copied.name.length;
+          filled.current = `${copied.name.slice(0, stem)} ${copied.name.slice(stem)}`;
+          setName(filled.current);
+          requestAnimationFrame(() => {
+            inputRef.current?.focus();
+            inputRef.current?.setSelectionRange(stem + 1, stem + 1);
+          });
+        },
+        (err: unknown) => {
+          if (open) setError(actionErrorSentence(err, "keeper could not read this file's name."));
+        },
+      );
+      return () => {
+        open = false;
+      };
+    }
     if (request.kind === "rename") {
       const show = (shown: string) => {
         filled.current = shown;
@@ -239,7 +287,9 @@ export function JourneyActionDialog({
             ? `Add a web page to ${request.parentTitle}`
             : request.kind === "rename"
               ? `Rename “${request.currentName}”`
-              : deletePlan?.question || `Delete “${request.node.title}”?`;
+              : request.kind === "variant"
+                ? `Make a variant of ${request.node.title}`
+                : deletePlan?.question || `Delete “${request.node.title}”?`;
 
   const submit = async (now: boolean) => {
     if (busyRef.current || notice !== null) return;
@@ -298,6 +348,12 @@ export function JourneyActionDialog({
         finish(item.notice);
         return;
       }
+      if (request.kind === "variant") {
+        const item = await makeVariant(client, domain, target, name);
+        onComplete({ kind: "created", item });
+        finish(item.notice);
+        return;
+      }
       if (request.kind === "rename") {
         const renamed = await renameJourneyNode(
           client,
@@ -340,7 +396,9 @@ export function JourneyActionDialog({
               ? "keeper could not rename this item."
               : request.kind === "add-page"
                 ? "keeper could not add this page."
-                : "keeper could not create this item.",
+                : request.kind === "variant"
+                  ? "keeper could not make this variant."
+                  : "keeper could not create this item.",
         ),
       );
       busyRef.current = false;
@@ -381,6 +439,7 @@ export function JourneyActionDialog({
             )}
             {adding && <Globe className="size-4 shrink-0" aria-hidden />}
             {request.kind === "rename" && <Pencil className="size-4 shrink-0" aria-hidden />}
+            {request.kind === "variant" && <CopyPlus className="size-4 shrink-0" aria-hidden />}
             {request.kind === "delete" && <Trash2 className="size-4 shrink-0" aria-hidden />}
             <span>{heading}</span>
           </h2>
@@ -450,7 +509,9 @@ export function JourneyActionDialog({
                       ? "Folder name"
                       : adding
                         ? "Address"
-                        : "New name"}
+                        : request.kind === "variant"
+                          ? "Name of the variant"
+                          : "New name"}
               </label>
               {request.kind === "add-files" ? (
                 <input
@@ -480,7 +541,9 @@ export function JourneyActionDialog({
                         ? "New collection"
                         : request.kind === "add-page"
                           ? "https://"
-                          : request.currentName
+                          : request.kind === "variant"
+                            ? request.node.title
+                            : request.currentName
                   }
                   {...(adding ? { spellCheck: false, inputMode: "url" as const } : {})}
                   onChange={(event) => {
@@ -507,6 +570,13 @@ export function JourneyActionDialog({
                     keeper keeps the address and the title, and reads nothing of the page.
                   </p>
                 </>
+              )}
+              {request.kind === "variant" && (
+                <p className="journey-action-hint" role="status">
+                  A file of its own with the same content, kept beside{" "}
+                  {beside === null ? "the main file" : `“${beside}”`}. The map lists the main file
+                  and says how many variants it has.
+                </p>
               )}
               {adds && waits !== null && (
                 <p className="journey-action-hint" role="status">

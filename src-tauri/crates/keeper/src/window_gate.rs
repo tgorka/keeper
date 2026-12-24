@@ -306,17 +306,19 @@ pub(crate) const DETACHED_READS: &[&str] = &[
 /// The writes a journey window dispatches: the inspector's edit of a node,
 /// and what the person does there with the drive's own files (owner,
 /// 2026-12-21) — saving the document it shows, an older version of it put back
-/// (as a save, so it may be where a save may), a new file or folder, a rename,
-/// the deletion of one entry. The recursive deletion of a folder is the
+/// (as a save, so it may be where a save may), a name for a version, a new file,
+/// a copy or a folder, a rename, the deletion of one entry. The recursive deletion of a folder is the
 /// `files_delete` command, `main`'s alone; `files.put` there carries its bytes
 /// ([`admit_input`]).
 pub(crate) const DETACHED_WRITES: &[&str] = &[
+    "files.copy",
     "files.delete",
     "files.mkdir",
     "files.move",
     "files.put",
     "files.restore",
     "graph.edit",
+    "graph.edit_version",
 ];
 
 /// The companion module's operations as the gate names them (CO/AD-4): its

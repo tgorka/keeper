@@ -553,6 +553,7 @@ impl Levels<'_> {
         let mut images = self.images(&ids)?;
         let images: Vec<Row> = ids.iter().filter_map(|id| images.remove(id)).collect();
         let readings = self.readings(&images)?;
+        let variants = self.reader.variants_of(&ids)?;
         let member = |(node, reading): (&Row, &Reading)| {
             let said = self.now(node, 0);
             let said = said.unwrap_or_else(|| sentence(node, reading));
@@ -563,6 +564,7 @@ impl Levels<'_> {
                 text: said.text,
                 state: said.state,
                 generated: said.generated,
+                variants: variants.get(&text_of(node, "id")).copied(),
             }
         };
         Ok((images.iter().zip(&readings).map(member).collect(), count))

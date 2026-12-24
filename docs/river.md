@@ -146,6 +146,20 @@ It is off while the file has unsaved text; in Files that text stays and is shown
 version stands first. The versions are on the server: without it keeper says so and the file stays open. The Files view and
 a note of a drive show the same list (D-81).
 
+**A version that matters has a name.** The tag at the end of its row gives it one, `sent` or `signed`: at most 60 characters,
+used once on a file, on at most 50 of its versions. The name stands beside the time, in the heads of what you read and compare, and
+`Only named` lists the versions that have one, however old. It stays through a rename and a move of the file, and a version with a name is never
+removed. `Take the name away` says first that this version may then be removed as any other old one, and does it at the second
+press. If another device changed the file on the map a moment before, keeper says so and shows the names that stand there now; press
+again, and none is lost. Only you, in keeper's own window, take a name away or put another in its place (D-90).
+
+**A file and its variants are one row.** A variant is what has to live on beside a file, one for each customer say. `Make a
+variant…` in a file's menu asks for its name and makes a file of its own beside the main one, with the same content. The
+map lists the main file alone, with `2 variants` on its row: press that to open one. The menu of a variant leads to its main
+file, and a variant of a variant belongs to the main file as well. A search finds each by its own name. If the main file is deleted,
+its variants are files of their own again; so is one that lies in another folder than its main file. In Files and on the
+disk every variant is the file it is. A drive whose graph has a profile older than version 3 has neither names nor variants (D-90).
+
 ## For whoever adds a feature to it
 
 A feature is **data**, never a component on the map. To add one:

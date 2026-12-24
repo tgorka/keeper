@@ -44,6 +44,19 @@ tags_removing?: Array<string>, locator: GraphLocatorVm | null,
  */
 incoming: Array<GraphRiverLinkVm>, incoming_total: number, 
 /**
+ * The files kept beside it as variants, by title, at most a hundred.
+ */
+variants?: Array<GraphRiverNodeVm>, 
+/**
+ * The main file it is a variant of, while there is one.
+ */
+variant_of?: GraphRiverNodeVm, 
+/**
+ * Whether a variant of it can be made: it stands for a file, in a drive
+ * that knows variants.
+ */
+can_vary: boolean, 
+/**
  * A collection's view (RJ/AD-5), as its stone reads it in Journey.
  */
 view: GraphStoneViewVm | null, 

@@ -186,6 +186,11 @@ export const growRiver = {
     PARENT.delete(id);
   },
   link: (from: string, to: string) => LINKS.push({ id: `l-${from}-${to}`, from, to }),
+  /** Tie `from` to `of`, or to the main file that one is a variant of (D-90). */
+  variant(from: string, of: string): void {
+    const to = mainOf(of) ?? of;
+    LINKS.push({ id: `v-${from}-${to}`, from, to, relation: VARIANT_OF });
+  },
   /** What node `id` says of itself, and how its stone is seen. */
   say: (
     id: string,
@@ -804,6 +809,27 @@ function heldBy(node: FixtureNode): FixtureNode[] {
   return [...own, ...tagged.sort((a, b) => byText(a.title, b.title) || byText(a.id, b.id))];
 }
 
+const VARIANT_OF = "keeper:variant_of";
+/** The main file `id` is a variant of, while there is one. */
+const mainOf = (id: string): string | undefined =>
+  LINKS.find(({ from, to, relation }) => relation === VARIANT_OF && from === id && NODES.has(to))
+    ?.to;
+const variantsOf = (id: string): FixtureNode[] =>
+  LINKS.filter(({ to, relation }) => relation === VARIANT_OF && to === id)
+    .flatMap(({ from }) => NODES.get(from) ?? [])
+    .sort((a, b) => byText(a.title, b.title));
+/** `variants` of a row, absent without any. */
+const varied = (id: string): { variants?: number } =>
+  variantsOf(id).length === 0 ? {} : { variants: variantsOf(id).length };
+/** The rows of `node`'s list: a variant stands under its main file there (`river.rs` `is_a_row`). */
+function rowsIn(node: FixtureNode): FixtureNode[] {
+  const held = heldBy(node);
+  return held.filter((one) => {
+    const main = mainOf(one.id);
+    return main === undefined || !held.some(({ id }) => id === main);
+  });
+}
+
 /** The module `node` lies in: the nearest collection above it that is one. */
 function moduleOf(node: FixtureNode): GraphRiverNodeVm | null {
   const above = pathTo(node).slice(0, -1);
@@ -821,7 +847,7 @@ function unchosen(node: FixtureNode): string {
 
 /** A collection's members in its own order: priority, then its view's sort. */
 function membersOf(node: FixtureNode, asked?: string | null): FixtureNode[] {
-  const members = heldBy(node);
+  const members = rowsIn(node);
   return ordered(members, comparing(asked ?? node.view?.sort ?? unchosen(node), members));
 }
 
@@ -1097,6 +1123,7 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
       node: nodeVm(row),
       module: moduleOf(row),
       incoming: linksTo(row.id).length,
+      ...varied(row.id),
       selected: row.id === selected?.id,
     }));
   }
@@ -1314,6 +1341,9 @@ export function viewNode(input: ViewNode): GraphViewNodeOutput {
     locator: locatorOf(node, locator),
     incoming,
     incoming_total: incoming.length,
+    ...(variantsOf(node.id).length === 0 ? {} : { variants: variantsOf(node.id).map(nodeVm) }),
+    ...(mainOf(node.id) === undefined ? {} : { variant_of: nodeVm(get(mainOf(node.id) ?? "")) }),
+    can_vary: locatorOf(node, locator)?.entry_id != null,
     view: node.collection ? viewOf(node) : null,
     editable: true,
     read_only_reason: null,
@@ -1394,7 +1424,9 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
   const pool = direct
     ? scope === null
       ? []
-      : heldBy(scope)
+      : text === null && !hasFilters
+        ? rowsIn(scope)
+        : heldBy(scope)
     : scope !== null
       ? descendants(scope)
       : [...NODES.values()].filter(
@@ -1443,6 +1475,7 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
       module: listed ? moduleOf(hit) : null,
       tagged: listed && PARENT.get(hit.id) !== scope?.id,
       incoming: linksTo(hit.id).length,
+      ...varied(hit.id),
       file_extension: hit.collection
         ? null
         : (hit.extension ?? (format === "markdown" ? "md" : (format ?? null))),

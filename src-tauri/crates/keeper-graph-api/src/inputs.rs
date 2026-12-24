@@ -7,7 +7,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::{
-    GraphEditVm, GraphRiverLayout, GraphRiverPriority, GraphStoneMode, LEVEL_LIMITS, RIVER_LIMITS,
+    GraphEditVm, GraphRiverLayout, GraphRiverPriority, GraphStoneMode, GraphVersionEditVm,
+    LEVEL_LIMITS, RIVER_LIMITS,
 };
 
 /// The domain an operation addresses: the agents server's address and the
@@ -509,6 +510,26 @@ pub struct Edit {
 
 fn strict_edit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<GraphEditVm, D::Error> {
     GraphEditVm::strict(&Value::deserialize(deserializer)?).map_err(D::Error::custom)
+}
+
+/// One word on a version of a file, or on a file made from another: kept as an
+/// edit of `graph.edit` is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EditVersion {
+    pub target: Target,
+    /// What is said, as JSON on the command line (`--edit`). Only the person at
+    /// keeper's own window takes a name away or puts another in its place, and no
+    /// program on the socket says of what a file is a variant.
+    #[serde(deserialize_with = "strict_version_edit")]
+    #[schemars(extend("x-cli-flag" = "edit"))]
+    pub edit: GraphVersionEditVm,
+}
+
+fn strict_version_edit<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<GraphVersionEditVm, D::Error> {
+    GraphVersionEditVm::strict(&Value::deserialize(deserializer)?).map_err(D::Error::custom)
 }
 
 /// `graph.proposal`.

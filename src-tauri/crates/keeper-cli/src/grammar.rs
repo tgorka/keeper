@@ -1086,6 +1086,7 @@ mod tests {
                 "decide",
                 "discard",
                 "edit",
+                "edit-version",
                 "enqueue",
                 "find",
                 "history",

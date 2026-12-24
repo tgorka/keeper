@@ -37,6 +37,7 @@ use keeper_graph_api::{EntryText, GraphFiledVm, GraphNoteSaidVm, GraphSaidVm};
 use keeper_runtime_api::FileAt;
 use serde_json::{json, Map, Value};
 
+use super::version_edits::Variant;
 use super::{
     collection_node, connectable, current, editable, find, quoted, text, update, Current, EdgeRow,
     Graph, NodeRow, Overlay, CONTAINS, EXTRA, PROFILE_NODES, SENDING,
@@ -118,8 +119,8 @@ const MAX_MEMBERS: usize = 10_000;
 /// The most operations one of these edits is, inside the protocol's bound (a
 /// change's event holds a row for the change itself too).
 const MAX_EDIT: usize = 120;
-const INTEGRITY: &str = "okf:integrity";
-const UNTRUSTED: &str = "untrusted";
+pub(super) const INTEGRITY: &str = "okf:integrity";
+pub(super) const UNTRUSTED: &str = "untrusted";
 const PROFILE_VERSION: &str = "okf:profile_version";
 const DRIVE_OKF_VERSION: &str = "okf:drive_okf_version";
 const ORDER_KEY: &str = "order_key";
@@ -150,6 +151,8 @@ pub(super) struct Adding<'a> {
     pub written: bool,
     /// What the person said of the file, which goes before what `text` says.
     pub said: Option<&'a GraphNoteSaidVm>,
+    /// The node of the file it was copied from: it is a variant (D-90).
+    pub variant_of: Option<&'a str>,
 }
 
 /// What [`add`] came to.
@@ -216,6 +219,17 @@ impl Graph<'_> {
                     id,
                 })
             }))
+    }
+
+    /// The revision of entry `id` as this device has it, where it has it.
+    pub(super) fn revision_of(&self, id: &str) -> Result<Option<String>, String> {
+        Ok(self.entry(id)?.and_then(|entry| entry.revision))
+    }
+
+    /// Whether this device's row of entry `id` is at `revision` or past it.
+    pub(crate) fn entry_reached(&self, id: &str, revision: &str) -> bool {
+        self.revision_of(id)
+            .is_ok_and(|now| now.is_some_and(|now| super::at_least(&now, revision)))
     }
 
     /// Whether the manifest's row of entry `id` is on this device.
@@ -992,6 +1006,10 @@ pub(super) fn add(
         }
         _ => None,
     };
+    let variant = match asked.variant_of {
+        Some(of) => Some(Variant::of(graph, overlay, of)?),
+        None => None,
+    };
     if let Some(node) = graph.bound(overlay, asked.entry)? {
         if node.active() {
             // The import was first. Its node stays as it is, unmarked, and is
@@ -1013,6 +1031,9 @@ pub(super) fn add(
                     let from = (node.id.as_str(), Some(now.lifecycle_revision));
                     ops.push(meant_for(graph, overlay, from, target, mint)?);
                 }
+            }
+            if let Some(variant) = &variant {
+                ops.extend(varied(graph, overlay, &node, variant, mint)?);
             }
             if ops.is_empty() {
                 return Err(UNCHANGED.to_owned());
@@ -1054,6 +1075,11 @@ pub(super) fn add(
         resource_node(&node_id, graph.domain, &entry.id, &title)
     };
     distrust(graph, &mut node, &path);
+    if let (ChangeOp::CreateNode { properties, .. }, true) =
+        (&mut node, variant.as_ref().is_some_and(|it| it.untrusted))
+    {
+        properties.insert(INTEGRITY.to_owned(), json!(UNTRUSTED));
+    }
     if let (
         ChangeOp::CreateNode {
             description,
@@ -1080,6 +1106,7 @@ pub(super) fn add(
     if let Some(target) = asked.target {
         ops.push(meant_for(graph, overlay, (&node_id, None), target, mint)?);
     }
+    ops.extend(variant.map(|variant| variant.tie((&node_id, None), mint)));
     let said = asked.said.into_iter().flat_map(|said| &said.tags);
     let mut tags: BTreeSet<String> = said.filter_map(|tag| super::normalise(tag)).collect();
     tags.extend(facts.iter().flat_map(|facts| facts.tags.clone()));
@@ -1109,6 +1136,32 @@ pub(super) fn add(
         summary,
         written,
     })
+}
+
+/// What ties `node`, which stood before this edit, to its main file.
+fn varied(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    node: &NodeRow,
+    variant: &Variant,
+    mint: &mut dyn FnMut() -> String,
+) -> Result<Vec<ChangeOp>, String> {
+    if variant.is(&node.id) {
+        return Err("A file is no variant of itself.".to_owned());
+    }
+    let now = current(graph, overlay, &node.id)?;
+    let mut ops = Vec::new();
+    if variant.untrusted && node.properties.get(INTEGRITY) != Some(&json!(UNTRUSTED)) {
+        let mut op = update(&now);
+        if let ChangeOp::UpdateNode { set_properties, .. } = &mut op {
+            set_properties.insert(INTEGRITY.to_owned(), json!(UNTRUSTED));
+        }
+        ops.push(op);
+    }
+    if !variant.holds(graph, overlay, &node.id)? {
+        ops.push(variant.tie((&node.id, Some(now.lifecycle_revision)), mint));
+    }
+    Ok(ops)
 }
 
 /// The node of a result an agent handed in, once its file is on the drive, tied
@@ -1147,6 +1200,7 @@ pub(super) fn handed_in(
         target: place.as_ref().map(|place| place.id.as_str()),
         written: false,
         said: None,
+        variant_of: None,
     };
     let (made, mut ops, summary) = match add(graph, overlay, &adding, mint) {
         Ok(added) => (added.node, added.ops, added.summary),
@@ -1739,6 +1793,7 @@ pub(super) fn file(
                 target: None,
                 written: false,
                 said: None,
+                variant_of: None,
             },
             mint,
         )?;

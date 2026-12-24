@@ -1,11 +1,11 @@
 //! `files.versions`, `files.compare` and `files.restore` (graph-modules E09
-//! S1), and which lines differ between two texts: by the library, the algorithm
+//! S1), `files.copy` (S3), and which lines differ between two texts: by the library, the algorithm
 //! and the lines around a change that a note's own history uses.
 
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use keeper_files_api::catalogue::{CompareInput, RestoreInput, VersionsInput};
+use keeper_files_api::catalogue::{CompareInput, CopyInput, RestoreInput, VersionsInput};
 use keeper_files_api::versions::{
     ComparedLine, ComparedPart, FileVersion, LineChange, LineEnds, NotCompared, TextComparison,
     TextEnds, PAGE_MAX, TEXT_MAX_BYTES,
@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use similar::{capture_diff_slices_deadline, group_diff_ops, Algorithm, DiffTag};
 
 use super::{no_text, op_error, target, usage};
-use crate::{Files, FilesError, Restored};
+use crate::{Copied, Files, FilesError, Restored};
 
 /// How many lines stand before and after what changed.
 const AROUND: usize = 3;
@@ -44,14 +44,37 @@ pub fn versions(files: &Files, input: &VersionsInput) -> Result<Value, OpError> 
     }
     let limit = usize::try_from(input.limit).unwrap_or(usize::MAX);
     let page = files
-        .versions(&at, input.before.as_deref(), limit)
+        .versions(&at, input.before.as_deref(), limit, input.named)
         .map_err(|e| op_error(&e))?;
     Ok(json!({
         "entry": page.entry,
         "versions": page.versions,
         "next": page.next,
         "newest": page.newest,
+        "can_name": page.can_name,
     }))
+}
+
+/// `files.copy`: a new file that holds what another holds now.
+///
+/// # Errors
+/// A usage error, a name no drive allows, the server not reached or its refusal.
+pub fn copy(files: &Files, input: &CopyInput) -> Result<Value, OpError> {
+    let at = target(
+        input.drive.as_ref(),
+        input.entry.as_ref(),
+        input.path.as_ref(),
+    )?;
+    let done = files
+        .copy(&at, input.beside.as_deref(), &input.name)
+        .map_err(|e| op_error(&e))?;
+    Ok(match done {
+        Copied::Made { entry_id, path } => {
+            json!({"outcome": "copied", "entry_id": entry_id, "path": path})
+        }
+        Copied::Taken => json!({"outcome": "taken"}),
+        Copied::Unsent => json!({"outcome": "unsent"}),
+    })
 }
 
 /// `files.restore`: a version put back over the newest one.

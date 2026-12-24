@@ -243,7 +243,7 @@ import {
   TEAM_DOMAIN,
   TOPIC_DRIVES,
 } from "./river-fixture";
-import { inboxCall, shapeInbox } from "./river-inbox-fixture";
+import { inboxCall, shapeInbox, shapeVariants } from "./river-inbox-fixture";
 import { growSearch } from "./river-search-fixture";
 import { riverTransport } from "./river-transport";
 import { sourcesFake } from "./sources-fake";
@@ -10390,7 +10390,7 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  * `graph.view_node`, `graph.find`, `graph.edit` and the `graph.watch` stream. An edit kept in the
  * queue is accepted 1.5 s later with a watch tick, as the server's answer would land.
  * `?river=drives` holds its three drives, one map of them; `?river=modules` two drives of modules
- * that each name in their own way, with an agenda each (`dev/calendar-fixture.ts`), `?river=unnumbered` the same without a priority, `?river=inbox` the same with things waiting in their inboxes; `?river=topics` two with topics, one of an older profile with `?profile=2`; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
+ * that each name in their own way, with an agenda each (`dev/calendar-fixture.ts`), `?river=unnumbered` the same without a priority, `?river=inbox` the same with things waiting in their inboxes, `?river=variants` that with a file in two variants; `?river=topics` two with topics, one of an older profile with `?profile=2`; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
  * this device does; `?door=web` answers every edit as a proposal (E02-REQ-31).
  *
  * The search bar's `graph.search` answers over it too (`dev/river-search-fixture.ts`):
@@ -10400,7 +10400,10 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  */
 const riverParam = new URLSearchParams(window.location.search).get("river");
 const modulesParam =
-  riverParam === "modules" || riverParam === "unnumbered" || riverParam === "inbox";
+  riverParam === "modules" ||
+  riverParam === "unnumbered" ||
+  riverParam === "inbox" ||
+  riverParam === "variants";
 const RIVER_OPERATIONS = [
   "app.domains",
   "graph.river",
@@ -10418,6 +10421,8 @@ const RIVER_OPERATIONS = [
   "files.versions",
   "files.compare",
   "files.restore",
+  "files.copy",
+  "graph.edit_version",
 ];
 const searchParam = new URLSearchParams(window.location.search).get("search");
 const lateDrive = new URLSearchParams(window.location.search).get("late");
@@ -10439,10 +10444,12 @@ const riverFake = riverTransport({
       throw { code: "INTERNAL", reason: "graph_failed", message: "graph_failed", retryable: true };
     }
     if (target?.domain === stoppingDrive && run) return stopped(input as Cypher);
-    if (riverParam === "inbox") {
+    if (riverParam === "inbox" || riverParam === "variants") {
       const answered = inboxCall(operation, input);
       if (answered !== undefined) {
-        const changes = ["files.put", "files.move", "graph.edit"].includes(operation);
+        const changes = ["files.put", "files.move", "graph.edit", "graph.edit_version"].includes(
+          operation,
+        );
         if (changes) setTimeout(() => riverFake.emit(), 0);
         return answered;
       }
@@ -10470,6 +10477,7 @@ const riverFake = riverTransport({
             : [RIVER_DOMAIN],
 });
 if (riverParam === "inbox") shapeInbox();
+else if (riverParam === "variants") shapeVariants();
 else if (modulesParam) {
   shapeRiver(riverParam === "modules");
   // What the calendar's fixture says was recorded during its Planning.

@@ -34,7 +34,7 @@ use keeper_graph_api::{
     GraphNodeRefVm, GraphNodeVm, GraphPendingVm, GraphPropertyVm, GraphRiverPriority,
     GraphStoneMode, GraphStructureEdgeVm, GraphStructureNodeVm, GraphSuggestField,
     GraphSuggestionsVm, GraphSyncLineVm, GraphTagSuggestionVm, GraphTagVm, GraphTargetVm,
-    GraphValueInput, GraphValueKind,
+    GraphValueInput, GraphValueKind, GraphVersionEditVm,
 };
 use keeper_ports::{LinkState, Replica, ReplicaError, Unit};
 use keeper_runtime_api::Reply;
@@ -44,7 +44,7 @@ use crate::annotation::resource_node;
 use crate::protocol::change::{Change, ChangeOp, NodeFields};
 use crate::protocol::file_ref::{self, EntryKind, SUMMARY};
 use crate::protocol::generated::{read_node, revision_text, GENERATED_TITLE};
-use crate::protocol::okf::{Sender, PRIORITY, WRITTEN};
+use crate::protocol::okf::{Sender, PRIORITY, VERSIONS, WRITTEN};
 use crate::protocol::scope::GRAPH_VARIABLE;
 use crate::protocol::tag::normalise;
 use crate::protocol::value::{property_key, RESERVED_MEMBERS};
@@ -66,6 +66,8 @@ mod topic_edits;
 pub use topic_edits::PLAIN_TAG;
 #[path = "ties.rs"]
 pub mod ties;
+#[path = "version_edits.rs"]
+pub(crate) mod version_edits;
 
 /// The most nodes the structure view draws; beyond it the view says so.
 pub const MAX_STRUCTURE_NODES: usize = 300;
@@ -1394,6 +1396,8 @@ pub(crate) fn kept_key(key: &str) -> Option<&'static str> {
         Some("Set by the domain's profile tool.")
     } else if generated_key(key) {
         Some("Written with a model's description of this node; it changes with it.")
+    } else if key == VERSIONS {
+        Some(version_edits::NAMES_ELSEWHERE)
     } else {
         None
     }
@@ -1456,7 +1460,13 @@ pub fn node_answer(
         queue_sentence: overlay.unreadable.clone(),
     };
     match node_vm(graph, overlay, id, files) {
-        Ok(Some(node)) => answer.node = Some(node),
+        Ok(Some(mut node)) => {
+            for property in &mut node.properties {
+                let names = version_edits::shown_of(&property.key, &property.display);
+                property.display = names.unwrap_or_else(|| std::mem::take(&mut property.display));
+            }
+            answer.node = Some(node);
+        }
         Ok(None) => answer.sentence = Some(NO_NODE.to_owned()),
         Err(error) => answer.sentence = Some(error.sentence()),
     }
@@ -2803,6 +2813,7 @@ pub fn plan(
                 target: target.as_deref(),
                 written: *begun == Some(true),
                 said: said.as_ref(),
+                variant_of: None,
             };
             let added = entry_edits::add(graph, overlay, &asked, mint)?;
             created_node = added.node;
@@ -2954,6 +2965,48 @@ pub fn plan_tie(
     planned(graph, overlay, ops, summary, made, false)
 }
 
+/// The change `edit` is (D-90), as [`plan`] says an edit's: a name given, changed or
+/// taken away, or a new file tied to its main file.
+pub fn plan_version(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    edit: &GraphVersionEditVm,
+    mint: &mut dyn FnMut() -> String,
+) -> Result<Planned, String> {
+    if let Some(sentence) = &overlay.unreadable {
+        return Err(sentence.clone());
+    }
+    let mut note = None;
+    let (created_node, ops, summary) = match edit {
+        GraphVersionEditVm::Name {
+            entry_id,
+            revision,
+            name,
+        } => {
+            note = name.is_none().then(|| version_edits::UNNAMED.to_owned());
+            let at = (entry_id.as_str(), revision.as_str());
+            version_edits::name(graph, overlay, at, name.as_deref(), mint)?
+        }
+        GraphVersionEditVm::Variant { entry_id, of } => {
+            let asked = entry_edits::Adding {
+                entry: entry_id,
+                text: None,
+                target: None,
+                written: false,
+                said: None,
+                variant_of: Some(of),
+            };
+            let added = entry_edits::add(graph, overlay, &asked, mint)?;
+            (added.node, added.ops, added.summary)
+        }
+    };
+    let made = (created_node, Vec::new());
+    Ok(Planned {
+        note,
+        ..planned(graph, overlay, ops, summary, made, true)?
+    })
+}
+
 /// The change that ties a result handed in (D-80), as [`plan`] says an edit's;
 /// [`UNCHANGED`] when nothing is left of it.
 pub fn plan_hand_in(
@@ -2973,7 +3026,7 @@ pub fn plan_hand_in(
 /// `ops` as one change over the waiting edits it joins; `summary` words it,
 /// `created_node` is the node it makes, when it makes one, and `written` what the
 /// file of that one holds, when it is marked. Of one that `files` an item, or
-/// takes that back, or sets the fields of a note, what the node says already is
+/// takes that back, sets the fields of a note or names a version, what the node says already is
 /// left out once it is joined: an undo of a filing never sent sets back what was
 /// never changed, and so does a title typed back.
 fn planned(

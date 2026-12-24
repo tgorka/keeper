@@ -8,4 +8,8 @@ export type GraphLevelMemberVm = { id: string, kind: string, title: string, text
 /**
  * A model wrote `text`.
  */
-generated: boolean, };
+generated: boolean, 
+/**
+ * How many files are a variant of it, as a row of `graph.river` says it.
+ */
+variants?: number, };

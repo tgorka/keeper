@@ -674,6 +674,8 @@ const BEGUN: &str = "# Idea\n\n";
 mod filing;
 #[path = "hand_in_tests.rs"]
 mod hand_in;
+#[path = "version_edits_tests.rs"]
+mod versions;
 
 /// The drive with `inbox/{new,progress}`, an item in `new` of no node yet,
 /// one that waits with its place, and the names a domain of profile version 4

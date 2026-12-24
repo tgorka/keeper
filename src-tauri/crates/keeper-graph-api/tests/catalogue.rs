@@ -5,7 +5,8 @@
 use std::path::{Path, PathBuf};
 
 use keeper_graph_api::{
-    edit_gate, edit_to_proposal, propose_gate, to_proposal, wire_gate, OPERATIONS,
+    edit_gate, edit_to_proposal, propose_gate, to_proposal, version_gate, wire_gate, EditVersion,
+    OPERATIONS,
 };
 use keeper_graph_protocol::tag::normalise;
 use keeper_graph_protocol::{change, proposal, value};
@@ -169,7 +170,7 @@ fn the_propose_schema_accepts_what_the_parser_accepts() {
 /// four decide operations of class decide.
 #[test]
 fn every_operation_is_well_formed() {
-    assert_eq!(OPERATIONS.len(), 34);
+    assert_eq!(OPERATIONS.len(), 35);
     for spec in OPERATIONS {
         assert!(spec.id.starts_with("graph."), "{}", spec.id);
         let input = (spec.input)();
@@ -373,6 +374,35 @@ fn the_edit_gate_over_its_vectors() {
         let answer = edit_gate(&case["input"], &CaseFacts(case["facts"].clone()));
         assert!(!matches!(answer, Gate::Refuse(_)), "{}", case["id"]);
         assert_eq!(expected(&answer), case["expect"], "{file} {}", case["id"]);
+    }
+}
+
+/// D-90: `version_gate` over its vectors: a program gives a version a name and takes
+/// none away, and never says what a file was made from. The operation has no proposal
+/// form, and its schema admits what the handler reads.
+#[test]
+fn the_version_gate_over_its_vectors() {
+    let spec = op("graph.edit_version");
+    assert_eq!((spec.kind, spec.effect), (Kind::Command, Effect::Write));
+    assert_eq!(spec.proposal, ProposalForm::None);
+    assert!(spec.to_proposal.is_none());
+    let schema = validator(spec.id);
+    let cases = cases(spec.vectors[0]);
+    assert!(cases.len() >= 6);
+    for case in cases {
+        let answer = version_gate(&case["input"], &CaseFacts(case["facts"].clone()));
+        assert_eq!(expected(&answer), case["expect"], "{}", case["id"]);
+        let read = serde_json::from_value::<EditVersion>(case["input"].clone()).is_ok();
+        // Of a member no kind has the schema of a tagged enum says nothing.
+        if read {
+            assert!(schema.is_valid(&case["input"]), "{}", case["id"]);
+        } else {
+            assert!(
+                case["input"]["edit"].get("names").is_some(),
+                "{}",
+                case["id"]
+            );
+        }
     }
 }
 

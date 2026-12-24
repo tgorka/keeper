@@ -60,7 +60,7 @@ use crate::level;
 use crate::protocol::file_ref::{self, PROFILE_VERSION};
 use crate::protocol::locator;
 use crate::protocol::okf::{
-    admits_module, admits_priority, MAX_TAG_LEVELS, MODULE, PRIORITY, PRIORITY_MAX, TAG,
+    admits_module, admits_priority, MAX_TAG_LEVELS, MODULE, PRIORITY, PRIORITY_MAX, TAG, VARIANT_OF,
 };
 use crate::protocol::tag::normalise;
 use crate::protocol::value::property_key;
@@ -231,6 +231,48 @@ pub(crate) fn held(owner: &Item, domain: &str) -> (String, Vec<Value>) {
         params.extend([json!(owner.id()), json!(owner.id())]);
     }
     (format!("({sql})"), params)
+}
+
+/// Node `m` is not a variant of another that is on the map.
+const NO_VARIANT: &str = "NOT EXISTS (SELECT 1 FROM kg_edges w CROSS JOIN kg_nodes k \
+     ON k.graph = w.graph AND k.id = w.to_id WHERE w.graph = m.graph AND w.from_id = m.id \
+     AND w.type = 'keeper:variant_of' AND w.lifecycle = 'active' AND k.id <> m.id \
+     AND k.lifecycle = 'active' AND k.merged_into_id IS NULL)";
+
+/// Node `n` is a row of the list of the collection `owner`, an SQL expression of
+/// its id: it is no variant whose main file stands in the same list (D-90). One
+/// whose main file is gone, or lies elsewhere, is a row of its own, and so is one
+/// of a file that is a variant itself: nothing leaves a list without a row that
+/// says so. `tag` is the owner's, when it is a topic; what it binds comes with it.
+///
+/// The `+` has SQLite look a main file's few holders through and not, once for each
+/// variant, all that a large folder holds.
+pub(crate) fn is_a_row(domain: &str, owner: &str, tag: Option<&str>) -> (String, Vec<Value>) {
+    let mut sql = format!(
+        " AND NOT EXISTS (SELECT 1 FROM kg_edges v CROSS JOIN kg_nodes m \
+           ON m.graph = v.graph AND m.id = v.to_id \
+         WHERE v.graph = n.graph AND v.from_id = n.id AND v.type = '{VARIANT_OF}' \
+         AND v.lifecycle = 'active' AND m.id <> n.id AND m.lifecycle = 'active' \
+         AND m.merged_into_id IS NULL AND {NO_VARIANT} \
+         AND (EXISTS (SELECT 1 FROM kg_edges h WHERE h.graph = m.graph AND h.to_id = m.id \
+           AND +h.from_id = {owner} AND h.type = 'contains' AND h.lifecycle = 'active')"
+    );
+    let mut bound = Vec::new();
+    if let Some(tag) = tag {
+        let (carrying, params) = carrying(domain, tag);
+        sql.push_str(&format!(" OR m.id IN (SELECT nt.node_id {carrying})"));
+        bound.extend(params);
+    }
+    sql.push_str("))");
+    (sql, bound)
+}
+
+/// [`is_a_row`] of the list of `owner`, with all it binds.
+pub(crate) fn a_row_of(owner: &Item, domain: &str) -> (String, Vec<Value>) {
+    let (sql, bound) = is_a_row(domain, "?", owner.node.tag.as_deref());
+    let mut params = vec![json!(owner.id())];
+    params.extend(bound);
+    (sql, params)
 }
 
 pub(crate) fn placeholders(count: usize) -> String {
@@ -771,10 +813,11 @@ impl Reader<'_> {
         let band = band_sql();
         let (key, direction, path) = sort.sql();
         let (held, bound) = held(owner, self.domain);
+        let (row, of_rows) = a_row_of(owner, self.domain);
         let sql = format!(
             "SELECT {NODE}, MIN({key}) AS sort_key FROM {held} e \
                CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
-             WHERE {ACTIVE}{} AND {band} <= ? \
+             WHERE {ACTIVE}{row}{} AND {band} <= ? \
              GROUP BY n.id \
              ORDER BY {BY_NUMBER}, sort_key IS NULL, sort_key {direction}, n.title, n.id \
              LIMIT ? OFFSET ?",
@@ -782,6 +825,7 @@ impl Reader<'_> {
         );
         let mut params: Vec<Value> = path.map(Value::String).into_iter().collect();
         params.extend(bound);
+        params.extend(of_rows);
         params.extend([json!(threshold), limit(count), limit(offset)]);
         Ok(self.items(&self.query(&sql, &params)?))
     }
@@ -791,12 +835,14 @@ impl Reader<'_> {
     /// members of a topic are what only carries its tag too (D-58); that has no
     /// place in the drive's own order, and where nothing has, titles are it.
     fn unchosen(&self, owner: &Item) -> Result<Sort, ReadError> {
-        let (held, bound) = held(owner, self.domain);
+        let (held, mut bound) = held(owner, self.domain);
+        let (row, of_rows) = a_row_of(owner, self.domain);
+        bound.extend(of_rows);
         let (key, ..) = Sort::Order.sql();
         let sql = format!(
             "SELECT COUNT({key}) AS placed, COUNT({NUMBER}) AS numbered FROM {held} e \
                CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
-             WHERE {ACTIVE}"
+             WHERE {ACTIVE}{row}"
         );
         let rows = self.query(&sql, &bound)?;
         let of = |key| rows.first().map_or(0, |row| count(row, key));
@@ -848,10 +894,74 @@ impl Reader<'_> {
         Ok((page, all.collections.saturating_add(all.entries)))
     }
 
-    /// Whether `member`, an active node, is a member of `owner`.
-    fn contains(&self, owner: &Item, member: &str) -> Result<bool, ReadError> {
+    /// Whether `member`, an active node, is a member of `owner` with a row of its
+    /// own there ([`is_a_row`]).
+    fn lists(&self, owner: &Item, member: &str) -> Result<bool, ReadError> {
         let member = member.to_owned();
-        Ok(self.of(owner, std::slice::from_ref(&member))?.len() == 1)
+        Ok(self.of(owner, std::slice::from_ref(&member))?.len() == 1
+            && !self.folded(owner, &member)?)
+    }
+
+    /// Whether `member`, of `owner`, is a variant that stands under its main file
+    /// in that list.
+    fn folded(&self, owner: &Item, member: &str) -> Result<bool, ReadError> {
+        let (row, of_rows) = a_row_of(owner, self.domain);
+        let sql = format!("SELECT 1 AS one FROM kg_nodes n WHERE n.graph = ? AND n.id = ?{row}");
+        let mut params = vec![json!(self.domain), json!(member)];
+        params.extend(of_rows);
+        Ok(self.query(&sql, &params)?.is_empty())
+    }
+
+    /// How many files on the map are a variant of each of `mains`, where any is.
+    pub(crate) fn variants_of(&self, mains: &[String]) -> Result<HashMap<String, u32>, ReadError> {
+        self.varied("to_id", "from_id", mains)
+    }
+
+    /// How many files on the map each of `nodes` is a variant of, where of any.
+    fn mains_of(&self, nodes: &[String]) -> Result<HashMap<String, u32>, ReadError> {
+        self.varied("from_id", "to_id", nodes)
+    }
+
+    fn varied(
+        &self,
+        near: &str,
+        far: &str,
+        nodes: &[String],
+    ) -> Result<HashMap<String, u32>, ReadError> {
+        if nodes.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let sql = format!(
+            "SELECT e.{near} AS near, COUNT(DISTINCT n.id) AS n FROM json_each(?) a \
+             CROSS JOIN kg_edges e ON e.{near} = a.value AND e.type = '{VARIANT_OF}' \
+             CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.{far} \
+             WHERE e.graph = ? AND e.lifecycle = 'active' AND {ACTIVE} \
+             AND n.id <> e.{near} GROUP BY e.{near}"
+        );
+        let params = [json!(json!(nodes).to_string()), json!(self.domain)];
+        Ok(self
+            .query(&sql, &params)?
+            .iter()
+            .filter_map(|row| Some((text(row, "near")?, count(row, "n"))))
+            .collect())
+    }
+
+    /// The nodes tied to `id` by `keeper:variant_of`: its variants, or with `up`
+    /// what it is one of; by title, at most `most`.
+    fn tied(&self, id: &str, up: bool, most: usize) -> Result<Vec<Item>, ReadError> {
+        let (near, far) = if up {
+            ("from_id", "to_id")
+        } else {
+            ("to_id", "from_id")
+        };
+        let sql = format!(
+            "SELECT DISTINCT {NODE} FROM kg_edges e CROSS JOIN kg_nodes n \
+               ON n.graph = e.graph AND n.id = e.{far} \
+             WHERE e.graph = ?1 AND e.{near} = ?2 AND e.type = '{VARIANT_OF}' \
+             AND e.lifecycle = 'active' AND {ACTIVE} AND n.id <> ?2 \
+             ORDER BY n.title, n.id LIMIT ?3"
+        );
+        Ok(self.items(&self.query(&sql, &[json!(self.domain), json!(id), limit(most)])?))
     }
 
     /// Those of `nodes`, active ones, that are members of `owner`.
@@ -878,12 +988,13 @@ impl Reader<'_> {
         let (topics, plain): (Vec<&Item>, Vec<&Item>) =
             owners.iter().partition(|owner| owner.node.tag.is_some());
         let plain: Vec<String> = plain.iter().map(|owner| owner.node.id.clone()).collect();
+        let (row, _) = is_a_row(self.domain, "e.from_id", None);
         for chunk in plain.chunks(CHUNK) {
             let sql = format!(
                 "SELECT e.from_id AS owner, {columns} \
                  FROM kg_edges e JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
                  WHERE e.graph = ? AND e.type = 'contains' AND e.lifecycle = 'active' \
-                 AND {ACTIVE} AND e.from_id IN ({}) GROUP BY e.from_id",
+                 AND {ACTIVE}{row} AND e.from_id IN ({}) GROUP BY e.from_id",
                 placeholders(chunk.len())
             );
             let mut params = vec![json!(threshold), json!(threshold), json!(self.domain)];
@@ -896,12 +1007,14 @@ impl Reader<'_> {
         }
         for topic in topics {
             let (held, bound) = held(topic, self.domain);
+            let (row, of_rows) = a_row_of(topic, self.domain);
             let sql = format!(
                 "SELECT {columns} FROM {held} e \
-                 CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id WHERE {ACTIVE}"
+                 CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id WHERE {ACTIVE}{row}"
             );
             let mut params = vec![json!(threshold), json!(threshold)];
             params.extend(bound);
+            params.extend(of_rows);
             if let Some(row) = self.query(&sql, &params)?.first() {
                 out.insert(topic.node.id.clone(), Counts::of(row));
             }
@@ -1218,7 +1331,7 @@ fn sources(reader: &Reader<'_>, at: &Located) -> Result<Vec<(Item, Vec<Item>)>, 
     let Some(selected) = &at.selected else {
         return Ok(Vec::new());
     };
-    if selected.id() != at.focus.id() && !reader.contains(&at.focus, selected.id())? {
+    if selected.id() != at.focus.id() && !reader.lists(&at.focus, selected.id())? {
         return Ok(Vec::new());
     }
     let incoming = reader.incoming(selected.id(), Some(LINKS_TO), MAX_INCOMING)?;
@@ -1455,7 +1568,7 @@ impl Builder<'_, '_> {
         // A collection is a stone, never a row (INV-13).
         if !selected.collection()
             && !current.rows.iter().any(|r| r.id() == selected.id())
-            && self.reader.contains(&current.item, selected.id())?
+            && self.reader.lists(&current.item, selected.id())?
         {
             let most = usize::try_from(current.view.rows).unwrap_or(1);
             current.rows.truncate(most.saturating_sub(1));
@@ -1622,6 +1735,20 @@ fn compute(
     let counts = reader.counts(&owners, threshold)?;
     let incoming = reader.links_in(&row_ids)?;
     let modules = reader.modules(&row_ids)?;
+    let variants = reader.variants_of(&row_ids)?;
+    // A variant is a row beside its main file only as the source of a link: one
+    // more than the stone lists.
+    let mains = reader.mains_of(&row_ids)?;
+    let mut beside: HashSet<(&str, &str)> = HashSet::new();
+    if !mains.is_empty() {
+        for stone in &placed {
+            for row in stone.rows.iter().filter(|row| mains.contains_key(row.id())) {
+                if reader.folded(&stone.item, row.id())? {
+                    beside.insert((stone.item.id(), row.id()));
+                }
+            }
+        }
+    }
     let texts = level::on_stones(reader, &stone_ids, Some(at.focus.id()))?;
     let out_of = reader.links_out_of(&shown)?;
     let mut hidden_edges_of: HashMap<&str, u32> = HashMap::new();
@@ -1642,7 +1769,10 @@ fn compute(
                     c.collections_below + c.entries_below,
                 ),
             };
-            let rows_below = len(p.rows.iter().filter(|r| r.below(threshold)).count());
+            let listed = |row: &&Item| !beside.contains(&(p.item.id(), row.id()));
+            let rows = len(p.rows.iter().filter(listed).count());
+            let below_too = |row: &&Item| listed(row) && row.below(threshold);
+            let rows_below = len(p.rows.iter().filter(below_too).count());
             let held = |bank: &String| {
                 edges
                     .iter()
@@ -1666,12 +1796,13 @@ fn compute(
                     .iter()
                     .map(|r| GraphRiverRowVm {
                         incoming: incoming.get(r.id()).copied().unwrap_or(0),
+                        variants: variants.get(r.id()).copied(),
                         selected: selected_id == Some(r.id()),
                         module: modules.get(r.id()).cloned(),
                         node: r.node.clone(),
                     })
                     .collect(),
-                hidden_nodes: members.saturating_sub(len(p.rows.len())),
+                hidden_nodes: members.saturating_sub(rows),
                 below_priority: below.saturating_sub(rows_below),
                 hidden_edges: hidden_edges_of.get(p.item.id()).copied().unwrap_or(0),
                 unfolded: p.unfolded,
@@ -1762,7 +1893,8 @@ fn inspector_property(
     GraphInspectorPropertyVm {
         key: property.key.clone(),
         value,
-        display: property.display.clone(),
+        display: ui::version_edits::shown_of(&property.key, &property.display)
+            .unwrap_or_else(|| property.display.clone()),
         kind: property.value_kind,
         lock: lock(&property.key),
         reason: read_only.or(property.reason.as_ref()).cloned(),
@@ -1872,10 +2004,16 @@ pub fn view_node(
         })
         .collect();
     let incoming_total = reader.incoming_total(&node.id)?;
+    let nodes = |items: Vec<Item>| items.into_iter().map(|item| item.node).collect::<Vec<_>>();
+    let variants = nodes(reader.tied(&node.id, false, MAX_LINKS)?);
+    let variant_of = nodes(reader.tied(&node.id, true, 1)?).pop();
     let keys: Map<String, Value> = properties
         .iter()
         .map(|p| (p.key.clone(), p.value.clone()))
         .collect();
+    let can_vary = node.editable
+        && ui::version_edits::names_a_file(&node.kind, &keys)
+        && graph.declares(VARIANT_OF);
     let parent_lock = ui::parent_locked(&keys).then(|| ui::PARENT_LOCK.to_owned());
     // A commit may have landed since the description was read.
     let sentence = level::on_stones(&reader, std::slice::from_ref(&node.id), None)?
@@ -1915,6 +2053,9 @@ pub fn view_node(
         locator,
         incoming,
         incoming_total,
+        variants,
+        variant_of,
+        can_vary,
         view,
         editable: node.editable,
         read_only_reason: node.read_only_reason.clone(),

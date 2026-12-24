@@ -202,6 +202,8 @@ export interface AtlasFrame extends GraphRiverOutput {
 export interface FinderHit {
   node: GraphRiverNodeVm;
   incoming: number;
+  /** How many files are a variant of it (D-90): they stand under it, not beside it. */
+  variants?: number;
   fileExtension?: string | null;
   collection: GraphRiverNodeVm | null;
   path: GraphRiverNodeVm[];
@@ -1440,6 +1442,7 @@ export class Atlas {
           ? { ...hit.node, id: this.looseId(drive, group.collection?.id ?? "", hit.node.id) }
           : this.adopt(drive, hit.node),
         incoming: hit.incoming,
+        variants: hit.variants,
         fileExtension: hit.file_extension,
         module: hit.module && { drive, node: hit.module },
         tagged: hit.tagged,

@@ -22,9 +22,9 @@ use std::sync::Arc;
 use keeper_app_api::{ATTACH_TO_NOTE_FILL, FILES_SELECTION_ACTIONS_SLOT};
 use keeper_files_api::catalogue::{
     drive_root_refused, AcknowledgeInput, CompareInput, ContextCheckAnswer, ContextCheckInput,
-    ContextReadAnswer, ContextReadInput, DecideInput, DeleteInput, DomainTarget, DrivesInput,
-    EventInput, FilesWritesInput, GetInput, HandInInput, HistoryInput, LsInput, MkdirInput,
-    MoveInput, ProposalInput, ProposalsInput, ProposeInput, PutInput, RestoreInput,
+    ContextReadAnswer, ContextReadInput, CopyInput, DecideInput, DeleteInput, DomainTarget,
+    DrivesInput, EventInput, FilesWritesInput, GetInput, HandInInput, HistoryInput, LsInput,
+    MkdirInput, MoveInput, ProposalInput, ProposalsInput, ProposeInput, PutInput, RestoreInput,
     UnreviewedInput, VersionsInput, MODULE, OPERATIONS, PUT_INLINE_MAX_BYTES,
     WIRE_PROPOSAL_INLINE_MAX_BYTES,
 };
@@ -704,6 +704,7 @@ pub fn answer(files: &Files, id: &str, input: Value) -> Result<Value, OpError> {
         "files.versions" => versions::versions(files, &read(input)?),
         "files.compare" => versions::compare(files, &read(input)?),
         "files.restore" => versions::restore(files, &read(input)?),
+        "files.copy" => versions::copy(files, &read(input)?),
         "files.proposals" => review::proposals(files, &read(input)?),
         "files.proposal" => review::proposal(files, &read(input)?),
         "files.unreviewed" => review::unreviewed(files, &read(input)?),
@@ -1007,6 +1008,7 @@ impl Module for FilesModule {
             RestoreInput,
             versions::restore
         );
+        bind!(write, Write, "files.copy", CopyInput, versions::copy);
         bind!(
             read,
             Read,

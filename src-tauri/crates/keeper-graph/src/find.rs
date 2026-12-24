@@ -19,6 +19,10 @@
 //! its list each says which module it lies in ([`Reader::modules`]), and whether
 //! it is there by its tag alone (`tagged`).
 //!
+//! **A collection's list is its rows**: a variant stands under its main file and
+//! is none of them ([`crate::river::is_a_row`], D-90), and the main file says how
+//! many it has. Whatever is searched or filtered is found as itself.
+//!
 //! **Order and pages.** Priority (lower first, none last), then the sort,
 //! then title, then id. Without a sort a search is by `title`, and a
 //! collection's own members stand as its stone lists them
@@ -79,6 +83,18 @@ impl Parsed {
             definitions: false,
             ..self
         }
+    }
+
+    /// Whether it asks for all that a collection lists, and searches nothing.
+    fn lists(&self) -> bool {
+        self.direct
+            && self.text.is_none()
+            && self.kind.is_none()
+            && self.tags.is_empty()
+            && self.bands.is_empty()
+            && self.incoming.is_empty()
+            && self.outgoing.is_empty()
+            && self.properties.is_empty()
     }
 
     /// Whether it asks for something only a node of the map can be or have.
@@ -378,7 +394,11 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
     };
     let revision = source.replica.state().rows.to_string();
     let scope = scope(&reader, parsed)?;
-    let from = body(parsed, &source.database, scope.as_ref());
+    let mut from = body(parsed, &source.database, scope.as_ref());
+    if let Some(scope) = scope.as_ref().filter(|_| parsed.lists()) {
+        let (row, bound) = river::a_row_of(&scope.collection, &source.database);
+        from.push(&row, bound);
+    }
     let sort = match (&parsed.sort, &scope) {
         (Some(sort), _) => sort.clone(),
         (None, Some(scope)) if parsed.direct && parsed.text.is_none() => {
@@ -415,6 +435,7 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
         .map_or(0, |row| river::count(row, "n"));
     let ids: Vec<String> = hits.iter().map(|hit| hit.node.id.clone()).collect();
     let incoming = reader.links_in(&ids)?;
+    let variants = reader.variants_of(&ids)?;
     let mut extensions = file_extensions(&reader, &ids)?;
     let holders = shown_in(&reader, parsed, scope.as_ref(), &ids)?;
     // Of a topic's list: the module of each, and which of them it contains; what
@@ -456,6 +477,7 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
         };
         groups[index].hits.push(GraphFindHitVm {
             incoming: incoming.get(hit.id()).copied().unwrap_or(0),
+            variants: variants.get(hit.id()).copied(),
             file_extension: extensions.remove(hit.id()),
             module: modules.remove(hit.id()),
             tagged: contained

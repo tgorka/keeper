@@ -966,6 +966,8 @@ mod daemon_mode {
             ("files.versions", true),
             ("files.compare", true),
             ("files.restore", true),
+            ("files.copy", true),
+            ("graph.edit_version", true),
             ("files.get", false),
             ("files.history", false),
             ("files.propose", false),

@@ -4174,6 +4174,54 @@ How a kind joins: [river.md](river.md), *What stands for something outside keepe
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner. The macOS half is compiled
   by CI's macOS job alone.
 
+## D-90 — A version has a name that only a person ends, and a variant stands under its main file
+
+graph-modules E09 S3, over the contract of D-76 (`keeper:versions`, `keeper:variant_of`) and the list of D-81.
+
+- **A name stands at a revision, and any revision the version stood at leads to it.** `files.versions` answers each version with its
+  names, read from this device's rows of every node of the file, an archived one too, for each of them keeps its version. An
+  edit goes to the file's own node. A name an older node of a recreated file keeps is shown, and stays where it is.
+- **One edit is one entry of the list.** Every other entry stays where it is, and the last one takes the property with it. The
+  change names the node's revision, so where another device was first it is refused and nothing is written over; the person
+  sees what stands there now and presses again. It is not repeated by itself: they are asked to look first.
+- **A file without a node gets it with the name, in one change**, where its folder is, as `add_entry` does.
+- **Only the person at keeper's own window takes a name away, or puts another in its place.** The server takes a device for its
+  person, so each way into the graph is held here to the contract's rule (`takes_name`): `graph.apply`, `graph.enqueue`,
+  `graph.propose`, `graph.edit`, `graph.edit_version`, and for the command line, which an agent may run, also the approval of
+  a proposal and a reversal, `graph.decide` and `graph.reverse`. It asks what the node holds before and after, so a change
+  that writes the whole node is caught, and one that leads the node to another file. Of a node this device does not have, or has at
+  an older revision than the change names, nobody can say here what it holds, so its names are not touched. A program may give a
+  name beside the others.
+- **A program does not propose it either.** The contract would let a person approve such a proposal; keeper's own window has the
+  same thing two presses away, and a proposal among many is where a name would go unnoticed. What a server's job proposed is
+  still decided in the window.
+- **The names are no property among the others.** The panel and the Inspector show them as names and say where they are set.
+- **An operation of its own, `graph.edit_version`,** with two kinds. `graph.edit` stands at 5,874 of the 6,000 bytes an agent is given, and
+  no rule was dropped to make room. It has no proposal form, so an agent whose writes are proposals does not call it.
+- **A variant is a copy the drive makes.** `files.copy` names the content the server holds, as a restore does (D-81): no byte is
+  sent, so a film is as quick as a line, and what the map may send in a `files.put` is no limit. It never waits in the
+  queue, never writes over a file, takes the newest content the server has, and is not made while this device has changes of the
+  file that were not sent. `files.put` and `files.move` are as they were.
+- **It holds what the file you stand on holds, beside the main file.** For a variant of a variant these are two files. The
+  tie always leads to the main file, whichever was named: Rust follows it, so there is no chain. A main file that is gone is
+  none, and what was its variant is one. The server files a new copy by itself, and where it was quicker than the tie, the tie is
+  planned again over what it made; a copy that got no tie is said to be one, and is not called a variant.
+- **A copy is no person's writing.** It gets no `keeper:written` (D-59), and one made from outside content is outside content.
+- **A variant is no row only where its main file is one**, in the same folder or topic. One that lies elsewhere, whose main
+  file is gone or is itself a variant, or that names its own variant as its main file has a row, so nothing leaves a list without a
+  row that says so. The rule is one SQL condition (`river.rs`, `is_a_row`) that the stone, its counts, `graph.find`'s list and `graph.level`'s
+  members share. The number on a row counts every variant, wherever it lies.
+- **What is searched or filtered is found as itself**, so the words of a variant's name find it.
+- **In Files and on the disk a variant is a file like any other.** The one row is the map's.
+- **Where the drive does not know the names** (a profile older than version 3) there is no control for either: `can_name` and
+  `can_vary` say so, read from the domain's own definitions.
+- **An answer's schema says no `default`.** Nobody fills in an answer, and `graph.river` needed the room for the number of variants.
+- **Known limits.** `Show on the map` for a variant leads to its folder, where its main file stands and it does not. The Files view makes
+  no variant. Names and ties made offline show on the map once they are sent, as every edit does.
+- **Refused:** a kind of `graph.edit`; a variant by downloading and sending the file; giving a refused name again without asking;
+  folding variants in the Files view, which shows what is on the disk.
+- **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative, story E09 S3; the owner.
+
 ## D-91 — A device shares its figures as presence on the person's own drive, once a minute, and off at first
 
 graph-modules E05 S3: what a computer uses can stand on the Devices stone of the person's others. How it looks:
