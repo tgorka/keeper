@@ -165,6 +165,8 @@ pub async fn companion_open_pinned(
             Some(pinned.thread_id),
             pinned.environment_id,
             prompt,
+            None,
+            None,
         )
         .await
     }
@@ -212,6 +214,8 @@ pub fn open_from_shortcut(app: AppHandle) {
                     &app,
                     Some(pinned.thread_id),
                     pinned.environment_id,
+                    None,
+                    None,
                     None,
                 )
                 .await

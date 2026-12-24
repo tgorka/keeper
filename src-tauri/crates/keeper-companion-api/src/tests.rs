@@ -24,6 +24,10 @@ fn every_operation_has_its_effect() {
         (STOP, Effect::Decide),
         (SPEECH_STATUS, Effect::Secret),
         (TRANSCRIBE, Effect::Decide),
+        (WORKFLOWS, Effect::Secret),
+        (WORKFLOW_ANSWER, Effect::Decide),
+        (WORKFLOW_CANCEL, Effect::Decide),
+        (WORKFLOW_START, Effect::Decide),
         (SETTINGS, Effect::Secret),
         (WINDOW, Effect::Secret),
         (WINDOW_SIGN_IN, Effect::Secret),
@@ -65,6 +69,10 @@ fn the_atlas_list_is_the_five_marked_operations() {
             STOP,
             SPEECH_STATUS,
             TRANSCRIBE,
+            WORKFLOWS,
+            WORKFLOW_ANSWER,
+            WORKFLOW_CANCEL,
+            WORKFLOW_START,
         ]
     );
     for id in [WINDOW, WINDOW_SIGN_IN, SETTINGS, CONNECT, DISCONNECT, KEEP] {

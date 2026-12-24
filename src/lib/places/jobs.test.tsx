@@ -188,6 +188,33 @@ describe("jobsVm", () => {
     expect(half.within?.(["beta"])?.reading.text).toBe("None running");
   });
 
+  it("shows workflow.run jobs with their parsed step and question in words, never raw JSON", () => {
+    const vm = vmOf(
+      jobs(
+        job("j-wf", "claimed", {
+          kind: "workflow.run",
+          ranOn: { clientId: "c-remote", name: "runner-node" },
+          note: "confirm-archive — Archive 12 notes?",
+          workflow: {
+            workflowName: "nightly-sync",
+            version: "2",
+            runId: "wf-1",
+            state: "waiting",
+            step: "confirm-archive",
+            question: { id: "q-1", prompt: "Archive 12 notes?" },
+            links: [],
+            proposals: [],
+          },
+        }),
+      ),
+    );
+    expect(vm.face.rows[0]).toMatchObject({
+      title: "Workflow run",
+      detail: "confirm-archive — Archive 12 notes? · on runner-node",
+    });
+    expect(vm.face.rows[0].detail).not.toContain("{");
+  });
+
   it("is never quiet about what it could not read", () => {
     const vm = vmOf(null, "Your jobs could not be read.");
     expect(vm.reading).toMatchObject({ tone: "warn", text: "Not checked" });

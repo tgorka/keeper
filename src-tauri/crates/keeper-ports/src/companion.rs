@@ -484,6 +484,107 @@ pub enum ThreadWatchEvent {
     Lost(CompanionError),
 }
 
+/// One declared question kind of a workflow definition (`WorkflowSummary.asks`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowAskKindRecord {
+    pub kind: String,
+    pub label: String,
+}
+
+/// One registered workflow on the local companion server (`WorkflowSummary`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowSummaryRecord {
+    pub name: String,
+    pub version: u32,
+    pub triggers: Vec<String>,
+    pub asks: Vec<WorkflowAskKindRecord>,
+}
+
+/// The step a local workflow run is currently on (`WorkflowRunProgress.step`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowRunStepRecord {
+    pub name: String,
+    pub kind: String,
+    pub status: String,
+    pub started_at_ms: Option<u64>,
+}
+
+/// One run of a local workflow (`WorkflowRun`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkflowRunRecord {
+    pub run_id: String,
+    pub workflow: String,
+    pub version: u32,
+    pub title: String,
+    pub status: String,
+    pub detail: Option<String>,
+    pub result_preview: Option<String>,
+    pub pauses: u32,
+    pub retired: bool,
+    pub resumes_at_ms: Option<u64>,
+    pub parent_run_id: Option<String>,
+    pub tags: Vec<String>,
+    pub done_steps: u32,
+    pub failed_steps: u32,
+    pub current_step: Option<WorkflowRunStepRecord>,
+    pub started_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub ended_at_ms: Option<u64>,
+}
+
+/// One choice offered by a local workflow question.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowQuestionChoiceRecord {
+    pub value: String,
+    pub description: Option<String>,
+    pub require_reason: bool,
+}
+
+/// One safe `http`/`https` link attached to a local workflow question.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowQuestionLinkRecord {
+    pub label: String,
+    pub url: String,
+}
+
+/// One open question asked by a local workflow run (`WorkflowQuestion`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkflowQuestionRecord {
+    pub run_id: String,
+    pub name: String,
+    pub kind: Option<String>,
+    pub title: String,
+    pub choices: Vec<WorkflowQuestionChoiceRecord>,
+    pub body: Option<String>,
+    pub links: Vec<WorkflowQuestionLinkRecord>,
+    pub asked_at_ms: u64,
+    pub thread_id: Option<String>,
+    pub thread_environment_id: Option<String>,
+}
+
+/// The local companion server's whole workflow snapshot (`workflows.subscribe`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkflowsSnapshot {
+    pub environment_id: String,
+    pub workflows: Vec<WorkflowSummaryRecord>,
+    pub runs: Vec<WorkflowRunRecord>,
+    pub questions: Vec<WorkflowQuestionRecord>,
+    pub definition_problem: Option<String>,
+    pub unlisted_runs: u32,
+    pub unlisted_questions: u32,
+}
+
+/// What [`CompanionServer::watch_workflows`] sends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkflowsWatchEvent {
+    /// A full snapshot of registered workflows, runs and open questions.
+    Snapshot(Box<WorkflowsSnapshot>),
+    /// Connected and following live updates.
+    Live,
+    /// Connection lost or refused; fatal errors end the stream.
+    Lost(CompanionError),
+}
+
 /// What the person does to a conversation (CO/AD-4's `organize`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Organize {
@@ -547,6 +648,20 @@ pub enum WindowTarget {
     New {
         project_id: Option<String>,
         prompt: Option<String>,
+    },
+    /// One workflow run (and optionally its question queue) on this device's
+    /// companion server (`/workflows?env=<local>&run=<run_id>`).
+    Workflow {
+        run_id: String,
+        question_id: Option<String>,
+    },
+    /// One workflow run on a linked environment, opened on the same loopback
+    /// origin (`/workflows?env=<environment_id>&run=<run_id>`) after checking
+    /// pairing and reachability through the local companion server (C5-REQ-11).
+    LinkedWorkflow {
+        environment_id: String,
+        run_id: String,
+        question_id: Option<String>,
     },
 }
 
@@ -715,6 +830,31 @@ pub trait CompanionServer: Send + Sync {
         thread_id: &str,
         command_id: &str,
     ) -> BoxFuture<'_, Result<u64, CompanionError>>;
+    /// Follow the local companion server's workflows, runs and open questions
+    /// (`workflows.subscribe`). Dropping the stream closes its connection.
+    fn watch_workflows(&self) -> BoxStream<'static, WorkflowsWatchEvent>;
+    /// Answer an open question of a local workflow run (`workflows.answer`).
+    fn answer_workflow_question(
+        &self,
+        run_id: &str,
+        name: &str,
+        choice: &str,
+        reason: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), CompanionError>>;
+    /// Cancel a local workflow run (`workflows.cancel`).
+    fn cancel_workflow_run(
+        &self,
+        run_id: &str,
+        reason: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), CompanionError>>;
+    /// Start a local workflow run with an idempotency key and JSON object input.
+    /// Returns the created (or re-attached) `runId`.
+    fn start_workflow(
+        &self,
+        workflow: &str,
+        idempotency_key: &str,
+        input_json: &str,
+    ) -> BoxFuture<'_, Result<String, CompanionError>>;
     /// Take keeper's credential (CO/AD-5) in place of any it holds, and keep
     /// it: one the secret store does not keep, or one granted other than
     /// asked, is given back and refused. The window's session is

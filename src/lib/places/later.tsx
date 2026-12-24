@@ -63,6 +63,13 @@ export const JOBS_SIGN = {
   cloth: "plum",
 } as const satisfies PlaceSign;
 
+export const WORKFLOWS_SIGN = {
+  id: "workflows",
+  title: "Workflows",
+  icon: "motion",
+  cloth: "plum",
+} as const satisfies PlaceSign;
+
 export const DEVICES_SIGN = {
   id: "devices",
   title: "Devices",

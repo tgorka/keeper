@@ -19,6 +19,7 @@ mod hostile;
 mod inv;
 mod speech;
 mod watching;
+mod workflows;
 
 use fake::{at, body, fixture, me, Owners, Resp, Scene, ENVIRONMENT, SESSION, TOKEN};
 
