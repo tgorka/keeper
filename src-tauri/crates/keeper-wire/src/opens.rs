@@ -9,9 +9,42 @@
 //! new processes competes for that place, as one that keeps starting keeper
 //! itself does already.
 
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::Limits;
+
+/// Shared foreground-rate bucket for bringing keeper's window forward
+/// (`open_window` and `window.show`, CV/AD-7): both share one budget
+/// (`Limits::window_opens` at once, then one each `Limits::window_every`).
+#[derive(Clone, Debug)]
+pub struct WindowOpens {
+    inner: Arc<Mutex<Opens>>,
+    limits: Limits,
+}
+
+impl WindowOpens {
+    #[must_use]
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Opens::default())),
+            limits,
+        }
+    }
+
+    /// Whether the window may come forward at `now`; takes a slot when `true`.
+    #[must_use]
+    pub fn take(&self, peer: Option<i32>, now: Instant) -> bool {
+        let mut opens = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        opens.take(peer, now, &self.limits)
+    }
+}
+
+impl Default for WindowOpens {
+    fn default() -> Self {
+        Self::new(Limits::default())
+    }
+}
 
 /// How long a program that opened the window has no claim to the kept place.
 const LATELY: Duration = Duration::from_secs(60);

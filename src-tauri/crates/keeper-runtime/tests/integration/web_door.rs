@@ -417,3 +417,21 @@ async fn the_web_door_watches_no_agent_surface() {
     .await;
     assert!(waited.is_err(), "the Mcp stream runs");
 }
+
+/// CV/AD-7 (C3-REQ-07): `window.show` is never reachable through the Web door,
+/// even when both `wire.web` and `wire.surfaces` are on.
+#[test]
+fn the_web_door_never_reaches_window_show() {
+    assert!(!keeper_runtime::WireDispatcher::door_reaches(
+        Door::Web,
+        keeper_runtime::WINDOW_SHOW_OP
+    ));
+    assert!(keeper_runtime::WireDispatcher::door_reaches(
+        Door::Mcp,
+        keeper_runtime::WINDOW_SHOW_OP
+    ));
+    assert!(keeper_runtime::WireDispatcher::door_reaches(
+        Door::Cli,
+        keeper_runtime::WINDOW_SHOW_OP
+    ));
+}

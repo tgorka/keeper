@@ -476,7 +476,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
 
   const barCommands = useBarCommands({
     text: question.text,
-    cypher,
+    cypher: cypher || question.literal === true,
     unfolded,
     shell: commandShell,
     getInput: () => field.current,

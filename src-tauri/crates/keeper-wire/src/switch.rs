@@ -11,7 +11,7 @@ use std::time::Duration;
 use keeper_wire_api::DataLock;
 use tokio::sync::watch;
 
-use crate::{Dispatch, Hooks, Launcher, Limits, Server};
+use crate::{Dispatch, Hooks, Launcher, Limits, Server, WindowOpens};
 
 /// How often [`follow_switch`] reads the switch.
 pub const SWITCH_POLL: Duration = Duration::from_millis(200);
@@ -47,6 +47,22 @@ pub async fn follow_switch<On, Compose>(
     compose: Compose,
     launcher: Option<Arc<dyn Launcher>>,
     limits: Limits,
+    quit: watch::Receiver<bool>,
+) where
+    On: Fn() -> bool,
+    Compose: Fn() -> Result<Arc<dyn Dispatch>, String>,
+{
+    follow_switch_with_opens(lock, on, compose, launcher, limits, None, quit).await;
+}
+
+/// [`follow_switch`] sharing `opens` with `window.show` (CV/AD-7).
+pub async fn follow_switch_with_opens<On, Compose>(
+    lock: Arc<DataLock>,
+    on: On,
+    compose: Compose,
+    launcher: Option<Arc<dyn Launcher>>,
+    limits: Limits,
+    opens: Option<WindowOpens>,
     mut quit: watch::Receiver<bool>,
 ) where
     On: Fn() -> bool,
@@ -63,12 +79,13 @@ pub async fn follow_switch<On, Compose>(
                 let started = compose().and_then(|dispatch| {
                     let (lock, limits) = (Arc::clone(&lock), limits.clone());
                     match launcher.clone() {
-                        Some(launcher) => Server::start_daemon(
+                        Some(launcher) => Server::start_daemon_with_opens(
                             lock,
                             launcher,
                             Some(dispatch),
                             limits,
                             Hooks::default(),
+                            opens.clone(),
                         ),
                         None => Server::start(lock, dispatch, limits, Hooks::default()),
                     }
