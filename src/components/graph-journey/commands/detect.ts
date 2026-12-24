@@ -10,10 +10,21 @@ export const CLAUSE =
 
 export const isQuery = (text: string): boolean => CLAUSE.test(text);
 
-export const isSlashSyntax = (trimmed: string): boolean =>
-  trimmed.startsWith("/") && !trimmed.startsWith("//") && !trimmed.startsWith("/*");
+/** `/name` alone or before a space: a path such as `/etc/hosts` is something to search for. */
+export const isSlashSyntax = (trimmed: string): boolean => /^\/[a-z-]*(?=\s|$)/i.test(trimmed);
 
-/** Whether `text` is a command or command attempt that must never reach `graph.search` (C3-REQ-05). */
+/** The word before the first `::`, when `text` is one word with one; `null` otherwise. */
+const headOf = (trimmed: string): string | null => {
+  const at = trimmed.indexOf("::");
+  return at <= 0 || /\s/.test(trimmed.slice(0, at)) ? null : trimmed.slice(0, at).toLowerCase();
+};
+
+/**
+ * Whether `text` is a command or an attempt at one, which must never reach `graph.search`
+ * (C3-REQ-05): `/name`, or `module::…` with a module or an alias keeper knows. Anything else is
+ * searched for: a plain word that is also an alias (`recording`), and code (`std::vec`). With
+ * `prefix`, also a word that Tab can complete to a command.
+ */
 export function isCommandInput(
   text: string,
   commands: readonly RegistryCommandVm[],
@@ -21,18 +32,12 @@ export function isCommandInput(
 ): boolean {
   const trimmed = text.trim();
   if (trimmed === "" || CLAUSE.test(trimmed)) return false;
-  if (isSlashSyntax(trimmed) || trimmed.includes("::")) return true;
-  if (/\s/.test(trimmed)) return false;
-  const lower = trimmed.toLowerCase();
-  return commands.some(
-    (cmd) =>
-      (prefix &&
-        !cmd.aliases.some((alias) => alias.startsWith("/")) &&
-        cmd.module.toLowerCase().startsWith(lower)) ||
-      cmd.aliases.some(
-        (alias) =>
-          !alias.startsWith("/") &&
-          (prefix ? alias.toLowerCase().startsWith(lower) : alias.toLowerCase() === lower),
-      ),
-  );
+  if (isSlashSyntax(trimmed)) return true;
+  const named = (test: (name: string) => boolean) =>
+    commands.some(({ module, aliases }) =>
+      [module, ...aliases].some((name) => !name.startsWith("/") && test(name.toLowerCase())),
+    );
+  const head = headOf(trimmed);
+  if (head !== null) return named((name) => name === head);
+  return prefix && !/\s/.test(trimmed) && named((name) => name.startsWith(trimmed.toLowerCase()));
 }

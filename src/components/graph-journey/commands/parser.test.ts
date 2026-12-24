@@ -24,14 +24,14 @@ const COMMANDS: readonly RegistryCommandVm[] = [
     declaredBy: "graph",
     module: "graph",
     action: "cypher",
-    aliases: ["cypher"],
+    aliases: ["cypher", "/cypher"],
     argument: "none",
   },
   {
     declaredBy: "app",
     module: "recordings",
     action: "new",
-    aliases: ["recording"],
+    aliases: ["recording", "/recording"],
     argument: "drive",
   },
 ];
@@ -44,27 +44,33 @@ describe("isCommandInput: never lets commands or unknown commands reach graph.se
     ["recordings::new::alpha", true],
     ["recordings::new::", true],
     ["recordings::", true],
-    ["recording", true],
     ["recording::alpha", true],
     ["recording::", true],
-    ["cypher", true],
     ["graph::cypher", true],
     ["cypher::extra", true],
+    ["/cypher", true],
+    ["/recording alpha", true],
     ["/nixi", true],
     ["/nixi check the logs", true],
     ["/", true],
     ["/ni", true],
     ["/unknown", true],
     ["/unknown some text", true],
-    ["unknown::action", true],
     ["recordings::bogus", true],
     ["recordings::new::missing", true],
     ["recordings::new::alpha::extra", true],
-    ["::broken", true],
     // Ordinary searches and Cypher stay non-commands.
     ["", false],
     ["   ", false],
     ["Boat", false],
+    // A word that is also an alias, code and paths are things to search for.
+    ["recording", false],
+    ["cypher", false],
+    ["std::vec", false],
+    ["how does foo::bar work", false],
+    ["unknown::action", false],
+    ["::broken", false],
+    ["/etc/hosts", false],
     ["rec", false],
     ["recording notes", false],
     ["cypher query tutorial", false],
@@ -97,11 +103,21 @@ describe("parseCommand: parser table (C3-REQ-03, C3-REQ-04, C3-REQ-05)", () => {
       drive: "beta",
       text: "",
     });
-    expect(parseCommand("recording", COMMANDS, DRIVES)).toEqual({
+    expect(parseCommand("/recording", COMMANDS, DRIVES)).toEqual({
       kind: "run",
       command: COMMANDS[2],
       drive: null,
       text: "",
+    });
+    expect(parseCommand("/recording Beta", COMMANDS, DRIVES)).toEqual({
+      kind: "run",
+      command: COMMANDS[2],
+      drive: "beta",
+      text: "",
+    });
+    expect(parseCommand("/recording gamma", COMMANDS, DRIVES)).toMatchObject({
+      kind: "error",
+      code: "unknown",
     });
     expect(parseCommand("recording::beta", COMMANDS, DRIVES)).toEqual({
       kind: "run",
@@ -111,8 +127,8 @@ describe("parseCommand: parser table (C3-REQ-03, C3-REQ-04, C3-REQ-05)", () => {
     });
   });
 
-  it("parses cypher and graph::cypher", () => {
-    expect(parseCommand("cypher", COMMANDS, DRIVES)).toEqual({
+  it("parses /cypher and graph::cypher", () => {
+    expect(parseCommand("/cypher", COMMANDS, DRIVES)).toEqual({
       kind: "run",
       command: COMMANDS[1],
       drive: null,
@@ -146,10 +162,6 @@ describe("parseCommand: parser table (C3-REQ-03, C3-REQ-04, C3-REQ-05)", () => {
       kind: "error",
       code: "unknown",
     });
-    expect(parseCommand("ghost::run", COMMANDS, DRIVES)).toMatchObject({
-      kind: "error",
-      code: "unknown",
-    });
     expect(parseCommand("recordings::bogus", COMMANDS, DRIVES)).toMatchObject({
       kind: "error",
       code: "unknown",
@@ -167,10 +179,6 @@ describe("parseCommand: parser table (C3-REQ-03, C3-REQ-04, C3-REQ-05)", () => {
       code: "ill-formed",
     });
     expect(parseCommand("recordings::new::alpha::extra", COMMANDS, DRIVES)).toMatchObject({
-      kind: "error",
-      code: "ill-formed",
-    });
-    expect(parseCommand("::new", COMMANDS, DRIVES)).toMatchObject({
       kind: "error",
       code: "ill-formed",
     });
@@ -194,7 +202,9 @@ describe("parseCommand: parser table (C3-REQ-03, C3-REQ-04, C3-REQ-05)", () => {
 
   it("returns none for ordinary search queries", () => {
     expect(parseCommand("Boat", COMMANDS, DRIVES)).toEqual({ kind: "none" });
+    expect(parseCommand("recording", COMMANDS, DRIVES)).toEqual({ kind: "none" });
     expect(parseCommand("recording notes", COMMANDS, DRIVES)).toEqual({ kind: "none" });
+    expect(parseCommand("std::vec", COMMANDS, DRIVES)).toEqual({ kind: "none" });
     expect(parseCommand("//not-a-command", COMMANDS, DRIVES)).toEqual({ kind: "none" });
   });
 });
@@ -202,7 +212,7 @@ describe("parseCommand: parser table (C3-REQ-03, C3-REQ-04, C3-REQ-05)", () => {
 describe("commandCompletions: Tab completes module, action and drive (C3-REQ-02)", () => {
   it("steps through module -> action -> drive for recordings", () => {
     const step1 = commandCompletions("rec", COMMANDS, DRIVES);
-    expect(step1.map((s) => s.insert)).toEqual(["recordings::", "recording"]);
+    expect(step1.map((s) => s.insert)).toEqual(["recordings::", "recordings::new"]);
 
     const step2 = commandCompletions("recordings::", COMMANDS, DRIVES);
     expect(step2.map((s) => s.insert)).toEqual(["recordings::new"]);
@@ -217,9 +227,12 @@ describe("commandCompletions: Tab completes module, action and drive (C3-REQ-02)
   });
 
   it("completes drives after the recording alias too", () => {
-    expect(commandCompletions("recording", COMMANDS, DRIVES).map((s) => s.insert)).toEqual([
+    expect(commandCompletions("recording::", COMMANDS, DRIVES).map((s) => s.insert)).toEqual([
       "recording::alpha",
       "recording::beta",
+    ]);
+    expect(commandCompletions("/recording b", COMMANDS, DRIVES).map((s) => s.insert)).toEqual([
+      "recordings::new::beta",
     ]);
     expect(commandCompletions("recording::al", COMMANDS, DRIVES).map((s) => s.insert)).toEqual([
       "recording::alpha",
@@ -227,8 +240,10 @@ describe("commandCompletions: Tab completes module, action and drive (C3-REQ-02)
   });
 
   it("completes cypher and /nixi without hijacking unrelated search words", () => {
-    expect(commandCompletions("cy", COMMANDS, DRIVES).map((s) => s.insert)).toEqual(["cypher"]);
-    expect(commandCompletions("cypher", COMMANDS, DRIVES)).toEqual([]);
+    expect(commandCompletions("cy", COMMANDS, DRIVES).map((s) => s.insert)).toEqual([
+      "graph::cypher",
+    ]);
+    expect(commandCompletions("/cy", COMMANDS, DRIVES).map((s) => s.insert)).toEqual(["/cypher"]);
     expect(commandCompletions("/ni", COMMANDS, DRIVES).map((s) => s.insert)).toEqual(["/nixi "]);
     expect(commandCompletions("/nixi hello", COMMANDS, DRIVES)).toEqual([]);
     // Does not suggest `app::` when typing ordinary words starting with "a".

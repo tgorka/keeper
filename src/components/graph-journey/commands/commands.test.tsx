@@ -92,7 +92,7 @@ describe("river search bar commands (epic-commands, C3-REQ-02..05)", () => {
       prepareCreate,
     });
 
-    type("recording");
+    type("/recording");
     press("Enter");
     expect(prepareCreate).toHaveBeenLastCalledWith("recordings", null);
 
@@ -102,12 +102,12 @@ describe("river search bar commands (epic-commands, C3-REQ-02..05)", () => {
     expect(searchCalls(transport)).toEqual([]);
   });
 
-  it("opens the Cypher query editor on cypher and graph::cypher (C3-REQ-04)", async () => {
+  it("opens the Cypher query editor on graph::cypher, which Tab writes out (C3-REQ-04)", async () => {
     const transport = await mountRiver({});
 
     type("cy");
     press("Tab");
-    expect(bar().value).toBe("cypher");
+    expect(bar().value).toBe("graph::cypher");
     press("Enter");
 
     await waitFor(() =>
@@ -150,14 +150,12 @@ describe("river search bar commands (epic-commands, C3-REQ-02..05)", () => {
         "/unknown",
         "/unknown some words",
         "/",
-        "ghost::run",
         "recordings::bogus",
         "recordings::new::missing",
         "cypher::alpha",
-        "::broken",
         "recordings::",
-        "recording",
-        "cypher",
+        "/recording",
+        "/cypher",
         "/nixi draft",
       ];
 
@@ -173,9 +171,9 @@ describe("river search bar commands (epic-commands, C3-REQ-02..05)", () => {
       press("Enter");
       expect(screen.getByText(/Unknown command: \/unknown\./)).toBeInTheDocument();
 
-      type("ghost::run");
+      type("recordings::bogus");
       press("Enter");
-      expect(screen.getByText(/Unknown command: ghost::run\./)).toBeInTheDocument();
+      expect(screen.getByText(/Unknown action “bogus” for recordings\./)).toBeInTheDocument();
 
       await act(async () => {
         vi.advanceTimersByTime(500);
@@ -187,6 +185,20 @@ describe("river search bar commands (epic-commands, C3-REQ-02..05)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it.each([
+    "recording",
+    "cypher",
+    "std::vec",
+    "/etc/hosts",
+  ])("still searches for %s", async (text) => {
+    const prepareCreate = vi.fn().mockReturnValue(null);
+    const transport = await mountRiver({ moduleDrives: () => ["alpha"], prepareCreate });
+    type(text);
+    press("Enter");
+    await waitFor(() => expect(searchCalls(transport).length).toBeGreaterThan(0));
+    expect(prepareCreate).not.toHaveBeenCalled();
   });
 
   it("ignores Tab, Enter and Escape during IME composition (input methods)", async () => {

@@ -861,7 +861,8 @@
       "module": "graph",
       "action": "cypher",
       "aliases": [
-        "cypher"
+        "cypher",
+        "/cypher"
       ],
       "argument": "none"
     },
@@ -870,7 +871,8 @@
       "module": "recordings",
       "action": "new",
       "aliases": [
-        "recording"
+        "recording",
+        "/recording"
       ],
       "argument": "drive"
     }

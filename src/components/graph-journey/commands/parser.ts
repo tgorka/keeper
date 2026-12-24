@@ -172,6 +172,9 @@ export function parseCommand(
         message: `${slashToken} takes no text.`,
       };
     }
+    if (command.argument === "drive" && argText !== "") {
+      return resolveDrive(command, argText, drivesOf);
+    }
     return { kind: "run", command, drive: null, text: argText };
   }
 
@@ -245,11 +248,6 @@ export function parseCommand(
     return resolveDrive(command, parts[2].trim(), drivesOf);
   }
 
-  // Exact plain alias (e.g. `recording`, `cypher`).
-  const aliased = findPlainAlias(commands, trimmed.toLowerCase());
-  if (aliased !== undefined) {
-    return { kind: "run", command: aliased, drive: null, text: "" };
-  }
   return { kind: "none" };
 }
 
@@ -285,7 +283,17 @@ export function commandCompletions(
 
   // Slash command completion: `/`, `/n`, `/ni`, `/nixi` (stops once a space begins the draft).
   if (isSlashSyntax(trimmed)) {
-    if (/\s/.test(trimmed)) return [];
+    const gap = trimmed.search(/\s/);
+    if (gap !== -1) {
+      const named = findSlashAlias(commands, trimmed.slice(0, gap).toLowerCase());
+      if (named?.argument !== "drive") return [];
+      return driveSuggestions(
+        `${named.module}::${named.action}`,
+        named,
+        trimmed.slice(gap),
+        drivesOf,
+      );
+    }
     const lower = trimmed.toLowerCase();
     const out: CommandSuggestion[] = [];
     for (const cmd of commands) {
@@ -364,19 +372,8 @@ export function commandCompletions(
   if (/\s/.test(trimmed)) return [];
   const lower = trimmed.toLowerCase();
 
-  // Exact plain alias: if it takes a drive, Tab offers its drives; otherwise already complete.
-  const exactAlias = findPlainAlias(commands, lower);
-  if (exactAlias !== undefined) {
-    if (exactAlias.argument !== "drive") return [];
-    return driveSuggestions(lower, exactAlias, "", drivesOf);
-  }
-
   const modules = [
-    ...new Set(
-      commands
-        .filter((cmd) => !cmd.aliases.some((alias) => alias.startsWith("/")))
-        .map((cmd) => cmd.module),
-    ),
+    ...new Set(commands.filter((cmd) => cmd.argument !== "text").map((cmd) => cmd.module)),
   ]
     .filter((mod) => mod.toLowerCase().startsWith(lower))
     .sort()
@@ -397,7 +394,8 @@ export function commandCompletions(
         id: `alias:${alias}`,
         label: alias,
         hint: `${cmd.module}::${cmd.action}`,
-        insert: alias,
+        // The bare word is a search, so Tab writes the command out.
+        insert: `${cmd.module}::${cmd.action}`,
         complete: true,
       });
     }

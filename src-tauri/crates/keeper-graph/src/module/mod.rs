@@ -392,7 +392,7 @@ static CONTRIBUTIONS: keeper_runtime_api::Contributions = keeper_runtime_api::Co
     commands: &[keeper_runtime_api::CommandContribution {
         module: api::MODULE,
         action: "cypher",
-        aliases: &["cypher"],
+        aliases: &["cypher", "/cypher"],
         argument: keeper_runtime_api::CommandArgument::None,
     }],
     ..keeper_runtime_api::Contributions::NONE

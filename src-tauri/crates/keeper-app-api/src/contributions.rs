@@ -1113,7 +1113,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         CommandContribution {
             module: "recordings",
             action: "new",
-            aliases: &["recording"],
+            aliases: &["recording", "/recording"],
             argument: CommandArgument::Drive,
         },
         CommandContribution {
