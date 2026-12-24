@@ -19,26 +19,24 @@
  * here, in the half that runs everywhere, as `capture-capability.test.ts` and
  * `file-scheme-registration.test.ts` do for their own cross-platform facts.
  */
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
-const SHELL_LIB = readFileSync(
-  resolve(import.meta.dirname, "../../src-tauri/crates/keeper/src/lib.rs"),
-  "utf8",
-);
+const COMMANDS_DIR = resolve(import.meta.dirname, "../../src-tauri/crates/keeper/src/commands");
 
 /**
- * The macro body's command literal — the half that reaches every target.
- *
- * Sliced between `generate_handler![` and the closing `])` that follows it,
- * which is inside the macro definition and therefore before either call site.
+ * The `shared: [...]` sections across `src-tauri/crates/keeper/src/commands/*.rs`
+ * — the half that reaches every target.
  */
-const sharedLiteral = (() => {
-  const start = SHELL_LIB.indexOf("tauri::generate_handler![");
-  const end = SHELL_LIB.indexOf("\n            ])", start);
-  return SHELL_LIB.slice(start, end);
-})();
+const sharedLiteral = readdirSync(COMMANDS_DIR)
+  .filter((name) => name.endsWith(".rs") && name !== "mod.rs" && !name.endsWith("_tests.rs"))
+  .sort()
+  .flatMap((name) => {
+    const code = readFileSync(resolve(COMMANDS_DIR, name), "utf8").replace(/\/\/[^\n]*/g, "");
+    return [...code.matchAll(/\bshared\s*:\s*\[([^\]]*)\]/g)].map((m) => m[1] ?? "");
+  })
+  .join("\n");
 
 describe("the shared command literal", () => {
   it("was found, so the assertions below are about something", () => {

@@ -20,10 +20,15 @@ import type { Unbuilt } from "../../dev/messenger/shape";
 import { windowCommands } from "../../scripts/window-commands";
 
 const ROOT = resolve(import.meta.dirname, "../..");
-const GATE = readFileSync(resolve(ROOT, "src-tauri/crates/keeper/src/window_gate.rs"), "utf8");
+const GATE_DIR = resolve(ROOT, "src-tauri/crates/keeper/src/window_gate");
+const GATE = readdirSync(GATE_DIR)
+  .filter((name) => name.endsWith(".rs"))
+  .sort()
+  .map((name) => readFileSync(resolve(GATE_DIR, name), "utf8"))
+  .join("\n");
 const CLIENT = readFileSync(resolve(ROOT, "src/lib/ipc/client.ts"), "utf8");
 
-/** The names in `pub(crate) const NAME: &[&str] = &[ … ];` of window_gate.rs. */
+/** The names in `pub(crate) const NAME: &[&str] = &[ … ];` across `window_gate/`. */
 function list(name: string): string[] {
   const body = new RegExp(`pub\\(crate\\) const ${name}: &\\[&str\\] = &\\[([^\\]]*)\\];`).exec(
     GATE,
