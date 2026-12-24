@@ -7,6 +7,7 @@ import { useEffect, useState } from "react";
 import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { logFailure } from "@/lib/failure";
 import { type DeviceNameVm, deviceNameGet } from "@/lib/ipc/client";
+import { useOwnNodes } from "./devices-signal";
 import { leadTo } from "./leads";
 import { configuredBy, giveSettings, type NodeSettings } from "./module-settings";
 import { THIS_DEVICE } from "./setting-layer";
@@ -48,7 +49,8 @@ export function deviceSettings(
   };
 }
 
-export function DevicesSettings({ settings }: Pick<NodeSlotProps, "settings">) {
+export function DevicesSettings({ settings: all }: Pick<NodeSlotProps, "settings">) {
+  const settings = useOwnNodes(all);
   const [read, setRead] = useState<{ name: DeviceNameVm | null } | null>(null);
   useEffect(() => {
     let here = true;

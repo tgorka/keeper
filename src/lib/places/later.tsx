@@ -11,8 +11,8 @@ import { logFailure } from "@/lib/failure";
 import { giveSettings } from "./module-settings";
 import { drawnStore, giveCreate, publishPlace } from "./published";
 
-/** What a place is called and drawn as, whatever it holds. */
-export type PlaceSign = Pick<PlaceVm, "id" | "title" | "icon" | "cloth">;
+/** What a place is called and drawn as, whatever it holds; `within`: what it says of some drives until it does. */
+export type PlaceSign = Pick<PlaceVm, "id" | "title" | "icon" | "cloth" | "within">;
 
 export const PEOPLE_SIGN = {
   id: "people",
@@ -47,6 +47,8 @@ export const DEVICES_SIGN = {
   title: "Devices",
   icon: "computer",
   cloth: "blue",
+  // Not every drive with its node is the person's own, and which are is known only by its code (D-86).
+  within: () => null,
 } as const satisfies PlaceSign;
 
 export const CALENDAR_SIGN = {
