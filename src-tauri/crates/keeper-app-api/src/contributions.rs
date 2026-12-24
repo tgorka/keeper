@@ -378,6 +378,16 @@ pub const DEVICES_VIEW_FILL: &str = "devices.view";
 /// Fill: this device's name.
 pub const DEVICES_SETTINGS_FILL: &str = "devices.settings";
 
+/// Fill: which logs the person's devices have, on a node of `logs` in the
+/// person's own drive alone (D-94).
+pub const LOGS_VIEW_FILL: &str = "logs.view";
+
+/// Fill: whether this device sends its log, on such a node.
+pub const LOGS_SETTINGS_FILL: &str = "logs.settings";
+
+/// Fill: a log opens over the map: its newest lines, as text.
+pub const LOGS_OPEN_FILL: &str = "logs.open";
+
 /// Fill: the tokens agents' answers recorded, on a node of `tokens` in the
 /// person's own drive (graph-modules E05 S4, D-87).
 pub const TOKENS_VIEW_FILL: &str = "tokens.view";
@@ -865,6 +875,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
                 TOKENS_VIEW_FILL,
                 JOBS_VIEW_FILL,
                 NOTIFICATIONS_VIEW_FILL,
+                LOGS_VIEW_FILL,
             ],
         },
         SlotDecl {
@@ -880,12 +891,13 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
                 SYNC_SETTINGS_FILL,
                 DEVICES_SETTINGS_FILL,
                 NOTIFICATIONS_SETTINGS_FILL,
+                LOGS_SETTINGS_FILL,
             ],
         },
         SlotDecl {
             id: NODE_OPEN_SLOT,
             agents: false,
-            order: &[RECORDINGS_OPEN_FILL, SOURCE_OPEN_FILL],
+            order: &[RECORDINGS_OPEN_FILL, LOGS_OPEN_FILL, SOURCE_OPEN_FILL],
         },
     ],
     fills: &[
@@ -992,6 +1004,24 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             component: NOTIFICATIONS_SETTINGS_FILL,
             condition: Condition::ALWAYS,
         },
+        SlotFill {
+            id: LOGS_VIEW_FILL,
+            slot: NODE_VIEW_SLOT,
+            component: LOGS_VIEW_FILL,
+            condition: Condition::ALWAYS,
+        },
+        SlotFill {
+            id: LOGS_SETTINGS_FILL,
+            slot: NODE_SETTINGS_SLOT,
+            component: LOGS_SETTINGS_FILL,
+            condition: Condition::ALWAYS,
+        },
+        SlotFill {
+            id: LOGS_OPEN_FILL,
+            slot: NODE_OPEN_SLOT,
+            component: LOGS_OPEN_FILL,
+            condition: Condition::ALWAYS,
+        },
         // Always: a recording listed here plays here, or says what is missing.
         SlotFill {
             id: RECORDINGS_OPEN_FILL,
@@ -1084,8 +1114,8 @@ mod tests {
         assert_eq!(CONTRIBUTIONS.slots.len(), 5);
         // A file's export and attach, what Recordings, the Calendar and Inbox say on a node, a new recording,
         // the settings of recordings, how one opens, and the address of what is outside keeper; and what keeper
-        // does: six views, three settings.
-        assert_eq!(CONTRIBUTIONS.fills.len(), 18);
+        // does: seven views, four settings, and how a log opens.
+        assert_eq!(CONTRIBUTIONS.fills.len(), 21);
     }
 
     /// E03-REQ-01, E03-REQ-03: a node's four slots take modules' fills alone,

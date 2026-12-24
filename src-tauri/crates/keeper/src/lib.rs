@@ -254,6 +254,8 @@ mod core_ipc;
 // D1.3): resolved through `link.resolve` as the person, then only navigated
 // to; on every target, as the deep link is.
 mod link_ipc;
+// The logs of the person's devices, for keeper's app window alone (D-94).
+mod log_ipc;
 // A node of the river map in its own keeper window (journey E02 S4, RJ/AD-8):
 // its label, its admission to the Core API and `journey_open_window`.
 mod journey_window;
@@ -1374,6 +1376,8 @@ pub fn run_with(mode: Mode) {
                 files_readonly_ipc::files_readonly_roots,
                 files_readonly_ipc::files_readonly_list,
                 files_readonly_ipc::recordings_in_drives,
+                log_ipc::logs_list,
+                log_ipc::log_read,
                 files_readonly_ipc::files_readonly_get,
                 // The river's leaf viewer (journey E02 S4, 0.14.2 E04): a cached file's
                 // text or binary bytes, for keeper's app window and a journey window only.

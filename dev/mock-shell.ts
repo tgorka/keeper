@@ -194,6 +194,7 @@ import { companionFake } from "./companion-fixture";
 import photoFixture from "./fixtures/agent-photo.png";
 import photoThumbnail from "./fixtures/agent-photo-thumbnail.png";
 import { leftOutMockHandlers } from "./left-out-fixture";
+import { logsHandlers } from "./logs-fixture";
 // Nixi's picture (story 100.4): an SVG from her home, served by Vite here as
 // keeper-file:// serves it in the app — an `<img>` source, never inlined. The
 // other agents have none and keep their letter.
@@ -10766,6 +10767,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   ...a2uiHandlers,
   ...graphMockHandlers(),
   ...placesMockHandlers(),
+  ...logsHandlers,
   ...leftOutMockHandlers,
   ...proposedTextsMockHandlers(riverParam, () => riverFake.emit()),
   ...sessionHandlers,

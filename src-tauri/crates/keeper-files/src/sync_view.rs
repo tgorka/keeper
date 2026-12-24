@@ -318,7 +318,7 @@ impl Files {
         link: LinkFacts,
         write_back: &dyn Fn(&str) -> Option<WriteBackVm>,
     ) -> Result<DomainSyncVm, FilesError> {
-        let drives = self.drives()?;
+        let drives = self.person_drives()?;
         let arriving = self.drives_pending(&drives)?;
         let queue = queue_vm(&self.pending()?);
         let mut out = Vec::with_capacity(drives.len());

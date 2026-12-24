@@ -1318,6 +1318,44 @@ fn first_run_on_a_fresh_state_finds_every_drive_beside_the_logs_drive() {
     assert_eq!(fs::read(&out).expect("got"), body);
 }
 
+/// D-94: the verbs run on files whose drive for logs is not there, so none of them brings a log out, by
+/// its drive's name or by its own id, though this is the person's own domain.
+#[test]
+fn no_verb_reaches_the_logs_drive() {
+    let world = World::new();
+    let (me, _) = personal_domain(&world);
+    let device = fresh_device(&world, me, "me.1");
+    let source = device.replica.source(DOMAIN);
+    settle(&source, &device.files, Duration::from_secs(5));
+    let state = tempfile::tempdir().expect("a state");
+    let files = super::files_over(
+        "http://stand-in",
+        &source,
+        None,
+        &Layout::under(state.path()),
+        state.path(),
+        None,
+    )
+    .expect("opens");
+    let elsewhere = tempfile::tempdir().expect("a folder");
+    let out = elsewhere.path().join("out");
+    let out = out.to_str().expect("utf-8");
+    let logs = keeper_files_api::RESERVED_DRIVE;
+    for asked in [
+        &["folder", "--drive", logs, out][..],
+        &["materialize", "--drive", logs, "bundle.tar"],
+        &["pin", "--drive", logs, "bundle.tar"],
+        &["ls", "--drive", logs],
+        &["get", "--drive", logs, "bundle.tar", "--out", out],
+        &["get", "--entry", "01JZZZZZZZZZZZZZZZZZZZZZ02", "--out", out],
+    ] {
+        let refused = answer(&files, &command(asked)).expect_err(asked[0]);
+        assert_eq!(refused["code"], "not_found", "{asked:?}: {refused}");
+    }
+    assert!(!std::path::Path::new(out).exists());
+    answer(&files, &command(&["folder", "--drive", "main", out])).expect("any other drive");
+}
+
 /// A member who does not read the logs drive: the server revokes its unit,
 /// which is never pulled. `settle` takes the revoked unit as settled, so it
 /// neither waits out its limit for it nor stops before `main` arrives.

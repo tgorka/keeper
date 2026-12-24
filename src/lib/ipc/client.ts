@@ -55,7 +55,9 @@ import type { KeeperWindowVm } from "./gen/KeeperWindowVm";
 import type { LifecyclePhase } from "./gen/LifecyclePhase";
 import type { LineEditVm } from "./gen/LineEditVm";
 import type { LinkTargetVm } from "./gen/LinkTargetVm";
+import type { LogsVm } from "./gen/LogsVm";
 import type { LogUploadVm } from "./gen/LogUploadVm";
+import type { LogVm } from "./gen/LogVm";
 import type { MarkerEditReq } from "./gen/MarkerEditReq";
 import type { MediaAdoptionVm } from "./gen/MediaAdoptionVm";
 import type { MediaBlockVm } from "./gen/MediaBlockVm";
@@ -8416,6 +8418,22 @@ export async function sourceAskAgain(scheme: string): Promise<void> {
 /** What this device and keeper's own processes use now. keeper's app window only. */
 export async function deviceFacts(): Promise<DeviceFactsVm> {
   return await invoke<DeviceFactsVm>("device_facts");
+}
+
+/**
+ * Which logs the person's own drive `domain` shows (D-94): when this device last wrote its own, and who sent
+ * one there. No line of any. keeper's app window only; refused for any other drive.
+ */
+export async function logsList(domain: string): Promise<LogsVm> {
+  return await invoke<LogsVm>("logs_list", { domain });
+}
+
+/**
+ * The newest lines of one log, masked as one that is sent: this device's own (`device` is `null`), or what
+ * `device` sent into the person's own drive `domain`, which is fetched now. keeper's app window only.
+ */
+export async function logRead(domain: string, device: string | null): Promise<LogVm> {
+  return await invoke<LogVm>("log_read", { domain, device });
 }
 
 /** Said by Rust when a keeper window opened, closed, or took another title. Payload-free. */

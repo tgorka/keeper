@@ -18,7 +18,7 @@ this page is the inside view.
 | Where | What lands there | Who sees it |
 | --- | --- | --- |
 | **The screen** | The sentence: an inline alert beside the control, the surface's status line, or a toast | The person, now |
-| **`keeper.log`** | `WARN` and `ERROR` lines always; `INFO` only with debug mode on | The person, later; with an organisation account, also everyone with access to its config repository, which receives the newest 512 KB once a day and on *Send log now* (below) |
+| **`keeper.log`** | `WARN` and `ERROR` lines always; `INFO` only with debug mode on | The person, later; with an organisation account, also you on another device and whoever runs your agents server: your own drive receives the newest 512 KB once a day and on *Send log now* (below) |
 | **PostHog** (opt-in, per account) | Every `WARN`/`ERROR` line and every webview error as a `$exception`: level, target, file:line, fingerprint and the **redacted** message (an agent line: no message); plus closed categories and durations | The maintainers, as issues grouped by fingerprint |
 
 A failure that reaches only the log (nobody was told) or only the screen (no
@@ -71,7 +71,26 @@ trace to read back) is a defect, and the guards below fail on the common shapes.
     accepted is also counted in telemetry as its closed cause (below), once per
     cause per session.
 
-### Your log in the config repository
+### Where you read a log in keeper
+
+On the river map, the stone `Logs` of your own drive lists your devices, this one first, and opens each log as its newest
+500 lines ([river.md](river.md), D-94):
+
+- **This device's** comes from its file above, through the same masks as a log that is sent (`log_upload::bundle`): the home folder, and passwords and tokens in web
+  addresses and sign-in headers. Whatever else a line says stays in it, so read a log before you pass it on.
+- **Another device's** is the one it sent last into the drive `.keeper-logs` of your own domain, as
+  `<device id>.log`. It is fetched when you open it, and masked once more here. The row says when it was sent, or that no log
+  was.
+- **Who reads it.** You, in keeper's own window (`logs_list` and `log_read`, `log_ipc.rs`). No other window has these two, no
+  operation of the local socket or of `keeper-cli` answers a line, the drive is not in Files and in no search, and in a drive of
+  several people there are no logs at all.
+- **What is kept.** Nothing new: a log that was fetched lies in keeper's cache on this device, like any file of your drives, and
+  the search keeps no line of it.
+
+### Your log in the config repository, before a device moved
+
+A device whose settings are in your own domain sends its log into the drive `.keeper-logs` there and writes the repository no
+more (docs/account.md, *This device's log*); the same is masked, at the same times. What follows is how older devices did it.
 
 With an organisation account, keeper also publishes the newest 512 KB of this
 file (the newest rotated generation, then the live file, cut at a line) to

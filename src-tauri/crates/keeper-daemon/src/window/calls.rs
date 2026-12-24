@@ -117,6 +117,8 @@ pub const COMMANDS: &[&str] = &[
     "drive_readers",
     "drive_readers_agree",
     "files_readonly_list",
+    "logs_sent",
+    "log_fetch",
     "recordings_in_drives",
     "arrivals_read",
     "arrivals_say",
@@ -368,6 +370,10 @@ args!(TextsOf {
     folder: String
 });
 args!(Domain { domain: String });
+args!(LogOf {
+    domain: String,
+    device: String,
+});
 args!(Drive {
     domain: String,
     drive: String,
@@ -1112,6 +1118,23 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
             })
             .await
         }
+        // The logs of the person's devices, for keeper's window alone (D-94).
+        "logs_sent" => {
+            let Domain { domain } = read_args(args)?;
+            blocking_with(host, move |hq| {
+                hq.sent_logs(&domain, || read_here(&hq, &domain))
+                    .map_err(|why| refusal("logs", why, false))
+            })
+            .await
+        }
+        "log_fetch" => {
+            let LogOf { domain, device } = read_args(args)?;
+            blocking_with(host, move |hq| {
+                hq.sent_log(&domain, &device, || ports::open_files(&hq, &domain))
+                    .map_err(retry)
+            })
+            .await
+        }
         "arrivals_read" => {
             let ask: arrivals::ArrivalsAsk = read_args(args)?;
             blocking_with(host, move |hq| {
@@ -1142,9 +1165,14 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 entry_id,
                 revision,
             } = read_args(args)?;
-            with_files(host, domain, move |files| {
-                let (fetched, version) =
-                    files.get_at(&Target::Entry(entry_id), revision.as_deref(), &mut |_| {})?;
+            blocking_with(host, move |hq| {
+                // The windows of the map ask this too: a log is not theirs (D-94).
+                let files = ports::open_files(&hq, &domain)
+                    .map_err(retry)?
+                    .without_logs();
+                let (fetched, version) = files
+                    .get_at(&Target::Entry(entry_id), revision.as_deref(), &mut |_| {})
+                    .map_err(|error| retry(error.to_string()))?;
                 let size = version.map_or(fetched.entry.entry.size, |version| version.size);
                 Ok(serde_json::json!({
                     "name": fetched.entry.entry.name,
@@ -1371,7 +1399,8 @@ async fn drive_reads(
             } = read_args(args)?;
             blocking_with(host, move |hq| {
                 let files = ports::open_files_with(&hq, &domain, true, false)
-                    .map_err(|error| refusal("unreadable", error, false))?;
+                    .map_err(|error| refusal("unreadable", error, false))?
+                    .without_logs();
                 files
                     .cached_body(&domain, &entry_id, content_id.as_deref())
                     .map(|cached| keeper_daemon_api::window::VouchedFileVm {

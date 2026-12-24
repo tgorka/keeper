@@ -693,7 +693,9 @@ tail into the `.keeper-logs` drive of your personal domain as `<device id>.log`,
 upload is not sent again.
 
 - **Who can read it.** Only you and the operator. Other members of the domain, agents and
-  tools cannot open the drive, and it is never part of an imported drive.
+  tools cannot open the drive, and it is never part of an imported drive. You read it on the river
+  map, on the stone `Logs`, with the logs of your other devices; Files, the search and programs on
+  this computer do not have the drive ([D-94](decisions.md)).
 - **While it waits.** Until the domain's files writes are `open`, the log stays on the device
   and **Send log now** says it "waits for the drive's cutover". Until the operator has
   created the drive, it says "the log's drive has not been created yet". The next send

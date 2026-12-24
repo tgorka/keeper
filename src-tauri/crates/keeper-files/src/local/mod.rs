@@ -804,7 +804,7 @@ impl Files {
 
     pub(crate) fn drive_named(&self, drive: &str) -> Result<String, FilesError> {
         let fold = keeper_paths::names::name_fold(drive);
-        self.drives()?
+        self.named_drives()?
             .into_iter()
             .find(|candidate| keeper_paths::names::name_fold(&candidate.name) == fold)
             .map(|found| found.name)

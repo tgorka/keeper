@@ -493,8 +493,9 @@ export function shapeRiver(numbered = true): void {
 export function doingsRiver(): void {
   const module = (id: string, title: string, parent: string, name: string, priority: number) =>
     add(id, title, parent, { module: name, priority });
-  const own = { sync: 10, devices: 20, tokens: 30, jobs: 40, notifications: 50 };
-  const team = { sync: 10, jobs: 40, notifications: 50 };
+  const own = { sync: 10, devices: 20, tokens: 30, jobs: 40, notifications: 50, logs: 60 };
+  // Somebody made a folder of logs in the team's: it is a folder like any other (D-94).
+  const team = { sync: 10, jobs: 40, notifications: 50, logs: 60 };
   for (const [prefix, parent, modules] of [
     ["m", RIVER_IDS.root, own],
     ["mt", TEAM_IDS.folder, team],

@@ -43,6 +43,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::queue::PendingOp;
+use crate::tree::is_for_logs;
 use crate::{DomainRef, Files, FilesError, Target};
 
 /// A path keeper-files changed in a drive's folder on this device.
@@ -320,7 +321,8 @@ impl Files {
     pub fn held_drives(&self) -> Result<Vec<HeldDriveRow>, FilesError> {
         let mut out = Vec::new();
         for row in self.local_store().drives()? {
-            let Some(folder) = row.folder else {
+            // One chosen while Files listed the drive for logs too (D-94).
+            let Some(folder) = row.folder.filter(|_| !is_for_logs(&row.drive)) else {
                 continue;
             };
             let folder = folder.canonicalize().unwrap_or(folder);
