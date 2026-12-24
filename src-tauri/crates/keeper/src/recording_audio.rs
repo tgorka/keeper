@@ -3,7 +3,7 @@
 //!
 //! The session is `ipc.rs`'s, whole: the same folder and template, manifest, disk guard,
 //! recovery and archive as a screen recording's ([`ipc::start_recording_session`]). Only
-//! who records differs: on Linux [`crate::recorder_linux`], which can pause; on a Mac the
+//! who records differs: on Linux [`keeper_recorder::recorder_linux`], which can pause; on a Mac the
 //! `keeper-rec` sidecar's audio-only target, which cannot. Finishing, reading and
 //! dismissing a session are `recording_stop`, `recording_status` and
 //! `recording_acknowledge`, as ever.
@@ -21,129 +21,12 @@ use keeper_core::vm::{
     IpcError, RecordingAudioDestinationVm, RecordingAudioSetupVm, RecordingAudioSourceVm,
     RecordingAudioStartVm, RecordingClockVm, RecordingStatusVm, RecordingTargetVm, TccPermission,
 };
+use keeper_recorder::PauseControl;
 use keeper_telemetry::Telemetry;
 use tauri::State;
-use tokio::sync::{mpsc, oneshot};
 
 use crate::ipc::{self, AppState, RecordingDestination, SessionStart};
 use crate::transcribe_ipc::refused;
-
-/// What the person asks of a live recording, each answered once it is done.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[derive(Debug)]
-pub(crate) enum PauseCommand {
-    /// Close what is being recorded and stop hearing. Paused already is done already.
-    Pause(oneshot::Sender<Result<(), String>>),
-    /// Hear again, in the same session. Recording already is done already.
-    Resume(oneshot::Sender<Result<(), String>>),
-}
-
-/// The recorder's end of a [`PauseControl`].
-pub(crate) type PauseRequests = mpsc::UnboundedReceiver<PauseCommand>;
-
-/// How loud a recording is now: written by its recorder, read with each snapshot.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Loudness(Arc<Mutex<Meter>>);
-
-#[derive(Debug, Default)]
-struct Meter {
-    level: Option<f64>,
-    /// How loud the room is when nobody speaks, in decibels.
-    quiet: Option<f64>,
-}
-
-impl Loudness {
-    /// Nothing below this many decibels is told from silence.
-    const FAINTEST: f64 = -60.0;
-    /// The loudest a room may be and still count as quiet. A laptop's microphone turned
-    /// up hisses at 30 below full scale; music that never pauses is not a quiet room.
-    const LOUDEST_QUIET: f64 = -30.0;
-    /// How fast the room is taken to have got louder, in decibels a reading: one in a
-    /// second. A breath between two sentences sets it right again.
-    const CREEP: f64 = 0.1;
-
-    /// What is heard has this loudness, in decibels below full scale (0). They are even
-    /// steps to an ear, so the level is they, from the room at its quietest up to all a
-    /// file can hold: silence is near 0 and speech around the middle, whatever the
-    /// microphone's gain is.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn hear(&self, decibels: f64) {
-        let heard = decibels.clamp(Self::FAINTEST, 0.0);
-        let mut meter = self.meter();
-        let quiet = meter
-            .quiet
-            .map_or(heard, |quiet| heard.min(quiet + Self::CREEP))
-            .min(Self::LOUDEST_QUIET);
-        meter.quiet = Some(quiet);
-        meter.level = Some(((heard - quiet) / -quiet).clamp(0.0, 1.0));
-    }
-
-    /// Nothing is listened to now.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn hush(&self) {
-        self.meter().level = None;
-    }
-
-    pub(crate) fn now(&self) -> Option<f64> {
-        self.meter().level
-    }
-
-    fn meter(&self) -> std::sync::MutexGuard<'_, Meter> {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-}
-
-/// How a session that can pause is asked to, and how loud it is. A session without one
-/// is recorded elsewhere (a Mac's sidecar): it cannot pause and does not say.
-#[derive(Debug, Clone)]
-pub(crate) struct PauseControl {
-    requests: mpsc::UnboundedSender<PauseCommand>,
-    loudness: Loudness,
-}
-
-impl PauseControl {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn new() -> (Self, PauseRequests) {
-        let (requests, asked) = mpsc::unbounded_channel();
-        let loudness = Loudness::default();
-        (Self { requests, loudness }, asked)
-    }
-
-    /// Where the recorder says how loud it is.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn loudness(&self) -> Loudness {
-        self.loudness.clone()
-    }
-
-    /// Fill in how loud it is as the clock is read: only while something is recorded.
-    pub(crate) fn read_level(&self, clock: &mut RecordingClockVm) {
-        clock.level = clock
-            .running_since_epoch_ms
-            .and_then(|_| self.loudness.now());
-    }
-
-    pub(crate) async fn pause(&self) -> Result<(), String> {
-        self.ask(PauseCommand::Pause).await
-    }
-
-    pub(crate) async fn resume(&self) -> Result<(), String> {
-        self.ask(PauseCommand::Resume).await
-    }
-
-    async fn ask(
-        &self,
-        command: impl FnOnce(oneshot::Sender<Result<(), String>>) -> PauseCommand,
-    ) -> Result<(), String> {
-        const ENDED: &str = "This recording has ended";
-        let (done, answer) = oneshot::channel();
-        self.requests
-            .send(command(done))
-            .map_err(|_| ENDED.to_owned())?;
-        answer.await.unwrap_or_else(|_| Err(ENDED.to_owned()))
-    }
-}
 
 /// A session's recorded time as its status snapshot carries it: written by the events of
 /// its recorder, and read with each snapshot.
@@ -350,7 +233,7 @@ struct Hearable {
 
 #[cfg(target_os = "linux")]
 async fn hearable(_state: &AppState) -> Result<Hearable, String> {
-    use crate::recorder_linux::{sound_here, Format, Pulse};
+    use keeper_recorder::recorder_linux::{sound_here, Format, Pulse};
     ipc::off_async_runtime(Format::here)
         .await
         .map_err(|error| error.message)??;
@@ -412,7 +295,11 @@ async fn begin(
     telemetry: &Arc<Telemetry>,
     mut session: SessionStart,
 ) -> Result<RecordingStatusVm, IpcError> {
-    let recorder = linux_recorder(Arc::new(crate::recorder_linux::Pulse), &mut session).await?;
+    let recorder = linux_recorder(
+        Arc::new(keeper_recorder::recorder_linux::Pulse),
+        &mut session,
+    )
+    .await?;
     ipc::start_recording_session(app, state, telemetry, session, Arc::new(recorder))
 }
 
@@ -420,10 +307,10 @@ async fn begin(
 /// is started, because a start makes a folder, a manifest and a note in the drive.
 #[cfg(target_os = "linux")]
 async fn linux_recorder(
-    server: Arc<dyn crate::recorder_linux::SoundServer>,
+    server: Arc<dyn keeper_recorder::recorder_linux::SoundServer>,
     session: &mut SessionStart,
-) -> Result<crate::recorder_linux::LinuxAudioRecorder, IpcError> {
-    use crate::recorder_linux::{sound_here, Format, LinuxAudioRecorder};
+) -> Result<keeper_recorder::recorder_linux::LinuxAudioRecorder, IpcError> {
+    use keeper_recorder::recorder_linux::{sound_here, Format, LinuxAudioRecorder};
     let format = ipc::off_async_runtime(Format::here)
         .await?
         .map_err(refused)?;
@@ -651,44 +538,6 @@ mod tests {
         assert_eq!(at(&status), Some((true, false)));
     }
 
-    #[test]
-    fn the_level_tells_silence_from_speech_whatever_the_gain_and_only_while_it_records() {
-        let (control, _requests) = PauseControl::new();
-        let loudness = control.loudness();
-        let level = |running: Option<u64>| {
-            let mut clock = RecordingClockVm {
-                recorded_ms: 0,
-                running_since_epoch_ms: running,
-                can_pause: true,
-                level: Some(0.9),
-            };
-            control.read_level(&mut clock);
-            clock.level
-        };
-        assert_eq!(level(Some(1)), None, "nothing was heard yet");
-        let after = |heard: &[f64]| {
-            heard.iter().for_each(|decibels| loudness.hear(*decibels));
-            level(Some(1)).expect("a level")
-        };
-        // A good microphone in a quiet room, and somebody who speaks in it.
-        assert_eq!(after(&[f64::NEG_INFINITY]), 0.0);
-        assert_eq!(after(&[-55.0; 100]), 0.0);
-        let speech = after(&[-26.0; 10]);
-        assert!((0.45..0.6).contains(&speech), "{speech}");
-        assert_eq!(after(&[0.0]), 1.0);
-        // One turned up until it hisses: that is what silence is there.
-        let hiss = after(&[-28.5; 400]);
-        assert!(hiss < 0.06, "{hiss}");
-        let speech = after(&[-12.0; 10]);
-        assert!((0.5..0.7).contains(&speech), "{speech}");
-        // Music that never pauses does not come to be read as silence.
-        let music = after(&[-12.0; 1_000]);
-        assert!(music > 0.5, "{music}");
-        assert_eq!(level(None), None, "a paused recording is not loud");
-        loudness.hush();
-        assert_eq!(level(Some(1)), None);
-    }
-
     /// The snapshot is read after the computer slept for an hour, or after its clock was
     /// set back: what was recorded is what it was, and it runs on.
     #[test]
@@ -722,19 +571,19 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_start_with_nothing_to_hear_is_refused_before_a_session_is_made() {
-        use crate::recorder_linux::{Format, Microphone, Sound, SoundServer};
+        use keeper_recorder::recorder_linux::{Format, GstElement, Microphone, Sound, SoundServer};
         struct Here(Result<Sound, String>);
         impl SoundServer for Here {
             fn here(&self) -> Result<Sound, String> {
                 self.0.clone()
             }
-            fn microphone(&self, _id: &str) -> Result<gstreamer::Element, String> {
+            fn microphone(&self, _id: &str) -> Result<GstElement, String> {
                 Err("not asked for".to_owned())
             }
-            fn computer(&self) -> Result<gstreamer::Element, String> {
+            fn computer(&self) -> Result<GstElement, String> {
                 Err("not asked for".to_owned())
             }
-            fn listens_to(&self, _microphone: &gstreamer::Element) -> Option<String> {
+            fn listens_to(&self, _microphone: &GstElement) -> Option<String> {
                 None
             }
         }
@@ -817,22 +666,6 @@ mod tests {
         }
         let why = sidecar_refusal(Granted, Some(false)).expect("refused");
         assert!(why.contains("Screen & System Audio Recording"), "{why}");
-    }
-
-    #[tokio::test]
-    async fn a_request_to_an_ended_session_is_a_sentence() {
-        let (control, requests) = PauseControl::new();
-        drop(requests);
-        assert_eq!(
-            control.pause().await,
-            Err("This recording has ended".to_owned())
-        );
-        let (control, mut requests) = PauseControl::new();
-        let (answer, ()) = tokio::join!(control.resume(), async {
-            // The session ends with the request in its hands.
-            drop(requests.recv().await);
-        });
-        assert_eq!(answer, Err("This recording has ended".to_owned()));
     }
 
     #[test]

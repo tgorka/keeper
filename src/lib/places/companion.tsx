@@ -18,6 +18,7 @@ import type {
   PlaceLink,
   PlaceReading,
   PlaceRow,
+  PlaceTie,
   PlaceVm,
 } from "@/components/graph-journey/places/contract";
 import { companionShell } from "@/lib/contributions/journey-shell";
@@ -63,6 +64,12 @@ import {
   usePinnedCompanion,
 } from "@/lib/stores/pinned-companion";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import {
+  readSavedConversationNodes,
+  resolveSavedNode,
+  type SavedNodeResolution,
+  type SavedNodesIndex,
+} from "./companion-saved";
 import { type DriveFolder, findSessionsFolders, useDriveFolders } from "./drive-folders";
 import { COMPANION_SIGN, loadingPlace } from "./later";
 import { leadTo } from "./leads";
@@ -104,6 +111,8 @@ export interface CompanionSessions {
 export interface CompanionPlaceState extends Omit<CompanionState, "wanted" | "told"> {
   /** Absent until they were read. */
   sessions?: CompanionSessions | null;
+  /** Graph index of saved conversation files, keyed by `(t3_environment, t3_project, t3_thread)`. */
+  savedNodes?: SavedNodesIndex | null;
   /** The drives' sessions folders. */
   folders: readonly DriveFolder[];
   /** What Messages says now; `null` while it is not on the map. */
@@ -230,6 +239,7 @@ function actsOf(
   saves: boolean,
   acting: boolean,
   isQuickPinned: boolean,
+  savedState: SavedNodeResolution | null,
   go: CompanionGo,
 ): PlaceAct[] {
   const off = acting ? ONE_AT_A_TIME : null;
@@ -240,7 +250,6 @@ function actsOf(
     off,
     run: () => go.organize(row, id),
   });
-  const { saved } = row;
   const acts: PlaceAct[] = [];
   if (up && row.state === "archived") acts.push(change("unarchive", "Restore", "upload"));
   else if (up) {
@@ -267,7 +276,43 @@ function actsOf(
       });
     }
   }
-  if (saved !== null) {
+  if (savedState !== null) {
+    if (savedState.kind === "node") {
+      acts.push({
+        id: "node",
+        label: "Show on map",
+        icon: "file",
+        target: { to: "node", link: savedState.link },
+        run: () => go.file(savedState.link),
+      });
+    } else if (savedState.kind !== "unkept") {
+      acts.push({
+        id: "node",
+        label: "Show on map",
+        icon: "file",
+        off: savedState.sentence,
+        run: () => savedState.sentence,
+      });
+      if (savedState.kind === "gone" && up && saves) {
+        acts.push({
+          id: "save",
+          label: "Save file",
+          icon: "download",
+          off,
+          run: () => go.save(row.id),
+        });
+      }
+    } else if (up && saves) {
+      acts.push({
+        id: "save",
+        label: "Save file",
+        icon: "download",
+        off,
+        run: () => go.save(row.id),
+      });
+    }
+  } else if (row.saved !== null) {
+    const saved = row.saved;
     acts.push({ id: "file", label: "Open file", icon: "file", run: () => go.file(saved) });
   } else if (up && saves) {
     acts.push({
@@ -279,6 +324,22 @@ function actsOf(
     });
   }
   return acts;
+}
+
+function savedDetailOf(savedState: SavedNodeResolution | null): string | null {
+  if (savedState === null) return null;
+  switch (savedState.kind) {
+    case "gone":
+      return "Saved file gone";
+    case "duplicate":
+      return "Duplicate saved files";
+    case "away":
+      return `Saved in ${savedState.domain} (not on this device)`;
+    case "indexing":
+      return "Not on the map yet";
+    default:
+      return null;
+  }
 }
 
 const joined = (...parts: (string | null)[]) => parts.filter(Boolean).join(" · ");
@@ -438,6 +499,8 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
   const saves = history !== "not_chosen";
   const threads = page?.rows ?? [];
   const sessions = state.sessions ?? null;
+  const savedNodes = state.savedNodes ?? null;
+  const savedTies: PlaceTie[] = [];
   /** The projects whose first conversation was met: what their sessions list stands under that one. */
   const met = new Set<string>();
   const projects = groupByProject(threads);
@@ -454,6 +517,15 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
     const { key } = row.project;
     const links = met.has(key) ? undefined : sessions?.of[key];
     met.add(key);
+    const savedState = savedNodes === null ? null : resolveSavedNode(row, savedNodes);
+    if (savedState?.kind === "node") {
+      savedTies.push({
+        link: savedState.link,
+        verb: "Saved conversation",
+        says: "Open conversation",
+        run: () => go.open(row.id),
+      });
+    }
     const folder = showProjectHeaders ? null : row.project.title.trim() || row.project.folder;
     const quick = isQuickPinnedRow(row);
     const quickBadge = quick && quickPinned !== null ? `Quick open: ${quickPinned.label}` : null;
@@ -461,6 +533,7 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
       says(row, nowMs),
       folder,
       tagsOf(row.tags),
+      savedDetailOf(savedState),
       quickBadge,
       row.pinned ? "Pinned" : null,
     ];
@@ -469,12 +542,13 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
       title: titleOf(row),
       detail: detail.filter(Boolean).join(" · ") || null,
       icon: "agent",
+      ...(savedState?.kind === "node" ? { drive: { domain: savedState.domain } } : {}),
       ...(inset ? { inset: true } : {}),
       // What was so when the list was read is not shown as going on.
       tone: up ? TONE[row.state] : undefined,
       atMs: row.updatedAtMs,
       target: up ? { to: "elsewhere", run: () => go.open(row.id) } : undefined,
-      acts: actsOf(row, up, saves, acting.includes(row.id), quick, go),
+      acts: actsOf(row, up, saves, acting.includes(row.id), quick, savedState, go),
     };
     return links === undefined || sessions === null
       ? [thread]
@@ -591,7 +665,7 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
       ],
       note: note.length === 0 ? null : note.join(" "),
     },
-    ties: workedIn.map(({ stone }) => ({ link: stone, verb: WORKS_IN })),
+    ties: [...workedIn.map(({ stone }) => ({ link: stone, verb: WORKS_IN })), ...savedTies],
   };
 }
 
@@ -777,6 +851,32 @@ export function CompanionPlace() {
     [page],
   );
   const sessions = useProjectSessions(keys, here, seen, moved);
+  const savedRows = useMemo(() => (page?.rows ?? []).filter((row) => row.saved !== null), [page]);
+  const savedSignature = useMemo(
+    () => savedRows.map((row) => `${row.id}\0${row.saved ?? ""}`).join("\n"),
+    [savedRows],
+  );
+  const [savedNodes, setSavedNodes] = useState<SavedNodesIndex | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `moved` and `savedSignature` trigger fresh graph reads.
+  useEffect(() => {
+    if (!here) {
+      setSavedNodes(null);
+      return;
+    }
+    if (!seen || moved === 0) return;
+    let live = true;
+    void readSavedConversationNodes(savedRows).then(
+      (index) => {
+        if (live) setSavedNodes(index);
+      },
+      () => {
+        // Keep last good index if the graph read failed transiently.
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [here, seen, moved, savedSignature]);
   const nowMs = useNow(here && seen && active?.live !== true);
 
   // Coming to the map is asking whether there is a place; so is connecting in Settings over it.
@@ -818,6 +918,7 @@ export function CompanionPlace() {
         acting,
         folders,
         sessions,
+        savedNodes,
         messages,
         pinned,
         nowMs,
@@ -833,6 +934,7 @@ export function CompanionPlace() {
       acting,
       folders,
       sessions,
+      savedNodes,
       messages,
       pinned,
       nowMs,

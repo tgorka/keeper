@@ -47,6 +47,7 @@
   "keeper-logfile": "leaf",
   "keeper-ported": "legacy",
   "keeper-ports": "port",
+  "keeper-recorder": "legacy",
   "keeper-replica": "provider",
   "keeper-runtime": "runtime",
   "keeper-runtime-api": "contract",

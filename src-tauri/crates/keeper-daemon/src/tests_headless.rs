@@ -1281,19 +1281,25 @@ async fn the_composition_is_the_bound_list_and_wire() {
     drop(headless.stop().await);
 }
 
-/// The real shell crate's sources, relative to its `src/`.
+/// The real shell crate's sources (plus its extracted `keeper-recorder`
+/// sibling), relative to their `src/` roots.
 fn shell_sources() -> Vec<(String, String)> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../keeper/src");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut found = Vec::new();
-    let mut dirs = vec![root.clone()];
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(&dir).expect("the shell's sources") {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                let relative = path.strip_prefix(&root).unwrap().display().to_string();
-                found.push((relative, std::fs::read_to_string(&path).unwrap()));
+    for (dir_name, prefix) in [("keeper", ""), ("keeper-recorder", "keeper-recorder/")] {
+        let root = manifest.join(format!("../{dir_name}/src"));
+        assert!(root.is_dir(), "expected {}", root.display());
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).expect("the shell's sources") {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let relative =
+                        format!("{prefix}{}", path.strip_prefix(&root).unwrap().display());
+                    found.push((relative, std::fs::read_to_string(&path).unwrap()));
+                }
             }
         }
     }

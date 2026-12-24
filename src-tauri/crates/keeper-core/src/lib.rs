@@ -24,10 +24,6 @@ pub mod failure;
 pub mod file_asset;
 pub mod file_properties;
 pub mod forges;
-// Temporary thin re-export solely so `keeper/src/ipc.rs` remains untouched
-// during the concurrent Wave 3A-3 split; all other crates import `keeper_notes`
-// directly.
-pub use keeper_notes as notes;
 pub mod org_account;
 pub mod palette;
 pub mod panels;

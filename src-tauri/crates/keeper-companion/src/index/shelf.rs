@@ -134,6 +134,7 @@ pub(super) async fn page(
         .collect();
     Ok(ThreadsPageVm {
         revision,
+        environment_id: Some(page.environment),
         counts: page.counts,
         rows,
         next_cursor: page.next.map(|mark| mark.cursor(shelf)),

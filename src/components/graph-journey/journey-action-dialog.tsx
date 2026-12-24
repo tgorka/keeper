@@ -46,7 +46,11 @@ import {
   renameJourneyNode,
 } from "./drive-actions";
 import { DriveMark } from "./drive-marks";
-import type { JourneyFilesShell } from "./shell-port";
+import type {
+  JourneyConversationShell,
+  JourneyFilesShell,
+  JourneyPromoteShell,
+} from "./shell-port";
 import type { TopicDone } from "./topics";
 
 /**
@@ -68,10 +72,24 @@ export type JourneyActionRequest = InDrives &
     | { kind: "delete"; node: GraphRiverNodeVm }
     /** A file of its own that starts as this one is, kept beside its main file (D-90). */
     | { kind: "variant"; node: GraphRiverNodeVm }
-    // Other dialogs' (`LeaveOutDialog`, `RulesDialog`, `BundleDialog`), which stand in this one's place.
+    // Other dialogs' (`LeaveOutDialog`, `RulesDialog`, `BundleDialog`, `PromoteDialog`, `ConversationChatDialog`), which stand in this one's place.
     | { kind: "leave-out"; node: GraphRiverNodeVm }
     | { kind: "rules"; node: GraphRiverNodeVm }
     | { kind: "export"; node: GraphRiverNodeVm }
+    | {
+        kind: "promote";
+        node: GraphRiverNodeVm;
+        rootId: string;
+        sessionId: string;
+        sessionTitle: string;
+      }
+    | {
+        kind: "chat";
+        node: GraphRiverNodeVm;
+        threadId: string;
+        environmentId: string;
+        title: string;
+      }
   );
 
 export type JourneyActionOutcome =
@@ -85,8 +103,15 @@ export type JourneyActionOutcome =
 /** Another dialog's request, which stands in this one's place. */
 const isElsewhere = (
   request: JourneyActionRequest,
-): request is Extract<JourneyActionRequest, { kind: "leave-out" | "rules" | "export" }> =>
-  request.kind === "leave-out" || request.kind === "rules" || request.kind === "export";
+): request is Extract<
+  JourneyActionRequest,
+  { kind: "leave-out" | "rules" | "export" | "promote" | "chat" }
+> =>
+  request.kind === "leave-out" ||
+  request.kind === "rules" ||
+  request.kind === "export" ||
+  request.kind === "promote" ||
+  request.kind === "chat";
 
 export interface JourneyActionDialogProps {
   request: JourneyActionRequest | null;
@@ -98,6 +123,10 @@ export interface JourneyActionDialogProps {
   leftOut?: LeftOutPort;
   /** Asks for a folder of this computer: the export's alone. */
   pickFolder?(): Promise<string | null>;
+  /** Session promotion panel bridge (main window only, story 2.6). */
+  promote?: JourneyPromoteShell;
+  /** Saved conversation chat / T3 opener bridge (story 2.6). */
+  conversation?: JourneyConversationShell;
   onClose(): void;
   onComplete(outcome: JourneyActionOutcome): void;
 }

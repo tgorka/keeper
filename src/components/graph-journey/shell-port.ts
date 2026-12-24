@@ -7,11 +7,15 @@
 import type { ComponentType } from "react";
 import type { LeftOutPort } from "@/hooks/use-left-out";
 import type { Collide } from "@/lib/ipc/gen/Collide";
+import type { ConnectionChange } from "@/lib/ipc/gen/ConnectionChange";
+import type { ConnectionRefusedVm } from "@/lib/ipc/gen/ConnectionRefusedVm";
+import type { ConnectionsVm } from "@/lib/ipc/gen/ConnectionsVm";
 import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
 import type { SourcesPort } from "@/lib/sources/port";
+import type { PendingConnectionDraft } from "@/lib/stores/pending-connection";
 import type { OpenCompanion, ReadPinnedCompanion } from "./commands/nixi";
 import type { DrivePictures } from "./drive-icons";
 import type { LeafViewerProps } from "./leaf-viewer";
@@ -56,10 +60,66 @@ export interface JourneyFilesShell {
   onFileDrop?(listener: (event: WindowFileDropEvent) => void): Promise<() => void>;
 }
 
+/**
+ * Connections bridge for following a Google address from the inbox (Story 4.2, C4-REQ-07/08).
+ * Supplied by `journey-shell.tsx` on desktop; absent on the Web UI and detached windows so the web
+ * extension bundles no shell commands (`check:web-extension`).
+ */
+export interface JourneyConnectionsShell {
+  subscribe(onConnections: (connections: ConnectionsVm) => void): Promise<string>;
+  unsubscribe(subscriptionId: string): Promise<void>;
+  change(domain: string, change: ConnectionChange): Promise<ConnectionRefusedVm | null>;
+  leadToNewGoogleConnection(draft: PendingConnectionDraft): boolean;
+}
+
 /** What draws a thing its module opens (`node/open/v1`, D-77), over the map. */
 export interface NodeOpenProps {
   opened: Opened;
   onClose(): void;
+}
+
+/** Where the promotion panel opens for a session folder or a saved conversation inside one (story 2.6). */
+export interface PromoteTarget {
+  rootId: string | null;
+  sessionId: string | null;
+  title: string;
+  sessionPath: string;
+  unavailable: string | null;
+}
+
+export interface PromotePanelProps {
+  rootId: string;
+  sessionId: string;
+}
+
+/** Desktop main-window bridge for the session promotion panel (story 2.6). */
+export interface JourneyPromoteShell {
+  target(
+    domain: string,
+    drive: string,
+    path: string,
+    allowInside?: boolean,
+  ): Promise<PromoteTarget | null>;
+  panel(): Promise<ComponentType<PromotePanelProps>>;
+}
+
+export interface ConversationChatProps {
+  threadId: string;
+  title?: string;
+  onOpenInCompanion?: (threadId: string) => void | Promise<void>;
+  className?: string;
+}
+
+/** Bridge from a saved conversation's node back to its conversation (story 2.6, C2-REQ-17). */
+export interface JourneyConversationShell {
+  /** This device's connected T3 environment id; `null` while disconnected or unknown. */
+  localEnvironment(): string | null;
+  /** Whether keeper's own chat view can talk to local T3 right now. */
+  canChat(): boolean;
+  /** Open a local or linked conversation in T3's window (`companion_open`). */
+  openInT3(target: { threadId: string; environmentId?: string }): Promise<boolean>;
+  /** Lazily load keeper's own chat view (`CompanionChat`), when reachable here. */
+  chat?(): Promise<ComponentType<ConversationChatProps>>;
 }
 
 /**
@@ -91,6 +151,8 @@ export interface JourneyShell {
   canOpenFileWindow?(): boolean;
   /** Desktop drive-organise bridges (subtree delete, Rust delete plans, validated rename). */
   files?: JourneyFilesShell;
+  /** Desktop connections bridge for following a Google address from the inbox (Story 4.2). */
+  connections?: JourneyConnectionsShell;
   /**
    * What a drive leaves out of the search (D-60), for a stone's menu. Absent in a node's own window and
    * on the web: the menu then says nothing of it.
@@ -134,4 +196,8 @@ export interface JourneyShell {
   nodeOpen?(module: string): Promise<ComponentType<NodeOpenProps>>;
   /** Bar command handlers (desktop / detached shell); absent on the Web UI. */
   commands?: JourneyCommandsShell;
+  /** Promotion panel door on session folders and saved conversations inside them (main window only). */
+  promote?: JourneyPromoteShell;
+  /** Conversation opener from a saved conversation's node (desktop / detached shell). */
+  conversation?: JourneyConversationShell;
 }

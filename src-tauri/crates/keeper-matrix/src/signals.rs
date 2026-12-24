@@ -327,6 +327,7 @@ mod tests {
             "keeper-oidc",
             "keeper-telemetry",
             "keeper-document",
+            "keeper-recorder",
         ] {
             let dir = manifest.join(format!("../{sibling}/src"));
             assert!(

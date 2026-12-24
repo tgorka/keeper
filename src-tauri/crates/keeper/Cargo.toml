@@ -26,6 +26,7 @@ keeper-paths = { path = "../keeper-paths" }
 keeper-logfile = { path = "../keeper-logfile" }
 keeper-core = { path = "../keeper-core" }
 keeper-notes = { path = "../keeper-notes" }
+keeper-recorder = { path = "../keeper-recorder" }
 keeper-document = { path = "../keeper-document" }
 keeper-oidc = { path = "../keeper-oidc" }
 keeper-telemetry = { path = "../keeper-telemetry" }
@@ -213,9 +214,6 @@ dbus-secret-service = { workspace = true }
 # check in front of it (`lib.rs`).
 tauri-plugin-single-instance = { workspace = true }
 zbus = { workspace = true }
-# The microphone, its pipeline and its files (`src/recorder_linux.rs`): Linux
-# only, so no phone, no Mac and no daemon links it.
-gstreamer = { workspace = true }
 # The raw `fcntl(F_GETFD)` that proves `KEEPER_SHELL_FD` open before any
 # borrow of it (story E02 S3, `src/shell_fd.rs`'s audited function).
 libc = "0.2"

@@ -39,7 +39,11 @@ use keeper_core::vm::{
 };
 use tokio::sync::mpsc;
 
-use crate::recording_audio::{Loudness, PauseCommand, PauseRequests};
+use crate::pause::{Loudness, PauseCommand, PauseRequests};
+
+/// Re-exported GStreamer element type so callers implementing [`SoundServer`] in tests
+/// do not need a direct `gstreamer` dependency.
+pub type GstElement = gst::Element;
 
 /// How long a run may take to hear its first sound before it counts as deaf, and how
 /// long a closing run may take to finish its file. One after the other they stay inside
@@ -83,7 +87,7 @@ const COMPUTER: &str = "computer";
 
 /// What this machine can write a segment as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Format {
+pub enum Format {
     /// AAC in `.m4a`, by the named encoder.
     Aac(&'static str),
     /// Opus in `.ogg`.
@@ -92,7 +96,7 @@ pub(crate) enum Format {
 
 impl Format {
     /// The media extension of this session's segments.
-    pub(crate) fn extension(self) -> &'static str {
+    pub fn extension(self) -> &'static str {
         match self {
             Self::Aac(_) => "m4a",
             Self::Opus => "ogg",
@@ -101,7 +105,7 @@ impl Format {
 
     /// What this machine's GStreamer can do, or the sentence that says what it lacks.
     /// Blocks: the first call of a process may build GStreamer's registry.
-    pub(crate) fn here() -> Result<Self, String> {
+    pub fn here() -> Result<Self, String> {
         gst::init().map_err(|error| {
             tracing::warn!(target: "keeper::recording", %error, "GStreamer does not start");
             "GStreamer does not start on this computer, and keeper records with it.".to_owned()
@@ -147,7 +151,7 @@ fn movie_survives_a_crash() -> bool {
 
 /// A microphone the sound server has.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Microphone {
+pub struct Microphone {
     pub id: String,
     pub name: String,
     pub is_default: bool,
@@ -155,7 +159,7 @@ pub(crate) struct Microphone {
 
 /// What can be heard on this machine now.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Sound {
+pub struct Sound {
     pub microphones: Vec<Microphone>,
     /// Whether the computer's own sound can be recorded: it plays somewhere.
     pub computer: bool,
@@ -171,7 +175,7 @@ impl Sound {
     }
 
     /// Whether there is anything here to record, with the computer's sound if `computer`.
-    pub(crate) fn can_be_recorded(&self, computer: bool) -> Result<(), String> {
+    pub fn can_be_recorded(&self, computer: bool) -> Result<(), String> {
         if self.microphones.is_empty() && !(computer && self.computer) {
             return Err("No microphone is connected".to_owned());
         }
@@ -181,7 +185,7 @@ impl Sound {
 
 /// The machine's sound as the recorder asks for it. A port so that a run which loses its
 /// microphone can be proved on the real pipeline without a hand on a cable.
-pub(crate) trait SoundServer: Send + Sync + 'static {
+pub trait SoundServer: Send + Sync + 'static {
     /// What is here now. Blocks for one round trip.
     fn here(&self) -> Result<Sound, String>;
     /// The element that hears the named microphone.
@@ -206,14 +210,14 @@ async fn within<T: Send + 'static>(
 }
 
 /// What can be heard now, or the sentence that says why nobody knows.
-pub(crate) async fn sound_here(server: Arc<dyn SoundServer>) -> Result<Sound, String> {
+pub async fn sound_here(server: Arc<dyn SoundServer>) -> Result<Sound, String> {
     within(SERVER_WAIT, move || server.here())
         .await
         .unwrap_or_else(|| Err("The sound server does not answer".to_owned()))
 }
 
 /// PulseAudio, or PipeWire answering for it.
-pub(crate) struct Pulse;
+pub struct Pulse;
 
 impl SoundServer for Pulse {
     fn here(&self) -> Result<Sound, String> {
@@ -690,7 +694,7 @@ fn read_message(message: &gst::Message) -> Option<Signal> {
 
 /// The Linux [`Recorder`]: one of these is made for each session, with the requests its
 /// session's pause and resume arrive by.
-pub(crate) struct LinuxAudioRecorder {
+pub struct LinuxAudioRecorder {
     server: Arc<dyn SoundServer>,
     format: Format,
     requests: Mutex<Option<PauseRequests>>,
@@ -698,7 +702,7 @@ pub(crate) struct LinuxAudioRecorder {
 }
 
 impl LinuxAudioRecorder {
-    pub(crate) fn new(
+    pub fn new(
         server: Arc<dyn SoundServer>,
         format: Format,
         requests: PauseRequests,
