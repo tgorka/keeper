@@ -11,12 +11,23 @@
 //!   pairs from the runner's own config file, **empty by default**. Anything
 //!   outside the allowlist is refused `workflow.run.unknown_workflow` before
 //!   `t3` is ever invoked.
+//! - T3 v0.1.17's `t3 workflow` CLI and `t3_workflow` tool neither accept a
+//!   version on `start` nor expose registered workflow versions before `start`
+//!   (T3 always runs the newest registered definition). The runner therefore
+//!   reads `run.version` and `run.workflow` wherever a run is taken up (after
+//!   `start`, after re-attach by key, and when resuming from the active store
+//!   or `jobs.note`): a version mismatch cancels that run at once and fails
+//!   the job finally with `workflow.run.unknown_workflow` naming the running
+//!   version; a `run_id` belonging to another workflow is neither taken up nor
+//!   cancelled. Note that a workflow's first step can race this post-start
+//!   check until T3 exposes pre-start version lookup or pinning.
 //! - No job may name a file, command, model, tool or permission: `refs` must be
 //!   empty, `input_blob` absent, `params` restricted to `{workflow, version,
 //!   input}`, and inline input bounded at 16 KiB.
 //! - `t3` is always spawned directly with an argument vector (never a shell).
 //! - Credentials are read only from a `0600` file or an environment variable,
-//!   never an argv flag, never logged, and stripped from `t3`'s environment.
+//!   never an argv flag, never logged, and stripped (along with
+//!   `OP_SERVICE_ACCOUNT_TOKEN`) from `t3`'s environment.
 //! - Job inputs are never logged.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -63,6 +74,11 @@ const ERR_INVALID_INPUT: &str = "workflow.run.invalid_input";
 const ERR_UNKNOWN_WORKFLOW: &str = "workflow.run.unknown_workflow";
 const ERR_FAILED: &str = "workflow.run.failed";
 const ERR_RUNNER_UNAVAILABLE: &str = "workflow.run.runner_unavailable";
+
+/// Sensitive environment variables always stripped from every `t3` child
+/// process in addition to domain `token_env` variables (`op run` leaves
+/// `OP_SERVICE_ACCOUNT_TOKEN` in the runner's environment).
+const ALWAYS_STRIPPED_ENV_VARS: &[&str] = &["OP_SERVICE_ACCOUNT_TOKEN"];
 
 const NOTE_MAX_BYTES: usize = LIMITS.note_max_bytes as usize;
 const INLINE_MAX_BYTES: usize = LIMITS.inline_max_bytes as usize;
@@ -226,12 +242,14 @@ struct HealthSnapshot {
 }
 
 /// Persisted mapping `(domain, job_id) -> ActiveRecord` so a restart after
-/// `t3 workflow start` (even before `jobs.progress` reached the server) still
-/// knows the `run_id` to monitor or cancel.
+/// `t3 workflow start` (even before `jobs.progress` reached the server, or
+/// while a start was in flight before `run_id` was returned) still knows to
+/// monitor, attach by key, or cancel.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ActiveRecord {
     attempt_id: String,
-    run_id: String,
+    #[serde(default)]
+    run_id: Option<String>,
     workflow: String,
     version: String,
 }
@@ -1201,16 +1219,32 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
         }
     };
 
-    // Recover any previously known run_id from local active store or job note.
-    let mut run_id: Option<String> = ctx
-        .active_store
-        .get(&ctx.domain.cfg.name, &job.id)
-        .map(|r| r.run_id)
-        .or_else(|| extract_run_id_from_note(job.note.as_deref()));
+    // Recover any previously known run_id (untrusted until verified via t3 show)
+    // and whether a start may already have been attempted in an earlier process.
+    let active_record = ctx.active_store.get(&ctx.domain.cfg.name, &job.id);
+    let active_run_id = active_record
+        .as_ref()
+        .filter(|r| r.workflow == validated.workflow)
+        .and_then(|r| r.run_id.clone());
+    let candidate_run_id: Option<String> =
+        active_run_id.or_else(|| extract_run_id_from_note(job.note.as_deref()));
+    let mut start_attempted = note_is_starting(job.note.as_deref())
+        || active_record
+            .as_ref()
+            .is_some_and(|r| r.workflow == validated.workflow && r.run_id.is_none());
 
     // If cancellation was already requested before we resumed, cancel right away.
     if job.cancel_requested_at_ms.is_some() {
-        drive_cancel(&mut ctx, &job.id, &attempt_id, run_id.as_deref()).await;
+        drive_cancel(
+            &mut ctx,
+            &job.id,
+            &attempt_id,
+            &validated,
+            candidate_run_id.as_deref(),
+            false,
+            start_attempted,
+        )
+        .await;
         return;
     }
 
@@ -1219,7 +1253,16 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
         match renew_attempt(&ctx.domain, &job.id, &attempt_id).await {
             RenewOutcome::Ok => {}
             RenewOutcome::CancelRequested => {
-                drive_cancel(&mut ctx, &job.id, &attempt_id, run_id.as_deref()).await;
+                drive_cancel(
+                    &mut ctx,
+                    &job.id,
+                    &attempt_id,
+                    &validated,
+                    candidate_run_id.as_deref(),
+                    false,
+                    start_attempted,
+                )
+                .await;
                 return;
             }
             RenewOutcome::Lost => return,
@@ -1229,7 +1272,136 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
 
     let mut last_note = job.note.clone();
     let mut last_renew = Instant::now();
+    let mut run_id: Option<String> = None;
     let mut initial_view: Option<T3RunView> = None;
+
+    // Step 1b: verify any candidate run_id from the active store or job note
+    // before adopting it: must belong to this workflow and match the job's version.
+    if let Some(cid) = candidate_run_id {
+        let mut t3_down_since: Option<Instant> = None;
+        let mut backoff = ctx.config.poll_interval;
+        loop {
+            if *ctx.shutdown.borrow() {
+                return;
+            }
+            if is_cancel_requested_locally(&ctx.domain, &job.id).await {
+                drive_cancel(
+                    &mut ctx,
+                    &job.id,
+                    &attempt_id,
+                    &validated,
+                    Some(&cid),
+                    false,
+                    start_attempted,
+                )
+                .await;
+                return;
+            }
+            if last_renew.elapsed() >= ctx.config.renew_interval {
+                match renew_attempt(&ctx.domain, &job.id, &attempt_id).await {
+                    RenewOutcome::Ok => last_renew = Instant::now(),
+                    RenewOutcome::CancelRequested => {
+                        drive_cancel(
+                            &mut ctx,
+                            &job.id,
+                            &attempt_id,
+                            &validated,
+                            Some(&cid),
+                            false,
+                            start_attempted,
+                        )
+                        .await;
+                        return;
+                    }
+                    RenewOutcome::Lost => {
+                        ctx.active_store.remove(&ctx.domain.cfg.name, &job.id);
+                        return;
+                    }
+                    RenewOutcome::Transient => {}
+                }
+            }
+
+            match t3_show(&ctx.config, &cid).await {
+                Ok(view) => match check_run_match(&view, &validated) {
+                    RunMatch::Matches => {
+                        run_id = Some(view.run.run_id.clone());
+                        initial_view = Some(view);
+                        break;
+                    }
+                    RunMatch::WrongWorkflow => {
+                        tracing::warn!(
+                            domain = %ctx.domain.cfg.name,
+                            job_id = %job.id,
+                            run_id = %cid,
+                            "ignoring recorded run_id belonging to a different workflow"
+                        );
+                        ctx.active_store.remove(&ctx.domain.cfg.name, &job.id);
+                        break;
+                    }
+                    RunMatch::WrongVersion { actual } => {
+                        handle_version_mismatch(
+                            &mut ctx,
+                            &job.id,
+                            &attempt_id,
+                            &validated,
+                            &view.run.run_id,
+                            actual,
+                        )
+                        .await;
+                        return;
+                    }
+                },
+                Err(T3Error::RunNotFound) => {
+                    ctx.active_store.remove(&ctx.domain.cfg.name, &job.id);
+                    start_attempted = true;
+                    break;
+                }
+                Err(T3Error::Transient(reason)) => {
+                    let since = *t3_down_since.get_or_insert_with(Instant::now);
+                    tracing::warn!(
+                        domain = %ctx.domain.cfg.name,
+                        job_id = %job.id,
+                        run_id = %cid,
+                        %reason,
+                        "t3 unavailable while verifying resumed run; backing off"
+                    );
+                    if since.elapsed() >= ctx.config.t3_unavailable_grace {
+                        send_fail(
+                            &ctx.domain,
+                            &job.id,
+                            &attempt_id,
+                            ERR_RUNNER_UNAVAILABLE,
+                            true,
+                            "T3 runner remained unavailable",
+                            &mut ctx.shutdown,
+                        )
+                        .await;
+                        ctx.active_store.remove(&ctx.domain.cfg.name, &job.id);
+                        return;
+                    }
+                    let wait = backoff.min(ctx.config.renew_interval);
+                    backoff = (backoff.saturating_mul(2)).min(ctx.config.backoff_max);
+                    if sleep_or_shutdown(wait, &mut ctx.shutdown).await {
+                        return;
+                    }
+                }
+                Err(T3Error::UnknownWorkflow | T3Error::InvalidInput | T3Error::Failed) => {
+                    send_fail(
+                        &ctx.domain,
+                        &job.id,
+                        &attempt_id,
+                        ERR_FAILED,
+                        false,
+                        "T3 reported an error reading workflow run",
+                        &mut ctx.shutdown,
+                    )
+                    .await;
+                    ctx.active_store.remove(&ctx.domain.cfg.name, &job.id);
+                    return;
+                }
+            }
+        }
+    }
 
     // Step 2: start (or idempotently attach via --key <job_id>) if run_id not known.
     if run_id.is_none() {
@@ -1246,7 +1418,16 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
             {
                 ProgressOutcome::Ok => last_note = Some(starting_note),
                 ProgressOutcome::CancelRequested => {
-                    drive_cancel(&mut ctx, &job.id, &attempt_id, None).await;
+                    drive_cancel(
+                        &mut ctx,
+                        &job.id,
+                        &attempt_id,
+                        &validated,
+                        None,
+                        false,
+                        start_attempted,
+                    )
+                    .await;
                     return;
                 }
                 ProgressOutcome::Lost => return,
@@ -1261,19 +1442,53 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
                 return;
             }
             if is_cancel_requested_locally(&ctx.domain, &job.id).await {
-                drive_cancel(&mut ctx, &job.id, &attempt_id, None).await;
+                drive_cancel(
+                    &mut ctx,
+                    &job.id,
+                    &attempt_id,
+                    &validated,
+                    None,
+                    false,
+                    start_attempted,
+                )
+                .await;
                 return;
             }
             if last_renew.elapsed() >= ctx.config.renew_interval {
                 match renew_attempt(&ctx.domain, &job.id, &attempt_id).await {
                     RenewOutcome::Ok => last_renew = Instant::now(),
                     RenewOutcome::CancelRequested => {
-                        drive_cancel(&mut ctx, &job.id, &attempt_id, None).await;
+                        drive_cancel(
+                            &mut ctx,
+                            &job.id,
+                            &attempt_id,
+                            &validated,
+                            None,
+                            false,
+                            start_attempted,
+                        )
+                        .await;
                         return;
                     }
                     RenewOutcome::Lost => return,
                     RenewOutcome::Transient => {}
                 }
+            }
+
+            // Record start attempt before invoking t3 so a timeout or crash
+            // followed by cancel still finds and cancels the run by its key.
+            if !start_attempted {
+                start_attempted = true;
+                ctx.active_store.set(
+                    &ctx.domain.cfg.name,
+                    &job.id,
+                    ActiveRecord {
+                        attempt_id: attempt_id.as_str().to_owned(),
+                        run_id: None,
+                        workflow: validated.workflow.clone(),
+                        version: validated.version.clone(),
+                    },
+                );
             }
 
             match t3_start(
@@ -1284,22 +1499,50 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
             )
             .await
             {
-                Ok(view) => {
-                    let rid = view.run.run_id.clone();
-                    ctx.active_store.set(
-                        &ctx.domain.cfg.name,
-                        &job.id,
-                        ActiveRecord {
-                            attempt_id: attempt_id.as_str().to_owned(),
-                            run_id: rid.clone(),
-                            workflow: validated.workflow.clone(),
-                            version: validated.version.clone(),
-                        },
-                    );
-                    run_id = Some(rid);
-                    initial_view = Some(view);
-                    break;
-                }
+                Ok(view) => match check_run_match(&view, &validated) {
+                    RunMatch::Matches => {
+                        let rid = view.run.run_id.clone();
+                        ctx.active_store.set(
+                            &ctx.domain.cfg.name,
+                            &job.id,
+                            ActiveRecord {
+                                attempt_id: attempt_id.as_str().to_owned(),
+                                run_id: Some(rid.clone()),
+                                workflow: validated.workflow.clone(),
+                                version: validated.version.clone(),
+                            },
+                        );
+                        run_id = Some(rid);
+                        initial_view = Some(view);
+                        break;
+                    }
+                    RunMatch::WrongWorkflow => {
+                        send_fail(
+                            &ctx.domain,
+                            &job.id,
+                            &attempt_id,
+                            ERR_UNKNOWN_WORKFLOW,
+                            false,
+                            "T3 returned a run for a different workflow",
+                            &mut ctx.shutdown,
+                        )
+                        .await;
+                        ctx.active_store.remove(&ctx.domain.cfg.name, &job.id);
+                        return;
+                    }
+                    RunMatch::WrongVersion { actual } => {
+                        handle_version_mismatch(
+                            &mut ctx,
+                            &job.id,
+                            &attempt_id,
+                            &validated,
+                            &view.run.run_id,
+                            actual,
+                        )
+                        .await;
+                        return;
+                    }
+                },
                 Err(T3Error::UnknownWorkflow) => {
                     send_fail(
                         &ctx.domain,
@@ -1329,6 +1572,22 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
                     return;
                 }
                 Err(T3Error::Transient(reason)) => {
+                    if *ctx.shutdown.borrow() {
+                        return;
+                    }
+                    if is_cancel_requested_locally(&ctx.domain, &job.id).await {
+                        drive_cancel(
+                            &mut ctx,
+                            &job.id,
+                            &attempt_id,
+                            &validated,
+                            None,
+                            false,
+                            start_attempted,
+                        )
+                        .await;
+                        return;
+                    }
                     let since = *t3_down_since.get_or_insert_with(Instant::now);
                     tracing::warn!(
                         domain = %ctx.domain.cfg.name,
@@ -1339,7 +1598,7 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
                     let waiting_note =
                         build_note("starting", "Waiting for T3 runner", None, None, None);
                     if last_note.as_deref() != Some(waiting_note.as_str()) {
-                        if let ProgressOutcome::Ok = send_progress(
+                        match send_progress(
                             &ctx.domain,
                             &job.id,
                             &attempt_id,
@@ -1348,7 +1607,25 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
                         )
                         .await
                         {
-                            last_note = Some(waiting_note);
+                            ProgressOutcome::Ok => last_note = Some(waiting_note),
+                            ProgressOutcome::CancelRequested => {
+                                drive_cancel(
+                                    &mut ctx,
+                                    &job.id,
+                                    &attempt_id,
+                                    &validated,
+                                    None,
+                                    false,
+                                    start_attempted,
+                                )
+                                .await;
+                                return;
+                            }
+                            ProgressOutcome::Lost => {
+                                ctx.active_store.remove(&ctx.domain.cfg.name, &job.id);
+                                return;
+                            }
+                            ProgressOutcome::Transient => {}
                         }
                     }
                     if since.elapsed() >= ctx.config.t3_unavailable_grace {
@@ -1405,7 +1682,16 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
         }
 
         if is_cancel_requested_locally(&ctx.domain, &job.id).await {
-            drive_cancel(&mut ctx, &job.id, &attempt_id, Some(&run_id)).await;
+            drive_cancel(
+                &mut ctx,
+                &job.id,
+                &attempt_id,
+                &validated,
+                Some(&run_id),
+                true,
+                true,
+            )
+            .await;
             return;
         }
         if is_terminal_locally(&ctx.domain, &job.id).await {
@@ -1417,7 +1703,16 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
             match renew_attempt(&ctx.domain, &job.id, &attempt_id).await {
                 RenewOutcome::Ok => last_renew = Instant::now(),
                 RenewOutcome::CancelRequested => {
-                    drive_cancel(&mut ctx, &job.id, &attempt_id, Some(&run_id)).await;
+                    drive_cancel(
+                        &mut ctx,
+                        &job.id,
+                        &attempt_id,
+                        &validated,
+                        Some(&run_id),
+                        true,
+                        true,
+                    )
+                    .await;
                     return;
                 }
                 RenewOutcome::Lost => {
@@ -1436,6 +1731,35 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
 
         match view_result {
             Ok(view) => {
+                match check_run_match(&view, &validated) {
+                    RunMatch::Matches => {}
+                    RunMatch::WrongWorkflow => {
+                        send_fail(
+                            &ctx.domain,
+                            &job.id,
+                            &attempt_id,
+                            ERR_UNKNOWN_WORKFLOW,
+                            false,
+                            "T3 returned a run for a different workflow",
+                            &mut ctx.shutdown,
+                        )
+                        .await;
+                        ctx.active_store.remove(&ctx.domain.cfg.name, &job.id);
+                        return;
+                    }
+                    RunMatch::WrongVersion { actual } => {
+                        handle_version_mismatch(
+                            &mut ctx,
+                            &job.id,
+                            &attempt_id,
+                            &validated,
+                            &view.run.run_id,
+                            actual,
+                        )
+                        .await;
+                        return;
+                    }
+                }
                 t3_down_since = None;
                 backoff = ctx.config.poll_interval;
                 let run_url = make_run_url(ctx.config.run_url_prefix.as_deref(), &run_id);
@@ -1457,8 +1781,16 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
                             {
                                 ProgressOutcome::Ok => last_note = Some(note),
                                 ProgressOutcome::CancelRequested => {
-                                    drive_cancel(&mut ctx, &job.id, &attempt_id, Some(&run_id))
-                                        .await;
+                                    drive_cancel(
+                                        &mut ctx,
+                                        &job.id,
+                                        &attempt_id,
+                                        &validated,
+                                        Some(&run_id),
+                                        true,
+                                        true,
+                                    )
+                                    .await;
                                     return;
                                 }
                                 ProgressOutcome::Lost => {
@@ -1492,8 +1824,16 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
                             {
                                 ProgressOutcome::Ok => last_note = Some(note),
                                 ProgressOutcome::CancelRequested => {
-                                    drive_cancel(&mut ctx, &job.id, &attempt_id, Some(&run_id))
-                                        .await;
+                                    drive_cancel(
+                                        &mut ctx,
+                                        &job.id,
+                                        &attempt_id,
+                                        &validated,
+                                        Some(&run_id),
+                                        true,
+                                        true,
+                                    )
+                                    .await;
                                     return;
                                 }
                                 ProgressOutcome::Lost => {
@@ -1521,8 +1861,16 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
                             {
                                 ProgressOutcome::Ok => last_note = Some(note),
                                 ProgressOutcome::CancelRequested => {
-                                    drive_cancel(&mut ctx, &job.id, &attempt_id, Some(&run_id))
-                                        .await;
+                                    drive_cancel(
+                                        &mut ctx,
+                                        &job.id,
+                                        &attempt_id,
+                                        &validated,
+                                        Some(&run_id),
+                                        true,
+                                        true,
+                                    )
+                                    .await;
                                     return;
                                 }
                                 ProgressOutcome::Lost => {
@@ -1627,21 +1975,49 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
                 )
                 .await
                 {
-                    Ok(view) => {
-                        run_id = view.run.run_id.clone();
-                        ctx.active_store.set(
-                            &ctx.domain.cfg.name,
-                            &job.id,
-                            ActiveRecord {
-                                attempt_id: attempt_id.as_str().to_owned(),
-                                run_id: run_id.clone(),
-                                workflow: validated.workflow.clone(),
-                                version: validated.version.clone(),
-                            },
-                        );
-                        pending_view = Some(view);
-                        continue;
-                    }
+                    Ok(view) => match check_run_match(&view, &validated) {
+                        RunMatch::Matches => {
+                            run_id = view.run.run_id.clone();
+                            ctx.active_store.set(
+                                &ctx.domain.cfg.name,
+                                &job.id,
+                                ActiveRecord {
+                                    attempt_id: attempt_id.as_str().to_owned(),
+                                    run_id: Some(run_id.clone()),
+                                    workflow: validated.workflow.clone(),
+                                    version: validated.version.clone(),
+                                },
+                            );
+                            pending_view = Some(view);
+                            continue;
+                        }
+                        RunMatch::WrongWorkflow => {
+                            send_fail(
+                                &ctx.domain,
+                                &job.id,
+                                &attempt_id,
+                                ERR_UNKNOWN_WORKFLOW,
+                                false,
+                                "T3 returned a run for a different workflow",
+                                &mut ctx.shutdown,
+                            )
+                            .await;
+                            ctx.active_store.remove(&ctx.domain.cfg.name, &job.id);
+                            return;
+                        }
+                        RunMatch::WrongVersion { actual } => {
+                            handle_version_mismatch(
+                                &mut ctx,
+                                &job.id,
+                                &attempt_id,
+                                &validated,
+                                &view.run.run_id,
+                                actual,
+                            )
+                            .await;
+                            return;
+                        }
+                    },
                     Err(T3Error::Transient(_)) => {
                         let since = *t3_down_since.get_or_insert_with(Instant::now);
                         if since.elapsed() >= ctx.config.t3_unavailable_grace {
@@ -1727,25 +2103,166 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
     }
 }
 
+enum RunMatch {
+    Matches,
+    WrongWorkflow,
+    WrongVersion { actual: u64 },
+}
+
+fn check_run_match(view: &T3RunView, validated: &ValidatedJobInput) -> RunMatch {
+    if view.run.workflow != validated.workflow {
+        return RunMatch::WrongWorkflow;
+    }
+    if view.run.version.to_string() != validated.version {
+        return RunMatch::WrongVersion {
+            actual: view.run.version,
+        };
+    }
+    RunMatch::Matches
+}
+
+async fn handle_version_mismatch(
+    ctx: &mut JobTaskContext,
+    job_id: &str,
+    attempt_id: &AttemptId,
+    validated: &ValidatedJobInput,
+    run_id: &str,
+    actual_version: u64,
+) {
+    cancel_t3_run(ctx, job_id, run_id).await;
+    let sentence = format!(
+        "workflow {} runs version {} here, job requested version {}",
+        validated.workflow, actual_version, validated.version
+    );
+    send_fail(
+        &ctx.domain,
+        job_id,
+        attempt_id,
+        ERR_UNKNOWN_WORKFLOW,
+        false,
+        &sentence,
+        &mut ctx.shutdown,
+    )
+    .await;
+    ctx.active_store.remove(&ctx.domain.cfg.name, job_id);
+}
+
+async fn cancel_t3_run(ctx: &mut JobTaskContext, job_id: &str, run_id: &str) {
+    let mut backoff = ctx.config.poll_interval;
+    let started = Instant::now();
+    loop {
+        match t3_cancel(&ctx.config, run_id).await {
+            Ok(()) | Err(T3Error::RunNotFound) => break,
+            Err(T3Error::Transient(reason)) => {
+                tracing::warn!(
+                    domain = %ctx.domain.cfg.name,
+                    job_id,
+                    run_id,
+                    %reason,
+                    "t3 unavailable while cancelling run; retrying"
+                );
+                if started.elapsed() >= ctx.config.t3_unavailable_grace {
+                    break;
+                }
+                if sleep_or_shutdown(backoff, &mut ctx.shutdown).await {
+                    return;
+                }
+                backoff = (backoff.saturating_mul(2)).min(ctx.config.backoff_max);
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 async fn drive_cancel(
     ctx: &mut JobTaskContext,
     job_id: &str,
     attempt_id: &AttemptId,
+    validated: &ValidatedJobInput,
     run_id: Option<&str>,
+    run_id_verified: bool,
+    start_attempted: bool,
 ) {
+    let mut target_run_id: Option<String> = None;
+    let mut need_attach_by_key = false;
+
     if let Some(rid) = run_id {
+        if run_id_verified {
+            target_run_id = Some(rid.to_owned());
+        } else {
+            // Unverified run_id from note or active store: confirm it belongs
+            // to this workflow before cancelling it.
+            let mut backoff = ctx.config.poll_interval;
+            let started = Instant::now();
+            loop {
+                match t3_show(&ctx.config, rid).await {
+                    Ok(view) => {
+                        if view.run.workflow == validated.workflow {
+                            target_run_id = Some(view.run.run_id);
+                        } else {
+                            tracing::warn!(
+                                domain = %ctx.domain.cfg.name,
+                                job_id,
+                                run_id = rid,
+                                "refusing to cancel recorded run_id belonging to another workflow"
+                            );
+                        }
+                        break;
+                    }
+                    Err(T3Error::RunNotFound) => {
+                        need_attach_by_key = start_attempted;
+                        break;
+                    }
+                    Err(T3Error::Transient(reason)) => {
+                        tracing::warn!(
+                            domain = %ctx.domain.cfg.name,
+                            job_id,
+                            run_id = rid,
+                            %reason,
+                            "t3 unavailable while verifying run before cancel; retrying"
+                        );
+                        if started.elapsed() >= ctx.config.t3_unavailable_grace {
+                            break;
+                        }
+                        if sleep_or_shutdown(backoff, &mut ctx.shutdown).await {
+                            return;
+                        }
+                        backoff = (backoff.saturating_mul(2)).min(ctx.config.backoff_max);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    } else if start_attempted {
+        need_attach_by_key = true;
+    }
+
+    if target_run_id.is_none() && need_attach_by_key {
+        // A start may have been attempted before run_id was persisted; attach
+        // idempotently by `--key <job_id>` to locate and cancel that run.
         let mut backoff = ctx.config.poll_interval;
         let started = Instant::now();
         loop {
-            match t3_cancel(&ctx.config, rid).await {
-                Ok(()) | Err(T3Error::RunNotFound) => break,
+            match t3_start(
+                &ctx.config,
+                &validated.workflow,
+                job_id,
+                &validated.input_json,
+            )
+            .await
+            {
+                Ok(view) => {
+                    if view.run.workflow == validated.workflow {
+                        target_run_id = Some(view.run.run_id);
+                    }
+                    break;
+                }
                 Err(T3Error::Transient(reason)) => {
                     tracing::warn!(
                         domain = %ctx.domain.cfg.name,
                         job_id,
-                        run_id = rid,
                         %reason,
-                        "t3 unavailable while cancelling run; retrying"
+                        "t3 unavailable while attaching by key for cancel; retrying"
                     );
                     if started.elapsed() >= ctx.config.t3_unavailable_grace {
                         break;
@@ -1758,6 +2275,10 @@ async fn drive_cancel(
                 Err(_) => break,
             }
         }
+    }
+
+    if let Some(rid) = target_run_id.as_deref() {
+        cancel_t3_run(ctx, job_id, rid).await;
     }
     drive_release(&ctx.domain, job_id, attempt_id, &mut ctx.shutdown).await;
     ctx.active_store.remove(&ctx.domain.cfg.name, job_id);
@@ -2251,6 +2772,16 @@ fn extract_run_id_from_note(note: Option<&str>) -> Option<String> {
     is_token_string(rid, 128).then(|| rid.to_owned())
 }
 
+fn note_is_starting(note: Option<&str>) -> bool {
+    let Some(raw) = note else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    parsed.get("state").and_then(Value::as_str) == Some("starting")
+}
+
 fn make_run_url(prefix: Option<&str>, run_id: &str) -> Option<String> {
     let prefix = prefix?;
     let candidate = format!("{prefix}/{}", encode_url_component(run_id));
@@ -2466,6 +2997,8 @@ struct T3RunView {
 #[serde(rename_all = "camelCase")]
 struct T3Run {
     run_id: String,
+    workflow: String,
+    version: u64,
     status: String,
     #[serde(default)]
     detail: Option<String>,
@@ -2509,7 +3042,10 @@ async fn run_t3(config: &RunnerConfig, args: &[String]) -> Result<String, T3Erro
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // Never leak runner tokens into t3 or any workflow it triggers.
+    // Never leak runner tokens or 1Password service account tokens into t3.
+    for var in ALWAYS_STRIPPED_ENV_VARS {
+        cmd.env_remove(var);
+    }
     for var in &config.secret_env_vars {
         cmd.env_remove(var);
     }
@@ -2927,6 +3463,8 @@ mod tests {
         let view = T3RunView {
             run: T3Run {
                 run_id: "wf_01".to_owned(),
+                workflow: "inbox-triage".to_owned(),
+                version: 1,
                 status: "completed".to_owned(),
                 detail: None,
                 result: Some(json!({
@@ -2959,5 +3497,45 @@ mod tests {
         assert_eq!(result["links"].as_array().unwrap().len(), 2);
         assert_eq!(result["proposals"].as_array().unwrap().len(), 1);
         assert_eq!(result["proposals"][0]["id"], "p_1");
+    }
+
+    #[test]
+    fn check_run_match_verifies_workflow_and_version() {
+        let validated = ValidatedJobInput {
+            workflow: "inbox-triage".to_owned(),
+            version: "1".to_owned(),
+            input_json: "{}".to_owned(),
+        };
+        let mk = |wf: &str, version: u64| T3RunView {
+            run: T3Run {
+                run_id: "wf_01".to_owned(),
+                workflow: wf.to_owned(),
+                version,
+                status: "running".to_owned(),
+                detail: None,
+                result: None,
+                retired: false,
+            },
+            steps: vec![],
+        };
+        assert!(matches!(
+            check_run_match(&mk("inbox-triage", 1), &validated),
+            RunMatch::Matches
+        ));
+        assert!(matches!(
+            check_run_match(&mk("inbox-triage", 2), &validated),
+            RunMatch::WrongVersion { actual: 2 }
+        ));
+        assert!(matches!(
+            check_run_match(&mk("other-workflow", 1), &validated),
+            RunMatch::WrongWorkflow
+        ));
+        assert!(note_is_starting(Some(
+            r#"{"state":"starting","step":"Starting workflow"}"#
+        )));
+        assert!(!note_is_starting(Some(
+            r#"{"state":"running","step":"x","run_id":"wf_01"}"#
+        )));
+        assert!(!note_is_starting(None));
     }
 }

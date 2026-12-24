@@ -290,6 +290,42 @@ impl WorkflowHq {
         publish_jobs(&self.standin, db, js);
     }
 
+    fn preclaim_with_note(&self, db: &str, job_id: &str, note: Option<&str>) {
+        let js = self.jobs.get(db).unwrap();
+        js.set_now(self.current_ms());
+        let _ = js.command(
+            TOOL_ALPHA,
+            CLIENT_ALPHA,
+            "jobs.declare_capability",
+            json!({ "capabilities": ["workflow"] }),
+        );
+        let claimed = js
+            .command(
+                TOOL_ALPHA,
+                CLIENT_ALPHA,
+                "jobs.claim",
+                json!({ "job_id": job_id, "expected_claim_revision": 0, "lease_ms": 60_000 }),
+            )
+            .unwrap();
+        let attempt_id = claimed.unwrap().as_str().to_owned();
+        if let Some(note_str) = note {
+            let digest = js.job(job_id).unwrap().input_digest;
+            js.command(
+                TOOL_ALPHA,
+                CLIENT_ALPHA,
+                "jobs.progress",
+                json!({
+                    "job_id": job_id,
+                    "attempt_id": attempt_id,
+                    "input_digest": digest,
+                    "note": note_str,
+                }),
+            )
+            .unwrap();
+        }
+        publish_jobs(&self.standin, db, js);
+    }
+
     fn job(&self, db: &str, job_id: &str) -> Job {
         self.jobs.get(db).unwrap().job(job_id).unwrap()
     }
@@ -592,11 +628,15 @@ def main():
                 elif (STATE_DIR / "start_completed").exists():
                     init_status = "completed"
                     init_step = "Done"
+                ver = 1
+                ver_file = STATE_DIR / "run_version"
+                if ver_file.exists():
+                    ver = int(ver_file.read_text().strip())
                 run = {
                     "run": {
                         "runId": rid,
                         "workflow": wf,
-                        "version": 1,
+                        "version": ver,
                         "title": f"{wf} {key}",
                         "status": init_status,
                         "detail": None,
@@ -635,6 +675,13 @@ def main():
                 if active > db["peak_active"]:
                     db["peak_active"] = active
                 save_db(db)
+            hang_file = STATE_DIR / "hang_first_start"
+            if hang_file.exists():
+                hang_file.unlink()
+                (STATE_DIR / "hung_started").write_text(run["run"]["runId"])
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                time.sleep(30)
+                return
             print(json.dumps({"run": run["run"], "steps": run["steps"]}))
             return
 
@@ -703,8 +750,59 @@ if __name__ == "__main__":
         std::fs::write(self.dir.join(name), b"1").unwrap();
     }
 
+    fn write(&self, name: &str, contents: &str) {
+        std::fs::write(self.dir.join(name), contents).unwrap();
+    }
+
     fn untouch(&self, name: &str) {
         let _ = std::fs::remove_file(self.dir.join(name));
+    }
+
+    fn seed_run(&self, rid: &str, workflow: &str, version: u64, status: &str, key: Option<&str>) {
+        let mut db = self.db();
+        if let Some(k) = key {
+            db["by_key"]
+                .as_object_mut()
+                .unwrap()
+                .insert(format!("{workflow}:{k}"), json!(rid));
+        }
+        db["runs"].as_object_mut().unwrap().insert(
+            rid.to_owned(),
+            json!({
+                "run": {
+                    "runId": rid,
+                    "workflow": workflow,
+                    "version": version,
+                    "title": format!("{workflow} seeded"),
+                    "status": status,
+                    "detail": null,
+                    "result": null,
+                    "pauses": 0,
+                    "retired": false,
+                    "resumesAt": null,
+                    "parentRunId": null,
+                    "parentStep": null,
+                    "startedAt": "2026-12-24T00:00:00.000Z",
+                    "updatedAt": "2026-12-24T00:00:00.000Z",
+                    "endedAt": null,
+                },
+                "steps": [{"name": "Seeded step", "kind": "step", "status": "running", "attempts": 1, "detail": "Seeded step"}],
+                "input": {},
+                "key": key.unwrap_or("seeded"),
+                "question": null,
+            }),
+        );
+        std::fs::write(self.dir.join("db.json"), serde_json::to_vec(&db).unwrap()).unwrap();
+    }
+
+    fn delete_run(&self, rid: &str) {
+        let mut db = self.db();
+        db["runs"].as_object_mut().unwrap().remove(rid);
+        db["by_key"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|_, v| v.as_str() != Some(rid));
+        std::fs::write(self.dir.join("db.json"), serde_json::to_vec(&db).unwrap()).unwrap();
     }
 
     fn db(&self) -> Value {
@@ -1433,7 +1531,13 @@ versions = ["1"]
     let runner = RunnerGuard::spawn(
         &env_cfg,
         &state,
-        &[("KEEPER_TEST_WF_TOKEN", STANDIN_TOKEN)],
+        &[
+            ("KEEPER_TEST_WF_TOKEN", STANDIN_TOKEN),
+            (
+                "OP_SERVICE_ACCOUNT_TOKEN",
+                "ops_test_secret_token_do_not_leak",
+            ),
+        ],
         false,
     );
 
@@ -1474,10 +1578,419 @@ versions = ["1"]
             env.get("KEEPER_TEST_WF_TOKEN").is_none(),
             "token env must be stripped from t3 child process"
         );
+        assert!(
+            env.get("OP_SERVICE_ACCOUNT_TOKEN").is_none(),
+            "OP_SERVICE_ACCOUNT_TOKEN must be stripped from t3 child process"
+        );
         let serialized = env.to_string();
         assert!(
             !serialized.contains(STANDIN_TOKEN),
             "token must never appear in t3 child environment"
         );
+        assert!(
+            !serialized.contains("ops_test_secret_token_do_not_leak"),
+            "OP_SERVICE_ACCOUNT_TOKEN value must never appear in t3 child environment"
+        );
     }
+}
+
+#[test]
+fn version_mismatch_on_start_resume_and_reattach_cancels_and_fails_final() {
+    let hq = WorkflowHq::new(&[DOMAIN_ALPHA]);
+    let t3 = FakeT3::new(hq.dir.path());
+    let cfg = hq.dir.path().join("runner.toml");
+    let state = hq.dir.path().join("state");
+    write_config(
+        &cfg,
+        &format!(
+            r#"
+version = 1
+url = "{url}"
+t3 = "{t3}"
+run_url_prefix = "/linked/t3/runner"
+max_concurrent = 4
+lease_ms = 10000
+renew_interval_ms = 200
+poll_interval_ms = 50
+backoff_max_ms = 200
+t3_timeout_ms = 5000
+
+[[domain]]
+name = "alpha"
+actor = "{actor}"
+client = "{client}"
+token_file = "{tok}"
+
+[[domain.allow]]
+workflow = "inbox-triage"
+versions = ["1"]
+"#,
+            url = hq.standin.url().trim_end_matches('/'),
+            t3 = t3.bin.display(),
+            actor = TOOL_ALPHA,
+            client = CLIENT_ALPHA,
+            tok = hq.token_path().display(),
+        ),
+    );
+
+    // Case 1: version mismatch right after `t3 workflow start` (server runs v2, job asked for v1).
+    t3.write("run_version", "2");
+    let j_start = "01JWF000000000000000000041";
+    hq.submit_workflow(
+        DOMAIN_ALPHA,
+        j_start,
+        json!({"workflow": "inbox-triage", "version": "1", "input": {}}),
+        json!([]),
+    );
+    let r1 = RunnerGuard::spawn(&cfg, &state, &[], true);
+    hq.wait_for(Duration::from_secs(10), || {
+        hq.job(DOMAIN_ALPHA, j_start).state == JobState::Failed
+    });
+    let (code, _, _) = r1.wait_output();
+    assert_eq!(code, 0);
+    let j1 = hq.job(DOMAIN_ALPHA, j_start);
+    assert_eq!(
+        j1.attempt, 1,
+        "version mismatch must fail final without retry"
+    );
+    assert_eq!(
+        j1.error_code.as_deref(),
+        Some("workflow.run.unknown_workflow")
+    );
+    assert!(
+        j1.error_sentence.as_deref().unwrap_or("").contains("2"),
+        "error sentence must name the version running here: {:?}",
+        j1.error_sentence
+    );
+    assert_eq!(
+        t3.db()["runs"]["wf_0001"]["run"]["status"],
+        "cancelled",
+        "mismatched run must be cancelled at once"
+    );
+
+    // Case 2: version mismatch when resuming from note / active store.
+    t3.seed_run("wf_resumed_v2", "inbox-triage", 2, "running", None);
+    let j_resume = "01JWF000000000000000000042";
+    hq.submit_workflow(
+        DOMAIN_ALPHA,
+        j_resume,
+        json!({"workflow": "inbox-triage", "version": "1", "input": {}}),
+        json!([]),
+    );
+    hq.preclaim_with_note(
+        DOMAIN_ALPHA,
+        j_resume,
+        Some(r#"{"state":"running","step":"x","run_id":"wf_resumed_v2"}"#),
+    );
+    let r2 = RunnerGuard::spawn(&cfg, &state, &[], true);
+    hq.wait_for(Duration::from_secs(10), || {
+        hq.job(DOMAIN_ALPHA, j_resume).state == JobState::Failed
+    });
+    let (code, _, _) = r2.wait_output();
+    assert_eq!(code, 0);
+    let j2 = hq.job(DOMAIN_ALPHA, j_resume);
+    assert_eq!(j2.attempt, 1);
+    assert_eq!(
+        j2.error_code.as_deref(),
+        Some("workflow.run.unknown_workflow")
+    );
+    assert!(
+        j2.error_sentence.as_deref().unwrap_or("").contains("2"),
+        "error sentence must name version 2: {:?}",
+        j2.error_sentence
+    );
+    assert_eq!(
+        t3.db()["runs"]["wf_resumed_v2"]["run"]["status"],
+        "cancelled",
+        "resumed mismatched run must be cancelled at once"
+    );
+
+    // Case 3: version mismatch on re-attach by key after T3 loses the original run_id.
+    t3.write("run_version", "1");
+    let j_reattach = "01JWF000000000000000000043";
+    hq.submit_workflow(
+        DOMAIN_ALPHA,
+        j_reattach,
+        json!({"workflow": "inbox-triage", "version": "1", "input": {}}),
+        json!([]),
+    );
+    let r3 = RunnerGuard::spawn(&cfg, &state, &[], false);
+    hq.wait_for(Duration::from_secs(10), || {
+        hq.job(DOMAIN_ALPHA, j_reattach)
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("wf_0002"))
+    });
+    // Now delete wf_0002 so next `t3 show` gets RunNotFound and re-attaches by key under v3.
+    t3.write("run_version", "3");
+    t3.delete_run("wf_0002");
+    hq.wait_for(Duration::from_secs(10), || {
+        hq.job(DOMAIN_ALPHA, j_reattach).state == JobState::Failed
+    });
+    r3.send_sigterm();
+    let (code, _, _) = r3.wait_output();
+    assert_eq!(code, 0);
+    let j3 = hq.job(DOMAIN_ALPHA, j_reattach);
+    assert_eq!(j3.attempt, 1);
+    assert_eq!(
+        j3.error_code.as_deref(),
+        Some("workflow.run.unknown_workflow")
+    );
+    assert!(
+        j3.error_sentence.as_deref().unwrap_or("").contains("3"),
+        "error sentence must name version 3: {:?}",
+        j3.error_sentence
+    );
+    assert_eq!(
+        t3.db()["runs"]["wf_0003"]["run"]["status"],
+        "cancelled",
+        "re-attached mismatched run must be cancelled at once"
+    );
+}
+
+#[test]
+fn foreign_run_id_in_note_or_active_store_is_neither_adopted_nor_cancelled() {
+    let hq = WorkflowHq::new(&[DOMAIN_ALPHA]);
+    let t3 = FakeT3::new(hq.dir.path());
+    let cfg = hq.dir.path().join("runner.toml");
+    let state = hq.dir.path().join("state");
+    write_config(
+        &cfg,
+        &format!(
+            r#"
+version = 1
+url = "{url}"
+t3 = "{t3}"
+run_url_prefix = "/linked/t3/runner"
+max_concurrent = 4
+lease_ms = 10000
+renew_interval_ms = 200
+poll_interval_ms = 50
+backoff_max_ms = 200
+t3_timeout_ms = 5000
+
+[[domain]]
+name = "alpha"
+actor = "{actor}"
+client = "{client}"
+token_file = "{tok}"
+
+[[domain.allow]]
+workflow = "inbox-triage"
+versions = ["1"]
+"#,
+            url = hq.standin.url().trim_end_matches('/'),
+            t3 = t3.bin.display(),
+            actor = TOOL_ALPHA,
+            client = CLIENT_ALPHA,
+            tok = hq.token_path().display(),
+        ),
+    );
+
+    // Seed a running workflow belonging to a DIFFERENT workflow name.
+    t3.seed_run("wf_foreign", "other-workflow", 1, "running", None);
+
+    // Case A: cancelled job whose note points to wf_foreign must NOT cancel wf_foreign.
+    let j_cancel = "01JWF000000000000000000051";
+    hq.submit_workflow(
+        DOMAIN_ALPHA,
+        j_cancel,
+        json!({"workflow": "inbox-triage", "version": "1", "input": {}}),
+        json!([]),
+    );
+    hq.preclaim_with_note(
+        DOMAIN_ALPHA,
+        j_cancel,
+        Some(r#"{"state":"running","step":"x","run_id":"wf_foreign"}"#),
+    );
+    hq.request_cancel(DOMAIN_ALPHA, j_cancel);
+
+    let r1 = RunnerGuard::spawn(&cfg, &state, &[], true);
+    hq.wait_for(Duration::from_secs(10), || {
+        hq.job(DOMAIN_ALPHA, j_cancel).state == JobState::Cancelled
+    });
+    let (code, _, _) = r1.wait_output();
+    assert_eq!(code, 0);
+    assert_eq!(
+        t3.db()["runs"]["wf_foreign"]["run"]["status"],
+        "running",
+        "foreign run must NOT be cancelled"
+    );
+
+    // Case B: active store pointing to wf_foreign for a live job must NOT adopt or cancel wf_foreign.
+    let j_live = "01JWF000000000000000000052";
+    hq.submit_workflow(
+        DOMAIN_ALPHA,
+        j_live,
+        json!({"workflow": "inbox-triage", "version": "1", "input": {}}),
+        json!([]),
+    );
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("workflows-active.json"),
+        serde_json::to_vec(&json!({
+            format!("alpha:{j_live}"): {
+                "attempt_id": "att_stale",
+                "run_id": "wf_foreign",
+                "workflow": "inbox-triage",
+                "version": "1"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    t3.touch("start_completed");
+
+    let r2 = RunnerGuard::spawn(&cfg, &state, &[], true);
+    hq.wait_for(Duration::from_secs(10), || {
+        hq.job(DOMAIN_ALPHA, j_live).state == JobState::Succeeded
+    });
+    let (code, _, _) = r2.wait_output();
+    assert_eq!(code, 0);
+    assert_eq!(
+        t3.db()["runs"]["wf_foreign"]["run"]["status"],
+        "running",
+        "foreign run must remain untouched"
+    );
+    let jl = hq.job(DOMAIN_ALPHA, j_live);
+    assert_ne!(
+        jl.result.as_ref().unwrap()["run_id"],
+        "wf_foreign",
+        "must not adopt foreign run"
+    );
+    assert_eq!(jl.result.as_ref().unwrap()["run_id"], "wf_0001");
+}
+
+#[test]
+fn cancel_after_hung_start_and_across_restart_cancels_orphaned_run() {
+    let hq = WorkflowHq::new(&[DOMAIN_ALPHA]);
+    let t3 = FakeT3::new(hq.dir.path());
+    let cfg = hq.dir.path().join("runner.toml");
+    let state1 = hq.dir.path().join("state-1");
+    let state2 = hq.dir.path().join("state-2");
+    write_config(
+        &cfg,
+        &format!(
+            r#"
+version = 1
+url = "{url}"
+t3 = "{t3}"
+run_url_prefix = "/linked/t3/runner"
+max_concurrent = 4
+lease_ms = 10000
+renew_interval_ms = 200
+poll_interval_ms = 50
+backoff_max_ms = 200
+t3_timeout_ms = 600
+
+[[domain]]
+name = "alpha"
+actor = "{actor}"
+client = "{client}"
+token_file = "{tok}"
+
+[[domain.allow]]
+workflow = "inbox-triage"
+versions = ["1"]
+"#,
+            url = hq.standin.url().trim_end_matches('/'),
+            t3 = t3.bin.display(),
+            actor = TOOL_ALPHA,
+            client = CLIENT_ALPHA,
+            tok = hq.token_path().display(),
+        ),
+    );
+
+    // Case 1: in-process hung `t3 workflow start` followed by cancel.
+    t3.touch("hang_first_start");
+    let j_hung = "01JWF000000000000000000061";
+    hq.submit_workflow(
+        DOMAIN_ALPHA,
+        j_hung,
+        json!({"workflow": "inbox-triage", "version": "1", "input": {}}),
+        json!([]),
+    );
+    let r1 = RunnerGuard::spawn(&cfg, &state1, &[], false);
+    hq.wait_for(Duration::from_secs(10), || {
+        t3.dir.join("hung_started").exists()
+    });
+    // Cancel while `t3 workflow start` is hung (before run_id was ever returned/stored).
+    hq.request_cancel(DOMAIN_ALPHA, j_hung);
+    hq.wait_for(Duration::from_secs(10), || {
+        hq.job(DOMAIN_ALPHA, j_hung).state == JobState::Cancelled
+    });
+    r1.send_sigterm();
+    let (code, _, _) = r1.wait_output();
+    assert_eq!(code, 0);
+    assert_eq!(
+        t3.db()["runs"]["wf_0001"]["run"]["status"],
+        "cancelled",
+        "in-process cancel after hung start must attach by key and cancel run"
+    );
+
+    // Case 2: hung start, runner killed before storing run_id, job cancelled while down,
+    // new runner starts with a fresh state dir (only job.note says "starting").
+    t3.untouch("hung_started");
+    t3.touch("hang_first_start");
+    let j_restart = "01JWF000000000000000000062";
+    hq.submit_workflow(
+        DOMAIN_ALPHA,
+        j_restart,
+        json!({"workflow": "inbox-triage", "version": "1", "input": {}}),
+        json!([]),
+    );
+    let r2 = RunnerGuard::spawn(&cfg, &state1, &[], false);
+    hq.wait_for(Duration::from_secs(10), || {
+        t3.dir.join("hung_started").exists()
+    });
+    // Kill r2 while start is hung (note on server is "starting", no run_id stored anywhere).
+    r2.send_sigterm();
+    let _ = r2.wait_output();
+    assert_eq!(t3.db()["runs"]["wf_0002"]["run"]["status"], "running");
+    assert!(
+        hq.job(DOMAIN_ALPHA, j_restart)
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains(r#""state":"starting""#)),
+        "note should say starting: {:?}",
+        hq.job(DOMAIN_ALPHA, j_restart).note
+    );
+    // Cancel job while runner is down, then start a brand-new runner with empty state2.
+    hq.request_cancel(DOMAIN_ALPHA, j_restart);
+    let r3 = RunnerGuard::spawn(&cfg, &state2, &[], true);
+    hq.wait_for(Duration::from_secs(10), || {
+        hq.job(DOMAIN_ALPHA, j_restart).state == JobState::Cancelled
+    });
+    let (code, _, _) = r3.wait_output();
+    assert_eq!(code, 0);
+    assert_eq!(
+        t3.db()["runs"]["wf_0002"]["run"]["status"],
+        "cancelled",
+        "restart cancel with note 'starting' must attach by key and cancel orphaned run"
+    );
+
+    // Case 3: job cancelled BEFORE any start was ever attempted must NEVER invoke `t3 workflow start`.
+    let calls_before = t3.calls().len();
+    let j_never = "01JWF000000000000000000063";
+    hq.submit_workflow(
+        DOMAIN_ALPHA,
+        j_never,
+        json!({"workflow": "inbox-triage", "version": "1", "input": {}}),
+        json!([]),
+    );
+    hq.preclaim_with_note(DOMAIN_ALPHA, j_never, None);
+    hq.request_cancel(DOMAIN_ALPHA, j_never);
+    let r4 = RunnerGuard::spawn(&cfg, &state2, &[], true);
+    hq.wait_for(Duration::from_secs(10), || {
+        hq.job(DOMAIN_ALPHA, j_never).state == JobState::Cancelled
+    });
+    let (code, _, _) = r4.wait_output();
+    assert_eq!(code, 0);
+    let calls_after = t3.calls();
+    assert_eq!(
+        calls_after.len(),
+        calls_before,
+        "cancel when no start was ever attempted must never call t3: {:?}",
+        &calls_after[calls_before..]
+    );
 }
