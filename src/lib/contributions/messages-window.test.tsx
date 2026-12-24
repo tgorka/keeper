@@ -65,7 +65,7 @@ const TEAM = { accountId: ACCOUNT, roomId: "!team:example.org" };
 const BEN = { accountId: ACCOUNT, roomId: "!ben:example.org" };
 
 const GATE = readFileSync(
-  resolve(import.meta.dirname, "../../../src-tauri/crates/keeper/src/window_gate.rs"),
+  resolve(import.meta.dirname, "../../../src-tauri/crates/keeper/src/window_gate/messages.rs"),
   "utf8",
 );
 /** `window_gate::MESSAGES_COMMANDS`: what the window may ask for. */

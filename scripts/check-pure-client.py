@@ -416,6 +416,9 @@ class Crate:
         declared = {"lib"}
         for code in self.code.values():
             declared.update(re.findall(r"\bmod\s+([a-z_]\w*)\s*;", code))
+            for m in re.finditer(r"\bcommand_domains!\s*\(", code):
+                end = match_close(code, m.end() - 1)
+                declared.update(re.findall(r"\b([a-z_]\w*)\b", code[m.end():end - 1]))
         for module in set(self.code) - declared:
             del self.code[module]
             for key in [k for k, f in self.fns.items() if f.module == module]:
@@ -833,20 +836,44 @@ class Reach:
 
 
 def registered(crate):
-    """Every desktop command: `module::name`, from the handler macro and the desktop list."""
-    lib = crate.code["lib"]
+    """Every desktop command: `module::name`, from `commands/*.rs` (or legacy `lib.rs` macro)."""
     names, missing = [], []
-    start = lib.find("macro_rules! keeper_with_commands")
-    if start < 0:
-        raise ValueError("lib.rs has no keeper_with_commands handler macro")
-    for m in re.finditer(r"^\s*([a-z_][a-z0-9_]*)::([a-z_][a-z0-9_]*),\s*$", lib[start:], re.M):
-        key = f"{m.group(1)}::{m.group(2)}"
-        if key in names:
-            continue
-        if key in crate.fns:
-            names.append(key)
-        else:
-            missing.append(key)
+    cmd_dir = crate.src / "commands"
+    sources = []
+    if cmd_dir.is_dir():
+        for path in sorted(cmd_dir.glob("*.rs")):
+            if path.stem == "mod" or path.stem.endswith("_tests"):
+                continue
+            code = crate.code.get(path.stem)
+            if code is None:
+                continue
+            file_sections = []
+            for section in ("shared", "desktop"):
+                for m in re.finditer(rf"\b{section}\s*:\s*\[", code):
+                    end = match_close(code, m.end() - 1)
+                    file_sections.append(code[m.end():end - 1])
+            if not file_sections:
+                raise ValueError(f"{crate.target}: {path.name} has no shared: or desktop: command list")
+            sources.extend(file_sections)
+        pattern = re.compile(r"\b(?:crate::)?([a-z_][a-z0-9_]*)::([a-z_][a-z0-9_]*)\b")
+    else:
+        lib = crate.code["lib"]
+        start = lib.find("macro_rules! keeper_with_commands")
+        if start < 0:
+            raise ValueError("lib.rs has no keeper_with_commands handler macro")
+        sources.append(lib[start:])
+        pattern = re.compile(r"^\s*([a-z_][a-z0-9_]*)::([a-z_][a-z0-9_]*),\s*$", re.M)
+    if not sources:
+        raise ValueError("no registered command lists found in commands/*.rs or lib.rs")
+    for text in sources:
+        for m in pattern.finditer(text):
+            key = f"{m.group(1)}::{m.group(2)}"
+            if key in names:
+                continue
+            if key in crate.fns:
+                names.append(key)
+            else:
+                missing.append(key)
     if missing:
         raise ValueError(f"{crate.target}: registered handlers this reading cannot find: {', '.join(missing)}")
     return names
@@ -927,7 +954,7 @@ def reaches_on(crate, inert):
     if run:
         text = run.body
         # Not the closures (roots of their own), nor the handler list (each command is one).
-        for m in re.finditer(r"\.(?:setup|on_window_event|run|register_asynchronous_uri_scheme_protocol)\(|\bkeeper_with_commands!\s*\(", text):
+        for m in re.finditer(r"\.(?:setup|on_window_event|run|invoke_handler|register_asynchronous_uri_scheme_protocol)\(|\bkeeper_with_commands!\s*\(", text):
             text = blank(text, m.end(), match_close(text, m.end() - 1) - 1)
         for m in re.finditer(r"\bmacro_rules!\s*\w+\s*\{", text):
             text = blank(text, m.end(), match_close(text, m.end() - 1) - 1)
@@ -1005,7 +1032,7 @@ def main(argv=None):
         print(f"check:pure-client: {error}", file=sys.stderr)
         return 1
     if commands < MIN_COMMANDS:
-        print(f"check:pure-client: read only {commands} commands from lib.rs", file=sys.stderr)
+        print(f"check:pure-client: read only {commands} commands from src/commands/", file=sys.stderr)
         return 1
     owner = {}
     for story, keys in stories.items():
