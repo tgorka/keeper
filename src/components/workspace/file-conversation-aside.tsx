@@ -184,7 +184,7 @@ function ConversationChooser({
 
       {pinned !== null && pinnedIsLocal && (
         <div className="flex flex-col gap-1">
-          <div className="font-medium text-muted-foreground text-[11px] uppercase tracking-wide">
+          <div className="font-medium text-muted-foreground text-meta uppercase tracking-wide">
             Pinned on this device
           </div>
           <button
@@ -208,7 +208,7 @@ function ConversationChooser({
         <div className="flex items-center justify-between gap-2">
           <span
             id={listId}
-            className="font-medium text-muted-foreground text-[11px] uppercase tracking-wide"
+            className="font-medium text-muted-foreground text-meta uppercase tracking-wide"
           >
             Recent conversations
           </span>
@@ -243,7 +243,7 @@ function ConversationChooser({
                       <span className="block truncate font-medium text-foreground">
                         {row.title.trim() || row.id}
                       </span>
-                      <span className="block truncate text-[11px] text-muted-foreground">
+                      <span className="block truncate text-meta text-muted-foreground">
                         {row.project.title || row.project.folder}
                         {row.state === "working" ? " · Working" : ""}
                         {row.state === "needs_you" ? " · Needs you" : ""}

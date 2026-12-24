@@ -232,8 +232,10 @@ const FIRST_FOUND = `[data-index="0"] [data-row-of="${SEARCH_STONE}"]`;
 const FOUND_STONE = "[data-search-answer]";
 /** What takes focus on whatever stands in the river: the stone's name. */
 const RIVER_HOME = '[data-place="river"] [data-stone-button], [data-place-stone] [data-focus-home]';
-/** In-app file workspace + docked conversation slot, loaded only when a file opens (story 1.5). */
-const LazyOpenFileWorkspace = lazy(() => import("@/components/workspace/open-file-workspace"));
+/** In-app file workspace shell fallback when a test shell supplies no docked chat host. */
+const LazyFileWorkspace = lazy(() =>
+  import("@/components/workspace/file-workspace").then((mod) => ({ default: mod.FileWorkspace })),
+);
 /** How long a row that is come back to may take to be listed. */
 const REVEAL_MS = 1_200;
 
@@ -4537,21 +4539,19 @@ export default function RiverView({
         )}
         {openLeaf !== null && atlas !== null && shell !== undefined && (
           <Suspense fallback={null}>
-            <LazyOpenFileWorkspace
-              label={openLeaf.node.title}
-              fileLink={openLeaf.node.link}
-              openCompanion={shell.commands?.openCompanion}
-              readPinnedCompanion={shell.commands?.pinnedCompanion}
-            >
-              {({ commentThreadId, onPutCommentsInChat }) => (
+            {(() => {
+              const renderLeaf = (hooks?: {
+                commentThreadId?: string;
+                onPutCommentsInChat?: (draftText: string) => Promise<boolean>;
+              }) => (
                 <Suspense fallback={null}>
                   <shell.LeafViewer
                     domain={openLeaf.place.drive}
                     node={openLeaf.node}
                     path={openLeaf.path}
                     embedded
-                    commentThreadId={commentThreadId}
-                    onPutCommentsInChat={onPutCommentsInChat}
+                    commentThreadId={hooks?.commentThreadId}
+                    onPutCommentsInChat={hooks?.onPutCommentsInChat}
                     onOpenInWindow={
                       fileWindowsOpen
                         ? () => {
@@ -4618,8 +4618,24 @@ export default function RiverView({
                     }}
                   />
                 </Suspense>
-              )}
-            </LazyOpenFileWorkspace>
+              );
+              const WorkspaceHost = shell.FileWorkspace;
+              if (WorkspaceHost !== undefined) {
+                return (
+                  <WorkspaceHost
+                    label={openLeaf.node.title}
+                    fileLink={openLeaf.node.link}
+                    openCompanion={shell.commands?.openCompanion}
+                    readPinnedCompanion={shell.commands?.pinnedCompanion}
+                  >
+                    {renderLeaf}
+                  </WorkspaceHost>
+                );
+              }
+              return (
+                <LazyFileWorkspace label={openLeaf.node.title}>{renderLeaf()}</LazyFileWorkspace>
+              );
+            })()}
           </Suspense>
         )}
       </section>

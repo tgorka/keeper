@@ -134,7 +134,7 @@ export const PRESSED_PLACES: readonly RegExp[] = [
   // What opens a node that stands for something outside keeper, and its address in that frame.
   /\/src\/lib\/sources\/(open-source\.ts|source-open\.tsx)$/,
   // In-app file workspace with docked conversation slot (story 1.5, CV/AD-8).
-  /\/src\/components\/workspace\/open-file-workspace\.tsx$/,
+  /\/src\/components\/workspace\/(file-workspace|open-file-workspace)\.tsx$/,
 ];
 
 const KB = 1024;
