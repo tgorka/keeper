@@ -10,6 +10,11 @@ export type SourceQuestionVm = {
  */
 address: string, scheme: string, 
 /**
+ * The program that will open it, as the system calls it; `null` where the
+ * system does not tell. The shell asks for it: nothing here can.
+ */
+program: string | null, 
+/**
  * `null`: keeper does not know.
  */
 writtenBy: SourceWriter | null, 

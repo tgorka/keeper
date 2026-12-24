@@ -91,7 +91,7 @@ import { logFailure } from "@/lib/failure";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openedLinkStore } from "@/lib/links/open-link";
-import { oneWebAddress } from "@/lib/sources/address";
+import { oneAddress } from "@/lib/sources/program";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
@@ -3397,9 +3397,9 @@ export default function RiverView({
       places: atlas === null ? [] : onMap(atlas.foldersOf(node.id)),
       ...(address === undefined ? {} : { address }),
     });
-  /** A page was added, which one press takes back; or its address stood there, and that node is shown. */
+  /** An address was added, which one press takes back; or its address stood there, and that node is shown. */
   const settleAdded = async ({ page, drive, title, parentTitle }: AddedOutcome) => {
-    const { nodeId, stood, sentence } = page;
+    const { nodeId, stood, program, sentence } = page;
     if (stood) {
       const asked = walk.press();
       const state =
@@ -3415,7 +3415,7 @@ export default function RiverView({
     setRefusal(null);
     setTopics({
       act: "done",
-      title: `New page “${title}” in ${parentTitle}`,
+      title: `New ${program ? "address" : "page"} “${title}” in ${parentTitle}`,
       lines: [sentence],
       undo:
         nodeId === null
@@ -3428,7 +3428,7 @@ export default function RiverView({
     });
   };
 
-  // One web address pasted on a stone is offered as a page of it.
+  // One address pasted on a stone is offered to it.
   const onPaste = useRef<(event: ClipboardEvent) => void>(() => {});
   onPaste.current = (event) => {
     const { target } = event;
@@ -3436,7 +3436,7 @@ export default function RiverView({
     if (modalOpen || isTyping(target) || !(target instanceof Element)) return;
     if (target !== document.body && viewRef.current?.contains(target) !== true) return;
     if (document.querySelector('[role="dialog"], [aria-modal="true"]') !== null) return;
-    const address = oneWebAddress(event.clipboardData?.getData("text/plain") ?? "");
+    const address = oneAddress(event.clipboardData?.getData("text/plain") ?? "");
     if (address === null) return;
     event.preventDefault();
     const on = target.closest<HTMLElement>("[data-stone]")?.dataset.stone;
@@ -3509,6 +3509,11 @@ export default function RiverView({
       id: `${id}add-page`,
       label: `Add a web page to ${node.title}…`,
       icon: <Globe className="size-3.5" />,
+      renamed: async () => {
+        const drives = atlas === null ? [] : onMap(atlas.foldersOf(node.id)).map((at) => at.drive);
+        const { oneTakesPrograms } = await import("@/lib/sources/takes");
+        return (await oneTakesPrograms(client, drives)) ? `Add an address to ${node.title}…` : null;
+      },
       onSelect: () => createIn("add-page", node),
     },
   ];

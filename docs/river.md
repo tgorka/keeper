@@ -78,10 +78,16 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   is and never looks at the page. An address that stands there already is shown instead of a second one. One with a sign-in
   in it, one that is no `https`, and one that the graph of a drive cannot keep, as with `#/settings` at its end, is refused
   with the reason. `Undo` above the map takes a new one back; `Delete…` in its menu does later.
+- **Add an address to …** stands there instead where the drive takes the address of a place in a program too, as
+  `obsidian://open?vault=a`. Your drive's server says whether it does; elsewhere keeper says that the drive takes web
+  addresses alone. A space, a quotation mark, an apostrophe, `\` and `@` in such an address are written encoded, and the
+  dialog shows what keeper will keep. The program gets it like that. Addresses that run something, as `javascript:`, and
+  keeper's own are refused.
 - **What else stands outside keeper** opens from its node too. A repository with an `https` address opens its page in your
   browser. A path of this computer is shown in your file manager; keeper never opens the file itself, and says so when the
-  path is not here. An `s3`, `sftp`, `postgres` or `postgresql` address goes to the program your computer has for it, and
-  keeper says when it has none. Before any but a web page keeper asks, with the whole address, its scheme and who wrote it.
+  path is not here. An `s3`, `sftp`, `postgres` or `postgresql` address and that of a place in a program go to the program
+  your computer has for it, and keeper says when it has none. Before any but a web page keeper asks, with the whole address,
+  its scheme, who wrote it and, where your system tells, the name of the program.
   `Always on this computer` ends the question for that scheme on this device, for addresses you wrote yourself; one that
   somebody else, an agent or a program wrote is asked about every time. `Ask me again` brings the question back: it stands
   under the address right after you ticked `Always`, and later when you open one from the Inspector. Any other address has
@@ -311,7 +317,9 @@ To add a kind, or to give one more than `Copy`:
    which holds that and the resolver to one answer. The question (`source-question.tsx`), who wrote the address, `Always on
    this computer` and the command `source_open` are the same for every kind. The page gives that command a node and never an
    address.
-3. If a person may add it, let `web_page` in `keeper-graph/src/source_edits.rs` take it, by the contract's grammar as it is.
+3. If a person may add it, let `named` in `keeper-graph/src/source_edits.rs` take it, by the contract's grammar as it is. A
+   kind that an older keeper stops at waits for the drive's server to say that it takes it, as `program` does
+   ([D-93](decisions.md)).
 
 Nothing is asked of an address before a person opens it, and `sources.test.tsx` holds the map to that.
 

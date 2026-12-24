@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { desktopJourneyShell } from "@/lib/contributions/journey-shell";
 import { resetCoreClientForTest } from "@/lib/core";
 import { enter, rig, river, settle, shellWith } from "@/test/river-map-rig";
-import { OUTSIDE, RIVER_DOMAIN, sourceRiver } from "../../../dev/river-fixture";
+import { OUTSIDE, type OutsideNode, RIVER_DOMAIN, sourceRiver } from "../../../dev/river-fixture";
 import { docFixture, placesFixture, placesPort } from "../../../dev/river-places-fixture";
 import type { RiverTransportOptions } from "../../../dev/river-transport";
 import { sourcesFake } from "../../../dev/sources-fake";
@@ -48,8 +48,8 @@ const keeperShell = (): JourneyShell => ({
   nodeOpen: desktopJourneyShell.nodeOpen,
 });
 /** keeper's Rust behind the shell's commands, over the fixture's nodes. */
-function rust() {
-  const sources = sourcesFake();
+function rust(more: readonly OutsideNode[] = []) {
+  const sources = sourcesFake({ nodes: [...OUTSIDE, ...more] });
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     const { node, agreed, scheme } = args as Record<string, never>;
     if (command === "source_open") return sources.open({ node }, agreed);
@@ -88,11 +88,15 @@ const type = (it: ReturnType<typeof within>, address: string, title: string) => 
 const add = (it: ReturnType<typeof within>) =>
   fireEvent.click(it.getByRole("button", { name: "Add" }));
 /** What the menu of the current stone asks. */
-async function askToAdd() {
+async function askToAdd(name = "Add a web page to Outside…") {
   fireEvent.contextMenu(river(), { clientX: 200, clientY: 180 });
-  const item = await screen.findByRole("menuitem", { name: "Add a web page to Outside…" });
+  const item = await screen.findByRole("menuitem", { name });
   fireEvent.click(item);
   return dialog();
+}
+/** A keeper that keeps no view of the person's domains. */
+function refuseAccounts(operation: string) {
+  if (operation === "accounts.domains") throw { code: "NOT_FOUND", reason: "no_view" };
 }
 function paste(text: string, on: Element = river()) {
   const event = new Event("paste", { bubbles: true, cancelable: true });
@@ -376,6 +380,87 @@ describe("a web page added to a place (E07-REQ-01)", () => {
     const line = within(await screen.findByTestId("journey-topic-done"));
     expect(line.getByText(/Proposed/)).toBeInTheDocument();
     expect(line.queryByRole("button", { name: "Undo" })).toBeNull();
+  });
+});
+
+describe("a place in a program, added to a place (E07-REQ-16)", () => {
+  const TYPED = `obsidian://open?vault=My "notes"&file=it's\\a@b%20c`;
+  const KEPT = "obsidian://open?vault=My%20%22notes%22&file=it%27s%5Ca%40b%20c";
+  const TAKES = { programs: [RIVER_DOMAIN.domain] };
+  const ADD = "Add an address to Outside…";
+  const ALONE = "This drive takes web addresses alone.";
+
+  it("is one node with the address as the dialog showed it, and opens whole after the question", async () => {
+    const transport = await outside(keeperShell(), TAKES);
+    const it = await askToAdd(ADD);
+    expect(await it.findByRole("heading", { name: "Add an address to Outside" })).toBeVisible();
+    type(it, TYPED, "Low water");
+    expect(it.getByText(KEPT)).toBeInTheDocument();
+    expect(it.getByText("This opens in the program for obsidian addresses.")).toBeInTheDocument();
+    add(it);
+    expect(await screen.findByText("New address “Low water” in Outside")).toBeInTheDocument();
+    const edits = transport.calls.filter(({ operation }) => operation === "graph.edit");
+    expect(edits).toHaveLength(1);
+    expect(edits[0].input).toMatchObject({
+      edit: { kind: "connect", target: { kind: "new", node_kind: "Resource", address: KEPT } },
+    });
+    act(() => void transport.accept());
+    await waitFor(() => expect(row("Low water")).toBeInTheDocument());
+    // keeper's Rust reads the address from the node, which the test's stand-in is told of.
+    const id = row("Low water").closest<HTMLElement>("[data-row]")?.dataset.row as string;
+    const sources = rust([{ id, kind: "program", title: "Low water", address: KEPT }]);
+    press("Low water");
+    const card = await dialog();
+    expect(await card.findByRole("group")).toHaveTextContent("Schemeobsidian");
+    expect(sources.handed).toEqual([]);
+    fireEvent.click(card.getByRole("button", { name: "Open it" }));
+    await waitFor(() => expect(sources.handed).toEqual([KEPT]));
+    expect(openUrl).not.toHaveBeenCalled();
+  });
+
+  it("takes a web page there as well", async () => {
+    const transport = await outside(keeperShell(), TAKES);
+    const it = await askToAdd(ADD);
+    type(it, "https://example.org/pier", "Pier guide");
+    expect(it.queryByText(/This opens in/)).toBeNull();
+    add(it);
+    expect(await screen.findByText("New page “Pier guide” in Outside")).toBeInTheDocument();
+    expect(transport.accept()).not.toEqual([]);
+  });
+
+  it("is refused in a drive that says nothing of them, and nothing is created", async () => {
+    const transport = await outside();
+    const it = await askToAdd();
+    expect(it.getByRole("heading", { name: "Add a web page to Outside" })).toBeInTheDocument();
+    type(it, KEPT, "Low water");
+    // Said before it is asked for, and after.
+    expect(await it.findByRole("status")).toHaveTextContent(ALONE);
+    add(it);
+    expect(await it.findByRole("alert")).toHaveTextContent(ALONE);
+    expect(it.queryByRole("status")).toBeNull();
+    expect(field(it, "Address")).toHaveValue(KEPT);
+    expect(transport.accept()).toEqual([]);
+  });
+
+  it("waits for Rust's word where it could not be read, and still shows what would be kept", async () => {
+    const transport = await outside(keeperShell(), { answer: refuseAccounts });
+    const it = await askToAdd();
+    type(it, TYPED, "Low water");
+    await settle();
+    expect(it.getByText(KEPT)).toBeInTheDocument();
+    expect(it.queryByText(ALONE)).toBeNull();
+    add(it);
+    expect(await it.findByRole("alert")).toHaveTextContent(ALONE);
+    expect(transport.accept()).toEqual([]);
+  });
+
+  it("is offered where it was pasted, with its signs written as it will be kept", async () => {
+    await outside(keeperShell(), TAKES);
+    expect(paste(` ${TYPED}\n`, row("Loft")).defaultPrevented).toBe(true);
+    const it = await dialog();
+    expect(await it.findByRole("heading", { name: "Add an address to Outside" })).toBeVisible();
+    expect(field(it, "Address")).toHaveValue(KEPT);
+    await waitFor(() => expect(field(it, "Title")).toHaveFocus());
   });
 });
 

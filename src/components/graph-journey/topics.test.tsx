@@ -495,7 +495,11 @@ describe("where topics cannot be", () => {
       await read();
       expect(menu.getByRole("menuitem", { name: "Copy name" })).toBeInTheDocument();
       expect(menu.queryByRole("menuitem", { name: /topic/ })).toBeNull();
-      expect(transport.calls.map(({ operation }) => operation)).toEqual(["graph.view_node"]);
+      // A stone's entry for an address asks what its drive takes (D-93), and of topics nothing.
+      const asked = transport.calls.map(({ operation }) => operation);
+      expect(asked.sort()).toEqual(
+        title === undefined ? ["accounts.domains", "graph.view_node"] : ["graph.view_node"],
+      );
       fireEvent.keyDown(window, { key: "Escape" });
     }
   });

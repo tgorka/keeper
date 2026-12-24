@@ -57,6 +57,8 @@ import type {
   GraphWriter,
   ViewNode,
 } from "@/lib/core/gen/operations";
+import { programScheme } from "@/lib/sources/program";
+import { openingOf } from "@/lib/sources/resolvers";
 
 export const RIVER_DOMAIN = { domain: "tgdrive", server: "https://hq.example" };
 /**
@@ -678,7 +680,12 @@ export const OUTSIDE: readonly OutsideNode[] = [
     address: "postgresql://db.example/berths",
     by: "agent",
   },
-  { id: "s-app", kind: "program", title: "Pilot's notes", address: "obsidian://open?vault=pilot" },
+  {
+    id: "s-app",
+    kind: "program",
+    title: "Pilot's notes",
+    address: "obsidian://open?vault=pilot&file=Low%20water",
+  },
   { id: "s-pigeon", kind: "carrier_pigeon", title: "Loft", address: "loft/7" },
 ];
 export const OUTSIDE_FOLDER = "s-outside";
@@ -1547,8 +1554,15 @@ function topicsBeside(node: FixtureNode): Map<string, string> {
   ]);
 }
 
-/** Why no node may have `address`: the rules of `source_edits.rs`, as far as these drives need them. */
-function refusedAddress(address: string): string | null {
+/**
+ * Why no node may have `address`: the rules of `source_edits.rs`, as far as these drives need them; `programs`
+ * says that the drive takes the address of a place in a program.
+ */
+function refusedAddress(address: string, programs: boolean): string | null {
+  if (programScheme(address) !== null) {
+    if (!programs) return "This drive takes web addresses alone.";
+    if (openingOf("program", address).how === "program") return null;
+  }
   if (/\s/.test(address)) {
     return "keeper cannot keep this address as it is written. A space, and any sign an address may not have, is written encoded: a space is %20.";
   }
@@ -1672,6 +1686,8 @@ export function editNode(
   input: GraphEditInput,
   door: RiverDoor = "local",
   proposal: RiverProposal = "proposed",
+  /** The drive takes the address of a place in a program (D-93). */
+  programs = false,
 ): unknown {
   const { edit } = input;
   const refused = (sentence: string) => ({ ok: false, kept: false, sentence, request_id: null });
@@ -1696,7 +1712,7 @@ export function editNode(
       if (page === null || address === undefined) {
         return refused("This fixture does not plan that edit.");
       }
-      const why = refusedAddress(address);
+      const why = refusedAddress(address, programs);
       if (why !== null) return refused(why);
       const stands = standingAt(node, address);
       if (stands !== undefined) {
@@ -1711,7 +1727,13 @@ export function editNode(
         {
           title: page.title.trim(),
           parent: node.id,
-          extra: { collection: false, properties: outsideKeeper("https", address) },
+          extra: {
+            collection: false,
+            properties: outsideKeeper(
+              programScheme(address) === null ? "https" : "program",
+              address,
+            ),
+          },
         },
       ] as const;
       change = () => void MADE.set(...made);

@@ -1,7 +1,7 @@
 /**
  * Reusable River Journey modal dialog for creating files (`.md`), adding files, creating folders
- * (stones), adding web pages, making variants of a file, renaming files/folders, and confirming deletions
- * (with Rust's `deletePlan` when available).
+ * (stones), adding web pages and other addresses, making variants of a file, renaming files/folders, and
+ * confirming deletions (with Rust's `deletePlan` when available).
  *
  * In a drive with an inbox something new waits there, meant for the place it was made on; the dialog
  * says so, and `Put it there now` skips the wait for this one alone (graph-modules E04).
@@ -25,7 +25,8 @@ import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from 
 import type { LeftOutPort } from "@/hooks/use-left-out";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
-import { asciiAddress } from "@/lib/sources/address";
+import { keptAddress, programScheme } from "@/lib/sources/program";
+import { takesPrograms, WEB_ALONE } from "@/lib/sources/takes";
 import type { Place } from "./atlas";
 import {
   type AddedPage,
@@ -120,7 +121,7 @@ export function JourneyActionDialog({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const busyRef = useRef(false);
   const [name, setName] = useState("");
-  /** A web page's title; its address is the name. */
+  /** The title of what is added by its address, which is the name. */
   const [pageTitle, setPageTitle] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -129,6 +130,8 @@ export function JourneyActionDialog({
   const [deletePlan, setDeletePlan] = useState<DeleteNodePlan | null>(null);
   const [planningDelete, setPlanningDelete] = useState(false);
   const [files, setFiles] = useState<readonly File[]>([]);
+  /** Whether the drive takes the address of a place in a program; `null` until that is known. */
+  const [programs, setPrograms] = useState<boolean | null>(null);
   /** Where this goes unless it is put there now: whether it waits in the inbox, and for a place. */
   const [waits, setWaits] = useState<{ meant: boolean } | null>(null);
   /** The main file a variant will stand beside, once it is known. */
@@ -218,7 +221,7 @@ export function JourneyActionDialog({
     }
     if (request.kind !== "delete") {
       if (again) return;
-      const given = request.kind === "add-page" ? asciiAddress(request.address ?? "") : "";
+      const given = request.kind === "add-page" ? keptAddress(request.address ?? "") : "";
       setName(given);
       setPageTitle("");
       setFiles([]);
@@ -264,6 +267,19 @@ export function JourneyActionDialog({
     };
   }, [adds, client, domain, target]);
 
+  const adding = request?.kind === "add-page";
+  useEffect(() => {
+    setPrograms(null);
+    if (!adding) return;
+    let live = true;
+    void takesPrograms(client, domain).then((takes) => {
+      if (live) setPrograms(takes);
+    });
+    return () => {
+      live = false;
+    };
+  }, [adding, client, domain]);
+
   // Window-level Escape listener guarantees Escape closes the modal even while delete planning
   // is loading or when the Delete button is disabled by a refusal.
   useEffect(() => {
@@ -288,7 +304,7 @@ export function JourneyActionDialog({
         : request.kind === "create-folder"
           ? `New folder in ${request.parentTitle}`
           : request.kind === "add-page"
-            ? `Add a web page to ${request.parentTitle}`
+            ? `${programs ? "Add an address" : "Add a web page"} to ${request.parentTitle}`
             : request.kind === "rename"
               ? `Rename “${request.currentName}”`
               : request.kind === "variant"
@@ -332,7 +348,7 @@ export function JourneyActionDialog({
       }
       if (request.kind === "add-page") {
         // Shown as it will stand, also where it is refused.
-        const address = asciiAddress(name);
+        const address = keptAddress(name);
         setName(address);
         const title = pageTitle.trim();
         const page = await addWebPage(client, domain, target, address, title);
@@ -399,7 +415,7 @@ export function JourneyActionDialog({
             : request.kind === "rename"
               ? "keeper could not rename this item."
               : request.kind === "add-page"
-                ? "keeper could not add this page."
+                ? "keeper could not add this address."
                 : request.kind === "variant"
                   ? "keeper could not make this variant."
                   : "keeper could not create this item.",
@@ -415,7 +431,10 @@ export function JourneyActionDialog({
     void submit(false);
   };
   const plural = files.length > 1;
-  const adding = request.kind === "add-page";
+  const kept = adding ? keptAddress(name) : "";
+  /** The scheme of a program's address, which this drive may take or not. */
+  const scheme = adding ? programScheme(kept) : null;
+  const refused = scheme !== null && programs === false;
   const ready =
     request.kind === "add-files"
       ? files.length > 0
@@ -544,7 +563,9 @@ export function JourneyActionDialog({
                       : request.kind === "create-folder"
                         ? "New collection"
                         : request.kind === "add-page"
-                          ? "https://"
+                          ? programs
+                            ? "https:// or obsidian://"
+                            : "https://"
                           : request.kind === "variant"
                             ? request.node.title
                             : request.currentName
@@ -555,6 +576,16 @@ export function JourneyActionDialog({
                     if (error !== null) setError(null);
                   }}
                 />
+              )}
+              {adding && !refused && kept !== name.trim() && (
+                <p className="journey-action-hint journey-action-kept" role="status">
+                  keeper will keep <span className="journey-action-kept-address">{kept}</span>
+                </p>
+              )}
+              {scheme !== null && programs !== null && error === null && (
+                <p className="journey-action-hint" role="status">
+                  {refused ? WEB_ALONE : `This opens in the program for ${scheme} addresses.`}
+                </p>
               )}
               {adding && (
                 <>
@@ -571,7 +602,9 @@ export function JourneyActionDialog({
                     onChange={(event) => setPageTitle(event.target.value)}
                   />
                   <p className="journey-action-hint">
-                    keeper keeps the address and the title, and reads nothing of the page.
+                    {scheme === null
+                      ? "keeper keeps the address and the title, and reads nothing of the page."
+                      : "keeper keeps the address and the title, and reads nothing behind it."}
                   </p>
                 </>
               )}

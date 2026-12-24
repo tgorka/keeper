@@ -3317,6 +3317,15 @@
   color: var(--muted-foreground);
 }
 
+.journey-action-kept {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.journey-action-kept-address {
+  color: var(--foreground);
+}
+
 .journey-action-error {
   margin: 0;
   font-size: 12.5px;

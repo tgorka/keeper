@@ -344,6 +344,16 @@ fn graph_searching(
     )
 }
 
+/// Whether a domain takes the address of a place in a program, from the same
+/// view as [`domain_kinds`]: its server says so in `GET /databases` (D-93).
+#[must_use]
+pub fn takes_programs(data_dir: &Path) -> keeper_graph::module::TakesPrograms {
+    let data_dir = data_dir.to_path_buf();
+    Arc::new(move |server, domain| {
+        keeper_accounts::kept::takes_programs_now(&data_dir, server, domain)
+    })
+}
+
 /// Each domain's kind, from the view keeper-core keeps under `data_dir`: for
 /// the mark on a note its person writes in keeper's window, which is set only
 /// where it is theirs to set (D-59).
@@ -499,6 +509,7 @@ fn bind(
     };
     let graph = graph
         .editing(domain_kinds(data_dir))
+        .taking_programs(takes_programs(data_dir))
         .tying(data_dir.to_path_buf())
         .telling(live);
     // Its ties are the graph module's changes (D-69).

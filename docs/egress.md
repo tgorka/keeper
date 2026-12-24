@@ -44,11 +44,11 @@ server row and the object-store row above.
 
 ### What stands for something outside keeper adds none
 
-A node of the map may stand for a web page, a repository, a bucket or a database (`docs/decisions.md`, D-83). keeper
-contacts none of these addresses: not when one is added, nor while the map draws, lists, searches or inspects it. A web page
-opens when you press it, in your browser, which makes the connection. An `s3`, `sftp` or database address goes, once you
-agreed, to the program your computer has for it, which makes the connection (D-89). The live egress list therefore gains no
-row.
+A node of the map may stand for a web page, a repository, a bucket, a database or a place in a program
+(`docs/decisions.md`, D-83). keeper contacts none of these addresses: not when one is added, nor while the map draws, lists,
+searches or inspects it. A web page opens when you press it, in your browser, which makes the connection. An `s3`, `sftp`
+or database address and that of a place in a program go, once you agreed, to the program your computer has for it, which
+makes any connection (D-89, D-93). The live egress list therefore gains no row.
 
 ### The local socket hands what you list to programs you run
 

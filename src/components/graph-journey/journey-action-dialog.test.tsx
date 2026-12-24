@@ -116,3 +116,57 @@ describe("something new where the drive has an inbox", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 });
+
+describe("an address added where a place is in several drives (E07-REQ-16)", () => {
+  const TEAM = { server: "https://hq.example", domain: "team" };
+  const PLACE = "obsidian://open?vault=a";
+  /** The person's drives as keeper knows them: `tgdrive` alone takes a program's address. */
+  const kept = {
+    call: vi.fn(async (_: string, { target }: { target: { domain: string } }) => ({
+      domains: [
+        {
+          name: target.domain,
+          ...(target.domain === DOMAIN.domain ? { programLocators: true } : {}),
+        },
+      ],
+    })),
+  } as unknown as CoreClient;
+
+  it("goes by the drive that is picked, and keeps what was typed", async () => {
+    const request: JourneyActionRequest = {
+      kind: "add-page",
+      parentId: "notes",
+      parentTitle: "Notes",
+      address: "obsidian://open?vault=a b",
+      places: [
+        { drive: DOMAIN, id: "notes" },
+        { drive: TEAM, id: "team-notes" },
+      ] as unknown as NonNullable<JourneyActionRequest["places"]>,
+    };
+    render(
+      <JourneyActionDialog
+        request={request}
+        client={kept}
+        domain={DOMAIN}
+        onClose={vi.fn()}
+        onComplete={vi.fn()}
+      />,
+    );
+    expect(await screen.findByRole("heading", { name: "Add an address to Notes" })).toBeDefined();
+    const address = screen.getByLabelText("Address") as HTMLInputElement;
+    expect(address.value).toBe("obsidian://open?vault=a%20b");
+    fireEvent.change(address, { target: { value: PLACE } });
+    fireEvent.click(screen.getByRole("radio", { name: /team/ }));
+    expect(await screen.findByText("This drive takes web addresses alone.")).toBeDefined();
+    // What it will not keep is not said to be kept.
+    fireEvent.change(address, { target: { value: `${PLACE} b` } });
+    expect(screen.queryByText(/keeper will keep/)).toBeNull();
+    fireEvent.change(address, { target: { value: PLACE } });
+    expect(screen.getByRole("heading", { name: "Add a web page to Notes" })).toBeDefined();
+    expect(address.value).toBe(PLACE);
+    fireEvent.click(screen.getByRole("radio", { name: /tgdrive/ }));
+    expect(
+      await screen.findByText("This opens in the program for obsidian addresses."),
+    ).toBeDefined();
+  });
+});

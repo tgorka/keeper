@@ -1,6 +1,6 @@
 /**
  * A `CoreTransport` over the river fixture (journey E02 S3): the operations the River view calls —
- * `app.domains`, `graph.river`, `graph.view_node`, `graph.find`, `graph.search`, `graph.cypher`,
+ * `app.domains`, `accounts.domains` as far as a drive's addresses need it, `graph.river`, `graph.view_node`, `graph.find`, `graph.search`, `graph.cypher`,
  * `graph.vocabulary`, `graph.edit`, a place's rules and the `graph.watch` stream — answered from `dev/river-fixture.ts`, so the journey's tests run the real
  * `createCoreClient` over it and the browser rig (`dev/mock-shell.ts`) serves the same drive.
  *
@@ -15,6 +15,8 @@ import type { CoreFrame, CoreTransport } from "@/lib/core";
 import {
   CATALOGUE_DIGEST,
   type Cypher,
+  type DomainsAnswer,
+  type DomainsInput,
   type GraphEditInput,
   type GraphFindInput,
   type GraphRiverInput,
@@ -51,6 +53,8 @@ export interface RiverTransportOptions {
   acceptAfterMs?: number;
   /** The domains `app.domains` answers; the fixture's drive by default. */
   domains?: { domain: string; server: string }[];
+  /** The domains whose server takes the address of a place in a program (D-93); none by default. */
+  programs?: readonly string[];
   /**
    * A test's answer for `operation`: a value answers it, a thrown value rejects it, `undefined`
    * leaves it to the fixture.
@@ -79,6 +83,19 @@ const UNKNOWN = {
   message: "no such operation, domain or entity",
   retryable: false,
 };
+
+/** `accounts.domains`' answer: the domains the person has, `programs` those that take a program's address. */
+function keptDomains(names: readonly string[], programs: readonly string[] = []): DomainsAnswer {
+  const domains = names.map((name) => ({
+    name,
+    displayName: name,
+    kind: "personal" as const,
+    // Said for yes alone, as the contract has it.
+    ...(programs.includes(name) ? { programLocators: true } : {}),
+    members: null,
+  }));
+  return { state: "current", readAtMs: 0, domains, left: [] };
+}
 
 /** A transport over a fresh fixture drive (or the current one, with `keep`). */
 export function riverTransport(options: RiverTransportOptions = {}): RiverTransport {
@@ -116,6 +133,18 @@ export function riverTransport(options: RiverTransportOptions = {}): RiverTransp
     switch (operation) {
       case "app.domains":
         return { domains: options.domains ?? [RIVER_DOMAIN] };
+      case "accounts.domains": {
+        const { target } = input as DomainsInput;
+        return keptDomains(
+          (options.domains ?? [RIVER_DOMAIN])
+            .filter(
+              ({ server, domain }) =>
+                target == null || (target.server === server && target.domain === domain),
+            )
+            .map(({ domain }) => domain),
+          options.programs,
+        );
+      }
       case "graph.river":
         return riverFrame(input as GraphRiverInput);
       case "graph.view_node":
@@ -133,7 +162,9 @@ export function riverTransport(options: RiverTransportOptions = {}): RiverTransp
       case "graph.set_rules":
         return setRules(input as GraphSetRulesInput, door, options.proposal);
       case "graph.edit": {
-        const out = editNode(input as GraphEditInput, door, options.proposal);
+        const asked = input as GraphEditInput;
+        const programs = options.programs?.includes(asked.target.domain) === true;
+        const out = editNode(asked, door, options.proposal, programs);
         if (options.acceptAfterMs !== undefined && riverEditsWaiting()) {
           if (timer !== null) clearTimeout(timer);
           timer = setTimeout(() => {

@@ -997,6 +997,10 @@
               "name": {
                 "type": "string"
               },
+              "programLocators": {
+                "description": "Whether its graph takes the address of a place in a program; absent for no.",
+                "type": "boolean"
+              },
               "replacedRepository": {
                 "description": "The git repository the domain replaces; never a drive already cut over.",
                 "type": [
