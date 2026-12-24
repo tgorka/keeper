@@ -153,6 +153,13 @@ impl DomainVm {
             members: None,
         }
     }
+
+    /// Whether it is the person's own (D-86): a personal one whose directory
+    /// names them and nobody else. The kind alone does not say whose it is.
+    pub fn is_own(&self) -> bool {
+        self.kind == DomainKind::Personal
+            && matches!(self.members.as_deref(), Some([only]) if only.me)
+    }
 }
 
 impl DomainsVm {

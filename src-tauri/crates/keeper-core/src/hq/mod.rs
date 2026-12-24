@@ -39,6 +39,9 @@
 //! directory alone ([`members`]); which instance of an agent answers and
 //! who is online, and the person's choice of it ([`instances`]).
 //!
+//! What the person's own devices share of what they use is presence too, on
+//! their own drive alone, and no row ([`figures`], D-91).
+//!
 //! A phone registers where the server's push reaction posts for it, and
 //! reads, shows and decides the one item a push names ([`push`], AD-432,
 //! D-35): the notification extension with the same item read and the same
@@ -55,6 +58,7 @@ pub mod context;
 pub mod databases;
 pub mod default_agent;
 pub mod drives;
+pub mod figures;
 pub mod grants;
 pub mod home;
 pub mod identity;
@@ -100,7 +104,7 @@ use crate::hq::pairing::PairingCode;
 use crate::hq::routes::{RouteError, Routes};
 use crate::hq::vm::{
     database_vm, not_connected_sentence, phase_sentence, HqDeviceVm, HqPairCodeVm, HqPhase,
-    HqSignInState, HqSignInVm, HqStatusVm, HqThisDeviceVm,
+    HqSharing, HqSignInState, HqSignInVm, HqStatusVm, HqThisDeviceVm,
 };
 use crate::platform::{exclude_from_backup_best_effort, Platform};
 use keeper_accounts::{Answer, DomainsState, DomainsVm, Fate, Unsent};
@@ -437,10 +441,14 @@ pub struct Hq {
     publishing: Mutex<()>,
     /// The person's domains, now and at every change (114.5).
     domains: watch::Sender<DomainsVm>,
+    /// The turn to read the domains' people and which drives are the person's own.
+    domains_turn: Mutex<()>,
     /// The view last kept on disk, and the turn to keep it.
     domains_kept: Mutex<Option<DomainsVm>>,
     /// [`REDISCOVERY`], shortened by tests.
     rediscovery_ms: AtomicU64,
+    /// What the person's devices share of what they use ([`figures`]).
+    figures: figures::Figures,
 }
 
 fn no_server() -> HqStatusVm {
@@ -563,8 +571,10 @@ impl Hq {
             push_turn: tokio::sync::Mutex::new(()),
             publishing: Mutex::default(),
             domains: watch::channel(DomainsVm::default()).0,
+            domains_turn: Mutex::default(),
             domains_kept: Mutex::new(None),
             rediscovery_ms: AtomicU64::new(REDISCOVERY.as_millis() as u64),
+            figures: figures::Figures::default(),
         })
     }
 
@@ -1056,6 +1066,7 @@ impl Hq {
                 last = Some(state);
                 if presence_only {
                     hq.live.send_modify(|tick| *tick = tick.wrapping_add(1));
+                    hq.look_at_figures();
                     continue;
                 }
                 if let Some(database) = &database {
@@ -1669,13 +1680,19 @@ impl Hq {
         let mut status = snapshot;
         if let (Some(actor), Some(me)) = (actor, me) {
             status.devices = devices(&replicas, &actor, &me);
+            self.figures.say(&mut status.devices);
         }
         self.status.send_if_modified(|current| {
             let changed = *current != status;
             *current = status;
             changed
         });
-        self.publish_domains();
+        {
+            // One at a time: the last to read who is in a drive says it.
+            let _turn = lock(&self.domains_turn);
+            self.publish_domains();
+            self.follow_figures();
+        }
         // A replica's rows or the replicas themselves changed.
         self.touch();
     }
@@ -2178,6 +2195,8 @@ fn devices(replicas: &[Arc<dyn Replica>], actor: &str, me: &str) -> Vec<HqDevice
                 added_at_ms: row.get("created_at_ms").and_then(Value::as_i64),
                 this_device: id == me,
                 revoked,
+                sharing: HqSharing::default(),
+                figures: None,
             });
         }
     }

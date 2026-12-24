@@ -105,6 +105,15 @@ keeper-replica = { path = "../keeper-replica" }
 # A scheduled release slot is this device's local time (keeper-files' probes).
 chrono = { workspace = true }
 
+# What a computer uses (`src/device_figures.rs`, graph-modules E05 S1 and S3): its
+# read is the shell's `device_facts` on every desktop, and a phone links none of it.
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+fs4 = { workspace = true }
+serde = { workspace = true }
+sysinfo = { workspace = true }
+tracing = { workspace = true }
+ts-rs = { workspace = true }
+
 # keeperd's keychain port and keeper's window's (story E05 S1, D-2 as the
 # security review amended it): one rule over the Secret Service and keyutils.
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -120,7 +129,8 @@ keyring = { workspace = true }
 base64 = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true }
+# A paused clock: an hour of sharing takes a moment (`tests_device_figures.rs`).
+tokio = { workspace = true, features = ["test-util"] }
 # The credential check's one warning, read by its test.
 tracing-subscriber = { workspace = true }
 

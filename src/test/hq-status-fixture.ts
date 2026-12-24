@@ -10,6 +10,8 @@ export const deviceFixture = (name: string, over: Partial<HqDeviceVm> = {}): HqD
   addedAtMs: null,
   thisDevice: false,
   revoked: false,
+  sharing: "nothing",
+  figures: null,
   ...over,
 });
 

@@ -4173,3 +4173,36 @@ How a kind joins: [river.md](river.md), *What stands for something outside keepe
   asked. A phone opens none of these.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner. The macOS half is compiled
   by CI's macOS job alone.
+
+## D-91 — A device shares its figures as presence on the person's own drive, once a minute, and off at first
+
+graph-modules E05 S3: what a computer uses can stand on the Devices stone of the person's others. How it looks:
+[river.md](river.md).
+
+- **Presence, and nothing else.** One document on the directory's key of the person's own drive (`dir:<domain>`): a version, a
+  time, the figures. The server passes it on and keeps nothing, so there is no row, no event and no history, and it goes when the
+  device's connection does. A real server takes it from a device as from an agent, since the key is one the device is registered on.
+- **The drive is the person's own by D-86's rule**, a personal one that names them and nobody else, and `Hq` itself refuses any
+  other, whoever asks. One that becomes a group's, or gets a second person, is left as soon as this device knows.
+- **Off until its person switches it on there.** `device.share_figures` is kept in `wire/state.db` beside `companion.enabled`: no
+  file, no account and no home document sets it, it never travels, and no program can change it. Off, nothing is measured for it.
+- **Once in 60 seconds at most**, as long as the process that tells it runs. A new connection, or the switch turned off and on,
+  waits for that turn too, so the figures may be missing for up to a minute. The replica clears the key with each new connection
+  and says when it knows who is present; the figures wait for that. A document the replica was handed and has not sent yet when
+  the switch is turned off goes out with the leave right behind it.
+- **The process that holds the replicas tells it**: `keeperd`, or the app where it hosts the core. The read of the figures lives
+  there now (`keeper-daemon`'s `device_figures`), and a phone links none of it. keeper's programs are one sum in the document: no
+  process is named, and no file, no drive and no user.
+- **Agents in that drive could hear it.** Their runtimes stand on the same key, and skip who is no instance of theirs. The switch
+  says so where it is turned.
+- **A device that fell silent is not told apart.** The server says only that the document is gone, so the stone says `Away, or no
+  longer sharing`. One that told nothing since this keeper started `Shares no figures`, one whose document this keeper cannot
+  read says that, and while this device has no connection of its own nothing is claimed of the others.
+- **An age beside every figure**, by the clock of the device that measured it. A device that falls asleep stays until the server
+  misses it, about two minutes.
+- **The others' figures come with the status keeper streams already**, on the device by its client id, read once a second at most
+  while anything moves on the socket. That status is keeper's window's alone: `hq.status` on the local socket has no devices.
+- **Refused:** a row or a file of readings, which every device would sync for good; publishing again at once after each new
+  connection, which a bad line would turn into many a minute; a farewell document that says why, which another device could miss.
+- **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative; the owner. Owed: a run on a Mac, whose
+  `keeperd` links IOKit through `sysinfo` now (`docs/constraints-and-limitations.md`).

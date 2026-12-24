@@ -24805,6 +24805,11 @@
             "description": "Agent panels stay on this device for now: daemon mode with a sync\ntarget set, until keeper's background service opens the domains\n(KD/AD-11, E02-REQ-32).",
             "type": "boolean"
           },
+          "share_figures": {
+            "default": false,
+            "description": "This device shares what it uses with the person's others\n(`device.share_figures`, D-91).",
+            "type": "boolean"
+          },
           "surfaces": {
             "description": "Agents on this computer may draw their own panels in keeper.",
             "type": "boolean"
@@ -24940,6 +24945,13 @@
             },
             "type": [
               "array",
+              "null"
+            ]
+          },
+          "share_figures": {
+            "description": "Whether this device shares what it uses (`device.share_figures`, D-91):\nthe person's alone too.",
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -25112,6 +25124,11 @@
           },
           "panels_local": {
             "description": "Agent panels stay on this device for now: daemon mode with a sync\ntarget set, until keeper's background service opens the domains\n(KD/AD-11, E02-REQ-32).",
+            "type": "boolean"
+          },
+          "share_figures": {
+            "default": false,
+            "description": "This device shares what it uses with the person's others\n(`device.share_figures`, D-91).",
             "type": "boolean"
           },
           "surfaces": {

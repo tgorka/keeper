@@ -27,6 +27,7 @@ import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
 export const CATALOGUE_DIGEST = "9e78406629fa298d072d10c54d7082db86889efbee719b8e438adfbe276d4cd8";
+export const CATALOGUE_DIGEST = "b777b5fba9a9d9c7798fdebbfaa6eaa4bea1528e4d1424a577d3e07c3679161c";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -5397,6 +5398,11 @@ export type WireSettingsAnswer = {
    */
   panels_local: boolean;
   /**
+   * This device shares what it uses with the person's others
+   * (`device.share_figures`, D-91).
+   */
+  share_figures?: boolean;
+  /**
    * Agents on this computer may draw their own panels in keeper.
    */
   surfaces: boolean;
@@ -5427,6 +5433,11 @@ export type WireSettingsChange = {
   domains?: Array<WirePair> | null;
   enabled?: boolean | null;
   group_domains?: Array<WirePair> | null;
+  /**
+   * Whether this device shares what it uses (`device.share_figures`, D-91):
+   * the person's alone too.
+   */
+  share_figures?: boolean | null;
   surfaces?: boolean | null;
   vaults?: Array<string> | null;
   web?: boolean | null;

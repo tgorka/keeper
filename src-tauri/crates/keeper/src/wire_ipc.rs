@@ -43,6 +43,9 @@ pub struct WireSettingsChange {
     /// Whether keeper speaks to the person's own companion server
     /// (`companion.enabled`, CO/AD-2).
     pub companion: Option<bool>,
+    /// Whether this device shares what it uses with the person's others
+    /// (`device.share_figures`, D-91).
+    pub share_figures: Option<bool>,
 }
 
 /// A `(server, domain)` pair as the section sends it.
@@ -164,6 +167,7 @@ pub(crate) mod linked {
             surfaces: false,
             web: false,
             companion: false,
+            share_figures: false,
             daemon_mode: keeper_daemon_api::DaemonMode::Embedded,
             host: match crate::shell_mode::hosting() {
                 crate::shell_mode::Hosting::Embedded(host) => host,
@@ -210,6 +214,7 @@ pub(crate) mod linked {
             surfaces: answer.surfaces,
             web: answer.web,
             companion: answer.companion,
+            share_figures: answer.share_figures,
             host: host_name(answer.host).to_owned(),
             panels_local: answer.panels_local,
         })
@@ -368,6 +373,7 @@ pub(crate) mod linked {
         }
         sent.web = change.web;
         sent.companion = change.companion;
+        sent.share_figures = change.share_figures;
         let input = serde_json::to_value(&sent).map_err(|e| internal(e.to_string()))?;
         person("wire.settings_set", input)
             .await

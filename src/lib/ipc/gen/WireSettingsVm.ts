@@ -44,6 +44,11 @@ web: boolean,
  */
 companion: boolean, 
 /**
+ * `device.share_figures`: this device tells the person's others what it
+ * uses (D-91).
+ */
+shareFigures: boolean, 
+/**
  * Which process hosts keeper's core now (KD/AD-1, story E02 S3):
  * `daemon` (keeper's background service), `embedded` (this app), or
  * `embedded_fallback` (this app, because the background service did not

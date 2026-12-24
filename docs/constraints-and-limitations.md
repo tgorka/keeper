@@ -635,6 +635,10 @@ no framework outside its pinned allowlist, each entry naming its crate):
   `objc2-core-foundation` ← `objc2-foundation` ← `keeper-folder`; Foundation through
   `objc2-foundation` and CoreServices through `fsevent-sys` ← `notify`, both ← `keeper-folder`.
   Refusing them would need a `keeper-core` change (`check:core-frozen`).
+- IOKit, through `objc2-io-kit` ← `sysinfo` ← `keeper-daemon` (`src/device_figures.rs`, D-91): what
+  this device uses, read once a minute while its person shares it and never before that. It is called in
+  the parent alone, as the ones above are. Owed: a run on a Mac (`scripts/check-macos.sh`). On Linux its
+  first read raises the process' own limit of open files to the most it may have.
 - Since story E05 S1 they are also used before a spawn: `keeperd` builds keeper-core's agents
   server (`DaemonHq`, `crates/keeper-daemon/src/daemon_hq.rs`) at its start, whose HTTP client
   (`reqwest` → `rustls-platform-verifier`) verifies certificates through Security, and on macOS

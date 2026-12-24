@@ -19,7 +19,7 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 | Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pinned places, every section of Settings |
 | Activity | the drives' module `activity`, whatever each calls it; a stone of its own where none has it | what a job or a drive needs, agents at work | a line for each module below it with what it says now, which leads there; the agents at work |
 | Sync | the drives' module `sync`, else a stone of its own | up to date, working, conflicts, offline | each drive; a file in two versions leads to the file; what the drives follow outside keeper, with each one's runs ([connections.md](connections.md)); what this device keeps of each drive, with whose choice that is |
-| Devices | the module `devices` of your own drive, else a stone of its own | what the processor does | your devices, this one first with what it and keeper use of it and how old that is, a removed one last; this one's name |
+| Devices | the module `devices` of your own drive, else a stone of its own | what the processor does | your devices, this one first with what it and keeper use of it and how old that is, another with what it shares, a removed one last; this one's name, and whether it shares |
 | Tokens | the module `tokens` of your own drive, else a stone of its own | how many tokens your agents used today | what their answers recorded, by agent and model, for today and for seven days, and what is not in it |
 | Jobs | the drives' module `jobs`, else a stone of its own | failed, running or waiting jobs | the jobs that run, wait or failed in the last week; each leads to Jobs in Settings |
 | Notifications | the drives' module `notifications`, else a stone of its own | how many are new | what needs you or just happened, each leading to its cause; its switches |
@@ -102,9 +102,12 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   it leads to the node when that says the same, else to the stone that has what the flag says.
 - **What could not be read again says so**: how old it is, or that it is not known, and never that there is nothing. Of a
   drive out of reach, Jobs says when it last heard. Nothing of all this is kept, in no drive and on no server.
-- **What this device uses** is read while you look, for this window alone. Your other devices are listed as your agents
-  server knows them, and share no figures; where they are missing the stone says why. None of it is ever on the node of a
-  drive of several people ([D-86](decisions.md)).
+- **What this device uses** is read while you look, for this window alone, until you let it tell your other devices: a
+  switch on its stone, off at first, for this device alone. Then it tells them once a minute by way of your own drive. The
+  server passes that on and keeps nothing; your agents in that drive could hear it too. Your other devices are listed as
+  your agents server knows them, each with what it shares and how old that is, or with the reason why there is nothing. One
+  that fell silent is away, or its switch was turned off there: nobody tells which. None of it is ever on the node of a
+  drive of several people ([D-86](decisions.md), [D-91](decisions.md)).
 - **Tokens are what your agents' answers recorded** in the conversations of your own drive on this device. Beside the sums stands how
   many answers recorded none, the oldest month this device follows, and how many conversations of these days are not wholly
   here, as an archived one. T3 Code's tokens are not read, and there are no prices. In a drive of several people the

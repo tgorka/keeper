@@ -216,9 +216,9 @@ import {
 import { graphMockHandlers } from "./mock-graph";
 import {
   filesOfRecording,
+  MORE_DEVICES,
   mockWindowOpened,
   placesMockHandlers,
-  REMOVED_DEVICES,
   talkOnDisk,
 } from "./mock-places";
 import { proposedTextsMockHandlers } from "./proposed-texts-fixture";
@@ -4699,15 +4699,24 @@ const hqDb = (
 });
 const HQ_DEVICE = { clientId: "ana.0a1b2c3d", name: "keeper on laptop" };
 let hqDevices: HqStatusVm["devices"] = [
-  { ...HQ_DEVICE, addedAtMs: Date.UTC(2026, 9, 20), thisDevice: true, revoked: false },
+  {
+    ...HQ_DEVICE,
+    addedAtMs: Date.UTC(2026, 9, 20),
+    thisDevice: true,
+    revoked: false,
+    sharing: "nothing",
+    figures: null,
+  },
   {
     clientId: "ana.9f8e7d6c",
     name: "keeper on phone",
     addedAtMs: Date.UTC(2026, 9, 20),
     thisDevice: false,
     revoked: false,
+    sharing: "nothing",
+    figures: null,
   },
-  ...REMOVED_DEVICES,
+  ...MORE_DEVICES,
 ];
 const HQ_NOT_PAIRED = `This device is not paired with ${HQ_HOST}. Type the code a paired device shows under Add a device.`;
 const HQ_NOT_CONNECTED = `This device is not connected to ${HQ_HOST} yet.`;
@@ -10048,6 +10057,8 @@ const wireSettings: WireSettingsVm = {
   // E04 (KD/AD-6): the browser extension's switch, off by default.
   web: false,
   companion: companion.on(),
+  // D-91: off until the person turns it on, on the Devices stone.
+  shareFigures: false,
   // Daemon E02 S3: which process hosts keeper's core (`&host=daemon` or
   // `embedded_fallback`), and agent panels kept local (`&panels=local`).
   host: new URLSearchParams(window.location.search).get("host") ?? "embedded",
@@ -10284,7 +10295,14 @@ const wireHandlers: Record<string, (payload: Record<string, unknown>) => unknown
       surfaces?: boolean;
       web?: boolean;
       companion?: boolean;
+      shareFigures?: boolean;
     };
+    if (change.shareFigures !== undefined) {
+      wireSettings.shareFigures = change.shareFigures;
+      const sharing = change.shareFigures ? "shares" : "nothing";
+      hqDevices = hqDevices.map((one) => (one.thisDevice ? { ...one, sharing } : one));
+      if (hqStatus.devices.length > 0) hqPublish({ ...hqStatus, devices: hqDevices });
+    }
     if (change.companion !== undefined) {
       companion.turn(change.companion);
       wireSettings.companion = change.companion;
