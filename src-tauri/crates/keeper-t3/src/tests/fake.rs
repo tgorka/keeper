@@ -47,8 +47,10 @@ pub(crate) const SESSION: &str = "20000000-0000-4000-8000-000000000043";
 /// One HTTP request (or upgrade) the server received.
 #[derive(Clone, Debug)]
 pub(crate) struct Req {
+    pub method: String,
     pub target: String,
     pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
 }
 
 impl Req {
@@ -276,21 +278,25 @@ fn serve(mut stream: TcpStream, shared: &Arc<Shared>) {
     };
     let head = String::from_utf8_lossy(&buffer[..length]).into_owned();
     let mut lines = head.split("\r\n");
-    let target = lines
-        .next()
-        .and_then(|line| line.split(' ').nth(1))
-        .unwrap_or_default()
-        .to_owned();
+    let first = lines.next().unwrap_or_default();
+    let mut parts = first.split(' ');
+    let method = parts.next().unwrap_or_default().to_owned();
+    let target = parts.next().unwrap_or_default().to_owned();
     let headers: Vec<(String, String)> = lines
         .filter_map(|line| line.split_once(':'))
         .map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim().to_owned()))
         .collect();
-    let req = Req { target, headers };
-    lock(&shared.requests).push(req.clone());
+    let mut req = Req {
+        method,
+        target,
+        headers,
+        body: Vec::new(),
+    };
     let upgrade = req
         .header("upgrade")
         .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
     if upgrade {
+        lock(&shared.requests).push(req.clone());
         let raw = lock(&shared.raw).clone();
         if let Some(raw) = raw {
             let _ = stream.read_exact(&mut buffer[..length]);
@@ -319,6 +325,19 @@ fn serve(mut stream: TcpStream, shared: &Arc<Shared>) {
         return;
     }
     let _ = stream.read_exact(&mut buffer[..length]);
+    if let Some(content_length) = req
+        .header("content-length")
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        if content_length > 0 {
+            let mut body = vec![0u8; content_length];
+            if stream.read_exact(&mut body).is_err() {
+                return;
+            }
+            req.body = body;
+        }
+    }
+    lock(&shared.requests).push(req.clone());
     let handler = Arc::clone(&lock(&shared.http));
     respond(&mut stream, &handler(&req));
 }
@@ -728,6 +747,7 @@ impl Scene {
 pub(crate) fn timing() -> Timing {
     Timing {
         request: Duration::from_secs(5),
+        transcribe: Duration::from_secs(5),
         cli: Duration::from_secs(5),
         connect: Duration::from_secs(1),
         tick: Duration::from_millis(20),

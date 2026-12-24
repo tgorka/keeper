@@ -35,6 +35,48 @@ fn target(input: WindowInput) -> Result<WindowTarget, Fault> {
             detail: detail.to_owned(),
         })
     };
+    if let Some(run_id) = input.workflow_run_id {
+        if input.thread_id.is_some() || input.prompt.is_some() {
+            return invalid(
+                "workflowRunId",
+                "a workflow run target cannot also name a conversation or prompt",
+            );
+        }
+        if !valid_environment_id(&run_id) {
+            return invalid("workflowRunId", "not a workflow run id");
+        }
+        let question_id = match input.workflow_question_id {
+            Some(q) if !q.trim().is_empty() => {
+                if q.len() > ENVIRONMENT_ID_MAX || q.chars().any(|c| c.is_control()) {
+                    return invalid("workflowQuestionId", "not a question id");
+                }
+                Some(q.trim().to_owned())
+            }
+            _ => None,
+        };
+        return match input.environment_id {
+            Some(env) => {
+                if !valid_environment_id(&env) {
+                    return invalid("environmentId", "not an environment's id");
+                }
+                Ok(WindowTarget::LinkedWorkflow {
+                    environment_id: env,
+                    run_id,
+                    question_id,
+                })
+            }
+            None => Ok(WindowTarget::Workflow {
+                run_id,
+                question_id,
+            }),
+        };
+    }
+    if input.workflow_question_id.is_some() {
+        return invalid(
+            "workflowQuestionId",
+            "a question id needs a workflow run id",
+        );
+    }
     if let Some(id) = input.thread_id.as_deref() {
         if id.trim().is_empty() || id.chars().count() > THREAD_ID_MAX {
             return invalid("threadId", "not a conversation's id");

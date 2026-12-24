@@ -63,6 +63,9 @@ keeper-messages-api = { path = "../keeper-messages-api" }
 keeper-paths = { path = "../keeper-paths" }
 keeper-calendar = { path = "../keeper-calendar" }
 keeper-calendar-api = { path = "../keeper-calendar-api" }
+# The rooms module (CV/AD-10, story 6.3): multi-person, multi-agent domain rooms.
+keeper-rooms = { path = "../keeper-rooms" }
+keeper-rooms-api = { path = "../keeper-rooms-api" }
 keeper-settings-api = { path = "../keeper-settings-api" }
 keeper-ports = { path = "../keeper-ports" }
 # The OKF reader (`document_facts`): what a saved document says of itself.

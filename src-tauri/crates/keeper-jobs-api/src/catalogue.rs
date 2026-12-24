@@ -147,6 +147,10 @@ pub struct JobAnswer {
     pub note: Option<String>,
     /// Whether this device's person may cancel the job now.
     pub can_cancel: bool,
+    // As `keeper-jobs`' `WorkflowJobVm` has it; not spelled out, for a description stays short (B3).
+    /// A workflow run's step, question and result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// Where a command written on this device stands.
@@ -183,6 +187,9 @@ pub struct DomainJobsAnswer {
     /// Most recently submitted first.
     pub jobs: Vec<JobAnswer>,
     pub pending: Vec<PendingAnswer>,
+    /// Capabilities declared by runners in this domain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 /// A domain whose list could not be read.

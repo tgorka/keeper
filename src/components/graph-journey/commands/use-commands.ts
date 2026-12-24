@@ -32,6 +32,7 @@ export interface UseBarCommandsOptions {
   cypher: boolean;
   unfolded: boolean;
   shell?: JourneyCommandsShell;
+  getInput?(): HTMLInputElement | null;
   onText(text: string): void;
   onCancelSearch(): void;
   onOpenCypher(): void;
@@ -44,6 +45,7 @@ export interface BarCommandsState {
   onCompositionStart(): void;
   onCompositionEnd(): void;
   menu: ReactNode;
+  dictation: ReactNode;
 }
 
 export function useBarCommands(opts: UseBarCommandsOptions): BarCommandsState {
@@ -130,5 +132,9 @@ export function useBarCommands(opts: UseBarCommandsOptions): BarCommandsState {
       composing.current = false;
     },
     menu: rt !== null && snap !== null ? rt.renderCommandMenu(open, snap, actions) : null,
+    dictation:
+      rt !== null && snap !== null
+        ? rt.renderNixiDictation(unfolded && !cypher, text, snap, actions)
+        : null,
   };
 }

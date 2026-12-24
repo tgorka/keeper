@@ -345,6 +345,7 @@ impl Jobs {
         };
         let (jobs, claims) = self.rows()?;
         let directory = self.directory()?;
+        let capabilities = self.capabilities()?;
         let mut listed: Vec<&Job> = jobs.values().collect();
         listed.sort_by(|a, b| {
             b.submitted_at_ms
@@ -373,6 +374,7 @@ impl Jobs {
                 })
                 .collect(),
             pending,
+            capabilities,
         })
     }
 
@@ -660,6 +662,32 @@ impl Jobs {
         directory.clients = names("SELECT * FROM clients", "name")?;
         directory.actors = names("SELECT * FROM actors", "display_name")?;
         Ok(directory)
+    }
+
+    /// Capabilities declared by runners in this domain (`job_capabilities`).
+    fn capabilities(&self) -> Result<Vec<String>, JobsError> {
+        let domain = self.domain();
+        let mut set = std::collections::BTreeSet::new();
+        for row in self
+            .source
+            .replica
+            .query("SELECT * FROM job_capabilities", &[])?
+        {
+            if row.get("domain").and_then(Value::as_str) != Some(domain) {
+                continue;
+            }
+            let parsed: Option<Vec<String>> =
+                row.get("capabilities").and_then(|value| match value {
+                    Value::String(text) => serde_json::from_str(text).ok(),
+                    other => serde_json::from_value(other.clone()).ok(),
+                });
+            for cap in parsed.into_iter().flatten() {
+                if !cap.trim().is_empty() {
+                    set.insert(cap);
+                }
+            }
+        }
+        Ok(set.into_iter().collect())
     }
 }
 

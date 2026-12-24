@@ -15,7 +15,7 @@ import { coreClient, isCoreError } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import { wireSettingsSet } from "@/lib/ipc/client";
 import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
-import { companionSaid, companionSwitched, useCompanion } from "@/lib/stores/companion";
+import { companionSettingsSaid, companionSwitched, useCompanion } from "@/lib/stores/companion";
 import { hydratePinnedCompanion, usePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { CompanionKeep } from "./companion-keep";
@@ -59,8 +59,8 @@ export function CompanionSection({ open }: { open: boolean }) {
       const next = await coreClient().call("companion.settings", {});
       if (mine !== turn.current) return;
       setSettings(next);
-      // The place on the map hears of the switch and the connection from here.
-      companionSaid(next.status);
+      // The place on the map and any open chat hear of status and keeping choices from here.
+      companionSettingsSaid(next);
     } catch (raw: unknown) {
       if (mine !== turn.current) return;
       if (isAbsent(raw)) {

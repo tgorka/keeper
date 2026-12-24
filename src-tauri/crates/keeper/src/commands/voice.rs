@@ -1,4 +1,4 @@
-//! Voice turns, wake phrase, locale, permissions, voice event log, and voice hotkey commands.
+//! Voice turns, wake phrase, locale, permissions, voice event log, dictation, and voice hotkey commands.
 
 command_domain! {
     shared: [
@@ -15,6 +15,9 @@ command_domain! {
         voice_ipc::voice_wake_get,
         voice_ipc::voice_locale_set,
         voice_ipc::voice_authorize,
+        dictation_ipc::dictation_start,
+        dictation_ipc::dictation_stop,
+        dictation_ipc::dictation_cancel,
         voice_log::voice_events,
         voice_reach::voice_hotkey_get,
         voice_reach::voice_hotkey_set,
