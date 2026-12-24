@@ -28,7 +28,8 @@
     { "version": 16, "through": "0016_knowledge_graph_reviewers" },
     { "version": 17, "through": "0017_files_agent_writes" },
     { "version": 18, "through": "0018_knowledge_graph_generated" },
-    { "version": 19, "through": "0019_a2ui" }
+    { "version": 19, "through": "0019_a2ui" },
+    { "version": 20, "through": "0020_rooms_and_live_files" }
   ],
   "tables": [
     { "name": "actors", "scopes": ["dir:{dir}"] },
@@ -189,6 +190,25 @@
     {
       "name": "a2ui_actions",
       "scopes": [{ "pattern": "a2ui_owner:{a2ui_owner}", "column": "owner_actor" }]
+    },
+    {
+      "name": "rooms",
+      "scopes": [{ "pattern": "room:{room}", "column": "id" }]
+    },
+    {
+      "name": "room_members",
+      "scopes": [
+        { "pattern": "room:{room}", "column": "room_id" },
+        { "pattern": "room_member:{room_member}", "column": "actor_id" }
+      ]
+    },
+    {
+      "name": "room_messages",
+      "scopes": [{ "pattern": "room_page:{room_page}", "column": "page_key" }]
+    },
+    {
+      "name": "files_live",
+      "scopes": [{ "pattern": "files_live:{files_live}", "column": "live_key" }]
     }
   ],
   "subscriptions": [
@@ -217,6 +237,10 @@
     { "name": "jobsPage", "scopes": { "jobs_page": "{pageKey}" } },
     { "name": "jobsNodes", "scopes": { "jobs_nodes": "{database}" } },
     { "name": "filesFacts", "scopes": { "files_facts": "{factsKey}" } },
-    { "name": "a2uiOwn", "scopes": { "a2ui_owner": "{actorId}" } }
+    { "name": "a2uiOwn", "scopes": { "a2ui_owner": "{actorId}" } },
+    { "name": "room", "scopes": { "room": "{roomId}" } },
+    { "name": "roomMemberships", "scopes": { "room_member": "{actorId}" } },
+    { "name": "roomPage", "scopes": { "room_page": "{pageKey}" } },
+    { "name": "filesLive", "scopes": { "files_live": "{liveKey}" } }
   ]
 }
