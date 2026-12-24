@@ -1304,6 +1304,7 @@
   display: flex;
   flex: 1 1 0%;
   flex-direction: column;
+  min-width: 0;
   min-height: 12rem;
   overflow: auto;
   /* The file's own CSS stays inside this box (security review M5): layout and paint containment
@@ -1311,6 +1312,229 @@
      the breadcrumb, the close button or Back to river. */
   contain: layout paint;
   isolation: isolate;
+}
+
+.journey-viewer-split {
+  display: flex;
+  flex: 1 1 0%;
+  flex-direction: row;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.journey-comments-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 20rem;
+  max-width: 42%;
+  min-width: 15rem;
+  min-height: 0;
+  border-left: 1px solid var(--border);
+  background: var(--card);
+  color: var(--foreground);
+  font-size: 12.5px;
+}
+
+@container (max-width: 42rem) {
+  .journey-viewer-split {
+    flex-direction: column;
+  }
+  .journey-comments-panel {
+    flex: 0 0 auto;
+    max-width: 100%;
+    min-width: 0;
+    max-height: 45%;
+    border-left: 0;
+    border-top: 1px solid var(--border);
+  }
+}
+
+.journey-comments-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  font-weight: 600;
+}
+
+.journey-comments-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.journey-comments-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.25rem;
+  padding: 0 0.35rem;
+  border-radius: 999px;
+  background: var(--secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.journey-comments-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+
+.journey-comments-icon-btn:hover {
+  background: var(--secondary);
+  color: var(--foreground);
+}
+
+.journey-comments-icon-btn:focus-visible,
+.journey-comments-input:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.journey-comments-status,
+.journey-comments-error,
+.journey-comments-limit {
+  margin: 0;
+  padding: 0.4rem 0.75rem;
+  font-size: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.journey-comments-status {
+  background: var(--secondary);
+  color: var(--foreground);
+}
+
+.journey-comments-error {
+  background: color-mix(in srgb, var(--destructive) 12%, var(--background));
+  color: var(--destructive);
+}
+
+.journey-comments-limit {
+  border-top: 1px solid var(--border);
+  border-bottom: 0;
+  background: color-mix(in srgb, var(--held) 14%, var(--background));
+  color: var(--foreground);
+}
+
+.journey-comments-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.625rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--secondary) 45%, var(--card));
+}
+
+.journey-comments-anchor-row,
+.journey-comments-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.journey-comments-anchor {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  color: var(--muted-foreground);
+  overflow-wrap: anywhere;
+}
+
+.journey-comments-quote-label,
+.journey-comments-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+
+.journey-comments-quote {
+  margin: 0;
+  padding: 0.25rem 0.5rem;
+  border-left: 2px solid var(--border);
+  background: var(--secondary);
+  color: var(--muted-foreground);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 5.5rem;
+  overflow: auto;
+}
+
+.journey-comments-input {
+  width: 100%;
+  resize: vertical;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.4rem 0.5rem;
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 12.5px;
+}
+
+.journey-comments-composer-actions,
+.journey-comments-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.journey-comments-body {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow: auto;
+  padding: 0.5rem 0.75rem;
+}
+
+.journey-comments-empty {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+.journey-comments-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.journey-comments-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--background);
+}
+
+.journey-comments-note {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.journey-comments-foot {
+  padding: 0.5rem 0.75rem;
+  border-top: 1px solid var(--border);
+}
+
+.journey-comments-submit {
+  flex: 1 1 auto;
+  justify-content: center;
 }
 
 .journey-viewer-link {

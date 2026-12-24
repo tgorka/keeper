@@ -10776,13 +10776,58 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     window.close();
     return null;
   },
-  // CO/AD-4 / Story 2.3: the browser rig has no companion window; it checks linked refusals and says it opened.
+  // CO/AD-4, CV/AD-9 (stories 1.4, 2.1): the browser rig has no companion window; accept
+  // `{ threadId?, environmentId?, prompt? }`, enforce the 8,000-byte prompt cap, and show the unsent draft.
   companion_open: (payload) => {
+    const prompt = typeof payload.prompt === "string" ? payload.prompt : undefined;
+    if (prompt !== undefined && new TextEncoder().encode(prompt).byteLength > 8_000) {
+      return Promise.reject({
+        code: "INVALID_ARGUMENT",
+        reason: "prompt",
+        message: "longer than a conversation's text may be here",
+        retryable: false,
+      });
+    }
     const refusal = checkMockLinkedRefusal(
       typeof payload.environmentId === "string" ? payload.environmentId : null,
     );
     if (refusal !== null) return Promise.reject(refusal);
     console.info("[mock-shell] the companion window opens at", payload);
+    const record = {
+      threadId: typeof payload.threadId === "string" ? payload.threadId : undefined,
+      prompt,
+    };
+    const holder = window as Window & { __keeperMockCompanionOpens?: (typeof record)[] };
+    holder.__keeperMockCompanionOpens = [...(holder.__keeperMockCompanionOpens ?? []), record];
+    if (prompt !== undefined && typeof document !== "undefined") {
+      const existing = document.getElementById("keeper-mock-companion-draft");
+      existing?.remove();
+      const box = document.createElement("aside");
+      box.id = "keeper-mock-companion-draft";
+      box.setAttribute("aria-label", "Mock companion draft");
+      box.style.cssText =
+        "position:fixed;right:16px;bottom:16px;z-index:9999;max-width:440px;max-height:45vh;overflow:auto;padding:12px 14px;border:1px solid var(--border,#444);border-radius:10px;background:var(--card,#18181b);color:var(--foreground,#f4f4f5);box-shadow:0 12px 32px rgba(0,0,0,0.45);font:12px/1.45 ui-sans-serif,system-ui,sans-serif;";
+      const head = document.createElement("div");
+      head.style.cssText =
+        "display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;font-weight:600;";
+      const title = document.createElement("span");
+      title.textContent = record.threadId
+        ? `Companion draft (thread ${record.threadId}, unsent)`
+        : "Companion draft (new chat, unsent)";
+      const close = document.createElement("button");
+      close.type = "button";
+      close.textContent = "Dismiss";
+      close.style.cssText =
+        "padding:2px 8px;border:1px solid var(--border,#555);border-radius:6px;background:var(--secondary,#27272a);color:inherit;cursor:pointer;font-size:11px;";
+      close.onclick = () => box.remove();
+      head.append(title, close);
+      const pre = document.createElement("pre");
+      pre.style.cssText =
+        "margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:11.5px/1.4 ui-monospace,monospace;";
+      pre.textContent = prompt;
+      box.append(head, pre);
+      document.body.append(box);
+    }
     return true;
   },
   companion_pinned_get: () => mockPinnedConversation,
