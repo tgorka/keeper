@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 
-use matrix_sdk::ruma::OwnedUserId;
+use crate::agents::id::OwnedUserId;
 
 use crate::agents::agentd::DrivePin;
 use crate::agents::drive::DriveDecl;

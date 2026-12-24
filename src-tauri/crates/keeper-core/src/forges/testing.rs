@@ -224,9 +224,8 @@ impl Platform for FakePlatform {
     }
 }
 
-/// The sources of keeper-core without their tests, each by its path below `src`:
-/// what a rule every one of them is to keep is read from.
-pub fn sources() -> Vec<(String, String)> {
+/// The non-test `.rs` sources under `root`, each labeled `<prefix>/<rel>`.
+pub fn sources_in(root: &Path, prefix: &str) -> Vec<(String, String)> {
     fn below(at: &Path, found: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(at).expect("the sources").flatten() {
             let path = entry.path();
@@ -237,17 +236,31 @@ pub fn sources() -> Vec<(String, String)> {
             }
         }
     }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
-    below(&root, &mut files);
-    let named = files.into_iter().filter_map(|file| {
-        let name = file.strip_prefix(&root).ok()?.to_string_lossy();
-        let test = name.ends_with("tests.rs") || name.contains("tests/");
-        let text = std::fs::read_to_string(&file).ok().filter(|_| !test)?;
-        let code = text.split("mod tests {").next().unwrap_or_default();
-        Some((name.into_owned(), code.to_owned()))
-    });
-    named.collect()
+    below(root, &mut files);
+    files
+        .into_iter()
+        .filter_map(|file| {
+            let name = file.strip_prefix(root).ok()?.to_string_lossy();
+            let test =
+                name.ends_with("tests.rs") || name.contains("tests/") || name == "testing.rs";
+            let text = std::fs::read_to_string(&file).ok().filter(|_| !test)?;
+            let code = text.split("mod tests {").next().unwrap_or_default();
+            let label = if prefix.is_empty() {
+                name.into_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            Some((label, code.to_owned()))
+        })
+        .collect()
+}
+
+/// The sources of keeper-core without their tests, each by its path below `src`:
+/// what a rule every one of them is to keep is read from.
+pub fn sources() -> Vec<(String, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    sources_in(&root, "")
 }
 
 /// An account whose access token is fresh in `p`'s keychain, so

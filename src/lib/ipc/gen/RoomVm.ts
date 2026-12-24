@@ -70,7 +70,7 @@ isSpace: boolean,
 /**
  * The bridged-Network label for this room (Story 4.6, FR-24), resolved from
  * the room's MSC2346 `m.bridge` (or legacy `uk.half-shot.bridge`) state via
- * [`crate::bridge::room_bridge_network`] — "Telegram", "WhatsApp", "Signal", …
+ * `keeper_matrix::bridge::room_bridge_network` — "Telegram", "WhatsApp", "Signal", …
  * `None` for a native Matrix room (no bridge state); it then shows no badge and
  * is excluded from the distinct-Networks list. Copied through to
  * [`InboxRoomVm`] and used both for the avatar Network badge and the ephemeral
@@ -80,7 +80,7 @@ network: string | null,
 /**
  * The room's stable bridge `network_id` — the machine `protocol.id` (Story 6.5,
  * FR-28), resolved from the room's MSC2346 `m.bridge` state via
- * [`crate::bridge::room_bridge_protocol_id`] (e.g. `"whatsapp"`, `"telegram"`).
+ * `keeper_matrix::bridge::room_bridge_protocol_id` (e.g. `"whatsapp"`, `"telegram"`).
  * Distinct from the display `network` label: this is the join key that matches a
  * room to an unhealthy bridge session on `(account_id, network_id)`. `None` for a
  * native Matrix room (no bridge state). Copied through to [`InboxRoomVm`]. Never

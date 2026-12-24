@@ -601,11 +601,11 @@ pub fn archive_db_path(data_dir: &Path) -> PathBuf {
 /// `m.new_content.body` when present, else the top-level `body`, else the empty
 /// string (Story 5.2/5.3). Never panics on malformed JSON.
 ///
-/// The single body extractor shared by [`crate::account::build_archive_event`] at
+/// The single body extractor shared by `keeper_matrix::account::build_archive_event` at
 /// ingest, the edit-history version mapping, and the Story 5.3 migration backfill —
 /// one implementation, no drift. The empty string marks a genuinely text-less row
 /// (never indexed); `NULL` in the `body` column means "not yet backfilled".
-pub(crate) fn display_body_from_content(content_json: &str) -> String {
+pub fn display_body_from_content(content_json: &str) -> String {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(content_json) else {
         return String::new();
     };

@@ -749,7 +749,7 @@ mod tests {
         assert_eq!(
             kvm[0].readers,
             Readers::Only(
-                [matrix_sdk::ruma::OwnedUserId::try_from("@tgorka:example.org").expect("id")]
+                [crate::agents::id::OwnedUserId::try_from("@tgorka:example.org").expect("id")]
                     .into_iter()
                     .collect()
             )
@@ -999,8 +999,8 @@ mod tests {
     /// readers; a call is a send to them.
     #[test]
     fn a_server_is_read_by_its_readers() {
-        let tgorka = matrix_sdk::ruma::OwnedUserId::try_from("@tgorka:example.org").expect("id");
-        let marta = matrix_sdk::ruma::OwnedUserId::try_from("@marta:example.org").expect("id");
+        let tgorka = crate::agents::id::OwnedUserId::try_from("@tgorka:example.org").expect("id");
+        let marta = crate::agents::id::OwnedUserId::try_from("@marta:example.org").expect("id");
         let session = Label {
             readers: Readers::Only([tgorka.clone(), marta].into()),
             integrity: Integrity::Owner,

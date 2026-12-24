@@ -181,9 +181,9 @@ pub enum LastingSecret {
 impl LastingSecret {
     /// Which lasting secret a keychain key holds, if any.
     pub fn of_key(key: &str) -> Option<Self> {
-        if key.starts_with(crate::auth::STORE_PASSPHRASE_KEY_PREFIX) {
+        if key.starts_with(crate::platform::STORE_PASSPHRASE_KEY_PREFIX) {
             Some(Self::StorePassphrase)
-        } else if key.starts_with(crate::account::RECOVERY_KEY_KEY_PREFIX) {
+        } else if key.starts_with(crate::platform::RECOVERY_KEY_KEY_PREFIX) {
             Some(Self::RecoveryKey)
         } else {
             None
@@ -561,8 +561,9 @@ mod tests {
 
     #[test]
     fn only_the_passphrase_and_the_recovery_key_must_outlive_the_session() {
-        use crate::account::recovery_key_keychain_key;
-        use crate::auth::{session_keychain_key, store_passphrase_keychain_key};
+        use crate::platform::{
+            recovery_key_keychain_key, session_keychain_key, store_passphrase_keychain_key,
+        };
         assert_eq!(
             LastingSecret::of_key(&store_passphrase_keychain_key("01A")),
             Some(LastingSecret::StorePassphrase)

@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::drive::{DriveFolder, DriveHistory, DriveRevision};
 use keeper_core::agents::agentd::DrivePin;
+use keeper_core::agents::id::{OwnedRoomId, OwnedUserId};
 use keeper_core::agents::label::{
     Integrity, Label, LabelBody, LabelCause, LabelCauseKind, Readers,
 };
@@ -13,7 +14,6 @@ use keeper_core::agents::log::{HostSlug, LineBody, LogLine, LINE_VERSION};
 use keeper_core::agents::session::{compose_session_agent_toml, SessionAgent, SessionKind};
 use keeper_core::sessions::offer::{ChoiceVm, NoteIntentVm, PanelIntentVm};
 use keeper_core::sessions::promote::PromoteState;
-use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId};
 
 use super::*;
 

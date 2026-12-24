@@ -15,7 +15,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
-use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId};
+use crate::agents::id::{OwnedRoomId, OwnedUserId};
 use serde::Deserialize;
 
 use crate::agents::drive;

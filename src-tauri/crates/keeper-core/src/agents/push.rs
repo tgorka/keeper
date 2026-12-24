@@ -15,15 +15,27 @@
 //! [`crate::hq::push`]); this module keeps the words and the notification
 //! categories those pushes share. The Matrix pusher the phone registered on
 //! each account for the agents' Matrix rooms is gone with them (108.2): what
-//! is kept of it is its *removal* ([`remove`]), for one release (DW-E108-1),
-//! so a phone upgraded from 0.10.x takes its pusher off every account.
+//! is kept of it is its *removal* (`keeper_matrix::account::remove_pusher`), for
+//! one release (DW-E108-1), so a phone upgraded from 0.10.x takes its pusher
+//! off every account.
 
-/// A pusher's identity on a homeserver — what [`remove`] and a sign-out
-/// remove by — named for the shell, which has no `matrix-sdk` of its own.
-pub use matrix_sdk::ruma::api::client::push::PusherIds;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
+
+/// A pusher's identity on a homeserver — what sign-out and pusher removal
+/// delete by — plain strings so `keeper-core` and the shell need no `matrix-sdk`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PusherIds {
+    pub pushkey: String,
+    pub app_id: String,
+}
+
+impl PusherIds {
+    pub fn new(pushkey: String, app_id: String) -> Self {
+        Self { pushkey, app_id }
+    }
+}
 
 /// The path every Matrix push gateway answers at (Push Gateway API,
 /// `POST /_matrix/push/v1/notify`), and the only one a pusher may name.
@@ -567,28 +579,14 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// The pusher's identity on the homeserver: the token as Sygnal reads an
 /// APNs pushkey (base64) and the environment's app — what the iPhone
-/// registered before 108.2, and what [`remove`] takes off.
-pub fn pusher_ids(
-    environment: ApnsEnvironment,
-    token: &[u8],
-) -> matrix_sdk::ruma::api::client::push::PusherIds {
+/// registered before 108.2, and what `keeper_matrix::account::remove_pusher`
+/// takes off.
+pub fn pusher_ids(environment: ApnsEnvironment, token: &[u8]) -> PusherIds {
     use base64::Engine as _;
-    matrix_sdk::ruma::api::client::push::PusherIds::new(
+    PusherIds::new(
         base64::engine::general_purpose::STANDARD.encode(token),
         environment.app_id().to_owned(),
     )
-}
-
-/// Take the pusher `ids` names off `client`'s account (DW-E108-1): the
-/// phone registered one for the agents' Matrix rooms before 108.2, and a
-/// phone upgraded from such a build removes it from each account once. A
-/// pusher the homeserver does not hold is no error there.
-pub async fn remove(
-    client: &matrix_sdk::Client,
-    ids: matrix_sdk::ruma::api::client::push::PusherIds,
-) -> Result<(), matrix_sdk::Error> {
-    client.pusher().delete(ids).await?;
-    Ok(())
 }
 
 /// The tier as a notification says it.

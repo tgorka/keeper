@@ -14,12 +14,9 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Datelike, FixedOffset, Local, TimeZone, Timelike};
-use keeper_core::account::{AccountManager, Answers};
 use keeper_core::archive::recordings::{
     fallback_session_id, relative_session_path, DurabilityProbe, RecordingRow, RecordingSegmentRow,
 };
-use keeper_core::auth;
-use keeper_core::auth::BeeperFlowRegistry;
 use keeper_core::demo::snapshot_then_diff;
 use keeper_core::egress::{compute_egress, EGRESS_RELEASE_CHECK_ENDPOINT, EGRESS_UPDATE_ENDPOINT};
 use keeper_core::error::{
@@ -65,6 +62,9 @@ use keeper_core::vm::{
     RemoteDraftVm, ResolveSupportVm, RoomListBatch, ScreenRecordingAccess, SearchFilterVm,
     SearchHitVm, SpacesSnapshot, TccPermission, TimelineBatch, TypingBatch, VerificationFlowVm,
 };
+use keeper_matrix::account::{AccountManager, Answers};
+use keeper_matrix::auth;
+use keeper_matrix::auth::BeeperFlowRegistry;
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::State;
@@ -1355,7 +1355,7 @@ impl DesktopBbctlRunner {
     }
 }
 
-impl keeper_core::bridges::bbctl::BbctlRunner for DesktopBbctlRunner {
+impl keeper_matrix::bridges::bbctl::BbctlRunner for DesktopBbctlRunner {
     fn is_available(&self) -> bool {
         self.platform.sidecar_path(BBCTL_SIDECAR_NAME).is_ok()
     }
@@ -1363,9 +1363,9 @@ impl keeper_core::bridges::bbctl::BbctlRunner for DesktopBbctlRunner {
     async fn run(
         &self,
         args: Vec<String>,
-        mut on_line: Box<dyn FnMut(&str) -> keeper_core::bridges::bbctl::LineControl + Send>,
-    ) -> Result<keeper_core::bridges::bbctl::BbctlRunExit, BridgeError> {
-        use keeper_core::bridges::bbctl::{BbctlRunExit, LineControl};
+        mut on_line: Box<dyn FnMut(&str) -> keeper_matrix::bridges::bbctl::LineControl + Send>,
+    ) -> Result<keeper_matrix::bridges::bbctl::BbctlRunExit, BridgeError> {
+        use keeper_matrix::bridges::bbctl::{BbctlRunExit, LineControl};
         use tokio::io::{AsyncBufReadExt, BufReader};
 
         let path = self
@@ -2053,7 +2053,7 @@ pub fn config_layers() -> Result<ConfigLayersVm, IpcError> {
 /// (non-retriable) so the Bridges view can show an error state.
 #[tauri::command]
 pub fn bridge_catalog() -> Result<Vec<BridgeNetworkVm>, IpcError> {
-    keeper_core::bridges::catalog().map_err(|e| to_ipc_error(e.into()))
+    keeper_matrix::bridges::catalog().map_err(|e| to_ipc_error(e.into()))
 }
 
 /// Run zero-config, per-Account bridge discovery (Story 6.2, FR-25, AD-16). A
@@ -2082,7 +2082,7 @@ pub async fn bridge_discover(
 
 /// Start a native bridge login for `network_id` (Story 6.3, FR-26, AD-16).
 ///
-/// Connects the [`Provisioning`](keeper_core::bridges::transport::provisioning) transport
+/// Connects the [`Provisioning`](keeper_matrix::bridges::transport::provisioning) transport
 /// (a data-driven base-URL probe authenticated with the account's Matrix access token as
 /// Bearer — the token is read in Rust and never crosses IPC), then streams a
 /// [`BridgeLoginVm`] state machine (choosing method → waiting → QR / code entry →
@@ -2181,7 +2181,7 @@ pub async fn bbctl_run_start(
         .map_err(to_ipc_error)?;
 
     let runner = DesktopBbctlRunner::new(state.platform.clone());
-    let sink: keeper_core::bridges::bbctl::BbctlSink =
+    let sink: keeper_matrix::bridges::bbctl::BbctlSink =
         Box::new(move |vm: BbctlProgressVm| channel.send(vm).is_ok());
 
     let registry = state.bbctl_runs.clone();
@@ -2196,7 +2196,7 @@ pub async fn bbctl_run_start(
     // start always dedupes and a fast-terminating task cannot leak a resident handle.
     registry.start(&account_id, &network_id, session_id, move || {
         tokio::spawn(async move {
-            keeper_core::bridges::bbctl::run_self_hosted(
+            keeper_matrix::bridges::bbctl::run_self_hosted(
                 &runner,
                 &network_owned,
                 &bbctl_name,
@@ -2728,7 +2728,7 @@ pub async fn list_pending_drafts(
 ///
 /// `address` is the room's as a program's draft names it (D-53), `None` for the
 /// person's own: the send is refused unless the address still leads to that room on
-/// that account ([`send_drafted`](keeper_core::account::AccountManager::send_drafted)).
+/// that account ([`send_drafted`](keeper_matrix::account::AccountManager::send_drafted)).
 #[tauri::command]
 pub async fn approve_draft(
     state: State<'_, AppState>,
@@ -3618,7 +3618,7 @@ pub async fn send_text(
             &room_id,
             view,
             &body,
-            keeper_core::send::MessageKind::Text,
+            keeper_core::registry::MessageKind::Text,
             line.as_deref().unwrap_or(&body),
         )
         .await
@@ -3647,7 +3647,7 @@ pub async fn send_emote(
             &room_id,
             view,
             &body,
-            keeper_core::send::MessageKind::Emote,
+            keeper_core::registry::MessageKind::Emote,
             &line,
         )
         .await
@@ -5122,7 +5122,7 @@ pub fn incognito_get(
 }
 
 /// Read the "message previews" toggle (Story 10.1). Returns the in-memory
-/// [`NotifyConfig`](keeper_core::notify::NotifyConfig) value (seeded from the persisted
+/// [`NotifyConfig`](keeper_matrix::notify::NotifyConfig) value (seeded from the persisted
 /// registry at startup; default on). Infallible — reads process state, never fails.
 #[tauri::command]
 pub fn notify_get_preview_enabled(state: State<'_, AppState>) -> Result<bool, IpcError> {
@@ -5260,7 +5260,7 @@ pub async fn unifiedpush_confirm(
 }
 
 /// Read the global Do-Not-Disturb switch (Story 10.2). Returns the in-memory
-/// [`NotifyConfig`](keeper_core::notify::NotifyConfig) value (seeded from the persisted
+/// [`NotifyConfig`](keeper_matrix::notify::NotifyConfig) value (seeded from the persisted
 /// registry at startup; default off). Infallible — reads process state, never fails.
 #[tauri::command]
 pub fn dnd_get_global(state: State<'_, AppState>) -> Result<bool, IpcError> {
@@ -5304,7 +5304,7 @@ pub fn network_mute_set(
 }
 
 /// Read the dock-badge mode (Story 10.3, FR-53). Returns the in-memory
-/// [`BadgeConfig`](keeper_core::badge::BadgeConfig) value (seeded from the persisted
+/// [`BadgeConfig`](keeper_matrix::badge::BadgeConfig) value (seeded from the persisted
 /// registry at startup; default `all`). Infallible — reads process state, never fails.
 #[tauri::command]
 pub fn dock_badge_mode_get(state: State<'_, AppState>) -> Result<DockBadgeMode, IpcError> {
@@ -5722,13 +5722,13 @@ fn fold_recording_event(
     // exactly once per fault onset, exactly once per warning onset. Bypasses
     // DND / per-Network mute inside the entry itself (see keeper-core::notify).
     if let Some(reason) = fault_onset {
-        keeper_core::notify::notify_recording_fault(platform, &reason);
+        keeper_core::recording::notify_recording_fault(platform, &reason);
     }
     if let Some(message) = warning_onset {
         if waits {
-            keeper_core::notify::notify_recording_paused(platform, &message);
+            keeper_core::recording::notify_recording_paused(platform, &message);
         } else {
-            keeper_core::notify::notify_recording_warning(platform, &message);
+            keeper_core::recording::notify_recording_warning(platform, &message);
         }
     }
     true
@@ -5769,7 +5769,7 @@ fn fail_recording_snapshot(
         }
     };
     if let Some(reason) = fault_onset {
-        keeper_core::notify::notify_recording_fault(platform, &reason);
+        keeper_core::recording::notify_recording_fault(platform, &reason);
     }
 }
 
@@ -5813,10 +5813,10 @@ fn apply_disk_guard_action(
     // recording is still running" (true for a warn, a lie for the stop), so the
     // hard-floor stop uses the dedicated `notify_recording_stopped` entry.
     if stop {
-        keeper_core::notify::notify_recording_stopped(platform, &message);
+        keeper_core::recording::notify_recording_stopped(platform, &message);
         request_stop();
     } else {
-        keeper_core::notify::notify_recording_warning(platform, &message);
+        keeper_core::recording::notify_recording_warning(platform, &message);
     }
 }
 
@@ -12391,7 +12391,7 @@ pub async fn release_receipt(
 /// [`to_ipc_error`] to `internal`.
 #[tauri::command]
 pub fn coupling_caveats() -> Result<Vec<CouplingCaveatVm>, IpcError> {
-    keeper_core::bridges::coupling_caveats_catalog().map_err(|e| to_ipc_error(e.into()))
+    keeper_matrix::bridges::coupling_caveats_catalog().map_err(|e| to_ipc_error(e.into()))
 }
 
 /// Back-paginate the open room's timeline (Story 3.9, pagination). Delegates to the
@@ -12685,7 +12685,7 @@ pub async fn inbox_unsubscribe(
 #[tauri::command]
 pub async fn old_agent_rooms_get(
     state: State<'_, AppState>,
-) -> Result<keeper_core::old_agent_rooms::OldAgentRoomsVm, IpcError> {
+) -> Result<keeper_matrix::old_agent_rooms::OldAgentRoomsVm, IpcError> {
     Ok(state.accounts.old_agent_rooms().await)
 }
 
@@ -12695,7 +12695,7 @@ pub async fn old_agent_rooms_get(
 #[tauri::command]
 pub async fn old_agent_rooms_leave(
     state: State<'_, AppState>,
-) -> Result<keeper_core::old_agent_rooms::OldAgentRoomsVm, IpcError> {
+) -> Result<keeper_matrix::old_agent_rooms::OldAgentRoomsVm, IpcError> {
     Ok(state.accounts.leave_old_agent_rooms().await)
 }
 

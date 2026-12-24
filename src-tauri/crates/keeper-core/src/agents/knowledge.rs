@@ -78,7 +78,7 @@ pub fn signer_of(actor: &str) -> Option<(&str, &str)> {
 /// The localpart a person's review is signed with (`human:<localpart>`),
 /// from their Matrix user id; `None` for a string that is not one.
 pub fn reviewer(user_id: &str) -> Option<String> {
-    <&matrix_sdk::ruma::UserId>::try_from(user_id)
+    crate::agents::id::UserId::parse(user_id)
         .ok()
         .map(|user| user.localpart().to_owned())
 }

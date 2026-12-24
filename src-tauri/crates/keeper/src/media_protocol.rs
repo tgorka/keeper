@@ -34,7 +34,7 @@
 //! copy. The droppable *decoded-image* memory lives in the WKWebView renderer,
 //! not here; the frontend sheds it on background by dropping image `src`.
 
-use keeper_core::media::{parse_media_url, MediaBytes, MediaHandle};
+use keeper_matrix::media::{parse_media_url, MediaBytes, MediaHandle};
 use tauri::http::{header, Request, Response, StatusCode};
 use tauri::{AppHandle, Manager, Runtime, UriSchemeResponder};
 

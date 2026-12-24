@@ -5,7 +5,7 @@
 //! a `std::sync::Mutex<HashMap>`, and `url` parsing. The `keeper` (Tauri) shell
 //! owns the deep-link plugin and forwards each incoming `dev.tgorka.keeper:/oauth/callback`
 //! URL here via [`OAuthFlowRegistry::resolve`]; the OIDC `AuthProvider` in
-//! [`crate::auth`] registers a pending flow keyed by the OAuth `state` and awaits
+//! `keeper_matrix::auth` registers a pending flow keyed by the OAuth `state` and awaits
 //! its [`OAuthCallback`].
 //!
 //! Callbacks are matched to their flow by the OAuth `state` query parameter; a
@@ -21,10 +21,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use matrix_sdk::authentication::oauth::registration::{
-    ApplicationType, ClientMetadata, Localized, OAuthGrantType,
-};
-use matrix_sdk::authentication::oauth::ClientRegistrationData;
 use tokio::sync::{mpsc, oneshot, watch};
 use url::Url;
 
@@ -35,12 +31,6 @@ use crate::error::CoreError;
 /// reversed (and the app's bundle id), which is what homeservers that validate
 /// native redirects (Tuwunel, MAS) require.
 pub const REDIRECT_URI: &str = "dev.tgorka.keeper:/oauth/callback";
-
-/// The client's home-page URL, advertised during dynamic client registration.
-const CLIENT_URI: &str = "https://keeper.tgorka.dev/";
-
-/// Human-readable client name presented to the user on the consent screen.
-const CLIENT_NAME: &str = "keeper";
 
 /// How long one request a sign-in makes before any browser opens may go
 /// unanswered: each discovery request, and for Matrix each request of the
@@ -454,33 +444,6 @@ pub fn redirect_uri() -> Result<Url, CoreError> {
         .map_err(|e| CoreError::Internal(format!("invalid OAuth redirect URI: {e}")))
 }
 
-/// Build the dynamic client-registration metadata for keeper as a public native
-/// client (RFC 7591 automatic registration).
-///
-/// `ApplicationType::Native`, a single `AuthorizationCode` grant with the
-/// `dev.tgorka.keeper:/oauth/callback` redirect, the required `client_uri`, and a
-/// `client_name`. The SDK's serializer forces `token_endpoint_auth_method:
-/// "none"` and adds `refresh_token` + `response_types: ["code"]`, so no
-/// confidential secret is ever embedded.
-pub fn registration_data() -> Result<ClientRegistrationData, CoreError> {
-    let redirect = redirect_uri()?;
-    let client_uri = Url::parse(CLIENT_URI)
-        .map_err(|e| CoreError::Internal(format!("invalid OAuth client URI: {e}")))?;
-
-    let mut metadata = ClientMetadata::new(
-        ApplicationType::Native,
-        vec![OAuthGrantType::AuthorizationCode {
-            redirect_uris: vec![redirect],
-        }],
-        Localized::new(client_uri, []),
-    );
-    metadata.client_name = Some(Localized::new(CLIENT_NAME.to_owned(), []));
-
-    let raw = matrix_sdk::ruma::serde::Raw::new(&metadata)
-        .map_err(|e| CoreError::Internal(format!("could not serialize client metadata: {e}")))?;
-    Ok(ClientRegistrationData::from(raw))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -680,41 +643,6 @@ mod tests {
         assert!(!registry.resolve("dev.tgorka.keeper:/oauth/callback?code=x&state=leak"));
         // Idempotent: removing an already-absent state is a harmless no-op.
         registry.remove("leak");
-    }
-
-    /// The registration metadata is a native app with exactly the keeper
-    /// redirect URI, a public (`none`) client, and the keeper client name.
-    ///
-    /// `ClientMetadata` is serialize-only (it round-trips into a
-    /// `ClientMetadataSerializeHelper`), so we assert against the serialized JSON
-    /// held in the `Raw` rather than deserializing back.
-    #[test]
-    fn registration_metadata_is_native_with_exact_redirect() {
-        let data = registration_data().expect("build registration data");
-        let json: serde_json::Value =
-            serde_json::from_str(data.metadata.json().get()).expect("metadata is valid JSON");
-
-        assert_eq!(
-            json.get("application_type").and_then(|v| v.as_str()),
-            Some("native"),
-            "must register as a native app"
-        );
-        let redirects = json
-            .get("redirect_uris")
-            .and_then(|v| v.as_array())
-            .expect("redirect_uris array present");
-        assert_eq!(redirects.len(), 1);
-        assert_eq!(redirects[0].as_str(), Some(REDIRECT_URI));
-        assert_eq!(
-            json.get("token_endpoint_auth_method")
-                .and_then(|v| v.as_str()),
-            Some("none"),
-            "public client: no confidential secret"
-        );
-        assert_eq!(
-            json.get("client_name").and_then(|v| v.as_str()),
-            Some(CLIENT_NAME)
-        );
     }
 
     #[test]

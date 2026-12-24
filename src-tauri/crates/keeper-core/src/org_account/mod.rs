@@ -2,7 +2,7 @@
 //! general credential, plus a per-person config repository synced to every
 //! device.
 //!
-//! Named `org_account` because [`crate::account`] is the Matrix account
+//! Named `org_account` because `keeper_matrix::account` is the Matrix account
 //! supervisor. Everything here is platform-free: the descriptor and its store
 //! ([`descriptor`]), the claim rules ([`claims`]), the repository layout plans
 //! ([`layout`]), the synced preferences ([`settings_sync`]) and offers

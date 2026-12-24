@@ -1039,7 +1039,7 @@ fn ensure_incognito_column(conn: &Connection) -> Result<(), CoreError> {
 ///
 /// Idempotent and non-destructive, exactly like [`ensure_hue_index_column`]. A
 /// row held before the columns existed keeps `NULL` in both, which reads as
-/// text — the only kind there was ([`crate::send::MessageKind::from_stored`]) —
+/// text — the only kind there was ([`MessageKind::from_stored`]) —
 /// typed as its body, which is what a line was then.
 fn ensure_outbox_columns(conn: &Connection) -> Result<(), CoreError> {
     let mut stmt = conn
@@ -3851,6 +3851,42 @@ pub fn set_sync_git_path(data_dir: &Path, path: &str) -> Result<(), CoreError> {
     set_setting(data_dir, SYNC_GIT_PATH_KEY, path)
 }
 
+/// What a new message is (Story 100.5): ordinary text, or an action — the
+/// `m.emote` a `/me` line sends.
+///
+/// **Not a trigger.** It says what the content is, never who caused the send:
+/// a `/me` from the composer is still `SendTrigger::ComposerSend`, held for
+/// Undo-Send like any composer send (the kind travels with the held row), and
+/// the AD-13 accounting of `SendTrigger` is unchanged by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MessageKind {
+    /// An ordinary `m.text` message.
+    #[default]
+    Text,
+    /// An action, `m.emote` ("* Ana waves").
+    Emote,
+}
+
+impl MessageKind {
+    /// How a held row stores the kind (`outbox.kind`).
+    pub fn as_stored(self) -> &'static str {
+        match self {
+            MessageKind::Text => "text",
+            MessageKind::Emote => "emote",
+        }
+    }
+
+    /// The kind a held row stored. A row written before the column existed
+    /// (`NULL`) is text, which is the only kind that existed then; a value this
+    /// build does not know is text too, so a held message is never dropped.
+    pub fn from_stored(stored: Option<&str>) -> Self {
+        match stored {
+            Some("emote") => MessageKind::Emote,
+            _ => MessageKind::Text,
+        }
+    }
+}
+
 /// A single held-send row from the `outbox` table (Story 8.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxRow {
@@ -3867,7 +3903,7 @@ pub struct OutboxRow {
     /// When the hold elapses and the row must dispatch, in ms since the Unix epoch.
     pub dispatch_at_ts: i64,
     /// What the held message is: text, or a `/me` action (Story 100.5).
-    pub kind: crate::send::MessageKind,
+    pub kind: MessageKind,
     /// The composer line the person typed to make it — `/me waves`, `//etc`
     /// — or `None` for a row held before keeper kept it (Story 100.5, R393).
     pub line: Option<String>,
@@ -3969,7 +4005,7 @@ pub fn insert_outbox(
     account_id: &str,
     room_id: &str,
     body: &str,
-    kind: crate::send::MessageKind,
+    kind: MessageKind,
     line: &str,
     held_at_ts: i64,
     dispatch_at_ts: i64,
@@ -4289,7 +4325,7 @@ fn map_outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRow> {
         body: r.get(3)?,
         held_at_ts: r.get(4)?,
         dispatch_at_ts: r.get(5)?,
-        kind: crate::send::MessageKind::from_stored(r.get::<_, Option<String>>(6)?.as_deref()),
+        kind: MessageKind::from_stored(r.get::<_, Option<String>>(6)?.as_deref()),
         line: r.get(7)?,
         reply_to,
         attachment,
@@ -4574,7 +4610,6 @@ pub fn get_account(data_dir: &Path, account_id: &str) -> Result<Option<AccountRo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::send::MessageKind;
 
     /// R10914-06: a mode the same source holds wins over the old switches in
     /// any order — not only because today's callers sort `agents.show_*`
@@ -5153,8 +5188,16 @@ mod tests {
             "agents/index.rs",       // an index made of a zone's own files
             "notes/search_index.rs", // an index made of a drive's own notes
         ];
+        let mut sources = crate::forges::testing::sources();
+        let matrix_src =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../keeper-matrix/src");
+        assert!(matrix_src.is_dir(), "expected {}", matrix_src.display());
+        sources.extend(crate::forges::testing::sources_in(
+            &matrix_src,
+            "keeper-matrix",
+        ));
         let mut writers = 0;
-        for (name, code) in crate::forges::testing::sources() {
+        for (name, code) in sources {
             if !code.contains("Connection::open(") || OTHERS.contains(&&*name) {
                 continue;
             }

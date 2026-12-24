@@ -1,0 +1,42 @@
+[package]
+name = "keeper-matrix"
+description = "Keeper Matrix layer — SDK client, sync, auth, bridges, timeline, send, and signals"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+keeper-core = { path = "../keeper-core" }
+matrix-sdk = { workspace = true }
+matrix-sdk-ui = { workspace = true }
+matrix-sdk-crypto = { workspace = true }
+qrcode = { workspace = true }
+futures-util = { workspace = true }
+url = { workspace = true }
+percent-encoding = { workspace = true }
+mime = { workspace = true }
+mime_guess = { workspace = true }
+reqwest = { workspace = true }
+ulid = { workspace = true }
+rand = "0.8"
+serde = { workspace = true }
+serde_json = { workspace = true }
+ts-rs = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# The timeline tests' event-cache store that can pause a page under the
+# cache's lock: the `EventCacheStore` trait and its in-memory store, which
+# `matrix-sdk` does not re-export. Already in the tree through it.
+matrix-sdk-base = "0.20.1"
+rusqlite = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["net", "test-util"] }
+tracing-subscriber = { workspace = true }

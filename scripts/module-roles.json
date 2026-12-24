@@ -13,6 +13,7 @@
   "keeper-companion-api": "contract",
   "keeper-files-api": "contract",
   "keeper-core": "legacy",
+  "keeper-matrix": "legacy",
   "keeper-graph": "implementation",
   "keeper-cypher": "path-leaf",
   "keeper-search": "implementation",

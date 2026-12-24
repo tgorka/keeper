@@ -12,7 +12,24 @@ use ts_rs::TS;
 
 use crate::notes::export::NoteExportPlan;
 use crate::providers::{ProviderHealthState, ProviderKind};
-use crate::signals::IncognitoScope;
+
+/// The scope that decided the effective Incognito policy (Story 8.1).
+///
+/// Serializes camelCase (`"global" | "account" | "chat"`) and is part of the
+/// frontend contract via [`IncognitoVm`] — it names *which* scope won the
+/// Chat > Account > Global precedence, so the header chip can label "this chat
+/// overrides account" even when the underlying value equals the account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum IncognitoScope {
+    /// The app-wide default (`settings` key `incognito.global`) decided the policy.
+    Global,
+    /// A per-Account override (`accounts.incognito`) decided the policy.
+    Account,
+    /// A per-Chat override (`chat_incognito`) decided the policy.
+    Chat,
+}
 
 /// The resolved Incognito state for a chat, projected to the frontend (Story 8.1).
 ///
@@ -772,7 +789,7 @@ pub struct RoomVm {
     pub is_space: bool,
     /// The bridged-Network label for this room (Story 4.6, FR-24), resolved from
     /// the room's MSC2346 `m.bridge` (or legacy `uk.half-shot.bridge`) state via
-    /// [`crate::bridge::room_bridge_network`] — "Telegram", "WhatsApp", "Signal", …
+    /// `keeper_matrix::bridge::room_bridge_network` — "Telegram", "WhatsApp", "Signal", …
     /// `None` for a native Matrix room (no bridge state); it then shows no badge and
     /// is excluded from the distinct-Networks list. Copied through to
     /// [`InboxRoomVm`] and used both for the avatar Network badge and the ephemeral
@@ -780,7 +797,7 @@ pub struct RoomVm {
     pub network: Option<String>,
     /// The room's stable bridge `network_id` — the machine `protocol.id` (Story 6.5,
     /// FR-28), resolved from the room's MSC2346 `m.bridge` state via
-    /// [`crate::bridge::room_bridge_protocol_id`] (e.g. `"whatsapp"`, `"telegram"`).
+    /// `keeper_matrix::bridge::room_bridge_protocol_id` (e.g. `"whatsapp"`, `"telegram"`).
     /// Distinct from the display `network` label: this is the join key that matches a
     /// room to an unhealthy bridge session on `(account_id, network_id)`. `None` for a
     /// native Matrix room (no bridge state). Copied through to [`InboxRoomVm`]. Never
@@ -2435,11 +2452,9 @@ pub struct BridgeHealthSnapshot {
 ///
 /// A transport-agnostic projection of the bridgev2 provisioning login state
 /// machine, rendered as a distinct native stepper state. The frontend switches on
-/// this phase; the same set must render identically whichever [`BridgeTransport`]
+/// this phase; the same set must render identically whichever `BridgeTransport`
 /// (provisioning today, bot-driver in 6.4) powered the login. Serializes to its
 /// camelCase name — the frontend wire contract.
-///
-/// [`BridgeTransport`]: crate::bridges::transport::BridgeTransport
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]

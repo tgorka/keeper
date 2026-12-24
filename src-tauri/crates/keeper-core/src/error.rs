@@ -461,7 +461,7 @@ pub enum BridgeError {
     Data(String),
 
     /// Bridge discovery (Story 6.2) was asked to run for an account that is not
-    /// live in the [`crate::account::AccountManager`]. Non-retriable — the account
+    /// live in the `keeper_matrix::account::AccountManager`. Non-retriable — the account
     /// must be activated first. The wrapped string is the non-secret account id.
     #[error("no live account for bridge discovery: {0}")]
     AccountNotFound(String),

@@ -24,6 +24,24 @@ const MARK_INK: &str = "#f4f2ec";
 /// Modules of quiet zone the renderer adds on each side.
 const QUIET: usize = 4;
 
+/// Plain QR code SVG at the default error-correction level (quiet zone +
+/// minimum size for scannability). Returns `None` if the payload exceeds the
+/// maximum capacity.
+pub fn plain_qr_svg(data: &str) -> Option<String> {
+    match QrCode::new(data.as_bytes()) {
+        Ok(code) => Some(
+            code.render::<qrcode::render::svg::Color>()
+                .min_dimensions(240, 240)
+                .quiet_zone(true)
+                .build(),
+        ),
+        Err(e) => {
+            tracing::debug!(error = %e, "could not build QR code");
+            None
+        }
+    }
+}
+
 /// The SVG for `link`: branded at level H when it fits, plain at the default
 /// level when only that fits, `None` when nothing does.
 pub fn setup_qr_svg(link: &str) -> Option<String> {
@@ -31,7 +49,7 @@ pub fn setup_qr_svg(link: &str) -> Option<String> {
         Ok(code) => Some(with_mark(&code)),
         Err(error) => {
             tracing::debug!(%error, "setup link too long for a branded QR code");
-            crate::bridges::login::qr_svg(link)
+            plain_qr_svg(link)
         }
     }
 }

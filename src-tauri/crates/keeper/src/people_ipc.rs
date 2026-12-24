@@ -1,8 +1,8 @@
 //! The rooms a person's addresses lead to, for the People place (D-53):
-//! `keeper_core::account::people` reads the addresses, this file is the call site.
+//! `keeper_matrix::account::people` reads the addresses, this file is the call site.
 
-use keeper_core::account::people::HandleRoomsVm;
 use keeper_core::vm::IpcError;
+use keeper_matrix::account::people::HandleRoomsVm;
 use tauri::State;
 
 use crate::ipc::{to_ipc_error, AppState};

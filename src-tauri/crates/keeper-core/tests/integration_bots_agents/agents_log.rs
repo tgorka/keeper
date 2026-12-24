@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use keeper_core::agents::id::{OwnedUserId, UserId};
 use keeper_core::agents::index::Index;
 use keeper_core::agents::label::{Integrity, Label, Readers};
 use keeper_core::agents::log::reader::{hydrate_blob, read_session, ClaimConflict};
@@ -33,7 +34,6 @@ use keeper_core::bots::tools::{
     ToolLoopOptions, ToolOutcome,
 };
 use keeper_core::bots::{Endpoint, ProviderKind};
-use matrix_sdk::ruma::{OwnedUserId, UserId};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

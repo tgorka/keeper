@@ -25,7 +25,7 @@
 
 use std::collections::BTreeSet;
 
-use matrix_sdk::ruma::{OwnedRoomId, UserId};
+use crate::agents::id::{OwnedRoomId, UserId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use ulid::Ulid;
@@ -847,7 +847,7 @@ pub struct Captured {
     pub digest: String,
     /// The message of the room that holds those bytes as an encrypted
     /// file: only the room's own devices read them.
-    pub capture: matrix_sdk::ruma::OwnedEventId,
+    pub capture: crate::agents::id::OwnedEventId,
 }
 
 /// The key of a follow session's own-room message that publishes a capture
@@ -873,8 +873,8 @@ pub fn capture_message(completion: &str, digest: &str, file: Value) -> Value {
 /// `capture` was delivered as `notice`.
 pub fn delivered_message(
     completion: &str,
-    capture: &matrix_sdk::ruma::EventId,
-    notice: &matrix_sdk::ruma::EventId,
+    capture: &crate::agents::id::EventId,
+    notice: &crate::agents::id::EventId,
 ) -> Value {
     json!({
         "msgtype": "m.notice",
@@ -895,7 +895,7 @@ pub fn marks(content: &Value, completion: &str) -> bool {
 /// and its encrypted file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Binding {
-    pub event: matrix_sdk::ruma::OwnedEventId,
+    pub event: crate::agents::id::OwnedEventId,
     pub digest: String,
     pub file: Value,
 }
@@ -906,7 +906,7 @@ pub struct Authority {
     /// The first capture its agent published.
     pub capture: Option<Binding>,
     /// The notice a delivery message of its agent names.
-    pub delivered: Option<matrix_sdk::ruma::OwnedEventId>,
+    pub delivered: Option<crate::agents::id::OwnedEventId>,
 }
 
 /// What `events` — a follow session's own room's sealed messages marked for
@@ -1004,8 +1004,8 @@ mod tests {
     use crate::agents::label::Integrity;
     use crate::agents::mcp;
 
-    fn user(id: &str) -> matrix_sdk::ruma::OwnedUserId {
-        matrix_sdk::ruma::OwnedUserId::try_from(id).expect("user")
+    fn user(id: &str) -> crate::agents::id::OwnedUserId {
+        crate::agents::id::OwnedUserId::try_from(id).expect("user")
     }
 
     /// 96.3 #1 (R24(2), AD-407): the four verbs at their fixed tiers,
@@ -1728,8 +1728,8 @@ mod tests {
                 sender,
                 delivered_message(
                     "c1",
-                    <&matrix_sdk::ruma::EventId>::try_from("$y:example.org").expect("id"),
-                    <&matrix_sdk::ruma::EventId>::try_from(notice).expect("id"),
+                    &crate::agents::id::EventId::parse("$y:example.org").expect("id"),
+                    &crate::agents::id::EventId::parse(notice).expect("id"),
                 ),
             )
         };

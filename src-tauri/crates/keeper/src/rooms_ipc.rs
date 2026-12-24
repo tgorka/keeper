@@ -1,8 +1,8 @@
-//! A group room and its people for the page (D-53): `keeper_core::account::rooms`
+//! A group room and its people for the page (D-53): `keeper_matrix::account::rooms`
 //! decides, this file is the call site. Inviting is `room_invite`, as `/invite`.
 
-use keeper_core::account::rooms::{RoomActError, RoomCreatedVm, RoomPeopleVm};
 use keeper_core::vm::{IpcError, IpcErrorCode};
+use keeper_matrix::account::rooms::{RoomActError, RoomCreatedVm, RoomPeopleVm};
 use tauri::State;
 
 use crate::ipc::{to_ipc_error, AppState};

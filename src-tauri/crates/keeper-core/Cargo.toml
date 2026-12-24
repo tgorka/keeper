@@ -1,6 +1,6 @@
 [package]
 name = "keeper-core"
-description = "Keeper hexagon core — Matrix state, IPC view models, and platform ports (tauri-free)"
+description = "Keeper hexagon core — IPC view models, platform ports, archive, notes, agents, and voice (tauri-free, matrix-free)"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -49,28 +49,13 @@ keeper-graph-protocol = { path = "../keeper-graph-protocol" }
 keeper-files-api = { path = "../keeper-files-api" }
 # The one reader of an RFC 3339 stamp, which the files crates need too (D-66).
 keeper-paths = { path = "../keeper-paths" }
-# Homed here as the architectural owner (AD-6); not yet exercised in Story 1.1.
-matrix-sdk = { workspace = true }
-matrix-sdk-ui = { workspace = true }
-# `AttachmentDecryptor`: an agent's download of a person's encrypted file is
-# read through a bound, then decrypted and checked here (R444).
-matrix-sdk-crypto = { workspace = true }
-# The room's info observable, by name (`Room::subscribe_info`): an agent
-# room's timeline draws its briefs again when its members or power change
-# (R117). Already resolved in Cargo.lock via matrix-sdk; no new package.
-eyeball = "0.8"
-# QR-code SVG rendering for device-verification display (Story 3.2). Renders the
-# `qrcode::QrCode` from `QrVerification::to_qr_code()` to an SVG string in Rust —
-# the webview never decodes QR crypto.
+# QR-code SVG rendering for setup/pairing links (`org_account::setup_qr`).
 qrcode = { workspace = true }
-# Async stream adapters for the room-list producer task.
-futures-util = { workspace = true }
-# URL parsing for the OIDC callback registry and OAuth redirect metadata.
+# URL parsing for the OIDC callback registry and redirect metadata.
 url = { workspace = true }
-# Percent-decoding `keeper-media://` URL path segments (Story 3.6, AD-4).
+# Percent-decoding URL path segments (`file_asset`, `org_account::oidc`, `bots`).
 percent-encoding = { workspace = true }
-# MIME parsing (media send caption/type) + path→mime guessing (Story 3.7, FR-13).
-mime = { workspace = true }
+# Path→mime guessing (`file_asset`).
 mime_guess = { workspace = true }
 # Bounded local attachment thumbnail decoding; PNG output, raster input only.
 image = { workspace = true, features = ["jpeg", "gif", "webp"] }
@@ -192,10 +177,8 @@ rsa = "0.9"
 rcgen = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
-# The timeline tests' event-cache store that can pause a page under the
-# cache's lock: the `EventCacheStore` trait and its in-memory store, which
-# `matrix-sdk` does not re-export. Already in the tree through it.
-matrix-sdk-base = "0.20.1"
+# `org_account::oidc` tests poll in-flight futures via `futures_util::poll!`.
+futures-util = { workspace = true }
 # The container move's tests (Epic 98) move real directories; already in the
 # graph through keeper-sync.
 tempfile = { workspace = true }

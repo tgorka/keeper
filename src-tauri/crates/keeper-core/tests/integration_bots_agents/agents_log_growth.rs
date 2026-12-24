@@ -12,13 +12,13 @@ use std::path::Path;
 use std::process::Command;
 
 use chrono::{NaiveDate, TimeZone, Utc};
+use keeper_core::agents::id::UserId;
 use keeper_core::agents::label::{Integrity, Label, Readers};
 use keeper_core::agents::log::writer::{rotate_at, ChunkWriter};
 use keeper_core::agents::log::{
     AssistantBody, HostSlug, LineBody, LogLine, ToolCallBody, ToolOutcomeWord, ToolResultBody,
     Usage, UserBody, LINE_VERSION, MAX_LINE_BYTES,
 };
-use matrix_sdk::ruma::UserId;
 use ulid::Ulid;
 
 const LINES: u64 = 10_000;

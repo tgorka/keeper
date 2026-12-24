@@ -1899,7 +1899,7 @@ impl Hq {
         let link = pairing::pairing_link(&server, &issued.code);
         Ok(HqPairCodeVm {
             code: issued.code.grouped(),
-            qr_svg: crate::bridges::login::qr_svg(&link),
+            qr_svg: crate::org_account::setup_qr::plain_qr_svg(&link),
             expires_at_ms: issued.expires_at_ms,
         })
     }

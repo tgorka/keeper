@@ -117,6 +117,38 @@ pub trait Platform: Send + Sync {
     fn set_badge_count(&self, count: Option<u32>) -> Result<(), CoreError>;
 }
 
+/// Keychain key under which an account's serialized `MatrixSession` is stored.
+///
+/// Namespaced by account id so logout can delete exactly one account's secret.
+pub fn session_keychain_key(account_id: &str) -> String {
+    format!("session/{account_id}")
+}
+
+/// Keychain key under which an account's SDK-store passphrase is stored (Story
+/// 2.6, AD-22). Present iff the account's matrix-sdk-sqlite store is
+/// passphrase-encrypted; the entry is self-describing, so `activate` passes
+/// `Some(passphrase)` exactly when this key exists. Namespaced by account id so
+/// sign-out / rollback delete exactly one account's passphrase.
+pub fn store_passphrase_keychain_key(account_id: &str) -> String {
+    format!("{STORE_PASSPHRASE_KEY_PREFIX}{account_id}")
+}
+
+/// The prefix of every [`store_passphrase_keychain_key`]: a secret whose loss
+/// cannot be undone (`platform::desktop::LastingSecret`).
+pub const STORE_PASSPHRASE_KEY_PREFIX: &str = "store_passphrase/";
+
+/// Keychain key under which an account's saved base58 recovery key is stored
+/// (Story 3.3, FR-14) — the user's opt-in save after enabling key backup.
+/// Namespaced by account id so it is scoped exactly to one account. The stored
+/// value is the human-facing recovery key, never any other secret.
+pub fn recovery_key_keychain_key(account_id: &str) -> String {
+    format!("{RECOVERY_KEY_KEY_PREFIX}{account_id}")
+}
+
+/// The prefix of every [`recovery_key_keychain_key`]: a secret whose loss
+/// cannot be undone (`platform::desktop::LastingSecret`).
+pub const RECOVERY_KEY_KEY_PREFIX: &str = "recovery_key/";
+
 /// Best-effort [`Platform::exclude_from_backup`]: log-and-continue on failure
 /// (Story 14.7, FR-65).
 ///
@@ -125,7 +157,7 @@ pub trait Platform: Send + Sync {
 /// the archive path (which is invariant-bound to never abort startup). Every
 /// store-creation site calls through this funnel so no exclusion error can be
 /// `?`-propagated into a fatal path.
-pub(crate) fn exclude_from_backup_best_effort(platform: &dyn Platform, path: &Path) {
+pub fn exclude_from_backup_best_effort(platform: &dyn Platform, path: &Path) {
     if let Err(error) = platform.exclude_from_backup(path) {
         tracing::warn!(
             path = %path.display(),

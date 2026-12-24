@@ -9,8 +9,8 @@
 //! agent's write never removes either mark: [`stamp_agent_write`] is the one
 //! function every door an agent writes a card through passes.
 
+use crate::agents::id::{OwnedUserId, UserId};
 use chrono::{DateTime, FixedOffset};
-use matrix_sdk::ruma::{OwnedUserId, UserId};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -488,7 +488,7 @@ pub fn stamp_agent_write(
 
 #[cfg(test)]
 mod tests {
-    use matrix_sdk::ruma::OwnedUserId;
+    use crate::agents::id::OwnedUserId;
 
     use super::*;
 

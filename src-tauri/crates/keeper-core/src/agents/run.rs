@@ -1654,8 +1654,8 @@ pub fn network_sink() -> Sink {
 /// whose files are outside keeper's labels; else `agent`.
 pub fn result_label(
     untrusted: bool,
-    drives: &[(BTreeSet<matrix_sdk::ruma::OwnedUserId>, bool)],
-    host: Option<&matrix_sdk::ruma::OwnedUserId>,
+    drives: &[(BTreeSet<crate::agents::id::OwnedUserId>, bool)],
+    host: Option<&crate::agents::id::OwnedUserId>,
 ) -> Label {
     let readers = drives.iter().fold(Readers::Anyone, |readers, (drive, _)| {
         readers.meet(&Readers::Only(drive.clone()))
@@ -1679,7 +1679,7 @@ pub fn result_label(
 /// without a sandbox and could have read anything, so it is the join of
 /// every checkout this host syncs (`drives`, `(readers, local_only)` each)
 /// at `untrusted` integrity, whatever it said it would read.
-pub fn full_access_label(drives: &[(BTreeSet<matrix_sdk::ruma::OwnedUserId>, bool)]) -> Label {
+pub fn full_access_label(drives: &[(BTreeSet<crate::agents::id::OwnedUserId>, bool)]) -> Label {
     result_label(true, drives, None)
 }
 
@@ -2301,10 +2301,10 @@ pub fn render(exit: Exit, reaped: Reaped, stdout: &Captured, stderr: &Captured) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::id::OwnedUserId;
     use crate::agents::label::check_sink;
     use crate::agents::label::SinkVerdict;
     use crate::agents::tier::{classify, AgentTool, Context, Tier};
-    use matrix_sdk::ruma::OwnedUserId;
 
     fn argv(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_owned()).collect()

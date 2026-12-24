@@ -15,8 +15,8 @@ pub mod writer;
 use std::fmt;
 use std::str::FromStr;
 
+use crate::agents::id::{OwnedEventId, OwnedRoomId, OwnedUserId};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
-use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedUserId};
 use serde::ser::{SerializeMap, SerializeStruct};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
@@ -1271,8 +1271,8 @@ mod ulid_text {
 mod tests {
     use std::collections::BTreeSet;
 
+    use crate::agents::id::{EventId, RoomId, UserId};
     use chrono::TimeZone;
-    use matrix_sdk::ruma::{EventId, RoomId, UserId};
 
     use super::*;
     use crate::agents::label::{Integrity, LabelCause, LabelCauseKind, Readers};
