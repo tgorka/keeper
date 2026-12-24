@@ -17,6 +17,7 @@ use keeper_files_api::retention::{self, Layer, OldVersion, OldVersionsPage, Sett
 use keeper_files_api::rows::{Entry, Event, Head, Op, Proposal, ProposalReviewer, Review};
 use keeper_files_api::rules::{self, evaluate, Accepted, Manifest, Server};
 use keeper_files_api::wire::START_REMOVAL;
+use keeper_files_api::CHANGE_LIMIT;
 use keeper_ports::{
     BlobBody, CommandResult, Covered, Delivery, LinkState, Peer, RefusedCommit, Replica,
     ReplicaError, ReplicaState, RowOp, RowWrites, Source, Unit, UploadRefusal, WindowBase,
@@ -992,6 +993,57 @@ impl FilesServer {
         self.apply(&caller, "seed", "files.put", params)
             .expect("create_file refused");
         id
+    }
+
+    /// Seeds one file per name of `names` under `parent_id` as `actor` (Editor
+    /// role), each with `content_id` and `size`, marking the object present
+    /// first, and returns their ids in the order of `names`.
+    ///
+    /// They go in changes of [`CHANGE_LIMIT`] operations, as a device sends a
+    /// folder it mirrors. The rules look at every sibling's name once a
+    /// command, so [`FilesServer::create_file`] for each of many files costs
+    /// the square of their number.
+    pub fn create_files(
+        &self,
+        actor: &str,
+        parent_id: &str,
+        names: &[String],
+        content_id: &str,
+        size: u64,
+    ) -> Vec<String> {
+        self.add_object(content_id);
+        let caller = Caller::Person {
+            actor_id: actor.to_owned(),
+            role: Role::Editor,
+            domain_person: false,
+        };
+        let mut ids = Vec::with_capacity(names.len());
+        for batch in names.chunks(CHANGE_LIMIT) {
+            let request_id = self.next_id();
+            let mut operations = Vec::with_capacity(batch.len());
+            for name in batch {
+                let id = self.next_id();
+                operations.push(json!({
+                    "op": "create",
+                    "id": id,
+                    "kind": "file",
+                    "parent_id": parent_id,
+                    "name": name,
+                    "content_id": content_id,
+                    "size": size,
+                }));
+                ids.push(id);
+            }
+            let params = json!({
+                "version": 1,
+                "request_id": request_id,
+                "context_id": null,
+                "payload": { "operations": operations }
+            });
+            self.apply(&caller, "seed", "files.change", params)
+                .expect("create_files refused");
+        }
+        ids
     }
 
     /// Moves `id` to (`parent_id`, `name`) at its current revision as `actor`
@@ -2188,6 +2240,59 @@ mod tests {
             }
         ));
         assert_eq!(replica.requests(), 1);
+    }
+
+    /// What a seeded file is, whichever command brought it: its row without
+    /// its id and what its event wrote.
+    fn seeded(server: &FilesServer, id: &str) -> Entry {
+        let mut entry = server.entry(id).expect("seeded entry");
+        for own in [
+            &mut entry.id,
+            &mut entry.parent_id,
+            &mut entry.created_event_id,
+            &mut entry.updated_event_id,
+            &mut entry.updated_seq,
+        ] {
+            own.clear();
+        }
+        entry
+    }
+
+    #[test]
+    fn create_files_seeds_the_files_create_file_seeds_in_fewer_commands() {
+        let content_id = crate::blob_id(b"abc");
+        let names: Vec<String> = (0..=CHANGE_LIMIT).map(|i| format!("f{i:05}.txt")).collect();
+
+        let one_by_one = FilesServer::new("alpha");
+        let root = one_by_one.create_drive("owner-1", "notes");
+        let singles: Vec<String> = names
+            .iter()
+            .map(|name| one_by_one.create_file("editor-1", &root, name, &content_id, 3))
+            .collect();
+
+        let at_once = FilesServer::new("alpha");
+        let root = at_once.create_drive("owner-1", "notes");
+        let before = at_once.commands();
+        let batched = at_once.create_files("editor-1", &root, &names, &content_id, 3);
+
+        assert_eq!(at_once.commands() - before, 2);
+        assert_eq!(at_once.entries().len(), one_by_one.entries().len());
+        assert_eq!(batched.len(), names.len());
+        for ((single, batched), name) in singles.iter().zip(&batched).zip(&names) {
+            let entry = seeded(&at_once, batched);
+            assert_eq!(entry, seeded(&one_by_one, single));
+            assert_eq!(entry.name, *name);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "create_files refused")]
+    fn create_files_is_refused_a_name_an_earlier_change_took() {
+        let server = FilesServer::new("alpha");
+        let root = server.create_drive("owner-1", "notes");
+        let mut names: Vec<String> = (0..CHANGE_LIMIT).map(|i| format!("f{i:05}.txt")).collect();
+        names.push("F00000.TXT".to_owned());
+        server.create_files("editor-1", &root, &names, &crate::blob_id(b"abc"), 3);
     }
 
     #[test]
