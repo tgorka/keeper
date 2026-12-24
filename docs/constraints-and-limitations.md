@@ -714,8 +714,9 @@ no framework outside its pinned allowlist, each entry naming its crate):
   already set.
 - The account's session (`account/<id>/session`) is written by both processes, the window and
   keeperd, under `<data dir>/account/session.lock` (D-102). Code that refreshes, replaces or
-  deletes it goes through `org_account::session::hold`; code that reads it in the window goes
-  through `DesktopPlatform`, which holds no copy of it in daemon mode.
+  deletes it goes through `org_account::session::hold`, on a task that outlives whoever asked for
+  the token (`session::UnderWay`, which a quit and keeperd's stop wait for); code that reads it in
+  the window goes through `DesktopPlatform`, which holds no copy of it in daemon mode.
 - Owed in daemon mode, each a later rung (D-5): the `keeper-hq-file://` and `keeper-hq-blob://`
   byte protocols (they answer `503`); account moves (`account_move.rs`); drive-backed notes vaults
   and the Notes Assistant's note-to-drive focus (`agent_note_drive`, `agent_session_for_note` and

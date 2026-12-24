@@ -260,9 +260,9 @@ impl Descriptor {
     }
 }
 
-/// How long a stop waits for a refresh of the account's session to be stored
-/// ([`OrgAccount::settle`]), within the `Hq`'s own bound.
-const SETTLE_WITHIN: Duration = Duration::from_secs(5);
+/// How long a stop waits for what the `Hq` sent to be answered and kept
+/// ([`Hq::settle`]), within the stop's own bound for it.
+const SETTLE_WITHIN: Duration = Duration::from_secs(8);
 
 /// What the credential check found ([`preflight`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,9 +378,6 @@ pub struct DaemonHq {
     stopping: Arc<watch::Sender<bool>>,
     /// The credential check's backoff ([`RETRY_FIRST`], [`RETRY_MAX`]).
     retry: (Duration, Duration),
-    /// The account the `Hq` signs this device in with; none over an `Hq` a
-    /// test built.
-    account: Option<Arc<OrgAccount>>,
 }
 
 impl DaemonHq {
@@ -418,16 +415,14 @@ impl DaemonHq {
             platform,
             Arc::new(keeper_replica::SyncularOpener),
             Arc::new(keeper_hq_client::routes::HttpRoutes::new()),
-            Arc::clone(&account) as Arc<dyn keeper_hq_client::signin::SignIn>,
+            account,
             "keeper".to_owned(),
             move || device_hosts(&hosts_dir),
         );
         // A drive-write approval card reads the file from the drive's domain
         // under the download grant (120.2), as the app's window does.
         hq.set_card_files(Arc::new(CardFiles(Arc::downgrade(&hq))));
-        let mut this = Self::over(hq, data_dir, secrets, false);
-        this.account = Some(account);
-        this
+        Self::over(hq, data_dir, secrets, false)
     }
 
     /// An `Hq` a test already started: ready at once.
@@ -446,7 +441,6 @@ impl DaemonHq {
             secrets,
             stopping: Arc::new(watch::channel(false).0),
             retry: (RETRY_FIRST, RETRY_MAX),
-            account: None,
         }
     }
 
@@ -595,9 +589,8 @@ impl DaemonHq {
     /// Stop the `Hq`: the credential check and its retries end at once, a
     /// start in progress finishes and no start runs after this, the start's
     /// task is ended, and every replica the `Hq` opened is closed before
-    /// this returns (INV-1, security review finding 1). Last, a refresh of the
-    /// account's session under way is stored ([`SETTLE_WITHIN`]): the sign-in
-    /// server has already retired the token it spent.
+    /// this returns (INV-1, security review finding 1). Last, what was sent to
+    /// sign this device in is answered and kept ([`SETTLE_WITHIN`]).
     pub async fn shutdown(&self) {
         self.stopping.send_replace(true);
         *self.gate.lock().await = true;
@@ -611,13 +604,11 @@ impl DaemonHq {
             let _ = task.await;
         }
         self.hq.shutdown().await;
-        if let Some(account) = &self.account {
-            if tokio::time::timeout(SETTLE_WITHIN, account.settle())
-                .await
-                .is_err()
-            {
-                tracing::warn!(target: "keeper::daemon", "a refresh of the account's sign-in did not end within the stop's bound; the person may have to sign in again");
-            }
+        if tokio::time::timeout(SETTLE_WITHIN, self.hq.settle())
+            .await
+            .is_err()
+        {
+            tracing::warn!(target: "keeper::daemon", "what was sent to sign this device in was not answered within the stop's bound; the person may have to sign in again");
         }
     }
 }

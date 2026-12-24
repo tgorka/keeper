@@ -899,7 +899,8 @@ async fn a_new_sign_in_after_a_refused_refresh_enrols() {
 
 /// A service that starts before the network, or before the keyring is
 /// unlocked, has nobody to ask it again: it tries again by itself, on a
-/// growing wait, and a keyring that does not answer is never "signed out".
+/// growing wait. A keyring that does not answer is never "signed out", and
+/// nobody is asked for a code meanwhile.
 #[tokio::test]
 async fn a_sign_in_that_decided_nothing_is_tried_again_by_itself() {
     let world = World::new(true);
@@ -908,12 +909,14 @@ async fn a_sign_in_that_decided_nothing_is_tried_again_by_itself() {
     lock(&world.state).enroll_refusals = vec![refusal(503, "hq.busy")];
     let hq = world.hq();
     hq.start().await.expect("starts");
-    let status = status_until(&hq, "not read", |s| {
-        s.sign_in.state == HqSignInState::Refused
-    })
-    .await;
-    let sentence = status.sign_in.sentence.expect("a sentence");
-    assert!(sentence.contains("keyring"), "{sentence}");
+    let said = |s: &HqStatusVm, word: &str| {
+        s.sign_in
+            .sentence
+            .as_deref()
+            .is_some_and(|sentence| sentence.contains(word))
+    };
+    let status = status_until(&hq, "not read", |s| said(s, "keyring")).await;
+    assert_eq!(status.sign_in.state, HqSignInState::Enrolling, "no code");
     assert_eq!(world.asked("/auth/config").len(), 1);
 
     // Unlocked: the first wait is half a minute, and the server is busy.
@@ -921,19 +924,53 @@ async fn a_sign_in_that_decided_nothing_is_tried_again_by_itself() {
     let half = Duration::from_secs(31);
     pass(&hq, half, half).await;
     world.until_asked("/devices/enroll", 1).await;
-    status_until(&hq, "busy", |s| {
-        s.sign_in
-            .sentence
-            .as_deref()
-            .is_some_and(|sentence| sentence.contains("hq.busy"))
-    })
-    .await;
+    status_until(&hq, "busy", |s| said(s, "hq.busy")).await;
     // Another account state began the waits anew: half a minute again, then
     // it is adopted under its client id.
     pass(&hq, half, half).await;
     let status = status_until(&hq, "adopted", enrolled).await;
     assert_eq!(status.device.expect("device").client_id, "ana.1");
     assert_eq!(world.asked("/devices/enroll").len(), 2);
+}
+
+/// Whatever asks in between neither waits longer nor makes the next wait
+/// longer: only a wait that passed does.
+#[tokio::test]
+async fn asking_in_between_does_not_stretch_the_wait() {
+    let world = World::new(true);
+    world.holds(PAIRED_TOKEN, "ana.1", None, false);
+    lock(&world.state).enroll_refusals = vec![refusal(503, "hq.busy"); 6];
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    for asked in 1..=5 {
+        world.until_asked("/devices/enroll", asked).await;
+        status_until(&hq, "busy", |s| s.sign_in.state == HqSignInState::Refused).await;
+        if asked < 5 {
+            hq.reconcile().await.expect("reconciles");
+        }
+    }
+    let half = Duration::from_secs(31);
+    pass(&hq, half, half).await;
+    world.until_asked("/devices/enroll", 6).await;
+}
+
+/// A new device whose answer never came may be one the server already has:
+/// it is not asked for again by itself, as a known device is.
+#[tokio::test]
+async fn a_new_device_that_got_no_answer_is_not_asked_for_again_by_itself() {
+    let world = World::new(true);
+    lock(&world.state).enroll_refusals = vec![(200, "not an answer".to_owned())];
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    hq.set_server(&world.fake.base).await.expect("sets");
+    status_until(&hq, "unsure", |s| s.sign_in.state == HqSignInState::Refused).await;
+    let hour = Duration::from_secs(3600);
+    pass(&hq, hour, hour).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(world.asked("/devices/enroll").len(), 1);
+    // The person, or a setting, asks.
+    hq.reconcile().await.expect("reconciles");
+    status_until(&hq, "enrolled", enrolled).await;
 }
 
 /// Nobody was signed in when the renewal came due: it waits, and somebody

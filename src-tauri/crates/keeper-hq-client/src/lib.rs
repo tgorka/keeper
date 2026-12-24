@@ -360,6 +360,8 @@ struct Inner {
     push_told: Option<(String, String, Option<push::PushTarget>)>,
     /// Sign-in enrolment on this configuration ([`signin`]).
     sign_in: signin::SignInMemo,
+    /// [`Hq::shutdown`] ran, and no start since: nothing signs in or opens.
+    stopped: bool,
     /// This device's name as of the last restart or rename ([`Hq::device_renamed`]):
     /// a credential bound to another host is signed in again under it.
     /// `None` while the name is not known yet (iOS before setup ran).
@@ -415,6 +417,9 @@ pub struct Hq {
     status: watch::Sender<HqStatusVm>,
     /// Ticks on every change a view of the Agents window reads again on.
     changes: watch::Sender<u64>,
+    /// Held, shared, by an enrolment from its request to its answer kept
+    /// ([`Hq::settle`]).
+    sending: Arc<tokio::sync::RwLock<()>>,
     /// Ticks when the account may have changed under a credential that a
     /// sign-in gave: an attestation that waits for somebody to sign in looks
     /// again ([`Hq::reconcile`]).
@@ -568,6 +573,7 @@ impl Hq {
             contacts: Arc::default(),
             status,
             changes,
+            sending: Arc::default(),
             account_moved: watch::channel(0).0,
             live: watch::channel(0).0,
             views: Mutex::default(),
@@ -819,6 +825,7 @@ impl Hq {
     /// does — then ask the server which of them sync.
     pub async fn start(&self) -> Result<(), HqError> {
         let _lifecycle = self.lifecycle.lock().await;
+        lock(&self.inner).stopped = false;
         self.restart().await?;
         self.follow_windows();
         Ok(())
@@ -857,9 +864,20 @@ impl Hq {
         let retired = {
             let mut inner = lock(&self.inner);
             inner.generation += 1;
+            inner.stopped = true;
             Self::retire_all(&mut inner)
         };
         retire(retired).await;
+    }
+
+    /// After [`Self::shutdown`], for a process about to end: wait until what
+    /// was sent is kept. An enrolment on its way may have rotated this
+    /// device's credential at the server, and a refresh of the account's
+    /// session has spent its token; lost, neither can be asked for again. The
+    /// caller bounds it.
+    pub async fn settle(&self) {
+        drop(self.sending.write().await);
+        keeper_core::org_account::session::settle().await;
     }
 
     fn retire_all(inner: &mut Inner) -> Retired {

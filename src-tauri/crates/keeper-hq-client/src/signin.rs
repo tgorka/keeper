@@ -167,8 +167,6 @@ pub struct OrgAccount {
     platform: Arc<dyn Platform>,
     descriptor: Box<DescriptorFn>,
     http: Box<HttpFn>,
-    /// Held, shared, by every token being minted ([`OrgAccount::settle`]).
-    minting: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl OrgAccount {
@@ -183,15 +181,7 @@ impl OrgAccount {
             platform,
             descriptor: Box::new(descriptor),
             http: Box::new(http),
-            minting: Arc::default(),
         }
-    }
-
-    /// Wait until no token is being minted here. For a process about to end:
-    /// a refresh the sign-in server answered but nobody stored has spent the
-    /// person's sign-in.
-    pub async fn settle(&self) {
-        drop(self.minting.write().await);
     }
 }
 
@@ -252,9 +242,9 @@ impl SignIn for OrgAccount {
             // whoever asked is cancelled meanwhile (another account, a
             // restart, a stop).
             let platform = Arc::clone(&self.platform);
-            let minting = Arc::clone(&self.minting).read_owned().await;
+            let under_way = session::UnderWay::begin();
             tokio::spawn(async move {
-                let _minting = minting;
+                let _under_way = under_way;
                 oidc::minted_access_token(platform.as_ref(), &http, &d).await
             })
             .await
@@ -343,10 +333,13 @@ pub(crate) enum Outcome {
     SignedOut,
     /// A refusal that trying again would not change; the sentence.
     Refused(String),
-    /// Nothing was decided (unreachable, a keyring that did not answer);
-    /// tried again at the next reconcile, and by itself after a growing wait
-    /// ([`SIGN_IN_RETRY`]).
+    /// The server answered no, for now; tried again at the next reconcile,
+    /// and by itself after a growing wait ([`SIGN_IN_RETRY`]).
     Failed(String),
+    /// Nobody answered: the server or the account's sign-in out of reach, a
+    /// keyring that is locked. Tried again as one that failed, and no reason
+    /// to ask the person for a code.
+    Unanswered(String),
 }
 
 /// Say in the log how an attempt ended that got no answer about this device:
@@ -360,7 +353,7 @@ fn say_ended(outcome: &Outcome) {
         Outcome::NotOffered => tracing::info!(
             "the agents server offers no sign-in; this device connects with a pairing code"
         ),
-        Outcome::Failed(why) => {
+        Outcome::Failed(why) | Outcome::Unanswered(why) => {
             tracing::info!(%why, "this device could not sign in to its agents server now; trying again later");
         }
         Outcome::Refused(_) => {}
@@ -395,9 +388,11 @@ pub(crate) struct SignInMemo {
     pub superseded: u32,
     /// Why the last attestation was refused, for Settings (R1096-08).
     pub attest_problem: Option<String>,
-    /// The next attempt after one that decided nothing, and how long it
-    /// waits.
-    retry: Option<(AbortHandle, Duration)>,
+    /// The attempt that waits after one that decided nothing.
+    retry: Option<AbortHandle>,
+    /// How long it waits; doubled when a wait has passed, and by nothing that
+    /// asks in between.
+    retry_wait: Option<Duration>,
 }
 
 impl SignInMemo {
@@ -405,7 +400,7 @@ impl SignInMemo {
     /// sent one finishes on its own and finds itself replaced. The one that
     /// waits goes too.
     pub(crate) fn cancel(&mut self) {
-        if let Some((waiting, _)) = &self.retry {
+        if let Some(waiting) = self.retry.take() {
             waiting.abort();
         }
         if let Some(running) = self.running.take() {
@@ -430,6 +425,10 @@ enum Ask {
 enum Attempted {
     /// An outcome to remember for this account.
     Done(Outcome),
+    /// A new device was asked for, and what became of it is not known here:
+    /// its answer never came, or could not be kept. Not repeated by itself,
+    /// for the server may have issued one each time.
+    Unsure(String),
     /// A credential was kept (the restart that follows reads it).
     Kept,
     /// The account moved on before anything was sent: nothing to remember,
@@ -521,7 +520,7 @@ impl Hq {
                          this a new device for a name."
                     ),
                 ),
-                (None, Some(Outcome::Failed(why))) => vm(
+                (None, Some(Outcome::Failed(why) | Outcome::Unanswered(why))) => vm(
                     HqSignInState::Refused,
                     format!(
                         "{why} {host} still knows this device by its old name; keeper tries again."
@@ -578,6 +577,7 @@ impl Hq {
             Some(Outcome::Refused(sentence)) | Some(Outcome::Failed(sentence)) => {
                 vm(HqSignInState::Refused, sentence.clone())
             }
+            Some(Outcome::Unanswered(sentence)) => vm(HqSignInState::Enrolling, sentence.clone()),
         }
     }
 
@@ -589,14 +589,19 @@ impl Hq {
     pub(super) fn consider_sign_in(&self) {
         let account = self.sign_in.account();
         let mut inner = lock(&self.inner);
+        if inner.stopped {
+            return;
+        }
         let Some(server) = inner.server.clone() else {
             return;
         };
+        let mut cancelled = false;
         if let Some(running) = &inner.sign_in.running {
             if running.account == account || running.committed.load(Ordering::SeqCst) {
                 return;
             }
             inner.sign_in.cancel();
+            cancelled = true;
         }
         let ask = match &inner.pairing {
             None => Ask::New,
@@ -612,7 +617,11 @@ impl Hq {
             }
         };
         if account == AccountState::NoAccount {
-            let changed = inner.sign_in.outcome.take().is_some();
+            // One was shown, or the attempt just cancelled was.
+            let changed = inner.sign_in.outcome.take().is_some() || cancelled;
+            if let Some(waiting) = inner.sign_in.retry.take() {
+                waiting.abort();
+            }
             let said = inner.sign_in.tried.replace(account.clone()) == Some(account);
             drop(inner);
             if !said {
@@ -632,11 +641,11 @@ impl Hq {
         }
         // This is the attempt that waited, or comes before it; another
         // account's begins the waits anew.
-        if let Some((waiting, _)) = &inner.sign_in.retry {
+        if let Some(waiting) = inner.sign_in.retry.take() {
             waiting.abort();
         }
         if inner.sign_in.tried.as_ref() != Some(&account) {
-            inner.sign_in.retry = None;
+            inner.sign_in.retry_wait = None;
         }
         let generation = inner.generation;
         let pairing = inner.pairing.clone();
@@ -664,9 +673,17 @@ impl Hq {
             }
             inner.sign_in.running = None;
             let again = match attempted {
+                Attempted::Unsure(why) => {
+                    let outcome = Outcome::Failed(why);
+                    say_ended(&outcome);
+                    inner.sign_in.superseded = 0;
+                    inner.sign_in.outcome = Some(outcome);
+                    inner.sign_in.tried = Some(started);
+                    false
+                }
                 Attempted::Done(outcome) => {
                     say_ended(&outcome);
-                    if matches!(outcome, Outcome::Failed(_)) {
+                    if matches!(outcome, Outcome::Failed(_) | Outcome::Unanswered(_)) {
                         hq.retry_sign_in(&mut inner);
                     }
                     inner.sign_in.superseded = 0;
@@ -717,21 +734,25 @@ impl Hq {
     /// started before the network did has nobody to ask it. The wait is on
     /// the wall clock, as an attestation's ([`sleep_until_wall`]).
     fn retry_sign_in(&self, inner: &mut Inner) {
-        let wait = match &inner.sign_in.retry {
-            Some((_, last)) => (*last * 2).min(ATTEST_RETRY_MAX),
-            None => SIGN_IN_RETRY,
-        };
+        let wait = *inner.sign_in.retry_wait.get_or_insert(SIGN_IN_RETRY);
         let wait_ms = i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
         let at = self.wall_ms().saturating_add(wait_ms);
-        let me = self.me.clone();
+        let (me, generation) = (self.me.clone(), inner.generation);
         let waiting = tokio::spawn(async move {
-            if sleep_until_wall(&me, at).await {
-                if let Some(hq) = me.upgrade() {
-                    hq.consider_sign_in();
-                }
+            if !sleep_until_wall(&me, at).await {
+                return;
             }
+            let Some(hq) = me.upgrade() else { return };
+            {
+                let mut inner = lock(&hq.inner);
+                if inner.generation != generation {
+                    return;
+                }
+                inner.sign_in.retry_wait = Some((wait * 2).min(ATTEST_RETRY_MAX));
+            }
+            hq.consider_sign_in();
         });
-        inner.sign_in.retry = Some((waiting.abort_handle(), wait));
+        inner.sign_in.retry = Some(waiting.abort_handle());
     }
 
     /// Whether the attempt holding `committed` may send its request now:
@@ -767,7 +788,7 @@ impl Hq {
         committed: &Arc<AtomicBool>,
     ) -> Attempted {
         let host = server.host().to_owned();
-        let (answer, sent_host) = {
+        let (answer, sent_host, _sending) = {
             let _contact = self.contacts.hold(server);
             let config = match self.routes.auth_config(server).await {
                 Ok(config) => config,
@@ -775,13 +796,13 @@ impl Hq {
                     return Attempted::Done(Outcome::NotOffered)
                 }
                 Err(error) => {
-                    return Attempted::Done(Outcome::Failed(route_sentence(server, &error)))
+                    return Attempted::Done(Outcome::Unanswered(route_sentence(server, &error)))
                 }
             };
             let account = match state {
                 AccountState::NoAccount => return Attempted::Done(Outcome::NotOffered),
                 AccountState::Unread(_) => {
-                    return Attempted::Done(Outcome::Failed(
+                    return Attempted::Done(Outcome::Unanswered(
                         "keeper could not read your account's sign-in from this computer's \
                          keyring; unlock it, and keeper tries again."
                             .to_owned(),
@@ -806,12 +827,15 @@ impl Hq {
                     return Attempted::Done(Outcome::SignedOut);
                 }
                 Err(TokenError::Unavailable(why)) => {
-                    return Attempted::Done(Outcome::Failed(format!(
+                    return Attempted::Done(Outcome::Unanswered(format!(
                         "keeper could not reach your account's sign-in: {why}"
                     )))
                 }
                 Err(TokenError::Changed) => return Attempted::Superseded,
             };
+            // From here to the answer kept: a stop waits for it
+            // ([`Hq::settle`]).
+            let sending = Arc::clone(&self.sending).read_owned().await;
             if !self.commit(generation, state, committed) {
                 tracing::info!(
                     "the account or the server changed while signing in; nothing was sent"
@@ -846,7 +870,7 @@ impl Hq {
                     device_token,
                 )
                 .await;
-            (answer, device_host)
+            (answer, device_host, sending)
         };
         let enrolled = match answer {
             Ok(enrolled) => enrolled,
@@ -869,7 +893,15 @@ impl Hq {
                     _ => Outcome::Failed(format!("{host} refused the sign-in: {code}.")),
                 });
             }
-            Err(error) => return Attempted::Done(Outcome::Failed(route_sentence(server, &error))),
+            Err(error) => {
+                let why = route_sentence(server, &error);
+                return match ask {
+                    Ask::New => Attempted::Unsure(why),
+                    // Asked again it is the same device, or one the server
+                    // says it no longer knows.
+                    Ask::Adopt => Attempted::Done(Outcome::Unanswered(why)),
+                };
+            }
         };
         // What the attempt started from: no credential, or the one it adopted.
         let started_from = match ask {
@@ -894,7 +926,10 @@ impl Hq {
             Ok(()) => Attempted::Kept,
             Err(error) => {
                 tracing::warn!(%error, "the agents server's credential could not be kept");
-                Attempted::Done(Outcome::Failed(error.to_string()))
+                match ask {
+                    Ask::New => Attempted::Unsure(error.to_string()),
+                    Ask::Adopt => Attempted::Done(Outcome::Failed(error.to_string())),
+                }
             }
         }
     }
@@ -970,7 +1005,9 @@ impl Hq {
         );
         let set = {
             let mut inner = lock(&self.inner);
-            let set = inner.server.as_ref() == Some(server);
+            // Kept for the next start when this service has stopped
+            // meanwhile: nothing opens after a stop.
+            let set = inner.server.as_ref() == Some(server) && !inner.stopped;
             if set {
                 inner.refusals.clear();
             }

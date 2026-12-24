@@ -15,6 +15,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use super::descriptor::{AccountDescriptor, ForgeOauth, GitScheme, RepoAuthConfig};
 use super::AccountError;
@@ -241,7 +242,12 @@ pub fn forget_forge(platform: &dyn Platform, account_id: &str) -> Result<(), Acc
 
 /// Whether a stored item may be used with `expected`; a mismatched item is
 /// deleted, and the person signs in again.
-fn bound<T>(
+///
+/// Deleted only while nobody else refreshes or replaces it ([`try_hold`]), and
+/// read once more first: what another keeper stored meanwhile is a sign-in.
+/// While somebody does, it stays for the next read; it is used either way
+/// under no setup but its own.
+fn bound<T: for<'de> Deserialize<'de>>(
     platform: &dyn Platform,
     key: &str,
     item: Option<T>,
@@ -249,14 +255,19 @@ fn bound<T>(
     expected: &Binding,
     sentence: &str,
 ) -> Result<Option<T>, AccountError> {
-    match item {
-        Some(item) if binding(&item) != expected => {
-            tracing::warn!(item = %key, "keychain item belongs to another sign-in setup; deleted");
-            platform.keychain_delete(key).map_err(keychain_error)?;
-            Err(AccountError::NeedsSignIn(sentence.to_owned()))
-        }
-        other => Ok(other),
+    let foreign = |item: &Option<T>| item.as_ref().is_some_and(|item| binding(item) != expected);
+    if !foreign(&item) {
+        return Ok(item);
     }
+    if let Some(_held) = try_hold(platform, key) {
+        let now = read_item(platform, key)?;
+        if !foreign(&now) {
+            return Ok(now);
+        }
+        tracing::warn!(item = %key, "keychain item belongs to another sign-in setup; deleted");
+        platform.keychain_delete(key).map_err(keychain_error)?;
+    }
+    Err(AccountError::NeedsSignIn(sentence.to_owned()))
 }
 
 /// The session item, when it was issued under `d`'s sign-in setup.
@@ -370,18 +381,79 @@ pub fn git_credential(d: &AccountDescriptor, token: &str) -> GitAuth {
 /// How often a keeper waiting for the other one's lock asks again.
 const HOLD_POLL: Duration = Duration::from_millis(50);
 
-/// How long it waits at most. A refresh is a handful of requests of a minute
-/// each at the longest, so a lock held longer belongs to nobody who is still
-/// refreshing.
+/// How long it waits at most: a refresh is a handful of requests of a minute
+/// each at the longest. Whoever holds the lock longer waits for a keychain's
+/// question, or is stuck.
 const HOLD_AT_MOST: Duration = Duration::from_secs(6 * 60);
+
+/// Whether keeper may run as two processes here: its window, and its
+/// background service. Elsewhere no file is locked: iOS ends an app that it
+/// suspends while a file in its shared container is.
+const BESIDE: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+
+/// How many refreshes, sign-ins and sign-outs this process has under way.
+static UNDER_WAY: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::Sender::new(0));
+
+/// One of them, until it drops.
+pub struct UnderWay(());
+
+impl UnderWay {
+    /// Count one from here on: before the task that does it runs, so a
+    /// process that ends in between waits for it ([`settle`]).
+    #[must_use = "it is under way only while this lives"]
+    pub fn begin() -> Self {
+        UNDER_WAY.send_modify(|count| *count += 1);
+        Self(())
+    }
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        UNDER_WAY.send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
+/// Wait until this process refreshes nothing any more. For one about to end:
+/// a refresh the provider answered and nobody stored has spent the person's
+/// sign-in, for every keeper on this computer. The caller bounds it.
+pub async fn settle() {
+    let mut under_way = UNDER_WAY.subscribe();
+    let _ = under_way.wait_for(|count| *count == 0).await;
+}
 
 /// One keychain item, held: nobody else refreshes, replaces or deletes it
 /// until this drops, in this process or in another keeper beside it.
 pub(crate) struct Held {
     // Dropped in this order: the other process may go on before the next
     // caller here does, never the other way round.
-    _beside: Option<File>,
+    beside: Beside,
     _here: tokio::sync::OwnedMutexGuard<()>,
+    _under_way: UnderWay,
+}
+
+/// The other process's half of a hold.
+enum Beside {
+    /// Kept apart from it, until the file is closed.
+    Locked(#[allow(dead_code)] File),
+    /// There is no other process, or no lock to be had here.
+    Unlocked,
+    /// It held the lock for as long as this one waited.
+    Taken,
+}
+
+impl Held {
+    /// This hold, for spending a refresh token: refused while the other
+    /// keeper may still be spending the same one. A sign-in and a sign-out go
+    /// on without it, for they replace what is stored whatever it is.
+    pub(crate) fn alone(self) -> Result<Self, AccountError> {
+        match self.beside {
+            Beside::Taken => Err(AccountError::Unreachable(
+                "Another keeper on this computer is still renewing your sign-in. Try again later."
+                    .to_owned(),
+            )),
+            Beside::Locked(_) | Beside::Unlocked => Ok(self),
+        }
+    }
 }
 
 /// Hold `item_key` for a refresh, a sign-in's store or a sign-out.
@@ -398,18 +470,38 @@ pub(crate) struct Held {
 /// ([`lock_path`]), which ends with the process that has it, however that
 /// ends. Waiting for it can be given up at any time and takes nothing.
 ///
-/// Where a file cannot be locked — a phone, where keeper is one process, or
-/// a file system without locks — this process's own lock is what there is.
+/// Where keeper is one process ([`BESIDE`]), or on a file system without
+/// locks, this process's own lock is what there is.
 pub(crate) async fn hold(platform: &dyn Platform, item_key: &str) -> Held {
+    let under_way = UnderWay::begin();
     let here = lock_here(item_key).lock_owned().await;
     let beside = match platform.data_dir() {
-        Ok(data_dir) => lock_beside(&lock_path(&data_dir, item_key), HOLD_AT_MOST).await,
-        Err(_) => None,
+        Ok(data_dir) if BESIDE => lock_beside(&lock_path(&data_dir, item_key), HOLD_AT_MOST).await,
+        _ => Beside::Unlocked,
     };
     Held {
-        _beside: beside,
+        beside,
         _here: here,
+        _under_way: under_way,
     }
+}
+
+/// [`hold`], only where nobody has it now.
+fn try_hold(platform: &dyn Platform, item_key: &str) -> Option<Held> {
+    let under_way = UnderWay::begin();
+    let here = lock_here(item_key).try_lock_owned().ok()?;
+    let beside = match platform.data_dir() {
+        Ok(data_dir) if BESIDE => match open_lock(&lock_path(&data_dir, item_key)) {
+            Some(file) => try_beside(file).unwrap_or(Beside::Taken),
+            None => Beside::Unlocked,
+        },
+        _ => Beside::Unlocked,
+    };
+    (!matches!(beside, Beside::Taken)).then_some(Held {
+        beside,
+        _here: here,
+        _under_way: under_way,
+    })
 }
 
 fn lock_here(item_key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -427,16 +519,10 @@ fn lock_path(data_dir: &Path, item_key: &str) -> PathBuf {
     data_dir.join("account").join(format!("{leg}.lock"))
 }
 
-/// The operating system's lock on `path`, waited for up to `at_most`; `None`
-/// where there is none to be had, which is said unless this system has none.
-async fn lock_beside(path: &Path, at_most: Duration) -> Option<File> {
-    let unlocked = |error: std::io::Error| {
-        if error.kind() != std::io::ErrorKind::Unsupported {
-            tracing::warn!(%error, "account: the session's lock could not be taken; only this process is kept apart");
-        }
-    };
-    let opened = path
-        .parent()
+/// The lock file at `path`, made when it is not there; `None`, said, where it
+/// cannot be.
+fn open_lock(path: &Path) -> Option<File> {
+    path.parent()
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| {
             File::options()
@@ -444,33 +530,47 @@ async fn lock_beside(path: &Path, at_most: Duration) -> Option<File> {
                 .truncate(false)
                 .write(true)
                 .open(path)
-        });
-    let file = match opened {
-        Ok(file) => file,
-        Err(error) => {
-            unlocked(error);
-            return None;
+        })
+        .inspect_err(no_lock)
+        .ok()
+}
+
+fn no_lock(error: &std::io::Error) {
+    tracing::warn!(%error, "account: the session's lock could not be taken; only this process is kept apart");
+}
+
+/// The operating system's lock on `file` now; `file` again while another
+/// process has it.
+fn try_beside(file: File) -> Result<Beside, File> {
+    match file.try_lock() {
+        Ok(()) => Ok(Beside::Locked(file)),
+        Err(TryLockError::WouldBlock) => Err(file),
+        Err(TryLockError::Error(error)) => {
+            no_lock(&error);
+            Ok(Beside::Unlocked)
         }
+    }
+}
+
+/// [`try_beside`] on `path`, asked again for up to `at_most`.
+async fn lock_beside(path: &Path, at_most: Duration) -> Beside {
+    let Some(mut file) = open_lock(path) else {
+        return Beside::Unlocked;
     };
     let since = Instant::now();
     loop {
-        match file.try_lock() {
-            Ok(()) => return Some(file),
-            Err(TryLockError::WouldBlock) if since.elapsed() < at_most => {
-                tokio::time::sleep(HOLD_POLL).await;
-            }
-            Err(TryLockError::WouldBlock) => {
-                tracing::warn!(
-                    waited_s = at_most.as_secs(),
-                    "account: another keeper still holds the session's lock; going on without it"
-                );
-                return None;
-            }
-            Err(TryLockError::Error(error)) => {
-                unlocked(error);
-                return None;
-            }
+        file = match try_beside(file) {
+            Ok(beside) => return beside,
+            Err(file) => file,
+        };
+        if since.elapsed() >= at_most {
+            tracing::warn!(
+                waited_s = at_most.as_secs(),
+                "account: another keeper still holds the session's lock"
+            );
+            return Beside::Taken;
         }
+        tokio::time::sleep(HOLD_POLL).await;
     }
 }
 
@@ -550,27 +650,84 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let path = lock_path(dir.path(), "account/acme/session");
         assert_eq!(path, dir.path().join("account/session.lock"));
-        let theirs = lock_beside(&path, HOLD_AT_MOST).await.expect("free");
+        let theirs = lock_beside(&path, HOLD_AT_MOST).await;
+        assert!(matches!(theirs, Beside::Locked(_)), "free");
 
         let short = Duration::from_millis(120);
         let since = Instant::now();
         assert!(
-            lock_beside(&path, short).await.is_none(),
+            matches!(lock_beside(&path, short).await, Beside::Taken),
             "held: waited for, and given up at the bound"
         );
         assert!(since.elapsed() >= short);
         // The forge's item is another lock: a sign-out holds both.
         let forge = lock_path(dir.path(), "account/acme/forge");
-        assert!(lock_beside(&forge, short).await.is_some());
+        assert!(matches!(
+            lock_beside(&forge, short).await,
+            Beside::Locked(_)
+        ));
 
         let waiting = {
             let path = path.clone();
-            tokio::spawn(async move { lock_beside(&path, HOLD_AT_MOST).await.is_some() })
+            tokio::spawn(async move { lock_beside(&path, HOLD_AT_MOST).await })
         };
         tokio::time::sleep(short).await;
         assert!(!waiting.is_finished(), "still held");
         drop(theirs);
-        assert!(waiting.await.expect("waited"), "let go, it is taken");
+        let ours = waiting.await.expect("waited");
+        assert!(matches!(ours, Beside::Locked(_)), "let go, it is taken");
+    }
+
+    /// Whoever could not get the lock spends no refresh token; a sign-in and
+    /// a sign-out go on.
+    #[tokio::test]
+    async fn a_refresh_is_refused_while_the_other_keeper_has_the_session() {
+        let held = |beside| async {
+            Held {
+                beside,
+                _here: lock_here("account/refused/session").lock_owned().await,
+                _under_way: UnderWay::begin(),
+            }
+        };
+        assert!(matches!(
+            held(Beside::Taken).await.alone(),
+            Err(AccountError::Unreachable(_))
+        ));
+        assert!(held(Beside::Unlocked).await.alone().is_ok());
+    }
+
+    /// A process about to end waits for the refresh it has under way, and for
+    /// nothing once there is none.
+    #[tokio::test]
+    async fn a_process_that_ends_waits_for_its_refresh() {
+        let one = UnderWay::begin();
+        let settled = tokio::spawn(settle());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!settled.is_finished());
+        drop(one);
+        tokio::time::timeout(Duration::from_secs(5), settled)
+            .await
+            .expect("at once")
+            .expect("settled");
+    }
+
+    /// An item of another setup is deleted, but never under the hands of
+    /// whoever refreshes or replaces it now.
+    #[tokio::test]
+    async fn a_foreign_item_stays_while_another_keeper_has_it() {
+        let p = crate::forges::testing::FakePlatform::default();
+        let d = crate::forges::testing::signed_in_account(&p, "");
+        let mut other = d.clone();
+        other.auth.client_id = "another".to_owned();
+        let stored = |p: &dyn Platform| p.keychain_get(&session_key(&d.id)).expect("read");
+
+        let path = lock_path(&p.data_dir().expect("dir"), &session_key(&d.id));
+        let theirs = lock_beside(&path, HOLD_AT_MOST).await;
+        assert!(load_bound_session(&p, &other).is_err(), "never used");
+        assert!(stored(&p).is_some(), "theirs to write now");
+        drop(theirs);
+        assert!(load_bound_session(&p, &other).is_err());
+        assert!(stored(&p).is_none(), "deleted");
     }
 
     /// A data directory that takes no lock file signs nobody out: this
@@ -580,7 +737,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         std::fs::write(dir.path().join("account"), "a file").expect("in the way");
         let path = lock_path(dir.path(), "account/acme/session");
-        assert!(lock_beside(&path, HOLD_AT_MOST).await.is_none());
+        assert!(matches!(
+            lock_beside(&path, HOLD_AT_MOST).await,
+            Beside::Unlocked
+        ));
     }
 
     #[test]

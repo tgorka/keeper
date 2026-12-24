@@ -1520,7 +1520,7 @@ async fn access_token_or_minted(
             }
         }
     }
-    let _held = hold(platform, &session_key(&d.id)).await;
+    let _held = hold(platform, &session_key(&d.id)).await.alone()?;
     // Re-read under the lock: the caller before us may have just refreshed.
     let mut session = load_bound_session(platform, d)?.ok_or_else(needs_sign_in)?;
     session.check_roles(d)?;
@@ -1697,7 +1697,7 @@ async fn forge_token_with(
             }
         }
     }
-    let _held = hold(platform, &forge_key(&d.id)).await;
+    let _held = hold(platform, &forge_key(&d.id)).await.alone()?;
     let mut stored = load_bound_forge(platform, d)?.ok_or_else(reconnect)?;
     if !force && still_fresh(stored.expires_ms) {
         return Ok(stored.access_token);

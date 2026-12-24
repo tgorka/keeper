@@ -187,7 +187,8 @@ signing in, with no code (`keeper-core/src/hq/signin.rs`):
   moves under three attempts in a row before any could send waits for the next change of the
   account or the setting, so it is never a loop against the provider and the server.
   An attempt that decided nothing — the server or the sign-in server out of reach, a keyring that
-  did not answer — is also tried again by itself, after half a minute, doubling up to six hours.
+  did not answer, a refusal for now — is also tried again by itself, after half a minute, doubling
+  up to six hours. Only a new device whose answer never came is not: the server may have made it.
 - **Who signs in.** Whoever holds the agents server: keeper's window, or keeper's background
   service while it runs, with the same rules and the same session (D-102). The person signs in and
   out in the window either way, and the window tells the service, which considers it at once.

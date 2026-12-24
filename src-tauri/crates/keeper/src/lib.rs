@@ -1490,8 +1490,23 @@ pub fn run_with(mode: Mode) {
                 )
                 .await
             };
-            if tauri::async_runtime::block_on(shutdown).is_err() {
+            // A refresh of the account's sign-in that was sent is stored first:
+            // its token is spent, here and for keeper's background service
+            // (D-102).
+            let settled = async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    keeper_core::org_account::session::settle(),
+                )
+                .await
+            };
+            let (shutdown, settled) =
+                tauri::async_runtime::block_on(async { tokio::join!(shutdown, settled) });
+            if shutdown.is_err() {
                 tracing::warn!("shutdown_all exceeded the quit bound; exiting anyway");
+            }
+            if settled.is_err() {
+                tracing::warn!("a refresh of the account's sign-in exceeded the quit bound; the person may have to sign in again");
             }
         }
         // macOS dock-icon click while the window is hidden re-shows + focuses it.

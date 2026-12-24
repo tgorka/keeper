@@ -4688,13 +4688,17 @@ no agents server, so nobody renewed the device's sign-in and nobody adopted the 
 - **One session, two processes, one writer at a time.** A refresh token is good once, and one sent twice ends the sign-in at the provider. So whoever
   refreshes, replaces or deletes the session holds two locks: its own process's, as before, and the operating system's on
   `<data dir>/account/session.lock` (`forge.lock` for the forge's). It reads the session only once it has both, stores the new refresh token before it uses the
-  new access token, and then lets go. The lock ends with the process that has it, so a crash leaves none behind. The files are empty and are never deleted.
+  new access token, and then lets go. The lock ends with the process that has it, so a crash leaves none behind. The files are empty and are never deleted. One that
+  cannot be had within six minutes refuses a refresh, which is tried again later; a sign-in and a sign-out go on without it, for they replace what is stored whatever it is.
+  Only macOS and Linux lock a file: elsewhere keeper is one process, and iOS ends an app that it suspends with a file locked in its shared container.
 - **Nothing remembered.** The window keeps what it once read from the keychain for its whole life. Not the account's items in daemon mode:
   the service may have spent what it remembers.
-- **A refresh that was sent is finished.** The provider retires the old token when it is asked, so what it answers is stored even when whoever asked is
-  gone by then: another account, a restart, or the service's own stop, which waits up to five seconds for it.
+- **What was sent is finished.** The provider retires the old token when it is asked, so what it answers is stored even when whoever asked is
+  gone by then: another account, or a restart. The service's stop waits up to eight seconds for that and for an adoption on its way, whose answer is the device's
+  new credential; the window's quit waits up to five for its own refresh.
 - **What decided nothing is tried again by itself**, after half a minute and then ever later, up to six hours: a service starts before the network does, and nobody
-  asks it again. A keyring that does not answer counts as that, and no longer as *signed out*.
+  asks it again. A keyring that does not answer counts as that, and no longer as *signed out*. While nobody answered, Settings says so and shows no code field. A *new* device whose
+  answer never came is not asked for again by itself, for the server may have made one already.
 - **The credential's record needs no store of its own.** An adoption writes the server's keychain item, which is the one a pairing writes and which a renewal has always
   rewritten, and what the server lists, in `hq/`, which is the service's. Only a pairing by code writes an address to `keeper.db`, so that stays refused in daemon mode (D-4
   of story E05 S2).

@@ -67,8 +67,9 @@ struct Servers {
     refreshes: usize,
     /// A spent refresh token came again: the sign-in is over.
     ended: bool,
-    /// How long a refresh takes.
+    /// How long a refresh takes, and an enrolment.
     slow: Duration,
+    slow_enrolment: Duration,
     /// The device's credential, whether it still works, and how many it had.
     device: String,
     lapsed: bool,
@@ -260,9 +261,13 @@ fn answer(servers: &Mutex<Servers>, asked: &keeper_testkit::Asked) -> (u16, Stri
             state.adoptions += 1;
             state.device = format!("device-token-{}", state.adoptions);
             state.lapsed = false;
+            // Rotated as it is asked, answered later.
+            let (token, slow) = (state.device.clone(), state.slow_enrolment);
+            drop(state);
+            std::thread::sleep(slow);
             (
                 200,
-                json!({"token": state.device, "clientId": "dev1", "actorId": "ana",
+                json!({"token": token, "clientId": "dev1", "actorId": "ana",
                        "databases": databases, "adopted": true})
                 .to_string(),
             )
@@ -495,6 +500,29 @@ async fn a_stop_keeps_the_refresh_under_way() {
     let last = format!("refresh-token-{}", servers.refreshes);
     assert!(session.contains(&last), "the last one given is stored");
     assert!(!servers.ended);
+}
+
+/// A stop in the middle of an adoption: the server has already rotated the
+/// device's credential, so the new one is kept, for the next start to go on
+/// with, and nothing opens again after the stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_keeps_the_adoption_under_way() {
+    let world = World::start(true);
+    // Longer than the rest of the stop takes.
+    world.servers().slow_enrolment = Duration::from_secs(3);
+    let (dir, secrets) = (private_dir(), Arc::new(Kept::default()));
+    world.sign_in(secrets.as_ref());
+    world.hold(secrets.as_ref(), 8.0);
+    let (headless, hq) = world.keeperd(dir.path(), &secrets, true);
+    eventually("the adoption was sent", || world.servers().adoptions > 0).await;
+    drop(headless.stop().await);
+    let held = world.held(secrets.as_ref());
+    assert_eq!(
+        (&held["token"], &held["clientId"]),
+        (&json!("device-token-1"), &json!("dev1"))
+    );
+    assert!(hq.local().is_none(), "nothing opened after the stop");
+    assert!(hq.sources().is_empty());
 }
 
 /// What the two processes of the next test are told.

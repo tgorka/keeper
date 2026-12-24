@@ -224,16 +224,34 @@ pub fn egress_inputs() -> (Option<AccountDescriptor>, Option<url::Url>) {
 /// The in-memory descriptor is the "an account is configured" flag: without
 /// one, the keychain is read exactly as before — no registry row, no HTTP
 /// client (NFR-92).
+///
+/// With one, the credential is asked for on a task of its own, over the app's
+/// own platform (`platform`'s, before the app is up): a refresh that was sent
+/// is stored even when whoever wanted the token is gone (D-102).
 pub async fn provider_credential(
     platform: &dyn Platform,
     provider_id: &str,
 ) -> Result<Option<String>, AccountError> {
+    use tauri::Manager;
+
     let Some(account) = descriptor() else {
-        return keeper_core::providers::resolve_token(platform, provider_id)
+        return providers::resolve_token(platform, provider_id)
             .map_err(|error| AccountError::Internal(error.to_string()));
     };
     let http = http().map_err(AccountError::Internal)?;
-    keeper_core::providers::resolve_credential(platform, http, Some(&account), provider_id).await
+    let Some(app) = RUNTIME.app.get() else {
+        return providers::resolve_credential(platform, http, Some(&account), provider_id).await;
+    };
+    let platform = Arc::clone(&app.state::<AppState>().platform);
+    let provider_id = provider_id.to_owned();
+    let under_way = session::UnderWay::begin();
+    tauri::async_runtime::spawn(async move {
+        let _under_way = under_way;
+        let platform = platform.as_ref();
+        providers::resolve_credential(platform, http, Some(&account), &provider_id).await
+    })
+    .await
+    .map_err(|ended| AccountError::Internal(ended.to_string()))?
 }
 
 /// Whether a provider has a credential to send: one set to the configured
