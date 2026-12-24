@@ -4701,6 +4701,9 @@ export default function RiverView({
               const renderLeaf = (hooks?: {
                 commentThreadId?: string;
                 onPutCommentsInChat?: (draftText: string) => Promise<boolean>;
+                commentDestinationLabel?: string;
+                onFileResolved?: (info: { entryId: string | null; fileName?: string }) => void;
+                onFileAccessLost?: (sentence?: string) => void;
               }) => (
                 <Suspense fallback={null}>
                   <shell.LeafViewer
@@ -4710,6 +4713,9 @@ export default function RiverView({
                     embedded
                     commentThreadId={hooks?.commentThreadId}
                     onPutCommentsInChat={hooks?.onPutCommentsInChat}
+                    commentDestinationLabel={hooks?.commentDestinationLabel}
+                    onFileResolved={hooks?.onFileResolved}
+                    onFileAccessLost={hooks?.onFileAccessLost}
                     onOpenInWindow={
                       fileWindowsOpen
                         ? () => {
@@ -4783,8 +4789,13 @@ export default function RiverView({
                   <WorkspaceHost
                     label={openLeaf.node.title}
                     fileLink={openLeaf.node.link}
+                    domain={openLeaf.place.drive}
                     openCompanion={shell.commands?.openCompanion}
                     readPinnedCompanion={shell.commands?.pinnedCompanion}
+                    onCloseFile={() => {
+                      if (!detached) leafDraftsStore.getState().setOpenLeaf(null);
+                      setOpenLeaf(null);
+                    }}
                   >
                     {renderLeaf}
                   </WorkspaceHost>

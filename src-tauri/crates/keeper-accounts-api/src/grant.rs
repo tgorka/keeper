@@ -132,6 +132,15 @@ pub struct CapabilityFields {
         skip_serializing_if = "Option::is_none"
     )]
     pub profile: Option<bool>,
+    /// Only literal `true`: explicit opt-in allowing a `proposer` tool in a
+    /// group domain. The server checks the holder's credential kind at
+    /// issuance and reload.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_group: Option<bool>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -172,6 +181,8 @@ pub enum CapabilityError {
     DomainWideContent,
     /// `profile` given as `false` or without `vocabulary`.
     Profile,
+    /// `allowGroup` given as `false`.
+    AllowGroup,
     /// `rootModes` given empty, or a key that is not one of
     /// `collectionRoots`.
     RootModes,
@@ -190,6 +201,7 @@ impl std::fmt::Display for CapabilityError {
             Self::GuidanceRoots => "guidanceRoots",
             Self::DomainWideContent => "domainWideContent",
             Self::Profile => "profile",
+            Self::AllowGroup => "allowGroup",
             Self::RootModes => "rootModes",
             Self::Files => "files",
         };
@@ -274,6 +286,11 @@ fn check(c: &CapabilityFields) -> Result<(), CapabilityError> {
     if let Some(profile) = c.profile {
         if !profile || !has(CapabilityClass::Vocabulary) {
             return Err(E::Profile);
+        }
+    }
+    if let Some(allow_group) = c.allow_group {
+        if !allow_group {
+            return Err(E::AllowGroup);
         }
     }
     let writes = c.classes.iter().any(|class| class.writes());

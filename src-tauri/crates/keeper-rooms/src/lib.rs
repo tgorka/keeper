@@ -382,14 +382,25 @@ impl Rooms {
 
         let replica_state = self.source.replica.state();
         let presence_live = replica_state.link == LinkState::Connected;
-        let present_actors: HashSet<String> = self
+        let presence_peers = self
             .source
             .replica
             .presence(&presence_key(room_id))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| p.actor_id)
-            .collect();
+            .unwrap_or_default();
+        let present_actors: HashSet<String> = if presence_live {
+            presence_peers.iter().map(|p| p.actor_id.clone()).collect()
+        } else {
+            HashSet::new()
+        };
+        let bridged_agents: HashSet<String> = if presence_live {
+            presence_peers
+                .iter()
+                .filter(|p| p.doc.get("bridge").and_then(Value::as_bool) == Some(true))
+                .map(|p| p.actor_id.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
 
         let can_manage = my_membership.role == RoomRole::Owner;
         let can_leave = my_membership.role != RoomRole::Owner;
@@ -520,8 +531,31 @@ impl Rooms {
         refusals.extend(self.collect_refusals("room_messages", Some(room_id)));
 
         let readers_summary = build_readers_summary(&members, &self.source.database);
-        let has_agent = members.iter().any(|m| m.role == RoomRole::Agent);
-        let agent_silence_notice = has_agent.then(|| AGENT_SILENCE_NOTICE.to_owned());
+        let agent_members: Vec<&RoomMemberVm> = members
+            .iter()
+            .filter(|m| m.role == RoomRole::Agent)
+            .collect();
+        let agent_silence_notice = if agent_members.is_empty() {
+            None
+        } else if !presence_live {
+            Some(AGENT_SILENCE_NOTICE.to_owned())
+        } else {
+            let unserved: Vec<&str> = agent_members
+                .iter()
+                .filter(|m| !bridged_agents.contains(&m.actor_id))
+                .map(|m| m.display_name.as_str())
+                .collect();
+            if unserved.is_empty() {
+                None
+            } else if unserved.len() == agent_members.len() {
+                Some(AGENT_SILENCE_NOTICE.to_owned())
+            } else {
+                Some(format!(
+                    "No bridge is currently serving {} in this room. Messages to them wait until a bridge is running.",
+                    unserved.join(", ")
+                ))
+            }
+        };
 
         let file_link = room
             .entry_id

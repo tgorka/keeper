@@ -196,6 +196,7 @@ import { connectionsMockHandlers } from "./connections-fixture";
 import photoFixture from "./fixtures/agent-photo.png";
 import photoThumbnail from "./fixtures/agent-photo-thumbnail.png";
 import { leftOutMockHandlers } from "./left-out-fixture";
+import { liveFileCall, liveFileWatch } from "./live-file-fixture";
 import { logsHandlers } from "./logs-fixture";
 // Nixi's picture (story 100.4): an SVG from her home, served by Vite here as
 // keeper-file:// serves it in the app — an `<img>` source, never inlined. The
@@ -252,7 +253,13 @@ import {
 import { inboxCall, shapeInbox, shapeVariants } from "./river-inbox-fixture";
 import { growSearch } from "./river-search-fixture";
 import { riverTransport } from "./river-transport";
-import { roomsCall } from "./rooms-fixture";
+import {
+  mockRemoveSelfFromRoom,
+  mockRevokeFileAccessForSelf,
+  mockRoomsCanReadFile,
+  roomsCall,
+  roomsFollow,
+} from "./rooms-fixture";
 import { sourcesFake } from "./sources-fake";
 import { tokensCall } from "./tokens-fixture";
 import { transcriptionMockHandlers } from "./transcription-fixture";
@@ -10956,6 +10963,17 @@ function riverCall(operation: string, input: unknown): Promise<unknown> {
       retryable: true,
     });
   }
+  if (operation === "graph.view_node") {
+    const node = String((input as { node?: unknown } | null)?.node ?? "");
+    if (node !== "" && !mockRoomsCanReadFile(`e-${node}`)) {
+      return Promise.reject({
+        code: "PERMISSION_DENIED",
+        reason: "no_access",
+        message: "You no longer have access to this file.",
+        retryable: false,
+      });
+    }
+  }
   return riverFake.call(operation, input);
 }
 const a2uiFake = createMemoryA2uiTransport();
@@ -11076,6 +11094,10 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     if (operation.startsWith("calendar.")) {
       return calendarCall(operation, payload.input) ?? Promise.reject(unknownOperation());
     }
+    if (operation.startsWith("files.live_")) {
+      const liveAnswer = liveFileCall(operation, payload.input);
+      return liveAnswer !== undefined ? liveAnswer : Promise.reject(unknownOperation());
+    }
     if (operation.startsWith("rooms.")) {
       return roomsCall(operation, payload.input) ?? Promise.reject(unknownOperation());
     }
@@ -11105,9 +11127,27 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
           return coreWatchSeq;
         });
     }
-    if (operation === "rooms.follow") {
+    if (operation === "files.live_follow") {
+      const channel = payload.channel as MockChannel<CoreFrame>;
       coreWatchSeq += 1;
-      coreWatches.set(coreWatchSeq, () => {});
+      const id = coreWatchSeq;
+      let seq = 0;
+      const stop = liveFileWatch(payload.input, (output) => {
+        seq += 1;
+        channel.onmessage?.({ type: "event", seq, output });
+      });
+      coreWatches.set(id, stop);
+      return Promise.resolve(id);
+    }
+    if (operation === "rooms.follow") {
+      const channel = payload.channel as MockChannel<CoreFrame>;
+      let seq = 0;
+      const stop = roomsFollow(payload.input, (output) => {
+        seq += 1;
+        channel.onmessage?.({ type: "event", seq, output });
+      });
+      coreWatchSeq += 1;
+      coreWatches.set(coreWatchSeq, stop);
       return Promise.resolve(coreWatchSeq);
     }
     if (operation !== "a2ui.state_watch") {
@@ -12752,6 +12792,14 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   },
   files_readonly_get: ({ entryId }) => {
     const id = String(entryId ?? "");
+    if (!mockRoomsCanReadFile(id)) {
+      return Promise.reject({
+        code: "PERMISSION_DENIED",
+        reason: "no_access",
+        message: "You do not have access to this file.",
+        retryable: false,
+      });
+    }
     if (isOfRecording(id)) return fetchOfRecording(id);
     if (id === MOCK_HTML_ENTRY_ID) {
       mockOpenLeafEntryId = id;
@@ -13305,5 +13353,22 @@ export function installMockShell(): void {
   (
     window as unknown as { __keeperMockChangeOpenFile: typeof changeOpenLeafFile }
   ).__keeperMockChangeOpenFile = changeOpenLeafFile;
+  // Story 6.7 test acts: revoke file read access or remove self from a room live.
+  (
+    window as unknown as {
+      __keeperMockRevokeFileAccess: (entryId?: string) => void;
+      __keeperMockRemoveFromRoom: (roomId: string) => void;
+    }
+  ).__keeperMockRevokeFileAccess = (entryId = MOCK_HTML_ENTRY_ID) => {
+    mockRevokeFileAccessForSelf(entryId);
+    riverFake.emit([entryId.replace(/^e-/, "")]);
+  };
+  (
+    window as unknown as {
+      __keeperMockRemoveFromRoom: (roomId: string) => void;
+    }
+  ).__keeperMockRemoveFromRoom = (roomId: string) => {
+    mockRemoveSelfFromRoom(roomId);
+  };
   document.documentElement.dataset.mockShell = "on";
 }

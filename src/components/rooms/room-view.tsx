@@ -27,6 +27,7 @@ import {
   Check,
   Copy,
   FileText,
+  Lock,
   LogOut,
   Pencil,
   Reply,
@@ -37,7 +38,16 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Button } from "@/components/ui/button";
 import { type CoreInput, type CoreOutput, coreClient, isCoreError } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
@@ -46,6 +56,7 @@ import { openKeeperLink } from "@/lib/links/open-link";
 import { cn } from "@/lib/utils";
 import {
   clearSentFromDraft,
+  placeHandoverInRoomDraft,
   readRoomDraft,
   roomDraftKey,
   writeRoomDraft,
@@ -63,6 +74,27 @@ export type RoomMemberModel = RoomViewModel["members"][number];
 export type RoomMessageModel = RoomViewModel["messages"][number];
 export type RoomPreviewModel = CoreOutput<"rooms.preview_addressees">;
 
+export interface RoomAskPrivatelyPayload {
+  /** Optional quoted passage the person chose by a press (never carried automatically). */
+  quote?: string;
+  /** Optional author of the quoted message. */
+  authorName?: string;
+  /** Optional file link the person may read and chose to carry along. */
+  fileLink?: string | null;
+}
+
+export interface RoomDraftHandover {
+  id: string;
+  text: string;
+}
+
+export interface RoomViewHandle {
+  /** Place handed-over text (e.g. passage comments) below the room's unsent draft once; never auto-sends. */
+  handOverDraft: (text: string, handoverId?: string) => boolean;
+  /** Move keyboard focus to the room message composer. */
+  focusComposer: () => void;
+}
+
 export interface RoomViewProps {
   target: RoomTarget;
   roomId: string;
@@ -70,6 +102,14 @@ export interface RoomViewProps {
   onOpenFile?: (link: string, entryId: string) => void;
   /** Optional callback when the person leaves or is removed while connected. */
   onGone?: (reason: "left" | "removed") => void;
+  /** Optional handler for "Ask privately" (C6-REQ-17): starts/opens the person's own private chat. */
+  onAskPrivately?: (payload?: RoomAskPrivatelyPayload) => void;
+  /** Optional callback reporting the currently loaded room view (e.g. to show live readers in a switcher). */
+  onRoomLoaded?: (view: RoomViewModel | null) => void;
+  /** Prop-based draft hand-over (e.g. passage comments when room loads asynchronously). */
+  draftHandover?: RoomDraftHandover | null;
+  /** Called once `draftHandover` is held by this room's composer draft. */
+  onDraftHandoverApplied?: (id: string, roomId: string) => void;
   /** Optional layout classes when docked beside a file or inside a frame. */
   className?: string;
 }
@@ -87,7 +127,20 @@ function isWindowActiveForRead(): boolean {
   return true;
 }
 
-export function RoomView({ target, roomId, onOpenFile, onGone, className }: RoomViewProps) {
+export const RoomView = forwardRef<RoomViewHandle, RoomViewProps>(function RoomView(
+  {
+    target,
+    roomId,
+    onOpenFile,
+    onGone,
+    onAskPrivately,
+    onRoomLoaded,
+    draftHandover,
+    onDraftHandoverApplied,
+    className,
+  },
+  ref,
+) {
   const targetKey = roomDraftKey(target, roomId);
 
   const [view, setView] = useState<RoomViewModel | null>(null);
@@ -127,12 +180,55 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
   const targetKeyRef = useRef<string>(targetKey);
   const viewRef = useRef<RoomViewModel | null>(view);
   const timelineRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const atBottomRef = useRef<boolean>(true);
   const prependAnchorRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
   const lastReadSentRef = useRef<number>(0);
   const onGoneRef = useRef(onGone);
   onGoneRef.current = onGone;
+  const onRoomLoadedRef = useRef(onRoomLoaded);
+  onRoomLoadedRef.current = onRoomLoaded;
+  const onDraftHandoverAppliedRef = useRef(onDraftHandoverApplied);
+  onDraftHandoverAppliedRef.current = onDraftHandoverApplied;
   viewRef.current = view;
+
+  useEffect(() => {
+    onRoomLoadedRef.current?.(view);
+  }, [view]);
+
+  const handOverDraft = useCallback((text: string, handoverId?: string): boolean => {
+    const currentView = viewRef.current;
+    if (currentView === null || currentView.archived) return false;
+    const { nextDraft, placed } = placeHandoverInRoomDraft(
+      targetKeyRef.current,
+      draftRef.current,
+      text,
+      handoverId,
+    );
+    if (!placed) return false;
+    draftRef.current = nextDraft;
+    setDraft(nextDraft);
+    setCopiedDraft(false);
+    return true;
+  }, []);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      handOverDraft,
+      focusComposer: () => {
+        composerRef.current?.focus();
+      },
+    }),
+    [handOverDraft],
+  );
+
+  useEffect(() => {
+    if (!draftHandover || view === null || view.archived) return;
+    if (handOverDraft(draftHandover.text, draftHandover.id)) {
+      onDraftHandoverAppliedRef.current?.(draftHandover.id, roomId);
+    }
+  }, [draftHandover, view, handOverDraft, roomId]);
 
   const updateDraft = useCallback(
     (next: string) => {
@@ -721,9 +817,14 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
                 >
                   {view.fileLink.path ?? view.fileLink.name ?? view.fileLink.entryId}
                 </button>
+              ) : view.fileLink.name != null || view.fileLink.path != null ? (
+                <span className="truncate text-muted-foreground" data-testid="room-file-unreadable">
+                  {view.fileLink.path ?? view.fileLink.name} — you do not have access to open this
+                  file.
+                </span>
               ) : (
-                <span className="truncate text-muted-foreground">
-                  File {view.fileLink.name ?? view.fileLink.entryId}
+                <span className="text-muted-foreground" data-testid="room-file-unreadable">
+                  Linked to a file you do not have access to — its name and content are not shown.
                 </span>
               )}
             </div>
@@ -731,6 +832,20 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          {onAskPrivately && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 gap-1 px-2 text-xs"
+              data-testid="room-ask-privately"
+              onClick={() => onAskPrivately()}
+              title="Open your own private chat — nothing from this room is carried over"
+            >
+              <Lock className="size-3" aria-hidden />
+              <span>Ask privately</span>
+            </Button>
+          )}
           <Button
             type="button"
             size="sm"
@@ -803,13 +918,15 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
           </div>
         </div>
         {view.agentSilenceNotice !== null && (
-          <p
-            className="flex items-center gap-1.5 text-muted-foreground"
-            data-testid="room-agent-silence"
-          >
-            <Bot className="size-3.5 shrink-0" aria-hidden />
-            <span>{view.agentSilenceNotice}</span>
-          </p>
+          <div className="space-y-0.5 text-muted-foreground">
+            <p className="flex items-center gap-1.5" data-testid="room-agent-silence">
+              <Bot className="size-3.5 shrink-0" aria-hidden />
+              <span>{view.agentSilenceNotice}</span>
+            </p>
+            <p className="pl-5 text-meta" data-testid="room-agent-not-private">
+              A room’s agent is shared with this room and is not your private chat agent.
+            </p>
+          </div>
         )}
       </div>
 
@@ -996,6 +1113,23 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
                           <span>Reply</span>
                         </button>
                       )}
+                      {msg.delivery !== "refused" && onAskPrivately && (
+                        <button
+                          type="button"
+                          className="inline-flex items-center gap-0.5 text-muted-foreground hover:text-foreground"
+                          aria-label={`Ask privately about message from ${msg.authorName}`}
+                          onClick={() =>
+                            onAskPrivately({
+                              quote: msg.body,
+                              authorName: msg.authorName,
+                              fileLink: view.fileLink?.link ?? null,
+                            })
+                          }
+                        >
+                          <Lock className="size-3" aria-hidden />
+                          <span>Ask privately</span>
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -1059,6 +1193,9 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
           </p>
         ) : (
           <>
+            <p className="text-meta text-muted-foreground" data-testid="room-composer-readers">
+              {view.readersSummary} Not end-to-end encrypted.
+            </p>
             {replyMessage !== null && (
               <div className="flex items-center justify-between gap-2 rounded bg-muted/60 px-2 py-1 text-xs">
                 <span className="truncate text-muted-foreground">
@@ -1120,6 +1257,7 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
 
             <div className="flex items-end gap-2">
               <textarea
+                ref={composerRef}
                 aria-label="Message"
                 rows={2}
                 value={draft}
@@ -1148,4 +1286,4 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
       </footer>
     </section>
   );
-}
+});

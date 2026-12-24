@@ -426,6 +426,19 @@ fn page(verb: &str, answer: &Value) -> String {
     out
 }
 
+fn proposer_label(answer: &Value, actor: &Value) -> String {
+    if let Some(id) = actor.as_str() {
+        if let Some(name) = answer["actors"]
+            .get(id)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return shown(name);
+        }
+    }
+    text(actor)
+}
+
 fn proposals(answer: &Value) -> String {
     let page = &answer["page"];
     let list = page["proposals"].as_array().map_or(&[][..], Vec::as_slice);
@@ -446,7 +459,7 @@ fn proposals(answer: &Value) -> String {
             "\n  {}: {} from {}",
             text(&item["id"]),
             plural(ops, "operation", "operations"),
-            text(&item["proposer_actor"]),
+            proposer_label(answer, &item["proposer_actor"]),
         );
     }
     if let Some(next) = page["next"].as_str() {
@@ -481,7 +494,7 @@ fn revisions(answer: &Value) -> String {
             text(&r["proposal_id"]),
             text(&r["revision"]),
             text(&r["status"]),
-            text(&r["proposer_actor"]),
+            proposer_label(answer, &r["proposer_actor"]),
             text(&r["digest"]),
         );
         for op in r["change"]["ops"].as_array().map_or(&[][..], Vec::as_slice) {
@@ -912,6 +925,33 @@ mod tests {
             "More: --after p2/3",
         );
         assert_eq!(sentence("proposals", &page), expected);
+
+        let with_directory = json!({
+            "ok": true,
+            "actors": {
+                "proposer-alpha": "Inbox Triage Proposer"
+            },
+            "page": {
+                "proposals": [
+                    {
+                        "id": "p3/1",
+                        "proposal_id": "p3",
+                        "revision": "1",
+                        "digest": "d3",
+                        "reviewers": ["reviewer"],
+                        "expires_at_ms": null,
+                        "proposer_actor": "proposer-alpha",
+                        "created_at_ms": 3000,
+                        "op_count": 2
+                    }
+                ],
+                "next": null
+            }
+        });
+        assert_eq!(
+            sentence("proposals", &with_directory),
+            "1 proposal waiting for you:\n  p3/1: 2 operations from Inbox Triage Proposer"
+        );
     }
 
     #[test]

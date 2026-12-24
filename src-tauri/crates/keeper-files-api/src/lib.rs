@@ -46,6 +46,7 @@ pub mod facts;
 pub mod hand_in;
 pub mod history;
 pub mod ids;
+pub mod live_file;
 #[cfg(feature = "catalogue")]
 pub mod live_view;
 pub mod local;

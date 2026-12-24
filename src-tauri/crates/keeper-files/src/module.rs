@@ -11,6 +11,7 @@
 //! did. The answers are the JSON those verbs printed, without `ok`.
 
 mod hand_in;
+mod live_file;
 mod live_view;
 mod memory;
 mod review;
@@ -216,6 +217,7 @@ pub type Own = Arc<dyn Fn(&str, &Source) -> bool + Send + Sync>;
 pub struct FilesModule {
     evidence: Evidence,
     bindings: Arc<Vec<FilesBinding>>,
+    live_sessions: Arc<live_file::LiveRegistry>,
     /// Whether this composition serves keeper's own window.
     editing: bool,
     /// Which domains are the person's own; `None`: that is known of none.
@@ -228,6 +230,7 @@ impl FilesModule {
     pub fn new(bindings: Vec<FilesBinding>) -> Self {
         Self {
             bindings: Arc::new(bindings),
+            live_sessions: Arc::new(live_file::LiveRegistry::default()),
             evidence: Evidence::Off,
             editing: false,
             own: None,
@@ -1326,6 +1329,7 @@ impl Module for FilesModule {
             review::acknowledge
         );
         bind!(decide, Decide, "files.reverse", EventInput, review::reverse);
+        live_file::bind(bindings, &self.bindings, &self.live_sessions);
     }
 }
 

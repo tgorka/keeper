@@ -1,0 +1,878 @@
+/**
+ * Lazy live collaborative file session controller (story 6.6, C6-REQ-14, -15, CV/AD-12,
+ * review Findings 1–5).
+ *
+ * Uses `CollabDocState` (CodeMirror collab-style shadow + `inFlight` + `unsent` `ChangeSet`s)
+ * with versioned `files.live_edit` (`base_version` + `client_edit_id`), at-most-one edit in
+ * flight, `files_live.resync` recovery, atomic refusal handling, and exact Rust wire schemas.
+ *
+ * Loaded ONLY via dynamic `import()` when a text file opens on a domain whose server supports live
+ * files. Never logs file characters or stores file text in settings.
+ */
+import type { ChangeSet } from "@codemirror/state";
+import type { CoreClient } from "@/lib/core";
+import { logFailure, sayFailure } from "@/lib/failure";
+import { CollabDocState } from "./collab-state";
+import type {
+  LiveEditorBridge,
+  LiveFileState,
+  LiveJoinStatus,
+  LivePeerCursor,
+  LiveRole,
+} from "./types";
+
+/** Coalescing window matching Rust (`DEFAULT_COALESCE_WINDOW` = 250 ms). */
+export const LIVE_COALESCE_MS = 250;
+
+/** Plain-English sentences for every live file state and refusal (C6-REQ-14, -15). */
+export const LIVE_MESSAGES = {
+  tooLarge: "This file is larger than 512 KiB and is edited normally rather than live.",
+  editTooLarge:
+    "This file reached the live co-editing size limit (512 KiB). Your latest edit stays on screen as not taken — trim the text under 512 KiB or save and reopen.",
+  readOnly: "You have read-only access and are watching live changes.",
+  roleLost:
+    "You no longer have permission to edit this file. You can keep editing or copying your text here — it stays as a local draft and will not sync to the drive.",
+  noEligibleWriter:
+    "Nobody who can save this file still has edit permission. The file stays open and unsaved here — save it if your role is restored, or copy your text.",
+  notFollowed: "Changes other people make to this file could not be followed. Reopen the file.",
+  notUndone: "The last change could not be undone.",
+  notRedone: "The change could not be made again.",
+  offline: "Offline — your edits stay here and will merge when you reconnect.",
+  entryDeleted:
+    "This file was removed from the drive. Your text stays open and unsaved here so nothing is lost.",
+  htmlSourceNotice:
+    "Live HTML is edited as source so everyone edits the same text. Switch to Source to type.",
+} as const;
+
+export interface LiveJoinUnsaved {
+  readonly baseText: string;
+  readonly draftText: string;
+}
+
+export interface LiveLeaveResult {
+  readonly text: string;
+  readonly savedText: string;
+  readonly dirty: boolean;
+  readonly closed: boolean;
+  readonly message: string | null;
+}
+
+export interface LiveCheckpointResult {
+  readonly checkpointed: boolean;
+  readonly mergedOutside: boolean;
+  readonly baseRevision: string;
+  readonly text: string;
+  readonly viewText: string;
+  readonly dirty: boolean;
+  readonly noEligibleWriter: boolean;
+  readonly message: string | null;
+}
+
+interface RawLivePeer {
+  actor_id: string;
+  client_id: string;
+  display_name: string;
+  anchor?: number | null;
+  head?: number | null;
+}
+
+export interface RawLiveJoinAnswer {
+  status: LiveJoinStatus;
+  role: LiveRole;
+  live_key?: string | null;
+  text?: string | null;
+  base_revision?: string | null;
+  dirty: boolean;
+  can_undo: boolean;
+  can_redo: boolean;
+  no_eligible_writer: boolean;
+  link_state: string;
+  peers: RawLivePeer[];
+  doc_version: number;
+  message?: string | null;
+}
+
+interface RawLiveEditAnswer {
+  doc_version: number;
+  last_applied_edit_id?: number;
+  accepted?: boolean;
+  text?: string | null;
+  dirty: boolean;
+  can_undo: boolean;
+  can_redo: boolean;
+  flushed: boolean;
+  outbox_pending: number;
+  refused_code?: string | null;
+  message?: string | null;
+}
+
+interface RawLiveUndoAnswer {
+  changed: boolean;
+  text: string;
+  doc_version: number;
+  last_applied_edit_id?: number;
+  dirty: boolean;
+  can_undo: boolean;
+  can_redo: boolean;
+  message?: string | null;
+}
+
+interface RawLiveCheckpointAnswer {
+  checkpointed: boolean;
+  merged_outside: boolean;
+  base_revision: string;
+  text: string;
+  doc_version: number;
+  last_applied_edit_id?: number;
+  dirty: boolean;
+  no_eligible_writer: boolean;
+  message?: string | null;
+}
+
+interface RawLiveLeaveAnswer {
+  text: string;
+  saved_text: string;
+  dirty: boolean;
+  closed: boolean;
+  message?: string | null;
+}
+
+/** Matches Rust `keeper_files_api::live_file::LiveFollowEvent` verbatim. */
+interface RawLiveFollowEvent {
+  kind: string;
+  entry_id?: string;
+  doc_version: number;
+  last_applied_edit_id?: number;
+  text?: string | null;
+  base_revision: string;
+  dirty: boolean;
+  role: LiveRole;
+  can_undo: boolean;
+  can_redo: boolean;
+  no_eligible_writer: boolean;
+  link_state: string;
+  outbox_pending: number;
+  peers: RawLivePeer[];
+  refused_code?: string | null;
+  message?: string | null;
+}
+
+function mapPeers(raw: readonly RawLivePeer[] | undefined): LivePeerCursor[] {
+  if (!raw || raw.length === 0) return [];
+  return raw.map((p) => ({
+    actorId: p.actor_id,
+    clientId: p.client_id,
+    displayName: p.display_name,
+    anchor: p.anchor ?? null,
+    head: p.head ?? null,
+  }));
+}
+
+function emptyState(status: LiveJoinStatus, message: string | null = null): LiveFileState {
+  return {
+    status,
+    role: "none",
+    liveKey: null,
+    active: false,
+    dirty: false,
+    canUndo: false,
+    canRedo: false,
+    noEligibleWriter: false,
+    linkState: "connected",
+    outboxPending: 0,
+    peers: [],
+    refusedCode: null,
+    refusedPending: false,
+    message,
+    closed: false,
+    roleLost: false,
+  };
+}
+
+export interface LiveFileSessionCallbacks {
+  onState: (state: LiveFileState) => void;
+  /** Called with the exact mapped remote `ChangeSet` and the resulting full view text. */
+  onRemoteChange?: (change: ChangeSet, nextViewText: string) => void;
+  /** Legacy/fallback callback when a host only tracks the full string. */
+  onRemoteText?: (text: string) => void;
+}
+
+export interface LiveAttachOptions {
+  /** Text the viewer held when `files.live_join` started (for Finding 3 in-flight join typing). */
+  readonly typedBaseText?: string;
+  /** Current text in the viewer at the moment `files.live_join` resolved. */
+  readonly currentViewText?: string;
+  /** Override coalesce delay (ms) for deterministic tests. */
+  readonly coalesceMs?: number;
+}
+
+/**
+ * Manages one open live collaborative editing session over `CoreClient`.
+ * Enforces CodeMirror collab-style OT (`CollabDocState`) with at most one edit call in flight,
+ * versioned `base_version` rebasing, `files_live.resync` recovery, and ~250 ms coalescing.
+ */
+export class LiveFileSession {
+  private readonly client: CoreClient;
+  private readonly target: { server: string; domain: string };
+  private readonly entryId: string;
+  private readonly callbacks: LiveFileSessionCallbacks;
+  private readonly coalesceMs: number;
+  private readonly collab: CollabDocState;
+  private rawPeers: LivePeerCursor[];
+  private state: LiveFileState;
+  private stopWatch: (() => void) | null = null;
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private disposed = false;
+  private cursorTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastSentCursor: string | null = null;
+  private nextEditId = 0;
+  private pumpPromise: Promise<void> | null = null;
+  private wantImmediateFlush = false;
+  private remoteChangeListeners = new Set<(change: ChangeSet) => void>();
+
+  private constructor(
+    client: CoreClient,
+    target: { server: string; domain: string },
+    entryId: string,
+    collab: CollabDocState,
+    rawPeers: LivePeerCursor[],
+    initial: LiveFileState,
+    callbacks: LiveFileSessionCallbacks,
+    coalesceMs: number,
+  ) {
+    this.client = client;
+    this.target = target;
+    this.entryId = entryId;
+    this.collab = collab;
+    this.rawPeers = rawPeers;
+    this.state = initial;
+    this.callbacks = callbacks;
+    this.coalesceMs = coalesceMs;
+  }
+
+  /**
+   * Attaches a `LiveFileSession` to an already-resolved `files.live_join` answer, reconciling any
+   * letters typed into the viewer while `files.live_join` was in flight (Finding 3).
+   */
+  static attach(
+    client: CoreClient,
+    target: { server: string; domain: string },
+    entryId: string,
+    raw: RawLiveJoinAnswer,
+    callbacks: LiveFileSessionCallbacks,
+    options: LiveAttachOptions = {},
+  ): {
+    state: LiveFileState;
+    text: string | null;
+    viewChange: ChangeSet | null;
+    session: LiveFileSession | null;
+  } {
+    const active =
+      (raw.status === "live" || raw.status === "read_only") &&
+      raw.live_key !== null &&
+      raw.live_key !== undefined;
+    const rawPeers = mapPeers(raw.peers);
+
+    if (!active) {
+      const state: LiveFileState = {
+        status: raw.status,
+        role: raw.role,
+        liveKey: raw.live_key ?? null,
+        active: false,
+        dirty: raw.dirty,
+        canUndo: raw.can_undo,
+        canRedo: raw.can_redo,
+        noEligibleWriter: raw.no_eligible_writer,
+        linkState: raw.link_state,
+        outboxPending: 0,
+        peers: rawPeers,
+        refusedCode: null,
+        refusedPending: false,
+        message: raw.message ?? null,
+        closed: false,
+        roleLost: false,
+      };
+      return { state, text: raw.text ?? null, viewChange: null, session: null };
+    }
+
+    const serverText = raw.text ?? "";
+    const typedBase = options.typedBaseText;
+    const currentView = options.currentViewText;
+    const { state: collab, viewChange } =
+      typedBase !== undefined && currentView !== undefined && raw.role === "editor"
+        ? CollabDocState.fromJoin(typedBase, currentView, serverText, raw.doc_version, 0)
+        : {
+            state: new CollabDocState(serverText, raw.doc_version, 0),
+            viewChange: null,
+          };
+
+    const initial: LiveFileState = {
+      status: raw.status,
+      role: raw.role,
+      liveKey: raw.live_key ?? null,
+      active: true,
+      dirty: raw.dirty || collab.hasLocalPending,
+      canUndo: raw.can_undo,
+      canRedo: raw.can_redo,
+      noEligibleWriter: raw.no_eligible_writer,
+      linkState: raw.link_state,
+      outboxPending: 0,
+      peers: collab.mapPeersToView(rawPeers),
+      refusedCode: null,
+      refusedPending: false,
+      message: raw.message ?? null,
+      closed: false,
+      roleLost: false,
+    };
+
+    const session = new LiveFileSession(
+      client,
+      target,
+      entryId,
+      collab,
+      rawPeers,
+      initial,
+      callbacks,
+      options.coalesceMs ?? LIVE_COALESCE_MS,
+    );
+    session.startFollow();
+    // If the user typed letters while `files.live_join` was in flight, push them immediately!
+    if (collab.hasUnsent && raw.role === "editor") {
+      void session.flushNow();
+    }
+    return {
+      state: initial,
+      text: collab.viewString(),
+      viewChange,
+      session,
+    };
+  }
+
+  /**
+   * Attempts to join live editing for `entryId`.
+   */
+  static async join(
+    client: CoreClient,
+    target: { server: string; domain: string },
+    entryId: string,
+    unsaved: LiveJoinUnsaved | null,
+    callbacks: LiveFileSessionCallbacks,
+    options: LiveAttachOptions = {},
+  ): Promise<{
+    state: LiveFileState;
+    text: string | null;
+    viewChange: ChangeSet | null;
+    session: LiveFileSession | null;
+  }> {
+    const callRaw = client.call as (op: string, input: unknown) => Promise<unknown>;
+    let raw: RawLiveJoinAnswer;
+    try {
+      raw = (await callRaw("files.live_join", {
+        target,
+        entry_id: entryId,
+        unsaved:
+          unsaved !== null ? { base_text: unsaved.baseText, draft_text: unsaved.draftText } : null,
+      })) as RawLiveJoinAnswer;
+    } catch {
+      const st = emptyState("unsupported", null);
+      return { state: st, text: null, viewChange: null, session: null };
+    }
+    return LiveFileSession.attach(client, target, entryId, raw, callbacks, options);
+  }
+
+  get currentState(): LiveFileState {
+    return this.state;
+  }
+
+  /** Current full view text (`shadow + inFlight + unsent`). */
+  viewText(): string {
+    return this.collab.viewString();
+  }
+
+  /** Current core-confirmed shadow text. */
+  shadowText(): string {
+    return this.collab.shadowString;
+  }
+
+  /** Whether there are local edits still buffered or in flight. */
+  hasLocalPending(): boolean {
+    return this.collab.hasLocalPending;
+  }
+
+  /** Creates a `LiveEditorBridge` snapshot for the current render. */
+  bridge(): LiveEditorBridge {
+    return {
+      canWrite:
+        this.state.active &&
+        this.state.role === "editor" &&
+        !this.state.roleLost &&
+        !this.state.closed,
+      peers: this.state.peers,
+      onEditChange: (change) => this.recordLocalChange(change),
+      onCursor: (anchor, head) => this.scheduleCursor(anchor, head),
+      onBlur: () => {
+        void this.flushNow();
+      },
+      onUndo: () => {
+        void this.undo();
+      },
+      onRedo: () => {
+        void this.redo();
+      },
+      subscribeRemoteChange: (listener) => {
+        this.remoteChangeListeners.add(listener);
+        return () => {
+          this.remoteChangeListeners.delete(listener);
+        };
+      },
+    };
+  }
+
+  private emit(next: LiveFileState): void {
+    this.state = next;
+    if (!this.disposed) {
+      this.callbacks.onState(next);
+    }
+  }
+
+  private dispatchRemoteViewChange(change: ChangeSet | null): void {
+    if (change === null || change.empty || this.disposed) return;
+    const nextText = this.collab.viewString();
+    for (const listener of this.remoteChangeListeners) {
+      listener(change);
+    }
+    if (this.callbacks.onRemoteChange !== undefined) {
+      this.callbacks.onRemoteChange(change, nextText);
+    } else if (this.callbacks.onRemoteText !== undefined) {
+      this.callbacks.onRemoteText(nextText);
+    }
+  }
+
+  private startFollow(): void {
+    const watchRaw = this.client.watch as (
+      op: string,
+      input: unknown,
+      handlers: { onEvent: (ev: RawLiveFollowEvent) => void; onEnd: () => void },
+    ) => { started: Promise<void>; stop: () => void };
+
+    const handle = watchRaw(
+      "files.live_follow",
+      { target: this.target, entry_id: this.entryId },
+      {
+        onEvent: (ev) => {
+          if (this.disposed) return;
+          this.rawPeers = mapPeers(ev.peers);
+          let viewChange: ChangeSet | null = null;
+          if (typeof ev.text === "string") {
+            viewChange = this.collab.receiveFromCore(
+              ev.doc_version,
+              ev.text,
+              ev.last_applied_edit_id ?? 0,
+            );
+          }
+
+          const closed = ev.kind === "closed" || this.state.closed;
+          const roleLost = ev.kind === "role_lost" || this.state.roleLost;
+          const nextRole: LiveRole = roleLost ? "none" : ev.role;
+          const nextState: LiveFileState = {
+            ...this.state,
+            role: nextRole,
+            dirty: ev.dirty || this.collab.hasLocalPending,
+            canUndo: ev.can_undo,
+            canRedo: ev.can_redo,
+            noEligibleWriter: ev.no_eligible_writer,
+            linkState: ev.link_state,
+            outboxPending: ev.outbox_pending,
+            peers: this.collab.mapPeersToView(this.rawPeers),
+            refusedCode:
+              ev.refused_code ?? (this.collab.refusedPending ? this.state.refusedCode : null),
+            refusedPending: this.collab.refusedPending,
+            message:
+              ev.message ??
+              (roleLost
+                ? LIVE_MESSAGES.roleLost
+                : this.collab.refusedPending
+                  ? this.state.message
+                  : null),
+            closed,
+            roleLost,
+            status:
+              ev.link_state === "offline"
+                ? "offline"
+                : nextRole === "reader"
+                  ? "read_only"
+                  : this.state.status,
+          };
+          this.emit(nextState);
+          this.dispatchRemoteViewChange(viewChange);
+        },
+        onEnd: () => {},
+      },
+    );
+    handle.started.catch((error: unknown) => {
+      if (!this.disposed) {
+        sayFailure("files.live_follow", LIVE_MESSAGES.notFollowed)(error);
+      }
+    });
+    this.stopWatch = () => handle.stop();
+  }
+
+  private recordLocalChange(change: ChangeSet): void {
+    if (this.disposed || change.empty || this.state.role !== "editor" || this.state.roleLost) {
+      return;
+    }
+    this.collab.recordLocalChange(change);
+    this.emit({
+      ...this.state,
+      dirty: true,
+      refusedPending: this.collab.refusedPending,
+      refusedCode: this.collab.refusedPending ? this.state.refusedCode : null,
+      message: this.collab.refusedPending
+        ? this.state.message
+        : this.state.noEligibleWriter
+          ? this.state.message
+          : null,
+      peers: this.collab.mapPeersToView(this.rawPeers),
+    });
+    if (this.coalesceMs <= 0) {
+      void this.triggerPump(false);
+    } else if (this.flushTimer === null) {
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null;
+        void this.triggerPump(false);
+      }, this.coalesceMs);
+    }
+  }
+
+  /** Immediately flushes any buffered & in-flight edits to Rust and Syncular outbox. */
+  async flushNow(): Promise<void> {
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    this.wantImmediateFlush = true;
+    await this.triggerPump(true);
+  }
+
+  private triggerPump(forceFlush: boolean): Promise<void> {
+    if (forceFlush) {
+      this.wantImmediateFlush = true;
+    }
+    if (this.pumpPromise !== null) {
+      return this.pumpPromise;
+    }
+    this.pumpPromise = this.runPumpLoop().finally(() => {
+      this.pumpPromise = null;
+    });
+    return this.pumpPromise;
+  }
+
+  private async runPumpLoop(): Promise<void> {
+    const callRaw = this.client.call as (op: string, input: unknown) => Promise<unknown>;
+    let resyncRetries = 0;
+
+    while (!this.disposed && this.state.role === "editor" && !this.state.roleLost) {
+      const flushFlag = this.wantImmediateFlush;
+      const batch = this.collab.takeNextInFlight(this.nextEditId + 1);
+      if (batch === null) {
+        // If caller requested an explicit flush (blur/save) with no new splices, flush Rust's
+        // coalesce buffer too so pending deltas leave immediately!
+        if (flushFlag && !this.collab.refusedPending) {
+          this.wantImmediateFlush = false;
+          try {
+            await callRaw("files.live_edit", {
+              target: this.target,
+              entry_id: this.entryId,
+              base_version: this.collab.shadowVersion,
+              client_edit_id: this.nextEditId,
+              splices: [],
+              flush: true,
+            });
+          } catch (error) {
+            // The follow stream tells the person; the letters stay in the core.
+            logFailure("files.live_flush")(error);
+          }
+        }
+        break;
+      }
+
+      this.nextEditId = batch.editId;
+      this.wantImmediateFlush = false;
+      let res: RawLiveEditAnswer;
+      try {
+        res = (await callRaw("files.live_edit", {
+          target: this.target,
+          entry_id: this.entryId,
+          base_version: batch.baseVersion,
+          client_edit_id: batch.editId,
+          splices: batch.splices,
+          flush: flushFlag || this.wantImmediateFlush,
+        })) as RawLiveEditAnswer;
+      } catch {
+        // Transport failure: fold in-flight back into unsent without losing letters; stop loop.
+        this.collab.resyncInFlight(
+          batch.editId,
+          this.collab.shadowVersion,
+          this.collab.shadowString,
+          this.collab.lastAppliedEditId,
+        );
+        break;
+      }
+
+      if (this.disposed) break;
+
+      const accepted =
+        res.accepted ?? (res.refused_code === null || res.refused_code === undefined);
+      if (accepted) {
+        resyncRetries = 0;
+        const viewChange = this.collab.ackInFlight(
+          batch.editId,
+          res.doc_version,
+          res.text ?? null,
+          res.last_applied_edit_id ?? batch.editId,
+        );
+        this.emit({
+          ...this.state,
+          dirty: res.dirty || this.collab.hasLocalPending,
+          canUndo: res.can_undo,
+          canRedo: res.can_redo,
+          outboxPending: res.outbox_pending,
+          peers: this.collab.mapPeersToView(this.rawPeers),
+          refusedCode: res.refused_code ?? null,
+          refusedPending: false,
+          message: res.message ?? this.state.message,
+        });
+        this.dispatchRemoteViewChange(viewChange);
+        continue;
+      }
+
+      if (res.refused_code === "files_live.resync") {
+        const viewChange = this.collab.resyncInFlight(
+          batch.editId,
+          res.doc_version,
+          res.text ?? this.collab.shadowString,
+          res.last_applied_edit_id ?? this.collab.lastAppliedEditId,
+        );
+        this.emit({
+          ...this.state,
+          dirty: true,
+          peers: this.collab.mapPeersToView(this.rawPeers),
+        });
+        this.dispatchRemoteViewChange(viewChange);
+        resyncRetries += 1;
+        if (resyncRetries <= 4) {
+          continue;
+        }
+        break;
+      }
+
+      // Hard refusal (`files_live.too_large`, `files_live.not_editor`, `files_live.invalid_request`):
+      // Reconcile shadow with core while keeping the person's letters on screen marked as not taken.
+      const viewChange = this.collab.rejectInFlight(
+        batch.editId,
+        res.doc_version,
+        res.text ?? this.collab.shadowString,
+        res.last_applied_edit_id ?? this.collab.lastAppliedEditId,
+      );
+      const roleLost = res.refused_code === "files_live.not_editor" && this.state.role === "editor";
+      this.emit({
+        ...this.state,
+        role: roleLost ? "none" : this.state.role,
+        dirty: res.dirty || this.collab.hasLocalPending,
+        canUndo: res.can_undo,
+        canRedo: res.can_redo,
+        outboxPending: res.outbox_pending,
+        peers: this.collab.mapPeersToView(this.rawPeers),
+        refusedCode: res.refused_code ?? null,
+        refusedPending: this.collab.refusedPending,
+        message: roleLost
+          ? LIVE_MESSAGES.roleLost
+          : (res.message ??
+            (res.refused_code === "files_live.too_large"
+              ? LIVE_MESSAGES.editTooLarge
+              : this.state.message)),
+        roleLost: roleLost || this.state.roleLost,
+      });
+      this.dispatchRemoteViewChange(viewChange);
+      break;
+    }
+  }
+
+  private scheduleCursor(anchor: number | null, head: number | null): void {
+    if (this.disposed) return;
+    const mappedAnchor = anchor === null ? null : this.collab.mapViewPosToShadow(anchor, 1);
+    const mappedHead = head === null ? null : this.collab.mapViewPosToShadow(head, 1);
+    const key = `${mappedAnchor ?? ""}:${mappedHead ?? ""}`;
+    if (key === this.lastSentCursor) return;
+    if (this.cursorTimer !== null) {
+      clearTimeout(this.cursorTimer);
+    }
+    const send = () => {
+      this.cursorTimer = null;
+      if (this.disposed) return;
+      this.lastSentCursor = key;
+      const callRaw = this.client.call as (op: string, input: unknown) => Promise<unknown>;
+      void callRaw("files.live_presence", {
+        target: this.target,
+        entry_id: this.entryId,
+        anchor: mappedAnchor,
+        head: mappedHead,
+      }).catch(logFailure("files.live_presence"));
+    };
+    if (mappedAnchor === null && mappedHead === null) {
+      send();
+    } else {
+      this.cursorTimer = setTimeout(send, 50);
+    }
+  }
+
+  async undo(): Promise<void> {
+    if (this.disposed || this.state.role !== "editor" || this.state.roleLost) return;
+    await this.flushNow();
+    const callRaw = this.client.call as (op: string, input: unknown) => Promise<unknown>;
+    try {
+      const res = (await callRaw("files.live_undo", {
+        target: this.target,
+        entry_id: this.entryId,
+      })) as RawLiveUndoAnswer;
+      if (this.disposed) return;
+      const viewChange = this.collab.receiveFromCore(
+        res.doc_version,
+        res.text,
+        res.last_applied_edit_id ?? this.collab.lastAppliedEditId,
+      );
+      this.emit({
+        ...this.state,
+        dirty: res.dirty || this.collab.hasLocalPending,
+        canUndo: res.can_undo,
+        canRedo: res.can_redo,
+        peers: this.collab.mapPeersToView(this.rawPeers),
+      });
+      this.dispatchRemoteViewChange(viewChange);
+    } catch (error) {
+      if (!this.disposed) {
+        sayFailure("files.live_undo", LIVE_MESSAGES.notUndone)(error);
+      }
+    }
+  }
+
+  async redo(): Promise<void> {
+    if (this.disposed || this.state.role !== "editor" || this.state.roleLost) return;
+    await this.flushNow();
+    const callRaw = this.client.call as (op: string, input: unknown) => Promise<unknown>;
+    try {
+      const res = (await callRaw("files.live_redo", {
+        target: this.target,
+        entry_id: this.entryId,
+      })) as RawLiveUndoAnswer;
+      if (this.disposed) return;
+      const viewChange = this.collab.receiveFromCore(
+        res.doc_version,
+        res.text,
+        res.last_applied_edit_id ?? this.collab.lastAppliedEditId,
+      );
+      this.emit({
+        ...this.state,
+        dirty: res.dirty || this.collab.hasLocalPending,
+        canUndo: res.can_undo,
+        canRedo: res.can_redo,
+        peers: this.collab.mapPeersToView(this.rawPeers),
+      });
+      this.dispatchRemoteViewChange(viewChange);
+    } catch (error) {
+      if (!this.disposed) {
+        sayFailure("files.live_redo", LIVE_MESSAGES.notRedone)(error);
+      }
+    }
+  }
+
+  /**
+   * Flushes local edits and requests a server checkpoint (`files.put`).
+   * Any letters typed while `files.live_checkpoint` is in flight are preserved via
+   * `CollabDocState.receiveFromCore` (Finding 3)!
+   */
+  async checkpoint(): Promise<LiveCheckpointResult> {
+    await this.flushNow();
+    const callRaw = this.client.call as (op: string, input: unknown) => Promise<unknown>;
+    const res = (await callRaw("files.live_checkpoint", {
+      target: this.target,
+      entry_id: this.entryId,
+    })) as RawLiveCheckpointAnswer;
+    let viewChange: ChangeSet | null = null;
+    if (!this.disposed) {
+      viewChange = this.collab.receiveFromCore(
+        res.doc_version,
+        res.text,
+        res.last_applied_edit_id ?? this.collab.lastAppliedEditId,
+      );
+      const stillDirty = res.dirty || this.collab.hasLocalPending;
+      this.emit({
+        ...this.state,
+        dirty: stillDirty,
+        noEligibleWriter: res.no_eligible_writer,
+        peers: this.collab.mapPeersToView(this.rawPeers),
+        message: res.message ?? null,
+      });
+      this.dispatchRemoteViewChange(viewChange);
+    }
+    return {
+      checkpointed: res.checkpointed,
+      mergedOutside: res.merged_outside,
+      baseRevision: res.base_revision,
+      text: res.text,
+      viewText: this.collab.viewString(),
+      dirty: res.dirty || this.collab.hasLocalPending,
+      noEligibleWriter: res.no_eligible_writer,
+      message: res.message ?? null,
+    };
+  }
+
+  /**
+   * Cleanly leaves live mode and returns lossless hand-over text and dirty state.
+   * Even if the core RPC fails, returns the full local view text so nothing is lost (Finding 4).
+   */
+  async leave(closeIfAlone = true, fallbackSavedText?: string): Promise<LiveLeaveResult> {
+    const localBeforeLeave = this.collab.viewString();
+    if (!this.disposed) {
+      await this.flushNow();
+      this.disposed = true;
+    }
+    const localAfterFlush = this.collab.viewString();
+    if (this.cursorTimer !== null) {
+      clearTimeout(this.cursorTimer);
+      this.cursorTimer = null;
+    }
+    this.stopWatch?.();
+    this.stopWatch = null;
+    this.remoteChangeListeners.clear();
+
+    const callRaw = this.client.call as (op: string, input: unknown) => Promise<unknown>;
+    try {
+      const res = (await callRaw("files.live_leave", {
+        target: this.target,
+        entry_id: this.entryId,
+        close_if_alone: closeIfAlone,
+      })) as RawLiveLeaveAnswer;
+      // If local unsent/refused edits existed (e.g. refused >512 KiB or role lost), prefer the
+      // local view text so zero letters are dropped on hand-over!
+      const finalText = this.collab.hasLocalPending ? localAfterFlush : res.text;
+      return {
+        text: finalText,
+        savedText: res.saved_text,
+        dirty: res.dirty || finalText !== res.saved_text,
+        closed: res.closed,
+        message: res.message ?? null,
+      };
+    } catch {
+      const saved = fallbackSavedText ?? this.collab.shadowString;
+      const finalText = localAfterFlush || localBeforeLeave;
+      return {
+        text: finalText,
+        savedText: saved,
+        dirty: finalText !== saved,
+        closed: false,
+        message: null,
+      };
+    }
+  }
+}

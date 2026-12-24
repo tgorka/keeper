@@ -1129,6 +1129,13 @@ fn run(args: &Args, command: &Command) -> Value {
 }
 
 pub(crate) fn sentence(answer: &Value) -> String {
+    sentence_with_actors(answer, &std::collections::BTreeMap::new())
+}
+
+fn sentence_with_actors(
+    answer: &Value,
+    actors: &std::collections::BTreeMap<String, String>,
+) -> String {
     if answer["ok"] != true {
         return format!(
             "{}: {}",
@@ -1217,7 +1224,7 @@ pub(crate) fn sentence(answer: &Value) -> String {
     if let Some(proposals) = answer["proposals"].as_array() {
         return proposals
             .iter()
-            .map(proposal_line)
+            .map(|p| proposal_line(p, actors))
             .collect::<Vec<_>>()
             .join("\n");
     }
@@ -1230,7 +1237,7 @@ pub(crate) fn sentence(answer: &Value) -> String {
         }
         return revisions
             .iter()
-            .map(proposal_line)
+            .map(|r| proposal_line(r, actors))
             .collect::<Vec<_>>()
             .join("\n");
     }
@@ -1295,13 +1302,18 @@ fn text_lines(answer: &Value) -> String {
     lines.into_iter().flatten().collect::<Vec<_>>().join("\n")
 }
 
-fn proposal_line(proposal: &Value) -> String {
+fn proposal_line(proposal: &Value, actors: &std::collections::BTreeMap<String, String>) -> String {
+    let actor = proposal["proposer_actor"].as_str().unwrap_or_default();
+    let shown_actor = actors
+        .get(actor)
+        .filter(|name| !name.is_empty())
+        .map_or(actor, String::as_str);
     format!(
         "{}/{}\t{}\t{}",
         proposal["proposal_id"].as_str().unwrap_or_default(),
         proposal["revision"].as_str().unwrap_or_default(),
         proposal["status"].as_str().unwrap_or_default(),
-        proposal["proposer_actor"].as_str().unwrap_or_default(),
+        crate::runner_common::sanitize_single_line(shown_actor, 128, actor),
     )
 }
 
@@ -1381,8 +1393,8 @@ pub(crate) async fn run_verb(
     deadline_ms: Option<u64>,
     printer: &Printer,
 ) -> u8 {
-    let answer = generated(local, opening, verb, parsed, deadline_ms).await;
-    printer.answer(&answer, sentence);
+    let (answer, actors) = generated_with_actors(local, opening, verb, parsed, deadline_ms).await;
+    printer.answer(&answer, |value| sentence_with_actors(value, &actors));
     exit_code(&answer)
 }
 
@@ -1421,6 +1433,7 @@ fn open_generated(
     open(args, token, &[]).map(|source| (source, scratch))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn generated(
     local: &Local,
     opening: Opening,
@@ -1428,18 +1441,34 @@ async fn generated(
     parsed: Parsed,
     deadline_ms: Option<u64>,
 ) -> Value {
+    generated_with_actors(local, opening, verb, parsed, deadline_ms)
+        .await
+        .0
+}
+
+async fn generated_with_actors(
+    local: &Local,
+    opening: Opening,
+    verb: &Verb,
+    parsed: Parsed,
+    deadline_ms: Option<u64>,
+) -> (Value, std::collections::BTreeMap<String, String>) {
+    let empty = std::collections::BTreeMap::new();
     let (Some(url), Some(database), Some(actor), Some(client)) = (
         local.url.as_ref(),
         local.database.first(),
         local.actor.first(),
         local.client.first(),
     ) else {
-        return failure(
-            "usage",
-            &format!(
-                "files {} runs in-process with --url, --database, --actor and --client",
-                verb.word
+        return (
+            failure(
+                "usage",
+                &format!(
+                    "files {} runs in-process with --url, --database, --actor and --client",
+                    verb.word
+                ),
             ),
+            empty,
         );
     };
     let mut args = Args {
@@ -1452,25 +1481,76 @@ async fn generated(
     };
     let token = match token(&args) {
         Ok(token) => token,
-        Err(answer) => return answer,
+        Err(answer) => return (answer, empty),
     };
     let announced = match admit(&args, &token) {
         Ok(announced) => announced,
-        Err(answer) => return answer,
+        Err(answer) => return (answer, empty),
     };
     let (source, _scratch) = match open_generated(&mut args, &token, &verb.id) {
         Ok(source) => source,
-        Err(answer) => return answer,
+        Err(answer) => return (answer, empty),
     };
     if verb.id == "files.text" {
         learn_whose(&args, &token, &source).await;
+    } else if matches!(verb.id.as_str(), "files.proposals" | "files.proposal") {
+        let domain = keeper_runtime_api::DomainRef::new(&args.url, &args.database);
+        let held = keeper_graph::wire_host::HeldDomain {
+            domain: domain.clone(),
+            source: source.clone(),
+        };
+        crate::reach::follow_directory(&[held], &[domain], crate::reach::DIRECTORY_WAIT).await;
     }
     let answer = dispatch(&args, &token, &source, verb, parsed, deadline_ms, announced)
         .await
         .unwrap_or_else(|answer| answer);
+    let actors = if matches!(verb.id.as_str(), "files.proposals" | "files.proposal") {
+        resolve_proposal_actors(&source, &answer)
+    } else {
+        empty
+    };
     source.replica.close();
     source.replica.join();
-    answer
+    (answer, actors)
+}
+
+fn resolve_proposal_actors(
+    source: &Source,
+    answer: &Value,
+) -> std::collections::BTreeMap<String, String> {
+    let mut actors = std::collections::BTreeMap::new();
+    let list = answer["proposals"]
+        .as_array()
+        .or_else(|| answer["revisions"].as_array());
+    let Some(items) = list else {
+        return actors;
+    };
+    for item in items {
+        let Some(actor_id) = item["proposer_actor"].as_str() else {
+            continue;
+        };
+        if actor_id.is_empty() || actors.contains_key(actor_id) {
+            continue;
+        }
+        let name = source
+            .replica
+            .query(
+                "SELECT display_name FROM actors WHERE id = ?1",
+                &[Value::String(actor_id.to_owned())],
+            )
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
+            .and_then(|row| {
+                row.get("display_name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .filter(|name| !name.is_empty());
+        if let Some(name) = name {
+            actors.insert(actor_id.to_owned(), name);
+        }
+    }
+    actors
 }
 
 /// Have what says whose drive this is, and whose text a file holds (D-98): the

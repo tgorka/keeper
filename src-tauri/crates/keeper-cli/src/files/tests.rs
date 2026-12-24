@@ -3674,3 +3674,38 @@ fn fresh_state_for_unlisted_domain_returns_not_found_and_writes_nothing() {
     assert!(!state.path().join(format!("{DOMAIN}.sqlite")).exists());
     assert_eq!(fs::read_dir(state.path()).expect("read state").count(), 0);
 }
+
+#[test]
+fn proposal_sentence_resolves_proposer_display_name_with_id_fallback() {
+    let answer = json!({
+        "ok": true,
+        "proposals": [
+            {
+                "proposal_id": "01J00000000000000000000001",
+                "revision": "1",
+                "status": "open",
+                "proposer_actor": "tool:proposer-inbox"
+            },
+            {
+                "proposal_id": "01J00000000000000000000002",
+                "revision": "1",
+                "status": "open",
+                "proposer_actor": "tool:unnamed-proposer"
+            }
+        ]
+    });
+    let mut actors = std::collections::BTreeMap::new();
+    actors.insert(
+        "tool:proposer-inbox".to_owned(),
+        "Inbox Triage Proposer".to_owned(),
+    );
+    let rendered = super::sentence_with_actors(&answer, &actors);
+    assert!(
+        rendered.contains("open\tInbox Triage Proposer"),
+        "expected resolved display name, got:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("open\ttool:unnamed-proposer"),
+        "expected bare id fallback, got:\n{rendered}"
+    );
+}

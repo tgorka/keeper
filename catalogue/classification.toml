@@ -192,6 +192,13 @@ reason = "read: a folder's entries of a held domain from its replica, or with no
 sha256 = "2bb132ee7ed5bf564de1dfde0e356cd95c1a2ce3c7320cd90043ea5c74dc2641"
 
 [[classified]]
+id = "files.live_follow"
+change = "added"
+reviewer = "epic-rooms story 6.6 implementer (Gemini); audit review owed"
+reason = "read stream (CV/AD-12, C6-REQ-14, -15): follows one open live collaborative editing session in keeper's own window (replicated files_live CRDT updates, ephemeral peer presence, role/offline status); wire_refuse rejects every wire/agent caller with files_live.agent_refused because agents never join or watch live files; all sibling files.live_* mutating/presence operations are Effect::Decide (local window only); proposal \"none\", wire_forbid []"
+sha256 = "d92be66707d4723f36f3c403e9e0e61a17dd1e7297ce4eb95bad0c01e10fa89b"
+
+[[classified]]
 id = "files.memory_propose"
 change = "added"
 reviewer = "Independent review by Gemini Neon, follow-up fixes by Codex"

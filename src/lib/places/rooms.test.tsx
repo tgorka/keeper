@@ -63,6 +63,44 @@ describe("roomsPlaceVm", () => {
     });
   });
 
+  it("does not expose an entry id when the member cannot read the linked file", () => {
+    const vm = roomsPlaceVm(
+      [
+        {
+          target: TARGET,
+          rooms: [
+            {
+              id: "dev-ana.2",
+              domain: "alpha",
+              title: "Shared review",
+              entryId: "01J0000000000000000000F001",
+              fileLink: {
+                entryId: "01J0000000000000000000F001",
+                name: null,
+                path: null,
+                link: null,
+              },
+              archived: false,
+              createdByActor: "ana",
+              createdAtMs: 1_792_454_400_000,
+              lastActivityMs: 1_792_454_410_000,
+              myRole: "person",
+              readUntil: null,
+              unread: false,
+              memberCount: 2,
+              agentCount: 0,
+              presentCount: 1,
+              waiting: false,
+            },
+          ],
+        },
+      ],
+      false,
+    );
+    expect(vm?.face.rows[1]?.detail).toContain("Linked file (no access)");
+    expect(vm?.face.rows[1]?.detail).not.toContain("01J0000000000000000000F001");
+  });
+
   it("returns null when no domains exist and not loading", () => {
     expect(roomsPlaceVm([], false)).toBeNull();
   });

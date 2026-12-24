@@ -664,6 +664,32 @@
       }
     },
     {
+      "name": "a proposer tool grant with explicit allowGroup in a group domain",
+      "json": {
+        "request_id": "req-prop-1",
+        "expected_revision": 4,
+        "command": {
+          "op": "set_agent_grant",
+          "domain": "alpha",
+          "agent_id": "proposer-alpha",
+          "capability": {
+            "classes": ["read"],
+            "allowedKinds": [],
+            "collectionRoots": [],
+            "guidanceRoots": [],
+            "allowGroup": true,
+            "files": [
+              {
+                "roots": ["01JF00000000000000000DIR01"],
+                "classes": ["read", "write"],
+                "mode": "propose"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
       "name": "give an agent a graph capability in a domain",
       "json": {
         "request_id": "req-ag-01",
@@ -2534,6 +2560,66 @@
       "refusal": "hq.admin.malformed"
     },
     {
+      "name": "false is not an allowGroup flag",
+      "json": {
+        "request_id": "req-prop-2",
+        "expected_revision": 4,
+        "command": {
+          "op": "set_agent_grant",
+          "domain": "alpha",
+          "agent_id": "proposer-alpha",
+          "capability": {
+            "classes": ["read"],
+            "allowedKinds": [],
+            "collectionRoots": [],
+            "guidanceRoots": [],
+            "allowGroup": false
+          }
+        }
+      },
+      "refusal": "hq.admin.malformed"
+    },
+    {
+      "name": "a null allowGroup flag",
+      "json": {
+        "request_id": "req-prop-3",
+        "expected_revision": 4,
+        "command": {
+          "op": "set_agent_grant",
+          "domain": "alpha",
+          "agent_id": "proposer-alpha",
+          "capability": {
+            "classes": ["read"],
+            "allowedKinds": [],
+            "collectionRoots": [],
+            "guidanceRoots": [],
+            "allowGroup": null
+          }
+        }
+      },
+      "refusal": "hq.admin.malformed"
+    },
+    {
+      "name": "a string allowGroup flag",
+      "json": {
+        "request_id": "req-prop-4",
+        "expected_revision": 4,
+        "command": {
+          "op": "set_agent_grant",
+          "domain": "alpha",
+          "agent_id": "proposer-alpha",
+          "capability": {
+            "classes": ["read"],
+            "allowedKinds": [],
+            "collectionRoots": [],
+            "guidanceRoots": [],
+            "allowGroup": "true"
+          }
+        }
+      },
+      "refusal": "hq.admin.malformed"
+    },
+    {
       "name": "a profile flag with content but no vocabulary",
       "json": {
         "request_id": "req-h12-6",
@@ -3152,6 +3238,66 @@
             "issuer": "operator",
             "revision": 8,
             "granted_at_ms": 1766361600000
+          }
+        ]
+      }
+    },
+    {
+      "name": "a map with a proposer tool grant holding allowGroup",
+      "json": {
+        "revision": 9,
+        "barrier": "open",
+        "domains": [
+          {
+            "name": "makidrive",
+            "kind": "general",
+            "display_name": "Makidrive",
+            "provisioned": true
+          },
+          {
+            "name": "alpha",
+            "kind": "group",
+            "display_name": "Alpha",
+            "provisioned": true
+          }
+        ],
+        "people": [
+          {
+            "actor_id": "alice",
+            "display_name": "Alice",
+            "serving_agents": []
+          }
+        ],
+        "memberships": [
+          {
+            "domain": "alpha",
+            "actor_id": "alice",
+            "role": "reviewer",
+            "issuer": "operator",
+            "revision": 8,
+            "granted_at_ms": 1766361600000
+          }
+        ],
+        "agent_grants": [
+          {
+            "domain": "alpha",
+            "agent_id": "proposer-alpha",
+            "issuer": "operator",
+            "revision": 9,
+            "capability": {
+              "classes": ["read"],
+              "allowedKinds": [],
+              "collectionRoots": [],
+              "guidanceRoots": [],
+              "allowGroup": true,
+              "files": [
+                {
+                  "roots": ["01JF00000000000000000DIR01"],
+                  "classes": ["read", "write"],
+                  "mode": "propose"
+                }
+              ]
+            }
           }
         ]
       }
