@@ -1,8 +1,9 @@
 //! App-module UI contribution identifiers and static contribution catalogue.
 
 use keeper_runtime_api::{
-    CapabilityFlag, Condition, Contributions, DocumentArea, PanelKindDecl, Requirement,
-    SettingsCategoryDecl, SettingsSectionContribution, SlotDecl, SlotFill, ViewContribution,
+    CapabilityFlag, CommandArgument, CommandContribution, Condition, Contributions, DocumentArea,
+    PanelKindDecl, Requirement, SettingsCategoryDecl, SettingsSectionContribution, SlotDecl,
+    SlotFill, ViewContribution,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -1108,6 +1109,20 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             condition: Condition::ALWAYS,
         },
     ],
+    commands: &[
+        CommandContribution {
+            module: "recordings",
+            action: "new",
+            aliases: &["recording", "/recording"],
+            argument: CommandArgument::Drive,
+        },
+        CommandContribution {
+            module: "app",
+            action: "nixi",
+            aliases: &["/nixi"],
+            argument: CommandArgument::Text,
+        },
+    ],
 };
 
 #[cfg(test)]
@@ -1189,6 +1204,7 @@ mod tests {
         // texts; what keeper does: seven views, four settings, and how a log opens; and old versions: two
         // views, a page, a setting.
         assert_eq!(CONTRIBUTIONS.fills.len(), 26);
+        assert_eq!(CONTRIBUTIONS.commands.len(), 2);
     }
 
     /// E03-REQ-01, E03-REQ-03: a node's four slots take modules' fills alone,

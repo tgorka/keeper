@@ -30,12 +30,14 @@ import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { cn } from "@/lib/utils";
 import { domainOf, driveKey } from "./atlas";
+import { useBarCommands } from "./commands/use-commands";
 import type { CypherPanelProps } from "./cypher/contract";
 import { DriveMark } from "./drive-marks";
 import { type Added, withNamedProperty, withTag } from "./find-rules";
 import { AddChip, BANDS, Chip, KINDS } from "./finder";
 import { PRIORITY_LABEL, useSearchChordLabel } from "./layout";
 import type { SearchQuestion } from "./search-question";
+import type { JourneyCommandsShell } from "./shell-port";
 import {
   isQuery,
   MAX_ASKED,
@@ -305,12 +307,16 @@ export interface SearchBarProps {
   within: string;
   motion: boolean;
   help: ReturnType<typeof useCypherHelp>;
+  /** Command handlers from the shell (epic-commands, CV/AD-6). */
+  commands?: JourneyCommandsShell;
+  /** Navigate to a feature place after a bar command opens its prepared form. */
+  onOpenPlace?(id: string): void;
   /** Escape, or Down past the field: where focus goes next is the map's to say. */
   onLeave(to: "answer" | "bar"): void;
 }
 
 export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function SearchBar(
-  { search, drives, current, within, motion, help, onLeave },
+  { search, drives, current, within, motion, help, commands: commandShell, onOpenPlace, onLeave },
   ref,
 ) {
   const { question, answer, unfolded, waiting } = search;
@@ -468,11 +474,35 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     event.preventDefault();
   };
 
+  const barCommands = useBarCommands({
+    text: question.text,
+    cypher,
+    unfolded,
+    shell: commandShell,
+    onText: (nextText) => {
+      search.unfold();
+      search.change({ text: nextText });
+    },
+    onCancelSearch: search.stop,
+    onOpenCypher: () => {
+      wanted.current = { query: true };
+      search.change({ text: "" });
+      search.setHow("cypher");
+      search.unfold();
+    },
+    onOpenPlace,
+    onDone: () => {
+      search.end();
+      search.fold();
+    },
+  });
+
   const run = () => {
     if (!empty) search.run();
   };
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.nativeEvent.isComposing) return;
+    if (event.nativeEvent.isComposing || event.key === "Process" || event.keyCode === 229) return;
+    if (barCommands.onKeyDown(event)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
@@ -665,6 +695,8 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
                   search.change({ text: event.target.value });
                 }}
                 onKeyDown={onKeyDown}
+                onCompositionStart={barCommands.onCompositionStart}
+                onCompositionEnd={barCommands.onCompositionEnd}
                 onPaste={onPaste}
               />
             )}
@@ -714,6 +746,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
           aria-labelledby={`${tabs}-${question.how}`}
           className="journey-search-sheet"
         >
+          {barCommands.menu}
           <Where
             question={question}
             drives={drives}

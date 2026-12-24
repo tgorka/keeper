@@ -41,6 +41,7 @@ pub(crate) fn check(
     check_sections(present, &seen.categories)?;
     check_feature_slots(present)?;
     check_fills(present)?;
+    crate::command_check::check(present)?;
     Ok(())
 }
 
@@ -145,6 +146,7 @@ pub(crate) fn registry(present: &BTreeMap<&'static str, Manifest>) -> ShellRegis
         categories,
         panel_kinds,
         slots,
+        commands: crate::command_check::project(present),
     }
 }
 

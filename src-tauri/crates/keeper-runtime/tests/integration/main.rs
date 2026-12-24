@@ -1,3 +1,4 @@
+mod commands;
 mod contributions;
 mod dispatch;
 mod hosted;

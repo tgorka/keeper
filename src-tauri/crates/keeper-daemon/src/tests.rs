@@ -55,6 +55,9 @@ fn committed_for(modules: &[&str]) -> ShellRegistryVm {
         .categories
         .retain(|category| listed(&category.module));
     registry
+        .commands
+        .retain(|command| listed(&command.declared_by));
+    registry
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

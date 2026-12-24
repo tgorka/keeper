@@ -4,6 +4,7 @@
 
 mod app;
 mod check;
+mod command_check;
 mod contributions;
 mod error;
 mod link;

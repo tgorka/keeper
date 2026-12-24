@@ -99,7 +99,7 @@ import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
 import { LIGHT_LABEL, type Light } from "./ambience.ts";
-import { Lanterns, LightOverlay, RiverRipples, WaterLayer } from "./ambience.tsx";
+import { Lanterns, LightOverlay } from "./ambience.tsx";
 import { artSources, preloadArt } from "./art";
 import {
   ALL_DRIVES,
@@ -219,6 +219,7 @@ import type { Inspector } from "./use-inspector";
 import { domainOf, type RiverFocus, useRiver } from "./use-river";
 import { type SearchAnswer, type SearchState, useCypherHelp, useSearch } from "./use-search";
 import type { VariantActs } from "./variant-entries";
+import { LaterRiverRipples, LaterWaterLayer } from "./water-later";
 
 /** A label is narrower than its boulder: the edges end on the label's near side. */
 const LABEL_SHARE = 0.8;
@@ -1001,7 +1002,7 @@ function JourneyMap(
         <LightOverlay scene={id} light={ambience.light} />
         <Lanterns scene={id} hot={ambience.hot} lit={ambience.lit} />
         {ambience.motion && (
-          <WaterLayer scene={id} ripple={ambience.ripple} onRippleEnd={ambience.clearRipple} />
+          <LaterWaterLayer scene={id} ripple={ambience.ripple} onRippleEnd={ambience.clearRipple} />
         )}
       </div>
       <div
@@ -1012,7 +1013,7 @@ function JourneyMap(
         data-found={found === null && place === null ? undefined : ""}
         onTransitionEnd={measure}
       >
-        {ambience.motion && riverBounds && <RiverRipples bounds={riverBounds} />}
+        {ambience.motion && riverBounds && <LaterRiverRipples bounds={riverBounds} />}
         <ul className="journey-stones" aria-label="Stones">
           {placed.map(({ stone, place: at, slot }) =>
             at === "river" && found !== null && answerStone !== null ? (
@@ -4178,6 +4179,8 @@ export default function RiverView({
                   within={within}
                   motion={ambience.motion}
                   help={help}
+                  commands={shell?.commands}
+                  onOpenPlace={(id) => void goPlace(id)}
                   onLeave={leaveBar}
                 />
                 <button

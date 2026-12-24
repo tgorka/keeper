@@ -32,7 +32,7 @@ import {
 } from "@/lib/ipc/client";
 import { openKeeperLink } from "@/lib/links/open-link";
 import { keptPlaces } from "@/lib/places/kept";
-import { publishedPlaces, showPlaces } from "@/lib/places/published";
+import { createsStore, publishedPlaces, showPlaces } from "@/lib/places/published";
 import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
 import { platformStore } from "@/lib/stores/platform";
 
@@ -153,6 +153,21 @@ export const desktopJourneyShell: JourneyShell = {
   places: { ...keptPlaces, feeds: publishedPlaces, showing: showPlaces },
   LeafViewer,
   nodeOpen: async (module) => (await import("@/lib/contributions/node-open")).openerFor(module),
+  commands: {
+    openCompanion: companionOpen,
+    moduleDrives: (module) => {
+      const create = createsStore.getState()[module];
+      return create?.drives ?? null;
+    },
+    prepareCreate: (module, drive) => {
+      const create = createsStore.getState()[module];
+      if (create == null) return `No creation form is available for ${module}.`;
+      if (create.open) return create.open(drive);
+      if (create.act.off !== null && create.act.off !== undefined) return create.act.off;
+      const result = create.act.run();
+      return typeof result === "string" ? result : null;
+    },
+  },
 };
 
 /**
@@ -168,6 +183,7 @@ const detachedJourneyShell: JourneyShell = {
   openLink: undefined,
   pictures: { read: readFile },
   nodeOpen: undefined,
+  commands: { openCompanion: companionOpen },
 };
 
 /**

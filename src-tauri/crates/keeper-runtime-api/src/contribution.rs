@@ -202,6 +202,30 @@ pub struct SlotFill {
     pub condition: Condition,
 }
 
+/// What follows a command in the river's search bar (epic-commands, CV/AD-6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum CommandArgument {
+    /// Takes no argument (`cypher`, `graph::cypher`).
+    None,
+    /// Optional drive suffix (`module::action[::drive]`, e.g. `recordings::new[::drive]`).
+    Drive,
+    /// Draft text after a conversation command (`/name <text>`, e.g. `/nixi <text>`).
+    Text,
+}
+
+/// A command declared in the compiled manifest (epic-commands, CV/AD-6):
+/// grammar `module::action[::drive]`, and `/name text` for conversations.
+/// Never read from a drive; a node only decides which drives Tab offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandContribution {
+    pub module: &'static str,
+    pub action: &'static str,
+    pub aliases: &'static [&'static str],
+    pub argument: CommandArgument,
+}
+
 /// Everything one module adds to the interface.
 ///
 /// The host lists of views and categories (`view_order`,
@@ -218,6 +242,7 @@ pub struct Contributions {
     pub panel_kinds: &'static [PanelKindDecl],
     pub slots: &'static [SlotDecl],
     pub fills: &'static [SlotFill],
+    pub commands: &'static [CommandContribution],
 }
 
 impl Contributions {
@@ -232,6 +257,7 @@ impl Contributions {
         panel_kinds: &[],
         slots: &[],
         fills: &[],
+        commands: &[],
     };
 }
 
@@ -307,6 +333,19 @@ pub struct RegistrySlotVm {
     pub fills: Vec<RegistryFillVm>,
 }
 
+/// A present bar command, as the frontend receives it (epic-commands, CV/AD-6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RegistryCommandVm {
+    /// The runtime module whose manifest declared this command.
+    pub declared_by: String,
+    pub module: String,
+    pub action: String,
+    pub aliases: Vec<String>,
+    pub argument: CommandArgument,
+}
+
 /// What the present modules add to the interface, in host order, with each
 /// contribution's condition for the frontend to evaluate. Built only by the
 /// app's `shell_registry` command (and the test that writes its snapshot).
@@ -318,6 +357,8 @@ pub struct ShellRegistryVm {
     pub categories: Vec<RegistryCategoryVm>,
     pub panel_kinds: Vec<RegistryPanelKindVm>,
     pub slots: Vec<RegistrySlotVm>,
+    #[serde(default)]
+    pub commands: Vec<RegistryCommandVm>,
 }
 
 #[cfg(test)]
