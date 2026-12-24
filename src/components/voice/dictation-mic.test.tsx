@@ -1,14 +1,14 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { platformStore } from "@/lib/stores/platform";
+import { DictationMic } from "./dictation-mic";
 import {
   DICTATION_LIMIT_SENTENCE,
   DICTATION_NOTHING_HEARD_SENTENCE,
   type DictationCaptureOptions,
   type DictationCaptureSession,
   MIC_UNAVAILABLE_SENTENCE,
-} from "./dictation-capture";
-import { DictationMic } from "./dictation-mic";
+} from "./dictation-sound";
 
 // Node 25+ defines a global `localStorage` without `--localstorage-file` that shadows jsdom's.
 const jsdomWindow = (globalThis as { jsdom?: { window: Window } }).jsdom?.window;
@@ -92,6 +92,11 @@ describe("DictationMic (story 2.7, CV/AD-14, C2-REQ-19..C2-REQ-21)", () => {
 
     setDesktop(null);
     rerender(<DictationMic onDictated={vi.fn()} />);
+    expect(container.firstChild).toBeNull();
+  });
+
+  it("renders nothing where nothing hears a microphone, as in a browser", () => {
+    const { container } = render(<DictationMic onDictated={vi.fn()} />);
     expect(container.firstChild).toBeNull();
   });
 

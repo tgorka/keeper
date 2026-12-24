@@ -5,6 +5,12 @@
 
 use keeper_core::vm::{IpcError, IpcErrorCode};
 
+// What one dictation holds is what `companion.transcribe` takes.
+#[cfg(target_os = "linux")]
+const _: () = assert!(
+    keeper_recorder::dictation_linux::MOST_BYTES == keeper_companion_api::SPEECH_MAX_PCM16_BYTES
+);
+
 fn refused(code: IpcErrorCode, message: String) -> IpcError {
     IpcError {
         code,
@@ -28,7 +34,7 @@ fn unsupported() -> IpcError {
 #[cfg(target_os = "linux")]
 #[tauri::command]
 pub async fn dictation_start(webview: tauri::Webview) -> Result<u64, IpcError> {
-    use crate::dictation_linux::{dictation, machine};
+    use keeper_recorder::dictation_linux::{dictation, machine};
     std::sync::Arc::clone(dictation())
         .start(webview.label().to_owned(), machine())
         .await
@@ -39,7 +45,7 @@ pub async fn dictation_start(webview: tauri::Webview) -> Result<u64, IpcError> {
 #[cfg(target_os = "linux")]
 #[tauri::command]
 pub async fn dictation_stop(id: u64) -> Result<tauri::ipc::Response, IpcError> {
-    crate::dictation_linux::dictation()
+    keeper_recorder::dictation_linux::dictation()
         .stop(id)
         .await
         .map(tauri::ipc::Response::new)
@@ -50,7 +56,7 @@ pub async fn dictation_stop(id: u64) -> Result<tauri::ipc::Response, IpcError> {
 #[tauri::command]
 pub fn dictation_cancel(id: u64) {
     #[cfg(target_os = "linux")]
-    crate::dictation_linux::dictation().cancel(id);
+    keeper_recorder::dictation_linux::dictation().cancel(id);
     #[cfg(not(target_os = "linux"))]
     let _ = id;
 }
@@ -76,7 +82,7 @@ pub(crate) fn window_event(label: &str, event: &tauri::WindowEvent) {
         event,
         tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. }
     ) {
-        crate::dictation_linux::dictation().window_gone(label);
+        keeper_recorder::dictation_linux::dictation().window_gone(label);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (label, event);

@@ -946,3 +946,10 @@ change = "added"
 reviewer = "epic-rooms story 6.3 (keeper-rooms-api), Gemini Neon (High) implementer; independent review owed"
 reason = "write: publishes or clears ephemeral presence on room:<room_id> for this device in the domain at /target; scope Domain, proposal \"none\", wire_forbid []"
 sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
+id = "window.show"
+change = "added"
+reviewer = "conversations E03 S2 (CV/AD-7, amending D-51), Gemini Neon implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "present (CV/AD-7, C3-REQ-06..09): shows one node, file path, plain search or read-only Cypher query of one listed domain at /target in keeper's window on this device; answers only {status: \"shown\"} — never a result set, title or count; runs only while wire.surfaces is on, on this device's app or daemon listener, never on serve, never through the web door, and never as a proposal (proposal \"none\"); out-of-reach domain, missing node/path or entity in another domain answer the same NOT_FOUND (unknown_domain) with uniform rate reservation and timing floor; Cypher is gated by graph.cypher check:true (read-only); wire_refuse checks exactly one of node/path/search/cypher; foreground bringing shares open_window's rate bucket"
+sha256 = "4085662895189619051d3c3b3d95154d3643b09c91c1fee7b93c5862faf29727"

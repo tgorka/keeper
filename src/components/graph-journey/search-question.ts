@@ -31,6 +31,11 @@ export interface SearchQuestion {
   tags: string[];
   /** `key=value` pairs. */
   properties: string[];
+  /**
+   * Text supplied as data by an agent (`window.show`, CV/AD-7): never interpreted as a bar command
+   * (`/` or `::`) or auto-switched to Cypher until the person edits it.
+   */
+  literal?: boolean;
 }
 
 /** Everything, by the best match, with no words yet. */

@@ -148,13 +148,14 @@ pub(crate) fn validate(
             }
         }
 
-        // A2UI/AD-8: only module `a2ui` may declare a `present` operation,
-        // whatever it binds; checked before its handlers are.
+        // A2UI/AD-8 & CV/AD-7: only module `a2ui` (and `window.show`, CV/AD-7)
+        // may declare a `present` operation, whatever it binds; checked before
+        // its handlers are.
         if mod_id != crate::PRESENT_MODULE {
             if let Some(spec) = manifest
                 .operations
                 .iter()
-                .find(|spec| spec.effect == Effect::Present)
+                .find(|spec| spec.effect == Effect::Present && spec.id != crate::WINDOW_SHOW_OP)
             {
                 return Err(StartError::PresentOutsideA2ui {
                     module: mod_id.to_string(),

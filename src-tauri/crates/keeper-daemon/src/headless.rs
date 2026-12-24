@@ -250,12 +250,13 @@ impl WireHost for DaemonHost {
     }
 }
 
-/// A start of keeper's window in progress: the link the launcher frames
-/// asked for while it starts.
+/// A start of keeper's window in progress: the link or `window.show` event
+/// asked for while it starts (only the latest of each counts).
 #[derive(Default)]
 struct Starting {
     active: bool,
     link: Option<String>,
+    show: Option<keeper_daemon_api::WindowShowEvent>,
     /// No start before this instant: the last start failed to spawn or to
     /// attach (security review MED 5).
     cooling_until: Option<Instant>,
@@ -314,8 +315,11 @@ struct StartGuard {
 
 impl StartGuard {
     /// Clear the start, cooling the next one down unless it `attached`; the
-    /// newest link the launchers sent while it ran.
-    fn finish(mut self, attached: bool) -> Option<String> {
+    /// newest link and `window.show` event sent while it ran.
+    fn finish(
+        mut self,
+        attached: bool,
+    ) -> (Option<String>, Option<keeper_daemon_api::WindowShowEvent>) {
         self.finished = true;
         clear_start(&self.starting, attached)
     }
@@ -329,7 +333,10 @@ impl Drop for StartGuard {
     }
 }
 
-fn clear_start(starting: &Mutex<Starting>, attached: bool) -> Option<String> {
+fn clear_start(
+    starting: &Mutex<Starting>,
+    attached: bool,
+) -> (Option<String>, Option<keeper_daemon_api::WindowShowEvent>) {
     let mut starting = starting.lock().unwrap_or_else(PoisonError::into_inner);
     starting.active = false;
     if attached {
@@ -337,7 +344,7 @@ fn clear_start(starting: &Mutex<Starting>, attached: bool) -> Option<String> {
     } else {
         starting.failed(Instant::now());
     }
-    starting.link.take()
+    (starting.link.take(), starting.show.take())
 }
 
 /// What `open_window` needs to start keeper's window and serve its pair.
@@ -393,19 +400,21 @@ impl Launcher for DaemonLauncher {
                 shell.open_window(link).await?;
                 return Ok(serde_json::json!({"window": "focused"}));
             }
-            start_window(&starts, &shell, link)?;
+            start_window(&starts, &shell, link, None)?;
             Ok(serde_json::json!({"window": "started"}))
         })
     }
 }
 
 /// Start keeper's window once, unless a start is in progress (then keep the
-/// newest link for it). `Err`: no starter, the start failed, or the last
-/// one failed and its cooldown has not passed ([`Starting::failed`]).
+/// newest link or `window.show` event for it). `Err`: no starter, the start
+/// failed, or the last one failed and its cooldown has not passed
+/// ([`Starting::failed`]).
 fn start_window(
     starts: &Arc<Starts>,
     shell: &ShellLink,
     link: Option<String>,
+    show: Option<keeper_daemon_api::WindowShowEvent>,
 ) -> Result<(), OpError> {
     let Some(starter) = starts.starter.clone() else {
         return Err(window_unstarted());
@@ -419,6 +428,9 @@ fn start_window(
             if link.is_some() {
                 starting.link = link;
             }
+            if show.is_some() {
+                starting.show = show;
+            }
             return Ok(());
         }
         if let Some(left) = starting.cooling_left(Instant::now()) {
@@ -427,6 +439,7 @@ fn start_window(
         }
         starting.active = true;
         starting.link = link;
+        starting.show = show;
     }
     let guard = StartGuard {
         starting: Arc::clone(&starts.starting),
@@ -452,10 +465,14 @@ fn start_window(
             starts.shutdown.clone(),
         )
         .await;
-        let link = guard.finish(attached.is_ok());
+        let (link, show) = guard.finish(attached.is_ok());
         match attached {
             Ok(()) => {
-                if let Err(error) = shell.open_window(link).await {
+                if let Some(event) = show {
+                    if let Err(error) = shell.window_show(&event).await {
+                        tracing::info!(target: "keeper::daemon", reason = %error.reason, "the new window did not take the window.show event");
+                    }
+                } else if let Err(error) = shell.open_window(link).await {
                     tracing::info!(target: "keeper::daemon", reason = %error.reason, "the new window did not take the launcher's frame");
                 }
             }
@@ -1129,6 +1146,8 @@ impl Headless {
             let subscriptions = Arc::clone(&subscriptions);
             link.on_detach(Arc::new(move || subscriptions.end_all()));
         }
+        let opens = keeper_wire::WindowOpens::new(limits.clone());
+        let show_host = Arc::new(crate::window::ShowHost::new(opens.clone(), None));
         let window_host = Arc::new(WindowHost::new(
             hq.as_ref().map(DaemonHq::hq),
             Arc::clone(&store),
@@ -1136,7 +1155,11 @@ impl Headless {
             Arc::clone(&drives),
             file_set,
         ));
-        let window = WindowModule::new(Arc::clone(&window_host), Arc::clone(&subscriptions));
+        let window = WindowModule::new(
+            Arc::clone(&window_host),
+            Arc::clone(&subscriptions),
+            Arc::clone(&show_host),
+        );
         let local_slot = Arc::new(OnceLock::new());
         let info = crate::info(build, Vec::new(), Vec::new());
         let version = info.version.clone();
@@ -1175,19 +1198,37 @@ impl Headless {
         let (quit, watching) = watch::channel(false);
         let pair_quit = watch::channel(false).0;
         let windows: Windows = Arc::default();
+        let starts = Arc::new(Starts {
+            starter,
+            within: start_within,
+            local: Arc::clone(&channel),
+            limits: limits.clone(),
+            shutdown: pair_quit.subscribe(),
+            starting: Arc::new(Mutex::new(Starting::default())),
+            windows: Arc::clone(&windows),
+        });
+        {
+            let show_shell = link.clone();
+            let show_starts = Arc::clone(&starts);
+            show_host.set_deliver(Some(Arc::new(move |event| {
+                let shell = show_shell.clone();
+                let starts = Arc::clone(&show_starts);
+                Box::pin(async move {
+                    if shell.attached() {
+                        return shell.window_show(&event).await;
+                    }
+                    if event.bring_forward && starts.starter.is_some() {
+                        return start_window(&starts, &shell, None, Some(event));
+                    }
+                    Err(crate::shell::window_closed())
+                })
+            })));
+        }
         let launcher = Arc::new(DaemonLauncher {
             store: Arc::clone(&store),
             link: link.clone(),
             version,
-            starts: Arc::new(Starts {
-                starter,
-                within: start_within,
-                local: Arc::clone(&channel),
-                limits: limits.clone(),
-                shutdown: pair_quit.subscribe(),
-                starting: Arc::new(Mutex::new(Starting::default())),
-                windows: Arc::clone(&windows),
-            }),
+            starts,
         });
         // The first read of the switch before the socket is bound: its first
         // connection meets the state the setting says, and so does the
@@ -1222,12 +1263,13 @@ impl Headless {
             catalogue
         };
         let initial = store.switched_on().then(|| Arc::clone(&catalogue));
-        let server = Server::start_daemon(
+        let server = Server::start_daemon_with_opens(
             Arc::clone(&lock),
             launcher,
             initial,
             limits.clone(),
             Hooks::default(),
+            Some(opens),
         )
         .map_err(HeadlessError::Serve)?;
         let on_store = Arc::clone(&store);
@@ -1807,7 +1849,7 @@ mod cooldown_tests {
             starting: Arc::clone(&starting),
             finished: false,
         };
-        assert_eq!(guard.finish(true), None);
+        assert_eq!(guard.finish(true), (None, None));
         let after = starting.lock().unwrap();
         assert!(
             !after.active && !after.cooling(Instant::now()),

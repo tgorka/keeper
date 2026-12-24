@@ -12,7 +12,7 @@ vi.mock("@tauri-apps/api/core", async (original) => ({
 import { type FileAnswers, sendAttachmentBytes, sendAttachmentPath } from "@/lib/ipc/client";
 
 const IPC = readFileSync(
-  resolve(import.meta.dirname, "../../../src-tauri/crates/keeper/src/ipc.rs"),
+  resolve(import.meta.dirname, "../../../src-tauri/crates/keeper/src/ipc/matrix_chat.rs"),
   "utf8",
 );
 

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { bytesToBase64, startDictationCapture } from "./dictation-capture";
+import { startDictationCapture } from "./dictation-capture";
+import { bytesToBase64 } from "./dictation-sound";
 
 const ipc = vi.hoisted(() => ({
   dictationStart: vi.fn(async () => 7),

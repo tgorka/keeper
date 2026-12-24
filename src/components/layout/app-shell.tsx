@@ -3,6 +3,7 @@ import { NewChatDialog } from "@/components/chat/new-chat-dialog";
 import { CheatSheetOverlay } from "@/components/cheat-sheet/cheat-sheet-overlay";
 import { CommandPalette } from "@/components/command-palette/command-palette";
 import { ExportDialog } from "@/components/export/export-dialog";
+import { AgentShowBanner } from "@/components/layout/agent-show-banner";
 import { ChatListPane } from "@/components/layout/chat-list-pane";
 import { ConversationPane } from "@/components/layout/conversation-pane";
 import { DetailPanel } from "@/components/layout/detail-panel";
@@ -360,6 +361,7 @@ export function AppShell() {
             its Verify could not be tapped (kalypso, 2026-10-18). The phone
             renders it inside the Inbox level, under its header. */}
         {!phoneLayout && <VerifyBanner />}
+        {!phoneLayout && <AgentShowBanner />}
         {/* A recording still running when Recording was hidden: its pane is
             gone, so its banner, with Stop, is here until it ends. */}
         {capabilityState.capabilities.recording && hidden.includes("recording") && (

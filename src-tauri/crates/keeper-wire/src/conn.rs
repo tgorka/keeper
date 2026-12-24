@@ -1016,9 +1016,10 @@ impl Reader {
 
     /// Whether the window may come forward for this peer now.
     fn may_open(&self) -> bool {
-        let shared = &self.conn.shared;
-        let mut opens = shared.opens.lock().unwrap_or_else(PoisonError::into_inner);
-        opens.take(self.conn.peer, Instant::now().into_std(), &shared.limits)
+        self.conn
+            .shared
+            .opens
+            .take(self.conn.peer, Instant::now().into_std())
     }
 
     fn hello(&mut self, frame: &Map<String, Value>) -> Next {
