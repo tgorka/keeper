@@ -608,3 +608,36 @@ async fn how_long_versions_stay_is_each_drives_own() {
     );
     hq.shutdown().await;
 }
+
+/// The organisation may have a default that this device does not hold: that
+/// nobody set anything is not known then, and nothing is written over it.
+#[tokio::test]
+async fn a_default_that_is_not_here_is_not_taken_for_none() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive"]);
+    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+    let hq = device(&world, &server, Some(hers())).await;
+    // The server lists it, and its copy is not open here.
+    lock(&hq.inner).dbs.retain(|db| db.name != "makidrive");
+    assert!(hq.organisation_beside("own").is_err());
+    let own = hq.old_versions_setting(Some("own")).remove(0);
+    assert_eq!((own.layer, own.keeps, own.known), (None, None, false));
+    let why = own.fixed.expect("a reason");
+    assert!(why.contains("not on this device yet"), "{why}");
+    let keep = OldVersionsKeepVm {
+        keep_days: 90,
+        scope: Scope::Media,
+    };
+    let said = hq.old_versions_keep("own", None, keep).expect("a drive");
+    assert_eq!((said.keeps, said.known), (None, false));
+    assert_eq!(server.documents()[2], ("own", 0));
+
+    // What the drive says itself is known without it.
+    let theirs = "version = 1\nkeep_days = 30\nscope = \"all\"\n";
+    server.publish("own", VERSIONS_KEY, theirs);
+    lock(&server.open)["own"].sync_now();
+    let own = hq.old_versions_setting(Some("own")).remove(0);
+    assert_eq!((own.layer, own.known), (Some(Layer::Drive), true));
+    assert_eq!(own.fixed, None);
+    hq.shutdown().await;
+}

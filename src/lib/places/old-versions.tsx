@@ -26,7 +26,9 @@ import {
   goesBy,
   keepsWords,
   listVersions,
+  NOT_FOLLOWED,
   readVersions,
+  SETTING_AWAY,
   type VersionsRead,
   versionsStore,
 } from "./old-versions-read";
@@ -71,7 +73,8 @@ function reading({ drives, failed }: VersionsRead): PlaceReading {
 function detail(drive: DriveVersions): string {
   const { said } = drive;
   const { keeps, layer, trouble } = goesBy(drive);
-  if (said !== null && trouble !== null && said.known) return "Its setting cannot be followed now";
+  if (trouble === NOT_FOLLOWED) return "Its setting cannot be followed now";
+  if (trouble === SETTING_AWAY) return "Its setting is not known here yet";
   const by = keepsWords(keeps);
   const words = keeps === null ? by : `${by}, ${layer}`;
   if (said === null) return drive.failed === null ? words : `Not known what is due · ${words}`;

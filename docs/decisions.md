@@ -4462,10 +4462,14 @@ nothing undoes, so it has the plainest page. How it looks: [river.md](river.md).
   cannot be reached says nothing, and then there is the setting as this device's documents have it, and no button.
 - **The question names what will be sent.** The press asks the server anew; the number, the size and the setting it answers,
   its folders too, stand in the question, and the start carries that very setting. The question also says that the server
-  goes on by it. Escape and *Keep them* take it back.
-- **A setting that moved starts nothing**, at three places: the page compares after the press, Rust asks the server right before it
+  goes on by it. Escape and *Keep them* take it back. The answer stands where the button stood, so for half a second a press
+  counts for nothing: it was the second of two quick ones. After the answer the server is asked once more, and where
+  another number or size may go by then the question is put anew.
+- **A setting that moved starts nothing**, at three places: the page compares after each press, Rust asks the server right before it
   sends, and the server judges. The new list stands there with the reason, and nothing is sent again without a new
-  press and a new question.
+  press and a new question. Nor can it be started while the person's own change of the setting is on its way: the server
+  would remove by the one before it.
+- **Not known is not *for ever*.** A drive whose documents, or whose organisation's, are not on this device says so.
 - **It never waits.** Without the server nothing is sent and nothing is kept to be sent. When it was sent and nobody answered,
   keeper says that it cannot tell, and the page read again does. Once it is started, the open page looks every minute until nothing
   is due any more.

@@ -21,6 +21,7 @@ import {
   keepsWords,
   keepVersions,
   readVersions,
+  SETTING_AWAY,
   scopeWords,
   sumWords,
   type VersionsRead,
@@ -41,6 +42,8 @@ const keepAndRead: Keep = async (drive, keep) => {
 function layerWords(drive: DriveVersions): string {
   const { layer, trouble } = goesBy(drive);
   const { said, setting, failed } = drive;
+  // Whose it is is not known either then.
+  if (trouble === SETTING_AWAY) return trouble;
   const words = [layer];
   if (failed !== null || trouble !== null) words.push(failed ?? trouble ?? "");
   else if (said !== null && said.state !== "off") {
@@ -52,7 +55,7 @@ function layerWords(drive: DriveVersions): string {
 
 function driveRows(drive: DriveVersions, keep: Keep): PlaceSetting[] {
   const { domain, server, setting } = drive;
-  const { keeps, layer } = goesBy(drive);
+  const { keeps, layer, trouble } = goesBy(drive);
   const why = whyFixed(drive);
   const row = {
     drive: { domain, server },
@@ -62,7 +65,8 @@ function driveRows(drive: DriveVersions, keep: Keep): PlaceSetting[] {
   };
   const label = `Old versions in ${domain}`;
   if (why !== null || setting === null) {
-    return [{ ...row, id: `versions:${domain}`, label, value: keepsWords(keeps), control: null }];
+    const value = trouble === SETTING_AWAY ? "Not known" : keepsWords(keeps);
+    return [{ ...row, id: `versions:${domain}`, label, value, control: null }];
   }
   // What the documents say is what is changed; the server follows them.
   const { choices, offered, keeps: now } = setting;
