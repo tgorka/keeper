@@ -126,7 +126,6 @@ pub enum Feature {
     Notes,
     Graph,
     River,
-    Sessions,
     /// Always shown: a document that names it changes nothing.
     Settings,
     Admin,
@@ -135,7 +134,7 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature, in the order a view lists them.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 12] = [
         Self::Chats,
         Self::Agents,
         Self::Bridges,
@@ -145,7 +144,6 @@ impl Feature {
         Self::Notes,
         Self::Graph,
         Self::River,
-        Self::Sessions,
         Self::Settings,
         Self::Admin,
         Self::Messages,
@@ -164,7 +162,6 @@ impl Feature {
             Self::Notes => "notes",
             Self::Graph => "graph",
             Self::River => "river",
-            Self::Sessions => "sessions",
             Self::Settings => "settings",
             Self::Admin => "admin",
             Self::Messages => "messages",
@@ -184,7 +181,6 @@ impl Feature {
             Self::Notes => "Notes",
             Self::Graph => "Graph",
             Self::River => "River",
-            Self::Sessions => "Sessions",
             Self::Settings => "Settings",
             Self::Admin => "Admin",
             Self::Messages => "Messages",
@@ -206,7 +202,6 @@ impl Feature {
             Self::Notes => &["notes"],
             Self::Graph => &["graph"],
             Self::River => &["journey"],
-            Self::Sessions => &["sessions"],
             Self::Settings => &["settings"],
             Self::Admin | Self::Messages => &[],
         }
@@ -1006,7 +1001,6 @@ mod tests {
             ("notes", "Notes", &["notes"]),
             ("graph", "Graph", &["graph"]),
             ("river", "River", &["journey"]),
-            ("sessions", "Sessions", &["sessions"]),
             ("settings", "Settings", &["settings"]),
             ("admin", "Admin", &[]),
             ("messages", "Messages", &[]),

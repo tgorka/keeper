@@ -33,7 +33,6 @@ export const DEFAULT_CAPABILITIES: CapabilitiesVm = Object.freeze({
   recording: false,
   transcription: false,
   notes: false,
-  sessions: false,
   overlayTitleBar: false,
 });
 
@@ -96,7 +95,6 @@ export function useCapabilitiesStore<T>(selector: (state: CapabilitiesState) => 
  */
 const TIER_NEUTRAL_FLAGS: Partial<Record<keyof CapabilitiesVm, true>> = {
   notes: true,
-  sessions: true,
   shareOut: true,
 };
 

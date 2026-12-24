@@ -35,7 +35,6 @@ const DESKTOP_CAPABILITIES = {
   recording: false,
   sync: false,
   notes: false,
-  sessions: false,
   overlayTitleBar: false,
   transcription: false,
 };

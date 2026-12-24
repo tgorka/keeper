@@ -295,3 +295,162 @@ fn s1194_ac7_promoted_artifact_reaches_vault_and_other_replica() {
             .contains(TARGET)
     );
 }
+
+/// Snapshot of every path in a directory tree: directories carry `None`,
+/// files carry `Some(sha256_hex)`.
+fn hash_tree(root: &std::path::Path) -> std::collections::BTreeMap<String, Option<String>> {
+    fn walk(
+        base: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<String, Option<String>>,
+    ) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(base)
+                .expect("under base")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let meta = fs::symlink_metadata(&path).expect("metadata");
+            if meta.is_dir() {
+                out.insert(rel, None);
+                walk(base, &path, out);
+            } else {
+                use sha2::Digest as _;
+                let bytes = fs::read(&path).expect("read file");
+                let digest = format!("{:x}", sha2::Sha256::digest(&bytes));
+                out.insert(rel, Some(digest));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[test]
+fn s25_drive_tree_is_byte_for_byte_identical_across_keeper_start_without_unfinished_plan() {
+    let world = World::new();
+    world.file(
+        "60-sessions/active/2026-09-30-alpha/README.md",
+        README_BOARD.as_bytes(),
+    );
+    world.file(
+        "60-sessions/active/2026-09-30-alpha/AGENTS.md",
+        b"# Agents contract\n",
+    );
+    world.file(
+        "60-sessions/active/2026-09-30-alpha/2026-09-30-0900-opened.md",
+        b"---\ntags: [log]\n---\n# Opened\n",
+    );
+    world.file(
+        "60-sessions/active/2026-09-30-alpha/workspace/scratch.md",
+        b"scratch bytes\n",
+    );
+    world.file(
+        "60-sessions/active/2026-09-30-alpha/artifacts/report.md",
+        b"promoted bytes\n",
+    );
+    world.file(
+        "60-sessions/active/2026-09-30-alpha/conversations/2026-12-22-1405-chat-abcd1234.md",
+        b"---\ntype: Chat Log\n---\nHello\n",
+    );
+    world.file(
+        "60-sessions/archive/2025/2025-03-01-beta/README.md",
+        b"# Archived session\n",
+    );
+    world.file("60-sessions/_template/README.md", b"# <session title>\n");
+    world.file(
+        "60-sessions/_spaces/about.md",
+        b"---\nkeeper:\n  space: tag:about\n---\n# About\n",
+    );
+    world.file("10-notes/alpha.md", b"# Note\n");
+
+    let dev = device(&world, "ana.1", true);
+    let before = hash_tree(&dev.held.folder);
+
+    // Keeper's start path over this drive's sessions zone.
+    let root = crate::sessions_root::register_drive(&dev.held).expect("sessions drive registered");
+    crate::sessions_root::resume_zone(&root.zone_path());
+    let rows = scan::scan_zone(&root.zone_path());
+    assert_eq!(rows.len(), 2, "active and archived sessions still readable");
+
+    let after = hash_tree(&dev.held.folder);
+    assert_eq!(
+        before, after,
+        "starting keeper with no unfinished plan must leave every file in the drive byte-for-byte identical"
+    );
+}
+
+#[test]
+fn s25_unfinished_plan_finishes_on_start_and_other_files_stay_byte_for_byte_identical() {
+    use keeper_core::sessions::plan::compile_create;
+
+    let world = World::new();
+    world.file(
+        "60-sessions/active/2026-09-30-alpha/README.md",
+        README_BOARD.as_bytes(),
+    );
+    world.file(
+        "60-sessions/active/2026-09-30-alpha/conversations/2026-12-22-1405-chat-abcd1234.md",
+        b"---\ntype: Chat Log\n---\nHello\n",
+    );
+    world.file(
+        "60-sessions/archive/2025/2025-03-01-beta/README.md",
+        b"# Archived session\n",
+    );
+    world.file("10-notes/alpha.md", b"# Note\n");
+
+    let dev = device(&world, "ana.1", true);
+    let zone = dev.path("60-sessions");
+
+    // Seed an interrupted create plan at step 1 (directory made, README not yet written).
+    let plan = compile_create(
+        "2026-10-01-resumed",
+        "_template",
+        &[],
+        "---\nid: 01J5BBBBBBBBBBBBBBBBBBBBBB\n---\n# Resumed\n",
+    );
+    fs::create_dir_all(zone.join("active/2026-10-01-resumed")).expect("partial dir");
+    fs::create_dir_all(zone.join(".keeper")).expect(".keeper");
+    fs::write(
+        zone.join(".keeper/sessions-journal.json"),
+        serde_json::to_string(&serde_json::json!({ "plan": plan, "done": 1 })).expect("json"),
+    )
+    .expect("seed journal");
+
+    let person_files = |tree: &std::collections::BTreeMap<String, Option<String>>| {
+        tree.iter()
+            .filter(|(rel, hash)| {
+                hash.is_some()
+                    && !rel.starts_with("60-sessions/.keeper/")
+                    && !rel.starts_with("60-sessions/active/2026-10-01-resumed/")
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+
+    let before_person = person_files(&hash_tree(&dev.held.folder));
+
+    let root = crate::sessions_root::register_drive(&dev.held).expect("sessions drive registered");
+    crate::sessions_root::resume_zone(&root.zone_path());
+
+    // The unfinished plan finished cleanly and cleared its journal.
+    assert!(
+        zone.join("active/2026-10-01-resumed/README.md").is_file(),
+        "unfinished plan must complete on start"
+    );
+    assert!(
+        !zone.join(".keeper/sessions-journal.json").exists(),
+        "journal must be cleared once finished"
+    );
+
+    let after_person = person_files(&hash_tree(&dev.held.folder));
+    assert_eq!(
+        before_person, after_person,
+        "finishing an unfinished plan must leave every other file of the person byte-for-byte identical"
+    );
+}

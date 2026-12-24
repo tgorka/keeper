@@ -99,7 +99,7 @@ file-controlled instead, and says which file.
 | `recording.camera` | user-global | boolean (`1`/`0`) | `1` | `"recording.camera" = false` |
 | | | | | Whether the next Recording Session records the camera; the camera itself is chosen per session. |
 | `sessions.spaces_folded` | user-global | boolean (`1`/`0`) | `0` | `"sessions.spaces_folded" = true` |
-| | | | | Whether a session's spaces arrive folded; a space folded or unfolded by hand keeps that answer. |
+| | | | | Retired with the sessions board and read by nothing; kept for older keepers. |
 | `sync.list_folded` | user-global | integer 1..=50 | `10` | `"sync.list_folded" = 10` |
 | | | | | Rows a folder card's lists show before the fold. |
 | `sync.list_unfolded` | user-global | integer 10..=1000 | `100` | `"sync.list_unfolded" = 100` |

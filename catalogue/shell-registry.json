@@ -170,19 +170,6 @@
       "web": true
     },
     {
-      "id": "sessions",
-      "module": "app",
-      "title": "Sessions",
-      "icon": "flask-conical",
-      "component": "sessions",
-      "documentArea": "beside",
-      "condition": {
-        "capability": "sessions",
-        "tier": null
-      },
-      "web": false
-    },
-    {
       "id": "settings",
       "module": "app",
       "title": "Settings",
@@ -337,15 +324,6 @@
           "id": "voice",
           "module": "app",
           "component": "voice",
-          "condition": {
-            "capability": null,
-            "tier": null
-          }
-        },
-        {
-          "id": "sessions",
-          "module": "app",
-          "component": "sessions",
           "condition": {
             "capability": null,
             "tier": null

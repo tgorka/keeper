@@ -13,19 +13,31 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
 vi.mock("@/lib/core", () => ({ coreClient: () => ({ call: ipc.call }) }));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 
+import {
+  COMPANION_PLACE_ID,
+  requestedPlaceStore,
+  resetRequestedPlaceForTest,
+} from "@/lib/places/requested-place";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { filesTargetStore } from "@/lib/stores/files-target";
 import { homeStore } from "@/lib/stores/home";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { homeVm } from "@/test/home-vm";
 import { openedLinkStore, openKeeperLink, openLinkTarget } from "./open-link";
 
 describe("openLinkTarget", () => {
   beforeEach(() => {
+    resetRequestedPlaceForTest();
     primaryViewStore.setState({ view: "inbox" });
     openedLinkStore.setState({ latest: null, count: 0, held: null });
-    capabilitiesStore.getState().applySnapshot(DEFAULT_CAPABILITIES);
+    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true });
+  });
+
+  it("redirects legacy keeper://view/sessions links to the Companion place on the river (C2-REQ-16)", () => {
+    expect(openLinkTarget({ kind: "view", view: "sessions" })).toBe(true);
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    expect(requestedPlaceStore.getState().placeId).toBe(COMPANION_PLACE_ID);
   });
 
   it("shows a view the registry presents and keeps the target", () => {

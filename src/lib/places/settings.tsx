@@ -57,7 +57,6 @@ export const SECTION_NAME: Record<SettingsSectionId, string> = {
   "always-allowed": "Always allowed",
   "old-agent-rooms": "Old agent rooms",
   voice: "Voice",
-  sessions: "Sessions",
   capture: "Quick capture",
   "notes-search": "Notes search",
   search: "What the search leaves out",

@@ -81,7 +81,6 @@ vi.mock("@/lib/ipc/client", () => ({
     syncReadFrontmatter(profileId, subpath),
   syncWriteFrontmatter: (profileId: string, subpath: string, expected: string, block: string) =>
     syncWriteFrontmatter(profileId, subpath, expected, block),
-  sessionsFileRename: vi.fn(async () => ""),
 }));
 
 import { FOLD_STRIP } from "@/components/layout/fold-strip";
