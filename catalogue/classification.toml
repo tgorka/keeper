@@ -764,3 +764,10 @@ change = "wire_rules"
 reviewer = "graph-modules E04 S5, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
 reason = "write: files.put gains a wire_gate (put_gate, D-80, E04-REQ-20): under apply a put over a live file that lies in its drive's inbox is proposed through files.propose, by path or by entry, each name by its fold; one this device cannot look up counts as one there. Stricter only: nothing that was refused or proposed before is applied now, and a new file, or a put elsewhere, follows the write mode as before; wire_forbid, to_proposal and proposal unchanged"
 sha256 = "3eaf504af85edcb06fb0867a75cd729a940d930dcf79154ea4253cd08e9a8f2e"
+
+[[classified]]
+id = "graph.edit"
+change = "vectors"
+reviewer = "graph-modules E07 S1, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "vectors: cases added, none changed. connect's new node gains one optional member, address (the web page a Resource stands for, held by a collection; D-83): it goes to graph.propose as it is, is gated by the place as every connect is, so an unknown one is only proposed, and a locator the caller words itself is refused. The address is kept as text in the node's $locator, by the contract's grammar as it is; neither this nor any other operation opens or fetches one, and a refusal never repeats it. The answer's created_node names the node that stands there where the place has the address already. Proposal and wire_forbid unchanged"
+sha256 = "0410f7f1cebd21e7a7ab6f8b1ff2ad8b55c3b767fcf720a2c30cf85bb2c9f1c0"

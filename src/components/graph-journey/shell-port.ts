@@ -60,6 +60,11 @@ export interface JourneyShell {
    * Absent where there is no such place.
    */
   openLink?(link: string): Promise<boolean>;
+  /**
+   * Hand a web address to the person's browser (D-83), from a node that stands for a web page. Absent on
+   * the web, where a tab of the browser is opened.
+   */
+  openAddress?(address: string): Promise<unknown>;
   /** The leaf viewer component (used by standalone file windows, mobile fallback and tests). */
   LeafViewer: ComponentType<LeafViewerProps>;
   /**

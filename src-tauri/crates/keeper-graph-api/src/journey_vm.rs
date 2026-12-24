@@ -94,7 +94,8 @@ pub struct GraphEditAnswerVm {
     /// The queue entry that holds it, when kept.
     pub request_id: Option<String>,
     pub sentence: String,
-    /// The node the edit created, when it made one.
+    /// The node the edit created, when it made one. Where `kept` is `false`
+    /// because its place has the address already, the one that stands there.
     pub created_node: Option<String>,
     /// What a person should know of an item filed or taken back though it was
     /// kept: that the map follows later, or what could not be read.

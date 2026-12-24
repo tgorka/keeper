@@ -76,6 +76,7 @@ use crate::runtime::{Runtime, VerifiedWorker};
 use crate::source::{revocation_with, GraphSource, Revocation, ScopeState};
 #[cfg(feature = "human-reads")]
 use crate::supervisor::Cancellation;
+use crate::ui::source_edits::STANDS;
 use crate::ui::ties::Tie;
 use crate::written::{self, DomainKinds};
 
@@ -572,6 +573,28 @@ fn filing(asked: &Asked) -> Option<&str> {
         | api::GraphEditVm::UnfileEntry { entry_id, .. } => Some(entry_id),
         _ => None,
     }
+}
+
+/// The node that has the address `edit` would give a new one, held by the
+/// same place.
+fn standing(
+    graph: &crate::ui::Graph<'_>,
+    overlay: &crate::ui::Overlay,
+    edit: &api::GraphEditVm,
+) -> Option<String> {
+    let api::GraphEditVm::Connect {
+        node_id,
+        target:
+            api::GraphTargetVm::New {
+                address: Some(address),
+                ..
+            },
+        ..
+    } = edit
+    else {
+        return None;
+    };
+    crate::ui::source_edits::standing(graph, overlay, node_id, address).ok()?
 }
 
 /// Said of a filing kept while the server is not reached: its file lies there
@@ -1261,16 +1284,16 @@ impl GraphFacade {
                 return reply(fail("invalid_change", ENTRY_NODE_ELSEWHERE));
             }
             let planning = source.clone();
-            let planned = tokio::task::spawn_blocking(move || {
+            let (planned, stands) = tokio::task::spawn_blocking(move || {
                 let graph = crate::ui::Graph::new(planning.replica.as_ref(), &planning.database);
                 let mut mint = || ulid::Ulid::new().to_string();
-                crate::ui::plan(
-                    &graph,
-                    &crate::ui::Overlay::empty(),
-                    &edit,
-                    &|_| None,
-                    &mut mint,
-                )
+                let nothing = crate::ui::Overlay::empty();
+                let planned = crate::ui::plan(&graph, &nothing, &edit, &|_| None, &mut mint);
+                let stands = match &planned {
+                    Err(sentence) if sentence == STANDS => standing(&graph, &nothing, &edit),
+                    _ => None,
+                };
+                (planned, stands)
             })
             .await
             .map_err(|e| {
@@ -1279,6 +1302,11 @@ impl GraphFacade {
             match planned {
                 Ok(planned) => {
                     payload.insert("change".to_owned(), planned.change.payload());
+                }
+                // Nothing to propose, and no refusal: as `graph.edit` answers it.
+                Err(sentence) if stands.is_some() => {
+                    return Ok(json!({"ok": true, "kept": false, "sentence": sentence,
+                        "created_node": stands}));
                 }
                 Err(sentence) => return reply(fail("invalid_change", &sentence)),
             }
@@ -1918,7 +1946,7 @@ impl GraphFacade {
         if editing {
             self.saved_again(target, asked);
         }
-        let (planned, link) = tokio::task::spawn_blocking(move || {
+        let (planned, stands, link) = tokio::task::spawn_blocking(move || {
             let person = window
                 .and_then(|kinds| written::person(&planning, kinds(&server, &planning.database)));
             let graph = crate::ui::Graph::new(planning.replica.as_ref(), &planning.database)
@@ -1933,17 +1961,24 @@ impl GraphFacade {
                 Asked::Tie(tie) => crate::ui::plan_tie(&graph, &overlay, tie, &mut mint),
                 Asked::HandIn(asked) => crate::ui::plan_hand_in(&graph, &overlay, asked, &mut mint),
             };
-            (planned, planning.replica.state().link)
+            let stands = match (&planned, &edit) {
+                (Err(sentence), Asked::Edit(edit)) if sentence == STANDS => {
+                    standing(&graph, &overlay, edit)
+                }
+                _ => None,
+            };
+            (planned, stands, planning.replica.state().link)
         })
         .await
         .map_err(|e| OpError::new(ErrorCode::Unavailable, "storage_unavailable", e.to_string()))?;
         let planned = match planned {
             Ok(planned) => planned,
             // The graph is right already: nothing to keep, and no refusal.
-            Err(sentence) if sentence == crate::ui::UNCHANGED => {
+            Err(sentence) if sentence == crate::ui::UNCHANGED || stands.is_some() => {
                 let answer = EditAnswer {
                     ok: true,
                     sentence,
+                    created_node: stands,
                     ..refused_edit(String::new())
                 };
                 return Ok(Edited::Kept {

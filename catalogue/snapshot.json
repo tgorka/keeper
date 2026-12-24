@@ -11877,6 +11877,9 @@
                   "null"
                 ]
               },
+              "source": {
+                "type": "string"
+              },
               "tag": {
                 "type": [
                   "string",
@@ -12744,6 +12747,9 @@
               },
               {
                 "properties": {
+                  "address": {
+                    "type": "string"
+                  },
                   "kind": {
                     "const": "new"
                   },
@@ -12947,8 +12953,8 @@
       "summary": "one edit a person asks for, planned over this device's replica and kept in its queue (offline too), or proposed",
       "to_proposal": true,
       "vectors": {
-        "catalogue/vectors/graph.edit.to_proposal.json": "3f1e632c3fb914f16c4a2ea5f09f25562b1b0f2a34fa7e812b7ac3f458154dce",
-        "catalogue/vectors/graph.edit.wire_gate.json": "f3461bf1640c723188a0f86087f842ca6b3881de53b73f52d63b29f1799a4c08"
+        "catalogue/vectors/graph.edit.to_proposal.json": "fc47eb3e908474a220b3185b6dcbcf67daa059a93434ff3a3bdc9705e0c0d1bf",
+        "catalogue/vectors/graph.edit.wire_gate.json": "fdac74e51224da22c71adbd245a401efe67d654ba0cde0bed404430f083668c0"
       },
       "wire_fix": [],
       "wire_forbid": [],
@@ -13866,6 +13872,9 @@
                   "integer",
                   "null"
                 ]
+              },
+              "source": {
+                "type": "string"
               },
               "tag": {
                 "type": [
@@ -16535,6 +16544,9 @@
                   "null"
                 ]
               },
+              "source": {
+                "type": "string"
+              },
               "tag": {
                 "type": [
                   "string",
@@ -17023,6 +17035,9 @@
                   "integer",
                   "null"
                 ]
+              },
+              "source": {
+                "type": "string"
               },
               "tag": {
                 "type": [
@@ -17731,6 +17746,9 @@
                   "integer",
                   "null"
                 ]
+              },
+              "source": {
+                "type": "string"
               },
               "tag": {
                 "type": [

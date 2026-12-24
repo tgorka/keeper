@@ -172,6 +172,12 @@ pub struct GraphRiverNodeVm {
     pub tag: Option<String>,
     /// Its `okf:extra.date`, as written.
     pub date: Option<String>,
+    /// The kind of its `$locator` when it stands for something outside
+    /// keeper (`https`, `git`, …), which opens by that kind (D-83).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    #[ts(optional)]
+    pub source: Option<String>,
 }
 
 /// A stone's view (RJ/AD-5): its `okf:extra.keeper.view`, each field that
@@ -343,7 +349,8 @@ pub struct GraphInspectorPropertyVm {
     pub pending: Option<String>,
 }
 
-/// The file a node stands for, as its `$locator` names it.
+/// What a node stands for, as its `$locator` names it: a drive's file, or
+/// something outside keeper.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(export)]
 pub struct GraphLocatorVm {

@@ -440,6 +440,7 @@ export function RiverStoneFace({
                 title: node.title,
                 collection: isCollection,
                 extension: hit.fileExtension,
+                source: node.source,
               });
               const date = shortDate(node.date);
               const holderId = hit.collection?.id ?? stone.node.id;
@@ -451,6 +452,9 @@ export function RiverStoneFace({
                       .join(" › ")
                   : null;
               const open = () => onOpenRow(node, hit.path);
+              // What is outside keeper opens in no window of keeper's, and wherever a browser is.
+              const outside = node.source !== undefined;
+              const opens = outside || windowsOpen !== false;
               return (
                 <FaceRow
                   id={node.id}
@@ -459,7 +463,7 @@ export function RiverStoneFace({
                   selected={node.id === selectedRow}
                   className={node.id === returnedTo ? "journey-face-returned" : undefined}
                   onPick={() => onPickHit(hit)}
-                  onOpen={!isCollection && windowsOpen ? open : undefined}
+                  onOpen={!isCollection && opens ? open : undefined}
                   onContextMenu={(event) => onRowContextMenu?.(event, hit)}
                   action={
                     isCollection
@@ -469,10 +473,10 @@ export function RiverStoneFace({
                           title: `Enter ${node.title}`,
                           run: () => onPickHit(hit),
                         }
-                      : windowsOpen
+                      : opens
                         ? {
                             enter: false,
-                            label: `Open ${node.title}${windowsOpen === "desktop" ? " in window" : ""}`,
+                            label: `Open ${node.title}${windowsOpen === "desktop" && !outside ? " in window" : ""}`,
                             title: `Open ${node.title}`,
                             run: open,
                           }

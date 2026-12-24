@@ -1924,6 +1924,55 @@ async fn a_collection_names_its_module() {
     }
 }
 
+/// A node that stands for something outside keeper says of what kind it is, in
+/// a frame, a list and the inspector, so that a press needs no question first; a
+/// drive's file says nothing (graph-modules 7.1).
+#[tokio::test(flavor = "current_thread")]
+async fn a_node_says_what_kind_of_thing_outside_keeper_it_stands_for() {
+    let named = |kind: &str, text: &str| {
+        json!({"$locator": {"kind": kind, "management": "external", "locator": text,
+            "selector": null, "version": null, "format": null}})
+    };
+    let w = world_with(|s| {
+        let page = named("https", "https://example.org/a");
+        s.member(TRAVEL, 720, "Resource", "Harbor guide", page, None);
+        let git = named("git", "https://example.org/r.git");
+        s.member(TRAVEL, 721, "Resource", "Harbor code", git, None);
+        let file = named("internal", "files:tgdrive/01JF0000000000000000005000");
+        s.member(TRAVEL, 722, "Resource", "Harbor note", file, None);
+    });
+    let frame = w
+        .frame(json!({"focus": id(TRAVEL), "rows_per_stone": 8, "mode": "records"}))
+        .await;
+    let sources: BTreeMap<String, Option<String>> = stone(&frame, TRAVEL)
+        .rows
+        .iter()
+        .map(|row| (row.node.title.clone(), row.node.source.clone()))
+        .collect();
+    assert_eq!(sources["Harbor guide"].as_deref(), Some("https"));
+    assert_eq!(sources["Harbor code"].as_deref(), Some("git"));
+    assert_eq!(sources["Harbor note"], None);
+    let listed =
+        w.d.call(
+            "graph.find",
+            json!({"target": target(), "text": "Harbor guide"}),
+        )
+        .await
+        .expect("found");
+    assert_eq!(listed["groups"][0]["hits"][0]["node"]["source"], "https");
+    let vm: GraphViewNodeVm =
+        serde_json::from_value(w.view(&id(720)).await.expect("a node")).expect("shape");
+    assert_eq!(vm.node.source.as_deref(), Some("https"));
+    assert_eq!(vm.parent_lock, None);
+    let locator = vm.locator.expect("a locator");
+    assert_eq!(locator.locator.as_deref(), Some("https://example.org/a"));
+    assert_eq!(locator.entry_id, None);
+    let vm: GraphViewNodeVm =
+        serde_json::from_value(w.view(&id(722)).await.expect("a node")).expect("shape");
+    assert_eq!(vm.node.source, None);
+    assert!(vm.parent_lock.is_some());
+}
+
 /// LOW 6, LOW 7: an archived or merged node is never a focus, a selected
 /// row or a bank member, and is counted nowhere; its inspector edits
 /// nothing; another domain's rows never appear.

@@ -1,6 +1,7 @@
 /**
  * Reusable River Journey modal dialog for creating files (`.md`), adding files, creating folders
- * (stones), renaming files/folders, and confirming deletions (with Rust's `deletePlan` when available).
+ * (stones), adding web pages, renaming files/folders, and confirming deletions (with Rust's `deletePlan`
+ * when available).
  *
  * In a drive with an inbox something new waits there, meant for the place it was made on; the dialog
  * says so, and `Put it there now` skips the wait for this one alone (graph-modules E04).
@@ -9,15 +10,18 @@
  * guard so Escape always works even during loading/refusal, restores focus on close, and never
  * auto-focuses the destructive Delete button.
  */
-import { FilePlus, Files, FolderPlus, Loader2, Pencil, Trash2, X } from "lucide-react";
+import { FilePlus, Files, FolderPlus, Globe, Loader2, Pencil, Trash2, X } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { LeftOutPort } from "@/hooks/use-left-out";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import { asciiAddress } from "@/lib/sources/address";
 import type { Place } from "./atlas";
 import {
+  type AddedPage,
   actionErrorSentence,
   addDriveFiles,
+  addWebPage,
   type CreatedItem,
   createDriveFile,
   createDriveFolder,
@@ -44,6 +48,8 @@ export type JourneyActionRequest = InDrives &
     | { kind: "create-file"; parentId: string; parentTitle: string }
     | { kind: "add-files"; parentId: string; parentTitle: string }
     | { kind: "create-folder"; parentId: string; parentTitle: string }
+    /** `address` is one that was pasted on the place. */
+    | { kind: "add-page"; parentId: string; parentTitle: string; address?: string }
     | { kind: "rename"; node: GraphRiverNodeVm; currentName: string }
     | { kind: "delete"; node: GraphRiverNodeVm }
     // Another dialog's ({@link LeaveOutDialog}), which stands in this one's place.
@@ -52,6 +58,7 @@ export type JourneyActionRequest = InDrives &
 
 export type JourneyActionOutcome =
   | { kind: "created"; item: CreatedItem }
+  | { kind: "added"; page: AddedPage; drive: DomainVm; title: string; parentTitle: string }
   | { kind: "renamed"; nodeId: string; name: string; title: string; proposed?: boolean }
   | { kind: "deleted"; nodeId: string; isCollection: boolean; proposed?: boolean };
 
@@ -88,11 +95,15 @@ export function JourneyActionDialog({
   const titleId = useId();
   const descId = useId();
   const inputId = useId();
+  const pageTitleId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
+  const pageTitleRef = useRef<HTMLInputElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const busyRef = useRef(false);
   const [name, setName] = useState("");
+  /** A web page's title; its address is the name. */
+  const [pageTitle, setPageTitle] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /** What the map did not take of an action the drive did: said before the dialog closes. */
@@ -155,9 +166,11 @@ export function JourneyActionDialog({
     }
     if (request.kind !== "delete") {
       if (again) return;
-      setName("");
+      const given = request.kind === "add-page" ? asciiAddress(request.address ?? "") : "";
+      setName(given);
+      setPageTitle("");
       setFiles([]);
-      requestAnimationFrame(() => inputRef.current?.focus());
+      requestAnimationFrame(() => (given === "" ? inputRef : pageTitleRef).current?.focus());
       return;
     }
     // Delete confirmation: focus Cancel immediately (never the destructive Delete button),
@@ -222,9 +235,11 @@ export function JourneyActionDialog({
         ? `Add files to ${request.parentTitle}`
         : request.kind === "create-folder"
           ? `New folder in ${request.parentTitle}`
-          : request.kind === "rename"
-            ? `Rename “${request.currentName}”`
-            : deletePlan?.question || `Delete “${request.node.title}”?`;
+          : request.kind === "add-page"
+            ? `Add a web page to ${request.parentTitle}`
+            : request.kind === "rename"
+              ? `Rename “${request.currentName}”`
+              : deletePlan?.question || `Delete “${request.node.title}”?`;
 
   const submit = async (now: boolean) => {
     if (busyRef.current || notice !== null) return;
@@ -259,6 +274,19 @@ export function JourneyActionDialog({
           ),
         ];
         finish(said.length === 0 ? undefined : said.join(" "));
+        return;
+      }
+      if (request.kind === "add-page") {
+        // Shown as it will stand, also where it is refused.
+        const address = asciiAddress(name);
+        setName(address);
+        const title = pageTitle.trim();
+        const page = await addWebPage(client, domain, target, address, title);
+        // The line above the map says what became of it and takes the focus, or the page's row does.
+        previousFocusRef.current = null;
+        restoreFocusAndClose();
+        const { parentTitle } = request;
+        onComplete({ kind: "added", page, drive: domain, title, parentTitle });
         return;
       }
       if (request.kind === "create-file" || request.kind === "create-folder") {
@@ -310,7 +338,9 @@ export function JourneyActionDialog({
             ? "keeper could not delete this item."
             : request.kind === "rename"
               ? "keeper could not rename this item."
-              : "keeper could not create this item.",
+              : request.kind === "add-page"
+                ? "keeper could not add this page."
+                : "keeper could not create this item.",
         ),
       );
       busyRef.current = false;
@@ -323,7 +353,11 @@ export function JourneyActionDialog({
     void submit(false);
   };
   const plural = files.length > 1;
-  const ready = request.kind === "add-files" ? files.length > 0 : name.trim() !== "";
+  const adding = request.kind === "add-page";
+  const ready =
+    request.kind === "add-files"
+      ? files.length > 0
+      : name.trim() !== "" && (!adding || pageTitle.trim() !== "");
 
   return (
     <div className="journey-action-backdrop">
@@ -345,6 +379,7 @@ export function JourneyActionDialog({
             {request.kind === "create-folder" && (
               <FolderPlus className="size-4 shrink-0" aria-hidden />
             )}
+            {adding && <Globe className="size-4 shrink-0" aria-hidden />}
             {request.kind === "rename" && <Pencil className="size-4 shrink-0" aria-hidden />}
             {request.kind === "delete" && <Trash2 className="size-4 shrink-0" aria-hidden />}
             <span>{heading}</span>
@@ -413,7 +448,9 @@ export function JourneyActionDialog({
                     ? "File name (defaults to .md)"
                     : request.kind === "create-folder"
                       ? "Folder name"
-                      : "New name"}
+                      : adding
+                        ? "Address"
+                        : "New name"}
               </label>
               {request.kind === "add-files" ? (
                 <input
@@ -441,13 +478,35 @@ export function JourneyActionDialog({
                       ? "note.md"
                       : request.kind === "create-folder"
                         ? "New collection"
-                        : request.currentName
+                        : request.kind === "add-page"
+                          ? "https://"
+                          : request.currentName
                   }
+                  {...(adding ? { spellCheck: false, inputMode: "url" as const } : {})}
                   onChange={(event) => {
                     setName(event.target.value);
                     if (error !== null) setError(null);
                   }}
                 />
+              )}
+              {adding && (
+                <>
+                  <label htmlFor={pageTitleId} className="journey-action-label">
+                    Title
+                  </label>
+                  <input
+                    id={pageTitleId}
+                    ref={pageTitleRef}
+                    type="text"
+                    className="journey-action-input"
+                    value={pageTitle}
+                    disabled={busy}
+                    onChange={(event) => setPageTitle(event.target.value)}
+                  />
+                  <p className="journey-action-hint">
+                    keeper keeps the address and the title, and reads nothing of the page.
+                  </p>
+                </>
               )}
               {adds && waits !== null && (
                 <p className="journey-action-hint" role="status">
@@ -504,7 +563,7 @@ export function JourneyActionDialog({
                 ? "Delete"
                 : request.kind === "rename"
                   ? "Rename"
-                  : request.kind === "add-files"
+                  : request.kind === "add-files" || adding
                     ? "Add"
                     : "Create"}
             </button>

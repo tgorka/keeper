@@ -388,6 +388,12 @@ pub const NOTIFICATIONS_VIEW_FILL: &str = "notifications.view";
 /// Fill: the switches of notifications.
 pub const NOTIFICATIONS_SETTINGS_FILL: &str = "notifications.settings";
 
+/// Fill: the address of what a node stands for outside keeper, where nothing
+/// opens it at once (graph-modules E07 S1, D-83). `source` is no module of a
+/// drive's: the map asks for it by the node's `$locator`. Its component id is
+/// its own id.
+pub const SOURCE_OPEN_FILL: &str = "source.open";
+
 /// The modules whose slots the app module fills: `files`, the host of
 /// Files' header (story 123.7), optional so a list without it still starts.
 pub static REQUIRES: &[Requirement] = &[Requirement {
@@ -874,7 +880,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         SlotDecl {
             id: NODE_OPEN_SLOT,
             agents: false,
-            order: &[RECORDINGS_OPEN_FILL],
+            order: &[RECORDINGS_OPEN_FILL, SOURCE_OPEN_FILL],
         },
     ],
     fills: &[
@@ -982,6 +988,12 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             component: RECORDINGS_OPEN_FILL,
             condition: Condition::ALWAYS,
         },
+        SlotFill {
+            id: SOURCE_OPEN_FILL,
+            slot: NODE_OPEN_SLOT,
+            component: SOURCE_OPEN_FILL,
+            condition: Condition::ALWAYS,
+        },
     ],
 };
 
@@ -1060,12 +1072,14 @@ mod tests {
         // Files' header slot is the files module's since 123.7; a node has four.
         assert_eq!(CONTRIBUTIONS.slots.len(), 5);
         // A file's export and attach, what Recordings, the Calendar and Inbox say on a node, a new recording,
-        // the settings of recordings and how one opens; and what keeper does: five views, three settings.
-        assert_eq!(CONTRIBUTIONS.fills.len(), 16);
+        // the settings of recordings, how one opens, and the address of what is outside keeper; and what keeper
+        // does: five views, three settings.
+        assert_eq!(CONTRIBUTIONS.fills.len(), 17);
     }
 
     /// E03-REQ-01, E03-REQ-03: a node's four slots take modules' fills alone,
     /// and each fill is named by the `keeper:module` it draws and by its slot.
+    /// `source` is no drive's module ([`SOURCE_OPEN_FILL`]) and is named alike.
     #[test]
     fn a_node_has_four_slots_and_its_module_names_their_fills() {
         let node: Vec<&SlotDecl> = CONTRIBUTIONS

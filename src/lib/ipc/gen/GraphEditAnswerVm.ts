@@ -18,7 +18,8 @@ ok: boolean, kept: boolean,
  */
 request_id: string | null, sentence: string, 
 /**
- * The node the edit created, when it made one.
+ * The node the edit created, when it made one. Where `kept` is `false`
+ * because its place has the address already, the one that stands there.
  */
 created_node: string | null, 
 /**

@@ -230,6 +230,7 @@ import {
   RIVER_DRIVES,
   riverLeafText,
   shapeRiver,
+  sourceRiver,
   studyRiver,
   TEAM_DOMAIN,
   TOPIC_DRIVES,
@@ -10440,7 +10441,8 @@ else if (modulesParam) {
   // `?profile=2` has the second drive at an older profile, which has no topics.
   const beta = new URLSearchParams(window.location.search).get("profile");
   studyRiver(beta === null ? {} : { beta: Number(beta) });
-} else growSearch();
+} else if (riverParam === "sources") sourceRiver();
+else growSearch();
 function riverCall(operation: string, input: unknown): Promise<unknown> {
   if (operation === "link.resolve") {
     // `link.resolve` stands in for the Rust grammar here: the TypeScript twin of it, plus the

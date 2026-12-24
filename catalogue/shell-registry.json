@@ -608,6 +608,15 @@
             "capability": null,
             "tier": null
           }
+        },
+        {
+          "id": "source.open",
+          "module": "app",
+          "component": "source.open",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
         }
       ]
     },

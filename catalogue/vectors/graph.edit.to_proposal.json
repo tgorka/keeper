@@ -101,6 +101,72 @@
       }
     },
     {
+      "id": "a-web-page-in-a-place",
+      "input": {
+        "edit": {
+          "kind": "connect",
+          "node_id": "01JF0000000000000000000002",
+          "relation": "contains",
+          "outgoing": true,
+          "target": {
+            "kind": "new",
+            "title": "Tide tables",
+            "node_kind": "Resource",
+            "address": "https://example.org/a?b=c#d"
+          }
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "expect": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "edit": {
+          "kind": "connect",
+          "node_id": "01JF0000000000000000000002",
+          "relation": "contains",
+          "outgoing": true,
+          "target": {
+            "kind": "new",
+            "title": "Tide tables",
+            "node_kind": "Resource",
+            "address": "https://example.org/a?b=c#d"
+          }
+        }
+      }
+    },
+    {
+      "id": "a-web-page-with-a-locator-of-its-own-refused",
+      "input": {
+        "edit": {
+          "kind": "connect",
+          "node_id": "01JF0000000000000000000002",
+          "relation": "contains",
+          "outgoing": true,
+          "target": {
+            "kind": "new",
+            "title": "Tide tables",
+            "node_kind": "Resource",
+            "address": "https://example.org/a?b=c#d",
+            "locator": {
+              "kind": "https"
+            }
+          }
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "expect": {
+        "invalid_argument": "/edit"
+      }
+    },
+    {
       "id": "set-priority",
       "input": {
         "edit": {

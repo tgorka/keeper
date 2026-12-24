@@ -5,6 +5,12 @@
   height: 100%;
 }
 
+/* An address is a few lines: its frame is no larger. */
+.journey-viewer.node-open[data-module="source"] {
+  width: min(100%, 36rem);
+  height: auto;
+}
+
 /* The fill scrolls what is its own, on the page's own ground: what stays on top of a list there, as a
    player does, is painted with it. */
 .node-open .journey-viewer-body {

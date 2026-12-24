@@ -1,0 +1,55 @@
+/* An address and what can be done with it, on the ground it stands on: the inspector's water, or the page
+   in the frame over the map. So it takes its colour from there. */
+.source-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.source-card-address {
+  margin: 0;
+  max-height: 9em;
+  overflow-y: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.source-card-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.source-card-act {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid color-mix(in srgb, currentColor 28%, transparent);
+  border-radius: 8px;
+  padding: 5px 10px;
+  background: transparent;
+  color: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.source-card-act:hover {
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
+
+.source-card-act:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.source-card-said {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+}

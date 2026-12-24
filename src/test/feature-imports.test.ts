@@ -82,6 +82,8 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
   "viewers/markdown-preview": "the one Markdown renderer",
   "viewers/raw-rendered-view":
     "a file's raw and rendered views over bytes its host read: the river's leaf viewer shows a read-only root's text in it, read-only",
+  "viewers/source-card":
+    "the one card for an address outside keeper (D-83): the map's inspector and the frame over the map draw it",
   "viewers/text-file-frame": "the frame every text file viewer draws its row in",
   "viewers/text-file-viewer": "the text file viewer the reader and the panels share",
   "viewers/text-viewer": "the plain text renderer",
@@ -243,7 +245,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(36);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(37);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

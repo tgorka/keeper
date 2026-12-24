@@ -56,7 +56,9 @@ export interface TopicDialogProps {
 }
 
 export function TopicDialog({ state, ...rest }: TopicDialogProps) {
-  return state.act === "done" ? <Done done={state} {...rest} /> : <Asked ask={state} {...rest} />;
+  if (state.act !== "done") return <Asked ask={state} {...rest} />;
+  // Another act has a line of its own: it takes the focus, and nothing of the last one stands in it.
+  return <Done key={`${state.title} ${JSON.stringify(state.undo)}`} done={state} {...rest} />;
 }
 
 // ── The question ─────────────────────────────────────────────────────────────────────────────

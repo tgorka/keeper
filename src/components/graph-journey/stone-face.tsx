@@ -2,7 +2,15 @@
  * What the river's two large stones are made of — the current one (`river-stone-face.tsx`) and the
  * search's (`search-stone.tsx`): the cut-out, the list that scrolls inside the rock, and a row.
  */
-import { ArrowRight, ArrowUpRight, ChevronDown, ChevronUp, FolderOpen } from "lucide-react";
+import {
+  ArrowRight,
+  ArrowUpRight,
+  ChevronDown,
+  ChevronUp,
+  FolderOpen,
+  Globe,
+  Link2,
+} from "lucide-react";
 import {
   type MouseEvent,
   type ReactNode,
@@ -23,9 +31,19 @@ const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "avif", "bmp", 
 const VIDEO_EXTS = new Set(["mp4", "webm", "mov", "m4v", "mkv", "ogv"]);
 const AUDIO_EXTS = new Set(["mp3", "wav", "ogg", "m4a", "flac", "aac", "opus"]);
 
-/** The index hint wins over the display title. A missing extension has no known format. */
-export function fileType(thing: { title: string; collection: boolean; extension?: string | null }) {
+/**
+ * The index hint wins over the display title. A missing extension has no known format. What stands for
+ * something outside keeper is no file, whatever its title ends with: `source` is its locator's kind.
+ */
+export function fileType(thing: {
+  title: string;
+  collection: boolean;
+  extension?: string | null;
+  source?: string;
+}) {
   if (thing.collection) return { Icon: FolderOpen, tone: "collection", badge: null };
+  if (thing.source !== undefined)
+    return { Icon: thing.source === "https" ? Globe : Link2, tone: "source", badge: null };
   const ext = thing.extension?.replace(/^\./, "").toLowerCase() || extensionOf(thing.title);
   const format = ext === null ? UNKNOWN_ENTRY : (FILE_FORMATS.get(ext) ?? UNKNOWN_ENTRY);
   const media =
