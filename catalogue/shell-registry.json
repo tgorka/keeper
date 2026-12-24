@@ -626,6 +626,15 @@
             "capability": null,
             "tier": null
           }
+        },
+        {
+          "id": "versions.open",
+          "module": "app",
+          "component": "versions.open",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
         }
       ]
     },
@@ -664,6 +673,15 @@
           "id": "notifications.settings",
           "module": "app",
           "component": "notifications.settings",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "media.settings",
+          "module": "app",
+          "component": "media.settings",
           "condition": {
             "capability": null,
             "tier": null
@@ -751,6 +769,24 @@
           "id": "notifications.view",
           "module": "app",
           "component": "notifications.view",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "media.view",
+          "module": "app",
+          "component": "media.view",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "versions.view",
+          "module": "app",
+          "component": "versions.view",
           "condition": {
             "capability": null,
             "tier": null

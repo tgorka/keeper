@@ -4669,6 +4669,7 @@ dependencies = [
  "keeper-paths",
  "keeper-ports",
  "keeper-replica",
+ "keeper-runtime",
  "keeper-runtime-api",
  "keeper-testkit",
  "rusqlite",

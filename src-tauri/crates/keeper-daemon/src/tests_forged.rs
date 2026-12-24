@@ -166,6 +166,12 @@ async fn an_unsolicited_local_relay_is_refused() {
         .relay("call", "graph.decide", json!({"proposal_id": "p"}), local())
         .await;
     not_found(&decided);
+    let start = json!({"target": {"server": "s", "domain": "d"},
+                       "setting": {"keep_days": 30, "scope": "all"}});
+    let started = parent
+        .relay("call", "files.start_removal", start, local())
+        .await;
+    not_found(&started);
     let followed = parent
         .relay("watch", "sessions.follow", json!({}), local())
         .await;

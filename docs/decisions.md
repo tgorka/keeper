@@ -4310,3 +4310,48 @@ writes on a stone is their own instruction, and the context door hands it over a
 - **Refused:** more kinds of rules than text; writing the text back into `AGENTS.md`; a member of its own in `graph.view_node`,
   where an agent would read rules as data beside a node's properties.
 - **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative; the owner decided that rules live on the map.
+
+## D-97 — Old versions go only by one press in keeper's own window, asked once in full words
+
+graph-modules E09 S5, over the rule of D-76 and the server's half (keeper-hq 9.4). It is the one act of keeper that
+nothing undoes, so it has the plainest page. How it looks: [river.md](river.md).
+
+- **A page, not a row.** *Old versions* is a module of its own, `versions`, on a node under `settings` or on a stone of its own.
+  Its stone has a line for each drive, and a line opens the drive's page in the frame of `node/open/v1` (D-77). The numbers
+  stand first, then the setting and whose it is, then the versions, and the button last, always in sight.
+- **The same setting stands on the stones of `media` and `recordings`**, by the slot `node/settings/v1` (D-70): the days and which
+  files, for each drive of the stone, with whose document says it. `media` got a view for it, only where a drive has that node.
+- **What may go is what the server says.** `files.old_versions` answers its numbers, its list in its order, and its own time. A
+  date is counted from that time and never from this device's clock. keeper joins a file's name to each version and works
+  out nothing else. While nobody looks no server is asked, for it judges every version anew each time.
+- **A server from before the question is an answer, not an error** (`known: false`): old versions are kept for ever there. One that
+  cannot be reached says nothing, and then there is the setting as this device's documents have it, and no button.
+- **The question names what will be sent.** The press asks the server anew; the number, the size and the setting it answers,
+  its folders too, stand in the question, and the start carries that very setting. The question also says that the server
+  goes on by it. Escape and *Keep them* take it back.
+- **A setting that moved starts nothing**, at three places: the page compares after the press, Rust asks the server right before it
+  sends, and the server judges. The new list stands there with the reason, and nothing is sent again without a new
+  press and a new question.
+- **It never waits.** Without the server nothing is sent and nothing is kept to be sent. When it was sent and nobody answered,
+  keeper says that it cannot tell, and the page read again does. Once it is started, the open page looks every minute until nothing
+  is due any more.
+- **Nothing due, nothing to start.** The server would take a start with an empty list. The owner is to have seen what goes.
+- **No program starts it, by any door.** `files.start_removal` is a decision, so the socket, MCP and the browser's door do not know it
+  (INV-3). The command line runs as the person in its own process and may be an agent's, so the files module answers
+  there, too, that there is no such operation, unless the composition is the one with keeper's window in front of it. A node's
+  own window and the messages window are refused it, and so is a background service that was not asked by the window. The
+  setting itself is no operation at all: a command of the window's, as what the search leaves out is (D-60).
+- **The owner writes one document, whole**, `drive/versions.toml`, over what they were shown. The general domain's is shown and never written.
+  Whether a person is an owner no device is told: as with connections (D-88) the controls are there until the server refused
+  once, and from then on the setting is only shown, with who may change it.
+- **A removed version keeps its row.** `files.versions` joins when it went, from the same query, for the history does not say. The row
+  says who, when, how large and `Content removed on …`, and has nothing to press. If that cannot be asked the list stands
+  without it.
+- **A restore of one is answered, not refused**: `removed`, with when. keeper asks before it touches anything, for the mark that a note is its
+  person's own goes first and does not come back (D-59); what goes in that very moment the server refuses by itself.
+- **Left for later:** taking the drive's own document away, so that it goes by the organisation's again; a way from a row of the list to
+  its file; and what `graph.level` tells an agent of this setting.
+- **Refused:** a start for a part of the list, which the contract does not have; numbers kept from an earlier look; a second question, which
+  people learn to press through.
+- **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative, story E09 S5; the owner. No start was sent to
+  a deployed server: the first on a live drive is the owner's own press.

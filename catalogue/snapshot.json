@@ -5928,6 +5928,14 @@
                   "null"
                 ]
               },
+              "removed_at_ms": {
+                "description": "When its content was removed, in milliseconds since the Unix epoch; absent\nwhile it is there. Nothing brings a removed one back.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "revision": {
                 "description": "The file's revision that gave it this content: what a version is named by.",
                 "type": "string"
@@ -7657,6 +7665,14 @@
                   "null"
                 ]
               },
+              "removed_at_ms": {
+                "description": "When its content was removed, in milliseconds since the Unix epoch; absent\nwhile it is there. Nothing brings a removed one back.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "revision": {
                 "description": "The file's revision that gave it this content: what a version is named by.",
                 "type": "string"
@@ -9306,6 +9322,376 @@
     },
     {
       "cli": {
+        "positional": [],
+        "words": [
+          "files",
+          "old-versions"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "files.old_versions",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.old_versions`' input: a page of a drive's old versions that may go, or\nof those of one file, with the ones that went.",
+        "properties": {
+          "after": {
+            "description": "The page after this one: the `next` of the page before.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entry": {
+            "description": "One file's alone, by its entry id.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": 100,
+            "description": "Maximum number of versions to return, up to 100.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "OldVersionsInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
+          "OldFileVersion": {
+            "additionalProperties": false,
+            "properties": {
+              "drive": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "due": {
+                "description": "Its days are over: it goes with the removal.",
+                "type": "boolean"
+              },
+              "due_at_ms": {
+                "description": "The last moment it is kept.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "entry_id": {
+                "type": "string"
+              },
+              "path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "removed_at_ms": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "replaced_at_ms": {
+                "description": "When a newer version replaced it.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "revision": {
+                "type": "string"
+              },
+              "size": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "entry_id",
+              "revision",
+              "size",
+              "replaced_at_ms",
+              "due"
+            ],
+            "type": "object"
+          },
+          "OldVersionsFolder": {
+            "additionalProperties": false,
+            "description": "A folder with days of its own, for what its connection brought there.",
+            "properties": {
+              "keep_days": {
+                "description": "0: for ever; null: as the rest of the drive.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "path": {
+                "description": "Its path in the drive.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "OldVersionsLayer": {
+            "description": "Which document a drive's setting is from.",
+            "oneOf": [
+              {
+                "const": "drive",
+                "description": "The domain's own.",
+                "type": "string"
+              },
+              {
+                "const": "general",
+                "description": "The general domain's.",
+                "type": "string"
+              }
+            ]
+          },
+          "OldVersionsScope": {
+            "description": "Which files a setting speaks of.",
+            "oneOf": [
+              {
+                "enum": [
+                  "all"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "media",
+                "description": "Audio and video.",
+                "type": "string"
+              }
+            ]
+          },
+          "OldVersionsSetting": {
+            "additionalProperties": false,
+            "description": "What a drive goes by.",
+            "properties": {
+              "folders": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/OldVersionsFolder"
+                },
+                "type": "array"
+              },
+              "keep_days": {
+                "description": "0 keeps every version.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "scope": {
+                "$ref": "#/$defs/OldVersionsScope"
+              }
+            },
+            "required": [
+              "keep_days",
+              "scope"
+            ],
+            "type": "object"
+          },
+          "OldVersionsState": {
+            "description": "How far the removal is in a domain.",
+            "oneOf": [
+              {
+                "const": "off",
+                "description": "There is no setting to go by, or it keeps everything.",
+                "type": "string"
+              },
+              {
+                "const": "listed",
+                "description": "What is due is listed, and stays until the owner starts the removal.",
+                "type": "string"
+              },
+              {
+                "const": "started",
+                "description": "The sweep removes what is due.",
+                "type": "string"
+              }
+            ]
+          },
+          "OldVersionsSum": {
+            "additionalProperties": false,
+            "description": "How many versions, and what their removal frees.",
+            "properties": {
+              "bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "count": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "count",
+              "bytes"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.old_versions`' answer, as the server judged it: those that are due\nfirst, then those that wait, then the removed; in each the largest first.",
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/AtAnswer"
+          },
+          "due": {
+            "$ref": "#/$defs/OldVersionsSum"
+          },
+          "flush_error": true,
+          "flushed": {
+            "items": true,
+            "type": "array"
+          },
+          "known": {
+            "description": "False: an older server, which keeps every version for ever.",
+            "type": "boolean"
+          },
+          "layer": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/OldVersionsLayer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "now_ms": {
+            "description": "The server's time: count from it.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "round": true,
+          "round_error": true,
+          "setting": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/OldVersionsSetting"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null beside a `layer`: a document nobody can follow now."
+          },
+          "state": {
+            "$ref": "#/$defs/OldVersionsState"
+          },
+          "versions": {
+            "items": {
+              "$ref": "#/$defs/OldFileVersion"
+            },
+            "type": "array"
+          },
+          "waiting": {
+            "$ref": "#/$defs/OldVersionsSum"
+          }
+        },
+        "required": [
+          "at",
+          "flushed",
+          "known",
+          "state",
+          "due",
+          "waiting",
+          "versions"
+        ],
+        "title": "OldVersionsAnswer",
+        "type": "object"
+      },
+      "page": {
+        "cursor": "/after",
+        "limit": "/limit",
+        "next": "/next"
+      },
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "which old versions of a drive's files may go, how large they are and by which setting; of one file also what was removed",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
         "positional": [
           "/event_id"
         ],
@@ -10259,7 +10645,7 @@
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "description": "`files.restore`' answer: `restored`, or nothing was written, because the\nfile has another version by now (`changed`), holds that content already\n(`unchanged`), or has changes on this device that were not sent yet\n(`unsent`).",
+        "description": "`files.restore`' answer: `restored`, or nothing was written, because the\nfile has another version by now (`changed`), holds that content already\n(`unchanged`), has changes on this device that were not sent yet\n(`unsent`), or the version's content was removed (`removed`, and when).",
         "properties": {
           "at": {
             "$ref": "#/$defs/AtAnswer"
@@ -10271,6 +10657,13 @@
           },
           "outcome": {
             "type": "string"
+          },
+          "removed_at_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "round": true,
           "round_error": true
@@ -10410,6 +10803,190 @@
         "domain": "/target"
       },
       "summary": "apply the server-planned inverse of an event",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "files",
+          "start-removal"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "files.start_removal",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
+          "OldVersionsFolder": {
+            "additionalProperties": false,
+            "description": "A folder with days of its own, for what its connection brought there.",
+            "properties": {
+              "keep_days": {
+                "description": "0: for ever; null: as the rest of the drive.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "path": {
+                "description": "Its path in the drive.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "OldVersionsScope": {
+            "description": "Which files a setting speaks of.",
+            "oneOf": [
+              {
+                "enum": [
+                  "all"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "media",
+                "description": "Audio and video.",
+                "type": "string"
+              }
+            ]
+          },
+          "OldVersionsSetting": {
+            "additionalProperties": false,
+            "description": "What a drive goes by.",
+            "properties": {
+              "folders": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/OldVersionsFolder"
+                },
+                "type": "array"
+              },
+              "keep_days": {
+                "description": "0 keeps every version.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "scope": {
+                "$ref": "#/$defs/OldVersionsScope"
+              }
+            },
+            "required": [
+              "keep_days",
+              "scope"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.start_removal`' input: what the drive's owner was shown.",
+        "properties": {
+          "setting": {
+            "$ref": "#/$defs/OldVersionsSetting",
+            "description": "The `setting` of `files.old_versions`, as it was answered."
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "setting"
+        ],
+        "title": "StartRemovalInput",
+        "type": "object"
+      },
+      "input_enums": {
+        "/setting/scope": [
+          "all",
+          "media"
+        ]
+      },
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.start_removal`' answer: `started`, or nothing was, because the drive\ngoes by another setting by now (`moved`).",
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/AtAnswer"
+          },
+          "flush_error": true,
+          "flushed": {
+            "items": true,
+            "type": "array"
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "round": true,
+          "round_error": true
+        },
+        "required": [
+          "at",
+          "flushed",
+          "outcome"
+        ],
+        "title": "StartRemovalAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "start the removal of a drive's old versions by the setting its owner was shown; only from keeper's own window",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
@@ -10704,6 +11281,14 @@
                 "description": "Whether that is a person (`human`), an `agent`, a `tool`, an `import` or\na `job`; absent where nobody can tell.",
                 "type": [
                   "string",
+                  "null"
+                ]
+              },
+              "removed_at_ms": {
+                "description": "When its content was removed, in milliseconds since the Unix epoch; absent\nwhile it is there. Nothing brings a removed one back.",
+                "format": "int64",
+                "type": [
+                  "integer",
                   "null"
                 ]
               },

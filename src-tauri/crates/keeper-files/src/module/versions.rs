@@ -1,11 +1,15 @@
 //! `files.versions`, `files.compare` and `files.restore` (graph-modules E09
-//! S1), `files.copy` (S3), and which lines differ between two texts: by the library, the algorithm
-//! and the lines around a change that a note's own history uses.
+//! S1), `files.copy` (S3), `files.old_versions` and `files.start_removal` (S5), and which lines
+//! differ between two texts: by the library, the algorithm and the lines around a change that a
+//! note's own history uses.
 
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use keeper_files_api::catalogue::{CompareInput, CopyInput, RestoreInput, VersionsInput};
+use keeper_files_api::catalogue::{
+    CompareInput, CopyInput, OldVersionsInput, RestoreInput, StartRemovalInput, VersionsInput,
+};
+use keeper_files_api::retention::{self, State, Sum};
 use keeper_files_api::versions::{
     ComparedLine, ComparedPart, FileVersion, LineChange, LineEnds, NotCompared, TextComparison,
     TextEnds, PAGE_MAX, TEXT_MAX_BYTES,
@@ -15,7 +19,7 @@ use serde_json::{json, Value};
 use similar::{capture_diff_slices_deadline, group_diff_ops, Algorithm, DiffTag};
 
 use super::{no_text, op_error, target, usage};
-use crate::{Copied, Files, FilesError, Restored};
+use crate::{Copied, Files, FilesError, Restored, Started};
 
 /// How many lines stand before and after what changed.
 const AROUND: usize = 3;
@@ -90,12 +94,75 @@ pub fn restore(files: &Files, input: &RestoreInput) -> Result<Value, OpError> {
     let done = files
         .restore(&at, &input.revision, &input.over)
         .map_err(|e| op_error(&e))?;
-    Ok(json!({
+    let mut answer = json!({
         "outcome": match done {
             Restored::Restored => "restored",
             Restored::Unchanged => "unchanged",
             Restored::Changed => "changed",
             Restored::Unsent => "unsent",
+            Restored::Removed { .. } => "removed",
+        },
+    });
+    if let Restored::Removed { at_ms } = done {
+        answer["removed_at_ms"] = json!(at_ms);
+    }
+    Ok(answer)
+}
+
+/// `files.old_versions`: a page of what may go, as the server judged it. A server
+/// that does not know the question keeps everything, and the answer says so.
+///
+/// # Errors
+/// A usage error, the server cannot be asked or its refusal.
+pub fn old_versions(files: &Files, input: &OldVersionsInput) -> Result<Value, OpError> {
+    let most = retention::PAGE_MAX;
+    if !(1..=most).contains(&input.limit) {
+        return Err(usage(&format!("--limit is 1 to {most}")));
+    }
+    let found = files
+        .old_versions(input.entry.as_deref(), input.after.as_deref(), input.limit)
+        .map_err(|e| op_error(&e))?;
+    let Some(found) = found else {
+        let none = Sum { count: 0, bytes: 0 };
+        return Ok(json!({
+            "known": false,
+            "setting": null,
+            "layer": null,
+            "state": State::Off,
+            "now_ms": null,
+            "due": none,
+            "waiting": none,
+            "versions": [],
+            "next": null,
+        }));
+    };
+    let page = found.page;
+    Ok(json!({
+        "known": true,
+        "setting": page.setting,
+        "layer": page.layer,
+        "state": page.state,
+        "now_ms": page.now_ms,
+        "due": page.due,
+        "waiting": page.waiting,
+        "versions": found.versions,
+        "next": page.next,
+    }))
+}
+
+/// `files.start_removal`: the owner's start, for the setting they were shown.
+///
+/// # Errors
+/// The server not reached or its refusal: nothing was started, but for
+/// `unanswered`, where nobody can say.
+pub(super) fn start_removal(files: &Files, input: &StartRemovalInput) -> Result<Value, OpError> {
+    let done = files
+        .start_removal(&input.setting)
+        .map_err(|e| op_error(&e))?;
+    Ok(json!({
+        "outcome": match done {
+            Started::Started => "started",
+            Started::Moved => "moved",
         },
     }))
 }

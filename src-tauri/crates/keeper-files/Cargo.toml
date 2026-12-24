@@ -75,5 +75,7 @@ rustix = { workspace = true }
 [dev-dependencies]
 keeper-testkit = { path = "../keeper-testkit" }
 keeper-replica = { path = "../keeper-replica" }
+# Who may start a removal is asked through the real dispatcher.
+keeper-runtime = { path = "../keeper-runtime" }
 tempfile = { workspace = true }
 toml = { workspace = true }

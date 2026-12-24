@@ -74,6 +74,8 @@ import type { NavState } from "./gen/NavState";
 import type { NotificationPermission } from "./gen/NotificationPermission";
 import type { NotifyTarget } from "./gen/NotifyTarget";
 import type { OldAgentRoomsVm } from "./gen/OldAgentRoomsVm";
+import type { OldVersionsKeepVm } from "./gen/OldVersionsKeepVm";
+import type { OldVersionsSettingVm } from "./gen/OldVersionsSettingVm";
 import type { PersonVm } from "./gen/PersonVm";
 import type { ProposedFoldersVm } from "./gen/ProposedFoldersVm";
 import type { ProposedTextsVm } from "./gen/ProposedTextsVm";
@@ -8713,6 +8715,26 @@ export async function connectionChange(
 /** Ask for a run of a connection now: why there is none; `null` once it is asked for. */
 export async function connectionSyncNow(domain: string, name: string): Promise<string | null> {
   return await invoke<string | null>("connection_sync_now", { domain, name });
+}
+
+/**
+ * How long each drive of this device keeps old versions, or `domain`'s alone, as the drives' shared
+ * documents say it (D-97). What may go by it is the operation `files.old_versions`.
+ */
+export async function oldVersionsSetting(domain: string | null): Promise<OldVersionsSettingVm[]> {
+  return await invoke<OldVersionsSettingVm[]>("old_versions_setting", { domain });
+}
+
+/**
+ * The person has `domain` keep old versions as `keep` says, where it still keeps them as `was`: how it
+ * stands then; `null` for a drive this device does not hold. It removes nothing.
+ */
+export async function oldVersionsKeep(
+  domain: string,
+  was: OldVersionsKeepVm | null,
+  keep: OldVersionsKeepVm,
+): Promise<OldVersionsSettingVm | null> {
+  return await invoke<OldVersionsSettingVm | null>("old_versions_keep", { domain, was, keep });
 }
 
 /**

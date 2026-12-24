@@ -1,8 +1,8 @@
 /**
  * The settings of recordings on the Recordings stone (graph-modules E03 S4): how long and how large a
- * part is, the sound kept with a recording of the screen, whether a recording is transcribed, and each
- * drive's folder. The module's fill of `node/settings/v1`, a chunk of its own that a press loads: it
- * renders nothing and says what it has as data.
+ * part is, the sound kept with a recording of the screen, whether a recording is transcribed, each
+ * drive's folder, and how long each keeps old versions (D-97). The module's fill of `node/settings/v1`,
+ * a chunk of its own that a press loads: it renders nothing and says what it has as data.
  *
  * {@link recordingSettings} is the whole of what it says, over plain values; {@link RecordingsSettings}
  * reads them. What is changed here goes through the stores keeper's own settings write with, so both
@@ -52,6 +52,8 @@ import {
 } from "@/lib/stores/transcription";
 import { driveName } from "./drive-name";
 import { configuredBy, giveSettings, type NodeSettings } from "./module-settings";
+import type { DriveVersions } from "./old-versions-read";
+import { useVersionsOf, VERSIONS_LINK, versionSettings } from "./old-versions-settings";
 import { sentence } from "./recordings";
 import { type RecordingsHere, recordingsHere } from "./recordings-here";
 import { ownLayer, settingLayer, unknownLayer } from "./setting-layer";
@@ -75,6 +77,8 @@ export interface RecordingSettingsState
   files: ConfigLayersState;
   /** A person is signed in to an account: these settings go with it to their other devices, the folders do not. */
   everywhere: boolean;
+  /** How long the stone's drives keep old versions; absent until their documents were read. */
+  versions?: readonly DriveVersions[] | null;
   /** The module's node in each drive that has one, and the nodes that hold its settings. */
   at: NodeSlotProps["at"];
   configuredBy: NodeSlotProps["settings"];
@@ -198,7 +202,7 @@ export function recordingSettings(state: RecordingSettingsState): NodeSettings {
       ...settingLayer(files, "transcription.after_recording", !transcribes, everywhere),
     });
   }
-  rows.push(...folderRows(state));
+  rows.push(...folderRows(state), ...versionSettings(state.versions ?? []));
 
   const unread = [
     has.parts && settings === null && UNREAD,
@@ -211,7 +215,10 @@ export function recordingSettings(state: RecordingSettingsState): NodeSettings {
       ? "A recording is kept in parts, and a new part begins at this length or size. A change counts from the next recording."
       : null,
     settings: rows,
-    links: configuredBy(state.configuredBy),
+    links: [
+      ...((state.versions?.length ?? 0) > 0 ? [VERSIONS_LINK] : []),
+      ...configuredBy(state.configuredBy),
+    ],
     note: unread.filter(Boolean).join(" ") || null,
   };
 }
@@ -261,6 +268,12 @@ export function RecordingsSettings({ at, settings: configuredBy }: NodeSlotProps
   const files = useStore(configLayersStore);
   const everywhere = useAccountStore((s) => s.vm.identity !== null);
   const { setup, folders, drives } = useStore(recordingsHere);
+  // Those of the stone: a drive that keeps recordings elsewhere has a stone of its own for them.
+  const stone = useMemo(
+    () => [...new Set([...at, ...folders].map(({ domain }) => domain))],
+    [at, folders],
+  );
+  const versions = useVersionsOf(stone);
 
   // Nothing is said before all of it was asked: a value is never shown without its layer.
   const [read, setRead] = useState(false);
@@ -293,6 +306,7 @@ export function RecordingsSettings({ at, settings: configuredBy }: NodeSlotProps
             has: { parts: screen || setup?.available === true, screen, transcription },
             files,
             everywhere,
+            versions,
             setup,
             folders,
             drives,
@@ -310,6 +324,7 @@ export function RecordingsSettings({ at, settings: configuredBy }: NodeSlotProps
       transcription,
       files,
       everywhere,
+      versions,
       setup,
       folders,
       drives,

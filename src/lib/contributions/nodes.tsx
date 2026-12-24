@@ -25,7 +25,9 @@ import {
   laterCreate,
   laterFeed,
   laterSettings,
+  MEDIA_SIGN,
   TOKENS_SIGN,
+  VERSIONS_SIGN,
 } from "@/lib/places/later";
 import type { NodeAt, SettingsNode } from "@/lib/places/module-nodes";
 import { NotificationsPlace } from "@/lib/places/notifications";
@@ -90,6 +92,17 @@ const LateTokensPlace = laterFeed<NodeSlotProps>(TOKENS_SIGN, async () => ({
   default: (await import("@/lib/places/tokens")).TokensPlace,
 }));
 
+// Old versions (graph-modules E09 S5): on their own node under `settings`, and where a drive has `media`.
+const oldVersions = () => import("@/lib/places/old-versions");
+const LateVersionsPlace = laterFeed<NodeSlotProps>(VERSIONS_SIGN, async () => ({
+  default: (await oldVersions()).VersionsPlace,
+}));
+const LateMediaPlace = laterFeed<NodeSlotProps>(
+  MEDIA_SIGN,
+  async () => ({ default: (await oldVersions()).MediaPlace }),
+  ({ at }) => at.length > 0,
+);
+
 /** What was seen is kept with the pins: the one feed that writes there. */
 const KeptNotificationsPlace = ({ at }: NodeSlotProps) => (
   <NotificationsPlace kept={keptPlaces} at={at} />
@@ -113,6 +126,8 @@ export const NODE_SLOTS: Readonly<Record<string, SlotFills<NodeSlotProps>>> = {
     "tokens.view": LateTokensPlace,
     "jobs.view": LateJobsPlace,
     "notifications.view": KeptNotificationsPlace,
+    "media.view": LateMediaPlace,
+    "versions.view": LateVersionsPlace,
   },
   [NODE_CREATE_SLOT]: {
     "recordings.create": laterCreate<NodeSlotProps>(
@@ -133,6 +148,9 @@ export const NODE_SLOTS: Readonly<Record<string, SlotFills<NodeSlotProps>>> = {
     })),
     "notifications.settings": laterSettings<NodeSlotProps>("notifications", async () => ({
       default: (await import("@/lib/places/notifications-settings")).NotificationsSettings,
+    })),
+    "media.settings": laterSettings<NodeSlotProps>("media", async () => ({
+      default: (await import("@/lib/places/old-versions-settings")).MediaSettings,
     })),
   },
 };

@@ -460,6 +460,7 @@ export function shapeRiver(numbered = true): void {
   module("m-temp", "temp", mine, "temp", 99);
   module("m-settings", "settings", mine, "settings", 80);
   add("m-settings-recordings", "How recordings are kept", "m-settings");
+  module("m-versions", "Old versions", "m-settings", "versions", 50);
   module(MODULE_IDS.media, "media", mine, "media", 40);
   module(MODULE_IDS.wiki, "wiki", mine, "wiki", 30);
   module("m-tasks", "tasks", mine, "tasks", 20);
@@ -480,6 +481,9 @@ export function shapeRiver(numbered = true): void {
     to: MODULE_IDS.recordings,
     relation: "keeper:configures",
   });
+  for (const to of [MODULE_IDS.media, MODULE_IDS.recordings]) {
+    LINKS.push({ id: `l-versions-${to}`, from: "m-versions", to, relation: "keeper:configures" });
+  }
 
   add(TEAM_IDS.root, "neuradrive", null);
   const team = add(TEAM_IDS.folder, "neuradrive", TEAM_IDS.root);

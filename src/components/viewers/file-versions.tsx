@@ -2,7 +2,8 @@
  * A file's versions (graph-modules E09 S1): one list for a file on the map, a file in the Files view
  * and a note of a drive. Rust says what a version is and whose (`files.versions`), which lines differ
  * between two (`files.compare`), and what became of one put back (`files.restore`); this draws it. A name
- * somebody gave a version stands beside its time (S3, D-90), and is given there (`version-name.tsx`).
+ * somebody gave a version stands beside its time (S3, D-90), and is given there (`version-name.tsx`). The
+ * row of a version whose content the server removed (S5, D-97) says so and when, and does nothing.
  *
  * It stands beside the file, never over it: the host draws {@link FileVersions} and, after it, the file,
  * and takes the file out of sight only while an older version or a comparison is shown in its place
@@ -71,6 +72,11 @@ export const RESTORE_UNANSWERED =
   "The server did not answer, so keeper cannot say whether this version was restored. The list says so once it does.";
 export const RESTORE_GONE_SENTENCE =
   "The server no longer holds the content of this version, so it cannot be restored.";
+/** The version's content went before somebody wanted it, and that nothing brings it back is the end of it. */
+export const removedSentence = (atMs: number | null | undefined): string =>
+  `The content of this version was removed${
+    atMs == null ? "" : ` on ${removedDay(atMs)}`
+  }, so it cannot be restored. Nothing brings it back in keeper.`;
 export const RESTORE_FORBIDDEN_SENTENCE = "You may not change this file, so nothing was restored.";
 export const COMPARE_UNREACHABLE =
   "The server cannot be reached, so these versions cannot be compared.";
@@ -133,6 +139,13 @@ export function versionTime(version: FileVersion): string {
     timeStyle: "short",
   });
 }
+
+const removedDay = (atMs: number): string =>
+  new Date(atMs).toLocaleDateString(undefined, { dateStyle: "medium" });
+
+/** What the row of a removed version says; `null` while its content is there. */
+export const versionRemoved = ({ removed_at_ms: at }: FileVersion): string | null =>
+  at == null ? null : `Content removed on ${removedDay(at)}`;
 
 /** The names a version was given, as one text; `null` without any. */
 export const versionNames = ({ names }: FileVersion): string | null =>
@@ -352,6 +365,8 @@ export function FileVersions({
     (first !== null && first.revision === revision && revision === listed?.newest ? first : null);
   const versionShown = shown.kind === "version" ? known(shown.revision) : null;
   const newest = known(listed?.newest ?? null);
+  /** Two of them have a content to compare. */
+  const comparable = (listed?.versions.filter((one) => one.removed_at_ms == null).length ?? 0) > 1;
 
   // Before the next frame is drawn, or it would hold both, or neither.
   const showing = shown.kind === "version" ? versionShown !== null : shown.kind !== "file";
@@ -418,7 +433,7 @@ export function FileVersions({
     try {
       const client = coreClient();
       const target = await targetOf(client, fileRef.current);
-      const { outcome } = await client.call("files.restore", {
+      const { outcome, removed_at_ms: removedAt } = await client.call("files.restore", {
         target,
         ...fileRef.current.at,
         revision: version.revision,
@@ -431,7 +446,9 @@ export function FileVersions({
             ? RESTORE_CHANGED_SENTENCE
             : outcome === "unsent"
               ? RESTORE_UNSENT_SENTENCE
-              : RESTORE_SAME_SENTENCE;
+              : outcome === "removed"
+                ? removedSentence(removedAt)
+                : RESTORE_SAME_SENTENCE;
       if (!here()) return;
       if (outcome === "restored" || outcome === "changed") onAnother?.(outcome === "restored");
     } catch (error: unknown) {
@@ -581,7 +598,7 @@ export function FileVersions({
             {named && listed.versions.length === 0 && (
               <p className="px-3 pt-2 text-meta text-muted-foreground">{VERSIONS_NONE_NAMED}</p>
             )}
-            {listed.versions.length > 1 && (
+            {comparable && (
               <p className="px-3 pt-2 text-meta text-muted-foreground">
                 Press one to read it, tick two to compare them.
               </p>
@@ -598,7 +615,7 @@ export function FileVersions({
                       : versionShown.revision === version.revision
                   }
                   ticked={ticked.includes(version.revision)}
-                  tickable={listed.versions.length > 1}
+                  tickable={comparable}
                   onPick={() => pick(version.revision)}
                   onTick={(on) => tick(version.revision, on)}
                   onName={
@@ -718,8 +735,9 @@ export function FileVersions({
 }
 
 /**
- * One version: a name a person gave it stands beside its time, and its button gives one. Room for what it
- * may have to say later: that its content was removed takes the place of the second line.
+ * One version: a name a person gave it stands beside its time, and its button gives one. One whose content
+ * was removed keeps who made it, when and how large it was, and has nothing to press: there is nothing to
+ * read, to compare or to restore, and a name would keep nothing.
  */
 function VersionRow({
   version,
@@ -746,6 +764,29 @@ function VersionRow({
 }) {
   const time = versionTime(version);
   const names = versionNames(version);
+  const removed = versionRemoved(version);
+  const first = (
+    <span className="flex flex-wrap items-baseline gap-x-2 text-xs">
+      <span className="tabular-nums">{time}</span>
+      {names !== null && <span className="max-w-full font-semibold break-words">{names}</span>}
+      {now && <span className="font-medium text-primary">{VERSION_NOW_LABEL}</span>}
+    </span>
+  );
+  const whose = (
+    <span className="block text-meta break-words text-muted-foreground">
+      {CHANGES[version.change]} · {versionBy(version)} · {versionSize(version)}
+    </span>
+  );
+  if (removed !== null) {
+    return (
+      // In line with the others, whose words stand after a box to tick.
+      <li data-removed="" className={cn("py-1.5 pr-3", tickable ? "pl-10" : "pl-3")}>
+        {first}
+        <span className="block text-meta">{removed}</span>
+        {whose}
+      </li>
+    );
+  }
   return (
     <li className={cn("flex flex-wrap items-start gap-x-3 px-3", current && "bg-accent")}>
       {tickable && (
@@ -762,14 +803,8 @@ function VersionRow({
         className="min-w-0 flex-1 rounded-sm py-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
         onClick={onPick}
       >
-        <span className="flex flex-wrap items-baseline gap-x-2 text-xs">
-          <span className="tabular-nums">{time}</span>
-          {names !== null && <span className="max-w-full font-semibold break-words">{names}</span>}
-          {now && <span className="font-medium text-primary">{VERSION_NOW_LABEL}</span>}
-        </span>
-        <span className="block text-meta break-words text-muted-foreground">
-          {CHANGES[version.change]} · {versionBy(version)} · {versionSize(version)}
-        </span>
+        {first}
+        {whose}
       </button>
       {onName !== undefined && (
         <Button

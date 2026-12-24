@@ -1227,6 +1227,25 @@ async fn ac8_graph_decide_as_a_thin_client_is_not_found_with_the_class_sentence(
     let (code, human, _) = run(cli(&["graph", "decide", &payload, "--state", &state])).await;
     assert_eq!(code, Some(2));
     assert_eq!(human, format!("Failed: NOT_FOUND ({DECIDE_ELSEWHERE})."));
+    // D-97: the removal of old versions is started nowhere but in keeper's window,
+    // so its sentence sends nobody to a state of their own.
+    let start = r#"{"target":{"server":"https://hq.example","domain":"d1"},"setting":{"keep_days":90,"scope":"media"}}"#;
+    let (code, out, _) = run(cli(&[
+        "--json",
+        "files",
+        "start-removal",
+        "--input",
+        start,
+        "--state",
+        &state,
+    ]))
+    .await;
+    let answer = doc(&out);
+    assert_eq!(code, Some(2), "{out}");
+    assert_eq!(answer["error"], "NOT_FOUND");
+    let sentence = answer["detail"].as_str().expect("a sentence");
+    assert!(sentence.contains("keeper's own window"), "{sentence}");
+    assert!(!sentence.contains("keeper-cli"), "{sentence}");
     // A thin client refuses 113.5's arguments that name a server, an actor
     // or a client.
     let (code, out, _) = run(cli(&[

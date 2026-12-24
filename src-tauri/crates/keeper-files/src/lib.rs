@@ -32,6 +32,8 @@
 //! - [`versions`]: a file's versions (graph-modules E09): the list with the names
 //!   a person gave, the bytes of one, one put back as the newest; and [`Files::copy`],
 //!   a new file that holds the same, which a variant starts from.
+//! - [`old_versions`]: which old versions the server lists to go, which went, and
+//!   the owner's start of their removal (D-97).
 //! - [`local`]: pinned, cached, placeholder (story 119.1): a drive's folder on
 //!   this device, the files materialized there, pins, release and leaving.
 //! - [`graph`]: a listing's graph node and tags, from replicated rows.
@@ -73,6 +75,7 @@ pub mod mirror;
 /// The module of keeper's runtime (story 123.7), behind the `module` feature.
 #[cfg(feature = "module")]
 pub mod module;
+pub mod old_versions;
 pub mod organise;
 mod put;
 pub mod queue;
@@ -103,6 +106,7 @@ use serde_json::Value;
 pub use copy::Copied;
 pub use fetch::Fetched;
 pub use keep::{KeepReport, KeepRule};
+pub use old_versions::{OldPage, Started};
 pub use put::{Dropped, PutOutcome, PutReport};
 pub use review::{Change, Committed, Opened, Proposed};
 pub use tree::{Listed, Listing};

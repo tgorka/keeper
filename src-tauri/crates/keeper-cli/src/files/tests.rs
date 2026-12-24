@@ -1754,8 +1754,8 @@ impl Socket {
 /// keeper-cli's list against the files server: `files.put` is `REFUSED`
 /// under `refuse`; under `propose` the same put becomes one file proposal,
 /// addressed to the device's person for a week whatever the caller could
-/// say, recorded, and nothing applied; `files.decide`, `files.acknowledge`
-/// and `files.reverse` are absent over the wire; the proposal is a row of
+/// say, recorded, and nothing applied; `files.decide`, `files.acknowledge`,
+/// `files.reverse` and `files.start_removal` are absent over the wire; the proposal is a row of
 /// the Settings list's view model beside graph proposals, its operation
 /// named, and approving it through the list's function applies the file.
 #[tokio::test(flavor = "multi_thread")]
@@ -1784,7 +1784,12 @@ async fn a_put_over_the_socket_under_propose_is_one_file_proposal_the_list_appro
         .call("nope.nothing", json!({}))
         .await
         .expect_err("unknown");
-    for id in ["files.decide", "files.acknowledge", "files.reverse"] {
+    for id in [
+        "files.decide",
+        "files.acknowledge",
+        "files.reverse",
+        "files.start_removal",
+    ] {
         let absent = socket
             .call(id, json!({"target": target}))
             .await
@@ -1842,6 +1847,64 @@ async fn a_put_over_the_socket_under_propose_is_one_file_proposal_the_list_appro
     assert!(vm.ok, "{decided:?}");
     assert!(has_entry(world, "w.txt"), "approved, the file is there");
 
+    socket.stop().await;
+}
+
+/// graph-modules E09-REQ-14: a program reads which old versions of a drive may go,
+/// and starts nothing in whichever write mode: over the socket, and on this
+/// command line without one, in its own process, there is no such operation. The
+/// owner is the device's person all the while.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_program_starts_the_removal_of_old_versions() {
+    use keeper_files_api::retention::{Layer, Scope, Setting};
+    use keeper_runtime_api::{ErrorCode, WriteMode};
+    use keeper_testkit::files::OldVersions;
+
+    let socket = Socket::start().await;
+    let server = &socket.world.server;
+    server.set_old_versions(OldVersions {
+        setting: Setting::new(90, Scope::Media, Vec::new()),
+        layer: Some(Layer::Drive),
+        now_ms: 1,
+        ..OldVersions::default()
+    });
+    let target = json!({"server": SERVER_URL, "domain": DOMAIN});
+    let listed = socket
+        .call("files.old_versions", json!({"target": target}))
+        .await
+        .expect("a read");
+    assert_eq!(listed["state"], "listed", "{listed}");
+    let start = json!({"target": target, "setting": listed["setting"]});
+    let commands = server.commands();
+    let unknown = socket
+        .call("nope.nothing", json!({}))
+        .await
+        .expect_err("unknown");
+    for mode in [WriteMode::Refuse, WriteMode::Propose, WriteMode::Apply] {
+        socket.set_mode(mode);
+        for input in [start.clone(), json!({})] {
+            let absent = socket.call("files.start_removal", input).await;
+            assert_eq!(absent.expect_err("absent"), unknown, "{mode:?}");
+        }
+    }
+    let in_process = socket
+        .local
+        .call("files.start_removal", start.clone())
+        .await;
+    let refused = in_process.expect_err("absent");
+    assert_eq!(refused.code, ErrorCode::NotFound);
+    assert_eq!(refused.reason, "unknown_operation");
+    // The verb over a domain it opened itself.
+    let printed = shaped(keeper_files::module::answer(
+        &socket.owner.files,
+        "files.start_removal",
+        start,
+    ));
+    assert_eq!(printed["code"], "unknown_operation", "{printed}");
+    assert_eq!(printed["error"], keeper_files::module::NOT_BY_A_COMMAND);
+    assert_eq!(exit_code(&printed), 2, "{printed}");
+    assert_eq!(server.commands(), commands, "nothing reached the server");
+    assert_eq!(server.old_versions().expect("known").started, None);
     socket.stop().await;
 }
 

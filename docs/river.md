@@ -23,6 +23,7 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 | Tokens | the module `tokens` of your own drive, else a stone of its own | how many tokens your agents used today | what their answers recorded, by agent and model, for today and for seven days, and what is not in it |
 | Jobs | the drives' module `jobs`, else a stone of its own | failed, running or waiting jobs | the jobs that run, wait or failed in the last week; each leads to Jobs in Settings |
 | Notifications | the drives' module `notifications`, else a stone of its own | how many are new | what needs you or just happened, each leading to its cause; its switches |
+| Old versions | the drives' module `versions` under `settings`, else a stone of its own; on the drives' module `media` too | how many versions may go | a line for each drive: how many and how large, for how long it keeps them and whose setting that is; each opens the drive's page |
 | Windows | a stone of its own | how many are open | keeper's windows; pressing one brings it forward |
 | Searches | a stone of its own | (each kept search has its own flag) | kept searches, and the last ones asked |
 
@@ -142,6 +143,24 @@ further file, while the one on its way still comes. What was fetched stays in ke
 about again while it is there; the row goes on saying `On the server`, for the drive's folder does not have it. Closing leads
 back to the row, in the list as it was. For another player, `Reveal` on the row shows the recording's folder.
 
+**Old versions of large files may go after a time.** Until a drive has a setting for it, every version of every file is kept for ever. *Old
+versions*, a line under Settings, lists your drives; one press opens a drive's page. It says first how many versions are due and how
+much their removal frees, and how many wait for their days. Then it says for how long the drive keeps a replaced version, 30, 90, 180 or 365
+days or for ever, whether that is for audio and video or for every file, and whose setting that is: the drive's own, the organisation's, or
+nobody's. A folder that a connection brings its files into may have days of its own, which are only for what the connection brought. The
+versions stand below with their file, date and size, the largest first.
+
+**Nothing goes before an owner of the drive starts it**, once, with the button at the end of that page. keeper asks once more, with the
+number, the size and the setting: what is removed cannot be brought back in keeper. Then the server removes what is due within the
+hour, and goes on with what becomes due later by the same setting. Fewer days, more files or another connection have to be
+started anew, and *For ever* stops it. If the setting was changed meanwhile, nothing is started and the new list stands there. A version with
+a name is never in the list; take the name away, and it is listed for all its days first. Also kept are what a file holds now, everything
+under `files/legal` and `files/records`, and what was deleted. Who is no owner sees all of it and no button. The same setting stands
+among those of the stones `media` and `recordings`. A backup keeps what it has for as long as it lives (D-97).
+
+In the list of a file's versions the row of one that went stays, with who made it, when and how large it was, and says `Content
+removed` with the day. It can be neither read nor restored.
+
 A recording can be paused on Linux. On a Mac it cannot be yet.
 
 **A file shows its versions.** `Versions` at the head of an opened file, or in its menu, lists each content the file had, the
@@ -193,8 +212,8 @@ registry, called after the module:
 | `node/settings/v1` | `<module>.settings` | its settings, each with whose value it is; as data, which its view puts on the stone |
 | `node/open/v1` | `<module>.open` | how it opens a node; the only one that draws |
 
-Recordings has all four, the Calendar, the Inbox, Activity, Tokens and Jobs a view, and Sync, Devices and Notifications a view and
-settings. A module below `activity` gets its line there by its id alone (`PARTS` in `activity.tsx`): the line is what its place
+Recordings has all four, the Calendar, the Inbox, Activity, Tokens and Jobs a view, Sync, Devices, Notifications and Media a view and
+settings, and Old versions (`versions`) a view and how it opens a drive's page. A module below `activity` gets its line there by its id alone (`PARTS` in `activity.tsx`): the line is what its place
 publishes, so the two never say different things. All four hand a fill the same `NodeSlotProps`: the `module`, the `space` it stands in,
 in `at` its node in each drive that has one (none in `node/open/v1`, since what is opened may have no node), in `settings` the nodes that say they configure it (`keeper:configures`), which only the fill of its
 settings is given, and in `opened` what a person opened, which only a fill of `node/open/v1` is given. To add a module:

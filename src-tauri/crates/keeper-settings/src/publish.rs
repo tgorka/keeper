@@ -29,6 +29,7 @@ use keeper_settings_api::connections;
 use keeper_settings_api::home::{HomeFault, LayerKind, CHANNELS_KEY, FEATURES_KEY, KEYS};
 use keeper_settings_api::publish::check_document;
 use keeper_settings_api::search::SEARCH_KEY;
+use keeper_settings_api::versions::VERSIONS_KEY;
 use keeper_settings_api::write::DomainKind;
 use keeper_settings_api::{limits, Refusal};
 use serde::{Deserialize, Serialize};
@@ -41,11 +42,12 @@ use crate::SettingsError;
 /// The table of a domain's shared documents.
 pub(crate) const TABLE: &str = "config_values";
 
-/// The documents this device publishes: those of a drive's home, and what the
-/// drive leaves out of the search ([`crate::left_out`]). A connection's is
-/// beside them where it waits ([`waiting_connections`]).
+/// The documents this device publishes: those of a drive's home, what the drive
+/// leaves out of the search ([`crate::left_out`]) and how long it keeps old
+/// versions ([`crate::old_versions`]). A connection's is beside them where it
+/// waits ([`waiting_connections`]).
 fn documents() -> impl Iterator<Item = &'static str> {
-    KEYS.into_iter().chain([SEARCH_KEY])
+    KEYS.into_iter().chain([SEARCH_KEY, VERSIONS_KEY])
 }
 
 /// The keys of the connections' documents that wait in `dir`.
@@ -434,7 +436,7 @@ pub(crate) fn connected(source: &Source) -> bool {
 pub(crate) struct Row {
     pub(crate) text: Option<String>,
     /// Whether there is one at all, though its text may not read.
-    is_there: bool,
+    pub(crate) is_there: bool,
     revision: i64,
     /// The server's version of the row; 0 when the server holds none, which
     /// as a base means "only if there is still none".

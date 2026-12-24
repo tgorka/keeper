@@ -19,6 +19,7 @@ import type {
   VersionsAnswer,
   ViewNode,
 } from "@/lib/core/gen/operations";
+import { oldVersionsRig } from "./old-versions-fixture";
 import { leafEntryId, RIVER_DOMAIN, riverLeafText, riverViewNode } from "./river-fixture";
 
 /** What `?versions=` asks for; `null` without it. */
@@ -219,6 +220,8 @@ export function versionsCall(operation: string, input: unknown): unknown {
   const at = (revision: string | undefined): Held =>
     all.find((one) => one.revision === revision) ?? refuse("NOT_FOUND", "not_found");
   const newest = all[all.length - 1];
+  // What the sweep removed after a start (`dev/old-versions-fixture.ts`), and nothing brings back.
+  for (const one of all) one.removed_at_ms = oldVersionsRig.removedAt(entry, one.revision);
   if (operation === "files.versions") {
     const end = asked.before === undefined ? all.length : all.indexOf(at(asked.before));
     const some = all.slice(0, end).filter((one) => !asked.named || (one.names?.length ?? 0) > 0);
@@ -257,6 +260,9 @@ export function versionsCall(operation: string, input: unknown): unknown {
   if (asked.over !== all[all.length - 1].revision) return done("changed");
   const wanted = at(asked.revision);
   if (wanted.content_id === newest.content_id) return done("unchanged");
+  if (wanted.removed_at_ms != null) {
+    return { ...done("removed"), removed_at_ms: wanted.removed_at_ms };
+  }
   add(wanted.body, { change: "restored", size: wanted.size });
   return done("restored");
 }

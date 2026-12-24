@@ -213,6 +213,13 @@ reason = "write: moves or renames an entry on the server through the contract's 
 sha256 = "14989cea2d37923e9a944742f8c34c220d8eec407d58e2d8e44b4d1e1c68272d"
 
 [[classified]]
+id = "files.old_versions"
+change = "added"
+reviewer = "graph-modules E09 S5, Opus 5.6 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: which old versions of a held domain may go, as keeper-hq's files.old_versions answers this device's person, each with its file's path from the replica, or of one file also which were removed and when; it starts and changes nothing (files.start_removal is decide and answers as unknown to every wire caller and to keeper-cli); a wire caller names one listed domain at /target; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
 id = "files.preview_reversal"
 change = "added"
 reviewer = "123.7 files-propose rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"

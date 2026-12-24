@@ -22,12 +22,12 @@ use crate::hq::home::kind;
 use crate::hq::{lock, sessions, Hq};
 
 /// Why a drive's list is not changed here yet.
-const NOT_HERE: &str =
+pub(super) const NOT_HERE: &str =
     "This drive's settings are not on this device yet. They come with its next sync.";
 
 /// How long a change waits for the server's word on it, and how often it looks.
-const ANSWER: Duration = Duration::from_secs(3);
-const LOOK: Duration = Duration::from_millis(100);
+pub(super) const ANSWER: Duration = Duration::from_secs(3);
+pub(super) const LOOK: Duration = Duration::from_millis(100);
 
 /// One domain this device holds, for a document of its shared configuration.
 pub(super) struct Held {
@@ -167,7 +167,7 @@ impl Hq {
         Some(vm)
     }
 
-    fn general_beside(&self, held: &Held) -> Option<Arc<dyn Replica>> {
+    pub(super) fn general_beside(&self, held: &Held) -> Option<Arc<dyn Replica>> {
         self.general_replica()
             .filter(|_| held.kind != DomainKind::General)
     }

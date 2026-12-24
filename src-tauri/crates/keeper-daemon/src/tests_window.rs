@@ -860,11 +860,33 @@ async fn the_window_follows_keeperds_connections() {
     let refused = answer.expect("an answer")["sentence"].clone();
     assert_eq!(refused, json!("This drive is no longer on this device."));
 
+    // graph-modules E09 S5: how long the drive keeps old versions, beside them.
+    let kept = call(&channel, "old_versions_setting", json!({"domain": null})).await;
+    let kept = kept.expect("an answer");
+    assert_eq!(
+        (&kept[0]["domain"], &kept[0]["layer"]),
+        (&json!("tgdrive"), &json!(null))
+    );
+    let keep = json!({"domain": "elsewhere", "was": null,
+                      "keep": {"keepDays": 90, "scope": "media"}});
+    let answer = call(&channel, "old_versions_keep", keep.clone()).await;
+    assert_eq!(
+        answer.expect("an answer"),
+        json!(null),
+        "no such drive here"
+    );
+
     let wire = Client::connect(dir.path(), "keeperd-window-test")
         .await
         .expect("wire.sock");
     let press = json!({"command": "connection_sync_now", "args": gone});
-    for each in [Door::Cli, Door::Mcp] {
+    let change = json!({"command": "old_versions_keep", "args": keep});
+    for (each, press) in [
+        (Door::Cli, &press),
+        (Door::Mcp, &press),
+        (Door::Cli, &change),
+        (Door::Mcp, &change),
+    ] {
         let refused = wire
             .call("window.call", press.clone(), door(each))
             .await

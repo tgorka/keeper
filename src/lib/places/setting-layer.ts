@@ -49,3 +49,12 @@ export function settingLayer(
   const file = overrideFor(files, key);
   return file === null ? ownLayer(set, everywhere) : decidedBy(file.source);
 }
+
+/** Where a drive's shared document says it, by whose document that is (D-97). */
+export const THIS_DRIVES_OWN = "this drive's own";
+export const THE_ORGANISATIONS = "the organisation's";
+/** Of old versions nobody said anything: what that comes to, for keeper has no default of its own. */
+export const KEPT_FOR_EVER = "kept for ever";
+
+export const sharedLayer = (layer: "drive" | "general" | null): string =>
+  layer === "drive" ? THIS_DRIVES_OWN : layer === "general" ? THE_ORGANISATIONS : KEPT_FOR_EVER;

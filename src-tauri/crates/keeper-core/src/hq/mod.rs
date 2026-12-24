@@ -69,6 +69,7 @@ pub mod left_out;
 pub mod live;
 pub mod members;
 pub mod mention;
+pub mod old_versions;
 pub mod pairing;
 pub mod publish;
 pub mod push;
