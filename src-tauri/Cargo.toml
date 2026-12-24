@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/keeper-kce", "crates/keeper-core", "crates/keeper-matrix", "crates/keeper-paths", "crates/keeper-logfile", "crates/keeper-folder", "crates/keeper", "crates/keeper-ported", "crates/keeper-llm", "crates/keeper-agent", "crates/keeper-nse", "crates/keeper-graph-protocol", "crates/keeper-graph-query", "crates/keeper-cli", "crates/keeper-ports", "crates/keeper-replica", "crates/keeper-testkit", "crates/keeper-graph", "crates/keeper-cypher", "crates/keeper-search", "crates/keeper-accounts-api", "crates/keeper-settings-api", "crates/keeper-settings", "crates/keeper-files-api", "crates/keeper-accounts", "crates/keeper-files", "crates/keeper-runtime-api", "crates/keeper-app-api", "crates/keeper-graph-api", "crates/keeper-runtime", "crates/keeper-wire-api", "crates/keeper-wire", "crates/keeper-jobs-api", "crates/keeper-jobs", "crates/keeper-sessions-api", "crates/keeper-notes-api", "crates/keeper-core-adapter", "crates/keeper-a2ui-api", "crates/keeper-a2ui", "crates/keeper-daemon", "crates/keeper-link-api", "crates/keeper-daemon-api", "crates/keeperd", "crates/keeper-web-host", "crates/keeper-companion-api", "crates/keeper-companion", "crates/keeper-t3", "crates/keeper-messages-api", "crates/keeper-messages", "crates/keeper-calendar-api", "crates/keeper-calendar"]
+members = ["crates/keeper-kce", "crates/keeper-core", "crates/keeper-hq-client", "crates/keeper-matrix", "crates/keeper-paths", "crates/keeper-logfile", "crates/keeper-folder", "crates/keeper", "crates/keeper-ported", "crates/keeper-llm", "crates/keeper-agent", "crates/keeper-nse", "crates/keeper-graph-protocol", "crates/keeper-graph-query", "crates/keeper-cli", "crates/keeper-ports", "crates/keeper-replica", "crates/keeper-testkit", "crates/keeper-graph", "crates/keeper-cypher", "crates/keeper-search", "crates/keeper-accounts-api", "crates/keeper-settings-api", "crates/keeper-settings", "crates/keeper-files-api", "crates/keeper-accounts", "crates/keeper-files", "crates/keeper-runtime-api", "crates/keeper-app-api", "crates/keeper-graph-api", "crates/keeper-runtime", "crates/keeper-wire-api", "crates/keeper-wire", "crates/keeper-jobs-api", "crates/keeper-jobs", "crates/keeper-sessions-api", "crates/keeper-notes-api", "crates/keeper-core-adapter", "crates/keeper-a2ui-api", "crates/keeper-a2ui", "crates/keeper-daemon", "crates/keeper-link-api", "crates/keeper-daemon-api", "crates/keeperd", "crates/keeper-web-host", "crates/keeper-companion-api", "crates/keeper-companion", "crates/keeper-t3", "crates/keeper-messages-api", "crates/keeper-messages", "crates/keeper-calendar-api", "crates/keeper-calendar"]
 
 [workspace.package]
 version = "0.14.4"
@@ -268,7 +268,7 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
 # syncular-client >= 0.58 requires it (story 115.6), and matrix-sdk-sqlite 0.20
 # does; 0.21 is on 0.43, so the two move together or not at all.
 ulid = "1"
-rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.41", features = ["bundled", "hooks", "fallible_uint"] }
 # The agents' database (AD-418, AD-421): the person's own syncular server, one
 # local replica per database the device's token opens. Consumed by keeper-replica
 # and by keeper-core's and keeper-graph's tests only, behind keeper-ports. Apache-2.0; its `native-transport`

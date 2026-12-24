@@ -5,9 +5,9 @@
 
 use std::sync::Arc;
 
-use keeper_core::hq::logs::SentLogsVm;
-use keeper_core::hq::Hq;
 use keeper_graph_api::live::{counted, utc_minute, LivePart, LiveReads, LiveSaid};
+use keeper_hq_client::logs::SentLogsVm;
+use keeper_hq_client::Hq;
 
 struct Live<R> {
     hq: Arc<Hq>,
@@ -78,7 +78,7 @@ fn said(sent: &SentLogsVm) -> Result<LiveSaid, String> {
 
 #[cfg(test)]
 mod tests {
-    use keeper_core::hq::logs::SentLogVm;
+    use keeper_hq_client::logs::SentLogVm;
 
     use super::*;
 

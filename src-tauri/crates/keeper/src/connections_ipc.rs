@@ -1,14 +1,14 @@
 //! What the drives of this device follow outside keeper (D-88), for Settings and
 //! for Sync on the map: the stream both read and the commands keeper's windows
 //! ask. What is shown, what is written and every sentence is
-//! `keeper_core::hq::connections`'s; this calls it here or, in daemon mode, in
+//! `keeper_hq_client::connections`'s; this calls it here or, in daemon mode, in
 //! `keeperd`, which holds the drives.
 //!
 //! These and `keeperd`'s window stream and calls of the same names are the one
 //! way in: no operation of the catalogue changes a connection or runs one.
 
-use keeper_core::hq::connections::follow;
 use keeper_core::vm::IpcError;
+use keeper_hq_client::connections::follow;
 use keeper_settings::connections::{
     ConnectionChange, ConnectionOriginVm, ConnectionRefusedVm, ConnectionsVm,
 };

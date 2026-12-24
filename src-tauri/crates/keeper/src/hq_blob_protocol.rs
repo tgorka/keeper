@@ -1,6 +1,6 @@
 //! The `keeper-hq-blob://` custom URI-scheme protocol handler (story 107.1,
 //! FR-858; AD-429, AD-433): the only way an agents-session attachment's bytes
-//! reach the webview. A chip's URL (`keeper_core::hq::attachments::blob_url`)
+//! reach the webview. A chip's URL (`keeper_hq_client::attachments::blob_url`)
 //! names a database and a blob; the handler serves it from that database's
 //! replica cache, downloading it on the first open, and answers as the
 //! `keeper-media://` handler does — 200, 206 for a `Range`, 416 for one that
@@ -16,7 +16,7 @@
 //!
 //! | question | answered by |
 //! |---|---|
-//! | is this URL well formed, which database and blob | `keeper_core::hq::attachments::parse_blob_url` |
+//! | is this URL well formed, which database and blob | `keeper_hq_client::attachments::parse_blob_url` |
 //! | does an attachment this replica holds name it; its bytes, cached or downloaded | `Hq::open_blob` (`attachments::open_blob`) |
 //! | which `Content-Type` it may be served as (never one that runs) | `attachments::served_mime` |
 //! | thumbnail routing, authorization and bounded decoding | `hq::thumbnails`, `Hq::attachment_thumbnail` |
@@ -24,7 +24,7 @@
 //!
 //! Every refusal is one 404; why is in the log, never the blob id.
 
-use keeper_core::hq::attachments::parse_blob_url;
+use keeper_hq_client::attachments::parse_blob_url;
 use tauri::http::{header, Request, Response};
 use tauri::{AppHandle, Runtime, UriSchemeResponder};
 
@@ -42,7 +42,7 @@ pub fn handle<R: Runtime>(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let thumbnail = keeper_core::hq::thumbnails::requested(&uri);
+    let thumbnail = keeper_hq_client::thumbnails::requested(&uri);
     let parsed = parse_blob_url(&uri);
     if !thumbnail && parsed.is_none() {
         responder.respond(media_protocol::not_found());
@@ -126,7 +126,7 @@ pub(crate) fn staged_response(
             // keeperd's answer is `served_mime`'s already; served again
             // through it, so a type that could run never does.
             let mime =
-                keeper_core::hq::attachments::served_mime(media_type.as_deref().unwrap_or(""));
+                keeper_hq_client::attachments::served_mime(media_type.as_deref().unwrap_or(""));
             nosniff(match range {
                 Some(range) => media_protocol::partial_or_full(bytes, mime, range),
                 None => media_protocol::full_response(bytes, mime),

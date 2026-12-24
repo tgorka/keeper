@@ -9,9 +9,9 @@
 
 use std::sync::Arc;
 
-use keeper_core::hq::Hq;
 use keeper_daemon_api::window::HeldDriveVm;
 use keeper_files::readonly::Writes;
+use keeper_hq_client::Hq;
 
 use crate::ports;
 
@@ -152,7 +152,7 @@ pub(crate) fn stage_blob(
 ) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-    let bound = keeper_core::hq::attachments::ATTACHMENT_MAX_BYTES;
+    let bound = keeper_hq_client::attachments::ATTACHMENT_MAX_BYTES;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > bound {
         return Err(std::io::Error::other("over the attachment bound"));
     }
@@ -220,7 +220,7 @@ pub fn read_staged_blob(data_dir: &std::path::Path, name: &str) -> std::io::Resu
     if let Err(error) = rustix::fs::unlinkat(&folder, name, rustix::fs::AtFlags::empty()) {
         tracing::debug!(target: "keeper::daemon", %error, "files: a staged attachment was not removed");
     }
-    let bound = keeper_core::hq::attachments::ATTACHMENT_MAX_BYTES;
+    let bound = keeper_hq_client::attachments::ATTACHMENT_MAX_BYTES;
     let mut bytes = Vec::new();
     (&mut opened)
         .take(bound.saturating_add(1))

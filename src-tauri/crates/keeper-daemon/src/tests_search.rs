@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use keeper_core::hq::Hq;
 use keeper_files::Files;
+use keeper_hq_client::Hq;
 use keeper_ports::RowOp;
 use keeper_runtime::LocalDispatcher;
 use keeper_testkit::blob_id;
@@ -265,7 +265,7 @@ pub(crate) fn index_of(dir: &Path) -> PathBuf {
     let server = keeper_ports::server::ServerUrl::parse(TEST_SERVER)
         .unwrap()
         .unwrap();
-    keeper_core::hq::databases::search_index(dir, &server, DB, "ana")
+    keeper_hq_client::databases::search_index(dir, &server, DB, "ana")
 }
 
 /// E05-REQ-04, E05-REQ-07, E05-REQ-18: a phrase that stands only inside a file
@@ -462,7 +462,7 @@ async fn the_tokens_are_the_same_by_level_and_by_the_sessions_through_keeperd() 
         });
         upsert("kg_nodes", row)
     };
-    let now = keeper_core::hq::sessions::now_ms();
+    let now = keeper_hq_client::sessions::now_ms();
     let used = json!({"model": "opus", "finish": "stop",
         "usage": {"prompt_tokens": 12_000, "completion_tokens": 3_000}});
     let talk = json!({"id": "s", "title": "s", "status": "open", "agent_actor": "nixi",
@@ -473,7 +473,7 @@ async fn the_tokens_are_the_same_by_level_and_by_the_sessions_through_keeperd() 
     let member = json!({"id": "s/ana", "session_id": "s", "actor_id": "ana", "role": "owner",
         "reads_trace": true, "added_by_actor": "ana", "added_at_ms": now, "read_until": null,
         "author_actor": "ana", "author_client": "dev1"});
-    let month = keeper_core::hq::sessions::month(now);
+    let month = keeper_hq_client::sessions::month(now);
     let answer = json!({"id": "m", "session_id": "s", "page_key": format!("s/{month}"),
         "turn_id": null, "role": "agent", "body": "Done.", "body_blob": null,
         "metadata": used.to_string(), "created_at_ms": now, "author_actor": "nixi",
@@ -584,7 +584,7 @@ async fn what_the_drive_leaves_out_is_not_found_through_keeperd() {
     let replica = Arc::clone(&w.hq.sources()[0].replica);
     let server = keeper_ports::server::ServerUrl::parse(TEST_SERVER);
     let server = server.unwrap().unwrap();
-    let file = keeper_core::hq::databases::replica(w.dir.path(), &server, DB, "ana");
+    let file = keeper_hq_client::databases::replica(w.dir.path(), &server, DB, "ana");
     // As a sync leaves it there: a change made here counts once the server took
     // it. A row of the drive then says that something moved.
     let rules = |text: &str| {
@@ -910,7 +910,7 @@ async fn lapsed() -> (tempfile::TempDir, Arc<Discovers>, Arc<Hq>, Headless, u64)
     let hq = crate::test_support::holding_tgdrive_signed_in(
         dir.path(),
         |_| {},
-        Arc::clone(&discovers) as Arc<dyn keeper_core::hq::routes::Routes>,
+        Arc::clone(&discovers) as Arc<dyn keeper_hq_client::routes::Routes>,
         Arc::new(keeper_replica::SyncularOpener),
         Arc::new(crate::test_support::SignedIn),
     )
@@ -1143,7 +1143,7 @@ impl Lender {
 
     pub(crate) fn answer(&self, params: &Value) -> Option<Value> {
         use base64::Engine as _;
-        use keeper_core::hq::kce::{DIM, PROFILE};
+        use keeper_hq_client::kce::{DIM, PROFILE};
         let expires = self.until.load(std::sync::atomic::Ordering::SeqCst);
         if expires <= now_ms() {
             return None;
@@ -1253,7 +1253,7 @@ async fn a_text_from_the_context_snapshot_is_found_as_long_as_its_lease_runs() {
     };
     let server = target()["server"].as_str().expect("an address").to_owned();
     let engine =
-        keeper_core::hq::kce::Context::configured(move || Some((server.clone(), lent.clone())))
+        keeper_hq_client::kce::Context::configured(move || Some((server.clone(), lent.clone())))
             .expect("installed");
 
     let core = core();
@@ -1359,7 +1359,7 @@ async fn a_polish_question_finds_an_english_passage() {
         assert_eq!(found["hits"][0]["reasons"], json!(["meaning"]));
         assert_eq!(found["index"]["meaning"], "ready");
     }
-    let model = keeper_core::hq::kce::Model::installed().expect("installed");
+    let model = keeper_hq_client::kce::Model::installed().expect("installed");
     assert!(model
         .query("the context engine asks the same one")
         .is_some());
@@ -1465,9 +1465,9 @@ async fn a_real_drive_is_built_and_answers_in_time() {
         Arc::new(device),
         Arc::new(keeper_replica::SyncularOpener),
         Discovers::opening(&actor, &client, &domain),
-        Arc::new(keeper_core::hq::signin::NoAccount),
+        Arc::new(keeper_hq_client::signin::NoAccount),
         "keeper on test".to_owned(),
-        || keeper_core::hq::DeviceHosts::same("test"),
+        || keeper_hq_client::DeviceHosts::same("test"),
     );
     hq.start().await.expect("starts");
     assert!(
@@ -1502,7 +1502,7 @@ async fn a_real_drive_is_built_and_answers_in_time() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    let file = keeper_core::hq::databases::search_index(&dir, &server, &domain, &actor);
+    let file = keeper_hq_client::databases::search_index(&dir, &server, &domain, &actor);
     let size = |path: &Path| std::fs::metadata(path).map_or(0, |file| file.len() >> 20);
     println!(
         "after {:.1} s: {index}\nmemory {before} MB before, {} now, {} at most; \

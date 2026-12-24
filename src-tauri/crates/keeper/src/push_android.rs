@@ -26,11 +26,11 @@
 //!   DW-E108-1) and none is registered.
 //! - **The agents server** (106.6, AD-432). The same endpoint and gateway go
 //!   to keeper-hq as this device's push target
-//!   (`keeper_core::hq::push::PushTarget::unifiedpush`, through
+//!   (`keeper_hq_client::push::PushTarget::unifiedpush`, through
 //!   [`crate::hq_ipc::set_push_target`]); losing the endpoint or the gateway
 //!   removes it. A push from the server names an item by ids; keeper reads
 //!   that item with the device's pairing (`Hq::read_pushed`) and posts what
-//!   `keeper_core::hq::push::classify` says, one notification per item
+//!   `keeper_hq_client::push::classify` says, one notification per item
 //!   (`unifiedpush::item_notification`); its actions write the decision row
 //!   (`Hq::decide_pushed`) and a tap opens the session.
 //! - **A push.** The distributor hands the gateway's notification to
@@ -40,7 +40,7 @@
 //!   itself.
 //! - **An action.** *Approve once* or *Deny* (Android 12 and later, after
 //!   the device is unlocked) reaches `PushActionReceiver.kt`, which passes
-//!   it here: `keeper_core::hq::push::action_decision` derives the decision
+//!   it here: `keeper_hq_client::push::action_decision` derives the decision
 //!   from what keeper posted, it is written within `push::ACTION_BUDGET`,
 //!   and the notification is removed — or replaced by one asking the person
 //!   to finish in keeper.
@@ -208,7 +208,7 @@ async fn start() -> Result<(), String> {
                 "channelName": up::CHANNEL_NAME,
                 "channelDescription": up::CHANNEL_DESCRIPTION,
                 "generic": up::generic_notification(),
-                "finish": up::finish_in_keeper("", &Value::Null, ""),
+                "finish": keeper_hq_client::push::finish_in_keeper("", &Value::Null, ""),
             }),
         )
         .await
@@ -344,11 +344,9 @@ async fn new_endpoint(raw: String) {
             (None, UnifiedPushStatus::Refused(refusal))
         }
     };
-    crate::hq_ipc::set_push_target(
-        gateway.as_ref().map(|gateway| {
-            keeper_core::hq::push::PushTarget::unifiedpush(gateway.clone(), &endpoint)
-        }),
-    );
+    crate::hq_ipc::set_push_target(gateway.as_ref().map(|gateway| {
+        keeper_hq_client::push::PushTarget::unifiedpush(gateway.clone(), &endpoint)
+    }));
     let now = KeptEndpoint {
         endpoint: endpoint.clone(),
         distributor,
@@ -427,16 +425,16 @@ fn log_outcomes(outcomes: Outcomes) {
 /// cannot be read. A push of the agents' old Matrix path (an event id,
 /// before 108.2) names nothing keeper reads any more and shows nothing.
 async fn message(body: String) {
-    if let Some(pushed) = keeper_core::hq::push::PushedItem::of_notify(body.as_bytes()) {
+    if let Some(pushed) = keeper_hq_client::push::PushedItem::of_notify(body.as_bytes()) {
         match crate::hq_ipc::read_pushed(&pushed).await {
-            Ok(keeper_core::hq::push::HqClassified::Show(shown)) => {
-                post(up::item_notification(
+            Ok(keeper_hq_client::push::HqClassified::Show(shown)) => {
+                post(keeper_hq_client::push::item_notification(
                     &shown,
                     SDK_INT.load(Ordering::SeqCst),
                 ))
                 .await;
             }
-            Ok(keeper_core::hq::push::HqClassified::Drop) => {}
+            Ok(keeper_hq_client::push::HqClassified::Drop) => {}
             Err(why) => {
                 tracing::warn!(target: keeper_core::telemetry::SHELL_AGENTS_TARGET, why, "push: the agents item could not be read");
                 post(up::generic_notification()).await;
@@ -448,7 +446,7 @@ async fn message(body: String) {
 }
 
 /// The person picked an action on the notification `tag`: write exactly the
-/// decision `keeper_core::hq::push::action_decision` derives from what
+/// decision `keeper_hq_client::push::action_decision` derives from what
 /// keeper posted, then remove the notification — or replace it with one
 /// asking to finish in keeper. A notification keeper did not compose decides
 /// nothing and is answered with nothing.
@@ -468,7 +466,7 @@ async fn action(tag: String, category: String, action: String, user_info: String
         action,
         user_info,
     };
-    if keeper_core::hq::push::is_composed(&tap.user_info) {
+    if keeper_hq_client::push::is_composed(&tap.user_info) {
         act_on_item(app, &tag, &tap).await;
         return;
     }
@@ -479,14 +477,14 @@ async fn action(tag: String, category: String, action: String, user_info: String
 /// written through the session's replica: the notification is removed once
 /// the server took it, else replaced by one asking to finish in keeper.
 async fn act_on_item(app: &AppHandle, tag: &str, tap: &push::ActionTap) {
-    let decision = match keeper_core::hq::push::action_decision(tap) {
+    let decision = match keeper_hq_client::push::action_decision(tap) {
         Ok(decision) => decision,
         Err(push::ActionRefusal::NoApproval) => {
             tracing::warn!("push: an action on a notification keeper did not compose");
             return;
         }
         Err(refusal) => {
-            post(up::finish_in_keeper(
+            post(keeper_hq_client::push::finish_in_keeper(
                 tag,
                 &tap.user_info,
                 &refusal.to_string(),
@@ -519,7 +517,12 @@ async fn act_on_item(app: &AppHandle, tag: &str, tap: &push::ActionTap) {
                 why,
                 "push: a decision from a notification was not sent"
             );
-            post(up::finish_in_keeper(tag, &tap.user_info, &why)).await;
+            post(keeper_hq_client::push::finish_in_keeper(
+                tag,
+                &tap.user_info,
+                &why,
+            ))
+            .await;
         }
     }
 }
@@ -529,7 +532,7 @@ async fn act_on_item(app: &AppHandle, tag: &str, tap: &push::ActionTap) {
 fn open(user_info: &str) {
     let Some(target) = serde_json::from_str::<Value>(user_info)
         .ok()
-        .and_then(|info| push::open_target(&info))
+        .and_then(|info| keeper_hq_client::push::open_target(&info))
     else {
         return;
     };

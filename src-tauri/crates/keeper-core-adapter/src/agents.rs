@@ -10,9 +10,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use keeper_core::hq::sessions;
-use keeper_core::hq::vm::{not_connected_sentence, phase_sentence, HqPhase, HqSignInState};
-use keeper_core::hq::Hq;
+use keeper_hq_client::sessions;
+use keeper_hq_client::vm::{not_connected_sentence, phase_sentence, HqPhase, HqSignInState};
+use keeper_hq_client::Hq;
 use keeper_runtime_api::{Bindings, Contributions, ErrorCode, Manifest, Module, OpError};
 use keeper_sessions_api::catalogue::{AGENTS_OPERATIONS, HQ_OPERATIONS};
 use keeper_sessions_api::{

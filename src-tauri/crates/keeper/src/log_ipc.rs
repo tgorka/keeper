@@ -3,14 +3,14 @@
 //!
 //! keeper's app window alone reads them: no other window's list has these two commands (`window_gate`), and
 //! they ask who calls themselves. Which domain is the person's own, and what was sent into it, is
-//! `keeper_core::hq::logs`'. In daemon mode keeperd answers that, over the window's own pair. Every line is
+//! `keeper_hq_client::logs`'. In daemon mode keeperd answers that, over the window's own pair. Every line is
 //! masked as in a log that is sent (`log_upload::bundle`), and nothing is written.
 
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use keeper_core::hq::logs::{self, FetchedLog, Newest, SentLogsVm};
 use keeper_core::vm::{IpcError, IpcErrorCode};
+use keeper_hq_client::logs::{self, FetchedLog, Newest, SentLogsVm};
 use serde::Serialize;
 use ts_rs::TS;
 

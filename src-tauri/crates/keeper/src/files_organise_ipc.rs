@@ -14,12 +14,12 @@
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use keeper_core::hq::Hq;
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_files::organise::{
     Collide, DeletePlanVm, OrganiseError, UploadPlanVm, UploadProgressVm, UploadRunVm,
 };
 use keeper_files::Files;
+use keeper_hq_client::Hq;
 use tauri::ipc::Channel;
 
 use crate::hq_ipc::Relayed;

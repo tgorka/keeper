@@ -125,5 +125,5 @@ pub fn seed(world: &World, server: &ServerUrl) {
 }
 
 fn replica(world: &World, server: &ServerUrl) -> PathBuf {
-    keeper_core::hq::databases::replica(&world.data, server, DOMAIN, PERSON)
+    keeper_hq_client::databases::replica(&world.data, server, DOMAIN, PERSON)
 }

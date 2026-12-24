@@ -6,8 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use keeper_core::hq::logs::{FetchedLog, SentLogsVm, NOT_REACHED, NOT_SENT, NOT_YOURS};
 use keeper_files_api::RESERVED_DRIVE;
+use keeper_hq_client::logs::{FetchedLog, SentLogsVm, NOT_REACHED, NOT_SENT, NOT_YOURS};
 use keeper_testkit::blob_id;
 use keeper_wire_api::client::{CallOptions, Client};
 use keeper_wire_api::Door;
@@ -173,7 +173,7 @@ fn replica_of(dir: &Path) -> PathBuf {
     let server = keeper_ports::server::ServerUrl::parse(TEST_SERVER)
         .unwrap()
         .unwrap();
-    keeper_core::hq::databases::replica(dir, &server, DB, "ana")
+    keeper_hq_client::databases::replica(dir, &server, DB, "ana")
 }
 
 /// The rows of the drive for logs are here, as a server's round leaves its unit.

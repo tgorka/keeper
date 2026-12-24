@@ -10,11 +10,11 @@
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use keeper_core::hq::vm::{HqDatabaseState, HqDatabaseVm};
-use keeper_core::hq::Hq;
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_files::readonly::Writes;
 use keeper_files::sync_view::{self, DrivesSyncVm, LinkFacts, SyncLink, SyncNowVm};
+use keeper_hq_client::vm::{HqDatabaseState, HqDatabaseVm};
+use keeper_hq_client::Hq;
 
 use crate::hq_ipc::Relayed;
 

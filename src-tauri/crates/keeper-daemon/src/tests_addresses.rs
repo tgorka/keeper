@@ -7,8 +7,8 @@
 
 use std::sync::Arc;
 
-use keeper_core::hq::Hq;
 use keeper_files::Files;
+use keeper_hq_client::Hq;
 use keeper_ports::server::ServerUrl;
 use keeper_ports::LinkState;
 use keeper_testkit::store::StandIn;
@@ -72,9 +72,9 @@ async fn added(said: Option<Value>, address: &str) -> (Value, Value) {
             });
             insert(&db, "kg_nodes", &place);
         },
-        Arc::clone(&discovers) as Arc<dyn keeper_core::hq::routes::Routes>,
+        Arc::clone(&discovers) as Arc<dyn keeper_hq_client::routes::Routes>,
         Arc::clone(&opener) as Arc<dyn keeper_ports::Opener>,
-        Arc::new(keeper_core::hq::signin::NoAccount),
+        Arc::new(keeper_hq_client::signin::NoAccount),
     )
     .await;
     assert!(eventually(|| hq.domain_link(DB).is_some()).await, "linked");

@@ -10,8 +10,8 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use keeper_core::hq::Hq;
 use keeper_core::vm::IpcError;
+use keeper_hq_client::Hq;
 use keeper_jobs::vm::JobsVm;
 use keeper_jobs::Jobs;
 use keeper_ports::ReplicaState;

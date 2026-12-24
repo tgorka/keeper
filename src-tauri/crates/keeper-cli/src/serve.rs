@@ -411,7 +411,7 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         let url = args.url.clone();
         let context = if args.node_context && own_sources.len() == 1 {
             let source = own_sources[0].clone();
-            keeper_core::hq::kce::Context::configured(move || Some((url.clone(), source.clone())))
+            keeper_hq_client::kce::Context::configured(move || Some((url.clone(), source.clone())))
         } else {
             None
         };

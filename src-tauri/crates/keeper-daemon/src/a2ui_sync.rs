@@ -14,8 +14,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use keeper_core::hq::vm::HqPhase;
-use keeper_core::hq::Hq;
+use keeper_hq_client::vm::HqPhase;
+use keeper_hq_client::Hq;
 use keeper_runtime_api::Listener;
 
 use crate::state::StateStore;

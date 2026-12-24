@@ -301,7 +301,7 @@ pub(crate) fn existing(
     }
     let began = Instant::now();
     #[cfg(feature = "native-kce")]
-    let embedder = keeper_core::hq::kce::Model::installed().map(|model| {
+    let embedder = keeper_hq_client::kce::Model::installed().map(|model| {
         if means(input) {
             // It is read beside the index.
             model.ready(Duration::ZERO);
@@ -333,7 +333,7 @@ pub(crate) fn existing(
 /// it does not hold.
 struct HeldTexts {
     #[cfg(feature = "native-kce")]
-    snapshot: Option<Arc<keeper_core::hq::kce::Snapshot>>,
+    snapshot: Option<Arc<keeper_hq_client::kce::Snapshot>>,
     server: String,
     source: Source,
     layout: Layout,
@@ -360,7 +360,7 @@ impl HeldTexts {
             _ => server.to_owned(),
         };
         #[cfg(feature = "native-kce")]
-        let snapshot = keeper_core::hq::kce::Snapshot::of(&server, source).map(Arc::new);
+        let snapshot = keeper_hq_client::kce::Snapshot::of(&server, source).map(Arc::new);
         let fetched = bringing.map(|bringing| {
             let (tell, here) = unbounded_channel();
             Fetched {
@@ -431,7 +431,7 @@ impl Texts for HeldTexts {
         self.listen();
         #[cfg(feature = "native-kce")]
         if let Some(snapshot) = &self.snapshot {
-            use keeper_core::hq::kce::Held;
+            use keeper_hq_client::kce::Held;
             match snapshot.read(&entry.id, &entry.content_id) {
                 Held::Here(document) => return text_of(document, self.bytes(entry).is_some()),
                 Held::Soon => return Read::NotYet,
@@ -450,7 +450,7 @@ impl Texts for HeldTexts {
     fn lease(&self) -> Lease {
         #[cfg(feature = "native-kce")]
         if let Some(snapshot) = &self.snapshot {
-            use keeper_core::hq::kce::Lease as Its;
+            use keeper_hq_client::kce::Lease as Its;
             return match snapshot.lease() {
                 Its::Runs(left) => Lease::Runs(left),
                 Its::Renewing => Lease::Renewing,
@@ -505,7 +505,7 @@ impl Texts for HeldTexts {
 /// The vectors that came with it are left: they say nothing of where the file
 /// is and what it is, and the index holds none such (`keeper_search`).
 #[cfg(feature = "native-kce")]
-fn text_of(document: keeper_core::hq::kce::Document, anyway: bool) -> Read {
+fn text_of(document: keeper_hq_client::kce::Document, anyway: bool) -> Read {
     match anyway {
         true => Read::Text(document.text),
         false => Read::Lent(document.text),
@@ -516,7 +516,7 @@ fn text_of(document: keeper_core::hq::kce::Document, anyway: bool) -> Read {
 /// installed.
 fn embedder() -> Option<Arc<dyn Embedder>> {
     #[cfg(feature = "native-kce")]
-    if let Some(model) = keeper_core::hq::kce::Model::installed() {
+    if let Some(model) = keeper_hq_client::kce::Model::installed() {
         return Some(Arc::new(OnThisDevice { model, waits: true }));
     }
     None
@@ -524,7 +524,7 @@ fn embedder() -> Option<Arc<dyn Embedder>> {
 
 #[cfg(feature = "native-kce")]
 struct OnThisDevice {
-    model: Arc<keeper_core::hq::kce::Model>,
+    model: Arc<keeper_hq_client::kce::Model>,
     /// A question waits for it. Not where it was waited for before.
     waits: bool,
 }
@@ -532,10 +532,10 @@ struct OnThisDevice {
 #[cfg(feature = "native-kce")]
 impl Embedder for OnThisDevice {
     fn profile(&self) -> &str {
-        keeper_core::hq::kce::PROFILE
+        keeper_hq_client::kce::PROFILE
     }
     fn dimensions(&self) -> usize {
-        keeper_core::hq::kce::DIM
+        keeper_hq_client::kce::DIM
     }
     fn query(&self, text: &str) -> Option<Vec<f32>> {
         if !self.waits && !self.model.ready(Duration::ZERO) {

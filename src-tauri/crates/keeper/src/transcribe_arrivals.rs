@@ -1,5 +1,5 @@
 //! What another program recorded is transcribed by itself (D-73): the shell's half, a
-//! call site over `keeper_core::transcription::arrivals`, which decides what is due,
+//! call site over `keeper_hq_client::arrivals`, which decides what is due,
 //! when it may start and what may be removed.
 //!
 //! Every [`EVERY`] a Mac that transcribes reads the person's own drives, from their
@@ -17,12 +17,12 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use keeper_core::archive::KnownRoot;
-use keeper_core::transcription::arrivals::{
-    due, on_mains, only_ours, DriveArrivals, Due, Ended, Ledger, Moment, Step, Wrote,
-};
 use keeper_core::transcription::vm::{ArrivalsDriveVm, ArrivalsVm};
 use keeper_core::vm::{IpcError, RecordingHitVm};
 use keeper_files::recordings::{Arrival, Holding};
+use keeper_hq_client::arrivals::{
+    due, on_mains, only_ours, DriveArrivals, Due, Ended, Ledger, Moment, Step, Wrote,
+};
 use keeper_settings::transcriber::{self, Word};
 use sha2::{Digest as _, Sha256};
 use tauri::{AppHandle, Manager, State};

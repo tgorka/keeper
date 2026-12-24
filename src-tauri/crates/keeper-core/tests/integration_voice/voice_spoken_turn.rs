@@ -13,8 +13,8 @@
 
 use std::sync::Mutex;
 
-use keeper_core::hq::spoken::agent_target;
 use keeper_core::vm::VoiceStateVm;
+use keeper_core::voice::target::agent_target;
 use keeper_core::voice::target::{self, SpokenRefusal, NO_TARGET_SENTENCE};
 use keeper_core::voice::{
     Effect, Turn, TurnEvent, TurnState, VoicePlatform, VoicePort, VoiceUnavailable, WakePhrase,

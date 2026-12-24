@@ -7047,9 +7047,9 @@ pub struct VoiceWakeVm {
 
 /// One of the person's agents a spoken turn may go to (AD-384; 108.2), from
 /// `voice_agent_targets`, listed by the voice target picker ("Speak to"):
-/// every agent of every database this device holds (`keeper_core::hq`), by
+/// every agent of every database this device holds (`keeper_hq_client`), by
 /// name. A question to one goes into that agent's main conversation
-/// ([`crate::hq::spoken`]).
+/// (`keeper_hq_client::spoken`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]

@@ -826,7 +826,7 @@ fn paired(home: &Home, values: &[(&str, &str)]) -> (PathBuf, PathBuf) {
     ];
     all.extend_from_slice(values);
     home.keeper_db(&all);
-    let replica = keeper_core::hq::databases::replica(&home.data(), &server, "tgdrive", "ana");
+    let replica = keeper_hq_client::databases::replica(&home.data(), &server, "tgdrive", "ana");
     std::fs::create_dir_all(replica.parent().unwrap()).unwrap();
     let opened = keeper_replica::SyncularReplica::open(keeper_ports::ReplicaSpec {
         database: "tgdrive".to_owned(),
@@ -854,7 +854,7 @@ fn paired(home: &Home, values: &[(&str, &str)]) -> (PathBuf, PathBuf) {
     )
     .unwrap();
     drop(conn);
-    let kept = keeper_core::hq::databases::domains_file(&home.data(), &server);
+    let kept = keeper_hq_client::databases::domains_file(&home.data(), &server);
     std::fs::write(
         &kept,
         json!({"state": "current", "readAtMs": 1, "left": [],

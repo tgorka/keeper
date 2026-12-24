@@ -1,4 +1,4 @@
-//! Shell call sites of `keeper_core::hq` (AD-418, AD-422, AD-424): the
+//! Shell call sites of `keeper_hq_client` (AD-418, AD-422, AD-424): the
 //! process's one [`Hq`], started once the settings layers are installed and
 //! reconciled whenever a setting or a settings layer changes, its commands,
 //! the pairing link a scanned QR opens, and the Agents window's streams.
@@ -10,26 +10,26 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use keeper_accounts::DomainsVm;
-use keeper_core::hq::approvals::{AgentApprovalVm, AgentDecisionOutcomeVm, ShownApprovalVm};
-use keeper_core::hq::default_agent::DefaultAgentVm;
-use keeper_core::hq::grants::{AgentGrantsVm, AlwaysAllow};
-use keeper_core::hq::home;
-use keeper_core::hq::instances::AgentInstancesVm;
-use keeper_core::hq::live::{AgentViewPrefsPatch, AgentViewPrefsVm};
-use keeper_core::hq::members::AgentSessionMembersVm;
-use keeper_core::hq::push::PushTarget;
-use keeper_core::hq::routes::HttpRoutes;
-use keeper_core::hq::send::{AgentFocus, AgentNoteCaret};
-use keeper_core::hq::sessions::{
+use keeper_core::vm::{IpcError, IpcErrorCode, VoiceAgentTargetVm};
+use keeper_hq_client::approvals::{AgentApprovalVm, AgentDecisionOutcomeVm, ShownApprovalVm};
+use keeper_hq_client::default_agent::DefaultAgentVm;
+use keeper_hq_client::grants::{AgentGrantsVm, AlwaysAllow};
+use keeper_hq_client::home;
+use keeper_hq_client::instances::AgentInstancesVm;
+use keeper_hq_client::live::{AgentViewPrefsPatch, AgentViewPrefsVm};
+use keeper_hq_client::members::AgentSessionMembersVm;
+use keeper_hq_client::push::PushTarget;
+use keeper_hq_client::routes::HttpRoutes;
+use keeper_hq_client::send::{AgentFocus, AgentNoteCaret};
+use keeper_hq_client::sessions::{
     diff, AgentChoiceVm, AgentDefaultSessionVm, AgentNoteSessionVm, AgentSessionRef,
     AgentSessionsBatch, AgentSessionsOp,
 };
-use keeper_core::hq::signin::OrgAccount;
-use keeper_core::hq::spoken::{FollowSlot, SpokenStep};
-use keeper_core::hq::timeline::AgentSessionViewVm;
-use keeper_core::hq::vm::{HqEnrolmentVm, HqPairCodeVm, HqStatusVm};
-use keeper_core::hq::{Hq, HqError};
-use keeper_core::vm::{IpcError, IpcErrorCode, VoiceAgentTargetVm};
+use keeper_hq_client::signin::OrgAccount;
+use keeper_hq_client::spoken::{FollowSlot, SpokenStep};
+use keeper_hq_client::timeline::AgentSessionViewVm;
+use keeper_hq_client::vm::{HqEnrolmentVm, HqPairCodeVm, HqStatusVm};
+use keeper_hq_client::{Hq, HqError};
 use keeper_replica::SyncularOpener;
 use keeper_settings::home::HomeVm;
 use tauri::async_runtime::JoinHandle;
@@ -332,8 +332,8 @@ pub fn set_push_target(target: Option<PushTarget>) {
 /// reaches keeper itself).
 #[cfg(target_os = "android")]
 pub async fn read_pushed(
-    pushed: &keeper_core::hq::push::PushedItem,
-) -> Result<keeper_core::hq::push::HqClassified, String> {
+    pushed: &keeper_hq_client::push::PushedItem,
+) -> Result<keeper_hq_client::push::HqClassified, String> {
     let hq = HQ
         .get()
         .cloned()
@@ -347,7 +347,7 @@ pub async fn read_pushed(
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub fn decide_pushed(
     app: &tauri::AppHandle,
-    decision: &keeper_core::hq::push::HqActionDecision,
+    decision: &keeper_hq_client::push::HqActionDecision,
     budget: std::time::Duration,
 ) -> Result<AgentDecisionOutcomeVm, String> {
     ensure(app)
@@ -895,8 +895,8 @@ pub async fn agent_session_drive_set(
 pub async fn agent_session_settings_change(
     database: String,
     session_id: String,
-    change: keeper_core::hq::settings::AgentSettingsChange,
-) -> Result<Relayed<keeper_core::hq::settings::AgentSettingsChangedVm>, IpcError> {
+    change: keeper_hq_client::settings::AgentSettingsChange,
+) -> Result<Relayed<keeper_hq_client::settings::AgentSettingsChangedVm>, IpcError> {
     relayed!(
         "agent_session_settings_change",
         serde_json::json!({"database": database, "session_id": session_id, "change": change})
@@ -1022,9 +1022,9 @@ pub async fn agent_command(
     database: String,
     session_id: String,
     draft: String,
-    pick: Option<keeper_core::hq::settings::AgentSettingsPick>,
+    pick: Option<keeper_hq_client::settings::AgentSettingsPick>,
     declines: Vec<ShownApprovalVm>,
-) -> Result<Relayed<keeper_core::hq::commands::AgentCommandResultVm>, IpcError> {
+) -> Result<Relayed<keeper_hq_client::commands::AgentCommandResultVm>, IpcError> {
     relayed!(
         "agent_command",
         serde_json::json!({"database": database, "session_id": session_id, "draft": draft, "pick": pick, "declines": declines})
@@ -1089,7 +1089,7 @@ fn raw_attachment(
     };
     let name =
         crate::ipc::decode_header(headers, "x-filename").unwrap_or_else(|| "pasted".to_owned());
-    keeper_core::hq::attachments::within_bound(&name, borrowed.len() as u64)
+    keeper_hq_client::attachments::within_bound(&name, borrowed.len() as u64)
         .map_err(|refused| error(HqError::Sentence(refused.to_string())))?;
     let database = crate::ipc::required_header(headers, "x-database")?;
     let session_id = crate::ipc::required_header(headers, "x-session-id")?;
@@ -1232,7 +1232,7 @@ pub async fn agent_session_new(
     database: String,
     agent_actor: String,
     body: String,
-    pick: Option<keeper_core::hq::settings::AgentSettingsPick>,
+    pick: Option<keeper_hq_client::settings::AgentSettingsPick>,
     focus: Option<AgentNoteCaret>,
 ) -> Result<Relayed<AgentSessionRef>, IpcError> {
     relayed!(
@@ -1364,7 +1364,7 @@ pub async fn agent_note_drive(
 pub async fn agent_session_for_note(
     vault_id: String,
     note_id: String,
-    pick: Option<keeper_core::hq::settings::AgentSettingsPick>,
+    pick: Option<keeper_hq_client::settings::AgentSettingsPick>,
 ) -> Result<Relayed<Option<AgentNoteSessionVm>>, IpcError> {
     // Daemon mode: the note's drive is owed (D-5): the default agent's chat,
     // no drive ticked.
@@ -1764,7 +1764,7 @@ pub async fn agents_default_set(
         let read =
             crate::relay::call("agents_default_set", serde_json::json!({"agent": agent})).await?;
         keep_here("agents.default", |dir| {
-            keeper_core::hq::default_agent::store(dir, agent.as_deref()).map_err(|e| e.to_string())
+            keeper_hq_client::default_agent::store(dir, agent.as_deref()).map_err(|e| e.to_string())
         });
         return Ok(Relayed::Pair(read));
     }
@@ -1797,7 +1797,7 @@ pub async fn agents_default_chooser_dismiss() -> Result<Relayed<()>, IpcError> {
         let done =
             crate::relay::call("agents_default_chooser_dismiss", serde_json::json!({})).await?;
         keep_here("ui.default_agent_chooser_dismissed", |dir| {
-            keeper_core::hq::default_agent::dismiss_chooser(dir).map_err(|e| e.to_string())
+            keeper_hq_client::default_agent::dismiss_chooser(dir).map_err(|e| e.to_string())
         });
         return Ok(Relayed::Pair(done));
     }
@@ -1851,7 +1851,7 @@ pub(crate) fn drop_spoken_answer() {
 /// conversation (AD-384, 108.2) and speak the answer as it grows. Called by
 /// `voice_ipc::send_spoken` once *Speak to* resolves to an agent. Only the text leaves the
 /// device, as the person's own message row; where it goes and what of the
-/// answer is heard when are `keeper_core::hq::spoken`'s. The voice turn
+/// answer is heard when are `keeper_hq_client::spoken`'s. The voice turn
 /// hears the send leave (`note_sent`, with the agent's name), the first
 /// words, the answer's start (for where the person stops listening,
 /// AD-411), each sentence with its end and the end — or the refusal or
@@ -1975,7 +1975,7 @@ fn send_spoken_relayed(question: u64, agent: String, text: String) {
 }
 
 /// Write where the person stopped hearing a spoken answer in `key` — the
-/// heard row whose `metadata` is [`keeper_core::hq::spoken::HeardMark`]'s
+/// heard row whose `metadata` is [`keeper_hq_client::spoken::HeardMark`]'s
 /// (R-HQ-68). Called by `voice_ipc` by name, so no `voice*.rs` reaches the
 /// network.
 pub(crate) async fn spoken_heard(
@@ -2005,7 +2005,7 @@ pub(crate) fn replica_for_test(spec: keeper_ports::ReplicaSpec) -> Arc<dyn keepe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keeper_core::hq::attachments::{too_large, ATTACHMENT_MAX_BYTES};
+    use keeper_hq_client::attachments::{too_large, ATTACHMENT_MAX_BYTES};
 
     /// Story E05 S1 (D-1): the embedded app builds the `Hq`; keeper's
     /// window attached to keeperd never does.
@@ -2055,10 +2055,10 @@ mod tests {
     /// process's `Hq` answered or keeperd's did over the pair.
     #[test]
     fn a_relayed_answer_serializes_as_the_embedded_one() {
-        let vm = keeper_core::hq::live::AgentViewPrefsVm::default();
+        let vm = keeper_hq_client::live::AgentViewPrefsVm::default();
         let here = serde_json::to_string(&Relayed::Here(vm)).expect("json");
         let pair =
-            serde_json::to_string(&Relayed::<keeper_core::hq::live::AgentViewPrefsVm>::Pair(
+            serde_json::to_string(&Relayed::<keeper_hq_client::live::AgentViewPrefsVm>::Pair(
                 serde_json::to_value(vm).expect("value"),
             ))
             .expect("json");

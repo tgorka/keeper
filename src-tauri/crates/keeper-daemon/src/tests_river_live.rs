@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use keeper_core::error::CoreError;
-use keeper_core::hq::routes::HttpRoutes;
-use keeper_core::hq::Hq;
 use keeper_core::platform::Platform;
+use keeper_hq_client::routes::HttpRoutes;
+use keeper_hq_client::Hq;
 use keeper_runtime::LocalDispatcher;
 use serde_json::{json, Value};
 
@@ -166,9 +166,9 @@ async fn river_live_file_actions_reach_the_drive_and_the_map() {
         device,
         Arc::new(keeper_replica::SyncularOpener),
         Arc::new(HttpRoutes::new()),
-        Arc::new(keeper_core::hq::signin::NoAccount),
+        Arc::new(keeper_hq_client::signin::NoAccount),
         "river live".to_owned(),
-        || keeper_core::hq::DeviceHosts::same("river"),
+        || keeper_hq_client::DeviceHosts::same("river"),
     );
     hq.start().await.expect("starts");
     hq.set_server(&server).await.expect("the address");

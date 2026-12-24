@@ -1,6 +1,6 @@
 //! What a drive leaves out of the search (D-60), for Settings and for a stone's
 //! menu on the map: the two commands keeper's app window asks. What is counted,
-//! what is written and every sentence is `keeper_core::hq::left_out`'s; this
+//! what is written and every sentence is `keeper_hq_client::left_out`'s; this
 //! calls it here or, in daemon mode, in `keeperd`, which holds the drives.
 //!
 //! These commands and `keeperd`'s window calls of the same names are the one

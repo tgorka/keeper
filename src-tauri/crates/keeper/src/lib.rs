@@ -731,7 +731,7 @@ pub fn run_with(mode: Mode) {
     // downloaded on the first open — a fifth handler, since neither the
     // Matrix media cache nor a folder on disk is where these bytes live.
     let builder = builder.register_asynchronous_uri_scheme_protocol(
-        keeper_core::hq::attachments::SCHEME,
+        keeper_hq_client::attachments::SCHEME,
         |ctx, request, responder| {
             hq_blob_protocol::handle(ctx.app_handle().clone(), &request, responder);
         },

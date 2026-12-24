@@ -25,12 +25,12 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
-use keeper_core::hq::Hq;
 use keeper_core_adapter::notes::NotesVaults;
 use keeper_daemon_api::HostState;
 use keeper_files::Files;
 use keeper_graph::module::{DomainBinding, GraphConfig, GraphModule};
 use keeper_graph::wire_host::{GraphWireHost, HeldDomain};
+use keeper_hq_client::Hq;
 use keeper_runtime::{system_now_ms, AppInfo, LocalDispatcher, Runtime, WireDispatcher};
 use keeper_runtime_api::{
     BoxFuture, DomainRef, Door, Kind, Listener, Module, Reply, WireHost, WirePolicy,
@@ -200,7 +200,7 @@ pub fn server_and_state(data_dir: &Path) -> (String, PathBuf) {
         .flatten()
         .map_or_else(
             || data_dir.join("hq"),
-            |url| keeper_core::hq::databases::server_dir(data_dir, &url),
+            |url| keeper_hq_client::databases::server_dir(data_dir, &url),
         );
     (server, state)
 }
@@ -231,8 +231,8 @@ pub(crate) struct Domains {
 /// computer has, a window or none (`window/streams.rs`'s `home` too); the
 /// built-in defaults with no `Hq`.
 pub(crate) fn home(hq: Option<Arc<Hq>>) -> keeper_runtime::HomeProvider {
-    use keeper_core::hq::home::built_in;
     use keeper_core::org_account::layout::DeviceClass;
+    use keeper_hq_client::home::built_in;
 
     Arc::new(move || {
         hq.as_ref()

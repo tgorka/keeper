@@ -15,6 +15,7 @@ workspace = true
 # not link it (SR-3): its tests reach it through a dev-dependency.
 [dependencies]
 keeper-core = { path = "../keeper-core" }
+keeper-hq-client = { path = "../keeper-hq-client" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
 keeper-sessions-api = { path = "../keeper-sessions-api", features = ["catalogue"] }
 # What `graph.level` asks a live module's parts (D-78): the port alone.

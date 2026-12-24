@@ -12,7 +12,7 @@ CORE = Path(__file__).resolve().parents[1] / "src-tauri/crates/keeper-core/src"
 FROZEN = set("""
 agents agents_cleanup archive asset_url bots
 capture chat config container demo device_name disclosure document
-egress error failure file_asset file_properties forges git_retirement graph hq
+egress error failure file_asset file_properties forges git_retirement graph
 notes
 oauth org_account palette panels platform providers
 recording registry release_check secret_file sessions sign_in_link

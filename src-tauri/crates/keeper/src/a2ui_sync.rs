@@ -10,7 +10,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use keeper_core::hq::Hq;
+use keeper_hq_client::Hq;
 use keeper_ports::server::ServerUrl;
 use keeper_runtime_api::Listener;
 

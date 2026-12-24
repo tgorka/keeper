@@ -2,15 +2,15 @@
 //! makidrive-home): the two commands the stone's viewer and the Files viewer
 //! ask, right after a person's Save and when they open a file. Whether the
 //! file is a settings document, what is written and every sentence is
-//! `keeper_core::hq::publish`'s; this finds the file's domain and calls it,
+//! `keeper_hq_client::publish`'s; this finds the file's domain and calls it,
 //! here or, in daemon mode, in `keeperd`.
 //!
 //! These commands and `keeperd`'s window calls of the same names, which only
 //! keeper's own window reaches, are the one way in: no operation of the
 //! catalogue publishes.
 
-use keeper_core::hq::publish::DriveFile;
 use keeper_core::vm::IpcError;
+use keeper_hq_client::publish::DriveFile;
 use keeper_settings::publish::SettingsPublicationVm;
 use serde::Deserialize;
 
@@ -135,8 +135,8 @@ mod pair {
 
     use keeper_accounts::DomainsVm;
     use keeper_accounts_api::DomainKind;
-    use keeper_core::hq::publish::DriveFile;
     use keeper_core::vm::IpcError;
+    use keeper_hq_client::publish::DriveFile;
     use keeper_settings::publish::{NotPublished, SettingsPublicationVm};
     use keeper_settings_api::publish::{document_at, renamed};
     use serde_json::{json, Value};

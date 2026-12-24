@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use keeper_accounts_api::DomainKind;
-use keeper_core::hq::Hq;
 use keeper_files::recordings::{Arrival, Holding};
 use keeper_files::Files;
+use keeper_hq_client::Hq;
 use keeper_ports::{Source, Unit};
 use keeper_settings::transcriber::{self, Word};
 use keeper_settings::{device, Settings};

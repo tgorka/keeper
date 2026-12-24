@@ -733,7 +733,7 @@ async fn a_drive_is_opening_until_its_domain_is_linked() {
     assert!(drives.opening(&ours), "it has not started");
 
     // Started, its replica open, and no server that answers.
-    let nowhere = Arc::new(keeper_core::hq::routes::HttpRoutes::new());
+    let nowhere = Arc::new(keeper_hq_client::routes::HttpRoutes::new());
     let held = crate::test_support::holding_tgdrive_routed(dir.path(), |_| {}, nowhere).await;
     over(DaemonHq::started(Arc::clone(&held), dir.path()));
     assert!(held.domain_link("tgdrive").is_none());

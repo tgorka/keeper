@@ -101,17 +101,17 @@ def reject(text, pattern):
     if bad:
         raise SystemExit('forbidden graph dependency: ' + ', '.join(bad))
 
-reject_tree('keeper-graph-protocol', r'(keeper-(core|matrix|graph|graph-query|cli)|matrix-sdk.*|syncular.*|rusqlite|libsqlite3-sys|tauri.*|reqwest|hyper|tokio|cap|nix|landlock|seccompiler)')
-reject_tree('keeper-graph-query', r'(keeper-core|keeper-matrix|keeper-graph|matrix-sdk.*|syncular.*|tauri.*|tokio|rayon.*)')
-for package in ['keeper-core', 'keeper-matrix', 'keeper-graph', 'keeper-cli']:
+reject_tree('keeper-graph-protocol', r'(keeper-(core|hq-client|matrix|graph|graph-query|cli)|matrix-sdk.*|syncular.*|rusqlite|libsqlite3-sys|tauri.*|reqwest|hyper|tokio|cap|nix|landlock|seccompiler)')
+reject_tree('keeper-graph-query', r'(keeper-core|keeper-hq-client|keeper-matrix|keeper-graph|matrix-sdk.*|syncular.*|tauri.*|tokio|rayon.*)')
+for package in ['keeper-core', 'keeper-hq-client', 'keeper-matrix', 'keeper-graph', 'keeper-cli']:
     reject_tree(package, r'(keeper-graph-query|graphqlite.*)')
 for target in ['aarch64-apple-ios', 'aarch64-linux-android']:
-    for package in ['keeper', 'keeper-core', 'keeper-matrix', 'keeper-agent', 'keeper-graph', 'keeper-graph-protocol']:
+    for package in ['keeper', 'keeper-core', 'keeper-hq-client', 'keeper-matrix', 'keeper-agent', 'keeper-nse', 'keeper-graph', 'keeper-graph-protocol']:
         reject_tree(package, r'(keeper-graph-query|keeper-cli|graphqlite.*|cap|landlock|seccompiler)', target)
     # The graph client is its own crate: no mobile closure of the shell gains it. This is
     # stricter than invariant 5 (which forbids only `human-reads` outside keeper-cli): a story
     # that later links the graph client into the mobile shell must amend this rule knowingly.
-    for package in ['keeper', 'keeper-core', 'keeper-matrix', 'keeper-agent']:
+    for package in ['keeper', 'keeper-core', 'keeper-hq-client', 'keeper-matrix', 'keeper-agent', 'keeper-nse']:
         reject_tree(package, r'keeper-graph', target)
     reject_tree('keeper-graph-query', r'(rusqlite|libsqlite3-sys|cap|nix|rustix|landlock|seccompiler)', target)
 

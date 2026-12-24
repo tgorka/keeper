@@ -1,6 +1,6 @@
 //! `sessions.usage` over a real `Hq` on real local replicas, behind keeper's wire dispatcher, and what
 //! `graph.level` tells of the same reading (graph-modules E05 S4, D-87). What is summed, and what is
-//! left out of it, is tested where it is decided (`keeper_core::hq::usage`).
+//! left out of it, is tested where it is decided (`keeper_hq_client::usage`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -8,8 +8,8 @@ use super::support;
 
 use std::sync::Arc;
 
-use keeper_core::hq::sessions::now_ms;
 use keeper_core_adapter::tokens;
+use keeper_hq_client::sessions::now_ms;
 use keeper_ports::RowOp;
 use keeper_runtime::WireDispatcher;
 use keeper_runtime_api::{Door, ErrorCode, OpError};

@@ -305,7 +305,7 @@ pub(crate) fn this_device_use() -> DeviceUse {
 
 /// Every held domain's names; `None` when the agents server is not started,
 /// `Some(empty)` when it holds no domain.
-fn domain_names() -> Option<(Arc<keeper_core::hq::Hq>, Vec<String>)> {
+fn domain_names() -> Option<(Arc<keeper_hq_client::Hq>, Vec<String>)> {
     let hq = crate::hq_ipc::service()?;
     let names = hq
         .domains()

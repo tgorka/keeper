@@ -1,0 +1,535 @@
+//! The databases this device holds (R-HQ-17): one replica per server,
+//! database and actor under `Platform::data_dir()`, at
+//! `hq/servers/<server>/<database>/<actor>.sqlite`, plus
+//! `hq/local/local.sqlite` for what is written while no server is paired. The
+//! two namespaces never meet, whatever a server is called. The whole `hq/`
+//! tree is kept out of device backup.
+//!
+//! Which databases sync is the server's answer to `GET /databases`. What it
+//! last said is kept beside the replicas ([`Authorization`], no secret in
+//! it), so a restart opens every held replica local-only and links only what
+//! that answer — or the next — authorised; a device the server removed stays
+//! removed until it is paired again.
+//!
+//! Which server this device last synced with is kept too
+//! ([`remember_server`], its base URL and nothing else): with the address
+//! cleared, that server's replicas stay listed and written to, and what is
+//! written waits in each one's outbox — no request is made.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::routes::is_database_name;
+use keeper_ports::server::ServerUrl;
+
+/// The directory under the data dir every replica lives in.
+pub fn root(data_dir: &Path) -> PathBuf {
+    data_dir.join("hq")
+}
+
+/// The replica of what is written while no server is paired.
+pub fn local_replica(data_dir: &Path) -> PathBuf {
+    root(data_dir).join("local").join("local.sqlite")
+}
+
+/// The server this device last held replicas of with a pairing.
+fn last_server_file(data_dir: &Path) -> PathBuf {
+    root(data_dir).join("last-server.json")
+}
+
+#[derive(Serialize, Deserialize)]
+struct LastServer {
+    server: String,
+}
+
+/// Remember `server` as the one this device last synced with; a no-op when
+/// it already is.
+pub fn remember_server(data_dir: &Path, server: &ServerUrl) -> std::io::Result<()> {
+    if remembered_server(data_dir).as_ref() == Some(server) {
+        return Ok(());
+    }
+    let path = last_server_file(data_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec(&LastServer {
+        server: server.as_str().to_owned(),
+    })
+    .map_err(std::io::Error::other)?;
+    let staged = path.with_extension("json.new");
+    std::fs::write(&staged, bytes)?;
+    std::fs::rename(staged, path)
+}
+
+/// The server this device last synced with; nothing kept, unreadable, or no
+/// longer an address the grammar takes is none.
+pub fn remembered_server(data_dir: &Path) -> Option<ServerUrl> {
+    let bytes = std::fs::read(last_server_file(data_dir)).ok()?;
+    let last: LastServer = serde_json::from_slice(&bytes).ok()?;
+    ServerUrl::parse(&last.server).ok().flatten()
+}
+
+/// Forget that this device synced with `server`, when it is the one kept.
+pub fn forget_server(data_dir: &Path, server: &ServerUrl) -> std::io::Result<()> {
+    if remembered_server(data_dir).as_ref() != Some(server) {
+        return Ok(());
+    }
+    match std::fs::remove_file(last_server_file(data_dir)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// One server's directory.
+pub fn server_dir(data_dir: &Path, server: &ServerUrl) -> PathBuf {
+    root(data_dir).join("servers").join(server.dir_name())
+}
+
+/// One database's replica of `actor`.
+pub fn replica(data_dir: &Path, server: &ServerUrl, database: &str, actor: &str) -> PathBuf {
+    server_dir(data_dir, server)
+        .join(database)
+        .join(format!("{actor}.sqlite"))
+}
+
+/// The graph query projection of one database's replica of `actor`: beside
+/// the replica, under the same trusted server/database/actor identity, never
+/// a caller-chosen path and never inside Syncular's own file. Forgetting the
+/// server removes it with the replicas.
+pub fn projection(data_dir: &Path, server: &ServerUrl, database: &str, actor: &str) -> PathBuf {
+    server_dir(data_dir, server)
+        .join(database)
+        .join(format!("{actor}.projection"))
+}
+
+/// The databases of `server` this device already holds a replica of for
+/// `actor`, by name.
+pub fn held(data_dir: &Path, server: &ServerUrl, actor: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(server_dir(data_dir, server)) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| is_database_name(name))
+        .filter(|name| replica(data_dir, server, name, actor).is_file())
+        .collect();
+    names.sort();
+    names
+}
+
+/// One database's graph intent queue for `actor`, beside its replica (the
+/// queue's place is `keeper_graph::queue::beside`'s, pinned by a test below).
+pub fn graph_queue(data_dir: &Path, server: &ServerUrl, database: &str, actor: &str) -> PathBuf {
+    replica(data_dir, server, database, actor).with_file_name(format!("{actor}.graph-queue"))
+}
+
+/// One database's jobs state directory for `actor`, beside its replica.
+pub fn jobs_state(data_dir: &Path, server: &ServerUrl, database: &str, actor: &str) -> PathBuf {
+    replica(data_dir, server, database, actor).with_extension("jobs")
+}
+
+/// Where a home document of one database waits for `actor`'s link
+/// (`keeper_settings::publish`), beside its replica.
+pub fn settings_waiting(
+    data_dir: &Path,
+    server: &ServerUrl,
+    database: &str,
+    actor: &str,
+) -> PathBuf {
+    replica(data_dir, server, database, actor).with_extension("settings")
+}
+
+/// One database's search index for `actor` (`keeper-search`), beside its
+/// replica: a cache of what the replica and the drive hold, with the text of
+/// the person's files in it, so it goes when they do.
+pub fn search_index(data_dir: &Path, server: &ServerUrl, database: &str, actor: &str) -> PathBuf {
+    replica(data_dir, server, database, actor).with_extension("search")
+}
+
+/// What this device knows of the recordings of one database's drive for `actor`
+/// (`keeper-daemon`'s calendar): their titles and times, and which were asked about.
+pub fn recordings_known(
+    data_dir: &Path,
+    server: &ServerUrl,
+    database: &str,
+    actor: &str,
+) -> PathBuf {
+    replica(data_dir, server, database, actor).with_extension("recordings.json")
+}
+
+/// Where the journal page of a day waits until the server of one database has it.
+pub fn days_waiting(data_dir: &Path, server: &ServerUrl, database: &str, actor: &str) -> PathBuf {
+    replica(data_dir, server, database, actor).with_extension("days")
+}
+
+/// The files of the search index `index`. The log first: an index left without
+/// it is only older, where a log left alone would be played back into the next
+/// one.
+pub(crate) fn index_files(index: PathBuf) -> [PathBuf; 3] {
+    [
+        index.with_extension("search-wal"),
+        index.with_extension("search-shm"),
+        index,
+    ]
+}
+
+/// Delete the search index `index` ([`search_index`]), its log with it: it goes
+/// whenever the text in it may not stay, whatever else of its database does.
+/// Nobody writes it any more. None there is none to delete.
+pub fn remove_search_index(index: &Path) -> std::io::Result<()> {
+    for file in index_files(index.to_owned()) {
+        match std::fs::remove_file(&file) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// What else of one database's copy for `actor` lies beside its replica:
+/// the graph's query projection and intent queue, the jobs state directory,
+/// the settings waiting to be published, what is known of its recordings, the
+/// journal pages on their way and the search index with its log.
+/// The replica's own files are the opener's
+/// ([`keeper_ports::Opener::remove`]).
+pub fn beside_replica(
+    data_dir: &Path,
+    server: &ServerUrl,
+    database: &str,
+    actor: &str,
+) -> [PathBuf; 9] {
+    let [log, shared, index] = index_files(search_index(data_dir, server, database, actor));
+    [
+        projection(data_dir, server, database, actor),
+        graph_queue(data_dir, server, database, actor),
+        jobs_state(data_dir, server, database, actor),
+        settings_waiting(data_dir, server, database, actor),
+        recordings_known(data_dir, server, database, actor),
+        days_waiting(data_dir, server, database, actor),
+        log,
+        shared,
+        index,
+    ]
+}
+
+/// The stored names of a graph intent's terminal states
+/// (`keeper_graph::queue::State::is_terminal`, pinned by a test below). A
+/// state not named here counts as unsent: a name added later keeps a copy
+/// rather than deleting one.
+const GRAPH_TERMINAL: [&str; 9] = [
+    "accepted",
+    "proposed",
+    "conflict",
+    "rejected",
+    "technical_refusal",
+    "idempotency_mismatch",
+    "unsupported",
+    "withdrawn",
+    "refused_locally",
+];
+
+/// How many graph intents in the queue at `path` the server has not
+/// resolved (114.5), read-only; no queue there is none. keeper-core does not
+/// link the graph client, so this reads the file's one table itself.
+pub fn unresolved_graph_intents(path: &Path) -> Result<u32, String> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| error.to_string())?;
+    let terminal = GRAPH_TERMINAL
+        .iter()
+        .map(|state| format!("'{state}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let count: i64 = conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM graph_intents WHERE state NOT IN ({terminal})"),
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+/// The person's domains as this device last showed them (114.5): kept so an
+/// offline device, a restart and `keeper-cli accounts domains` show the last
+/// known. Nothing secret.
+pub fn domains_file(data_dir: &Path, server: &ServerUrl) -> PathBuf {
+    server_dir(data_dir, server).join("domains.json")
+}
+
+/// The view kept for `server`; nothing kept (or unreadable) is an empty one.
+pub fn load_domains(data_dir: &Path, server: &ServerUrl) -> keeper_accounts::DomainsVm {
+    std::fs::read(domains_file(data_dir, server))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_domains(
+    data_dir: &Path,
+    server: &ServerUrl,
+    domains: &keeper_accounts::DomainsVm,
+) -> std::io::Result<()> {
+    keeper_accounts::keep_view(data_dir, server, domains)
+}
+
+/// What the server last said about this device: whether it was removed,
+/// which databases its token opens, and the repositories the cut-over ones
+/// replaced. Nothing secret.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Authorization {
+    pub removed: bool,
+    pub open: Vec<String>,
+    /// The `replaced_repository` of every domain this device opens whose
+    /// `files_writes` is `open`, as [`normalize_remote`] reads a remote
+    /// (120.2): their git drives are not offered any more. A domain told to
+    /// its own people only, so nothing here names a domain this device does
+    /// not open.
+    ///
+    /// [`normalize_remote`]: keeper_core::org_account::settings_sync::normalize_remote
+    #[serde(default)]
+    pub replaced: Vec<String>,
+    /// The home documents delegated to this person, by domain: the
+    /// `delegated_keys` of each entry that names any.
+    #[serde(default)]
+    pub delegated: BTreeMap<String, Vec<String>>,
+}
+
+fn authorization_file(data_dir: &Path, server: &ServerUrl) -> PathBuf {
+    server_dir(data_dir, server).join("authorization.json")
+}
+
+impl Authorization {
+    /// What a successful answer said: `open` are the databases it names.
+    pub fn listed(
+        open: Vec<String>,
+        entries: &[keeper_accounts_api::discovery::DomainEntry],
+    ) -> Authorization {
+        Authorization {
+            removed: false,
+            open,
+            replaced: Authorization::replaced_by(entries),
+            delegated: entries
+                .iter()
+                .filter_map(|entry| Some((entry.name.clone(), entry.delegated_keys.clone()?)))
+                .collect(),
+        }
+    }
+
+    /// The repositories the cut-over domains among `entries` replaced:
+    /// `files_writes` `open` and a `replaced_repository`, normalised.
+    pub fn replaced_by(entries: &[keeper_accounts_api::discovery::DomainEntry]) -> Vec<String> {
+        let mut replaced: Vec<String> = entries
+            .iter()
+            .filter(|entry| entry.files_writes == Some(keeper_accounts_api::FilesWrites::Open))
+            .filter_map(|entry| entry.replaced_repository.as_deref())
+            .map(keeper_core::org_account::settings_sync::normalize_remote)
+            .collect();
+        replaced.sort();
+        replaced.dedup();
+        replaced
+    }
+
+    /// What was kept for `server`; nothing kept (or unreadable) is no
+    /// authorisation at all — every held replica stays local until the
+    /// server answers.
+    pub fn load(data_dir: &Path, server: &ServerUrl) -> Authorization {
+        std::fs::read(authorization_file(data_dir, server))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, data_dir: &Path, server: &ServerUrl) -> std::io::Result<()> {
+        let path = authorization_file(data_dir, server);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
+        let staged = path.with_extension("json.new");
+        std::fs::write(&staged, bytes)?;
+        std::fs::rename(staged, path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server(raw: &str) -> ServerUrl {
+        ServerUrl::parse(raw).expect("parses").expect("an address")
+    }
+
+    #[test]
+    fn one_replica_per_server_database_and_actor_and_none_in_the_local_namespace() {
+        let data = Path::new("/data");
+        let a = server("http://100.64.0.7:8790");
+        let path = replica(data, &a, "alpha", "ana");
+        assert!(path.starts_with("/data/hq/servers/"), "{}", path.display());
+        assert!(path.ends_with("alpha/ana.sqlite"));
+        assert_ne!(path, replica(data, &a, "beta", "ana"));
+        assert_ne!(
+            path,
+            replica(data, &server("https://other.example.org"), "alpha", "ana")
+        );
+        assert_eq!(
+            local_replica(data),
+            Path::new("/data/hq/local/local.sqlite")
+        );
+        // A server named `local` is not the local store.
+        assert!(!server_dir(data, &server("http://local")).starts_with(root(data).join("local")));
+    }
+
+    /// The graph client's queue rule (`keeper_graph::queue::beside`) puts a
+    /// replica's intent queue beside it, under this layout's
+    /// server/database/actor directory, so forgetting the server removes it.
+    #[test]
+    fn the_graph_queue_lies_beside_its_replica() {
+        let data = Path::new("/data");
+        let a = server("http://100.64.0.7:8790");
+        let at = replica(data, &a, "alpha", "ana");
+        let queue = keeper_graph::queue::beside(&at, "ana");
+        assert_eq!(queue.parent(), at.parent());
+        assert_eq!(queue.file_name(), Some("ana.graph-queue".as_ref()));
+        assert!(queue.starts_with(server_dir(data, &a)));
+        // What a left domain's removal deletes beside the replica (114.5).
+        assert_eq!(beside_replica(data, &a, "alpha", "ana")[1], queue);
+    }
+
+    #[test]
+    fn the_jobs_state_dir_lies_beside_its_replica() {
+        let data = Path::new("/data");
+        let a = server("http://100.64.0.7:8790");
+        let at = replica(data, &a, "alpha", "ana");
+        let jobs_dir = jobs_state(data, &a, "alpha", "ana");
+        assert_eq!(jobs_dir.parent(), at.parent());
+        assert_eq!(jobs_dir.file_name(), Some("ana.jobs".as_ref()));
+        assert!(jobs_dir.starts_with(server_dir(data, &a)));
+        assert_eq!(beside_replica(data, &a, "alpha", "ana")[2], jobs_dir);
+        // The names of recordings and a page that waits go with it too; the calendar's own
+        // names for these are in `keeper-daemon`.
+        let replica = replica(data, &a, "alpha", "ana");
+        for more in ["recordings.json", "days"] {
+            let path = replica.with_extension(more);
+            assert!(beside_replica(data, &a, "alpha", "ana").contains(&path));
+        }
+    }
+
+    /// The search index lies beside its replica under names SQLite gives its
+    /// log too, and all three go with a left domain.
+    #[test]
+    fn the_search_index_lies_beside_its_replica_and_goes_with_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = server("http://100.64.0.7:8790");
+        let index = search_index(dir.path(), &a, "alpha", "ana");
+        assert_eq!(
+            index.parent(),
+            replica(dir.path(), &a, "alpha", "ana").parent()
+        );
+        assert_eq!(index.file_name(), Some("ana.search".as_ref()));
+        std::fs::create_dir_all(index.parent().expect("parent")).expect("mkdir");
+        let db = rusqlite::Connection::open(&index).expect("opens");
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t (x);")
+            .expect("written");
+        let beside = beside_replica(dir.path(), &a, "alpha", "ana");
+        let made = std::fs::read_dir(index.parent().expect("parent")).expect("lists");
+        let made: Vec<PathBuf> = made.map(|entry| entry.expect("an entry").path()).collect();
+        assert_eq!(made.len(), 3, "{made:?}");
+        assert!(made.iter().all(|path| beside.contains(path)), "{made:?}");
+    }
+
+    /// The terminal names counted as resolved are exactly the graph
+    /// client's terminal states; a state added there fails the match below.
+    #[test]
+    fn the_graph_terminal_states_are_the_graph_clients() {
+        use keeper_graph::queue::State;
+        let every = [
+            State::AwaitingApproval,
+            State::Queued,
+            State::Submitting,
+            State::PendingVisibility,
+            State::Unresolved,
+            State::Suspended,
+            State::Disabled,
+            State::Accepted,
+            State::Proposed,
+            State::Conflict,
+            State::Rejected,
+            State::TechnicalRefusal,
+            State::IdempotencyMismatch,
+            State::Unsupported,
+            State::Withdrawn,
+            State::RefusedLocally,
+        ];
+        for state in every {
+            // Exhaustive: a new state must be placed in `every`.
+            match state {
+                State::AwaitingApproval
+                | State::Queued
+                | State::Submitting
+                | State::PendingVisibility
+                | State::Unresolved
+                | State::Suspended
+                | State::Disabled
+                | State::Accepted
+                | State::Proposed
+                | State::Conflict
+                | State::Rejected
+                | State::TechnicalRefusal
+                | State::IdempotencyMismatch
+                | State::Unsupported
+                | State::Withdrawn
+                | State::RefusedLocally => {}
+            }
+            assert_eq!(
+                GRAPH_TERMINAL.contains(&state.as_str()),
+                state.is_terminal(),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_held_replicas_are_found_on_disk_by_actor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = server("https://hq.example.org");
+        for (db, actor) in [("alpha", "ana"), ("beta", "ana"), ("gamma", "ben")] {
+            let path = replica(dir.path(), &a, db, actor);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&path, b"").expect("write");
+        }
+        std::fs::create_dir_all(server_dir(dir.path(), &a).join("Not A Name")).expect("mkdir");
+        assert_eq!(held(dir.path(), &a, "ana"), ["alpha", "beta"]);
+        assert!(held(dir.path(), &server("https://x.example.org"), "ana").is_empty());
+    }
+
+    #[test]
+    fn what_the_server_said_survives_a_restart_and_nothing_kept_authorises_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = server("https://hq.example.org");
+        assert_eq!(
+            Authorization::load(dir.path(), &a),
+            Authorization::default()
+        );
+        let said = Authorization {
+            removed: true,
+            open: vec!["alpha".to_owned()],
+            replaced: vec!["github.com/org/drive".to_owned()],
+            delegated: BTreeMap::from([("alpha".to_owned(), vec!["drive/card.toml".to_owned()])]),
+        };
+        said.save(dir.path(), &a).expect("saves");
+        assert_eq!(Authorization::load(dir.path(), &a), said);
+        std::fs::write(authorization_file(dir.path(), &a), b"{not json").expect("write");
+        assert_eq!(
+            Authorization::load(dir.path(), &a),
+            Authorization::default()
+        );
+    }
+}

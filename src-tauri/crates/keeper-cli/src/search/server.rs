@@ -26,7 +26,7 @@ pub(super) struct OnServer {
     /// It outlives an opening: a refused file is not asked for again.
     pub(super) refusals: Arc<Refusals>,
     #[cfg(feature = "native-kce")]
-    pub(super) snapshot: Option<Arc<keeper_core::hq::kce::Snapshot>>,
+    pub(super) snapshot: Option<Arc<keeper_hq_client::kce::Snapshot>>,
     /// Opened for the first file, and then kept.
     pub(super) opened: Mutex<Option<Arc<Files>>>,
     /// Tells the index of a file whose bytes were here already.
@@ -43,7 +43,7 @@ impl OnServer {
     /// one domain, and this may be another, as a group's is.
     #[cfg(feature = "native-kce")]
     fn lent(&self, entry: &Entry) -> Option<Brought> {
-        use keeper_core::hq::kce::{Held, Lease};
+        use keeper_hq_client::kce::{Held, Lease};
         let snapshot = self.snapshot.as_ref()?;
         match snapshot.read(&entry.id, &entry.content_id) {
             Held::Here(_) => Some(Brought::Settled { heard: false }),

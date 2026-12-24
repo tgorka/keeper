@@ -17,7 +17,7 @@
 //! the UnifiedPush convention is a `GET` of [`NOTIFY_PATH`] on the endpoint's
 //! host answering `{"unifiedpush":{"gateway":"matrix"}}` ([`discover_gateway`])
 //! — and when it is, that address, read through [`Gateway::parse`], is the
-//! push target's gateway ([`crate::hq::push::PushTarget::unifiedpush`]).
+//! push target's gateway (`keeper_hq_client::push::PushTarget::unifiedpush`).
 //! A definite other answer is refused with a sentence naming the host, and
 //! the agents server gets no push target; a server keeper cannot reach changes nothing
 //! ([`pusher_change`]). So on Android, and only there, keeper itself
@@ -27,8 +27,8 @@
 //! # What a push shows
 //!
 //! The agents server's push names one item, which keeper reads and the
-//! iPhone's table decides ([`crate::hq::push`]) — one table for both phones.
-//! [`item_notification`] lays the answer out for Android's notification
+//! iPhone's table decides (`keeper_hq_client::push`) — one table for both phones.
+//! `keeper_hq_client::push::item_notification` lays the answer out for Android's notification
 //! manager: the categories' actions only from Android 12 (API 31), the first
 //! that can require an unlocked device for an action (Q12); before it, no
 //! actions — the notification opens keeper. The Matrix pusher this phone
@@ -44,9 +44,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use ts_rs::TS;
 
-use crate::agents::push::{
-    Category, Gateway, FINISH_IN_KEEPER, GENERIC_BODY, GENERIC_TITLE, NOTIFY_PATH,
-};
+use crate::agents::push::{Gateway, GENERIC_BODY, GENERIC_TITLE, NOTIFY_PATH};
 
 /// The pusher's `app_id` on Android: one app for every Android build, since
 /// UnifiedPush has no signing environment.
@@ -443,65 +441,6 @@ pub fn generic_notification() -> PhoneNotification {
         category: None,
         actions: Vec::new(),
         user_info: json!({}),
-    }
-}
-
-/// The notification that replaces one whose action could not be sent: asks
-/// the person to finish in keeper (`why`, when known, says why), no actions,
-/// and a tap opens where the first one did — the agents server session
-/// ([`crate::agents::push::reposted_info`]) — `user_info` carries
-/// [`crate::agents::push::SHOWN_INFO`] only when that one did.
-pub fn finish_in_keeper(tag: &str, user_info: &Value, why: &str) -> PhoneNotification {
-    let body = if why.is_empty() {
-        FINISH_IN_KEEPER.to_owned()
-    } else {
-        format!("{FINISH_IN_KEEPER} {why}")
-    };
-    PhoneNotification {
-        tag: tag.to_owned(),
-        group: crate::agents::push::reposted_group(user_info)
-            .unwrap_or_else(|| GENERIC_TAG.to_owned()),
-        title: GENERIC_TITLE.to_owned(),
-        subtitle: None,
-        body,
-        category: None,
-        actions: Vec::new(),
-        user_info: crate::agents::push::reposted_info(user_info).unwrap_or_else(|| json!({})),
-    }
-}
-
-/// What `shown` — an agents server item read in keeper — posts on a device
-/// of API level `sdk_int`: the iPhone's words; its category's actions only
-/// from [`ACTIONS_NEED_UNLOCK_FROM`] — below that no category and no
-/// actions, and the request it carries says so, so no action can name one;
-/// `user_info` keeper's composed keys ([`crate::hq::push::composed_info`]).
-/// One notification per item: its tag is the item's, so a second delivery
-/// replaces the first.
-pub fn item_notification(shown: &crate::hq::push::HqShown, sdk_int: u32) -> PhoneNotification {
-    let actionable = sdk_int >= ACTIONS_NEED_UNLOCK_FROM;
-    let category = shown.category.filter(|_| actionable);
-    let mut shown = shown.clone();
-    if let Some(approval) = shown.approval.as_mut() {
-        approval.category = approval.category.filter(|_| actionable);
-    }
-    PhoneNotification {
-        tag: shown.item.tag(),
-        group: shown.thread_id.clone(),
-        title: shown.title.clone(),
-        subtitle: shown.subtitle.clone(),
-        body: shown.body.clone(),
-        category: category.map(|category| category.id().to_owned()),
-        actions: category
-            .map(Category::actions)
-            .unwrap_or_default()
-            .iter()
-            .map(|action| PhoneAction {
-                id: action.id().to_owned(),
-                label: action.label().to_owned(),
-                destructive: action.destructive(),
-            })
-            .collect(),
-        user_info: crate::hq::push::composed_info(&shown),
     }
 }
 

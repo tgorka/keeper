@@ -12,13 +12,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use keeper_core::hq::Hq;
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_files::local::{DriveRelease, Materialized, Pinned};
 use keeper_files::writeback::{Cards, WriteBack, WriteBackVm};
 use keeper_files::{Files, Listed, Target};
 use keeper_files_api::local::{ReleaseMode, Trigger};
 use keeper_files_api::roles::DriveRoles;
+use keeper_hq_client::Hq;
 use keeper_ports::LinkState;
 
 use crate::hq_ipc::Relayed;

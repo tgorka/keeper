@@ -23,12 +23,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use keeper_core::hq::{databases, Hq};
 use keeper_files::local::Probes;
 use keeper_files::quiet::Refusals;
 use keeper_files::readers::Arrivals;
 use keeper_files::Files;
 use keeper_graph_api::{SearchIndex, SearchQuestion, SearchRanking};
+use keeper_hq_client::{databases, Hq};
 use keeper_ports::server::ServerUrl;
 use keeper_ports::{LinkState, Source};
 use keeper_search::fetch::{Drive, Fetcher, Fetching};
@@ -414,7 +414,7 @@ pub(crate) fn domains(
 /// and the source code it does not hold.
 struct HeldTexts {
     #[cfg(feature = "native-kce")]
-    snapshot: Option<Arc<keeper_core::hq::kce::Snapshot>>,
+    snapshot: Option<Arc<keeper_hq_client::kce::Snapshot>>,
     server: Arc<dyn Drive>,
     fetcher: Arc<Fetcher>,
     /// The files the fetcher found here.
@@ -504,7 +504,7 @@ impl Texts for HeldTexts {
         self.listen();
         #[cfg(feature = "native-kce")]
         if let Some(snapshot) = &self.snapshot {
-            use keeper_core::hq::kce::Held;
+            use keeper_hq_client::kce::Held;
             match snapshot.read(&entry.id, &entry.content_id) {
                 Held::Here(document) => return text_of(document, self.bytes(entry).is_some()),
                 Held::Soon => return Read::NotYet,
@@ -523,7 +523,7 @@ impl Texts for HeldTexts {
     fn lease(&self) -> Lease {
         #[cfg(feature = "native-kce")]
         if let Some(snapshot) = &self.snapshot {
-            use keeper_core::hq::kce::Lease as Its;
+            use keeper_hq_client::kce::Lease as Its;
             return match snapshot.lease() {
                 Its::Runs(left) => Lease::Runs(left),
                 Its::Renewing => Lease::Renewing,
@@ -574,7 +574,7 @@ impl Texts for HeldTexts {
 /// The vectors that came with it are left: they say nothing of where the file
 /// is and what it is, and the index holds none such (`keeper_search`).
 #[cfg(feature = "native-kce")]
-fn text_of(document: keeper_core::hq::kce::Document, anyway: bool) -> Read {
+fn text_of(document: keeper_hq_client::kce::Document, anyway: bool) -> Read {
     match anyway {
         true => Read::Text(document.text),
         false => Read::Lent(document.text),
@@ -585,22 +585,22 @@ fn text_of(document: keeper_core::hq::kce::Document, anyway: bool) -> Read {
 /// installed.
 fn embedder() -> Option<Arc<dyn Embedder>> {
     #[cfg(feature = "native-kce")]
-    if let Some(model) = keeper_core::hq::kce::Model::installed() {
+    if let Some(model) = keeper_hq_client::kce::Model::installed() {
         return Some(Arc::new(OnThisDevice(model)));
     }
     None
 }
 
 #[cfg(feature = "native-kce")]
-struct OnThisDevice(Arc<keeper_core::hq::kce::Model>);
+struct OnThisDevice(Arc<keeper_hq_client::kce::Model>);
 
 #[cfg(feature = "native-kce")]
 impl Embedder for OnThisDevice {
     fn profile(&self) -> &str {
-        keeper_core::hq::kce::PROFILE
+        keeper_hq_client::kce::PROFILE
     }
     fn dimensions(&self) -> usize {
-        keeper_core::hq::kce::DIM
+        keeper_hq_client::kce::DIM
     }
     fn query(&self, text: &str) -> Option<Vec<f32>> {
         self.0.query(text)

@@ -17,8 +17,8 @@ fn refusal(message: String) -> IpcError {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod here {
     use keeper_companion_api::DriveReadersVm;
-    use keeper_core::hq::Hq;
     use keeper_daemon::drive_readers::{self, DriveAt};
+    use keeper_hq_client::Hq;
 
     use super::{refusal, IpcError};
     use crate::hq_ipc::Relayed;

@@ -4,7 +4,7 @@
 //! Before 108.2 an agent's conversation was a Matrix room keeper drew as an
 //! agent's: a session room (`m.room.create` type `dev.keeper.agent.session`)
 //! or a principal's control room (`dev.keeper.agent.control`). The agents now
-//! live in their database ([`keeper_core::hq`]), and keeper no longer draws those
+//! live in their database (`keeper_hq_client`), and keeper no longer draws those
 //! rooms — but the person's account is still in them. Left alone they would
 //! fall into the Inbox as strange rooms, so every list leaves them out by
 //! their create type ([`is_old_agent_room`], the room lists' filter

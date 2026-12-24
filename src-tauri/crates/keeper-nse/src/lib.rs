@@ -33,7 +33,7 @@
 //! and [`answer_item`] makes one authenticated read of that item
 //! (`GET /<database>/push/item/{kind}/{id}`) with the pairing of the server
 //! whose replica of that database this device holds, and asks
-//! [`keeper_core::hq::push::classify`] what shows: an [`NseAnswer::Item`].
+//! [`keeper_hq_client::push::classify`] what shows: an [`NseAnswer::Item`].
 //! No store is opened and nothing is written; an item that cannot be read —
 //! no pairing, the server or the tailnet unreachable, a refusal — is the
 //! generic notification.
@@ -49,7 +49,7 @@
 //! passed reads nothing; one still waiting for its turn at it is answered
 //! without the turn. Every answer that shows something names the
 //! notifications of the same item to remove first
-//! ([`keeper_core::hq::push::Fold`]) — those on the lock screen, and those
+//! ([`keeper_hq_client::push::Fold`]) — those on the lock screen, and those
 //! this process handed iOS or saw arrive earlier — and so does the
 //! fallback's ([`ExpiryRequest`]), which takes no lock and makes no read.
 //! Being named is not being handed (R1066K-07): an earlier delivery the
@@ -76,10 +76,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use keeper_core::container::{group_data_dir, MOVE_DONE};
-use keeper_core::hq::push::{
+use keeper_hq_client::push::{
     credential_for, fold, read_item, Delivered, Fold, Handed, HqClassified, HqShown, PushedItem,
 };
-use keeper_core::hq::routes::HttpRoutes;
+use keeper_hq_client::routes::HttpRoutes;
 use serde::{Deserialize, Serialize};
 
 /// The whole of the extension's work for one notification: iOS gives an
@@ -441,7 +441,7 @@ pub async fn answer_item(request: &HqRequest) -> NseAnswer {
         &token,
         &actor,
         &pushed,
-        keeper_core::hq::sessions::now_ms(),
+        keeper_hq_client::sessions::now_ms(),
     )
     .await;
     match read {
@@ -782,7 +782,7 @@ mod item_tests {
         std::fs::create_dir_all(&data).expect("data");
         std::fs::write(data.join(MOVE_DONE), "/old").expect("marker");
         let server = ServerUrl::parse(url).expect("parses").expect("an address");
-        let replica = keeper_core::hq::databases::replica(&data, &server, "tgdrive", "ana");
+        let replica = keeper_hq_client::databases::replica(&data, &server, "tgdrive", "ana");
         std::fs::create_dir_all(replica.parent().expect("parent")).expect("mkdir");
         std::fs::write(&replica, b"").expect("replica");
         group

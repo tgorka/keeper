@@ -27,8 +27,8 @@ use std::time::Duration;
 
 use keeper_core::config::{AccountLayers, AppLayers, LayerSource, LayerTier, SettingOverride};
 use keeper_core::error::{CoreError, PlatformError};
-use keeper_core::hq::{DeviceHosts, Hq};
 use keeper_core::platform::Platform;
+use keeper_hq_client::{DeviceHosts, Hq};
 use keeper_ports::server::ServerUrl;
 use tokio::sync::watch;
 
@@ -276,7 +276,7 @@ pub fn preflight(data_dir: &Path, server: Option<&str>, secrets: &dyn Secrets) -
     let Some(server) = server else {
         return found;
     };
-    let kept: Vec<String> = keeper_core::hq::databases::load_domains(data_dir, &server)
+    let kept: Vec<String> = keeper_hq_client::databases::load_domains(data_dir, &server)
         .domains
         .into_iter()
         .map(|domain| domain.name)
@@ -303,7 +303,7 @@ pub const RETRY_MAX: Duration = Duration::from_secs(60);
 /// it.
 struct CardFiles(Weak<Hq>);
 
-impl keeper_core::hq::approvals::card::DriveFiles for CardFiles {
+impl keeper_hq_client::approvals::card::DriveFiles for CardFiles {
     fn open(&self, domain: &str) -> Result<keeper_files::Files, String> {
         let hq = self
             .0
@@ -352,8 +352,8 @@ impl DaemonHq {
         let hq = Hq::new(
             platform,
             Arc::new(keeper_replica::SyncularOpener),
-            Arc::new(keeper_core::hq::routes::HttpRoutes::new()),
-            Arc::new(keeper_core::hq::signin::NoAccount),
+            Arc::new(keeper_hq_client::routes::HttpRoutes::new()),
+            Arc::new(keeper_hq_client::signin::NoAccount),
             "keeper".to_owned(),
             move || device_hosts(&hosts_dir),
         );

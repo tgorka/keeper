@@ -18,7 +18,7 @@ workspace = true
 # `files` with no domain bound). iOS and Android embed it with no wire and
 # no A2UI crate (KD/AD-14; `check:ios-graph`, `check:android-graph`).
 [features]
-native-kce = ["keeper-core/native-kce"]
+native-kce = ["keeper-hq-client/native-kce"]
 # Tests only: `user_file::vouch_above_for_tests` (keeper's dev-dependency
 # turns it on; a release build never has it).
 test-support = []
@@ -38,6 +38,7 @@ sha2 = { workspace = true }
 # switch, on macOS and Linux, where the shell serves `wire.sock`.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 keeper-core = { path = "../keeper-core" }
+keeper-hq-client = { path = "../keeper-hq-client" }
 keeper-core-adapter = { path = "../keeper-core-adapter" }
 # `app.home`'s answer over keeper-core's home.
 keeper-settings = { path = "../keeper-settings", features = ["module"] }

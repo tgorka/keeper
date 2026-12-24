@@ -149,12 +149,19 @@ fn transcription_sources_carry_no_network_path() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let bridge = manifest.join("../../../tools/fluidaudio-rs");
 
-    let core = scanned(
+    let mut core = scanned(
         &manifest.join("src/transcription"),
         8,
         "keeper-core transcription",
         |d, o| collect_ext(d, "rs", o),
     );
+    let arrivals = manifest.join("../keeper-hq-client/src/arrivals.rs");
+    assert!(
+        arrivals.is_file(),
+        "expected keeper-hq-client arrivals source at {}",
+        arrivals.display()
+    );
+    core.push(arrivals);
     let shell = scanned(
         &manifest.join("../keeper/src"),
         1,

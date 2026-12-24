@@ -23,7 +23,7 @@
 //!   [`submit`] gate. [`SendTrigger`] is a **closed set** of exactly these two. (A
 //!   question spoken to the person's agent was a third, R31, while the agents had
 //!   Matrix rooms; since 108.2 it is a row in the agents' database,
-//!   `keeper_core::hq::spoken`, and never reaches this gate.)
+//!   `keeper_hq_client::spoken`, and never reaches this gate.)
 //! - **No background, scheduled, automated, or bulk dispatch path exists or may be
 //!   added.** There is no timer, no queue drainer, no `approve-all`, and no
 //!   *unattended*, scheduled, or bulk send API. Every new plain-text message that

@@ -28,11 +28,11 @@ pub mod streams;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use keeper_core::hq::{Hq, HqError};
 use keeper_daemon_api::window::{
     WindowCall, WindowDone, WindowError, WindowNext, WindowSubscribe, WindowUnsubscribe,
     WINDOW_MODULE, WINDOW_OPERATIONS,
 };
+use keeper_hq_client::{Hq, HqError};
 use keeper_runtime_api::{Bindings, Contributions, ErrorCode, Manifest, Module, OpError};
 use serde::{Deserialize, Serialize};
 

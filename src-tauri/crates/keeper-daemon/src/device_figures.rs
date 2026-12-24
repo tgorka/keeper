@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use keeper_core::hq::{vm::DeviceFiguresVm, Hq};
+use keeper_hq_client::{vm::DeviceFiguresVm, Hq};
 use serde::Serialize;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 #[cfg(any(target_os = "macos", target_os = "linux"))]

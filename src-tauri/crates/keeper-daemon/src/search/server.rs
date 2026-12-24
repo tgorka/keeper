@@ -4,9 +4,9 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use keeper_core::hq::Hq;
 use keeper_files::quiet::{Outcome, Refusals, Sought};
 use keeper_files::{Files, Layout};
+use keeper_hq_client::Hq;
 use keeper_ports::{LinkState, ReplicaState, Source};
 use keeper_search::fetch::{Brought, Drive};
 use keeper_search::Entry;
@@ -25,7 +25,7 @@ pub(super) struct OnServer {
     /// asked for again.
     refusals: Arc<Refusals>,
     #[cfg(feature = "native-kce")]
-    pub(super) snapshot: Option<Arc<keeper_core::hq::kce::Snapshot>>,
+    pub(super) snapshot: Option<Arc<keeper_hq_client::kce::Snapshot>>,
     /// Opened for the first file, and then kept.
     opened: Mutex<Option<Arc<Files>>>,
     /// Tells the index of a file whose bytes were here already.
@@ -49,7 +49,7 @@ impl OnServer {
             shell: Arc::clone(shell),
             refusals: Arc::clone(refusals),
             #[cfg(feature = "native-kce")]
-            snapshot: keeper_core::hq::kce::Snapshot::of(server, source).map(Arc::new),
+            snapshot: keeper_hq_client::kce::Snapshot::of(server, source).map(Arc::new),
             opened: Mutex::default(),
             here,
         }
@@ -64,7 +64,7 @@ impl OnServer {
     /// one domain, and this may be another.
     #[cfg(feature = "native-kce")]
     fn lent(&self, entry: &Entry) -> Option<Brought> {
-        use keeper_core::hq::kce::{Held, Lease};
+        use keeper_hq_client::kce::{Held, Lease};
         let snapshot = self.snapshot.as_ref()?;
         match snapshot.read(&entry.id, &entry.content_id) {
             Held::Here(_) => Some(Brought::Settled { heard: false }),

@@ -1860,7 +1860,7 @@ mod fresh_state_standin {
         let client = Client::connect(dir.path(), "test").await.unwrap();
         assert_eq!(
             home_through(&client, keeper_wire_api::Door::Mcp).await,
-            serde_json::to_value(keeper_core::hq::home::built_in().answer()).unwrap()
+            serde_json::to_value(keeper_hq_client::home::built_in().answer()).unwrap()
         );
         assert!(standin.seen_units("zorgdrive").is_empty());
         drop(client);

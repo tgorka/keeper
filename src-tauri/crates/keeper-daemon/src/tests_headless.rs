@@ -1371,7 +1371,7 @@ fn a_foreign_opener_of_hq_is_a_violation() {
     );
     let built = fixture(
         "pairing_view.rs",
-        "fn build() { let hq = keeper_core::hq::Hq::new(a, b, c, d, e, f); }\n",
+        "fn build() { let hq = keeper_hq_client::Hq::new(a, b, c, d, e, f); }\n",
     );
     assert!(manifest::violations(STORES, &built)
         .iter()

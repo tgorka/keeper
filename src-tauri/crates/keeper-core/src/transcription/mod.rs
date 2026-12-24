@@ -26,7 +26,6 @@
 //! - AD-348/350: transcription after recording is on by default and happens
 //!   on this Mac only — no network destination is added.
 
-pub mod arrivals;
 pub mod assemble;
 pub mod bank;
 pub mod corrections;

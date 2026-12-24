@@ -123,7 +123,7 @@ footer: AgentSessionFooterVm,
  * where this person has no control for them (not a person member, an
  * archived session, an agent that has not said what it reads). The
  * window fills it from every database this device holds
- * ([`crate::hq::drives::view`]).
+ * ([`crate::drives::view`]).
  */
 drives?: AgentSessionDrivesVm, 
 /**
@@ -134,6 +134,6 @@ drives?: AgentSessionDrivesVm,
 settings?: AgentSessionPickerVm, 
 /**
  * The session's label, once read from the server: what it read of
- * other domains (120.2, [`crate::hq::session_label`]).
+ * other domains (120.2, [`crate::session_label`]).
  */
 label?: AgentSessionLabelVm, };

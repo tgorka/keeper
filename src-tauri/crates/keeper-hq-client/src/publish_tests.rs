@@ -1,0 +1,643 @@
+//! A settings file saved in the person's own drive, over a started service
+//! (E04-REQ-13, E04-REQ-14): which file is one, whose domain it goes to, and
+//! what a restart, a left domain and a stranger's domain do to it.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
+
+use keeper_accounts_api::discovery::DomainEntry;
+use keeper_accounts_api::DomainKind::{General, Group, Personal};
+use keeper_files_api::retention::{Layer, Scope};
+use keeper_settings::left_out::{
+    SearchLeaves as Leaves, SearchLeftOutChange as Change, SearchLeftOutFrom as From,
+};
+use keeper_settings::old_versions::{OldVersionsKeepVm, OldVersionsSettingVm};
+use keeper_settings::publish::{SettingsPublicationState as State, SettingsPublicationVm};
+use keeper_settings_api::home::{CARD_KEY, FEATURES_KEY};
+use keeper_settings_api::search::SEARCH_KEY;
+use keeper_settings_api::versions::VERSIONS_KEY;
+use keeper_testkit::hub::{Hub, HubReplica};
+
+use super::*;
+use crate::publish::DriveFile;
+
+const CARD: &str = "version = 1\npurpose = \"Where it starts.\"\n";
+
+/// The agents server: one hub per domain, those the person is not in too.
+struct Server {
+    hubs: BTreeMap<&'static str, Hub>,
+    online: AtomicBool,
+    /// A domain whose directory unit was never pulled on this device.
+    not_pulled: Mutex<Option<&'static str>>,
+    /// The replicas opened last, by domain.
+    open: Mutex<BTreeMap<String, Arc<HubReplica>>>,
+}
+
+impl Server {
+    fn of(domains: &[&'static str]) -> Arc<Server> {
+        Arc::new(Server {
+            hubs: domains.iter().map(|name| (*name, Hub::new())).collect(),
+            online: AtomicBool::new(true),
+            not_pulled: Mutex::default(),
+            open: Mutex::default(),
+        })
+    }
+
+    /// How many rows of documents each domain holds.
+    fn documents(&self) -> Vec<(&'static str, usize)> {
+        let rows = |hub: &Hub| hub.rows("config_values").len();
+        self.hubs
+            .iter()
+            .map(|(name, hub)| (*name, rows(hub)))
+            .collect()
+    }
+
+    /// `text` as the document `key` of `domain`, written by its operator.
+    fn publish(&self, domain: &str, key: &str, text: &str) {
+        let serde_json::Value::Object(row) = serde_json::json!({
+            "key": key, "dir": domain, "value": serde_json::json!(text).to_string(),
+            "value_blob": null, "revision": 1, "issuer": "admin", "updated_at_ms": 1,
+            "author_actor": "admin", "author_client": "admin",
+        }) else {
+            unreachable!("an object literal")
+        };
+        self.hubs[domain].put("config_values", row);
+    }
+
+    fn card(&self, domain: &str) -> Option<(String, i64)> {
+        let rows = self.hubs[domain].rows("config_values");
+        let row = rows.iter().find(|row| row["key"] == CARD_KEY)?;
+        let text = serde_json::from_str(row["value"].as_str()?).ok()?;
+        Some((text, row["revision"].as_i64()?))
+    }
+}
+
+impl Opener for Server {
+    /// The device's copy as it last synced, its link live only when the
+    /// server is online and the replica was opened with one.
+    fn open(&self, spec: ReplicaSpec) -> Result<Arc<dyn Replica>, keeper_ports::ReplicaError> {
+        let hub = self.hubs.get(spec.database.as_str()).cloned();
+        let replica = hub
+            .unwrap_or_default()
+            .replica(spec.client_id.as_deref().unwrap_or("local"));
+        if *lock(&self.not_pulled) != Some(spec.database.as_str()) {
+            replica.subscribe(Unit::of("dir", &spec.database))?;
+        }
+        replica.sync_now();
+        replica.set_online(spec.link.is_some() && self.online.load(Ordering::SeqCst));
+        lock(&self.open).insert(spec.database, Arc::clone(&replica));
+        Ok(replica)
+    }
+    fn remove(&self, replica: &std::path::Path) -> std::io::Result<()> {
+        std::fs::remove_file(replica)
+    }
+}
+
+fn delegated(name: &str, kind: keeper_accounts_api::DomainKind, keys: &[&str]) -> DomainEntry {
+    DomainEntry {
+        delegated_keys: Some(keys.iter().map(|key| (*key).to_owned()).collect()),
+        ..entry(name, kind)
+    }
+}
+
+/// ana's domains: her own, a group's whose card is delegated to her, and the
+/// organisation's.
+fn hers() -> Vec<DomainEntry> {
+    vec![
+        entry("own", Personal),
+        delegated("crew", Group, &[CARD_KEY]),
+        entry("makidrive", General),
+    ]
+}
+
+/// A started, paired device of ana over `server`; `listed` is what discovery
+/// answers, `None` when it does not answer.
+async fn device(world: &World, server: &Arc<Server>, listed: Option<Vec<DomainEntry>>) -> Arc<Hq> {
+    let online = listed.is_some();
+    server.online.store(online, Ordering::SeqCst);
+    *lock(&world.routes.discovery) = listed.map(|listed| Ok(described(&listed)));
+    let hq = Hq::new(
+        Arc::clone(&world.platform) as Arc<dyn Platform>,
+        Arc::clone(server) as Arc<dyn Opener>,
+        Arc::clone(&world.routes) as Arc<dyn Routes>,
+        Arc::new(signin::NoAccount),
+        "keeper on test".to_owned(),
+        || DeviceHosts::same("test"),
+    );
+    hq.start().await.expect("starts");
+    if online {
+        until("the domains link", || linked(&hq, "own")).await;
+    }
+    hq
+}
+
+fn at(path: &str) -> DriveFile {
+    DriveFile::Path(path.to_owned())
+}
+
+fn save(hq: &Hq, path: &str, text: &str) -> Option<SettingsPublicationVm> {
+    hq.publish_settings("own", &at(path), text)
+}
+
+fn sentence(said: Option<SettingsPublicationVm>) -> String {
+    let said = said.expect("a settings file");
+    assert_eq!(said.state, State::NotPublished, "{said:?}");
+    said.sentence
+}
+
+/// E04-REQ-13: only a settings file of the person's own drive is one, and it
+/// is published to the domain it names, by the delegation discovery told.
+#[tokio::test]
+async fn a_settings_file_of_the_own_drive_goes_to_the_domain_it_names() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive"]);
+    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+    let hq = device(&world, &server, Some(hers())).await;
+
+    for (domain, path) in [
+        ("own", "settings/keeper.toml"),
+        ("own", "notes/crew-card.toml"),
+        ("crew", "settings/crew-card.toml"),
+        ("makidrive", "settings/crew-card.toml"),
+        ("elsewhere", "settings/crew-card.toml"),
+    ] {
+        assert_eq!(
+            hq.publish_settings(domain, &at(path), CARD),
+            None,
+            "{domain}: {path}"
+        );
+    }
+    assert_eq!(
+        server.documents(),
+        [("crew", 0), ("makidrive", 0), ("own", 0)]
+    );
+
+    let said = save(&hq, "settings/crew-card.toml", CARD).expect("a settings file");
+    assert_eq!(said.state, State::Published, "{said:?}");
+    assert_eq!(server.card("crew"), Some((CARD.to_owned(), 1)));
+    assert_eq!(
+        server.documents(),
+        [("crew", 1), ("makidrive", 0), ("own", 0)]
+    );
+
+    // Her own domain takes a delegation too, and the organisation's takes
+    // none.
+    assert!(sentence(save(&hq, "settings/own-card.toml", CARD)).contains("You may not change"));
+    assert!(
+        sentence(save(&hq, "settings/crew-features.toml", "version = 1\n"))
+            .contains("You may not change that drive's features")
+    );
+    assert!(sentence(save(&hq, "settings/makidrive-card.toml", CARD)).contains("Only the operator"));
+    assert_eq!(
+        server.documents(),
+        [("crew", 1), ("makidrive", 0), ("own", 0)]
+    );
+    hq.shutdown().await;
+}
+
+/// E04-REQ-14, INV-1: a domain the person is not in, held by the server, and
+/// one that does not exist get one answer, which names neither.
+#[tokio::test]
+async fn a_strangers_domain_and_none_at_all_get_the_same_words() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive", "secretdrive"]);
+    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+    let hq = device(&world, &server, Some(hers())).await;
+    let answers: Vec<_> = ["secretdrive", "nodrive"]
+        .into_iter()
+        .flat_map(|name| {
+            let path = format!("settings/{name}-card.toml");
+            ["version = 1\n", "broken = \n"].map(|text| {
+                let saved = save(&hq, &path, text);
+                assert_eq!(saved, hq.settings_publication("own", &at(&path), text));
+                sentence(saved)
+            })
+        })
+        .collect();
+    assert!(
+        answers.iter().all(|answer| *answer == answers[0]),
+        "{answers:?}"
+    );
+    assert_eq!(
+        answers[0],
+        "Not published. This file's name does not start with the name of a drive you are in."
+    );
+    assert!(server.documents().iter().all(|(_, rows)| *rows == 0));
+    hq.shutdown().await;
+}
+
+/// E04-REQ-13: a card saved offline waits across a restart and is written
+/// once when the server answers again; what was delegated is known offline.
+#[tokio::test]
+async fn a_card_saved_offline_is_written_once_after_a_restart() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive"]);
+    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+    device(&world, &server, Some(hers())).await.shutdown().await;
+
+    let offline = device(&world, &server, None).await;
+    let said = save(
+        &offline,
+        "settings/crew-card.toml",
+        "version = 1\norder = 3\n",
+    );
+    assert_eq!(said.expect("a settings file").state, State::Waiting);
+    let said = save(&offline, "settings/crew-card.toml", CARD);
+    assert_eq!(said.expect("a settings file").state, State::Waiting);
+    assert!(sentence(save(
+        &offline,
+        "settings/crew-features.toml",
+        "version = 1\n"
+    ))
+    .contains("You may not change"));
+    offline.shutdown().await;
+    assert_eq!(server.card("crew"), None);
+
+    let online = device(&world, &server, Some(hers())).await;
+    until("the card is written", || server.card("crew").is_some()).await;
+    let said = online.settings_publication("own", &at("settings/crew-card.toml"), CARD);
+    assert_eq!(said.expect("a settings file").state, State::Published);
+    online.shutdown().await;
+    device(&world, &server, Some(hers())).await.shutdown().await;
+    assert_eq!(server.card("crew"), Some((CARD.to_owned(), 1)), "one write");
+}
+
+/// INV-2: what waits for a domain the person has left is never written, not
+/// even when they are let in again.
+#[tokio::test]
+async fn what_waits_for_a_left_domain_is_forgotten() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive"]);
+    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+    device(&world, &server, Some(hers())).await.shutdown().await;
+    let offline = device(&world, &server, None).await;
+    let said = save(&offline, "settings/crew-card.toml", CARD);
+    assert_eq!(said.expect("a settings file").state, State::Waiting);
+    offline.shutdown().await;
+
+    let without = vec![entry("own", Personal), entry("makidrive", General)];
+    let left = device(&world, &server, Some(without)).await;
+    until("crew is left", || left_shown(&left, "crew")).await;
+    let said = left.settings_publication("own", &at("settings/crew-card.toml"), CARD);
+    assert!(sentence(said).contains("does not start with the name of a drive you are in"));
+    let address = ServerUrl::parse("https://hq.example.org")
+        .expect("parses")
+        .expect("an address");
+    let kept = databases::server_dir(&world.data_dir(), &address);
+    until("nothing is named after it on disk", || {
+        dirs_of(&kept) == ["makidrive", "own"]
+    })
+    .await;
+    left.shutdown().await;
+
+    let again = device(&world, &server, Some(hers())).await;
+    until("crew links", || linked(&again, "crew")).await;
+    let said = again.settings_publication("own", &at("settings/crew-card.toml"), CARD);
+    assert_eq!(sentence(said), "Not published yet. Save to publish it.");
+    again.shutdown().await;
+    assert_eq!(server.card("crew"), None);
+}
+
+/// A domain listed for the person whose copy is not on this device yet, and
+/// a device opening two personal domains: nothing is published.
+#[tokio::test]
+async fn an_unknown_row_or_an_unknown_owner_publishes_nothing() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "theirs"]);
+    let address = world.paired("https://hq.example.org", &["own"]);
+    let keep = |listed: &[DomainEntry]| {
+        let mut domains = DomainsVm::default();
+        domains.discovered(listed, 1);
+        databases::save_domains(&world.data_dir(), &address, &domains).expect("kept");
+        Authorization::listed(Vec::new(), listed)
+            .save(&world.data_dir(), &address)
+            .expect("kept");
+    };
+    keep(&hers());
+    let hq = device(&world, &server, None).await;
+    let said = save(&hq, "settings/crew-card.toml", CARD);
+    assert!(said.as_ref().is_some_and(|said| said.again));
+    assert!(sentence(said).contains("not on this device yet"));
+    hq.shutdown().await;
+
+    keep(&[
+        delegated("own", Personal, &[CARD_KEY, FEATURES_KEY]),
+        entry("theirs", Personal),
+    ]);
+    let hq = device(&world, &server, None).await;
+    let said = save(&hq, "settings/own-card.toml", CARD);
+    assert!(sentence(said).contains("cannot tell which is yours"));
+    hq.shutdown().await;
+    assert!(server.documents().iter().all(|(_, rows)| *rows == 0));
+}
+
+/// A domain whose documents this device never pulled, though it holds its
+/// copy: what a write would replace is not known, so nothing is written.
+#[tokio::test]
+async fn before_its_documents_were_pulled_nothing_is_published() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive"]);
+    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+    *lock(&server.not_pulled) = Some("crew");
+    let hq = device(&world, &server, Some(hers())).await;
+    until("crew links", || linked(&hq, "crew")).await;
+    let said = save(&hq, "settings/crew-card.toml", CARD);
+    assert!(sentence(said).contains("not on this device yet"));
+    assert_eq!(server.card("crew"), None);
+    hq.shutdown().await;
+}
+
+/// E04-REQ-13: what waits goes out when the link returns to a keeper that
+/// kept running.
+#[tokio::test]
+async fn a_waiting_card_goes_out_when_the_link_returns() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive"]);
+    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+    let hq = device(&world, &server, Some(hers())).await;
+    until("crew links", || linked(&hq, "crew")).await;
+    let crew = lock(&server.open)["crew"].clone();
+    crew.set_online(false);
+    let said = save(&hq, "settings/crew-card.toml", CARD);
+    assert_eq!(said.expect("a settings file").state, State::Waiting);
+    // Whatever the start of the watch had to send is long sent.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    crew.set_online(true);
+    until("the card is written", || server.card("crew").is_some()).await;
+    hq.shutdown().await;
+}
+
+/// A device the server answers 401 to is told so, not that the person may
+/// not change the card; and what waited is replaced by nothing.
+#[tokio::test]
+async fn a_removed_device_is_told_that_it_was_removed() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive"]);
+    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+    let hq = device(&world, &server, Some(hers())).await;
+    until("crew links", || linked(&hq, "crew")).await;
+    lock(&server.open)["crew"].set_online(false);
+    save(&hq, "settings/crew-card.toml", CARD);
+    server.online.store(false, Ordering::SeqCst);
+    hq.apply_discovery(generation(&hq), Err(RouteError::Unauthorized))
+        .await
+        .expect("applies");
+    let removed = "Not published. This device was removed from the server and no longer syncs.";
+    let asked = hq.settings_publication("own", &at("settings/crew-card.toml"), CARD);
+    assert_eq!(sentence(asked), removed);
+    let said = save(&hq, "settings/crew-card.toml", "version = 1\norder = 3\n");
+    assert_eq!(sentence(said), removed);
+    let address = ServerUrl::parse("https://hq.example.org")
+        .expect("parses")
+        .expect("an address");
+    let waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+    assert!(files_of(&waiting).is_empty(), "the later Save withdrew it");
+    hq.shutdown().await;
+}
+
+/// The sources of keeper, its tests aside, that call `call`.
+fn callers(call: &str) -> Vec<String> {
+    fn sources(dir: &std::path::Path, found: &mut Vec<String>, root: &std::path::Path, call: &str) {
+        for entry in std::fs::read_dir(dir).expect("reads").flatten() {
+            let path = entry.path();
+            let name = entry.file_name().into_string().unwrap_or_default();
+            if path.is_dir() {
+                sources(&path, found, root, call);
+            } else if name.ends_with(".rs") && !name.contains("tests") {
+                let text = std::fs::read_to_string(&path).expect("reads");
+                if text.contains(call) {
+                    let path = path.strip_prefix(root).expect("under the crates");
+                    found.push(path.display().to_string());
+                }
+            }
+        }
+    }
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the crates");
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(crates).expect("reads").flatten() {
+        let src = entry.path().join("src");
+        if src.is_dir() {
+            sources(&src, &mut found, crates, call);
+        }
+    }
+    found.sort();
+    found
+}
+
+/// E04-REQ-13, Save alone: outside this module and its tests, the two
+/// commands of keeper's own window are the only callers.
+#[test]
+fn nothing_but_the_windows_save_publishes() {
+    assert_eq!(
+        callers("publish_settings("),
+        [
+            "keeper-daemon/src/window/calls.rs",
+            "keeper-hq-client/src/publish.rs",
+            "keeper/src/settings_publish_ipc.rs",
+        ]
+    );
+}
+
+/// E09-REQ-14, E09-REQ-22: how long a drive keeps old versions is changed by
+/// keeper's own window alone, and the removal started by the files module's one
+/// operation, which only that window reaches.
+#[test]
+fn nothing_but_the_window_changes_the_setting_or_starts_the_removal() {
+    assert_eq!(
+        callers("old_versions_keep("),
+        [
+            "keeper-daemon/src/window/calls.rs",
+            "keeper-hq-client/src/old_versions.rs",
+            "keeper/src/old_versions_ipc.rs",
+        ]
+    );
+    assert_eq!(
+        callers("start_removal("),
+        [
+            "keeper-files/src/module.rs",
+            "keeper-files/src/module/versions.rs",
+            "keeper-files/src/old_versions.rs",
+        ]
+    );
+}
+
+/// E02-REQ-25: every drive of the device is listed, a change goes to the drive it
+/// is made in and nowhere else, and the organisation's list, which nobody
+/// changes here, holds where a drive has none.
+#[tokio::test]
+async fn what_the_search_leaves_out_is_each_drive_s_own() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive"]);
+    let general = "version = 1\n[meaning]\nexclude = [\"files/code\"]\n";
+    server.publish("makidrive", SEARCH_KEY, general);
+    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+    let hq = device(&world, &server, Some(hers())).await;
+
+    // Beside a drive stands the organisation, and nothing beside its own (D-78).
+    assert!(hq.organisation_beside("own").expect("here").is_some());
+    assert!(hq
+        .organisation_beside("makidrive")
+        .expect("its own")
+        .is_none());
+
+    let listed = || {
+        let listed = hq.search_left_out(None, None);
+        let said = listed.iter().map(|vm| {
+            let lines = vm.lines.iter().map(|line| line.line.clone());
+            (vm.domain.clone(), vm.from, lines.collect::<Vec<_>>())
+        });
+        said.collect::<Vec<_>>()
+    };
+    let lines = |lines: &[&str]| lines.iter().map(|line| (*line).to_owned()).collect();
+    assert_eq!(
+        listed(),
+        [
+            (
+                "own".to_owned(),
+                From::General,
+                lines(&["temp", "files/code"])
+            ),
+            (
+                "crew".to_owned(),
+                From::General,
+                lines(&["temp", "files/code"])
+            ),
+            (
+                "makidrive".to_owned(),
+                From::Drive,
+                lines(&["temp", "files/code"])
+            ),
+        ]
+    );
+    let scans = Change::Line {
+        line: "files/scans".to_owned(),
+        leaves: Leaves::Name,
+    };
+    let vm = hq.search_leave_out("own", &scans, None).expect("a drive");
+    assert_eq!((vm.from, vm.said), (From::Drive, None));
+    assert_eq!(
+        listed(),
+        [
+            (
+                "own".to_owned(),
+                From::Drive,
+                lines(&["temp", "files/scans", "files/code"])
+            ),
+            (
+                "crew".to_owned(),
+                From::General,
+                lines(&["temp", "files/code"])
+            ),
+            (
+                "makidrive".to_owned(),
+                From::Drive,
+                lines(&["temp", "files/code"])
+            ),
+        ]
+    );
+    let fixed = hq.search_leave_out("makidrive", &scans, None);
+    assert!(fixed
+        .expect("a drive")
+        .said
+        .is_some_and(|said| said.contains("Only the operator")));
+    assert_eq!(hq.search_leave_out("elsewhere", &scans, None), None);
+    assert_eq!(
+        server.documents(),
+        [("crew", 0), ("makidrive", 1), ("own", 1)]
+    );
+    let general = hq.general_replica().expect("the organisation's");
+    let own = &lock(&server.open)["makidrive"];
+    assert_eq!(general.state().rows, own.state().rows);
+}
+
+/// E09-REQ-22: every drive of the device is listed with whose setting it goes by;
+/// the owner's change is written to that drive alone, and the organisation's stays.
+#[tokio::test]
+async fn how_long_versions_stay_is_each_drives_own() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive"]);
+    let general = "version = 1\nkeep_days = 90\nscope = \"media\"\n";
+    server.publish("makidrive", VERSIONS_KEY, general);
+    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+    let hq = device(&world, &server, Some(hers())).await;
+    let keeps = |vm: &OldVersionsSettingVm| {
+        let days = vm.keeps.map(|keeps| keeps.keep_days);
+        (vm.domain.clone(), vm.layer, days, vm.fixed.is_some())
+    };
+    let listed = |hq: &Hq| {
+        let all = hq.old_versions_setting(None);
+        all.iter().map(keeps).collect::<Vec<_>>()
+    };
+    let (drive, common) = (Some(Layer::Drive), Some(Layer::General));
+    assert_eq!(
+        listed(&hq),
+        [
+            ("own".to_owned(), common, Some(90), false),
+            ("crew".to_owned(), common, Some(90), false),
+            ("makidrive".to_owned(), drive, Some(90), true),
+        ]
+    );
+    let keep = |keep_days| OldVersionsKeepVm {
+        keep_days,
+        scope: Scope::Media,
+    };
+    let vm = hq.old_versions_keep("own", Some(keep(90)), keep(30));
+    assert_eq!(
+        keeps(&vm.expect("a drive")),
+        ("own".to_owned(), drive, Some(30), false)
+    );
+    let vm = hq.old_versions_keep("own", Some(keep(90)), keep(365));
+    let said = vm.expect("a drive").said.expect("a reason");
+    assert!(said.contains("changed elsewhere first"), "{said}");
+    let vm = hq.old_versions_keep("makidrive", Some(keep(90)), keep(0));
+    let vm = vm.expect("a drive");
+    assert!(vm
+        .fixed
+        .is_some_and(|why| why.contains("Only the operator")));
+    assert_eq!(vm.said, None, "said once");
+    assert_eq!(hq.old_versions_keep("elsewhere", None, keep(30)), None);
+    assert_eq!(
+        server.documents(),
+        [("crew", 0), ("makidrive", 1), ("own", 1)]
+    );
+    assert_eq!(
+        listed(&hq)[2],
+        ("makidrive".to_owned(), drive, Some(90), true)
+    );
+    hq.shutdown().await;
+}
+
+/// The organisation may have a default that this device does not hold: that
+/// nobody set anything is not known then, and nothing is written over it.
+#[tokio::test]
+async fn a_default_that_is_not_here_is_not_taken_for_none() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive"]);
+    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+    let hq = device(&world, &server, Some(hers())).await;
+    // The server lists it, and its copy is not open here.
+    lock(&hq.inner).dbs.retain(|db| db.name != "makidrive");
+    assert!(hq.organisation_beside("own").is_err());
+    let own = hq.old_versions_setting(Some("own")).remove(0);
+    assert_eq!((own.layer, own.keeps, own.known), (None, None, false));
+    let why = own.fixed.expect("a reason");
+    assert!(why.contains("not on this device yet"), "{why}");
+    let keep = OldVersionsKeepVm {
+        keep_days: 90,
+        scope: Scope::Media,
+    };
+    let said = hq.old_versions_keep("own", None, keep).expect("a drive");
+    assert_eq!((said.keeps, said.known), (None, false));
+    assert_eq!(server.documents()[2], ("own", 0));
+
+    // What the drive says itself is known without it.
+    let theirs = "version = 1\nkeep_days = 30\nscope = \"all\"\n";
+    server.publish("own", VERSIONS_KEY, theirs);
+    lock(&server.open)["own"].sync_now();
+    let own = hq.old_versions_setting(Some("own")).remove(0);
+    assert_eq!((own.layer, own.known), (Some(Layer::Drive), true));
+    assert_eq!(own.fixed, None);
+    hq.shutdown().await;
+}

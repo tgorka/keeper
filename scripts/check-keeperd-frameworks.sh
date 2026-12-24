@@ -33,7 +33,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ALLOWED=(
   "CoreFoundation:core-foundation-sys (rustls-platform-verifier <- reqwest <- keeper-core) and objc2-core-foundation (objc2-foundation <- keeper-folder)"
   "Security:security-framework-sys (rustls-platform-verifier <- reqwest <- keeper-core)"
-  "Foundation:objc2-foundation (keeper-folder <- keeper-files <- keeper-core)"
+  "Foundation:objc2-foundation (keeper-folder <- keeper-files <- keeper-hq-client)"
   "CoreServices:fsevent-sys (notify <- keeper-folder)"
   "IOKit:objc2-io-kit (sysinfo <- keeper-daemon, src/device_figures.rs)"
 )

@@ -514,6 +514,7 @@ pub(crate) fn calls(name: &str) -> Vec<String> {
     for sources in [
         "src",
         "../keeper-core/src",
+        "../keeper-hq-client/src",
         "../keeper/src",
         "../keeperd/src",
     ] {
